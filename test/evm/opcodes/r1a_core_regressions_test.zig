@@ -1260,7 +1260,7 @@ test "R2A R2-14: Database.delete_account clears storage in base and overlay" {
     const snapshot = try db.create_snapshot();
     try db.delete_account(doomed);
     // Two slot writes and the account removal: the neighbour's 1000 slots cost nothing.
-    try std.testing.expectEqual(@as(usize, 3), db.undo_log.items.len);
+    try std.testing.expectEqual(@as(usize, 3), db.undo_log.len());
     try std.testing.expect(!db.account_exists(doomed));
     try std.testing.expect(!(try db.has_storage(doomed)));
     try std.testing.expectEqual(@as(usize, 0), db.storage.nonZeroCount(doomed));

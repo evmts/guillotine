@@ -1,0 +1,244 @@
+//! Rollback tests for `Database` over its split undo log: exact reverse-order
+//! restoration across interleaved kinds of writes, nested snapshots, discarded
+//! layers and transient clears, and the stability of snapshot positions.
+
+const std = @import("std");
+const testing = std.testing;
+const Database = @import("database.zig").Database;
+const Account = @import("database_interface_account.zig").Account;
+
+test "Database revert undoes interleaved account, slot, transient and code writes newest first" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const a = @as([20]u8, @splat(0xA1));
+    const b = @as([20]u8, @splat(0xB2));
+    var account = Account.zero();
+    account.balance = 1;
+    try db.set_account(a, account);
+    try db.set_storage(a, 1, 10);
+    try db.set_storage(a, 2, 20);
+
+    const outer = try db.create_snapshot();
+    account.balance = 2;
+    try db.set_account(a, account);
+    try db.set_storage(a, 1, 11);
+    const outer_code = try db.set_code(&[_]u8{ 0x60, 0x01 });
+    try db.set_transient_storage(a, 1, 5);
+
+    // The same account, slot and transient slot are written several times with
+    // other kinds in between: each undo must find its own payload.
+    const inner = try db.create_snapshot();
+    try db.set_storage(a, 1, 12);
+    account.balance = 3;
+    try db.set_account(a, account);
+    try db.set_storage(a, 3, 33);
+    try db.set_transient_storage(a, 1, 6);
+    const inner_code = try db.set_code(&[_]u8{ 0x60, 0x02 });
+    try db.set_storage(a, 1, 13);
+    try db.set_account(b, Account.zero());
+    account.balance = 4;
+    try db.set_account(a, account);
+    try db.set_transient_storage(a, 2, 7);
+    try db.delete_account(a);
+    try db.set_storage(a, 2, 21);
+
+    try db.revert_to_snapshot(inner);
+    try testing.expectEqual(@as(u256, 2), (try db.get_account(a)).?.balance);
+    try testing.expect(!db.account_exists(b));
+    try testing.expectEqual(@as(u256, 11), try db.get_storage(a, 1));
+    try testing.expectEqual(@as(u256, 20), try db.get_storage(a, 2));
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(a, 3));
+    try testing.expect(!db.storage.contains(.{ .address = a, .key = 3 }));
+    try testing.expectEqual(@as(u256, 5), try db.get_transient_storage(a, 1));
+    try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, 2));
+    try testing.expectError(Database.Error.CodeNotFound, db.get_code(inner_code));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x60, 0x01 }, try db.get_code(outer_code));
+    try testing.expectEqual(@as(usize, 1), db.snapshot_depth());
+    // Exactly the outer snapshot's four records remain, with their payloads.
+    try testing.expectEqual(@as(usize, 4), db.undo_log.len());
+    try testing.expectEqual(@as(usize, 1), db.undo_log.accounts.items.len);
+    try testing.expectEqual(@as(usize, 2), db.undo_log.slots.items.len);
+    try testing.expectEqual(@as(usize, 1), db.undo_log.code.items.len);
+
+    try db.revert_to_snapshot(outer);
+    try testing.expectEqual(@as(u256, 1), (try db.get_account(a)).?.balance);
+    try testing.expectEqual(@as(u256, 10), try db.get_storage(a, 1));
+    try testing.expectEqual(@as(u256, 20), try db.get_storage(a, 2));
+    try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, 1));
+    try testing.expectError(Database.Error.CodeNotFound, db.get_code(outer_code));
+    try testing.expectEqual(@as(usize, 0), db.undo_log.len());
+    try testing.expectEqual(@as(usize, 0), db.undo_log.accounts.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.slots.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.code.items.len);
+}
+
+test "Database inner commit keeps every kind of write undoable by the outer revert" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const a = @as([20]u8, @splat(0xA1));
+    var account = Account.zero();
+    account.nonce = 1;
+    try db.set_account(a, account);
+    try db.set_storage(a, 1, 10);
+
+    const outer = try db.create_snapshot();
+    try db.set_storage(a, 1, 11);
+    const inner = try db.create_snapshot();
+    account.nonce = 2;
+    try db.set_account(a, account);
+    try db.set_storage(a, 1, 12);
+    try db.set_storage(a, 2, 22);
+    try db.set_transient_storage(a, 1, 9);
+    const code = try db.set_code(&[_]u8{ 0x5f, 0x5f });
+    const committed_len = db.undo_log.len();
+    try db.commit_snapshot(inner);
+
+    // Committing the inner snapshot drops no record and changes no value.
+    try testing.expectEqual(committed_len, db.undo_log.len());
+    try testing.expectEqual(@as(u256, 12), try db.get_storage(a, 1));
+    try db.set_storage(a, 1, 13);
+    account.nonce = 3;
+    try db.set_account(a, account);
+
+    try db.revert_to_snapshot(outer);
+    try testing.expectEqual(@as(u64, 1), (try db.get_account(a)).?.nonce);
+    try testing.expectEqual(@as(u256, 10), try db.get_storage(a, 1));
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(a, 2));
+    try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, 1));
+    try testing.expectError(Database.Error.CodeNotFound, db.get_code(code));
+    try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+}
+
+test "Database discarded overlay records stay paired with live base records" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const a = @as([20]u8, @splat(0xA1));
+    const b = @as([20]u8, @splat(0xB2));
+    var account = Account.zero();
+    account.balance = 100;
+    try db.set_account(a, account);
+    try db.set_storage(a, 1, 10);
+
+    const outer = try db.create_snapshot();
+    try db.set_storage(a, 1, 11);
+    account.balance = 101;
+    try db.set_account(a, account);
+    const base_code = try db.set_code(&[_]u8{ 0x60, 0xAA });
+
+    // Overlay writes of every kind land between the base records.
+    try db.begin_ephemeral_view();
+    try db.set_storage(a, 1, 500);
+    try db.set_storage(b, 7, 501);
+    try db.set_account(b, Account.zero());
+    try db.delete_account(a);
+    try db.set_transient_storage(a, 1, 502);
+    const overlay_code = try db.set_code(&[_]u8{ 0x60, 0xBB });
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(a, 1));
+    const before_discard = db.undo_log.len();
+    db.discard_ephemeral_view();
+
+    // Discarding keeps every position: the records are dead, not removed.
+    try testing.expectEqual(before_discard, db.undo_log.len());
+    for (3..before_discard) |index| try testing.expect(db.undo_log.isDead(index));
+    for (0..3) |index| try testing.expect(!db.undo_log.isDead(index));
+    try testing.expectError(Database.Error.CodeNotFound, db.get_code(overlay_code));
+    try testing.expectEqual(@as(u256, 11), try db.get_storage(a, 1));
+    try testing.expectEqual(@as(u256, 101), (try db.get_account(a)).?.balance);
+
+    // More base records above the dead ones.
+    try db.set_storage(a, 1, 12);
+    try db.set_storage(a, 2, 22);
+    account.balance = 102;
+    try db.set_account(a, account);
+
+    try db.revert_to_snapshot(outer);
+    try testing.expectEqual(@as(u256, 100), (try db.get_account(a)).?.balance);
+    try testing.expectEqual(@as(u256, 10), try db.get_storage(a, 1));
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(a, 2));
+    try testing.expect(!db.account_exists(b));
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(b, 7));
+    try testing.expectError(Database.Error.CodeNotFound, db.get_code(base_code));
+    try testing.expectEqual(@as(usize, 0), db.overlay_storage.count());
+    try testing.expectEqual(@as(usize, 0), db.undo_log.len());
+    try testing.expectEqual(@as(usize, 0), db.undo_log.slots.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.accounts.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.code.items.len);
+}
+
+test "Database transient clear kills only transient records and later reverts skip them" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const a = @as([20]u8, @splat(0xA1));
+    try db.set_storage(a, 1, 10);
+    try db.set_transient_storage(a, 1, 1);
+
+    const outer = try db.create_snapshot();
+    try db.set_transient_storage(a, 1, 2);
+    try db.set_storage(a, 1, 11);
+    try db.set_transient_storage(a, 2, 3);
+    try db.set_storage(a, 1, 12);
+    db.clear_transient_storage();
+    try testing.expect(db.undo_log.isDead(0));
+    try testing.expect(!db.undo_log.isDead(1));
+    try testing.expect(db.undo_log.isDead(2));
+    try testing.expect(!db.undo_log.isDead(3));
+
+    // A transient write after the clear is live and undone normally.
+    try db.set_transient_storage(a, 1, 4);
+    try db.revert_to_snapshot(outer);
+    try testing.expectEqual(@as(u256, 10), try db.get_storage(a, 1));
+    // The cleared values do not come back.
+    try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, 1));
+    try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, 2));
+}
+
+test "Database snapshot positions are stable under inner commits, reverts and discards" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const a = @as([20]u8, @splat(0xA1));
+
+    const first = try db.create_snapshot();
+    try db.set_storage(a, 1, 1);
+    const second = try db.create_snapshot();
+    try db.set_storage(a, 2, 2);
+    try db.set_account(a, Account.zero());
+    const third = try db.create_snapshot();
+    try db.set_storage(a, 3, 3);
+    try testing.expect(first < second and second < third);
+    try testing.expectEqual(@as(usize, 0), db.snapshots.items[0].undo_len);
+    try testing.expectEqual(@as(usize, 1), db.snapshots.items[1].undo_len);
+    try testing.expectEqual(@as(usize, 3), db.snapshots.items[2].undo_len);
+
+    // An ephemeral view opened and discarded on top moves no position.
+    try db.begin_ephemeral_view();
+    try db.set_storage(a, 9, 9);
+    db.discard_ephemeral_view();
+    try testing.expectEqual(@as(usize, 1), db.snapshots.items[1].undo_len);
+    try testing.expectEqual(@as(usize, 3), db.snapshots.items[2].undo_len);
+
+    // Committing the middle snapshot keeps the others where they were.
+    try db.commit_snapshot(second);
+    try testing.expectEqual(@as(usize, 2), db.snapshot_depth());
+    try testing.expectEqual(first, db.snapshots.items[0].id);
+    try testing.expectEqual(third, db.snapshots.items[1].id);
+    try testing.expectEqual(@as(usize, 3), db.snapshots.items[1].undo_len);
+    try testing.expectError(Database.Error.SnapshotNotFound, db.revert_to_snapshot(second));
+
+    try db.revert_to_snapshot(third);
+    try testing.expectEqual(@as(usize, 3), db.undo_log.len());
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(a, 3));
+    try testing.expectEqual(@as(u256, 2), try db.get_storage(a, 2));
+    try testing.expectError(Database.Error.SnapshotNotFound, db.revert_to_snapshot(third));
+
+    // A new snapshot gets a fresh ID and the current position.
+    const fourth = try db.create_snapshot();
+    try testing.expect(fourth > third);
+    try testing.expectEqual(@as(usize, 3), db.snapshots.items[1].undo_len);
+
+    try db.revert_to_snapshot(first);
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(a, 1));
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(a, 2));
+    try testing.expect(!db.account_exists(a));
+    try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+    try testing.expectEqual(@as(usize, 0), db.undo_log.len());
+}

@@ -10,12 +10,17 @@ const BytecodeDefault = Bytecode(default_config);
 test "immediate jump validation integrated into main validation" {
     const allocator = std.testing.allocator;
 
-    // Test 1: Invalid PUSH + JUMP pattern should fail during init
+    // Test 1: a PUSH + JUMP whose target is not a JUMPDEST is still valid code. The
+    // jump fails when it executes (Yellow Paper, exceptional halting: JUMP to a
+    // destination outside the valid set), so analysis accepts the code and only
+    // reports the target as not a jump destination.
     {
         // PUSH1 0x10 JUMP but no JUMPDEST at 0x10
         const code = [_]u8{ 0x60, 0x10, 0x56, 0x00 };
-        const result = BytecodeDefault.init(allocator, &code);
-        try std.testing.expectError(BytecodeDefault.ValidationError.InvalidJumpDestination, result);
+        var bytecode = try BytecodeDefault.init(allocator, &code);
+        defer bytecode.deinit();
+        try std.testing.expect(!bytecode.isValidJumpDest(0x10));
+        try std.testing.expect(!bytecode.isValidJumpDest(3));
     }
 
     // Test 2: Valid PUSH + JUMP pattern should succeed
@@ -39,12 +44,13 @@ test "immediate jump validation integrated into main validation" {
         try std.testing.expect(bytecode.isValidJumpDest(8));
     }
 
-    // Test 4: Invalid PUSH + PUSH + JUMPI should fail
+    // Test 4: a PUSH + PUSH + JUMPI whose target is not a JUMPDEST is valid code too.
     {
         // PUSH1 0x10 PUSH1 0x01 JUMPI but no JUMPDEST at 0x10
         const code = [_]u8{ 0x60, 0x10, 0x60, 0x01, 0x57 };
-        const result = BytecodeDefault.init(allocator, &code);
-        try std.testing.expectError(BytecodeDefault.ValidationError.InvalidJumpDestination, result);
+        var bytecode = try BytecodeDefault.init(allocator, &code);
+        defer bytecode.deinit();
+        try std.testing.expect(!bytecode.isValidJumpDest(0x10));
     }
 }
 
@@ -133,19 +139,17 @@ test "validation is single pass O(n)" {
 
     var pos: usize = 0;
 
-    // Add many PUSH + JUMP patterns
+    // Add many JUMPDEST + PUSH2 + JUMP groups, each jumping to the next group.
+    var groups: u32 = 0;
     while (pos + 10 < code.len) {
-        // Add JUMPDEST first
+        const next_group: u16 = @intCast(pos + 5);
         code[pos] = 0x5b; // JUMPDEST
-        pos += 1;
-
-        // Add PUSH + JUMP to next JUMPDEST
-        if (pos + 10 < code.len) {
-            code[pos] = 0x60; // PUSH1
-            code[pos + 1] = @intCast(pos + 3); // Jump to next JUMPDEST
-            code[pos + 2] = 0x56; // JUMP
-            pos += 3;
-        }
+        code[pos + 1] = 0x61; // PUSH2
+        code[pos + 2] = @intCast(next_group >> 8);
+        code[pos + 3] = @intCast(next_group & 0xff);
+        code[pos + 4] = 0x56; // JUMP
+        pos += 5;
+        groups += 1;
     }
 
     // Fill rest with STOP
@@ -165,7 +169,9 @@ test "validation is single pass O(n)" {
             jumpdest_count += 1;
         }
     }
-    try std.testing.expect(jumpdest_count > 10);
+    // Each group starts with exactly one JUMPDEST; PUSH2 immediates never count.
+    try std.testing.expectEqual(groups, jumpdest_count);
+    try std.testing.expect(groups > 10);
 }
 
 // Test that iterator is only used for analysis, not execution
@@ -188,13 +194,8 @@ test "iterator usage patterns" {
     defer bytecode.deinit();
 
     // The iterator should only be used for analysis tools like getStats
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Verify stats were collected correctly
     try std.testing.expect(stats.push_values.len > 0);
@@ -214,7 +215,7 @@ test "no backward scanning needed" {
         0x60, 0x10, // PUSH1 16
         0x60, 0x0C, // PUSH1 12
         0x56, // JUMP
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // padding
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // padding to 12
         0x5b, // JUMPDEST at 12
         0x60, 0x01, // PUSH1 1
         0x57, // JUMPI (should jump to 16 from earlier push)

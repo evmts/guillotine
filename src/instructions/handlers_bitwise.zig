@@ -214,793 +214,503 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
-const Address = @import("voltaire").Address;
+const primitives = @import("voltaire");
+const Opcode = @import("../opcodes/opcode.zig").Opcode;
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
+/// Test-only bytecode builder and runner. A test appends pushes and opcodes, asks for the
+/// top stack items to be returned, and runs the program as the callee of one call.
+const TestProgram = struct {
+    code: [4096]u8 = undefined,
+    len: usize = 0,
+
+    const max_words = 32;
+    const Outcome = struct {
+        success: bool,
+        /// Gas charged to the transaction, including the 21000 intrinsic gas.
+        gas_used: u64,
+        data: [max_words * 32]u8,
+        data_len: usize,
+
+        /// The `index`-th returned word; word 0 is the item that was on top of the stack.
+        fn word(self: *const Outcome, index: usize) !u256 {
+            if ((index + 1) * 32 > self.data_len) return error.WordNotReturned;
+            return std.mem.readInt(u256, self.data[index * 32 ..][0..32], .big);
+        }
+    };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    /// PUSH32 `value`.
+    fn push(self: *TestProgram, value: u256) !void {
+        try self.op(.PUSH32);
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        for (bytes) |b| try self.byte(b);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: u8) !void {
+        if (count > max_words) return error.TooManyWords;
+        for (0..count) |index| {
+            try self.op(.PUSH2);
+            try self.byte(@intCast((index * 32) >> 8));
+            try self.byte(@intCast((index * 32) & 0xff));
+            try self.op(.MSTORE);
+        }
+        try self.op(.PUSH2);
+        try self.byte(@intCast((@as(usize, count) * 32) >> 8));
+        try self.byte(@intCast((@as(usize, count) * 32) & 0xff));
+        try self.op(.PUSH1);
+        try self.byte(0);
+        try self.op(.RETURN);
+    }
+
+    fn run(self: *const TestProgram) !Outcome {
+        const allocator = testing.allocator;
+        var db = TestEvm.Db.init(allocator);
+        defer db.deinit();
+
+        const caller: primitives.Address = .{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+        const contract: primitives.Address = .{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+        const code_hash = try db.set_code(self.code[0..self.len]);
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        const gas: u64 = 1_000_000;
+        var evm = try TestEvm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, caller);
+        defer evm.deinit();
+
+        var result = evm.call(.{ .call = .{
+            .caller = caller,
+            .to = contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas,
+        } });
+        defer result.deinit(allocator);
+        var outcome = Outcome{
+            .success = result.success,
+            .gas_used = gas - result.gas_left,
+            .data = undefined,
+            .data_len = @min(result.output.len, max_words * 32),
+        };
+        @memcpy(outcome.data[0..outcome.data_len], result.output[0..outcome.data_len]);
+        return outcome;
+    }
+
+    /// Runs `opcode` on `operands` and returns the single word it leaves on the stack.
+    /// `operands[0]` is the top of the stack, as in the opcode's specification.
+    fn eval(opcode: Opcode, operands: []const u256) !u256 {
+        var program = TestProgram{};
+        var index = operands.len;
+        while (index > 0) : (index -= 1) try program.push(operands[index - 1]);
+        try program.op(opcode);
+        try program.returnTop(1);
+        const outcome = try program.run();
+        try testing.expect(outcome.success);
+        try testing.expectEqual(@as(usize, 32), outcome.data_len);
+        return outcome.word(0);
+    }
 };
 
-const TestFrame = Frame(test_config);
-
-fn createTestFrame(allocator: std.mem.Allocator) !TestFrame {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
-}
-
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: *TestFrame, cursor: [*]const TestFrame.Dispatch.Item) TestFrame.Error!noreturn {
-            _ = frame;
-            _ = cursor;
-            return TestFrame.Error.Stop;
-        }
-    }.handler;
-
-    var cursor: [1]TestFrame.Dispatch.Item = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    const empty_jump_table = TestFrame.Dispatch.JumpTable{ .entries = &[_]TestFrame.Dispatch.JumpTableEntry{} };
-
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .jump_table = &empty_jump_table,
-    };
-}
-
 test "AND opcode - basic bitwise AND" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 0xFF & 0xF0 = 0xF0
-    try frame.stack.push(0xFF);
-    try frame.stack.push(0xF0);
+    try testing.expectEqual(@as(u256, 0xF0), try TestProgram.eval(.AND, &.{ 0xFF, 0xF0 }));
+}
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"and"(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0xF0), try frame.stack.pop());
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+test "AND opcode - consumes both operands" {
+    var program = TestProgram{};
+    try program.push(0xAA);
+    try program.push(0xF0);
+    try program.push(0xFF);
+    try program.op(.AND);
+    try program.returnTop(2);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 0xF0), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0xAA), try outcome.word(1));
 }
 
 test "OR opcode - basic bitwise OR" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 0xF0 | 0x0F = 0xFF
-    try frame.stack.push(0xF0);
-    try frame.stack.push(0x0F);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"or"(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0xFF), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0xFF), try TestProgram.eval(.OR, &.{ 0xF0, 0x0F }));
 }
 
 test "XOR opcode - basic bitwise XOR" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 0xFF ^ 0xAA = 0x55
-    try frame.stack.push(0xFF);
-    try frame.stack.push(0xAA);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.xor(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0x55), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0x55), try TestProgram.eval(.XOR, &.{ 0xFF, 0xAA }));
 }
 
 test "NOT opcode - bitwise NOT" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: ~0 = MAX_U256
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.not(&frame, dispatch.cursor);
-
-    try testing.expectEqual(std.math.maxInt(u256), try frame.stack.pop());
+    try testing.expectEqual(std.math.maxInt(u256), try TestProgram.eval(.NOT, &.{0}));
 }
 
 test "NOT opcode - bitwise NOT of 1" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: ~1 = MAX_U256 - 1
-    try frame.stack.push(1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.not(&frame, dispatch.cursor);
-
-    try testing.expectEqual(std.math.maxInt(u256) - 1, try frame.stack.pop());
+    try testing.expectEqual(std.math.maxInt(u256) - 1, try TestProgram.eval(.NOT, &.{1}));
 }
 
 test "BYTE opcode - extract first byte" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: byte 0 of 0xFF00000000...0 = 0xFF
-    try frame.stack.push(@as(u256, 0xFF) << 248);
-    try frame.stack.push(0); // byte index
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0xFF), try frame.stack.pop());
+    // Test: byte 0 of 0xFF00000000...0 = 0xFF. BYTE takes the index on top of the stack.
+    try testing.expectEqual(@as(u256, 0xFF), try TestProgram.eval(.BYTE, &.{ 0, @as(u256, 0xFF) << 248 }));
 }
 
 test "BYTE opcode - extract last byte" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: byte 31 of 0x...00FF = 0xFF
-    try frame.stack.push(0xFF);
-    try frame.stack.push(31); // byte index
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0xFF), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0xFF), try TestProgram.eval(.BYTE, &.{ 31, 0xFF }));
 }
 
 test "BYTE opcode - out of bounds" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: byte 32 of any value = 0
-    try frame.stack.push(0xFFFFFFFF);
-    try frame.stack.push(32); // out of bounds
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.BYTE, &.{ 32, 0xFFFFFFFF }));
 }
 
 test "SHL opcode - basic shift left" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: 1 << 4 = 16
-    try frame.stack.push(1);
-    try frame.stack.push(4);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shl(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 16), try frame.stack.pop());
+    // Test: 1 << 4 = 16. SHL takes the shift on top of the stack and the value second.
+    try testing.expectEqual(@as(u256, 16), try TestProgram.eval(.SHL, &.{ 4, 1 }));
 }
 
 test "SHL opcode - shift overflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 1 << 256 = 0 (shift >= bit size)
-    try frame.stack.push(1);
-    try frame.stack.push(256);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shl(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SHL, &.{ 256, 1 }));
 }
 
 test "SHR opcode - basic shift right" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 16 >> 4 = 1
-    try frame.stack.push(16);
-    try frame.stack.push(4);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shr(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SHR, &.{ 4, 16 }));
 }
 
 test "SHR opcode - shift overflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MAX >> 256 = 0 (shift >= bit size)
-    try frame.stack.push(std.math.maxInt(u256));
-    try frame.stack.push(256);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shr(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SHR, &.{ 256, std.math.maxInt(u256) }));
 }
 
 test "SAR opcode - positive number" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 16 >> 2 = 4 (arithmetic shift preserves sign)
-    try frame.stack.push(16);
-    try frame.stack.push(2);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 4), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 4), try TestProgram.eval(.SAR, &.{ 2, 16 }));
 }
 
 test "SAR opcode - negative number" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -16 >> 2 = -4 (preserves sign bit)
-    // -16 in two's complement for u256
     const neg_16 = std.math.maxInt(u256) - 15;
-    try frame.stack.push(neg_16);
-    try frame.stack.push(2);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-
-    // -4 in two's complement
     const neg_4 = std.math.maxInt(u256) - 3;
-    try testing.expectEqual(neg_4, try frame.stack.pop());
+    try testing.expectEqual(neg_4, try TestProgram.eval(.SAR, &.{ 2, neg_16 }));
 }
 
 test "SAR opcode - shift overflow negative" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: negative >> 256 = MAX (all 1s)
     const neg_1 = std.math.maxInt(u256);
-    try frame.stack.push(neg_1);
-    try frame.stack.push(256);
+    try testing.expectEqual(neg_1, try TestProgram.eval(.SAR, &.{ 256, neg_1 }));
+}
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-
-    try testing.expectEqual(std.math.maxInt(u256), try frame.stack.pop());
+test "SAR opcode - shift overflow negative with clear low bits" {
+    // Test: MIN_SIGNED >> 256 = -1: only the sign bit decides the result
+    const min_signed = @as(u256, 1) << 255;
+    try testing.expectEqual(std.math.maxInt(u256), try TestProgram.eval(.SAR, &.{ 256, min_signed }));
 }
 
 test "SAR opcode - shift overflow positive" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: positive >> 256 = 0
-    try frame.stack.push(42);
-    try frame.stack.push(256);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SAR, &.{ 256, 42 }));
 }
 
-// Additional comprehensive tests
-
 test "AND opcode - with zeros" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x & 0 = 0
-    try frame.stack.push(0xDEADBEEF);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"and"(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.AND, &.{ 0xDEADBEEF, 0 }));
 }
 
 test "AND opcode - with max value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x & MAX = x
     const value = 0x123456789ABCDEF0;
-    try frame.stack.push(value);
-    try frame.stack.push(std.math.maxInt(u256));
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"and"(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, value), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, value), try TestProgram.eval(.AND, &.{ value, std.math.maxInt(u256) }));
 }
 
 test "OR opcode - with zeros" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x | 0 = x
     const value = 0xCAFEBABE;
-    try frame.stack.push(value);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"or"(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, value), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, value), try TestProgram.eval(.OR, &.{ value, 0 }));
 }
 
 test "OR opcode - with max value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x | MAX = MAX
-    try frame.stack.push(42);
-    try frame.stack.push(std.math.maxInt(u256));
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"or"(&frame, dispatch.cursor);
-
-    try testing.expectEqual(std.math.maxInt(u256), try frame.stack.pop());
+    try testing.expectEqual(std.math.maxInt(u256), try TestProgram.eval(.OR, &.{ 42, std.math.maxInt(u256) }));
 }
 
 test "XOR opcode - same values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x ^ x = 0
     const value = 0x123456789ABCDEF0;
-    try frame.stack.push(value);
-    try frame.stack.push(value);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.xor(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.XOR, &.{ value, value }));
 }
 
 test "XOR opcode - with zero" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x ^ 0 = x
     const value = 0xDEADBEEF;
-    try frame.stack.push(value);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.xor(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, value), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, value), try TestProgram.eval(.XOR, &.{ value, 0 }));
 }
 
 test "XOR opcode - with max value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x ^ MAX = ~x
-    const value = 0x123456789ABCDEF0;
-    try frame.stack.push(value);
-    try frame.stack.push(std.math.maxInt(u256));
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.xor(&frame, dispatch.cursor);
-
-    try testing.expectEqual(~value, try frame.stack.pop());
+    const value: u256 = 0x123456789ABCDEF0;
+    try testing.expectEqual(~value, try TestProgram.eval(.XOR, &.{ value, std.math.maxInt(u256) }));
 }
 
 test "NOT opcode - max value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: ~MAX = 0
-    try frame.stack.push(std.math.maxInt(u256));
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.not(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.NOT, &.{std.math.maxInt(u256)}));
 }
 
 test "NOT opcode - double negation" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: ~~x = x
-    const value = 0x123456789ABCDEF0;
-    try frame.stack.push(value);
-
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.not(&frame, dispatch.cursor);
-
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.not(&frame, dispatch.cursor);
-
-    try testing.expectEqual(value, try frame.stack.pop());
+    const value: u256 = 0x123456789ABCDEF0;
+    var program = TestProgram{};
+    try program.push(value);
+    try program.op(.NOT);
+    try program.op(.NOT);
+    try program.returnTop(1);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(value, try outcome.word(0));
 }
 
 test "BYTE opcode - extract middle byte" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: extract byte 15 (middle of 32 bytes)
-    // Create value with 0xAB at byte position 15
     const value = @as(u256, 0xAB) << ((31 - 15) * 8);
-    try frame.stack.push(value);
-    try frame.stack.push(15);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0xAB), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0xAB), try TestProgram.eval(.BYTE, &.{ 15, value }));
 }
 
 test "BYTE opcode - large index" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: byte 100 of any value = 0
-    try frame.stack.push(std.math.maxInt(u256));
-    try frame.stack.push(100); // way out of bounds
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.BYTE, &.{ 100, std.math.maxInt(u256) }));
 }
 
 test "BYTE opcode - extract from complex value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: extract various bytes from 0x0123456789ABCDEF
+    // Test: extract bytes 31, 30 and 24 of 0x0123456789ABCDEF in one program
     const value = @as(u256, 0x0123456789ABCDEF);
-
-    // Extract byte 31 (least significant) = 0xEF
-    try frame.stack.push(value);
-    try frame.stack.push(31);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(u256, 0xEF), try frame.stack.pop());
-
-    // Extract byte 30 = 0xCD
-    try frame.stack.push(value);
-    try frame.stack.push(30);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(u256, 0xCD), try frame.stack.pop());
-
-    // Extract byte 24 = 0x01
-    try frame.stack.push(value);
-    try frame.stack.push(24);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(u256, 0x01), try frame.stack.pop());
+    var program = TestProgram{};
+    for ([_]u256{ 31, 30, 24 }) |index| {
+        try program.push(value);
+        try program.push(index);
+        try program.op(.BYTE);
+    }
+    try program.returnTop(3);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    // The last extraction (byte 24) is on top of the stack.
+    try testing.expectEqual(@as(u256, 0x01), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0xCD), try outcome.word(1));
+    try testing.expectEqual(@as(u256, 0xEF), try outcome.word(2));
 }
 
 test "SHL opcode - shift by 0" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x << 0 = x
     const value = 0x123456789ABCDEF0;
-    try frame.stack.push(value);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shl(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, value), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, value), try TestProgram.eval(.SHL, &.{ 0, value }));
 }
 
 test "SHL opcode - large shifts" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 1 << 255 = 0x8000...000
-    try frame.stack.push(1);
-    try frame.stack.push(255);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shl(&frame, dispatch.cursor);
-
-    const expected = @as(u256, 1) << 255;
-    try testing.expectEqual(expected, try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1) << 255, try TestProgram.eval(.SHL, &.{ 255, 1 }));
 }
 
 test "SHL opcode - partial overflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: 0xFF << 252 should overflow partially
-    try frame.stack.push(0xFF);
-    try frame.stack.push(252);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shl(&frame, dispatch.cursor);
-
-    const expected = @as(u256, 0xFF) << 252;
-    try testing.expectEqual(expected, try frame.stack.pop());
+    // Test: 0xFF << 252 keeps only the low nibble 0xF in the top four bits
+    try testing.expectEqual(@as(u256, 0xF) << 252, try TestProgram.eval(.SHL, &.{ 252, 0xFF }));
 }
 
 test "SHR opcode - shift by 0" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x >> 0 = x
     const value = 0x123456789ABCDEF0;
-    try frame.stack.push(value);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shr(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, value), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, value), try TestProgram.eval(.SHR, &.{ 0, value }));
 }
 
 test "SHR opcode - exact division by power of 2" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 256 >> 8 = 1
-    try frame.stack.push(256);
-    try frame.stack.push(8);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shr(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SHR, &.{ 8, 256 }));
 }
 
 test "SAR opcode - shift by 0" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: x >> 0 = x (arithmetic)
     const neg_value = std.math.maxInt(u256) - 41; // -42
-    try frame.stack.push(neg_value);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-
-    try testing.expectEqual(neg_value, try frame.stack.pop());
+    try testing.expectEqual(neg_value, try TestProgram.eval(.SAR, &.{ 0, neg_value }));
 }
 
 test "SAR opcode - sign bit preservation" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: Ensure sign bit is preserved for negative numbers
-    // -256 >> 4 = -16 (preserving sign)
+    // Test: -256 >> 4 = -16 (preserving sign)
     const neg_256 = std.math.maxInt(u256) - 255;
-    try frame.stack.push(neg_256);
-    try frame.stack.push(4);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-
     const neg_16 = std.math.maxInt(u256) - 15;
-    try testing.expectEqual(neg_16, try frame.stack.pop());
+    try testing.expectEqual(neg_16, try TestProgram.eval(.SAR, &.{ 4, neg_256 }));
 }
 
 test "SAR opcode - positive large shift" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: large positive >> 255 = 0
     const value = (@as(u256, 1) << 254) - 1; // 0x3FFF...FFF
-    try frame.stack.push(value);
-    try frame.stack.push(255);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SAR, &.{ 255, value }));
 }
 
-// Combination and edge case tests
+test "SAR opcode - negative shift by 255" {
+    // Test: MIN_SIGNED >> 255 = -1
+    const min_signed = @as(u256, 1) << 255;
+    try testing.expectEqual(std.math.maxInt(u256), try TestProgram.eval(.SAR, &.{ 255, min_signed }));
+}
+
 test "bitwise operations - De Morgan's laws" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: ~(value1 & value2) = (~value1 | ~value2)
-    const value1 = 0x123456789ABCDEF0;
-    const value2 = 0xFEDCBA9876543210;
-
-    // Calculate ~(value1 & value2)
-    try frame.stack.push(value1);
-    try frame.stack.push(value2);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"and"(&frame, dispatch.cursor);
-
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.not(&frame, dispatch.cursor);
-    const left_side = try frame.stack.pop();
-
-    // Calculate (~value1 | ~value2)
-    try frame.stack.push(value1);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.not(&frame, dispatch.cursor);
-    const not_value1 = try frame.stack.pop();
-
-    try frame.stack.push(value2);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.not(&frame, dispatch.cursor);
-    const not_value2 = try frame.stack.pop();
-
-    try frame.stack.push(not_value1);
-    try frame.stack.push(not_value2);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"or"(&frame, dispatch.cursor);
-    const right_side = try frame.stack.pop();
-
+    const value1: u256 = 0x123456789ABCDEF0;
+    const value2: u256 = 0xFEDCBA9876543210;
+    var program = TestProgram{};
+    try program.push(value2);
+    try program.push(value1);
+    try program.op(.AND);
+    try program.op(.NOT);
+    try program.push(value2);
+    try program.op(.NOT);
+    try program.push(value1);
+    try program.op(.NOT);
+    try program.op(.OR);
+    try program.returnTop(2);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    const right_side = try outcome.word(0);
+    const left_side = try outcome.word(1);
     try testing.expectEqual(left_side, right_side);
+    try testing.expectEqual(~(value1 & value2), left_side);
 }
 
 test "shift operations - round trip" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // Test: (x << n) >> n = x when the shift drops none of x's set bits
+    const value: u256 = 0x123456789ABCDEF0;
+    const shift: u256 = 16;
+    var program = TestProgram{};
+    try program.push(value);
+    try program.push(shift);
+    try program.op(.SHL);
+    try program.push(shift);
+    try program.op(.SHR);
+    try program.returnTop(1);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(value, try outcome.word(0));
+}
 
-    // Test: (x << n) >> n = x (for small n)
-    const value = 0x123456789ABCDEF0;
-    const shift = 16;
-
-    try frame.stack.push(value);
-    try frame.stack.push(shift);
-
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shl(&frame, dispatch.cursor);
-
-    try frame.stack.push(shift);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shr(&frame, dispatch.cursor);
-
-    // Due to overflow, only lower bits are preserved
-    const mask = (@as(u256, 1) << (256 - shift)) - 1;
-    try testing.expectEqual(value & mask, try frame.stack.pop());
+test "shift operations - round trip drops overflowed bits" {
+    // Test: (MAX << 16) >> 16 keeps only the low 240 bits
+    const shift: u256 = 16;
+    var program = TestProgram{};
+    try program.push(std.math.maxInt(u256));
+    try program.push(shift);
+    try program.op(.SHL);
+    try program.push(shift);
+    try program.op(.SHR);
+    try program.returnTop(1);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual((@as(u256, 1) << 240) - 1, try outcome.word(0));
 }
 
 test "BYTE opcode - all bytes of a pattern" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: Create a pattern and extract each byte
+    // Byte i of the pattern is i; one program extracts all 32 bytes.
     var value: u256 = 0;
-    var i: u8 = 0;
-    while (i < 32) : (i += 1) {
-        value |= @as(u256, i) << ((31 - i) * 8);
+    for (0..32) |index| value |= @as(u256, index) << @intCast((31 - index) * 8);
+
+    var program = TestProgram{};
+    for (0..32) |index| {
+        try program.push(value);
+        try program.push(index);
+        try program.op(.BYTE);
     }
-
-    // Verify each byte
-    i = 0;
-    while (i < 32) : (i += 1) {
-        try frame.stack.push(value);
-        try frame.stack.push(i);
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-
-        try testing.expectEqual(@as(u256, i), try frame.stack.pop());
+    try program.returnTop(32);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    // Word 0 is the last extraction, byte 31.
+    for (0..32) |word_index| {
+        try testing.expectEqual(@as(u256, 31 - word_index), try outcome.word(word_index));
     }
 }
 
 test "SHL opcode - edge cases with maximum value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MAX_U256 << 1 = MAX_U256 - 1
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max);
-    try frame.stack.push(1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shl(&frame, dispatch.cursor);
-
-    try testing.expectEqual(max - 1, try frame.stack.pop());
+    try testing.expectEqual(max - 1, try TestProgram.eval(.SHL, &.{ 1, max }));
 }
 
 test "SHR opcode - single bit patterns" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: 0x8000...000 >> 1 = 0x4000...000
+    // Test: 0x8000...000 >> 1 = 0x4000...000 (logical shift, no sign extension)
     const high_bit = @as(u256, 1) << 255;
-    try frame.stack.push(high_bit);
-    try frame.stack.push(1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shr(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1) << 254, try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1) << 254, try TestProgram.eval(.SHR, &.{ 1, high_bit }));
 }
 
 test "SAR opcode - boundary value (-1)" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -1 >> any_amount = -1 (all bits set)
     const neg_1 = std.math.maxInt(u256);
-    try frame.stack.push(neg_1);
-    try frame.stack.push(128);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-
-    try testing.expectEqual(neg_1, try frame.stack.pop());
+    try testing.expectEqual(neg_1, try TestProgram.eval(.SAR, &.{ 128, neg_1 }));
 }
 
 test "bitwise operations - pattern testing" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: Alternating bit patterns
-    const pattern1 = (@as(u256, 0xAAAAAAAAAAAAAAAA) << 192) | (@as(u256, 0xAAAAAAAAAAAAAAAA) << 128) |
+    // Alternating bit patterns: 0xAA.. and 0x55.. are complements.
+    const pattern1: u256 = (@as(u256, 0xAAAAAAAAAAAAAAAA) << 192) | (@as(u256, 0xAAAAAAAAAAAAAAAA) << 128) |
         (@as(u256, 0xAAAAAAAAAAAAAAAA) << 64) | @as(u256, 0xAAAAAAAAAAAAAAAA);
-    const pattern2 = (@as(u256, 0x5555555555555555) << 192) | (@as(u256, 0x5555555555555555) << 128) |
+    const pattern2: u256 = (@as(u256, 0x5555555555555555) << 192) | (@as(u256, 0x5555555555555555) << 128) |
         (@as(u256, 0x5555555555555555) << 64) | @as(u256, 0x5555555555555555);
 
-    // Test: pattern1 XOR pattern2 = MAX
-    try frame.stack.push(pattern1);
-    try frame.stack.push(pattern2);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.xor(&frame, dispatch.cursor);
-    try testing.expectEqual(std.math.maxInt(u256), try frame.stack.pop());
-
-    // Test: pattern1 AND pattern2 = 0
-    try frame.stack.push(pattern1);
-    try frame.stack.push(pattern2);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.@"and"(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(std.math.maxInt(u256), try TestProgram.eval(.XOR, &.{ pattern1, pattern2 }));
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.AND, &.{ pattern1, pattern2 }));
+    try testing.expectEqual(std.math.maxInt(u256), try TestProgram.eval(.OR, &.{ pattern1, pattern2 }));
 }
 
 test "shift operations - extreme shifts" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     const max = std.math.maxInt(u256);
-
     // Test: MAX << 257 = 0 (way past bit size)
-    try frame.stack.push(max);
-    try frame.stack.push(257);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shl(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
-
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SHL, &.{ 257, max }));
     // Test: MAX >> 257 = 0 (way past bit size)
-    try frame.stack.push(max);
-    try frame.stack.push(257);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.shr(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
-
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SHR, &.{ 257, max }));
     // Test: -1 >> 300 = -1 (SAR with extreme shift)
-    try frame.stack.push(max);
-    try frame.stack.push(300);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.sar(&frame, dispatch.cursor);
-    try testing.expectEqual(max, try frame.stack.pop());
+    try testing.expectEqual(max, try TestProgram.eval(.SAR, &.{ 300, max }));
+}
+
+test "shift operations - shift amount wider than 64 bits" {
+    // A shift of 2^64 + 1 must not be truncated to 1.
+    const max = std.math.maxInt(u256);
+    const shift = (@as(u256, 1) << 64) + 1;
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SHL, &.{ shift, max }));
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SHR, &.{ shift, max }));
+    try testing.expectEqual(max, try TestProgram.eval(.SAR, &.{ shift, max }));
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SAR, &.{ shift, max >> 1 }));
 }
 
 test "BYTE opcode - maximum index values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test with maximum u256 as index
-    try frame.stack.push(0x123456789ABCDEF0);
-    try frame.stack.push(std.math.maxInt(u256));
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.BYTE, &.{ std.math.maxInt(u256), 0x123456789ABCDEF0 }));
+}
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.BitwiseHandlers.byte(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+test "BYTE opcode - index wider than 64 bits" {
+    // An index of 2^64 + 31 must not be truncated to 31.
+    const index = (@as(u256, 1) << 64) + 31;
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.BYTE, &.{ index, 0xFF }));
 }

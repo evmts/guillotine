@@ -33,7 +33,7 @@ test "hardfork is the voltaire primitives type" {
 test "hardfork AMSTERDAM follows OSAKA" {
     try std.testing.expect(Hardfork.OSAKA.isBefore(Hardfork.AMSTERDAM));
     try std.testing.expectEqual(Hardfork.OSAKA.toInt() + 1, Hardfork.AMSTERDAM.toInt());
-    try std.testing.expectEqual(@as(usize, Hardfork.AMSTERDAM.toInt() + 1), std.meta.fields(Hardfork).len);
+    try std.testing.expectEqual(@as(usize, Hardfork.AMSTERDAM.toInt() + 1), std.meta.fieldNames(Hardfork).len);
     try std.testing.expectEqual(Hardfork.AMSTERDAM, Hardfork.fromString("Amsterdam").?);
 }
 

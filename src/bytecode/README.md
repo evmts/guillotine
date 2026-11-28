@@ -51,7 +51,7 @@ During `init(...)` we implement a two-phase security model for handling untruste
 - Bitmap lookups ensure we only execute at valid positions
 
 ### Data Structures
-- `packed_bitmap` (4 bits/byte): `is_push_data`, `is_op_start`, `is_jumpdest`, `is_fusion_candidate`
+- `packed_bitmap` (one byte per code byte, four flags used): `is_push_data`, `is_op_start`, `is_jumpdest`, `is_fusion_candidate`. It exists only while a schedule is built; a cached analysis holds no per-byte data
 - Separate bitmaps for efficient O(1) lookups
 
 ### Rules Enforced

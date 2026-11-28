@@ -1,6 +1,7 @@
 const std = @import("std");
 const Address = @import("voltaire").Address;
 const validation = @import("validation.zig");
+const clock = @import("clock.zig");
 
 pub const ProviderError = error{
     JsonRpcError,
@@ -14,6 +15,9 @@ pub const ProviderError = error{
     InvalidTransactionHash,
     ValidationError,
 } || std.mem.Allocator.Error || std.fmt.ParseIntError || validation.ValidationError;
+
+/// Largest JSON-RPC response body `Provider.request` accepts.
+const max_response_bytes = 1024 * 1024;
 
 pub const Provider = struct {
     allocator: std.mem.Allocator,
@@ -41,7 +45,7 @@ pub const Provider = struct {
         return Provider{
             .allocator = allocator,
             .url = urlCopy,
-            .client = std.http.Client{ .allocator = allocator },
+            .client = std.http.Client{ .allocator = allocator, .io = clock.io() },
         };
     }
 
@@ -64,26 +68,36 @@ pub const Provider = struct {
             .id = 1,
         };
 
-        const body = try std.json.stringifyAlloc(self.allocator, payload, .{});
+        const body = try std.json.Stringify.valueAlloc(self.allocator, payload, .{});
         defer self.allocator.free(body);
 
-        var headers = std.http.Client.Request.Headers{};
-        const uri = try std.Uri.parse(self.url);
+        var response_body: std.Io.Writer.Allocating = .init(self.allocator);
+        defer response_body.deinit();
 
-        var req = try self.client.open(.POST, uri, &headers);
-        defer req.deinit();
+        const response = self.client.fetch(.{
+            .location = .{ .url = self.url },
+            .method = .POST,
+            .payload = body,
+            .headers = .{ .content_type = .{ .override = "application/json" } },
+            .extra_headers = &.{.{ .name = "Accept", .value = "application/json" }},
+            .response_writer = &response_body.writer,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                std.log.debug("JSON-RPC transport error: {t}", .{err});
+                return error.JsonRpcError;
+            },
+        };
+        if (response.status.class() != .success) return error.InvalidResponse;
+        const responseBody = response_body.written();
+        if (responseBody.len > max_response_bytes) return error.InvalidResponse;
 
-        try req.headers.append("Content-Type", "application/json");
-        try req.headers.append("Accept", "application/json");
-
-        try req.send(body);
-        try req.finish();
-        try req.wait();
-
-        const responseBody = try req.reader().readAllAlloc(self.allocator, 1024 * 1024);
-        defer self.allocator.free(responseBody);
-
-        const parsed = try std.json.parseFromSlice(JsonRpcResponse, self.allocator, responseBody, .{});
+        const parsed = std.json.parseFromSlice(JsonRpcResponse, self.allocator, responseBody, .{}) catch |err| {
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidResponse,
+            };
+        };
         defer parsed.deinit();
 
         if (parsed.value.@"error") |err| {
@@ -92,7 +106,8 @@ pub const Provider = struct {
         }
 
         if (parsed.value.result) |result| {
-            return try self.allocator.dupe(u8, result.raw);
+            // The result as JSON text, exactly as a caller would read it off the wire.
+            return try std.json.Stringify.valueAlloc(self.allocator, result, .{});
         }
 
         return error.NoResult;
@@ -148,7 +163,7 @@ pub const Provider = struct {
         var params = std.json.Array.init(self.allocator);
         defer params.deinit();
 
-        const addrHex = try std.fmt.allocPrint(self.allocator, "0x{s}", .{std.fmt.fmtSliceHexLower(&addr.bytes)});
+        const addrHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&addr.bytes});
         defer self.allocator.free(addrHex);
 
         try params.append(std.json.Value{ .string = addrHex });
@@ -170,7 +185,7 @@ pub const Provider = struct {
         var params = std.json.Array.init(self.allocator);
         defer params.deinit();
 
-        const addrHex = try std.fmt.allocPrint(self.allocator, "0x{s}", .{std.fmt.fmtSliceHexLower(&addr.bytes)});
+        const addrHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&addr.bytes});
         defer self.allocator.free(addrHex);
 
         try params.append(std.json.Value{ .string = addrHex });
@@ -254,7 +269,7 @@ pub const Provider = struct {
         var params = std.json.Array.init(self.allocator);
         defer params.deinit();
 
-        const addrHex = try std.fmt.allocPrint(self.allocator, "0x{s}", .{std.fmt.fmtSliceHexLower(&addr.bytes)});
+        const addrHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&addr.bytes});
         defer self.allocator.free(addrHex);
 
         try params.append(std.json.Value{ .string = addrHex });
@@ -294,7 +309,7 @@ pub const Provider = struct {
         var params = std.json.Array.init(self.allocator);
         defer params.deinit();
 
-        const addrHex = try std.fmt.allocPrint(self.allocator, "0x{s}", .{std.fmt.fmtSliceHexLower(&addr.bytes)});
+        const addrHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&addr.bytes});
         defer self.allocator.free(addrHex);
 
         const slotHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{slot});
@@ -326,12 +341,12 @@ pub const Provider = struct {
         defer callObj.deinit();
 
         if (from) |f| {
-            const fromHex = try std.fmt.allocPrint(self.allocator, "0x{s}", .{std.fmt.fmtSliceHexLower(&f.bytes)});
+            const fromHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&f.bytes});
             defer self.allocator.free(fromHex);
             try callObj.put("from", std.json.Value{ .string = fromHex });
         }
 
-        const toHex = try std.fmt.allocPrint(self.allocator, "0x{s}", .{std.fmt.fmtSliceHexLower(&to.bytes)});
+        const toHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&to.bytes});
         defer self.allocator.free(toHex);
         try callObj.put("to", std.json.Value{ .string = toHex });
 
@@ -354,7 +369,7 @@ pub const Provider = struct {
         }
 
         if (data.len > 0) {
-            const dataHex = try std.fmt.allocPrint(self.allocator, "0x{s}", .{std.fmt.fmtSliceHexLower(data)});
+            const dataHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{data});
             defer self.allocator.free(dataHex);
             try callObj.put("data", std.json.Value{ .string = dataHex });
         }
@@ -403,7 +418,7 @@ const JsonRpcRequest = struct {
 
 const JsonRpcResponse = struct {
     jsonrpc: []const u8,
-    result: ?std.json.RawValue = null,
+    result: ?std.json.Value = null,
     @"error": ?JsonRpcError = null,
     id: u32,
 };
@@ -442,4 +457,14 @@ test "Block deinit frees owned hash slice" {
         .allocator = allocator,
     };
     block.deinit(allocator);
+}
+
+test "Provider.request rejects an empty method and reports an unparsable URL as a JSON-RPC error" {
+    const allocator = std.testing.allocator;
+    var provider = try Provider.init(allocator, "not a url");
+    defer provider.deinit();
+
+    try std.testing.expectError(error.InvalidResponse, provider.request("", null));
+    try std.testing.expectError(error.JsonRpcError, provider.request("eth_chainId", null));
+    try std.testing.expectError(error.InvalidResponse, Provider.init(allocator, ""));
 }

@@ -1,0 +1,252 @@
+//! JIT compile-side benchmark: emitted size, compile time, peak temporary
+//! allocation and cache lookup cost. It runs on any host because it stops at
+//! machine code (`jit.assemble`) and never executes it.
+//!
+//! `zig build bench-jit -Doptimize=ReleaseFast`
+
+const std = @import("std");
+const jit = @import("jit");
+
+/// What `report` measures. A second implementation with the same
+/// declarations can be compared in the same process.
+pub const Current = struct {
+    pub const label = "jit";
+    pub const instr_size = @sizeOf(jit.analysis.Instr);
+    pub const Cache = jit.jit_cache.AssemblyCache;
+
+    /// Compiles and discards. Returns null for ineligible code.
+    pub fn emit(allocator: std.mem.Allocator, code: []const u8) !?Emitted {
+        var assembly = (try jit.assemble(allocator, code, .{})) orelse return null;
+        defer assembly.deinit(allocator);
+        return .{ .native = assembly.native_len, .table = assembly.tableLen() };
+    }
+
+    pub fn cacheInit(allocator: std.mem.Allocator, capacity: usize, hot_threshold: u32) !Cache {
+        return Cache.init(allocator, .{ .capacity = capacity, .hot_threshold = hot_threshold });
+    }
+
+    pub fn cacheHit(cache: *Cache, hash: *const [32]u8, code: []const u8) !bool {
+        return (try cache.lookup(hash, code)) != null;
+    }
+};
+
+pub const Emitted = struct { native: usize, table: usize };
+
+/// Tracks live and peak bytes of everything allocated through it.
+pub const CountingAllocator = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+    calls: usize = 0,
+
+    pub fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn grow(self: *CountingAllocator, old_len: usize, new_len: usize) void {
+        self.live = self.live - old_len + new_len;
+        self.peak = @max(self.peak, self.live);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(context));
+        const result = self.child.rawAlloc(len, alignment, ra) orelse return null;
+        self.calls += 1;
+        self.grow(0, len);
+        return result;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(context));
+        if (!self.child.rawResize(memory, alignment, new_len, ra)) return false;
+        self.grow(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(context));
+        const result = self.child.rawRemap(memory, alignment, new_len, ra) orelse return null;
+        self.grow(memory.len, new_len);
+        return result;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, ra);
+        self.live -= memory.len;
+    }
+};
+
+pub const Shape = enum { straight, static_jump, dynamic_jump };
+
+/// A program of about `size` bytes (at most `size`) made of equal units.
+/// Every unit computes `PUSH1 a PUSH1 b ADD POP`; the shapes differ in how a
+/// unit reaches the next one: by falling through, by `PUSH2 next JUMP`, or by
+/// `PUSH2 next DUP1 POP JUMP` (a jump the compiler cannot resolve).
+pub fn buildProgram(allocator: std.mem.Allocator, shape: Shape, size: usize) ![]u8 {
+    var code: std.ArrayList(u8) = .empty;
+    errdefer code.deinit(allocator);
+    const unit: usize = switch (shape) {
+        .straight => 6,
+        .static_jump => 11,
+        .dynamic_jump => 13,
+    };
+    while (code.items.len + unit + 1 <= size) {
+        const start = code.items.len;
+        if (shape != .straight) try code.append(allocator, 0x5B);
+        try code.appendSlice(allocator, &.{ 0x60, @truncate(start), 0x60, 0x02, 0x01, 0x50 });
+        if (shape == .straight) continue;
+        const next: u16 = @intCast(start + unit);
+        try code.appendSlice(allocator, &.{ 0x61, @intCast(next >> 8), @truncate(next) });
+        if (shape == .dynamic_jump) try code.appendSlice(allocator, &.{ 0x80, 0x50 });
+        try code.append(allocator, 0x56);
+    }
+    // The last unit jumps here.
+    try code.append(allocator, if (shape == .straight) 0x00 else 0x5B);
+    return code.toOwnedSlice(allocator);
+}
+
+fn now(io: std.Io) std.Io.Timestamp {
+    return std.Io.Timestamp.now(io, .awake);
+}
+
+fn since(io: std.Io, start: std.Io.Timestamp) u64 {
+    return @intCast(start.durationTo(now(io)).nanoseconds);
+}
+
+pub const CompileRow = struct {
+    native: usize,
+    table: usize,
+    peak: usize,
+    allocations: usize,
+    median_ns: u64,
+    min_ns: u64,
+};
+
+pub fn measureCompile(comptime Impl: type, io: std.Io, child: std.mem.Allocator, code: []const u8) !CompileRow {
+    var counting = CountingAllocator{ .child = child };
+    const emitted = (try Impl.emit(counting.allocator(), code)) orelse return error.Ineligible;
+    if (counting.live != 0) return error.Leak;
+
+    var samples: [41]u64 = undefined;
+    const repeats: usize = @max(1, 20_000 / code.len);
+    for (&samples) |*sample| {
+        const start = now(io);
+        for (0..repeats) |_| _ = try Impl.emit(child, code);
+        sample.* = since(io, start) / repeats;
+    }
+    std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+    return .{
+        .native = emitted.native,
+        .table = emitted.table,
+        .peak = counting.peak,
+        .allocations = counting.calls,
+        .median_ns = samples[samples.len / 2],
+        .min_ns = samples[0],
+    };
+}
+
+pub const CacheRow = struct { hit_ns: u64, miss_ns: u64 };
+
+fn keyOf(index: u64) [32]u8 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(std.mem.asBytes(&index), &hash, .{});
+    return hash;
+}
+
+/// A cache holding `entries` compiled programs: the cost of a lookup that
+/// hits one of them, and of a lookup of a new key that must evict one. Keys
+/// are derived before the clock starts.
+pub fn measureCache(comptime Impl: type, io: std.Io, allocator: std.mem.Allocator, entries: usize) !CacheRow {
+    const code = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 };
+    const lookups = 200_000;
+    const misses = 20_000;
+    const keys = try allocator.alloc([32]u8, entries + misses);
+    defer allocator.free(keys);
+    for (keys, 0..) |*hash, index| hash.* = keyOf(index);
+    const order = try allocator.alloc(u32, lookups);
+    defer allocator.free(order);
+    var prng = std.Random.DefaultPrng.init(42);
+    for (order) |*index| index.* = prng.random().uintLessThan(u32, @intCast(entries));
+
+    var cache = try Impl.cacheInit(allocator, entries, 1);
+    defer cache.deinit();
+    for (keys[0..entries]) |*hash| {
+        if (!try Impl.cacheHit(&cache, hash, &code)) return error.NotCompiled;
+    }
+    var hits: usize = 0;
+    var start = now(io);
+    for (order) |index| hits += @intFromBool(try Impl.cacheHit(&cache, &keys[index], &code));
+    const hit_total = since(io, start);
+    if (hits != lookups) return error.CacheMiss;
+
+    // New keys with a threshold never reached: find, evict, insert.
+    var cold = try Impl.cacheInit(allocator, entries, std.math.maxInt(u32));
+    defer cold.deinit();
+    for (keys[0..entries]) |*hash| _ = try Impl.cacheHit(&cold, hash, &code);
+    start = now(io);
+    for (keys[entries..]) |*hash| hits += @intFromBool(try Impl.cacheHit(&cold, hash, &code));
+    const miss_total = since(io, start);
+    if (hits != lookups) return error.UnexpectedProgram;
+    return .{ .hit_ns = hit_total / lookups, .miss_ns = miss_total / misses };
+}
+
+pub const sizes = [_]usize{ 32, 1024, 24576 };
+pub const cache_sizes = [_]usize{ 16, 64, 1024, 4096 };
+
+pub fn report(comptime Impl: type, io: std.Io, allocator: std.mem.Allocator, writer: *std.Io.Writer) !void {
+    try writer.print("[{s}] @sizeOf(Instr) = {d}\n", .{ Impl.label, Impl.instr_size });
+    try writer.print(
+        "[{s}] {s:<13} {s:>6} {s:>8} {s:>7} {s:>9} {s:>6} {s:>10} {s:>10}\n",
+        .{ Impl.label, "shape", "code", "native", "table", "peak tmp", "allocs", "median ns", "min ns" },
+    );
+    for (std.enums.values(Shape)) |shape| {
+        for (sizes) |size| {
+            const code = try buildProgram(allocator, shape, size);
+            defer allocator.free(code);
+            const row = try measureCompile(Impl, io, allocator, code);
+            try writer.print(
+                "[{s}] {s:<13} {d:>6} {d:>8} {d:>7} {d:>9} {d:>6} {d:>10} {d:>10}\n",
+                .{ Impl.label, @tagName(shape), code.len, row.native, row.table, row.peak, row.allocations, row.median_ns, row.min_ns },
+            );
+        }
+    }
+    for (cache_sizes) |entries| {
+        const row = try measureCache(Impl, io, allocator, entries);
+        try writer.print(
+            "[{s}] cache entries={d:<5} hit {d:>6} ns/lookup   miss+evict {d:>7} ns/lookup\n",
+            .{ Impl.label, entries, row.hit_ns, row.miss_ns },
+        );
+    }
+    try writer.flush();
+}
+
+pub fn main(init: std.process.Init) !void {
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+    try report(Current, init.io, std.heap.smp_allocator, &stdout.interface);
+}
+
+test "benchmark programs have the requested shape and size" {
+    const allocator = std.testing.allocator;
+    for (std.enums.values(Shape)) |shape| {
+        for (sizes) |size| {
+            const code = try buildProgram(allocator, shape, size);
+            defer allocator.free(code);
+            try std.testing.expect(code.len <= size and code.len + 14 > size);
+            var counting = CountingAllocator{ .child = allocator };
+            const emitted = (try Current.emit(counting.allocator(), code)).?;
+            try std.testing.expectEqual(@as(usize, 0), counting.live);
+            try std.testing.expect(counting.peak >= emitted.native + emitted.table);
+            // Only the dynamic shape pays for a runtime jump table.
+            const want_table: usize = if (shape == .dynamic_jump) 4 * code.len else 0;
+            try std.testing.expectEqual(want_table, emitted.table);
+        }
+    }
+}
+
+test "benchmark cache measurement runs" {
+    const io = std.testing.io;
+    const row = try measureCache(Current, io, std.testing.allocator, 16);
+    try std.testing.expect(row.hit_ns < 1_000_000_000 and row.miss_ns < 1_000_000_000);
+}

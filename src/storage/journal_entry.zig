@@ -16,7 +16,17 @@ pub fn JournalEntry(comptime config: JournalConfig) type {
         pub const WordType = config.WordType;
         pub const NonceType = config.NonceType;
 
-        snapshot_id: SnapshotIdType,
+        /// Most any field of an entry is aligned to. Words wider than this are
+        /// stored under-aligned, so an entry carries no padding between an
+        /// address and the word after it: a storage change takes 96 bytes with
+        /// the default types instead of 128.
+        pub const field_alignment = 4;
+
+        const id_alignment = @min(field_alignment, @alignOf(SnapshotIdType));
+        const word_alignment = @min(field_alignment, @alignOf(WordType));
+        const nonce_alignment = @min(field_alignment, @alignOf(NonceType));
+
+        snapshot_id: SnapshotIdType align(id_alignment),
         data: Data,
 
         /// Union of possible state changes
@@ -32,20 +42,20 @@ pub fn JournalEntry(comptime config: JournalConfig) type {
         /// Storage slot change
         pub const StorageChange = struct {
             address: Address,
-            key: WordType,
-            original_value: WordType,
+            key: WordType align(word_alignment),
+            original_value: WordType align(word_alignment),
         };
 
         /// Balance change
         pub const BalanceChange = struct {
             address: Address,
-            original_balance: WordType,
+            original_balance: WordType align(word_alignment),
         };
 
         /// Nonce change
         pub const NonceChange = struct {
             address: Address,
-            original_nonce: NonceType,
+            original_nonce: NonceType align(nonce_alignment),
         };
 
         /// Code change
@@ -63,7 +73,7 @@ pub fn JournalEntry(comptime config: JournalConfig) type {
         pub const AccountDestroyed = struct {
             address: Address,
             beneficiary: Address,
-            balance: WordType,
+            balance: WordType align(word_alignment),
         };
 
         /// Create a storage change entry
@@ -147,6 +157,19 @@ pub fn JournalEntry(comptime config: JournalConfig) type {
 
 /// Default journal entry type
 pub const DefaultJournalEntry = JournalEntry(.{});
+
+comptime {
+    const Entry = DefaultJournalEntry;
+    // 20-byte address + two 32-byte words, with no padding between them.
+    if (@sizeOf(Entry.StorageChange) != 84) @compileError("StorageChange must be 84 bytes");
+    if (@sizeOf(Entry.BalanceChange) != 52) @compileError("BalanceChange must be 52 bytes");
+    if (@sizeOf(Entry.NonceChange) != 28) @compileError("NonceChange must be 28 bytes");
+    if (@sizeOf(Entry.CodeChange) != 52) @compileError("CodeChange must be 52 bytes");
+    if (@sizeOf(Entry.AccountDestroyed) != 72) @compileError("AccountDestroyed must be 72 bytes");
+    // Largest payload (84) + tag, rounded to 4, + the 8-byte snapshot ID.
+    if (@sizeOf(Entry) != 96) @compileError("default journal entry must be 96 bytes");
+    if (@alignOf(Entry) != Entry.field_alignment) @compileError("default journal entry must be 4-byte aligned");
+}
 
 test "JournalEntry creation and field access" {
     const testing = std.testing;
@@ -601,4 +624,31 @@ test "JournalEntry - large configuration stress test" {
         },
         else => try testing.expect(false),
     }
+}
+
+test "JournalEntry - packed layout sizes and values for several configurations" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(usize, 96), @sizeOf(DefaultJournalEntry));
+    try testing.expectEqual(@as(usize, 4), @alignOf(DefaultJournalEntry));
+
+    // Narrower types pack the same way: no padding after the 20-byte address.
+    const Small = JournalEntry(.{ .SnapshotIdType = u32, .WordType = u128, .NonceType = u32 });
+    try testing.expectEqual(@as(usize, 52), @sizeOf(Small.StorageChange));
+    try testing.expectEqual(@as(usize, 36), @sizeOf(Small.BalanceChange));
+    try testing.expectEqual(@as(usize, 24), @sizeOf(Small.NonceChange));
+    try testing.expectEqual(@as(usize, 64), @sizeOf(Small));
+
+    // Under-aligned words keep every bit, in an array of entries too.
+    var entries: [3]DefaultJournalEntry = undefined;
+    const addr: Address = .{ .bytes = @as([20]u8, @splat(0x61)) };
+    const high = @as(u256, 1) << 255;
+    entries[0] = DefaultJournalEntry.storage_change(std.math.maxInt(u64), addr, high | 1, high | 2);
+    entries[1] = DefaultJournalEntry.account_destroyed(7, addr, addr, std.math.maxInt(u256));
+    entries[2] = DefaultJournalEntry.nonce_change(8, addr, std.math.maxInt(u64));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), entries[0].snapshot_id);
+    try testing.expectEqual(high | 1, entries[0].data.storage_change.key);
+    try testing.expectEqual(high | 2, entries[0].data.storage_change.original_value);
+    try testing.expectEqual(@as(u256, std.math.maxInt(u256)), entries[1].data.account_destroyed.balance);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), entries[2].data.nonce_change.original_nonce);
+    try testing.expectEqualSlices(u8, &addr.bytes, &entries[2].data.nonce_change.address.bytes);
 }

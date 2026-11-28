@@ -2,16 +2,16 @@
 
 ## Overview
 
-This file implements synthetic (fused) bitwise opcode handlers that combine PUSH operations with bitwise operations (AND, OR, XOR) for performance optimization. It provides six handlers: PUSH_AND_INLINE, PUSH_AND_POINTER, PUSH_OR_INLINE, PUSH_OR_POINTER, PUSH_XOR_INLINE, and PUSH_XOR_POINTER. These handlers fuse PUSH+operation into a single dispatch step, reducing instruction overhead.
+This file implements synthetic (fused) bitwise opcode handlers that combine PUSH operations with bitwise operations (AND, OR, XOR) for performance optimization. It provides PUSH_AND_INLINE, PUSH_OR_INLINE and PUSH_XOR_INLINE (operand fits 64 bits, one inline limb), `wide` for PUSH_AND_LIMBS2..4, PUSH_OR_LIMBS2..4 and PUSH_XOR_LIMBS2..4 (operand in 2, 3 or 4 inline limbs), AND_MASK160 (`PUSH (2^160 - 1); AND`, no metadata), and PUSH_SHL_INLINE and PUSH_SHR_INLINE (`PUSH0|PUSH1 shift; SHL|SHR`, shift stored inline). These handlers fuse PUSH+operation into a single dispatch step, reducing instruction overhead.
 
 ## Code Quality: GOOD (with issues)
 
 ### Strengths
 - **Optimization Focus**: Correctly implements fusion optimization pattern
-- **Dual Metadata Handling**: Properly handles both inline (≤8 bytes) and pointer (>8 bytes) values
+- **Inline Operand Handling**: Operands that fit 64 bits use one inline limb; wider operands use 2-4 inline limbs
 - **Handler Pattern Compliance**: All handlers call `beforeInstruction()` and `afterInstruction()`
 - **Test Coverage**: Good coverage of fusion scenarios
-- **Clear Structure**: Consistent pattern across all six handlers
+- **Clear Structure**: Consistent pattern across all handlers
 
 ### Adherence to Standards
 - **Tracer Synchronization**: ✅ All handlers call `beforeInstruction()`
@@ -27,11 +27,8 @@ This file implements synthetic (fused) bitwise opcode handlers that combine PUSH
    - **Issue**: Double-nested empty blocks around tracer assertions
    - **Locations**:
      - Lines 24-28 (PUSH_AND_INLINE)
-     - Lines 46-50 (PUSH_AND_POINTER)
      - Lines 68-72 (PUSH_OR_INLINE)
-     - Lines 90-94 (PUSH_OR_POINTER)
      - Lines 112-116 (PUSH_XOR_INLINE)
-     - Lines 134-138 (PUSH_XOR_POINTER)
    - **Example**:
      ```zig
      {
@@ -109,7 +106,7 @@ This file implements synthetic (fused) bitwise opcode handlers that combine PUSH
    - **Issue**: No comments explaining fusion optimization benefit
    - **Recommendation**: Add comments explaining:
      - Why fusion exists (reduces dispatch overhead)
-     - When inline vs pointer is used (value size threshold)
+     - When inline vs wide-limb handlers are used (value fits 64 bits or not)
      - Gas savings from fusion
 
 ## Handler Pattern Compliance: GOOD (with issues)
@@ -119,7 +116,7 @@ Pattern compliance:
 pub fn handler(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
     self.beforeInstruction(.OPCODE, cursor);  // ✅ Present
 
-    // Extract metadata (inline or pointer)
+    // Extract metadata (inline limbs)
     // Stack validation via tracer assertion
     // Operation implementation
 
@@ -130,11 +127,8 @@ pub fn handler(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn 
 
 **Specific Compliance:**
 - ✅ PUSH_AND_INLINE (line 17): beforeInstruction present
-- ✅ PUSH_AND_POINTER (line 39): beforeInstruction present
 - ✅ PUSH_OR_INLINE (line 61): beforeInstruction present
-- ✅ PUSH_OR_POINTER (line 83): beforeInstruction present
 - ✅ PUSH_XOR_INLINE (line 105): beforeInstruction present
-- ✅ PUSH_XOR_POINTER (line 127): beforeInstruction present
 
 **Issues:**
 - ⚠️ Tracer assertion pattern is non-standard (nested blocks, unusual access)
@@ -162,15 +156,13 @@ The test infrastructure has fundamental issues that call into question whether t
 
 ### Existing Tests (if they work)
 - Line 225: Basic PUSH_AND_INLINE operation
-- Line 238: PUSH_AND_POINTER with large value
 - Line 251: Basic PUSH_OR_INLINE operation
 - Line 264: Basic PUSH_XOR_INLINE operation
 - Line 277: Combined operations test
-- Line 300: Pointer variants test
 
 ### Missing Test Cases
 1. **Edge Cases**: Zero values, max values, identity operations
-2. **Boundary Values**: Inline/pointer threshold behavior
+2. **Boundary Values**: Inline/wide-limb threshold behavior
 3. **Stack Underflow**: Insufficient stack items
 4. **Mathematical Properties**: Commutative, associative, identity laws
 5. **Integration**: Real dispatch schedule interaction
@@ -190,10 +182,8 @@ The test infrastructure has fundamental issues that call into question whether t
 - **No vulnerabilities**: Operations are inherently safe
 
 ### Metadata Access
-- **Status**: NEEDS VERIFICATION
-- **Concern**: Pointer metadata access (`value_ptr.*`) assumes valid pointer
-- **Question**: Is pointer validity guaranteed by dispatch preprocessing?
-- **Recommendation**: Add assertion or documentation about pointer safety invariants
+- **Status**: GOOD
+- **Analysis**: Every operand is read from `push_inline` items that follow the handler in the schedule (`N.inlineOperand`); no schedule item holds a pointer to a value
 
 ## Performance
 
@@ -204,7 +194,7 @@ The test infrastructure has fundamental issues that call into question whether t
 
 ### Implementation Efficiency
 - ✅ Inline values embedded directly (no memory access)
-- ✅ Pointer values for large data (avoid inline bloat)
+- ✅ Wide values stored as 2-4 inline limbs (no pointer dereference)
 - ✅ Direct stack access with unsafe operations
 - ✅ Tail call optimization
 
@@ -223,7 +213,7 @@ The test infrastructure has fundamental issues that call into question whether t
 ### Handler Operations
 - ✅ No dynamic allocation
 - ✅ Stack operations are pointer-based
-- ⚠️ Pointer metadata lifetime not documented
+- ✅ Operand limbs are schedule items and share the schedule's lifetime
 
 ## Recommendations
 
@@ -278,7 +268,7 @@ The test infrastructure has fundamental issues that call into question whether t
 
 7. **Document Fusion Optimization**
    - Add file-level comments explaining fusion benefit
-   - Document when inline vs pointer is used
+   - Document when inline vs wide-limb handlers are used
    - Explain performance characteristics
 
 8. **Verify Fusion Detection**
@@ -294,7 +284,7 @@ The test infrastructure has fundamental issues that call into question whether t
    - Document decision
 
 10. **Add Metadata Safety Documentation**
-    - Document pointer validity guarantees
+    - Document that operands are inline schedule items, not pointers
     - Add assertions if needed
     - Clarify ownership model
 

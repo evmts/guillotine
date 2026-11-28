@@ -135,630 +135,414 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
-const Address = @import("voltaire").Address;
+const primitives = @import("voltaire");
+const Opcode = @import("../opcodes/opcode.zig").Opcode;
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = @import("../storage/memory_database.zig").MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
+/// Test-only bytecode builder and runner. A test appends pushes and stack opcodes, then
+/// checks the resulting stack by running the program as the callee of one call.
+const TestProgram = struct {
+    code: [8192]u8 = undefined,
+    len: usize = 0,
+
+    const gas_limit: u64 = 1_000_000;
+
+    const Outcome = struct {
+        success: bool,
+        reverted: bool,
+        /// Gas charged to the transaction, including the 21000 intrinsic gas.
+        gas_used: u64,
+        output: []u8,
+
+        fn deinit(self: *Outcome) void {
+            testing.allocator.free(self.output);
+        }
+
+        /// The `index`-th returned word; word 0 is the item that was on top of the stack.
+        fn word(self: *const Outcome, index: usize) !u256 {
+            if ((index + 1) * 32 > self.output.len) return error.WordNotReturned;
+            return std.mem.readInt(u256, self.output[index * 32 ..][0..32], .big);
+        }
+    };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    fn ops(self: *TestProgram, opcode: Opcode, count: usize) !void {
+        for (0..count) |_| try self.op(opcode);
+    }
+
+    /// PUSH`width` `value`; `value` must fit in `width` bytes.
+    fn pushN(self: *TestProgram, width: u8, value: u256) !void {
+        if (width == 0 or width > 32) return error.InvalidPushWidth;
+        if (width < 32 and (value >> @intCast(@as(u16, width) * 8)) != 0) return error.ValueTooWide;
+        try self.byte(@backingInt(Opcode.PUSH1) + width - 1);
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        for (bytes[32 - width ..]) |b| try self.byte(b);
+    }
+
+    /// PUSH32 `value`.
+    fn push(self: *TestProgram, value: u256) !void {
+        try self.pushN(32, value);
+    }
+
+    /// Pushes `count` items with PUSH2: `first`, `first + 1`, ... (the last one on top).
+    fn fill(self: *TestProgram, count: usize, first: u16) !void {
+        for (0..count) |index| try self.pushN(2, first + index);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: usize) !void {
+        for (0..count) |index| {
+            try self.pushN(2, index * 32);
+            try self.op(.MSTORE);
+        }
+        try self.pushN(2, count * 32);
+        try self.op(.PUSH0);
+        try self.op(.RETURN);
+    }
+
+    fn run(self: *const TestProgram) !Outcome {
+        const allocator = testing.allocator;
+        var db = TestEvm.Db.init(allocator);
+        defer db.deinit();
+
+        const caller: primitives.Address = .{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+        const contract: primitives.Address = .{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+        const code_hash = try db.set_code(self.code[0..self.len]);
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        var evm = try TestEvm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas_limit,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, caller);
+        defer evm.deinit();
+
+        var result = evm.call(.{ .call = .{
+            .caller = caller,
+            .to = contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas_limit,
+        } });
+        defer result.deinit(allocator);
+        return .{
+            .success = result.success,
+            .reverted = result.reverted,
+            .gas_used = gas_limit - result.gas_left,
+            .output = try allocator.dupe(u8, result.output),
+        };
+    }
+
+    /// Runs the program and expects an exceptional halt: no success, no revert, all gas used.
+    fn expectHalt(self: *const TestProgram) !void {
+        var outcome = try self.run();
+        defer outcome.deinit();
+        try testing.expect(!outcome.success);
+        try testing.expect(!outcome.reverted);
+        try testing.expectEqual(gas_limit, outcome.gas_used);
+    }
+
+    /// Runs the program and expects its top stack items to be `expected`, top first.
+    fn expectTop(self: *const TestProgram, expected: []const u256) !void {
+        var program = self.*;
+        try program.returnTop(expected.len);
+        var outcome = try program.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        try testing.expectEqual(expected.len * 32, outcome.output.len);
+        for (expected, 0..) |value, index| try testing.expectEqual(value, try outcome.word(index));
+    }
+
+    /// Expects the program to leave exactly `depth` items: `depth` POPs succeed, one more halts.
+    fn expectDepth(self: *const TestProgram, depth: usize) !void {
+        var exact = self.*;
+        try exact.ops(.POP, depth);
+        var outcome = try exact.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+
+        var under = exact;
+        try under.op(.POP);
+        try under.expectHalt();
+    }
+
+    /// Expects the program to leave a full stack: one more PUSH0 halts with a stack overflow.
+    fn expectFull(self: *const TestProgram) !void {
+        var exact = self.*;
+        var outcome = try exact.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+
+        try exact.op(.PUSH0);
+        try exact.expectHalt();
+    }
 };
 
-const TestFrame = Frame(test_config);
-
-fn createTestFrame(allocator: std.mem.Allocator) !TestFrame {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000)); // Use a dummy pointer for tests
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{}; // Empty code by default
-    return frame;
-}
-
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: *TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.Stop;
-        }
-    }.handler;
-
-    const schedule_item = dispatch_mod.ScheduleItem{
-        .opcode_handler = &mock_handler,
-        .metadata = undefined,
-    };
-    const schedule_ptr = &schedule_item;
-
-    return TestFrame.Dispatch{
-        .cursor = schedule_ptr,
-        .jump_table = null,
-    };
-}
-
 test "POP opcode - basic pop" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push value then pop it
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.pop(frame, dispatch);
-
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    var program = TestProgram{};
+    try program.push(0xAA);
+    try program.push(42);
+    try program.op(.POP);
+    try program.expectTop(&.{0xAA});
+    try program.expectDepth(1);
 }
 
 test "POP opcode - stack underflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Try to pop from empty stack
-    const dispatch = createMockDispatch();
-    const result = TestFrame.StackHandlers.pop(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
+    var program = TestProgram{};
+    try program.op(.POP);
+    try program.expectHalt();
 }
 
 test "PUSH0 opcode - push zero" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.op(.PUSH0);
+    try program.expectTop(&.{0});
+    try program.expectDepth(1);
+}
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.push0(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+test "PUSH0 opcode - costs 2 gas" {
+    var base = TestProgram{};
+    var outcome_base = try base.run();
+    defer outcome_base.deinit();
+    var program = TestProgram{};
+    try program.op(.PUSH0);
+    var outcome = try program.run();
+    defer outcome.deinit();
+    try testing.expect(outcome_base.success and outcome.success);
+    try testing.expectEqual(@as(u64, 2), outcome.gas_used - outcome_base.gas_used);
 }
 
 test "DUP1 opcode - duplicate top" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(42);
-
-    const DupHandler = TestFrame.StackHandlers.generateDupHandler(1);
-    const dispatch = createMockDispatch();
-    _ = try DupHandler(frame, dispatch);
-
-    try testing.expectEqual(@as(usize, 2), frame.stack.len());
-    try testing.expectEqual(@as(u256, 42), try frame.stack.pop());
-    try testing.expectEqual(@as(u256, 42), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.push(42);
+    try program.op(.DUP1);
+    try program.expectTop(&.{ 42, 42 });
+    try program.expectDepth(2);
 }
 
 test "DUP16 opcode - duplicate 16th item" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push 16 different values
-    for (1..17) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    const DupHandler = TestFrame.StackHandlers.generateDupHandler(16);
-    const dispatch = createMockDispatch();
-    _ = try DupHandler(frame, dispatch);
-
-    try testing.expectEqual(@as(usize, 17), frame.stack.len());
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop()); // Duplicated value from bottom
+    var program = TestProgram{};
+    try program.fill(16, 1);
+    try program.op(.DUP16);
+    try program.expectTop(&.{ 1, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 });
+    try program.expectDepth(17);
 }
 
 test "SWAP1 opcode - swap top two" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(1);
-    try frame.stack.push(2);
-
-    const SwapHandler = TestFrame.StackHandlers.generateSwapHandler(1);
-    const dispatch = createMockDispatch();
-    _ = try SwapHandler(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-    try testing.expectEqual(@as(u256, 2), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.push(1);
+    try program.push(2);
+    try program.op(.SWAP1);
+    try program.expectTop(&.{ 1, 2 });
 }
 
 test "SWAP16 opcode - swap with 16th item" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push 17 values: 1 to 17
-    for (1..18) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    const SwapHandler = TestFrame.StackHandlers.generateSwapHandler(16);
-    const dispatch = createMockDispatch();
-    _ = try SwapHandler(frame, dispatch);
-
-    // Top should now be 1, and 17th position should be 17
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-    // Pop 15 more to get to what was the 17th position
-    for (0..15) |_| {
-        _ = try frame.stack.pop();
-    }
-    try testing.expectEqual(@as(u256, 17), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.fill(17, 1);
+    try program.op(.SWAP16);
+    // The top (17) and the 17th item (1) trade places; the 15 items between keep theirs.
+    try program.expectTop(&.{ 1, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 17 });
 }
 
 test "PUSH handler - inline metadata" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test PUSH1 with inline value
-    const PushHandler = TestFrame.StackHandlers.generatePushHandler(1);
-
-    // Create dispatch with inline metadata
-    const mock_handler = struct {
-        fn handler(frame_inner: TestFrame, dispatch_inner: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame_inner;
-            _ = dispatch_inner;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    const dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    // Set inline metadata
-    dispatch.*.cursor[0].metadata = .{ .inline_value = 42 };
-
-    _ = try PushHandler(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 42), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.pushN(1, 42);
+    try program.expectTop(&.{42});
 }
 
 test "PUSH handler - pointer metadata" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test PUSH32 with pointer value
-    const PushHandler = TestFrame.StackHandlers.generatePushHandler(32);
-
-    const value: u256 = std.math.maxInt(u256);
-
-    // Create dispatch with pointer metadata
-    const mock_handler = struct {
-        fn handler(frame_inner: TestFrame, dispatch_inner: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame_inner;
-            _ = dispatch_inner;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    const dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    // Set pointer metadata
-    dispatch.*.cursor[0].metadata = .{ .pointer_value = &value };
-
-    _ = try PushHandler(frame, dispatch);
-
-    try testing.expectEqual(std.math.maxInt(u256), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.push(std.math.maxInt(u256));
+    try program.expectTop(&.{std.math.maxInt(u256)});
 }
 
-// Additional comprehensive tests
-
 test "POP opcode - multiple pops" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push multiple values
-    for (1..11) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    // Pop 5 times
-    for (0..5) |_| {
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.StackHandlers.pop(frame, dispatch);
-    }
-
-    try testing.expectEqual(@as(usize, 5), frame.stack.len());
-    try testing.expectEqual(@as(u256, 5), try frame.stack.peek());
+    var program = TestProgram{};
+    try program.fill(10, 1);
+    try program.ops(.POP, 5);
+    try program.expectTop(&.{ 5, 4, 3, 2, 1 });
+    try program.expectDepth(5);
 }
 
 test "POP opcode - pop all elements" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push and pop 100 elements
-    const count = 100;
-    for (0..count) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    for (0..count) |_| {
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.StackHandlers.pop(frame, dispatch);
-    }
-
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    var program = TestProgram{};
+    try program.fill(100, 0);
+    try program.ops(.POP, 100);
+    try program.expectDepth(0);
 }
 
 test "PUSH0 opcode - multiple push0s" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push zero 10 times
-    for (0..10) |_| {
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.StackHandlers.push0(frame, dispatch);
-    }
-
-    try testing.expectEqual(@as(usize, 10), frame.stack.len());
-
-    // Verify all are zeros
-    for (0..10) |_| {
-        try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
-    }
+    var program = TestProgram{};
+    try program.ops(.PUSH0, 10);
+    try program.expectTop(&(@as([10]u256, @splat(0))));
+    try program.expectDepth(10);
 }
 
 test "DUP opcodes - all DUP1 to DUP16" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test each DUP operation
     inline for (1..17) |dup_n| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        // Push exactly dup_n values
-        for (1..dup_n + 1) |i| {
-            try frame.stack.push(@as(u256, i * 10));
-        }
-
-        const DupHandler = TestFrame.StackHandlers.generateDupHandler(dup_n);
-        const dispatch = createMockDispatch();
-        _ = try DupHandler(frame, dispatch);
-
-        // Should have dup_n + 1 items now
-        try testing.expectEqual(@as(usize, dup_n + 1), frame.stack.len());
-
-        // Top should be the duplicated value
-        const expected = @as(u256, 10); // The bottom value that was duplicated
-        try testing.expectEqual(expected, try frame.stack.pop());
+        var program = TestProgram{};
+        // Push 10, 20, ..., dup_n * 10: the deepest item, 10, is the one DUPn copies.
+        for (1..dup_n + 1) |index| try program.pushN(2, index * 10);
+        try program.op(@fromBackingInt(@backingInt(Opcode.DUP1) + dup_n - 1));
+        var expected: [dup_n + 1]u256 = undefined;
+        expected[0] = 10;
+        for (0..dup_n) |index| expected[index + 1] = (dup_n - index) * 10;
+        try program.expectTop(&expected);
     }
 }
 
 test "SWAP opcodes - all SWAP1 to SWAP16" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test each SWAP operation
     inline for (1..17) |swap_n| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        // Push swap_n + 1 values
-        for (0..swap_n + 1) |i| {
-            try frame.stack.push(@as(u256, i));
-        }
-
-        const SwapHandler = TestFrame.StackHandlers.generateSwapHandler(swap_n);
-        const dispatch = createMockDispatch();
-        _ = try SwapHandler(frame, dispatch);
-
-        // Top should now be what was at position swap_n
-        try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
-
-        // And at position swap_n-1 should be what was on top
-        for (0..swap_n - 1) |_| {
-            _ = try frame.stack.pop();
-        }
-        try testing.expectEqual(@as(u256, swap_n), try frame.stack.pop());
+        var program = TestProgram{};
+        // Push 0, 1, ..., swap_n: SWAPn trades the top (swap_n) with the deepest item (0).
+        for (0..swap_n + 1) |index| try program.pushN(2, index);
+        try program.op(@fromBackingInt(@backingInt(Opcode.SWAP1) + swap_n - 1));
+        var expected: [swap_n + 1]u256 = undefined;
+        for (0..swap_n + 1) |index| expected[index] = swap_n - index;
+        expected[0] = 0;
+        expected[swap_n] = swap_n;
+        try program.expectTop(&expected);
     }
 }
 
 test "Stack operations - complex sequence" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push some initial values
-    try frame.stack.push(10);
-    try frame.stack.push(20);
-    try frame.stack.push(30);
-
-    // DUP2 - duplicate 20
-    const Dup2 = TestFrame.StackHandlers.generateDupHandler(2);
-    var dispatch = createMockDispatch();
-    _ = try Dup2(frame, dispatch);
-
-    // Stack: [10, 20, 30, 20]
-    try testing.expectEqual(@as(u256, 20), try frame.stack.peek());
-
-    // SWAP1 - swap top two
-    const Swap1 = TestFrame.StackHandlers.generateSwapHandler(1);
-    dispatch = createMockDispatch();
-    _ = try Swap1(frame, dispatch);
-
-    // Stack: [10, 20, 20, 30]
-    try testing.expectEqual(@as(u256, 30), try frame.stack.peek());
-
-    // POP
-    dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.pop(frame, dispatch);
-
-    // Stack: [10, 20, 20]
-    try testing.expectEqual(@as(usize, 3), frame.stack.len());
-
-    // PUSH0
-    dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.push0(frame, dispatch);
-
-    // Stack: [10, 20, 20, 0]
-    try testing.expectEqual(@as(u256, 0), try frame.stack.peek());
+    var program = TestProgram{};
+    try program.push(10);
+    try program.push(20);
+    try program.push(30);
+    try program.op(.DUP2); // [20, 30, 20, 10] top first
+    try program.op(.SWAP1); // [30, 20, 20, 10]
+    try program.op(.POP); // [20, 20, 10]
+    try program.op(.PUSH0); // [0, 20, 20, 10]
+    try program.expectTop(&.{ 0, 20, 20, 10 });
+    try program.expectDepth(4);
 }
 
 test "PUSH handlers - all sizes inline" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test PUSH1 through PUSH8 (inline values)
     inline for (1..9) |push_n| {
-        const PushHandler = TestFrame.StackHandlers.generatePushHandler(push_n);
-
-        const value = @as(u256, (1 << (push_n * 8)) - 1); // Max value for n bytes
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        dispatch.*.cursor[0].metadata = .{ .inline_value = value };
-
-        _ = try PushHandler(frame, dispatch);
-
-        try testing.expectEqual(value, try frame.stack.pop());
+        var program = TestProgram{};
+        const value: u256 = (@as(u256, 1) << (push_n * 8)) - 1; // Max value for n bytes
+        try program.pushN(push_n, value);
+        try program.expectTop(&.{value});
     }
 }
 
 test "PUSH handlers - all sizes pointer" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test PUSH9 through PUSH32 (pointer values)
     inline for (9..33) |push_n| {
-        const PushHandler = TestFrame.StackHandlers.generatePushHandler(push_n);
+        var program = TestProgram{};
+        // push_n * 0x0102...10, keeping only the push_n bytes the immediate can hold.
+        const wide = @as(u256, push_n) * 0x0102030405060708090A0B0C0D0E0F10;
+        const mask: u256 = if (push_n == 32) std.math.maxInt(u256) else (@as(u256, 1) << (push_n * 8)) - 1;
+        const value = wide & mask;
+        try program.pushN(push_n, value);
+        try program.expectTop(&.{value});
+    }
+}
 
-        const value = @as(u256, push_n * 0x0102030405060708090A0B0C0D0E0F10);
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        dispatch.*.cursor[0].metadata = .{ .pointer_value = &value };
-
-        _ = try PushHandler(frame, dispatch);
-
-        try testing.expectEqual(value, try frame.stack.pop());
+test "PUSH handlers - every width pushes its full immediate" {
+    inline for (1..33) |push_n| {
+        var program = TestProgram{};
+        // Immediate bytes 0x81, 0x82, ...: a set top bit in every byte catches truncation.
+        var value: u256 = 0;
+        for (0..push_n) |index| value = (value << 8) | (0x81 + index);
+        try program.pushN(push_n, value);
+        try program.push(0xFEED);
+        try program.op(.POP);
+        try program.expectTop(&.{value});
     }
 }
 
 test "Stack operations - maximum depth" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill stack to maximum (1024)
-    const max_stack = 1024;
-    for (0..max_stack) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    // Stack should be full
-    try testing.expectEqual(@as(usize, max_stack), frame.stack.len());
-
-    // Pop one to make room
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.pop(frame, dispatch);
-
-    // Now push should succeed
-    _ = try TestFrame.StackHandlers.push0(frame, dispatch);
-    try testing.expectEqual(@as(usize, max_stack), frame.stack.len());
+    var program = TestProgram{};
+    try program.fill(1024, 0);
+    try program.op(.POP);
+    try program.op(.PUSH0);
+    try program.expectFull();
+    try program.expectDepth(1024);
 }
 
 test "DUP and SWAP - pattern verification" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Create a recognizable pattern
-    for (1..9) |i| {
-        try frame.stack.push(@as(u256, i * 11)); // 11, 22, 33, 44, 55, 66, 77, 88
-    }
-
-    // DUP4 - should duplicate 55
-    const Dup4 = TestFrame.StackHandlers.generateDupHandler(4);
-    var dispatch = createMockDispatch();
-    _ = try Dup4(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 55), try frame.stack.peek());
-
-    // SWAP3 - swap top (55) with 4th item (66)
-    const Swap3 = TestFrame.StackHandlers.generateSwapHandler(3);
-    dispatch = createMockDispatch();
-    _ = try Swap3(frame, dispatch);
-
-    // Now top is 66, and 4th position is 55
-    try testing.expectEqual(@as(u256, 66), try frame.stack.pop());
-    try testing.expectEqual(@as(u256, 77), try frame.stack.pop());
-    try testing.expectEqual(@as(u256, 66), try frame.stack.pop());
-    try testing.expectEqual(@as(u256, 55), try frame.stack.pop());
+    var program = TestProgram{};
+    for (1..9) |index| try program.pushN(1, index * 11); // 11, 22, ..., 88 (88 on top)
+    try program.op(.DUP4); // copies 55: [55, 88, 77, 66, 55, 44, 33, 22, 11]
+    try program.op(.SWAP3); // top <-> 4th: [66, 88, 77, 55, 55, 44, 33, 22, 11]
+    try program.expectTop(&.{ 66, 88, 77, 55, 55, 44, 33, 22, 11 });
 }
 
 test "Stack operations - preservation test" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push unique values
-    const test_values = [_]u256{
-        0xDEADBEEF,
-        0xCAFEBABE,
-        0x12345678,
-        0x9ABCDEF0,
-        0xFEEDFACE,
-    };
-
-    for (test_values) |val| {
-        try frame.stack.push(val);
-    }
-
-    // DUP5 - duplicate bottom value
-    const Dup5 = TestFrame.StackHandlers.generateDupHandler(5);
-    const dispatch = createMockDispatch();
-    _ = try Dup5(frame, dispatch);
-
-    try testing.expectEqual(test_values[0], try frame.stack.peek());
-
-    // Verify all values are still there in correct order
-    try testing.expectEqual(test_values[0], try frame.stack.pop()); // Duplicated
-    try testing.expectEqual(test_values[4], try frame.stack.pop());
-    try testing.expectEqual(test_values[3], try frame.stack.pop());
-    try testing.expectEqual(test_values[2], try frame.stack.pop());
-    try testing.expectEqual(test_values[1], try frame.stack.pop());
-    try testing.expectEqual(test_values[0], try frame.stack.pop()); // Original
+    const values = [_]u256{ 0xDEADBEEF, 0xCAFEBABE, 0x12345678, 0x9ABCDEF0, 0xFEEDFACE };
+    var program = TestProgram{};
+    for (values) |value| try program.push(value);
+    try program.op(.DUP5);
+    try program.expectTop(&.{ values[0], values[4], values[3], values[2], values[1], values[0] });
+    try program.expectDepth(6);
 }
 
 test "SWAP operations - circular swaps" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push 4 distinct values
-    try frame.stack.push(100);
-    try frame.stack.push(200);
-    try frame.stack.push(300);
-    try frame.stack.push(400);
-
-    // SWAP3 twice should restore original order
-    const Swap3 = TestFrame.StackHandlers.generateSwapHandler(3);
-    var dispatch = createMockDispatch();
-    _ = try Swap3(frame, dispatch);
-
-    dispatch = createMockDispatch();
-    _ = try Swap3(frame, dispatch);
-
-    // Should be back to original order
-    try testing.expectEqual(@as(u256, 400), try frame.stack.pop());
-    try testing.expectEqual(@as(u256, 300), try frame.stack.pop());
-    try testing.expectEqual(@as(u256, 200), try frame.stack.pop());
-    try testing.expectEqual(@as(u256, 100), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.push(100);
+    try program.push(200);
+    try program.push(300);
+    try program.push(400);
+    try program.op(.SWAP3);
+    try program.op(.SWAP3);
+    try program.expectTop(&.{ 400, 300, 200, 100 });
 }
 
 test "PUSH0 opcode - edge case" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill stack almost to maximum
-    for (0..1023) |i| {
-        try frame.stack.push(@as(u256, i + 1));
-    }
-
-    // PUSH0 should succeed
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.push0(frame, dispatch);
-
-    try testing.expectEqual(@as(usize, 1024), frame.stack.len());
-    try testing.expectEqual(@as(u256, 0), try frame.stack.peek());
+    var program = TestProgram{};
+    try program.fill(1023, 1);
+    try program.op(.PUSH0);
+    try program.expectFull();
+    // SWAP1 POP drops the item under the top so the result can be returned.
+    try program.op(.SWAP1);
+    try program.op(.POP);
+    try program.expectTop(&.{ 0, 1022 });
 }
 
 test "DUP operations - boundary conditions" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test DUP with exactly required elements
-    for (1..17) |i| {
-        try frame.stack.push(@as(u256, i * 100));
-    }
-
-    // DUP16 with exactly 16 elements
-    const Dup16 = TestFrame.StackHandlers.generateDupHandler(16);
-    const dispatch = createMockDispatch();
-    _ = try Dup16(frame, dispatch);
-
-    // Should have duplicated the bottom element
-    try testing.expectEqual(@as(u256, 100), try frame.stack.peek());
-    try testing.expectEqual(@as(usize, 17), frame.stack.len());
+    var program = TestProgram{};
+    for (1..17) |index| try program.pushN(2, index * 100);
+    try program.op(.DUP16);
+    try program.expectTop(&.{ 100, 1600 });
+    try program.expectDepth(17);
 }
 
 test "SWAP operations - identity swaps" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push values
-    const values = [_]u256{ 10, 20, 30, 40, 50 };
-    for (values) |val| {
-        try frame.stack.push(val);
-    }
-
-    // SWAP1 twice should restore original
-    const Swap1 = TestFrame.StackHandlers.generateSwapHandler(1);
-    const dispatch = createMockDispatch();
-    _ = try Swap1(frame, dispatch);
-    _ = try Swap1(frame, dispatch);
-
-    // Verify original order
-    var i: usize = values.len;
-    while (i > 0) : (i -= 1) {
-        try testing.expectEqual(values[i - 1], try frame.stack.pop());
-    }
+    var program = TestProgram{};
+    for ([_]u256{ 10, 20, 30, 40, 50 }) |value| try program.push(value);
+    try program.op(.SWAP1);
+    try program.op(.SWAP1);
+    try program.expectTop(&.{ 50, 40, 30, 20, 10 });
+    try program.expectDepth(5);
 }
 
 test "PUSH handlers - edge values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test PUSH with various edge values
-    const test_cases = [_]struct { push_n: u8, value: u256 }{
+    const cases = [_]struct { push_n: u8, value: u256 }{
         .{ .push_n = 1, .value = 0 },
         .{ .push_n = 1, .value = 0xFF },
         .{ .push_n = 2, .value = 0xFFFF },
@@ -767,586 +551,278 @@ test "PUSH handlers - edge values" {
         .{ .push_n = 16, .value = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF },
         .{ .push_n = 32, .value = std.math.maxInt(u256) },
     };
-
-    inline for (test_cases) |tc| {
-        const PushHandler = TestFrame.StackHandlers.generatePushHandler(tc.push_n);
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        if (tc.push_n <= 8) {
-            dispatch.*.cursor[0].metadata = .{ .inline_value = tc.value };
-        } else {
-            dispatch.*.cursor[0].metadata = .{ .pointer_value = &tc.value };
-        }
-
-        _ = try PushHandler(frame, dispatch);
-
-        try testing.expectEqual(tc.value, try frame.stack.pop());
-    }
+    var program = TestProgram{};
+    for (cases) |case| try program.pushN(case.push_n, case.value);
+    var expected: [cases.len]u256 = undefined;
+    for (cases, 0..) |case, index| expected[cases.len - 1 - index] = case.value;
+    try program.expectTop(&expected);
 }
 
 test "Stack operations - stress test with alternating operations" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Stress test: alternating PUSH0, DUP1, SWAP1, POP operations
-    const operations = 100;
-
-    for (0..operations) |i| {
-        const dispatch = createMockDispatch();
-        switch (i % 4) {
+    // Cycles PUSH1 i, DUP1, SWAP1, POP for 100 steps; DUP1, SWAP1 and POP run only when
+    // the stack holds enough items. A model of the same steps gives the expected stack.
+    var program = TestProgram{};
+    var model: [128]u256 = undefined;
+    var depth: usize = 0;
+    for (0..100) |step| {
+        switch (step % 4) {
             0 => {
-                // PUSH0
-                _ = try TestFrame.StackHandlers.push0(frame, dispatch);
+                try program.pushN(1, step);
+                model[depth] = step;
+                depth += 1;
             },
-            1 => {
-                // DUP1 (if stack has items)
-                if (frame.stack.len() > 0) {
-                    const Dup1 = TestFrame.StackHandlers.generateDupHandler(1);
-                    _ = try Dup1(frame, dispatch);
-                }
+            1 => if (depth > 0) {
+                try program.op(.DUP1);
+                model[depth] = model[depth - 1];
+                depth += 1;
             },
-            2 => {
-                // SWAP1 (if stack has at least 2 items)
-                if (frame.stack.len() >= 2) {
-                    const Swap1 = TestFrame.StackHandlers.generateSwapHandler(1);
-                    _ = try Swap1(frame, dispatch);
-                }
+            2 => if (depth >= 2) {
+                try program.op(.SWAP1);
+                std.mem.swap(u256, &model[depth - 1], &model[depth - 2]);
             },
-            3 => {
-                // POP (if stack has items)
-                if (frame.stack.len() > 0) {
-                    _ = try TestFrame.StackHandlers.pop(frame, dispatch);
-                }
+            else => if (depth > 0) {
+                try program.op(.POP);
+                depth -= 1;
             },
-            else => unreachable,
         }
     }
-
-    // Stack should have some items (not empty, not overflow)
-    try testing.expect(frame.stack.len() > 0);
-    try testing.expect(frame.stack.len() <= 1024);
+    try testing.expectEqual(@as(usize, 25), depth);
+    var expected: [25]u256 = undefined;
+    for (0..depth) |index| expected[index] = model[depth - 1 - index];
+    try program.expectTop(&expected);
+    try program.expectDepth(25);
 }
 
 test "DUP operations - maximum stack utilization" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill stack to 1023 (leave room for 1 more)
-    for (0..1023) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    // DUP1 should succeed (bringing stack to maximum of 1024)
-    const Dup1 = TestFrame.StackHandlers.generateDupHandler(1);
-    const dispatch = createMockDispatch();
-    _ = try Dup1(frame, dispatch);
-
-    try testing.expectEqual(@as(usize, 1024), frame.stack.len());
-    try testing.expectEqual(@as(u256, 1022), try frame.stack.peek()); // Duplicated top value
+    var program = TestProgram{};
+    try program.fill(1023, 0);
+    try program.op(.DUP1);
+    try program.expectFull();
+    try program.op(.SWAP1);
+    try program.op(.POP);
+    try program.expectTop(&.{ 1022, 1021 });
 }
 
 test "SWAP operations - adjacent element preservation" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Create a distinctive pattern to verify adjacent elements aren't corrupted
-    const pattern = [_]u256{ 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888 };
-
-    for (pattern) |val| {
-        try frame.stack.push(val);
+    var program = TestProgram{};
+    for ([_]u256{ 0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888 }) |value| {
+        try program.push(value);
     }
-
-    // SWAP4 - swap positions 0 and 4
-    const Swap4 = TestFrame.StackHandlers.generateSwapHandler(4);
-    const dispatch = createMockDispatch();
-    _ = try Swap4(frame, dispatch);
-
-    // Verify the swap happened correctly and adjacent elements preserved
-    try testing.expectEqual(@as(u256, 0x4444), try frame.stack.pop()); // Was at position 4
-    try testing.expectEqual(@as(u256, 0x7777), try frame.stack.pop()); // Position 1 unchanged
-    try testing.expectEqual(@as(u256, 0x6666), try frame.stack.pop()); // Position 2 unchanged
-    try testing.expectEqual(@as(u256, 0x5555), try frame.stack.pop()); // Position 3 unchanged
-    try testing.expectEqual(@as(u256, 0x8888), try frame.stack.pop()); // Was at position 0
-    try testing.expectEqual(@as(u256, 0x3333), try frame.stack.pop()); // Position 5 unchanged
-    try testing.expectEqual(@as(u256, 0x2222), try frame.stack.pop()); // Position 6 unchanged
-    try testing.expectEqual(@as(u256, 0x1111), try frame.stack.pop()); // Position 7 unchanged
+    try program.op(.SWAP4);
+    try program.expectTop(&.{ 0x4444, 0x7777, 0x6666, 0x5555, 0x8888, 0x3333, 0x2222, 0x1111 });
 }
 
 test "PUSH handlers - inline vs pointer threshold" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test the exact threshold where inline becomes pointer (PUSH8 vs PUSH9)
-
-    // PUSH8 should use inline
-    const Push8 = TestFrame.StackHandlers.generatePushHandler(8);
-    const value8: u256 = 0xFFFFFFFFFFFFFFFF;
-
-    var cursor8: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler8 = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-    cursor8[0] = .{ .opcode_handler = &mock_handler8 };
-    cursor8[1] = .{ .opcode_handler = &mock_handler8 };
-
-    const dispatch8 = TestFrame.Dispatch{ .cursor = &cursor8, .bytecode_length = 0 };
-    dispatch8.*.cursor[0].metadata = .{ .inline_value = value8 };
-    _ = try Push8(frame, dispatch8);
-    try testing.expectEqual(value8, try frame.stack.pop());
-
-    // PUSH9 should use pointer
-    const Push9 = TestFrame.StackHandlers.generatePushHandler(9);
-    const value9: u256 = 0xFFFFFFFFFFFFFFFFFF;
-
-    var cursor9: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler9 = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-    cursor9[0] = .{ .opcode_handler = &mock_handler9 };
-    cursor9[1] = .{ .opcode_handler = &mock_handler9 };
-
-    const dispatch9 = TestFrame.Dispatch{ .cursor = &cursor9, .bytecode_length = 0 };
-    dispatch9.*.cursor[0].metadata = .{ .pointer_value = &value9 };
-    _ = try Push9(frame, dispatch9);
-    try testing.expectEqual(value9, try frame.stack.pop());
+    var program = TestProgram{};
+    try program.pushN(8, 0xFFFFFFFFFFFFFFFF);
+    try program.pushN(9, 0xFFFFFFFFFFFFFFFFFF);
+    try program.expectTop(&.{ 0xFFFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF });
 }
+
 // ====== STACK OVERFLOW/UNDERFLOW VALIDATION TESTS ======
 
 test "PUSH0 - stack overflow at boundary (1023 -> 1024)" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill stack to exactly 1023 items
-    for (0..1023) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    // PUSH0 should succeed - bringing to exactly 1024
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.push0(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-    try testing.expectEqual(@as(u256, 0), try frame.stack.peek());
+    var program = TestProgram{};
+    try program.fill(1023, 0);
+    try program.op(.PUSH0);
+    try program.expectFull();
+    try program.expectDepth(1024);
 }
 
 test "PUSH0 - stack overflow at maximum (1024 items)" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill stack to maximum (1024 items)
-    for (0..1024) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    // Stack is full - PUSH0 should fail
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // Attempting PUSH0 on full stack should cause assertion failure
-    // In production, the tracer.assert would catch this
+    var program = TestProgram{};
+    try program.ops(.PUSH0, 1024);
+    try program.op(.PUSH0);
+    try program.expectHalt();
 }
 
 test "PUSH1 - stack overflow at boundary" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.fill(1023, 0);
+    try program.pushN(1, 42);
+    try program.expectFull();
 
-    // Fill to 1023
-    for (0..1023) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
+    var over = program;
+    try over.pushN(1, 42);
+    try over.expectHalt();
 
-    // Create PUSH1 handler
-    const Push1 = TestFrame.StackHandlers.generatePushHandler(1);
-
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler = struct {
-        fn handler(f: *TestFrame, d: [*]const dispatch_mod.ScheduleItem) TestFrame.Error!noreturn {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-    cursor[0].metadata = .{ .inline_value = 42 };
-
-    _ = try Push1(&frame, &cursor);
-
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-    try testing.expectEqual(@as(u256, 42), try frame.stack.peek());
+    try program.op(.SWAP1);
+    try program.op(.POP);
+    try program.expectTop(&.{42});
 }
 
 test "PUSH2-PUSH32 - boundary tests for all sizes" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test each PUSH size at boundary
     inline for (2..33) |push_n| {
-        // Clear stack
-        while (frame.stack.size() > 0) {
-            _ = try frame.stack.pop();
-        }
+        const wide = @as(u256, push_n) * 0x1111111111111111;
+        const mask: u256 = if (push_n == 32) std.math.maxInt(u256) else (@as(u256, 1) << (push_n * 8)) - 1;
+        const value = wide & mask;
 
-        // Fill to 1023
-        for (0..1023) |i| {
-            try frame.stack.push(@as(u256, i));
-        }
+        var program = TestProgram{};
+        try program.ops(.PUSH0, 1023);
+        try program.pushN(push_n, value);
+        var over = program;
+        try over.pushN(push_n, value);
+        try over.expectHalt();
 
-        const PushHandler = TestFrame.StackHandlers.generatePushHandler(push_n);
-        const test_value: u256 = push_n * 0x1111111111111111;
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: *TestFrame, d: [*]const dispatch_mod.ScheduleItem) TestFrame.Error!noreturn {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        if (push_n <= 8) {
-            cursor[0].metadata = .{ .inline_value = test_value };
-        } else {
-            cursor[0].metadata = .{ .pointer_value = &test_value };
-        }
-
-        _ = try PushHandler(&frame, &cursor);
-
-        try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-        try testing.expectEqual(test_value, try frame.stack.peek());
+        try program.op(.SWAP1);
+        try program.op(.POP);
+        try program.expectTop(&.{value});
     }
 }
 
 test "DUP1 - stack overflow at boundary (1023 -> 1024)" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill stack to exactly 1023 items
-    for (0..1023) |i| {
-        try frame.stack.push(@as(u256, i + 1));
-    }
-
-    // DUP1 should succeed - duplicate top element
-    const Dup1 = TestFrame.StackHandlers.generateDupHandler(1);
-    const dispatch = createMockDispatch();
-    _ = try Dup1(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-    try testing.expectEqual(@as(u256, 1023), try frame.stack.peek());
+    var program = TestProgram{};
+    try program.fill(1023, 1);
+    try program.op(.DUP1);
+    try program.expectFull();
+    try program.op(.SWAP1);
+    try program.op(.POP);
+    try program.expectTop(&.{ 1023, 1022 });
 }
 
 test "DUP2-DUP16 - stack overflow at boundary for all" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test each DUP size at boundary
     inline for (2..17) |dup_n| {
-        // Clear stack
-        while (frame.stack.size() > 0) {
-            _ = try frame.stack.pop();
-        }
+        const dup: Opcode = @fromBackingInt(@backingInt(Opcode.DUP1) + dup_n - 1);
+        var program = TestProgram{};
+        // Items 1..1023 with 1023 on top: the dup_n-th item from the top is 1024 - dup_n.
+        try program.fill(1023, 1);
+        try program.op(dup);
+        var over = program;
+        try over.op(dup);
+        try over.expectHalt();
 
-        // Fill to 1023
-        for (0..1023) |i| {
-            try frame.stack.push(@as(u256, i + 1));
-        }
-
-        const DupHandler = TestFrame.StackHandlers.generateDupHandler(dup_n);
-        const dispatch = createMockDispatch();
-        _ = try DupHandler(&frame, dispatch.cursor);
-
-        try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-        // The duplicated value should be from position dup_n
-        // In a stack of 1023, with top = 1023, the dup_n-th from top is at (1023 - dup_n + 1)
-        const expected_value = @as(u256, 1023 - dup_n + 1);
-        try testing.expectEqual(expected_value, try frame.stack.peek());
+        try program.op(.SWAP1);
+        try program.op(.POP);
+        try program.expectTop(&.{1024 - dup_n});
     }
 }
 
 test "DUP operations - underflow validation" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test DUP underflow for each size
     inline for (1..17) |dup_n| {
-        // Clear stack
-        while (frame.stack.size() > 0) {
-            _ = try frame.stack.pop();
-        }
+        var program = TestProgram{};
+        try program.fill(dup_n - 1, 1);
+        try program.op(@fromBackingInt(@backingInt(Opcode.DUP1) + dup_n - 1));
+        try program.expectHalt();
+    }
+}
 
-        // Push exactly dup_n - 1 items (not enough for DUPn)
-        for (0..dup_n - 1) |i| {
-            try frame.stack.push(@as(u256, i + 1));
-        }
-
-        const DupHandler = TestFrame.StackHandlers.generateDupHandler(dup_n);
-        const dispatch = createMockDispatch();
-
-        // Should fail with StackUnderflow
-        const result = DupHandler(&frame, dispatch.cursor);
-        try testing.expectError(TestFrame.Error.StackUnderflow, result);
+test "SWAP operations - underflow validation" {
+    inline for (1..17) |swap_n| {
+        var program = TestProgram{};
+        try program.fill(swap_n, 1);
+        try program.op(@fromBackingInt(@backingInt(Opcode.SWAP1) + swap_n - 1));
+        try program.expectHalt();
     }
 }
 
 test "POP - underflow on empty stack" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Stack is empty
-    try testing.expectEqual(@as(usize, 0), frame.stack.size());
-
-    // POP on empty stack should fail
-    // Note: In the handler, pop_unsafe has tracer.assert which catches this
-    const dispatch = createMockDispatch();
-    const result = TestFrame.StackHandlers.pop(&frame, dispatch.cursor);
-
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
+    var program = TestProgram{};
+    try program.op(.PUSH0);
+    try program.op(.POP);
+    try program.expectDepth(0);
+    try program.op(.POP);
+    try program.expectHalt();
 }
 
 test "POP - multiple pops until underflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push exactly 5 items
-    for (1..6) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    // Pop all 5 successfully
-    for (0..5) |_| {
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.StackHandlers.pop(&frame, dispatch.cursor);
-    }
-
-    try testing.expectEqual(@as(usize, 0), frame.stack.size());
-
-    // 6th pop should fail
-    const dispatch = createMockDispatch();
-    const result = TestFrame.StackHandlers.pop(&frame, dispatch.cursor);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
+    var program = TestProgram{};
+    try program.fill(5, 1);
+    try program.ops(.POP, 5);
+    try program.expectDepth(0);
+    try program.op(.POP);
+    try program.expectHalt();
 }
 
 test "Stack operations - maximum capacity stress test" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill to maximum
-    for (0..1024) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // Pop one
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.pop(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(usize, 1023), frame.stack.size());
-
-    // PUSH0 should succeed
-    _ = try TestFrame.StackHandlers.push0(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // Pop again
-    _ = try TestFrame.StackHandlers.pop(&frame, dispatch.cursor);
-
-    // DUP1 should succeed
-    const Dup1 = TestFrame.StackHandlers.generateDupHandler(1);
-    _ = try Dup1(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
+    var program = TestProgram{};
+    try program.fill(1024, 0);
+    try program.op(.POP);
+    try program.op(.PUSH0);
+    try program.expectFull();
+    try program.op(.POP);
+    try program.op(.DUP1);
+    try program.expectFull();
+    try program.op(.SWAP1);
+    try program.op(.POP);
+    try program.expectTop(&.{ 1022, 1021 });
 }
 
 test "PUSH operations - all sizes at exact boundary" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test PUSH0
-    for (0..1023) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.StackHandlers.push0(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // Test PUSH1 (inline)
-    _ = try frame.stack.pop();
-    const Push1 = TestFrame.StackHandlers.generatePushHandler(1);
-    var cursor1: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock1 = struct {
-        fn h(f: *TestFrame, d: [*]const dispatch_mod.ScheduleItem) TestFrame.Error!noreturn {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.h;
-    cursor1[0] = .{ .opcode_handler = &mock1 };
-    cursor1[1] = .{ .opcode_handler = &mock1 };
-    cursor1[0].metadata = .{ .inline_value = 1 };
-    _ = try Push1(&frame, &cursor1);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // Test PUSH16 (pointer)
-    _ = try frame.stack.pop();
-    const Push16 = TestFrame.StackHandlers.generatePushHandler(16);
-    const val16: u256 = 0xFFFFFFFFFFFFFFFF;
-    var cursor16: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor16[0] = .{ .opcode_handler = &mock1 };
-    cursor16[1] = .{ .opcode_handler = &mock1 };
-    cursor16[0].metadata = .{ .pointer_value = &val16 };
-    _ = try Push16(&frame, &cursor16);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // Test PUSH32 (pointer)
-    _ = try frame.stack.pop();
-    const Push32 = TestFrame.StackHandlers.generatePushHandler(32);
-    const val32: u256 = std.math.maxInt(u256);
-    var cursor32: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor32[0] = .{ .opcode_handler = &mock1 };
-    cursor32[1] = .{ .opcode_handler = &mock1 };
-    cursor32[0].metadata = .{ .pointer_value = &val32 };
-    _ = try Push32(&frame, &cursor32);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-    try testing.expectEqual(std.math.maxInt(u256), try frame.stack.peek());
+    var program = TestProgram{};
+    try program.ops(.PUSH0, 1023);
+    try program.op(.PUSH0);
+    try program.expectFull();
+    try program.op(.POP);
+    try program.pushN(1, 1);
+    try program.expectFull();
+    try program.op(.POP);
+    try program.pushN(16, 0xFFFFFFFFFFFFFFFF);
+    try program.expectFull();
+    try program.op(.POP);
+    try program.push(std.math.maxInt(u256));
+    try program.expectFull();
+    try program.op(.SWAP1);
+    try program.op(.POP);
+    try program.expectTop(&.{std.math.maxInt(u256)});
 }
 
 test "DUP16 - exact underflow boundary" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var short = TestProgram{};
+    try short.fill(15, 1);
+    try short.op(.DUP16);
+    try short.expectHalt();
 
-    // Push exactly 15 items (DUP16 needs 16)
-    for (0..15) |i| {
-        try frame.stack.push(@as(u256, i + 1));
-    }
-
-    const Dup16 = TestFrame.StackHandlers.generateDupHandler(16);
-    const dispatch = createMockDispatch();
-
-    // Should fail - not enough items
-    const result = Dup16(&frame, dispatch.cursor);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
-
-    // Add one more item - now DUP16 should work
-    try frame.stack.push(100);
-
-    _ = try Dup16(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 17), frame.stack.size());
-    try testing.expectEqual(@as(u256, 1), try frame.stack.peek()); // Bottom element duplicated
+    var program = TestProgram{};
+    try program.fill(15, 1);
+    try program.pushN(1, 100);
+    try program.op(.DUP16);
+    try program.expectTop(&.{ 1, 100 });
+    try program.expectDepth(17);
 }
 
 test "Stack operations - alternating overflow boundary" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill to 1022
-    for (0..1022) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    const dispatch = createMockDispatch();
-
-    // PUSH0 -> 1023
-    _ = try TestFrame.StackHandlers.push0(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1023), frame.stack.size());
-
-    // DUP1 -> 1024 (boundary)
-    const Dup1 = TestFrame.StackHandlers.generateDupHandler(1);
-    _ = try Dup1(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // POP -> 1023
-    _ = try TestFrame.StackHandlers.pop(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1023), frame.stack.size());
-
-    // PUSH0 -> 1024 (boundary)
-    _ = try TestFrame.StackHandlers.push0(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
+    var program = TestProgram{};
+    try program.fill(1022, 0);
+    try program.op(.PUSH0);
+    try program.expectDepth(1023);
+    try program.op(.DUP1);
+    try program.expectFull();
+    try program.op(.POP);
+    try program.expectDepth(1023);
+    try program.op(.PUSH0);
+    try program.expectFull();
 }
 
 test "SWAP operations - do not affect stack size" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill to maximum
-    for (0..1024) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    const Swap1 = TestFrame.StackHandlers.generateSwapHandler(1);
-    const dispatch = createMockDispatch();
-
-    // SWAP operations should never overflow because they don't change size
-    _ = try Swap1(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // Test SWAP16
-    const Swap16 = TestFrame.StackHandlers.generateSwapHandler(16);
-    _ = try Swap16(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
+    var program = TestProgram{};
+    try program.fill(1024, 0);
+    try program.op(.SWAP1);
+    try program.expectFull();
+    try program.op(.SWAP16);
+    try program.expectFull();
+    // Items 0..1023 with 1023 on top. SWAP1 then SWAP16 leave 1007 on top and 1022 in the
+    // 17th slot; SWAP1 POP then drops 1023, so the 1022 moves up to the 16th slot.
+    try program.op(.SWAP1);
+    try program.op(.POP);
+    try program.expectTop(&.{
+        1007, 1021, 1020, 1019, 1018, 1017, 1016, 1015,
+        1014, 1013, 1012, 1011, 1010, 1009, 1008, 1022,
+    });
 }
 
 test "Stack validation - comprehensive boundary verification" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-
-    // Start empty - verify all underflow cases
-    try testing.expectEqual(@as(usize, 0), frame.stack.size());
-
-    // Build to exactly 1024
-    for (0..1024) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    // Cannot push more
-    const stack_full = frame.stack.size() >= 1024;
-    try testing.expect(stack_full);
-
-    // Remove all
-    for (0..1024) |_| {
-        _ = try TestFrame.StackHandlers.pop(&frame, dispatch.cursor);
-    }
-    try testing.expectEqual(@as(usize, 0), frame.stack.size());
-
-    // Build back to 1023 and test each operation
-    for (0..1023) |i| {
-        try frame.stack.push(@as(u256, i + 1));
-    }
-
-    // Each should succeed at 1023 -> 1024 boundary
-    _ = try TestFrame.StackHandlers.push0(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
-
-    _ = try TestFrame.StackHandlers.pop(&frame, dispatch.cursor);
-    const Dup1 = TestFrame.StackHandlers.generateDupHandler(1);
-    _ = try Dup1(&frame, dispatch.cursor);
-    try testing.expectEqual(@as(usize, 1024), frame.stack.size());
+    var program = TestProgram{};
+    try program.ops(.PUSH0, 1024);
+    try program.expectFull();
+    try program.ops(.POP, 1024);
+    try program.expectDepth(0);
+    try program.fill(1023, 1);
+    try program.op(.PUSH0);
+    try program.expectFull();
+    try program.op(.POP);
+    try program.op(.DUP1);
+    try program.expectFull();
+    try program.op(.SWAP1);
+    try program.op(.POP);
+    try program.expectTop(&.{ 1023, 1022 });
 }

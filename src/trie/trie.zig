@@ -299,7 +299,7 @@ fn hash_value_bytes(value: *const HashValue) []const u8 {
 }
 
 /// Encodes a path for either leaf or extension nodes
-fn encode_path(allocator: Allocator, nibbles: []const u8, is_leaf: bool) ![]u8 {
+pub fn encode_path(allocator: Allocator, nibbles: []const u8, is_leaf: bool) ![]u8 {
     // Handle empty nibbles case
     if (nibbles.len == 0) {
         const hex_arr = try allocator.alloc(u8, 1);

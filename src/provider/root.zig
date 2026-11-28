@@ -130,3 +130,20 @@ test "provider root exposes Provider, transport, and rate limiter" {
     try std.testing.expect(@sizeOf(Provider) > 0);
     try std.testing.expect(@sizeOf(RateLimiter) > 0);
 }
+
+test {
+    _ = @import("clock.zig");
+    _ = @import("config.zig");
+    _ = @import("connection_pool.zig");
+    _ = @import("connection_pool_integration_test.zig");
+    _ = @import("connection_pool_leak_test.zig");
+    _ = @import("example_mainnet.zig");
+    _ = @import("provider.zig");
+    _ = @import("rate_limiter.zig");
+    _ = @import("simple_provider.zig");
+    _ = @import("test_provider.zig");
+    _ = @import("transport/http_simple.zig");
+    _ = @import("transport/json_rpc.zig");
+    _ = @import("validation.zig");
+    _ = @import("validation_tests.zig");
+}

@@ -45,12 +45,24 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         pub const Stats = @import("bytecode_stats.zig").BytecodeStats;
         pub const PcType = cfg.PcType();
 
+        /// What validation found at one code position. Four flags in the low bits
+        /// of one byte: a `[]PackedBits` takes one byte per code byte, not four bits,
+        /// so every lookup is one load with no shift.
+        ///
+        /// Two entries per byte would halve the bitmap, but the bitmap lives only
+        /// while a schedule is built (at most `max_initcode_size` bytes, freed by
+        /// `Analysis.init` before an analysis is cached), so it never counts against
+        /// the dispatch cache's byte budget.
         const PackedBits = packed struct(u4) {
             is_push_data: bool,
             is_op_start: bool,
             is_jumpdest: bool,
             is_fusion_candidate: bool,
         };
+
+        comptime {
+            if (@sizeOf(PackedBits) != 1) @compileError("PackedBits must take one byte per code position");
+        }
 
         // Basic block information for gas calculation
         pub const BasicBlock = struct {
@@ -99,13 +111,31 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                     // Advance PC properly for fusion opcodes
                     switch (fusion_data) {
                         // 2-opcode fusions: PUSH + op
-                        .push_add_fusion, .push_mul_fusion, .push_sub_fusion, .push_div_fusion, .push_and_fusion, .push_or_fusion, .push_xor_fusion, .push_jump_fusion, .push_jumpi_fusion, .push_mload_fusion, .push_mstore_fusion, .push_mstore8_fusion => {
+                        // (PUSH0 has no immediate bytes: `opcode - 0x5F` is then 0.)
+                        .push_add_fusion,
+                        .push_mul_fusion,
+                        .push_sub_fusion,
+                        .push_div_fusion,
+                        .push_and_fusion,
+                        .push_or_fusion,
+                        .push_xor_fusion,
+                        .push_shl_fusion,
+                        .push_shr_fusion,
+                        .push_jump_fusion,
+                        .push_jumpi_fusion,
+                        .push_mload_fusion,
+                        .push_mstore_fusion,
+                        .push_mstore8_fusion,
+                        => {
                             const push_size = opcode - 0x5F;
                             iterator.pc += 1 + push_size + 1;
                         },
                         // Three-opcode fusion patterns
                         .iszero_jumpi => |ij| {
                             iterator.pc += ij.original_length;
+                        },
+                        .compare_jumpi => |cj| {
+                            iterator.pc += cj.original_length;
                         },
                         .push_add_dup1 => |pad| {
                             iterator.pc += pad.original_length;
@@ -299,6 +329,10 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             push_and_fusion: struct { value: u256 },
             push_or_fusion: struct { value: u256 },
             push_xor_fusion: struct { value: u256 },
+            /// PUSH0/PUSH1 shift; SHL. `value` is the shift amount, at most 255.
+            push_shl_fusion: struct { value: u256 },
+            /// PUSH0/PUSH1 shift; SHR. `value` is the shift amount, at most 255.
+            push_shr_fusion: struct { value: u256 },
             push_jump_fusion: struct { value: u256 },
             push_jumpi_fusion: struct { value: u256 },
             push_mload_fusion: struct { value: u256 },
@@ -306,6 +340,8 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             push_mstore8_fusion: struct { value: u256 },
             // Three-opcode fusion patterns
             iszero_jumpi: struct { target: u256, original_length: u8 },
+            /// EQ, LT or GT (`compare` is its opcode byte); PUSH target; JUMPI.
+            compare_jumpi: struct { compare: u8, target: u256, original_length: u8 },
             push_add_dup1: struct { value: u256, original_length: u8 },
             stop: void,
             invalid: void,
@@ -316,7 +352,8 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         // Runtime bytecode (excludes trailing metadata)
         runtime_code: []const u8,
         allocator: std.mem.Allocator,
-        // Packed bitmap (4 bits per byte position) for efficient storage
+        /// One `PackedBits` (one byte, four flags) per byte of `runtime_code`; one
+        /// entry for empty code.
         packed_bitmap: []PackedBits,
         /// Number of instructions the validation pass found. The schedule builder
         /// sizes its item list from it.
@@ -391,67 +428,110 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             };
         }
 
+        /// PUSH0 takes part in fusions only on forks that define it (Shanghai and
+        /// later). Before that 0x5F is an invalid opcode and must reach the invalid
+        /// handler unfused.
+        pub const push0_fusable = fork_gas.isOpcodeDefined(cfg.hardfork, 0x5F);
+
+        /// SHL and SHR take part in fusions only on forks that define them
+        /// (Constantinople and later, EIP-145).
+        pub const shift_fusable = fork_gas.isOpcodeDefined(cfg.hardfork, 0x1B) and
+            fork_gas.isOpcodeDefined(cfg.hardfork, 0x1C);
+
+        /// Number of immediate bytes of `opcode` when it is a PUSH a fusion may
+        /// contain: 1 to 32 for PUSH1-PUSH32, 0 for PUSH0 where the fork defines it.
+        /// Null for every other byte.
+        pub fn fusablePushSize(opcode: u8) ?u8 {
+            if (opcode >= 0x60 and opcode <= 0x7F) return opcode - 0x5F;
+            if (comptime push0_fusable) {
+                if (opcode == 0x5F) return 0;
+            }
+            return null;
+        }
+
+        /// True for the comparison opcodes that fuse with a following `PUSH target; JUMPI`.
+        pub fn isBranchCompare(opcode: u8) bool {
+            return switch (opcode) {
+                0x10, 0x11, 0x14 => true, // LT, GT, EQ
+                else => false,
+            };
+        }
+
+        /// True when `opcode` after a PUSH of `push_size` immediate bytes forms a
+        /// two-opcode fusion. The validation pass marks candidates with it and
+        /// `getFusionData` decodes exactly the same set.
+        pub fn fusesAfterPush(push_size: u8, opcode: u8) bool {
+            return switch (opcode) {
+                0x01, 0x02, 0x03, 0x04 => true, // ADD, MUL, SUB, DIV
+                0x16, 0x17, 0x18 => true, // AND, OR, XOR
+                0x51, 0x52, 0x53 => true, // MLOAD, MSTORE, MSTORE8
+                0x56, 0x57 => true, // JUMP, JUMPI
+                // A one-byte immediate keeps the shift below 256, so the fused
+                // handler never needs the `shift >= 256` case.
+                0x1B, 0x1C => shift_fusable and push_size <= 1, // SHL, SHR
+                else => false,
+            };
+        }
+
+        /// The `PUSH target; JUMPI` that directly follows the one-byte instruction at
+        /// `pc`: the pushed target and the PC after the JUMPI. Null when the code
+        /// does not continue that way.
+        fn staticJumpiAfter(self: *const Self, pc: usize) ?struct { target: u256, end_pc: usize } {
+            const code = self.runtime_code;
+            const push_pc = pc + 1;
+            if (push_pc >= code.len) return null;
+            const push_size = fusablePushSize(code[push_pc]) orelse return null;
+            const jumpi_pc = push_pc + 1 + @as(usize, push_size);
+            if (jumpi_pc >= code.len or code[jumpi_pc] != 0x57) return null;
+            return .{ .target = self.pushValuePadded(push_pc, push_size), .end_pc = jumpi_pc + 1 };
+        }
+
         // Three-opcode fusion pattern detection
 
         fn checkIszeroJumpiPattern(self: *const Self, pc: PcType) ?OpcodeData {
-            if (pc + 2 >= self.len()) return null;
-
-            // Check for ISZERO
             if (self.get_unsafe(pc) != 0x15) return null;
+            const jumpi = self.staticJumpiAfter(pc) orelse return null;
+            return OpcodeData{ .iszero_jumpi = .{
+                .target = jumpi.target,
+                .original_length = @intCast(jumpi.end_pc - pc),
+            } };
+        }
 
-            // Check for PUSH after ISZERO
-            const push_pc = pc + 1;
-            const push_op = self.get_unsafe(push_pc);
-            if (push_op < 0x60 or push_op > 0x7F) {
-                return null;
-            }
-
-            const push_size = push_op - 0x5F;
-            const jumpi_pc = push_pc + 1 + push_size;
-
-            // Check for JUMPI
-            if (jumpi_pc >= self.len() or self.get_unsafe(jumpi_pc) != 0x57) {
-                return null;
-            }
-
-            // Extract target
-            var target: u256 = 0;
-            target = self.pushValuePadded(push_pc, push_size);
-
-            return OpcodeData{ .iszero_jumpi = .{ .target = target, .original_length = @intCast(jumpi_pc + 1 - pc) } };
+        fn checkCompareJumpiPattern(self: *const Self, pc: PcType) ?OpcodeData {
+            const compare = self.get_unsafe(pc);
+            if (!isBranchCompare(compare)) return null;
+            const jumpi = self.staticJumpiAfter(pc) orelse return null;
+            return OpcodeData{ .compare_jumpi = .{
+                .compare = compare,
+                .target = jumpi.target,
+                .original_length = @intCast(jumpi.end_pc - pc),
+            } };
         }
 
         fn checkPushAddDup1Pattern(self: *const Self, pc: PcType) ?OpcodeData {
-            if (pc + 3 >= self.len()) return null;
-
-            // Check for PUSH + ADD + DUP1
-            const push_op = self.get_unsafe(pc);
-            if (push_op < 0x5F or push_op > 0x7F) return null; // PUSH0-PUSH32
-
-            const push_size = if (push_op == 0x5F) 0 else push_op - 0x5F;
-            const add_pc = pc + 1 + push_size;
-
-            if (add_pc + 2 > self.len()) return null;
-            if (self.get_unsafe(add_pc) != 0x01) return null; // ADD
-            if (self.get_unsafe(add_pc + 1) != 0x80) return null; // DUP1
-
-            // Extract push value
-            var value: u256 = 0;
-            if (push_op != 0x5F) { // Not PUSH0
-                value = self.pushValuePadded(pc, push_size);
-            }
-
-            return OpcodeData{ .push_add_dup1 = .{ .value = value, .original_length = @intCast(1 + push_size + 2) } };
+            const code = self.runtime_code;
+            const push_size = fusablePushSize(code[pc]) orelse return null;
+            const add_pc = @as(usize, pc) + 1 + push_size;
+            if (add_pc + 2 > code.len) return null;
+            if (code[add_pc] != 0x01) return null; // ADD
+            if (code[add_pc + 1] != 0x80) return null; // DUP1
+            return OpcodeData{ .push_add_dup1 = .{
+                .value = self.pushValuePadded(pc, push_size),
+                .original_length = @intCast(1 + @as(usize, push_size) + 2),
+            } };
         }
 
         /// Every opcode a fused instruction can contain: the first opcode of a
-        /// fusion candidate (ISZERO or PUSH1-PUSH32, see the validation pass) and
-        /// the opcodes `getFusionData` accepts after it.
+        /// fusion candidate (ISZERO, EQ, LT, GT or a PUSH, see the validation pass)
+        /// and the opcodes `getFusionData` accepts after it. PUSH0, SHL and SHR are
+        /// listed only on forks that define them, which is also the only place
+        /// `fusablePushSize` and `fusesAfterPush` accept them.
         pub const fusion_constituents = blk: {
-            var opcodes: [32 + 14]u8 = undefined;
-            for (0..32) |index| opcodes[index] = 0x60 + index;
-            const others = [14]u8{
+            const always = [_]u8{
                 0x15, // ISZERO
+                0x10, // LT
+                0x11, // GT
+                0x14, // EQ
                 0x01, // ADD
                 0x02, // MUL
                 0x03, // SUB
@@ -466,17 +546,23 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 0x57, // JUMPI
                 0x80, // DUP1
             };
-            for (others, 0..) |opcode, index| opcodes[32 + index] = opcode;
-            break :blk opcodes;
+            const push0 = if (push0_fusable) [_]u8{0x5F} else [_]u8{};
+            const shifts = if (shift_fusable) [_]u8{ 0x1B, 0x1C } else [_]u8{};
+            var pushes: [32]u8 = undefined;
+            for (0..32) |index| pushes[index] = 0x60 + index;
+            break :blk pushes ++ always ++ push0 ++ shifts;
         };
 
         comptime {
             // The iterator emits a fusion without checking its opcodes against the
             // fork again. That is sound only while every constituent is defined on
-            // every fork this type can be configured for.
+            // the fork this type is configured for.
             for (fusion_constituents) |opcode| {
                 if (!fork_gas.isOpcodeDefined(cfg.hardfork, opcode)) {
-                    @compileError(std.fmt.comptimePrint("fusion constituent 0x{x:0>2} is undefined on the configured fork", .{opcode}));
+                    @compileError(std.fmt.comptimePrint(
+                        "fusion constituent 0x{x:0>2} is undefined on the configured fork",
+                        .{opcode},
+                    ));
                 }
             }
         }
@@ -489,49 +575,42 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             }
 
             // Three-opcode patterns take priority over the two-opcode PUSH + op fusions.
-            if (self.checkIszeroJumpiPattern(pc)) |fusion| {
-                return fusion;
-            }
-
-            if (self.checkPushAddDup1Pattern(pc)) |fusion| {
-                return fusion;
-            }
+            if (self.checkIszeroJumpiPattern(pc)) |fusion| return fusion;
+            if (self.checkCompareJumpiPattern(pc)) |fusion| return fusion;
+            if (self.checkPushAddDup1Pattern(pc)) |fusion| return fusion;
 
             const first_op = self.get_unsafe(pc);
+            const push_size = fusablePushSize(first_op) orelse {
+                return OpcodeData{ .regular = .{ .opcode = first_op } };
+            };
+            const value = self.pushValuePadded(pc, push_size);
 
-            // Check for 2-opcode fusions (PUSH + op)
-            if (first_op >= 0x60 and first_op <= 0x7F) { // PUSH opcode
-                const push_size = first_op - 0x5F;
-                var value: u256 = 0;
-                value = self.pushValuePadded(pc, push_size);
-
-                // The second opcode comes AFTER the push data
-                const second_op_pc = pc + 1 + push_size;
-                const second_op = if (second_op_pc < self.len()) self.get_unsafe(second_op_pc) else 0x00;
-
-                // Return appropriate fusion type based on second opcode
+            // The second opcode comes AFTER the push data
+            const second_op_pc = @as(usize, pc) + 1 + push_size;
+            const second_op: u8 = if (second_op_pc < self.runtime_code.len) self.runtime_code[second_op_pc] else 0x00;
+            if (fusesAfterPush(push_size, second_op)) {
                 switch (second_op) {
                     0x01 => return OpcodeData{ .push_add_fusion = .{ .value = value } },
-                    0x02 => return OpcodeData{ .push_mul_fusion = .{ .value = value } }, // MUL
-                    0x03 => return OpcodeData{ .push_sub_fusion = .{ .value = value } }, // SUB
-                    0x04 => return OpcodeData{ .push_div_fusion = .{ .value = value } }, // DIV
-                    0x16 => return OpcodeData{ .push_and_fusion = .{ .value = value } }, // AND
-                    0x17 => return OpcodeData{ .push_or_fusion = .{ .value = value } }, // OR
-                    0x18 => return OpcodeData{ .push_xor_fusion = .{ .value = value } }, // XOR
-                    0x51 => return OpcodeData{ .push_mload_fusion = .{ .value = value } }, // MLOAD
+                    0x02 => return OpcodeData{ .push_mul_fusion = .{ .value = value } },
+                    0x03 => return OpcodeData{ .push_sub_fusion = .{ .value = value } },
+                    0x04 => return OpcodeData{ .push_div_fusion = .{ .value = value } },
+                    0x16 => return OpcodeData{ .push_and_fusion = .{ .value = value } },
+                    0x17 => return OpcodeData{ .push_or_fusion = .{ .value = value } },
+                    0x18 => return OpcodeData{ .push_xor_fusion = .{ .value = value } },
+                    0x1B => return OpcodeData{ .push_shl_fusion = .{ .value = value } },
+                    0x1C => return OpcodeData{ .push_shr_fusion = .{ .value = value } },
+                    0x51 => return OpcodeData{ .push_mload_fusion = .{ .value = value } },
                     0x52 => return OpcodeData{ .push_mstore_fusion = .{ .value = value } },
-                    0x53 => return OpcodeData{ .push_mstore8_fusion = .{ .value = value } }, // MSTORE8
-                    0x56 => return OpcodeData{ .push_jump_fusion = .{ .value = value } }, // JUMP
-                    0x57 => return OpcodeData{ .push_jumpi_fusion = .{ .value = value } }, // JUMPI
-                    else => {
-                        // No fusion detected, return regular PUSH
-                        return OpcodeData{ .push = .{ .value = value, .size = push_size } };
-                    },
+                    0x53 => return OpcodeData{ .push_mstore8_fusion = .{ .value = value } },
+                    0x56 => return OpcodeData{ .push_jump_fusion = .{ .value = value } },
+                    0x57 => return OpcodeData{ .push_jumpi_fusion = .{ .value = value } },
+                    else => {},
                 }
             }
 
-            // No fusion pattern detected, return regular opcode
-            return OpcodeData{ .regular = .{ .opcode = first_op } };
+            // No fusion: an ordinary PUSH. PUSH0 carries no immediate and is a regular opcode.
+            if (push_size == 0) return OpcodeData{ .regular = .{ .opcode = first_op } };
+            return OpcodeData{ .push = .{ .value = value, .size = push_size } };
         }
 
         /// Get the length of the bytecode
@@ -714,7 +793,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 return;
             }
 
-            // NEW: Allocate packed bitmap (4 bits per byte, so N packed bits)
+            // One `PackedBits` entry, which is one byte, per code byte: N bytes.
             self.packed_bitmap = self.allocator.alloc(PackedBits, N) catch return error.OutOfMemory;
             cleanup_state.packed_bitmap_allocated = true;
             // Initialize all packed bits to false
@@ -774,41 +853,11 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
 
                 // Check for fusion candidates if enabled
                 if (comptime fusions_enabled) {
-                    // Check for ISZERO+PUSH+JUMPI pattern
-                    if (op == @backingInt(Opcode.ISZERO)) {
-                        const push_pc = i + 1;
-                        if (push_pc < validate_up_to) {
-                            const push_op = self.runtime_code[push_pc];
-                            if (push_op >= @backingInt(Opcode.PUSH1) and push_op <= @backingInt(Opcode.PUSH32)) {
-                                const push_size: PcType = push_op - (@backingInt(Opcode.PUSH1) - 1);
-                                const jumpi_pc = push_pc + 1 + push_size;
-                                if (jumpi_pc < validate_up_to and self.runtime_code[jumpi_pc] == @backingInt(Opcode.JUMPI)) {
-                                    // Mark ISZERO as fusion candidate for ISZERO+PUSH+JUMPI pattern
-                                    self.packed_bitmap[i].is_fusion_candidate = true;
-                                    if (tracer) |t| {
-                                        t.debug("Marked ISZERO at PC {} as fusion candidate for ISZERO+PUSH+JUMPI pattern", .{i});
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Check if this is a PUSH that could be part of a fusion
-                    if (op >= @backingInt(Opcode.PUSH1) and op <= @backingInt(Opcode.PUSH32)) {
-                        const push_size: PcType = op - (@backingInt(Opcode.PUSH1) - 1);
-                        const next_op_idx = i + 1 + push_size;
-
-                        // Ensure we can read the next opcode
-                        if (next_op_idx < validate_up_to) {
-                            const next_op = self.runtime_code[next_op_idx];
-                            // Check for fusable patterns
-                            const is_fusable = switch (next_op) {
-                                @backingInt(Opcode.ADD), @backingInt(Opcode.MUL), @backingInt(Opcode.SUB), @backingInt(Opcode.DIV), @backingInt(Opcode.AND), @backingInt(Opcode.OR), @backingInt(Opcode.XOR), @backingInt(Opcode.JUMP), @backingInt(Opcode.JUMPI), @backingInt(Opcode.MLOAD), @backingInt(Opcode.MSTORE), @backingInt(Opcode.MSTORE8) => true,
-                                else => false,
-                            };
-
-                            if (is_fusable) {
-                                self.packed_bitmap[i].is_fusion_candidate = true;
+                    if (self.startsFusion(i, validate_up_to)) {
+                        self.packed_bitmap[i].is_fusion_candidate = true;
+                        if (op == @backingInt(Opcode.ISZERO)) {
+                            if (tracer) |t| {
+                                t.debug("Marked ISZERO at PC {} as ISZERO+PUSH+JUMPI fusion candidate", .{i});
                             }
                         }
                     }
@@ -898,6 +947,25 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             if (tracer) |t| {
                 t.onBytecodeAnalysisComplete(validate_up_to, opcode_count, jumpdest_count);
             }
+        }
+
+        /// True when the instruction at `pc` starts a fusion that lies entirely inside
+        /// the first `limit` bytes of the code: ISZERO, EQ, LT or GT followed by
+        /// `PUSH target; JUMPI`, or a PUSH followed by an opcode `fusesAfterPush`
+        /// accepts. PUSH0, SHL and SHR qualify only on forks that define them.
+        fn startsFusion(self: *const Self, pc: usize, limit: usize) bool {
+            const code = self.runtime_code;
+            const op = code[pc];
+            if (op == 0x15 or isBranchCompare(op)) {
+                const push_pc = pc + 1;
+                if (push_pc >= limit) return false;
+                const push_size = fusablePushSize(code[push_pc]) orelse return false;
+                const jumpi_pc = push_pc + 1 + @as(usize, push_size);
+                return jumpi_pc < limit and code[jumpi_pc] == 0x57;
+            }
+            const push_size = fusablePushSize(op) orelse return false;
+            const next_pc = pc + 1 + @as(usize, push_size);
+            return next_pc < limit and fusesAfterPush(push_size, code[next_pc]);
         }
 
         /// Pretty print bytecode with human-readable formatting, colors, and metadata
@@ -1396,6 +1464,21 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                         .push_div_fusion => try output.print(allocator, " {s}⚡ PUSH+DIV{s}", .{ Colors.bright_green, Colors.reset }),
                         .push_add_dup1 => try output.print(allocator, " {s}⚡ PUSH+ADD+DUP1{s}", .{ Colors.bright_green, Colors.reset }),
                         .iszero_jumpi => try output.print(allocator, " {s}⚡ ISZERO+JUMPI{s}", .{ Colors.bright_green, Colors.reset }),
+                        .compare_jumpi => try output.print(
+                            allocator,
+                            " {s}⚡ COMPARE+JUMPI{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_shl_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+SHL{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
+                        .push_shr_fusion => try output.print(
+                            allocator,
+                            " {s}⚡ PUSH+SHR{s}",
+                            .{ Colors.bright_green, Colors.reset },
+                        ),
                         else => {},
                     }
                 }
@@ -1482,7 +1565,7 @@ test "pretty_print: should format bytecode with colors and metadata" {
     defer allocator.free(formatted);
 
     // Expected output should contain:
-    // - PC addresses (0x00, 0x02, etc.)
+    // - The PC column
     // - Opcode names (PUSH1, ADD, JUMPDEST, STOP)
     // - Push values (0x42, 0x24)
     // - Gas costs
@@ -1490,10 +1573,9 @@ test "pretty_print: should format bytecode with colors and metadata" {
     // - ANSI colors
 
     const expected_parts = [_][]const u8{
-        "0x00", // PC address
+        "| PC ", // Column header; PCs are printed in decimal
         "PUSH1", // Opcode name
         "0x42", // Push value
-        "0x02", // Next PC
         "0x24", // Second push value
         "ADD", // Add opcode
         "JUMPDEST", // Jump destination
@@ -1790,6 +1872,8 @@ test "Iterator functionality - basic iteration" {
     defer bytecode.deinit();
 
     var iter = bytecode.createIterator();
+    // Report the original instructions: with fusion on, PUSH1 + ADD is one item.
+    iter.enable_fusion = false;
 
     // First instruction: PUSH1
     var opcode_data = try iter.next();
@@ -1945,17 +2029,28 @@ test "Bitmap utility functions - countBitsInRange" {
 
     const count3 = countBitsInRange(&bitmap, 0, 24);
     try testing.expectEqual(@as(usize, 12), count3); // All three bytes have 12 bits total
+
+    // Ranges are half-open; an empty or reversed range, or one past the bitmap, counts nothing.
+    try testing.expectEqual(@as(usize, 2), countBitsInRange(&bitmap, 0, 4));
+    try testing.expectEqual(@as(usize, 0), countBitsInRange(&bitmap, 5, 5));
+    try testing.expectEqual(@as(usize, 0), countBitsInRange(&bitmap, 20, 4));
+    try testing.expectEqual(@as(usize, 0), countBitsInRange(&bitmap, 24, 4000));
+    try testing.expectEqual(@as(usize, 4), countBitsInRange(&bitmap, 16, 4000));
 }
 
 test "Bitmap utility functions - findNextSetBit" {
     // Test finding next set bit in bitmap
-    const bitmap = [_]u8{ 0b00000000, 0b00010000, 0b00000001 };
+    // Bit n of the bitmap is bit (n % 8), counted from the least significant, of byte n / 8.
+    const bitmap = [_]u8{ 0b00000000, 0b00010000, 0b10000000 };
 
     const next_bit1 = findNextSetBit(&bitmap, 0);
-    try testing.expectEqual(@as(?usize, 12), next_bit1); // Bit 12 (4th bit of second byte)
+    try testing.expectEqual(@as(?usize, 12), next_bit1); // Bit 4 of the second byte
 
     const next_bit2 = findNextSetBit(&bitmap, 13);
-    try testing.expectEqual(@as(?usize, 23), next_bit2); // Bit 23 (7th bit of third byte)
+    try testing.expectEqual(@as(?usize, 23), next_bit2); // Bit 7 of the third byte
+
+    // A start past the end of the bitmap finds nothing.
+    try testing.expectEqual(@as(?usize, null), findNextSetBit(&bitmap, 1000));
 
     const next_bit3 = findNextSetBit(&bitmap, 24);
     try testing.expectEqual(@as(?usize, null), next_bit3); // No more set bits
@@ -1991,14 +2086,17 @@ test "Memory management - proper cleanup" {
 
 /// Count set bits in a bitmap range
 pub fn countBitsInRange(bitmap: []const u8, start: usize, end: usize) usize {
+    if (start >= end) return 0;
     var count: usize = 0;
     const start_byte = start / 8;
-    const end_byte = (end + 7) / 8;
+    const end_byte = end / 8 + @intFromBool(end % 8 != 0);
+    const last_byte = @min(end_byte, bitmap.len);
+    if (start_byte >= last_byte) return 0;
 
-    for (start_byte..@min(end_byte, bitmap.len)) |i| {
+    for (start_byte..last_byte) |i| {
         const byte = bitmap[i];
         const start_bit = if (i == start_byte) start % 8 else 0;
-        const end_bit = if (i == end_byte - 1) end % 8 else 8;
+        const end_bit = if (i == end_byte - 1 and end % 8 != 0) end % 8 else 8;
 
         for (start_bit..end_bit) |bit| {
             if ((byte >> @intCast(bit)) & 1 == 1) {
@@ -2013,6 +2111,7 @@ pub fn countBitsInRange(bitmap: []const u8, start: usize, end: usize) usize {
 pub fn findNextSetBit(bitmap: []const u8, start: usize) ?usize {
     const start_byte = start / 8;
     const start_bit = start % 8;
+    if (start_byte >= bitmap.len) return null;
 
     for (start_byte..bitmap.len) |i| {
         const byte = bitmap[i];

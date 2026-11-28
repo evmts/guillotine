@@ -83,16 +83,18 @@ pub fn Stack(config: StackConfig) type {
             _ = tracer;
             const align64: std.mem.Alignment = .@"64";
             const memory = allocator.alignedAlloc(WordType, align64, buffer_len) catch return Error.AllocationError;
-            errdefer allocator.free(memory);
+            return initBorrowed(memory[0..buffer_len]);
+        }
+
+        /// An empty stack on `memory`, which the caller owns and keeps alive for as
+        /// long as the stack is used. `deinit` must not be called on it.
+        pub fn initBorrowed(memory: *align(64) [buffer_len]WordType) Self {
             // Buffers can be recycled, so give the sentinel a defined value: an empty
             // stack's spill slot is read when a frame enters the handler chain.
             memory[stack_capacity] = 0;
-
-            const base_ptr: [*]align(64) WordType = memory.ptr;
-
             return Self{
-                .buf_ptr = base_ptr,
-                .stack_ptr = base_ptr + stack_capacity,
+                .buf_ptr = memory,
+                .stack_ptr = @as([*]WordType, memory) + stack_capacity,
             };
         }
 

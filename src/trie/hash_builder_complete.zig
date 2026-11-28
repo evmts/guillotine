@@ -19,6 +19,9 @@ pub const TrieIterator = struct {
         node: TrieNode,
         path: []u8, // Nibbles traversed so far
         branch_index: u8, // For branch nodes, which child we're on
+        /// For branch nodes: the branch's own value has been returned. Tracked apart
+        /// from `branch_index` so that child 0 is still visited afterwards.
+        value_returned: bool = false,
     };
 
     allocator: Allocator,
@@ -124,7 +127,7 @@ pub const TrieIterator = struct {
                 },
                 .Branch => |branch| {
                     // Check if we should return the branch's own value first
-                    if (current.branch_index == 0 and branch.value != null) {
+                    if (!current.value_returned and branch.value != null) {
                         // Return branch value
                         const key = try trie.nibbles_to_key(self.allocator, current.path);
                         const value = switch (branch.value.?) {
@@ -132,8 +135,7 @@ pub const TrieIterator = struct {
                             .Hash => return TrieError.InvalidNode,
                         };
 
-                        // Move to first child
-                        current.branch_index = 1;
+                        current.value_returned = true;
                         return .{ .key = key, .value = value };
                     }
 

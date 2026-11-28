@@ -124,6 +124,13 @@ test "W3-1: a divergence from the sidecar is recorded in failed_checks and never
 
     // The process is alive, the call's own result is intact, and the mismatch is on record.
     try std.testing.expect(result.success);
+    // `disable_gas_checks` is honored in Debug builds only. Every other build mode
+    // charges gas in Frame as well, so the two interpreters agree and nothing is recorded.
+    if (!Diverging.Frame.gas_checks_disabled) {
+        try std.testing.expectEqual(@as(u64, 0), vm.tracer.failed_checks);
+        try std.testing.expectEqual(evm.tracer.FailureKind.none, vm.tracer.last_failure.kind);
+        return;
+    }
     try std.testing.expect(vm.tracer.failed_checks >= 2);
     try std.testing.expectEqual(evm.tracer.FailureKind.gas_divergence, vm.tracer.last_failure.kind);
     try std.testing.expect(std.mem.indexOf(u8, vm.tracer.last_failure.message(), "Gas divergence") != null);
@@ -288,7 +295,9 @@ test "W3-13: gas agrees at JUMP and JUMPI boundaries and a mismatch there is a f
         defer result.deinit(allocator);
         try std.testing.expect(result.success);
 
-        if (VmType == Charged) {
+        // `disable_gas_checks` is honored in Debug builds only; elsewhere the
+        // uncharged variant charges gas too and agrees with the sidecar.
+        if (!VmType.Frame.gas_checks_disabled) {
             try std.testing.expectEqual(@as(u64, 0), vm.tracer.failed_checks);
         } else {
             // JUMP boundary, JUMPI boundary and frame exit each count once.

@@ -29,33 +29,52 @@ The Frame is designed with clear separation of concerns:
 ## Key Data Structures
 
 ### Frame Structure
-The Frame is a compile-time parameterized type that adapts to configuration:
+`Frame(config, EvmType)` adapts to its configuration. Zig lays out its fields by
+decreasing alignment, keeping declaration order among equal alignments. With the
+default configuration (64-bit target, `u256` word, ReleaseFast) that gives:
 
-```zig
-pub fn Frame(comptime config: FrameConfig) type {
-    return struct {
-        // CACHE LINE 1 (0-63 bytes) - ULTRA HOT PATH
-        stack: Stack,                    // 16B - Stack operations
-        gas_remaining: GasType,          // 8B - Gas tracking (i32/i64)
-        memory: Memory,                  // 16B - Memory operations
-        dispatch: Dispatch,              // 16B - Dispatch cursor and metadata
-        database: config.DatabaseType,  // 8B - Storage access
-        
-        // CACHE LINE 2 (64-127 bytes) - WARM PATH
-        value: *const WordType,                   // 8B - Call value (pointer)
-        evm_ptr: *anyopaque,                     // 8B - EVM instance pointer
-        length_prefixed_calldata: ?[*]const u8,  // 8B - Calldata pointer
-        caller: Address,                         // 20B - Calling address
-        contract_address: Address,               // 20B - Current contract
-        
-        // CACHE LINE 3+ (128+ bytes) - COLD PATH
-        output: []u8,                           // 16B - Output data slice
-        code: []const u8,                       // 16B - Contract code
-        u256_constants: []const WordType,       // 16B - Dispatch constants
-        jump_table: *const JumpTable,           // 8B - Jump validation
-    };
-}
 ```
+64-bit target, u256 word                         bytes
++------------------------------------------+
+| value (u256, 16-byte aligned)            |    0..32    cache line 1
+| stack         buf_ptr, stack_ptr         |   32..48    hot
+| gas_remaining                            |   48..56    hot
+| evm_ptr                                  |   56..64    hot
++------------------------------------------+
+| database                                 |   64..72    cache line 2, hot
+| memory        data, len (hot), buffer    |   72..104   hot
+| calldata_slice                           |  104..120
+| code (from 120), jump_table, dispatch,   |  120..
+| output_data, instruction_counter,        |
+| contract_address, caller (1-byte aligned)|
++------------------------------------------+
+```
+
+`memory` starts with the address and size of the memory's bytes, so an in-bounds
+MLOAD, MSTORE or MSTORE8 reads two words of the frame and nothing else.
+
+`Frame.hot_prefix_checked` verifies the hot part of this layout at compile time
+for every configuration that is instantiated. The checks are written in terms of
+`@sizeOf`, `@alignOf` and `@offsetOf` of the configuration's own field types:
+every hot field (`Frame.hot_fields`: `stack`, `gas_remaining`, `evm_ptr`,
+`database`, `memory`) ends within `Frame.hot_prefix_bytes` (two cache lines), and
+on a target with 8-byte pointers the hot fields are contiguous and in declaration
+order. A change that moves a hot field is a compile error.
+
+The order is the measured one. Moving `memory`, `stack`, `jump_table`, `evm_ptr`,
+`database`, `gas_remaining` and pointer-aligned `contract_address` and `caller`
+into the first two cache lines (and `value` behind them) made the `opcode/CALL`
+and `opcode/STATICCALL` benchmarks 2 to 4% slower in five pinned, alternating
+runs against this order, so the declarations stay as they are.
+
+### Stack and memory ownership
+
+`Evm.execute_frame` takes a stack buffer from the EVM's stack pool, creates the
+frame on it with `Frame.initBorrowed` and gives the buffer back after
+`Frame.deinitBorrowed`; no allocator is called for a stack. `Frame.init` and
+`Frame.deinit` allocate and free the stack themselves, for code that runs a frame
+without an EVM pool. Frame memory comes from the EVM's `FrameMemoryPool` when the
+target has one (`Memory.init_reserved`), otherwise from the allocator.
 
 ### Global Dispatch Cache
 A thread-safe LRU cache for bytecode dispatch schedules:
@@ -147,6 +166,14 @@ pub const FrameConfig = struct {
     pub fn StackIndexType(comptime self: Self) type; // Auto-sized stack index
 };
 ```
+
+`FrameConfig.validate` rejects a `memory_limit` above `maxInt(u32)`. It accepts a
+limit whose expansion gas (`memoryLimitGas()`, 538,443,776 for the default
+16 MiB) exceeds `block_gas_limit` or `maxInt(GasType)`: gas then stops memory
+growth before the limit, as Ethereum specifies, and the charge refuses a cost
+wider than `GasType`. When `memoryLimitGas() <= block_gas_limit`
+(`memoryLimitBindsBeforeGas()`), the limit is a host resource cap and an
+expansion past it halts the frame even if its gas could pay.
 
 ### Dispatch Cache Optimization
 - **Global LRU Cache**: Thread-safe dispatch schedule caching (256 entries)

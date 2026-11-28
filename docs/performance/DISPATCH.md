@@ -64,11 +64,8 @@ pub const Item = union(enum) {
     /// JUMPDEST metadata (gas cost for next block, stack requirements)
     jump_dest: JumpDestMetadata,
 
-    /// Push value ≤8 bytes (embedded directly)
+    /// One 64-bit limb of a PUSH value or fused PUSH + op operand (wider values use 2-4)
     push_inline: PushInlineMetadata,
-
-    /// Push value >8 bytes (pointer to heap allocation)
-    push_pointer: PushPointerMetadata,
 
     /// PC opcode - stores bytecode position
     pc: PcMetadata,
@@ -190,20 +187,16 @@ fn processPushOpcode(
         .opcode_handler = opcode_handlers.*[push_opcode]
     });
 
-    // Add value (inline for small, pointer for large)
-    if (data.size <= 8 and data.value <= std.math.maxInt(u64)) {
-        try schedule_items.append(allocator, .{
-            .push_inline = .{ .value = @intCast(data.value) }
-        });
-    } else {
-        const value_ptr = try allocator.create(FrameType.WordType);
-        value_ptr.* = data.value;
-        try schedule_items.append(allocator, .{
-            .push_pointer = .{ .value_ptr = value_ptr }
-        });
-    }
+    // Add the value as inline 64-bit limbs, least significant first:
+    // one for PUSH1-8, two for PUSH9-16, three for PUSH17-24, four for PUSH25-32
+    try appendLimbs(schedule_items, allocator, data.value, pushLimbCount(data.size));
 }
 ```
+
+A fused PUSH + op stores its operand the same way. `handleFusionOperation` takes the
+limb count from the value (`operandLimbCount`) and picks the handler that reads that
+many items: `PUSH_<op>_INLINE` for one limb, `PUSH_<op>_LIMBS2..4` for two to four. No
+schedule item points at a value outside the schedule.
 
 ### 3. Jump Table Construction
 
@@ -244,18 +237,10 @@ pub const JumpDestMetadata = struct {
 ### PushInlineMetadata
 
 ```zig
-pub const PushInlineMetadata = struct {
-    /// Value fits in u64 (PUSH1-PUSH8)
+pub const PushInlineMetadata = packed struct(u64) {
+    /// One 64-bit limb of a PUSH value. PUSH1-8 and `*_INLINE` fusions use one;
+    /// PUSH9-32 and the `*_LIMBS2..4` fusions use two to four, least significant first.
     value: u64,
-};
-```
-
-### PushPointerMetadata
-
-```zig
-pub const PushPointerMetadata = struct {
-    /// Pointer to heap-allocated u256 (PUSH9-PUSH32)
-    value_ptr: *const WordType,
 };
 ```
 

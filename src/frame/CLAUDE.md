@@ -15,7 +15,7 @@ counter: `cursor` points into the schedule.
 | --- | --- |
 | `stack` | Downward-growing word stack; `stack_ptr` is stale while handlers run |
 | `gas_remaining` | Signed gas counter; stale while handlers run |
-| `memory` | Call memory, lazily expanded in words |
+| `memory` | Call memory, lazily expanded in words; its first two words are the bytes' address and size |
 | `evm_ptr`, `database` | The owning EVM (`getEvm()`) and its database |
 | `contract_address`, `caller`, `value`, `calldata_slice` | Call context |
 | `code` | Raw bytecode, for `CODESIZE`/`CODECOPY` only |
@@ -40,10 +40,16 @@ return data. Those live on the EVM (`src/evm.zig`).
 The EVM creates one frame per call in `Evm.inner_call` and the create paths:
 
 ```zig
-var frame = try Frame.init(frame_allocator, gas, caller, value, input, @ptrCast(evm));
-defer frame.deinit(frame_allocator);
+const stack_buffer = try evm.frame_stacks.acquire();
+defer evm.frame_stacks.release();
+var frame = try Frame.initBorrowed(stack_buffer, arena, gas, caller, value, input, @ptrCast(evm));
+defer frame.deinitBorrowed(arena);
 try frame.interpret(&schedule, &jump_table, code);
 ```
+
+The stack buffer is taken and returned in call order, without a search or an
+allocator call. Frame memory is a reservation from `evm.frame_memory` where the
+target has one. `Frame.init`/`Frame.deinit` allocate the stack themselves.
 
 `interpret`:
 
@@ -100,5 +106,7 @@ A handler that skips a hook desynchronizes the tracer.
   `error.WriteFailed`, `error.OutOfBounds`); it never substitutes empty output.
 - Do not add an analysis-configured `Bytecode` alias to `Frame`. The EVM owns the
   bytecode configuration, including whether fusion is enabled.
-- Keep hot fields in the first cache lines; do not add per-instruction work to
+- Keep the hot fields (`Frame.hot_fields`) in the first two cache lines:
+  `Frame.hot_prefix_checked` fails the build when one moves. Measure any
+  reordering on the CALL benchmarks first. Do not add per-instruction work to
   untraced builds.

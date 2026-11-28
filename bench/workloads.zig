@@ -126,6 +126,8 @@ pub fn build(allocator: std.mem.Allocator) ![]Workload {
         });
     }
     try list.append(allocator, .{ .name = "opcode/CLZ", .category = "opcode", .source = .clz, .operations = repetitions, .expected = 253 });
+    try appendWideArithmetic(allocator, &list);
+    try appendCalldataLoads(allocator, &list);
     const memory = [_][]const u8{ "MLOAD", "MSTORE", "MCOPY", "KECCAK256", "SLOAD-cold", "SLOAD-warm", "SSTORE-cold", "SSTORE-warm", "CALL", "STATICCALL" };
     for (memory, 0..) |name, kind| {
         var code = Assembler{ .allocator = allocator };
@@ -241,6 +243,96 @@ pub fn build(allocator: std.mem.Allocator) ![]Workload {
     }
     try precompiles(allocator, &list);
     return list.toOwnedSlice(allocator);
+}
+
+/// ADDMOD and EXP on multi-limb operands. The `opcode/EXP` case above has a two-bit
+/// exponent and the suite has no other ADDMOD case.
+fn appendWideArithmetic(allocator: std.mem.Allocator, list: *std.ArrayList(Workload)) !void {
+    const max = std.math.maxInt(u256);
+    // The secp256k1 field prime.
+    const prime: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F;
+    const addmods = [_]struct { name: []const u8, a: u256, b: u256, modulus: u256 }{
+        // Both addends below the modulus, as in field arithmetic; the sum needs 257 bits.
+        .{ .name = "ADDMOD-reduced", .a = prime - 1, .b = prime - 2, .modulus = prime },
+        // An addend above the modulus needs a real division.
+        .{ .name = "ADDMOD-unreduced", .a = max, .b = max - 1, .modulus = (1 << 200) + 12345 },
+        .{ .name = "ADDMOD-one-limb", .a = 1_000_003, .b = 999_983, .modulus = 65_537 },
+    };
+    for (addmods) |item| {
+        var code = Assembler{ .allocator = allocator };
+        for (0..repetitions) |_| {
+            try code.push(item.modulus);
+            try code.push(item.b);
+            try code.push(item.a);
+            try code.op(0x08);
+            try code.store(0);
+        }
+        try list.append(allocator, .{
+            .name = try std.fmt.allocPrint(allocator, "opcode/{s}", .{item.name}),
+            .category = "opcode",
+            .source = .{ .bytecode = try code.finish(0) },
+            .operations = repetitions,
+            .expected = @intCast((@as(u512, item.a) + item.b) % item.modulus),
+        });
+    }
+    const exps = [_]struct { name: []const u8, base: u256, exponent: u256 }{
+        .{ .name = "EXP-10-pow-18", .base = 10, .exponent = 18 },
+        .{ .name = "EXP-64-bit-exponent", .base = 3, .exponent = (1 << 64) - 1 },
+        .{ .name = "EXP-256-bit-exponent", .base = 3, .exponent = max },
+    };
+    for (exps) |item| {
+        var expected: u256 = 1;
+        var power = item.base;
+        var remaining = item.exponent;
+        while (remaining > 0) : (remaining >>= 1) {
+            if (remaining & 1 == 1) expected *%= power;
+            power *%= power;
+        }
+        var code = Assembler{ .allocator = allocator };
+        for (0..repetitions) |_| {
+            try code.push(item.exponent);
+            try code.push(item.base);
+            try code.op(0x0a);
+            try code.store(0);
+        }
+        try list.append(allocator, .{
+            .name = try std.fmt.allocPrint(allocator, "opcode/{s}", .{item.name}),
+            .category = "opcode",
+            .source = .{ .bytecode = try code.finish(0) },
+            .operations = repetitions,
+            .expected = expected,
+        });
+    }
+}
+
+/// CALLDATALOAD of a whole word inside the calldata and of a word that runs past
+/// its end, over a 68-byte input (a selector and two words).
+fn appendCalldataLoads(allocator: std.mem.Allocator, list: *std.ArrayList(Workload)) !void {
+    const input = try allocator.alloc(u8, 68);
+    for (input, 0..) |*byte, index| byte.* = @truncate(index * 7 + 1);
+    const loads = [_]struct { name: []const u8, offset: usize }{
+        .{ .name = "CALLDATALOAD", .offset = 36 },
+        .{ .name = "CALLDATALOAD-tail", .offset = 60 },
+    };
+    for (loads) |item| {
+        var word: [32]u8 = @splat(0);
+        const present = input.len - item.offset;
+        @memcpy(word[0..present], input[item.offset..]);
+        var code = Assembler{ .allocator = allocator };
+        for (0..repetitions) |_| {
+            try code.push(item.offset);
+            try code.op(0x35);
+            try code.store(0);
+        }
+        try list.append(allocator, .{
+            .name = try std.fmt.allocPrint(allocator, "opcode/{s}", .{item.name}),
+            .category = "opcode",
+            .source = .{ .bytecode = try code.finish(0) },
+            .input = input,
+            .operations = repetitions,
+            .expected = std.mem.readInt(u256, &word, .big),
+        });
+    }
 }
 
 fn algorithm(allocator: std.mem.Allocator, kind: usize) !struct { code: []const u8, expected: u256 } {

@@ -20,9 +20,6 @@ pub fn Handlers(FrameType: type) type {
         const push_mload_inline_general_handler = handler_abi.wrap(FrameType, push_mload_inline_general);
         const push_mstore_inline_general_handler = handler_abi.wrap(FrameType, push_mstore_inline_general);
         const push_mstore8_inline_general_handler = handler_abi.wrap(FrameType, push_mstore8_inline_general);
-        const push_mload_pointer_general_handler = handler_abi.wrap(FrameType, push_mload_pointer_general);
-        const push_mstore_pointer_general_handler = handler_abi.wrap(FrameType, push_mstore_pointer_general);
-        const push_mstore8_pointer_general_handler = handler_abi.wrap(FrameType, push_mstore8_pointer_general);
 
         /// PUSH_MLOAD_INLINE - Fused PUSH+MLOAD with inline offset (fits in 8 bytes).
         pub fn push_mload_inline(
@@ -90,8 +87,13 @@ pub fn Handlers(FrameType: type) type {
             return @call(handler_abi.tail_mod, push_mstore8_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
-        /// PUSH_MLOAD_POINTER - Fused PUSH+MLOAD with pointer offset (>8 bytes).
-        pub fn push_mload_pointer(
+        /// PUSH_MEMORY_OUT_OF_BOUNDS - Fused `PUSH offset; MLOAD`, `PUSH offset; MSTORE` or
+        /// `PUSH offset; MSTORE8` whose offset is wider than 64 bits.
+        ///
+        /// No memory can be that large, and the unfused MLOAD, MSTORE and MSTORE8 all
+        /// halt with OutOfBounds on such an offset before they charge any dynamic gas.
+        /// This handler halts the same way. It reads no metadata and no stack item.
+        pub fn push_memory_out_of_bounds(
             self: *FrameType,
             cursor: [*]const Dispatch.Item,
             sp: [*]WordType,
@@ -101,59 +103,9 @@ pub fn Handlers(FrameType: type) type {
             t2: u64,
             t3: u64,
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            if (self.memory.word_in_bounds(cursor[1].push_pointer.value_ptr.*)) {
-                @branchHint(.likely);
-                const word = self.memory.word_ptr_unchecked(cursor[1].push_pointer.value_ptr.*);
-                var s = N.StackView.init(sp, t0, t1, t2, t3);
-                N.before(self, .PUSH_MLOAD_POINTER, cursor, s, gas);
-                s.push_unsafe(@truncate(memory_mod.loadWordBigEndian(word)));
-                return N.next(self, .PUSH_MLOAD_POINTER, cursor, s, gas);
-            }
-            return @call(handler_abi.tail_mod, push_mload_pointer_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
-        }
-
-        /// PUSH_MSTORE_POINTER - Fused PUSH+MSTORE with pointer offset (>8 bytes).
-        pub fn push_mstore_pointer(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            if (self.memory.word_in_bounds(cursor[1].push_pointer.value_ptr.*)) {
-                @branchHint(.likely);
-                const word = self.memory.word_ptr_unchecked(cursor[1].push_pointer.value_ptr.*);
-                var s = N.StackView.init(sp, t0, t1, t2, t3);
-                N.before(self, .PUSH_MSTORE_POINTER, cursor, s, gas);
-                memory_mod.storeWordBigEndian(word, s.pop_unsafe());
-                return N.next(self, .PUSH_MSTORE_POINTER, cursor, s, gas);
-            }
-            return @call(handler_abi.tail_mod, push_mstore_pointer_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
-        }
-
-        /// PUSH_MSTORE8_POINTER - Fused PUSH+MSTORE8 with pointer offset (>8 bytes).
-        pub fn push_mstore8_pointer(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            if (self.memory.byte_in_bounds(cursor[1].push_pointer.value_ptr.*)) {
-                @branchHint(.likely);
-                const byte = self.memory.byte_ptr_unchecked(cursor[1].push_pointer.value_ptr.*);
-                var s = N.StackView.init(sp, t0, t1, t2, t3);
-                N.before(self, .PUSH_MSTORE8_POINTER, cursor, s, gas);
-                byte.* = @truncate(s.pop_unsafe());
-                return N.next(self, .PUSH_MSTORE8_POINTER, cursor, s, gas);
-            }
-            return @call(handler_abi.tail_mod, push_mstore8_pointer_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            const s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .PUSH_MEMORY_OUT_OF_BOUNDS, cursor, s, gas);
+            return N.exit(self, .PUSH_MEMORY_OUT_OF_BOUNDS, s, gas, .out_of_bounds);
         }
 
         /// Memory never grows past this many bytes: the frame's configured memory limit,
@@ -234,57 +186,6 @@ pub fn Handlers(FrameType: type) type {
             return op_data.next_cursor.cursor;
         }
 
-        /// PUSH_MLOAD_POINTER - Fused PUSH+MLOAD with pointer offset (>8 bytes).
-        /// Dispatch charges static gas; the handler charges memory expansion.
-        pub fn push_mload_pointer_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
-            self.beforeInstruction(.PUSH_MLOAD_POINTER, cursor);
-            const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_MLOAD_POINTER, Dispatch, Dispatch.Item, cursor);
-
-            // Cursor now points to metadata
-            const offset = op_data.metadata.value_ptr.*;
-
-            // Check if offset fits in usize
-            if (offset > std.math.maxInt(usize)) {
-                @branchHint(.unlikely);
-                self.afterComplete(.PUSH_MLOAD_POINTER);
-                return Error.OutOfBounds;
-            }
-            const offset_usize = @as(usize, @intCast(offset));
-
-            try charge_memory_expansion(self, .PUSH_MLOAD_POINTER, offset_usize, 32);
-
-            // Read 32 bytes from memory
-            // The expansion charge above bounds the offset by MEMORY_LIMIT, which fits u32.
-            const offset_u32 = std.math.cast(u32, offset_usize) orelse {
-                self.afterComplete(.PUSH_MLOAD_POINTER);
-                return Error.OutOfBounds;
-            };
-            const value_u256 = self.memory.get_u256_evm(self.getEvm().getCallArenaAllocator(), offset_u32) catch |err| switch (err) {
-                memory_mod.MemoryError.OutOfBounds => {
-                    self.afterComplete(.PUSH_MLOAD_POINTER);
-                    return Error.OutOfBounds;
-                },
-                memory_mod.MemoryError.MemoryOverflow => {
-                    self.afterComplete(.PUSH_MLOAD_POINTER);
-                    return Error.OutOfBounds;
-                },
-                else => {
-                    self.afterComplete(.PUSH_MLOAD_POINTER);
-                    return Error.AllocationError;
-                },
-            };
-
-            const value = @as(WordType, @truncate(value_u256));
-            {
-                (&self.getEvm().tracer).assert(self.stack.size() < @TypeOf(self.stack).stack_capacity, "PUSH_MLOAD requires stack space");
-            }
-            self.stack.push_unsafe(value);
-
-            self.afterInstruction(.PUSH_MLOAD_POINTER, op_data.next_handler, op_data.next_cursor.cursor);
-            return op_data.next_cursor.cursor;
-        }
-
         /// PUSH_MSTORE_INLINE - Fused PUSH+MSTORE with inline offset (≤8 bytes).
         /// Pushes an offset, then pops a value and stores it at that offset.
         /// Dispatch charges static gas; the handler charges memory expansion.
@@ -335,58 +236,6 @@ pub fn Handlers(FrameType: type) type {
             };
 
             self.afterInstruction(.PUSH_MSTORE_INLINE, op_data.next_handler, op_data.next_cursor.cursor);
-            return op_data.next_cursor.cursor;
-        }
-
-        /// PUSH_MSTORE_POINTER - Fused PUSH+MSTORE with pointer offset (>8 bytes).
-        /// Dispatch charges static gas; the handler charges memory expansion.
-        pub fn push_mstore_pointer_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
-            self.beforeInstruction(.PUSH_MSTORE_POINTER, cursor);
-            const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_MSTORE_POINTER, Dispatch, Dispatch.Item, cursor);
-
-            // Cursor now points to metadata
-            const offset = op_data.metadata.value_ptr.*;
-
-            // Pop the value to store
-            {
-                (&self.getEvm().tracer).assert(self.stack.size() >= 1, "PUSH_MSTORE requires 1 stack item");
-            }
-            const value = self.stack.pop_unsafe();
-
-            // Check if offset fits in usize
-            if (offset > std.math.maxInt(usize)) {
-                @branchHint(.unlikely);
-                self.afterComplete(.PUSH_MSTORE_POINTER);
-                return Error.OutOfBounds;
-            }
-            const offset_usize = @as(usize, @intCast(offset));
-
-            try charge_memory_expansion(self, .PUSH_MSTORE_POINTER, offset_usize, 32);
-
-            // Store 32 bytes to memory
-            const value_u256 = @as(u256, value);
-            // The expansion charge above bounds the offset by MEMORY_LIMIT, which fits u32.
-            const offset_u32 = std.math.cast(u32, offset_usize) orelse {
-                self.afterComplete(.PUSH_MSTORE_POINTER);
-                return Error.OutOfBounds;
-            };
-            self.memory.set_u256_evm(self.getEvm().getCallArenaAllocator(), offset_u32, value_u256) catch |err| switch (err) {
-                memory_mod.MemoryError.OutOfBounds => {
-                    self.afterComplete(.PUSH_MSTORE_POINTER);
-                    return Error.OutOfBounds;
-                },
-                memory_mod.MemoryError.MemoryOverflow => {
-                    self.afterComplete(.PUSH_MSTORE_POINTER);
-                    return Error.OutOfBounds;
-                },
-                else => {
-                    self.afterComplete(.PUSH_MSTORE_POINTER);
-                    return Error.AllocationError;
-                },
-            };
-
-            self.afterInstruction(.PUSH_MSTORE_POINTER, op_data.next_handler, op_data.next_cursor.cursor);
             return op_data.next_cursor.cursor;
         }
 
@@ -443,249 +292,341 @@ pub fn Handlers(FrameType: type) type {
             self.afterInstruction(.PUSH_MSTORE8_INLINE, op_data.next_handler, op_data.next_cursor.cursor);
             return op_data.next_cursor.cursor;
         }
-
-        /// PUSH_MSTORE8_POINTER - Fused PUSH+MSTORE8 with pointer offset (>8 bytes).
-        /// Dispatch charges static gas; the handler charges memory expansion.
-        pub fn push_mstore8_pointer_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
-            self.beforeInstruction(.PUSH_MSTORE8_POINTER, cursor);
-            const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_MSTORE8_POINTER, Dispatch, Dispatch.Item, cursor);
-
-            // Cursor now points to metadata
-            const offset = op_data.metadata.value_ptr.*;
-
-            // Pop the value to store
-            {
-                (&self.getEvm().tracer).assert(self.stack.size() >= 1, "PUSH_MSTORE8 requires 1 stack item");
-            }
-            const value = self.stack.pop_unsafe();
-
-            // Check if offset fits in usize
-            if (offset > std.math.maxInt(usize)) {
-                @branchHint(.cold);
-                self.afterComplete(.PUSH_MSTORE8_POINTER);
-                return Error.OutOfBounds;
-            }
-            const offset_usize = @as(usize, @intCast(offset));
-
-            // Check that the offset lies inside addressable memory
-            if (offset_usize > MEMORY_LIMIT) {
-                self.afterComplete(.PUSH_MSTORE8_POINTER);
-                return Error.OutOfBounds;
-            }
-
-            try charge_memory_expansion(self, .PUSH_MSTORE8_POINTER, offset_usize, 1);
-
-            // Store the least significant byte
-            const byte_value = @as(u8, @truncate(value));
-            self.memory.set_byte_evm(self.getEvm().getCallArenaAllocator(), @as(u32, @intCast(offset_usize)), byte_value) catch |err| switch (err) {
-                memory_mod.MemoryError.OutOfBounds => {
-                    self.afterComplete(.PUSH_MSTORE8_POINTER);
-                    return Error.OutOfBounds;
-                },
-                memory_mod.MemoryError.MemoryOverflow => {
-                    self.afterComplete(.PUSH_MSTORE8_POINTER);
-                    return Error.OutOfBounds;
-                },
-                else => {
-                    self.afterComplete(.PUSH_MSTORE8_POINTER);
-                    return Error.AllocationError;
-                },
-            };
-
-            self.afterInstruction(.PUSH_MSTORE8_POINTER, op_data.next_handler, op_data.next_cursor.cursor);
-            return op_data.next_cursor.cursor;
-        }
     };
 }
 
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
-const Address = @import("voltaire").Address;
+const primitives = @import("voltaire");
+const Opcode = @import("../opcodes/opcode.zig").Opcode;
+/// Fusion on: `PUSHn x; MLOAD/MSTORE/MSTORE8` runs the fused handlers in this file.
+const FusedEvm = @import("../evm.zig").Evm(.{});
+/// Fusion off: the same bytecode runs the plain PUSH and memory handlers.
+const PlainEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
+/// Test-only bytecode builder and runner. Every run executes the program on a fused and on
+/// an unfused EVM and requires both to agree on success, gas and output.
+const TestProgram = struct {
+    code: [2048]u8 = undefined,
+    len: usize = 0,
+
+    const default_gas: u64 = 1_000_000;
+
+    const Outcome = struct {
+        success: bool,
+        reverted: bool,
+        /// Gas charged to the transaction, including the 21000 intrinsic gas.
+        gas_used: u64,
+        output: []u8,
+
+        fn deinit(self: *Outcome) void {
+            testing.allocator.free(self.output);
+        }
+
+        /// The `index`-th 32-byte word of the output.
+        fn word(self: *const Outcome, index: usize) !u256 {
+            if ((index + 1) * 32 > self.output.len) return error.WordNotReturned;
+            return std.mem.readInt(u256, self.output[index * 32 ..][0..32], .big);
+        }
+    };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    /// PUSH`width` `value`; `value` must fit in `width` bytes.
+    fn pushN(self: *TestProgram, width: u8, value: u256) !void {
+        if (width == 0 or width > 32) return error.InvalidPushWidth;
+        if (width < 32 and (value >> @intCast(@as(u16, width) * 8)) != 0) return error.ValueTooWide;
+        try self.byte(@backingInt(Opcode.PUSH1) + width - 1);
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        for (bytes[32 - width ..]) |b| try self.byte(b);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: usize) !void {
+        for (0..count) |index| {
+            try self.pushN(2, index * 32);
+            try self.op(.MSTORE);
+        }
+        try self.pushN(2, count * 32);
+        try self.op(.PUSH0);
+        try self.op(.RETURN);
+    }
+
+    /// Appends code that returns memory [offset, offset + len).
+    fn returnMemory(self: *TestProgram, offset: u16, len: u16) !void {
+        try self.pushN(2, len);
+        try self.pushN(2, offset);
+        try self.op(.RETURN);
+    }
+
+    fn runOn(comptime Evm: type, code: []const u8, gas: u64) !Outcome {
+        const allocator = testing.allocator;
+        var db = Evm.Db.init(allocator);
+        defer db.deinit();
+
+        const caller: primitives.Address = .{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+        const contract: primitives.Address = .{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+        const code_hash = try db.set_code(code);
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        var evm = try Evm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, caller);
+        defer evm.deinit();
+
+        var result = evm.call(.{ .call = .{
+            .caller = caller,
+            .to = contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas,
+        } });
+        defer result.deinit(allocator);
+        return .{
+            .success = result.success,
+            .reverted = result.reverted,
+            .gas_used = gas - result.gas_left,
+            .output = try allocator.dupe(u8, result.output),
+        };
+    }
+
+    /// Runs on both EVMs, checks they agree, and returns the fused outcome.
+    fn runWithGas(self: *const TestProgram, gas: u64) !Outcome {
+        var fused = try runOn(FusedEvm, self.code[0..self.len], gas);
+        errdefer fused.deinit();
+        var plain = try runOn(PlainEvm, self.code[0..self.len], gas);
+        defer plain.deinit();
+        try testing.expectEqual(plain.success, fused.success);
+        try testing.expectEqual(plain.reverted, fused.reverted);
+        try testing.expectEqual(plain.gas_used, fused.gas_used);
+        try testing.expectEqualSlices(u8, plain.output, fused.output);
+        return fused;
+    }
+
+    fn run(self: *const TestProgram) !Outcome {
+        return self.runWithGas(default_gas);
+    }
+
+    /// Runs with `gas` and expects an exceptional halt: no success, no revert, all gas used.
+    fn expectHaltWithGas(self: *const TestProgram, gas: u64) !void {
+        var outcome = try self.runWithGas(gas);
+        defer outcome.deinit();
+        try testing.expect(!outcome.success);
+        try testing.expect(!outcome.reverted);
+        try testing.expectEqual(gas, outcome.gas_used);
+    }
+
+    /// Runs the program and expects its top stack items to be `expected`, top first.
+    fn expectTop(self: *const TestProgram, expected: []const u256) !void {
+        var program = self.*;
+        try program.returnTop(expected.len);
+        var outcome = try program.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        try testing.expectEqual(expected.len * 32, outcome.output.len);
+        for (expected, 0..) |value, index| try testing.expectEqual(value, try outcome.word(index));
+    }
+
+    /// Runs the program and expects memory [offset, offset + expected.len) to hold `expected`.
+    fn expectMemory(self: *const TestProgram, offset: u16, expected: []const u8) !void {
+        var program = self.*;
+        try program.returnMemory(offset, @intCast(expected.len));
+        var outcome = try program.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        try testing.expectEqualSlices(u8, expected, outcome.output);
+    }
+
+    /// Gas the successful program charges, intrinsic gas included.
+    fn gasUsed(self: *const TestProgram) !u64 {
+        var outcome = try self.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        return outcome.gas_used;
+    }
 };
 
-const TestFrame = Frame(test_config);
-
-fn createTestFrame(allocator: std.mem.Allocator) !TestFrame {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
+/// Memory cost of `bytes` of active memory (Yellow Paper C_mem): 3 per word plus words^2 / 512.
+fn memoryCost(bytes: u64) u64 {
+    const words = (bytes + 31) / 32;
+    return 3 * words + words * words / 512;
 }
 
-// Helper to create dispatch with inline metadata
-fn createInlineDispatch(value: u256) TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    cursor[0].metadata = .{ .value = value };
-
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-}
-
-// Helper to create dispatch with pointer metadata
-fn createPointerDispatch(value: *const u256) TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    cursor[0].metadata = .{ .pointer_value = value };
-
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
+/// Big-endian bytes of `value`.
+fn wordBytes(value: u256) [32]u8 {
+    var bytes: [32]u8 = undefined;
+    std.mem.writeInt(u256, &bytes, value, .big);
+    return bytes;
 }
 
 test "PUSH_MLOAD_INLINE - load from memory" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Pre-store a value at offset 32
-    frame.memory.set_u256_evm(testing.allocator, 32, 0xDEADBEEF) catch unreachable;
-
-    // PUSH 32 + MLOAD
-    const dispatch = createInlineDispatch(32);
-    _ = try TestFrame.MemorySyntheticHandlers.push_mload_inline(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0xDEADBEEF), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.pushN(4, 0xDEADBEEF);
+    try program.pushN(1, 32);
+    try program.op(.MSTORE);
+    // Memory already covers [32, 64): the load takes the in-bounds path.
+    try program.pushN(1, 32);
+    try program.op(.MLOAD);
+    try program.expectTop(&.{0xDEADBEEF});
 }
 
 test "PUSH_MLOAD_INLINE - load from uninitialized memory" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // PUSH 100 + MLOAD (uninitialized memory should return 0)
-    const dispatch = createInlineDispatch(100);
-    _ = try TestFrame.MemorySyntheticHandlers.push_mload_inline(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.pushN(1, 100);
+    try program.op(.MLOAD);
+    try program.op(.MSIZE);
+    // The load expands memory over [100, 132) to 160 bytes and reads zeros.
+    try program.expectTop(&.{ 160, 0 });
 }
 
 test "PUSH_MSTORE_INLINE - store to memory" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.pushN(8, 0x1234567890ABCDEF);
+    try program.pushN(1, 64);
+    try program.op(.MSTORE);
+    var expected: [96]u8 = @splat(0);
+    expected[64..96].* = wordBytes(0x1234567890ABCDEF);
+    try program.expectMemory(0, &expected);
+}
 
-    // Push value to store
-    try frame.stack.push(0x1234567890ABCDEF);
-
-    // PUSH 64 + MSTORE
-    const dispatch = createInlineDispatch(64);
-    _ = try TestFrame.MemorySyntheticHandlers.push_mstore_inline(frame, dispatch);
-
-    // Verify the value was stored
-    const stored = frame.memory.get_u256_evm(testing.allocator, 64) catch unreachable;
-    try testing.expectEqual(@as(u256, 0x1234567890ABCDEF), stored);
+test "PUSH_MSTORE_INLINE - store inside existing memory" {
+    var program = TestProgram{};
+    try program.pushN(1, 0xAA);
+    try program.pushN(1, 64);
+    try program.op(.MSTORE);
+    // Memory already covers [8, 40): the second store takes the in-bounds path.
+    try program.pushN(2, 0xBEEF);
+    try program.pushN(1, 8);
+    try program.op(.MSTORE);
+    var expected: [96]u8 = @splat(0);
+    expected[8..40].* = wordBytes(0xBEEF);
+    expected[95] = 0xAA;
+    try program.expectMemory(0, &expected);
 }
 
 test "PUSH_MSTORE8_INLINE - store single byte" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.pushN(2, 0x11FF);
+    try program.pushN(1, 10);
+    try program.op(.MSTORE8);
+    // Only the least significant byte is stored; the store expands memory to one word.
+    var expected: [32]u8 = @splat(0);
+    expected[10] = 0xFF;
+    try program.expectMemory(0, &expected);
 
-    // Push value to store (only LSB will be stored)
-    try frame.stack.push(0x11FF);
-
-    // PUSH 10 + MSTORE8
-    const dispatch = createInlineDispatch(10);
-    _ = try TestFrame.MemorySyntheticHandlers.push_mstore8_inline(frame, dispatch);
-
-    // Verify only the least significant byte was stored
-    const stored_byte = frame.memory.get_byte(10) catch unreachable;
-    try testing.expectEqual(@as(u8, 0xFF), stored_byte);
+    var inside = program;
+    try inside.pushN(2, 0x22AB);
+    try inside.pushN(1, 11);
+    try inside.op(.MSTORE8);
+    expected[11] = 0xAB;
+    try inside.expectMemory(0, &expected);
 }
 
-test "synthetic memory - pointer variants" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+test "synthetic memory - wide push encodings of small offsets" {
+    // Offsets written as 9-byte immediates still fit in 64 bits, so they run the inline
+    // handlers; the result must match the unfused EVM exactly.
+    var program = TestProgram{};
+    try program.pushN(4, 0xCAFEBABE);
+    try program.pushN(9, 1000);
+    try program.op(.MSTORE);
+    try program.pushN(9, 1000);
+    try program.op(.MLOAD);
+    try program.pushN(4, 0xDEADBEEF);
+    try program.pushN(9, 2000);
+    try program.op(.MSTORE);
+    try program.pushN(2, 0x12AB);
+    try program.pushN(9, 3000);
+    try program.op(.MSTORE8);
+    try program.op(.MSIZE);
+    try program.pushN(9, 2000);
+    try program.op(.MLOAD);
+    try program.pushN(9, 2999);
+    try program.op(.MLOAD);
+    // MLOAD 2999 reads bytes [2999, 3031): byte 1 is the stored 0xAB.
+    try program.expectTop(&.{ @as(u256, 0xAB) << (30 * 8), 0xDEADBEEF, 3008, 0xCAFEBABE });
+}
 
-    // Test PUSH_MLOAD_POINTER
-    frame.memory.set_u256_evm(1000, 0xCAFEBABE) catch unreachable;
-    const load_offset: u256 = 1000;
-    var dispatch = createPointerDispatch(&load_offset);
-    _ = try TestFrame.MemorySyntheticHandlers.push_mload_pointer(frame, dispatch);
-    try testing.expectEqual(@as(u256, 0xCAFEBABE), try frame.stack.pop());
+test "synthetic memory - offsets past 64 bits halt" {
+    // A PUSH value above 2^64 - 1 selects the shared out-of-bounds handler; such an offset
+    // is far beyond any memory that gas can pay for, so each one halts.
+    const offset: u256 = @as(u256, 1) << 64;
+    var mload = TestProgram{};
+    try mload.pushN(9, offset);
+    try mload.op(.MLOAD);
+    try mload.expectHaltWithGas(TestProgram.default_gas);
 
-    // Test PUSH_MSTORE_POINTER
-    try frame.stack.push(0xDEADBEEF);
-    const store_offset: u256 = 2000;
-    dispatch = createPointerDispatch(&store_offset);
-    _ = try TestFrame.MemorySyntheticHandlers.push_mstore_pointer(frame, dispatch);
-    const stored = frame.memory.get_u256_evm(2000) catch unreachable;
-    try testing.expectEqual(@as(u256, 0xDEADBEEF), stored);
+    var mstore = TestProgram{};
+    try mstore.pushN(1, 42);
+    try mstore.pushN(9, offset);
+    try mstore.op(.MSTORE);
+    try mstore.expectHaltWithGas(TestProgram.default_gas);
 
-    // Test PUSH_MSTORE8_POINTER
-    try frame.stack.push(0x12AB);
-    const store8_offset: u256 = 3000;
-    dispatch = createPointerDispatch(&store8_offset);
-    _ = try TestFrame.MemorySyntheticHandlers.push_mstore8_pointer(frame, dispatch);
-    const stored_byte = frame.memory.get_byte(3000) catch unreachable;
-    try testing.expectEqual(@as(u8, 0xAB), stored_byte);
+    var mstore8 = TestProgram{};
+    try mstore8.pushN(1, 42);
+    try mstore8.pushN(9, offset);
+    try mstore8.op(.MSTORE8);
+    try mstore8.expectHaltWithGas(TestProgram.default_gas);
 }
 
 test "synthetic memory - gas consumption" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var base = TestProgram{};
+    try base.pushN(1, 42);
+    try base.pushN(2, 10000);
+    try base.op(.POP);
+    try base.op(.POP);
+    var store = TestProgram{};
+    try store.pushN(1, 42);
+    try store.pushN(2, 10000);
+    try store.op(.MSTORE);
+    // MSTORE (3 static + expansion to 10032 bytes) replaces two POPs (4 gas).
+    const expansion = memoryCost(10032);
+    try testing.expectEqual(@as(u64, 1134), expansion);
+    try testing.expectEqual(try base.gasUsed() - 4 + 3 + expansion, try store.gasUsed());
+}
 
-    frame.gas_remaining = 100_000;
-    const initial_gas = frame.gas_remaining;
-
-    // PUSH_MSTORE to large offset should consume more gas
-    try frame.stack.push(42);
-    const dispatch = createInlineDispatch(10_000);
-    _ = try TestFrame.MemorySyntheticHandlers.push_mstore_inline(frame, dispatch);
-
-    // Gas should be consumed for memory expansion
-    try testing.expect(frame.gas_remaining < initial_gas);
-    const gas_consumed = initial_gas - frame.gas_remaining;
-    try testing.expect(gas_consumed > GasConstants.GasFastestStep);
+test "synthetic memory - out of gas on expansion" {
+    // 21000 intrinsic + 3 + 3 (PUSH1, PUSH2) + 3 (MSTORE) static, then expansion to 1032 bytes.
+    var program = TestProgram{};
+    try program.pushN(1, 42);
+    try program.pushN(2, 1000);
+    try program.op(.MSTORE);
+    const needed: u64 = 21000 + 9 + memoryCost(1032);
+    try program.expectHaltWithGas(needed - 1);
+    var outcome = try program.runWithGas(needed);
+    defer outcome.deinit();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(needed, outcome.gas_used);
 }
 
 test "synthetic memory - out of bounds" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test with offset that exceeds usize
-    const huge_offset = std.math.maxInt(u256);
-    const dispatch = createPointerDispatch(&huge_offset);
-    const result = TestFrame.MemorySyntheticHandlers.push_mload_pointer(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfBounds, result);
+    var program = TestProgram{};
+    try program.pushN(32, std.math.maxInt(u256));
+    try program.op(.MLOAD);
+    try program.expectHaltWithGas(TestProgram.default_gas);
 }

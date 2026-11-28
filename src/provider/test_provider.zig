@@ -199,7 +199,7 @@ test "address - hex formatting" {
     var addr = Address{ .bytes = @as([20]u8, @splat(0)) };
     addr.bytes[19] = 0x42;
 
-    const addrHex = try std.fmt.allocPrint(allocator, "0x{s}", .{std.fmt.fmtSliceHexLower(&addr.bytes)});
+    const addrHex = try std.fmt.allocPrint(allocator, "0x{x}", .{&addr.bytes});
     defer allocator.free(addrHex);
 
     try std.testing.expect(std.mem.startsWith(u8, addrHex, "0x"));

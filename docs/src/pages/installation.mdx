@@ -133,7 +133,7 @@ zig build test-unit         # src/**/*.zig
 zig build test-integration  # test/**/*.zig
 zig build test-lib          # lib/**/*.zig
 zig build test-opcodes      # per-opcode tests (the CI gate)
-zig build test-jit          # src/jit/root.zig (native code runs on aarch64)
+zig build test-jit          # src/jit + test/jit (simulated on every host, native on aarch64)
 zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8
 zig build state-tests       # official EEST state tests (fetch fixtures first)
 zig build specs             # legacy filler specs

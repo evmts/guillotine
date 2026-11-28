@@ -229,6 +229,79 @@ pub fn build(b: *std.Build) void {
     const unit_test_step = b.step("test-unit", "Run unit tests from src/**/*.zig");
     unit_test_step.dependOn(&run_unit_tests.step);
 
+    // src files that are not part of the `evm` module run their inline tests from
+    // their own roots: the bytecode C API (compiled into the FFI libraries, imports
+    // `evm` by name), the `layer2` package root, and the `provider` module.
+    const bytecode_c_tests = b.addTest(.{
+        .name = "bytecode-c-api-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bytecode/bytecode_c.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    bytecode_c_tests.root_module.addImport("evm", modules.evm_mod);
+    const layer2_package_tests = b.addTest(.{
+        .name = "layer2-package-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/layer2_package.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    layer2_package_tests.root_module.addImport("evm", modules.evm_mod);
+    layer2_package_tests.root_module.addImport("voltaire", modules.primitives_mod);
+    const provider_tests = b.addTest(.{
+        .name = "provider-tests",
+        .root_module = modules.provider_mod,
+        .use_llvm = true,
+    });
+    for ([_]*std.Build.Step.Compile{ bytecode_c_tests, layer2_package_tests }) |tests| {
+        if (bn254_lib) |bn254| tests.root_module.linkLibrary(bn254);
+        tests.root_module.link_libc = true;
+        if (target.result.os.tag == .linux) tests.root_module.linkSystemLibrary("unwind", .{});
+    }
+    for ([_]*std.Build.Step.Compile{ bytecode_c_tests, layer2_package_tests, provider_tests }) |tests| {
+        if (test_filter) |filter| tests.filters = b.dupeStrings(&.{filter});
+        unit_test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
+    // Inline tests of the FFI sources. Those files import the `evm` module by name, so
+    // src/root.zig cannot import them; they get their own test artifact instead.
+    const c_abi_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/root_c.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    c_abi_test_mod.addImport("evm", modules.evm_mod);
+    c_abi_test_mod.addImport("voltaire", modules.primitives_mod);
+    c_abi_test_mod.addImport("crypto", modules.crypto_mod);
+    c_abi_test_mod.addImport("build_options", options_mod);
+    c_abi_test_mod.link_libc = true;
+    if (bn254_lib) |bn254| c_abi_test_mod.linkLibrary(bn254);
+    if (target.result.os.tag == .linux) c_abi_test_mod.linkSystemLibrary("unwind", .{});
+    const c_abi_unit_tests = b.addTest(.{
+        .name = "c-abi-unit-tests",
+        .root_module = c_abi_test_mod,
+        // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
+        .use_llvm = true,
+    });
+    if (test_filter) |filter| c_abi_unit_tests.filters = b.dupeStrings(&.{filter});
+    unit_test_step.dependOn(&b.addRunArtifact(c_abi_unit_tests).step);
+
+    // Inline tests of the EVMC sources (evmc_c_api.zig, evmc_host_db.zig, evmc_types.zig).
+    // They run with the EVMC integration tests because compiling the EVMC module is slow.
+    const evmc_unit_tests = b.addTest(.{
+        .name = "evmc-unit-tests",
+        .root_module = evmc_mod,
+        // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
+        .use_llvm = true,
+    });
+    if (test_filter) |filter| evmc_unit_tests.filters = b.dupeStrings(&.{filter});
+    evmc_test_step.dependOn(&b.addRunArtifact(evmc_unit_tests).step);
+
     // Library tests from lib/root.zig
     const lib_tests = b.addTest(.{
         .name = "lib-tests",
@@ -312,7 +385,10 @@ pub fn build(b: *std.Build) void {
     // end of this function. `specs` and `state-tests` need fetched fixtures.
     const test_step = b.step("test", "Run unit, opcode, integration, layer 2, precompile, fusion, ModExp, fuzz and JIT tests");
 
-    // Native JIT (src/jit): depends only on std; its execution tests run on AArch64.
+    // Native JIT (src/jit): depends only on std. Three suites: the inline unit
+    // tests, the execution tests (emitted AArch64 code runs in a simulator on
+    // every host and natively on AArch64), and the differential tests against
+    // Frame and MinimalEvm.
     const jit_tests = b.addTest(.{
         .name = "jit-tests",
         .root_module = b.createModule(.{
@@ -323,8 +399,71 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     if (test_filter) |filter| jit_tests.filters = b.dupeStrings(&.{filter});
-    const jit_test_step = b.step("test-jit", "Run native JIT tests (src/jit)");
+    const jit_test_step = b.step("test-jit", "Run native JIT tests (src/jit, test/jit)");
     jit_test_step.dependOn(&b.addRunArtifact(jit_tests).step);
+
+    const jit_mod = b.createModule(.{
+        .root_source_file = b.path("src/jit/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const jit_exec_tests = b.addTest(.{
+        .name = "jit-exec-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/jit/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    jit_exec_tests.root_module.addImport("jit", jit_mod);
+    if (test_filter) |filter| jit_exec_tests.filters = b.dupeStrings(&.{filter});
+    jit_test_step.dependOn(&b.addRunArtifact(jit_exec_tests).step);
+
+    const jit_differential_tests = b.addTest(.{
+        .name = "jit-differential-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/jit/differential_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    jit_differential_tests.root_module.addImport("jit", jit_mod);
+    jit_differential_tests.root_module.addImport("evm", modules.evm_mod);
+    jit_differential_tests.root_module.addImport("voltaire", modules.primitives_mod);
+    if (bn254_lib) |bn254| jit_differential_tests.root_module.linkLibrary(bn254);
+    jit_differential_tests.root_module.link_libc = true;
+    if (target.result.os.tag == .linux) jit_differential_tests.root_module.linkSystemLibrary("unwind", .{});
+    if (test_filter) |filter| jit_differential_tests.filters = b.dupeStrings(&.{filter});
+    jit_test_step.dependOn(&b.addRunArtifact(jit_differential_tests).step);
+
+    // JIT compile-side benchmark (emitted size, compile time, peak temporary
+    // allocation, cache lookup). Portable: it never executes the emitted code.
+    const jit_bench = b.addExecutable(.{
+        .name = "guillotine-jit-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/jit/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    jit_bench.root_module.addImport("jit", jit_mod);
+    const jit_bench_step = b.step("bench-jit", "Run the JIT compile-side benchmark (use -Doptimize=ReleaseFast)");
+    jit_bench_step.dependOn(&b.addRunArtifact(jit_bench).step);
+    const jit_bench_tests = b.addTest(.{
+        .name = "jit-bench-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/jit/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .use_llvm = true,
+    });
+    jit_bench_tests.root_module.addImport("jit", jit_mod);
+    if (test_filter) |filter| jit_bench_tests.filters = b.dupeStrings(&.{filter});
+    jit_test_step.dependOn(&b.addRunArtifact(jit_bench_tests).step);
 
     // ERC20 deployment gas issue test
     const erc20_gas_test = b.addTest(.{

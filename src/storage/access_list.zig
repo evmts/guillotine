@@ -3,6 +3,7 @@ const primitives = @import("voltaire");
 const Address = primitives.Address;
 const AccessListConfig = @import("access_list_config.zig").AccessListConfig;
 const slot_hash = @import("slot_hash.zig");
+const slot_key = @import("slot_key.zig");
 
 /// Create an AccessList type with the given configuration
 pub fn createAccessList(comptime config: AccessListConfig) type {
@@ -20,7 +21,10 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         addresses: std.array_hash_map.Auto(Address, bool),
         /// Warm storage slots - storage slots that have been accessed
         /// Using ArrayHashMap for better cache locality. Values as for `addresses`.
-        storage_slots: std.array_hash_map.Custom(StorageKey, bool, StorageKeyContext, false),
+        /// Each entry keeps its 32-bit hash: a lookup rejects other entries
+        /// without reading their keys, and neither growth nor `revert` hashes a
+        /// key again.
+        storage_slots: std.array_hash_map.Custom(StorageKey, bool, StorageKeyContext, true),
 
         // Gas costs from configuration
         pub const COLD_ACCOUNT_ACCESS_COST: u64 = config.cold_account_access_cost;
@@ -28,13 +32,23 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         pub const COLD_SLOAD_COST: u64 = config.cold_sload_cost;
         pub const WARM_SLOAD_COST: u64 = config.warm_sload_cost;
 
-        const StorageKey = struct {
+        /// A warm slot. The slot number is under-aligned so the key has no
+        /// padding (52 bytes for a 256-bit slot number) and two keys are equal
+        /// exactly when their bytes are.
+        pub const StorageKey = struct {
             address: Address,
-            slot: config.SlotType,
+            slot: config.SlotType align(slot_key.wordAlignment(config.SlotType)),
         };
 
+        const storage_key_size = @sizeOf(Address) + @sizeOf(config.SlotType);
+
+        comptime {
+            if (@sizeOf(Address) != 20) @compileError("Address must be 20 bytes");
+            if (@sizeOf(StorageKey) != storage_key_size) @compileError("access list storage key has padding");
+        }
+
         fn storageKeyEql(a: StorageKey, b: StorageKey) bool {
-            return a.slot == b.slot and std.mem.eql(u8, &a.address.bytes, &b.address.bytes);
+            return slot_key.bytesEqual(storage_key_size, @ptrCast(&a), @ptrCast(&b));
         }
 
         /// Hashes a slot with the shared `slot_hash`, so a caller that already has
@@ -197,6 +211,11 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
 
 /// Default AccessList type using standard EIP-2929 configuration
 pub const AccessList = createAccessList(AccessListConfig{});
+
+comptime {
+    if (@sizeOf(AccessList.StorageKey) != 52) @compileError("AccessList storage key must be 52 bytes");
+    if (@alignOf(AccessList.StorageKey) != 4) @compileError("AccessList storage key must be 4-byte aligned");
+}
 
 // =============================================================================
 // Tests
@@ -570,4 +589,47 @@ test "AccessList - revert forgets only what was warmed after the checkpoint" {
     // A reverted entry is cold again, and warming it again works.
     try testing.expectEqual(AccessList.COLD_ACCOUNT_ACCESS_COST, try access_list.access_address(dropped));
     try testing.expectEqual(AccessList.WARM_ACCOUNT_ACCESS_COST, try access_list.access_address(dropped));
+}
+
+test "AccessList - packed storage keys differing in one byte or limb are separate slots" {
+    var access_list = AccessList.init(testing.allocator);
+    defer access_list.deinit();
+
+    try testing.expectEqual(@as(usize, 52), @sizeOf(AccessList.StorageKey));
+    const zero = Address{ .bytes = @as([20]u8, @splat(0)) };
+    try testing.expectEqual(AccessList.COLD_SLOAD_COST, try access_list.access_storage_slot(zero, 0));
+    for (0..20) |index| {
+        var address = zero;
+        address.bytes[index] = 0x80;
+        try testing.expect(!access_list.is_storage_slot_warm(address, 0));
+        try testing.expectEqual(AccessList.COLD_SLOAD_COST, try access_list.access_storage_slot(address, 0));
+        try testing.expectEqual(AccessList.WARM_SLOAD_COST, try access_list.access_storage_slot(address, 0));
+    }
+    for (0..4) |limb| {
+        const slot = @as(u256, 1) << @intCast(64 * limb + 63);
+        try testing.expect(!access_list.is_storage_slot_warm(zero, slot));
+        try testing.expectEqual(AccessList.COLD_SLOAD_COST, try access_list.access_storage_slot(zero, slot));
+        try testing.expectEqual(AccessList.WARM_SLOAD_COST, try access_list.access_storage_slot(zero, slot));
+    }
+    try testing.expectEqual(@as(usize, 25), access_list.storage_slots.count());
+}
+
+test "AccessList - warm slots survive growth and a revert drops exactly the later ones" {
+    var access_list = AccessList.init(testing.allocator);
+    defer access_list.deinit();
+
+    const address = Address{ .bytes = @as([20]u8, @splat(7)) };
+    for (0..3000) |index| {
+        const slot = @as(u256, index) << @intCast(64 * (index % 4));
+        try testing.expectEqual(AccessList.COLD_SLOAD_COST, try access_list.access_storage_slot(address, slot));
+    }
+    for (0..3000) |index| {
+        const slot = @as(u256, index) << @intCast(64 * (index % 4));
+        try testing.expectEqual(AccessList.WARM_SLOAD_COST, try access_list.access_storage_slot(address, slot));
+    }
+    access_list.revert(.{ .addresses = 0, .storage_slots = 1000 });
+    for (0..3000) |index| {
+        const slot = @as(u256, index) << @intCast(64 * (index % 4));
+        try testing.expectEqual(index < 1000, access_list.is_storage_slot_warm(address, slot));
+    }
 }

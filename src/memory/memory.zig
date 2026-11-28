@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const MemoryConfig = @import("memory_config.zig").MemoryConfig;
+const Reservation = @import("reservation.zig").Reservation;
 
 // EVM memory constants
 const WORD_SIZE = 32;
@@ -78,11 +79,15 @@ pub fn Memory(config: MemoryConfig) type {
         /// them, whatever `is_owned` says: `deinit` frees nothing through it.
         /// The flag sits in the padding after `checkpoint`.
         owns_buffer: bool,
+        /// True only for a value made by `init_reserved`: `buffer_ptr` is the buffer
+        /// of a `Reservation`, which grows in place by committing pages and never
+        /// through an allocator. The flag sits in the padding after `checkpoint`.
+        reserved: bool,
         buffer_ptr: *std.ArrayList(u8),
 
-        /// Words a `Memory` value takes: on 64-bit, `checkpoint` (u32) + `owns_buffer` (bool)
+        /// Words a `Memory` value takes: on 64-bit, `checkpoint` (u32) and the two flags
         /// fit in one 8-byte word alongside `buffer_ptr` (2 words, +2 when `is_flat`); on
-        /// 32-bit targets `owns_buffer` requires an extra word (3 words, +2 when `is_flat`).
+        /// 32-bit targets the flags require an extra word (3 words, +2 when `is_flat`).
         pub const size_in_words: usize = 1 + (if (@sizeOf(usize) >= 8) @as(usize, 1) else 2) + (if (is_flat) @as(usize, 2) else 0);
 
         comptime {
@@ -109,11 +114,12 @@ pub fn Memory(config: MemoryConfig) type {
         }
 
         /// A view of `buffer_ptr` starting at `checkpoint`, with its inline copy set.
-        inline fn view(buffer_ptr: *std.ArrayList(u8), checkpoint: u32, owns_buffer: bool) Self {
+        inline fn view(buffer_ptr: *std.ArrayList(u8), checkpoint: u32, owns_buffer: bool, reserved: bool) Self {
             var self = Self{
                 .flat = if (comptime is_flat) .{ .data = buffer_ptr.items.ptr, .len = 0 } else .{},
                 .checkpoint = checkpoint,
                 .owns_buffer = owns_buffer,
+                .reserved = reserved,
                 .buffer_ptr = buffer_ptr,
             };
             self.sync();
@@ -127,7 +133,7 @@ pub fn Memory(config: MemoryConfig) type {
                 buffer_ptr.* = std.ArrayList(u8).empty;
                 errdefer buffer_ptr.deinit(allocator);
                 try buffer_ptr.ensureTotalCapacity(allocator, INITIAL_CAPACITY);
-                return view(buffer_ptr, 0, true);
+                return view(buffer_ptr, 0, true, false);
             } else {
                 @compileError("Cannot call init() on borrowed memory type. Use init_borrowed() instead.");
             }
@@ -137,7 +143,16 @@ pub fn Memory(config: MemoryConfig) type {
         /// an owned memory type too: `deinit` on it frees nothing, and the caller
         /// releases the buffer the way it was acquired (for a frame, to its pool).
         pub fn init_borrowed(buffer_ptr: *std.ArrayList(u8), checkpoint: u32) !Self {
-            return view(buffer_ptr, checkpoint, false);
+            return view(buffer_ptr, checkpoint, false, false);
+        }
+
+        /// A view of the buffer of a `Reservation` (a frame memory pool's buffer).
+        /// Like `init_borrowed`, the view owns nothing. Its memory grows by
+        /// committing pages of the reservation in place: the allocator the growing
+        /// functions take is never used, the bytes never move, and a commit the host
+        /// refuses is `MemoryError.OutOfMemory`.
+        pub fn init_reserved(buffer_ptr: *std.ArrayList(u8)) Self {
+            return view(buffer_ptr, 0, false, true);
         }
 
         /// True when `deinit` frees this value's buffer.
@@ -172,6 +187,7 @@ pub fn Memory(config: MemoryConfig) type {
             return BorrowedMemType{
                 .flat = .{},
                 .owns_buffer = false,
+                .reserved = self.reserved,
                 .checkpoint = std.math.cast(u32, self.buffer_ptr.*.items.len) orelse return MemoryError.MemoryOverflow,
                 .buffer_ptr = self.buffer_ptr,
             };
@@ -267,7 +283,7 @@ pub fn Memory(config: MemoryConfig) type {
             // Standard path for larger growth
             const old_len = current_len;
             // Use ensureTotalCapacity + manual growth to control zeroing
-            try self.buffer_ptr.*.ensureTotalCapacity(allocator, required_total);
+            try self.reserveTotal(allocator, required_total);
             self.buffer_ptr.*.items.len = required_total;
 
             // Zero only the new portion with SIMD if applicable
@@ -302,6 +318,13 @@ pub fn Memory(config: MemoryConfig) type {
             } else {
                 @memset(self.buffer_ptr.*.items[old_len..required_total], 0);
             }
+        }
+
+        /// Make the buffer's capacity at least `required_total`: by committing pages
+        /// in place for a reservation, through `allocator` otherwise.
+        inline fn reserveTotal(self: *Self, allocator: std.mem.Allocator, required_total: usize) !void {
+            if (self.reserved) return Reservation.commit(self.buffer_ptr, required_total);
+            return self.buffer_ptr.*.ensureTotalCapacity(allocator, required_total);
         }
 
         // EVM-compliant memory operations that expand to word boundaries
@@ -1284,4 +1307,104 @@ test "W3-14: deinit of an owning Memory is idempotent" {
     memory.deinit(allocator);
     try std.testing.expect(!memory.ownsBuffer());
     memory.deinit(allocator);
+}
+
+test "reserved memory grows in place to the limit without an allocator" {
+    const Pool = @import("frame_memory_pool.zig").FrameMemoryPool(0xFFFFFF);
+    if (!Pool.enabled) return;
+    var pool = Pool.init(std.testing.allocator);
+    defer pool.deinit();
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    // Growth must never reach an allocator: this one fails every request.
+    const never = std.testing.failing_allocator;
+
+    var memory = Mem.init_reserved(try pool.acquire());
+    try std.testing.expect(memory.reserved);
+    try std.testing.expect(!memory.ownsBuffer());
+    try std.testing.expectEqual(@as(usize, 0), memory.size());
+    try memory.set_u256_evm(never, 0, 0xAB);
+    const start = memory.word_ptr_in_bounds(0).?;
+
+    // Grow a word at a time across several commits, then in large steps.
+    var offset: usize = 32;
+    while (offset < 300 * 1024) : (offset += 32) try memory.set_u256_evm(never, offset, offset);
+    while (offset < 0xFFFFFF - 64) : (offset += 1024 * 1024) try memory.set_u256_evm(never, offset, offset);
+    try memory.ensure_capacity(never, 0xFFFFE0);
+    try std.testing.expectEqual(@as(usize, 0xFFFFE0), memory.size());
+
+    // The bytes never moved and every word reads back; untouched bytes are zero.
+    try std.testing.expectEqual(start, memory.word_ptr_in_bounds(0).?);
+    try std.testing.expectEqual(@as(u256, 0xAB), try memory.get_u256(0));
+    offset = 32;
+    while (offset < 300 * 1024) : (offset += 32) {
+        try std.testing.expectEqual(@as(u256, offset), try memory.get_u256(offset));
+    }
+    try std.testing.expectEqual(@as(u256, 0), try memory.get_u256(300 * 1024 + 512));
+    try std.testing.expectEqual(@as(u256, 0), try memory.get_u256(0xFFFFE0 - 32));
+
+    // The limit is enforced before any commit is attempted.
+    try std.testing.expectError(MemoryError.MemoryOverflow, memory.ensure_capacity(never, 0xFFFFE0 + 1));
+    try std.testing.expectEqual(@as(usize, 0xFFFFE0), memory.size());
+
+    // The view owns nothing: `deinit` leaves the buffer to the pool.
+    memory.deinit(never);
+    try std.testing.expect(pool.release(memory.buffer_ptr));
+}
+
+test "reserved memory zeroes the bytes a reused buffer exposes" {
+    const Pool = @import("frame_memory_pool.zig").FrameMemoryPool(0xFFFFFF);
+    if (!Pool.enabled) return;
+    var pool = Pool.init(std.testing.allocator);
+    defer pool.deinit();
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    const never = std.testing.failing_allocator;
+
+    var first = Mem.init_reserved(try pool.acquire());
+    try first.ensure_capacity(never, 128 * 1024);
+    @memset(first.buffer_ptr.items, 0xEE);
+    try std.testing.expect(pool.release(first.buffer_ptr));
+
+    // The next frame gets the same buffer, stale bytes included, and must see zero.
+    var second = Mem.init_reserved(try pool.acquire());
+    try std.testing.expectEqual(first.buffer_ptr, second.buffer_ptr);
+    try std.testing.expectEqual(@as(usize, 0), second.size());
+    try std.testing.expect(second.word_ptr_in_bounds(0) == null);
+    try second.set_byte_evm(never, 5, 0x77);
+    try std.testing.expectEqual(@as(u256, 0x77) << 208, try second.get_u256(0));
+    try second.ensure_capacity(never, 128 * 1024);
+    try std.testing.expect(std.mem.allEqual(u8, try second.get_slice(32, 128 * 1024 - 32), 0));
+    try std.testing.expect(pool.release(second.buffer_ptr));
+}
+
+test "reserved memory reports a refused commit as OutOfMemory and stays intact" {
+    const Pool = @import("frame_memory_pool.zig").FrameMemoryPool(0xFFFFFF);
+    if (!Pool.enabled or builtin.os.tag != .linux) return;
+    var pool = Pool.init(std.testing.allocator);
+    defer pool.deinit();
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    const never = std.testing.failing_allocator;
+
+    var memory = Mem.init_reserved(try pool.acquire());
+    try memory.set_u256_evm(never, 0, 7);
+    const start = memory.word_ptr_in_bounds(0).?;
+
+    // A one-page data-segment limit makes the kernel refuse new writable pages, as
+    // strict overcommit does at the commit limit. Nothing allocates in between.
+    const limit = try std.posix.getrlimit(.DATA);
+    try std.posix.setrlimit(.DATA, .{ .cur = std.heap.pageSize(), .max = limit.max });
+    const refused = memory.ensure_capacity(never, 8 * 1024 * 1024);
+    const refused_write = memory.set_u256_evm(never, 4 * 1024 * 1024, 9);
+    try std.posix.setrlimit(.DATA, limit);
+
+    try std.testing.expectError(MemoryError.OutOfMemory, refused);
+    try std.testing.expectError(MemoryError.OutOfMemory, refused_write);
+    try std.testing.expectEqual(@as(usize, 32), memory.size());
+    try std.testing.expectEqual(start, memory.word_ptr_in_bounds(0).?);
+    try std.testing.expectEqual(@as(u256, 7), try memory.get_u256(0));
+
+    // With the limit restored the same growth succeeds.
+    try memory.ensure_capacity(never, 8 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), memory.size());
+    try std.testing.expectEqual(@as(u256, 7), try memory.get_u256(0));
+    try std.testing.expect(pool.release(memory.buffer_ptr));
 }

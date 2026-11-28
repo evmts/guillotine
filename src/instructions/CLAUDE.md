@@ -109,9 +109,17 @@ not a synthetic opcode.
 
 ## Synthetic opcodes
 
-Dispatch fuses common sequences (PUSH+op, PUSH+JUMP, ISZERO+JUMPI and others) into
-one handler. Small operands are stored inline in the schedule; wider ones go to the
-constant pool. A synthetic handler passes its synthetic opcode to `N.before`, and the
+Dispatch fuses common sequences (PUSH+op, PUSH+JUMP, ISZERO+JUMPI, EQ/LT/GT+JUMPI and
+others) into one handler. Every operand is stored inline in the schedule as 64-bit
+limbs, least significant first: one limb for a value that fits 64 bits (`*_INLINE`),
+two to four for a wider one (`*_LIMBS2..4`, read with `N.inlineOperand`). The limb
+count comes from the value, not the PUSH width. `AND_MASK160` (`PUSH (2^160 - 1); AND`)
+and `PUSH_MEMORY_OUT_OF_BOUNDS` (PUSH + MLOAD/MSTORE/MSTORE8 with an offset wider than
+64 bits, halts with OutOfBounds) carry no metadata. `PUSH_SHL_INLINE` and
+`PUSH_SHR_INLINE` fuse only PUSH0/PUSH1 shifts, on forks that define SHL and SHR. PUSH0
+fuses like any other PUSH on forks that define it. `fused_limb_ops.zig` holds the limb
+arithmetic of the handlers that work on the top-of-stack registers. A synthetic handler
+passes its synthetic opcode to `N.before`, and the
 tracer steps the reference interpreter once per fused bytecode instruction.
 
 `-Devm-enable-fusion=false` builds without fusion; both modes must pass

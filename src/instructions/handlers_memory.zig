@@ -417,387 +417,407 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
-const Address = @import("voltaire").Address;
+const primitives = @import("voltaire");
+const OpcodeEnum = @import("../opcodes/opcode.zig").Opcode;
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
+/// Test-only bytecode builder and runner. A test appends pushes and memory opcodes, then
+/// returns stack words or a memory range from one call to the program.
+const TestProgram = struct {
+    code: [24576]u8 = undefined,
+    len: usize = 0,
+
+    const default_gas: u64 = 1_000_000;
+
+    const Outcome = struct {
+        success: bool,
+        reverted: bool,
+        /// Gas charged to the transaction, including the 21000 intrinsic gas.
+        gas_used: u64,
+        output: []u8,
+
+        fn deinit(self: *Outcome) void {
+            testing.allocator.free(self.output);
+        }
+
+        /// The `index`-th 32-byte word of the output.
+        fn word(self: *const Outcome, index: usize) !u256 {
+            if ((index + 1) * 32 > self.output.len) return error.WordNotReturned;
+            return std.mem.readInt(u256, self.output[index * 32 ..][0..32], .big);
+        }
+    };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: OpcodeEnum) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    /// PUSH`width` `value`; `value` must fit in `width` bytes.
+    fn pushN(self: *TestProgram, width: u8, value: u256) !void {
+        if (width == 0 or width > 32) return error.InvalidPushWidth;
+        if (width < 32 and (value >> @intCast(@as(u16, width) * 8)) != 0) return error.ValueTooWide;
+        try self.byte(@backingInt(OpcodeEnum.PUSH1) + width - 1);
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        for (bytes[32 - width ..]) |b| try self.byte(b);
+    }
+
+    /// PUSH32 `value`.
+    fn push(self: *TestProgram, value: u256) !void {
+        try self.pushN(32, value);
+    }
+
+    /// MSTORE `value` at `offset`.
+    fn mstore(self: *TestProgram, offset: u256, value: u256) !void {
+        try self.push(value);
+        try self.push(offset);
+        try self.op(.MSTORE);
+    }
+
+    /// MSTORE8 the low byte of `value` at `offset`.
+    fn mstore8(self: *TestProgram, offset: u16, value: u8) !void {
+        try self.pushN(1, value);
+        try self.pushN(2, offset);
+        try self.op(.MSTORE8);
+    }
+
+    /// MCOPY with the EIP-5656 operands: `dest` on top, then `src`, then `len`.
+    fn mcopy(self: *TestProgram, dest: u256, src: u256, len: u256) !void {
+        try self.push(len);
+        try self.push(src);
+        try self.push(dest);
+        try self.op(.MCOPY);
+    }
+
+    /// Stores `data` in memory at `offset`, 32 bytes at a time (the last word zero-padded).
+    fn storeBytes(self: *TestProgram, offset: u256, data: []const u8) !void {
+        var start: usize = 0;
+        while (start < data.len) : (start += 32) {
+            var chunk: [32]u8 = @splat(0);
+            const end = @min(start + 32, data.len);
+            @memcpy(chunk[0 .. end - start], data[start..end]);
+            try self.mstore(offset + start, std.mem.readInt(u256, &chunk, .big));
+        }
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    /// The words are written over memory [0, 32 * count).
+    fn returnTop(self: *TestProgram, count: usize) !void {
+        for (0..count) |index| {
+            try self.pushN(2, index * 32);
+            try self.op(.MSTORE);
+        }
+        try self.pushN(2, count * 32);
+        try self.op(.PUSH0);
+        try self.op(.RETURN);
+    }
+
+    /// Appends code that returns memory [offset, offset + len).
+    fn returnMemory(self: *TestProgram, offset: u256, len: u256) !void {
+        try self.push(len);
+        try self.push(offset);
+        try self.op(.RETURN);
+    }
+
+    fn run(self: *const TestProgram) !Outcome {
+        return self.runWithGas(default_gas);
+    }
+
+    fn runWithGas(self: *const TestProgram, gas: u64) !Outcome {
+        const allocator = testing.allocator;
+        var db = TestEvm.Db.init(allocator);
+        defer db.deinit();
+
+        const caller: primitives.Address = .{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+        const contract: primitives.Address = .{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+        const code_hash = try db.set_code(self.code[0..self.len]);
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        var evm = try TestEvm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, caller);
+        defer evm.deinit();
+
+        var result = evm.call(.{ .call = .{
+            .caller = caller,
+            .to = contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas,
+        } });
+        defer result.deinit(allocator);
+        return .{
+            .success = result.success,
+            .reverted = result.reverted,
+            .gas_used = gas - result.gas_left,
+            .output = try allocator.dupe(u8, result.output),
+        };
+    }
+
+    /// Runs with `gas` and expects an exceptional halt: no success, no revert, all gas used.
+    fn expectHaltWithGas(self: *const TestProgram, gas: u64) !void {
+        var outcome = try self.runWithGas(gas);
+        defer outcome.deinit();
+        try testing.expect(!outcome.success);
+        try testing.expect(!outcome.reverted);
+        try testing.expectEqual(gas, outcome.gas_used);
+    }
+
+    fn expectHalt(self: *const TestProgram) !void {
+        try self.expectHaltWithGas(default_gas);
+    }
+
+    /// Runs the program and expects its top stack items to be `expected`, top first.
+    fn expectTop(self: *const TestProgram, expected: []const u256) !void {
+        var program = self.*;
+        try program.returnTop(expected.len);
+        var outcome = try program.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        try testing.expectEqual(expected.len * 32, outcome.output.len);
+        for (expected, 0..) |value, index| try testing.expectEqual(value, try outcome.word(index));
+    }
+
+    /// Runs the program and expects memory [offset, offset + expected.len) to hold `expected`.
+    fn expectMemory(self: *const TestProgram, offset: u256, expected: []const u8) !void {
+        var program = self.*;
+        try program.returnMemory(offset, expected.len);
+        var outcome = try program.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        try testing.expectEqualSlices(u8, expected, outcome.output);
+    }
+
+    /// Gas the successful program charges, intrinsic gas included.
+    fn gasUsed(self: *const TestProgram) !u64 {
+        var outcome = try self.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        return outcome.gas_used;
+    }
 };
 
-const TestFrame = Frame(test_config);
-
-fn createTestFrame(allocator: std.mem.Allocator) !TestFrame {
-    _ = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrame.init(allocator, 1_000_000, Address.ZERO_ADDRESS, value.*, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
+/// Memory cost of `bytes` of active memory (Yellow Paper C_mem): 3 per word plus words^2 / 512.
+fn memoryCost(bytes: u64) u64 {
+    const words = (bytes + 31) / 32;
+    return 3 * words + words * words / 512;
 }
 
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(self: *TestFrame, cursor: [*]const TestFrame.Dispatch.Item) TestFrame.Error!noreturn {
-            _ = self;
-            _ = cursor;
-            // Return error to stop execution instead of continuing
-            return TestFrame.Error.InvalidOpcode;
-        }
-    }.handler;
-
-    // Use static storage to avoid dangling pointer
-    const static = struct {
-        var cursor: [1]TestFrame.Dispatch.Item = undefined;
-    };
-    static.cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    return TestFrame.Dispatch{
-        .cursor = &static.cursor,
-        .bytecode_length = 0,
-    };
+/// Big-endian bytes of `value`.
+fn wordBytes(value: u256) [32]u8 {
+    var bytes: [32]u8 = undefined;
+    std.mem.writeInt(u256, &bytes, value, .big);
+    return bytes;
 }
 
 test "MLOAD opcode - basic load" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store a value at offset 0
-    frame.memory.set_u256_evm(0, 0x1234567890ABCDEF) catch unreachable;
-
-    // Load from offset 0
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    try testing.expectEqual(@as(u256, 0x1234567890ABCDEF), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.mstore(0, 0x1234567890ABCDEF);
+    try program.push(0);
+    try program.op(.MLOAD);
+    try program.expectTop(&.{0x1234567890ABCDEF});
 }
 
 test "MLOAD opcode - load from uninitialized memory" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Load from offset 64 (uninitialized, should return 0)
-    try frame.stack.push(64);
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.push(64);
+    try program.op(.MLOAD);
+    try program.expectTop(&.{0});
 }
 
 test "MSTORE opcode - basic store" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store 0xDEADBEEF at offset 32
-    try frame.stack.push(32); // offset
-    try frame.stack.push(0xDEADBEEF); // value
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mstore(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Verify the value was stored
-    const stored_value = frame.memory.get_u256_evm(32) catch unreachable;
-    try testing.expectEqual(@as(u256, 0xDEADBEEF), stored_value);
+    var program = TestProgram{};
+    try program.mstore(32, 0xDEADBEEF);
+    var expected: [64]u8 = @splat(0);
+    expected[32..64].* = wordBytes(0xDEADBEEF);
+    try program.expectMemory(0, &expected);
 }
 
 test "MSTORE8 opcode - store single byte" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store byte 0xFF at offset 0
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0x11FF); // value (only 0xFF will be stored)
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mstore8(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Verify only the least significant byte was stored
-    const stored_byte = frame.memory.get_byte(0) catch unreachable;
-    try testing.expectEqual(@as(u8, 0xFF), stored_byte);
+    var program = TestProgram{};
+    try program.push(0x11FF);
+    try program.push(0);
+    try program.op(.MSTORE8);
+    var expected: [32]u8 = @splat(0);
+    expected[0] = 0xFF;
+    try program.expectMemory(0, &expected);
 }
 
 test "MSIZE opcode - memory size tracking" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Initial memory size should be 0
-    var dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.msize(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
-
-    // Store at offset 31 - should expand memory to 32 bytes
-    frame.memory.set_byte_evm(testing.allocator, 31, 0xFF) catch unreachable;
-
-    dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.msize(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-    try testing.expectEqual(@as(u256, 32), try frame.stack.pop());
-
-    // Store at offset 63 - should expand memory to 64 bytes
-    frame.memory.set_byte_evm(testing.allocator, 63, 0xFF) catch unreachable;
-
-    dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.msize(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-    try testing.expectEqual(@as(u256, 64), try frame.stack.pop());
+    var program = TestProgram{};
+    try program.op(.MSIZE);
+    try program.mstore8(31, 0xFF);
+    try program.op(.MSIZE);
+    try program.mstore8(63, 0xFF);
+    try program.op(.MSIZE);
+    try program.expectTop(&.{ 64, 32, 0 });
 }
 
 test "MCOPY opcode - basic copy" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store some data at source location
-    frame.memory.set_u256_evm(0, 0x1234567890ABCDEF) catch unreachable;
-
-    // Copy from offset 0 to offset 32, size 32 bytes
-    // Stack order: [dest, src, length]
-    try frame.stack.push(32); // length
-    try frame.stack.push(0); // src
-    try frame.stack.push(32); // dest
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Verify the data was copied
-    const copied_value = frame.memory.get_u256_evm(32) catch unreachable;
-    try testing.expectEqual(@as(u256, 0x1234567890ABCDEF), copied_value);
+    var program = TestProgram{};
+    try program.mstore(0, 0x1234567890ABCDEF);
+    try program.mcopy(32, 0, 32);
+    try program.expectMemory(32, &wordBytes(0x1234567890ABCDEF));
 }
 
 test "MCOPY opcode - overlapping copy" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.mstore(0, 0x1111111111111111);
+    try program.mstore(32, 0x2222222222222222);
+    try program.mcopy(16, 0, 48);
 
-    // Store pattern at offset 0
-    frame.memory.set_u256_evm(0, 0x1111111111111111) catch unreachable;
-    frame.memory.set_u256_evm(32, 0x2222222222222222) catch unreachable;
-
-    // Copy from offset 0 to offset 16, size 48 bytes (overlapping)
-    // Stack order: [dest, src, length]
-    try frame.stack.push(48); // length
-    try frame.stack.push(0); // src
-    try frame.stack.push(16); // dest
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Check results
-    const val1 = frame.memory.get_u256_evm(0) catch unreachable;
-    const val2 = frame.memory.get_u256_evm(16) catch unreachable;
-
-    try testing.expectEqual(@as(u256, 0x1111111111111111), val1);
-    try testing.expectEqual(@as(u256, 0x1111111111111111), val2);
+    // MCOPY copies as if through an intermediate buffer (EIP-5656).
+    var expected: [64]u8 = @splat(0);
+    expected[0..32].* = wordBytes(0x1111111111111111);
+    expected[32..64].* = wordBytes(0x2222222222222222);
+    @memmove(expected[16..64], expected[0..48]);
+    try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, expected[0..32], .big));
+    try testing.expectEqual(@as(u256, 0x1111111111111111), std.mem.readInt(u256, expected[16..48], .big));
+    try program.expectMemory(0, &expected);
 }
 
 test "MCOPY opcode - zero size" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // A zero-length copy expands no memory, whatever the offsets, and costs only its 3 static gas.
+    var program = TestProgram{};
+    try program.mcopy(100, 200, 0);
+    try program.op(.MSIZE);
+    try program.expectTop(&.{0});
 
-    // Copy with size 0 should be no-op
-    // Stack order: [dest, src, length]
-    try frame.stack.push(0); // length
-    try frame.stack.push(200); // src
-    try frame.stack.push(100); // dest
+    var base = TestProgram{};
+    try base.push(0);
+    try base.push(200);
+    try base.push(100);
+    try base.op(.POP);
+    try base.op(.POP);
+    try base.op(.POP);
+    var copy = TestProgram{};
+    try copy.mcopy(100, 200, 0);
+    try testing.expectEqual(try base.gasUsed() - 3 * 2 + 3, try copy.gasUsed());
+}
 
-    const initial_msize = frame.memory.len();
+test "MCOPY opcode - source past the end of memory reads zeros" {
+    var program = TestProgram{};
+    try program.mstore(0, std.math.maxInt(u256));
+    try program.mcopy(0, 64, 32);
+    try program.op(.MSIZE);
+    try program.expectTop(&.{96});
 
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Memory size should not change
-    try testing.expectEqual(initial_msize, frame.memory.len());
+    var copied = TestProgram{};
+    try copied.mstore(0, std.math.maxInt(u256));
+    try copied.mcopy(0, 64, 32);
+    try copied.expectMemory(0, &(@as([96]u8, @splat(0))));
 }
 
 test "memory operations - gas consumption" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var base = TestProgram{};
+    try base.push(0);
+    try base.op(.POP);
+    var first = TestProgram{};
+    try first.push(0);
+    try first.op(.MLOAD);
+    try first.op(.POP);
+    // MLOAD costs 3 static gas plus the expansion to one word; POP replaces nothing.
+    try testing.expectEqual(try base.gasUsed() + 3 + memoryCost(32), try first.gasUsed());
 
-    // Set initial gas
-    frame.gas_remaining = 100_000;
-    const initial_gas = frame.gas_remaining;
-
-    // MLOAD from offset 0
-    try frame.stack.push(0);
-    var dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Gas should be consumed
-    try testing.expect(frame.gas_remaining < initial_gas);
-
-    // MLOAD from large offset should consume more gas due to memory expansion
-    const gas_before_expansion = frame.gas_remaining;
-    try frame.stack.push(10000);
-    dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    const gas_consumed = gas_before_expansion - frame.gas_remaining;
-    try testing.expect(gas_consumed > GasConstants.GasFastestStep);
+    var second = first;
+    try second.push(10000);
+    try second.op(.MLOAD);
+    try second.op(.POP);
+    var second_base = first;
+    try second_base.push(10000);
+    try second_base.op(.POP);
+    // The second MLOAD pays only the growth from 32 bytes to 10032 bytes.
+    const expansion = memoryCost(10032) - memoryCost(32);
+    try testing.expectEqual(@as(u64, 1131), expansion);
+    try testing.expectEqual(try second_base.gasUsed() + 3 + expansion, try second.gasUsed());
 }
 
 test "MSTORE opcode - out of gas" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // 21000 intrinsic + 6 (two PUSH32) + 3 (MSTORE) static gas, then expansion to 1032 bytes.
+    var program = TestProgram{};
+    try program.mstore(1000, 42);
+    const needed: u64 = 21000 + 9 + memoryCost(1032);
+    try testing.expectEqual(@as(u64, 101), memoryCost(1032));
+    try program.expectHaltWithGas(needed - 1);
 
-    // Set very low gas
-    frame.gas_remaining = 1;
-
-    // Try to store at offset that requires memory expansion
-    try frame.stack.push(1000); // offset
-    try frame.stack.push(42); // value
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.MemoryHandlers.mstore(&frame, dispatch.cursor);
-
-    try testing.expectError(TestFrame.Error.OutOfGas, result);
+    var outcome = try program.runWithGas(needed);
+    defer outcome.deinit();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(needed, outcome.gas_used);
 }
 
 // ====== COMPREHENSIVE TESTS ======
 
-// MLOAD edge cases
 test "MLOAD opcode - boundary values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test loading from various boundaries
-    const test_cases = [_]struct { offset: usize, value: u256 }{
+    const cases = [_]struct { offset: u256, value: u256 }{
         .{ .offset = 0, .value = 0x1111111111111111 },
         .{ .offset = 31, .value = 0x2222222222222222 }, // Boundary crossing
         .{ .offset = 32, .value = 0x3333333333333333 },
         .{ .offset = 64, .value = 0x4444444444444444 },
         .{ .offset = 1024, .value = 0x5555555555555555 }, // Large offset
     };
-
-    for (test_cases) |tc| {
-        frame.memory.set_u256_evm(tc.offset, tc.value) catch unreachable;
-        try frame.stack.push(tc.offset);
-
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-
-        const loaded = try frame.stack.pop();
-        try testing.expectEqual(tc.value, loaded);
+    var program = TestProgram{};
+    for (cases) |case| {
+        try program.mstore(case.offset, case.value);
+        try program.push(case.offset);
+        try program.op(.MLOAD);
     }
+    var expected: [cases.len]u256 = undefined;
+    for (cases, 0..) |case, index| expected[cases.len - 1 - index] = case.value;
+    try program.expectTop(&expected);
 }
 
 test "MLOAD opcode - cross-boundary reads" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Set up memory with pattern
-    for (0..64) |i| {
-        frame.memory.set_byte_evm(testing.allocator, @as(u32, @intCast(i)), @as(u8, @truncate(i))) catch unreachable;
-    }
-
-    // Load from offset 5 (not aligned to word boundary)
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    const loaded = try frame.stack.pop();
-
-    // Verify we loaded bytes 5-36
-    var expected: u256 = 0;
-    for (5..37) |i| {
-        expected = (expected << 8) | @as(u256, @truncate(i));
-    }
-    try testing.expectEqual(expected, loaded);
+    var pattern: [64]u8 = undefined;
+    for (&pattern, 0..) |*b, index| b.* = @intCast(index);
+    var program = TestProgram{};
+    try program.storeBytes(0, &pattern);
+    try program.push(5);
+    try program.op(.MLOAD);
+    // Bytes 5..36 read as one big-endian word.
+    try program.expectTop(&.{std.mem.readInt(u256, pattern[5..37], .big)});
 }
 
 test "MLOAD opcode - max offset" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Try to load from max offset
-    try frame.stack.push(std.math.maxInt(u256));
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor);
-
-    try testing.expectError(TestFrame.Error.OutOfBounds, result);
+    var program = TestProgram{};
+    try program.push(std.math.maxInt(u256));
+    try program.op(.MLOAD);
+    try program.expectHalt();
 }
 
 test "MLOAD opcode - memory expansion tracking" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Initial memory size
-    try testing.expectEqual(@as(usize, 0), frame.memory.len());
-
-    // Load from offset 100 (should expand to 132 bytes)
-    try frame.stack.push(100);
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Memory should be expanded to next 32-byte boundary
-    try testing.expectEqual(@as(usize, 128), frame.memory.len()); // 100 + 32 = 132, rounded to 128
-
-    _ = try frame.stack.pop(); // Clear result
+    var program = TestProgram{};
+    try program.op(.MSIZE);
+    try program.push(100);
+    try program.op(.MLOAD);
+    try program.op(.POP);
+    try program.op(.MSIZE);
+    // Bytes [100, 132) are touched: memory grows to the next word boundary, 160.
+    try program.expectTop(&.{ 160, 0 });
 }
 
-// MSTORE comprehensive tests
 test "MSTORE opcode - patterns" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store various patterns
     const patterns = [_]u256{
         0,
         std.math.maxInt(u256),
@@ -805,628 +825,294 @@ test "MSTORE opcode - patterns" {
         0x0000000000000000FFFFFFFFFFFFFFFFFFFFFFFF0000000000000000FFFFFFFF,
         1,
     };
-
-    for (patterns, 0..) |pattern, i| {
-        const offset = i * 32;
-        try frame.stack.push(@as(u256, offset)); // offset
-        try frame.stack.push(pattern); // value
-
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.mstore(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-
-        // Verify stored
-        const stored = frame.memory.get_u256_evm(offset) catch unreachable;
-        try testing.expectEqual(pattern, stored);
+    var program = TestProgram{};
+    var expected: [patterns.len * 32]u8 = undefined;
+    for (patterns, 0..) |pattern, index| {
+        try program.mstore(index * 32, pattern);
+        expected[index * 32 ..][0..32].* = wordBytes(pattern);
     }
+    try program.expectMemory(0, &expected);
 }
 
 test "MSTORE opcode - overwrite existing data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store initial value
-    frame.memory.set_u256_evm(64, 0x1111111111111111) catch unreachable;
-
-    // Overwrite with new value
-    try frame.stack.push(64); // offset
-    try frame.stack.push(0x2222222222222222); // value
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mstore(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Verify overwritten
-    const stored = frame.memory.get_u256_evm(64) catch unreachable;
-    try testing.expectEqual(@as(u256, 0x2222222222222222), stored);
+    var program = TestProgram{};
+    try program.mstore(64, 0x1111111111111111);
+    try program.mstore(64, 0x2222222222222222);
+    try program.expectMemory(64, &wordBytes(0x2222222222222222));
 }
 
 test "MSTORE opcode - unaligned writes" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store at unaligned offset 13
     const value: u256 = 0xAABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899;
-    try frame.stack.push(13); // offset
-    try frame.stack.push(value); // value
+    var program = TestProgram{};
+    try program.mstore(13, value);
+    try program.op(.MSIZE);
+    try program.expectTop(&.{64});
 
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mstore(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Read back and verify
-    const stored = frame.memory.get_u256_evm(13) catch unreachable;
-    try testing.expectEqual(value, stored);
-
-    // Also verify no corruption of adjacent memory
-    const before = frame.memory.get_u256_evm(0) catch unreachable;
-    try testing.expectEqual(@as(u256, 0), before); // Should still be zero
+    var stored = TestProgram{};
+    try stored.mstore(13, value);
+    var expected: [64]u8 = @splat(0);
+    expected[13..45].* = wordBytes(value);
+    try stored.expectMemory(0, &expected);
 }
 
-// MSTORE8 comprehensive tests
 test "MSTORE8 opcode - all byte values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store all possible byte values
-    for (0..256) |i| {
-        try frame.stack.push(i); // offset
-        try frame.stack.push(i); // value (will be truncated to u8)
-
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.mstore8(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-
-        const stored = frame.memory.get_byte(@as(u32, @intCast(i))) catch unreachable;
-        try testing.expectEqual(@as(u8, @truncate(i)), stored);
+    var program = TestProgram{};
+    var expected: [256]u8 = undefined;
+    for (0..256) |index| {
+        try program.mstore8(@intCast(index), @intCast(index));
+        expected[index] = @intCast(index);
     }
+    try program.expectMemory(0, &expected);
 }
 
 test "MSTORE8 opcode - truncation" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test that only least significant byte is stored
-    const test_values = [_]u256{
-        0x1234567890ABCDEF, // Should store 0xEF
-        0xFFFFFFFFFFFFFF00, // Should store 0x00
-        0x0000000000000011, // Should store 0x11
-        std.math.maxInt(u256), // Should store 0xFF
+    const values = [_]u256{
+        0x1234567890ABCDEF, // Stores 0xEF
+        0xFFFFFFFFFFFFFF00, // Stores 0x00
+        0x0000000000000011, // Stores 0x11
+        std.math.maxInt(u256), // Stores 0xFF
     };
-
-    for (test_values, 0..) |value, i| {
-        try frame.stack.push(i * 4); // offset
-        try frame.stack.push(value); // value
-
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.mstore8(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-
-        const stored = frame.memory.get_byte(@as(u32, @intCast(i * 4))) catch unreachable;
-        try testing.expectEqual(@as(u8, @truncate(value)), stored);
+    var program = TestProgram{};
+    var expected: [16]u8 = @splat(0);
+    for (values, 0..) |value, index| {
+        try program.push(value);
+        try program.push(index * 4);
+        try program.op(.MSTORE8);
+        expected[index * 4] = @truncate(value);
     }
+    try program.expectMemory(0, &expected);
 }
 
 test "MSTORE8 opcode - memory expansion" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.mstore8(1000, 0xFF);
+    try program.op(.MSIZE);
+    // Byte 1000 lies in word 31, so memory grows to 32 words.
+    try program.expectTop(&.{1024});
 
-    // Store byte at high offset
-    try frame.stack.push(1000); // offset
-    try frame.stack.push(0xFF); // value
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mstore8(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Memory should expand to accommodate
-    try testing.expect(frame.memory.len() >= 1001);
-
-    // Verify byte was stored
-    const stored = frame.memory.get_byte(1000) catch unreachable;
-    try testing.expectEqual(@as(u8, 0xFF), stored);
+    var stored = TestProgram{};
+    try stored.mstore8(1000, 0xFF);
+    try stored.expectMemory(999, &.{ 0x00, 0xFF, 0x00 });
 }
 
 test "MSTORE8 opcode - consecutive writes" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Write string "Hello"
     const hello = "Hello";
-    for (hello, 0..) |char, i| {
-        try frame.stack.push(i); // offset
-        try frame.stack.push(@as(u256, char)); // value
-
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.mstore8(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-    }
-
-    // Read back and verify
-    for (hello, 0..) |expected_char, i| {
-        const stored = frame.memory.get_byte(@as(u32, @intCast(i))) catch unreachable;
-        try testing.expectEqual(expected_char, stored);
-    }
+    var program = TestProgram{};
+    for (hello, 0..) |char, index| try program.mstore8(@intCast(index), char);
+    try program.expectMemory(0, hello);
 }
 
-// MSIZE comprehensive tests
 test "MSIZE opcode - growth tracking" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test various memory operations and size tracking
-    const operations = [_]struct { action: enum { mload, mstore, mstore8 }, offset: usize, expected_size: usize }{
-        .{ .action = .mload, .offset = 0, .expected_size = 32 },
-        .{ .action = .mstore, .offset = 32, .expected_size = 64 },
-        .{ .action = .mstore8, .offset = 65, .expected_size = 96 }, // Rounds to 32-byte boundary
-        .{ .action = .mload, .offset = 100, .expected_size = 128 },
-        .{ .action = .mstore, .offset = 1000, .expected_size = 1024 },
-    };
-
-    for (operations) |op| {
-        switch (op.action) {
-            .mload => {
-                try frame.stack.push(op.offset);
-                const dispatch = createMockDispatch();
-                _ = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor) catch |err| switch (err) {
-                    TestFrame.Error.InvalidOpcode => {},
-                    else => return err,
-                };
-                _ = try frame.stack.pop(); // Discard result
-            },
-            .mstore => {
-                try frame.stack.push(op.offset);
-                try frame.stack.push(0xABCD);
-                const dispatch = createMockDispatch();
-                _ = TestFrame.MemoryHandlers.mstore(&frame, dispatch.cursor) catch |err| switch (err) {
-                    TestFrame.Error.InvalidOpcode => {},
-                    else => return err,
-                };
-            },
-            .mstore8 => {
-                try frame.stack.push(op.offset);
-                try frame.stack.push(0xFF);
-                const dispatch = createMockDispatch();
-                _ = TestFrame.MemoryHandlers.mstore8(&frame, dispatch.cursor) catch |err| switch (err) {
-                    TestFrame.Error.InvalidOpcode => {},
-                    else => return err,
-                };
-            },
-        }
-
-        // Check MSIZE
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.msize(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-        const size = try frame.stack.pop();
-        try testing.expectEqual(@as(u256, op.expected_size), size);
-    }
+    var program = TestProgram{};
+    try program.push(0);
+    try program.op(.MLOAD);
+    try program.op(.POP);
+    try program.op(.MSIZE); // [0, 32)
+    try program.mstore(32, 0xABCD);
+    try program.op(.MSIZE); // [32, 64)
+    try program.mstore8(65, 0xFF);
+    try program.op(.MSIZE); // byte 65 lies in word 2
+    try program.push(100);
+    try program.op(.MLOAD);
+    try program.op(.POP);
+    try program.op(.MSIZE); // [100, 132) ends in word 4
+    try program.mstore(1000, 0xABCD);
+    try program.op(.MSIZE); // [1000, 1032) ends in word 32
+    try program.expectTop(&.{ 1056, 160, 96, 64, 32 });
 }
 
 test "MSIZE opcode - no spurious growth" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Access memory at offset 31 (should grow to 32)
-    frame.memory.set_byte_evm(testing.allocator, 31, 0xFF) catch unreachable;
-
-    // Check size multiple times - should remain constant
-    for (0..5) |_| {
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.msize(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-        const size = try frame.stack.pop();
-        try testing.expectEqual(@as(u256, 32), size);
-    }
+    var program = TestProgram{};
+    try program.mstore8(31, 0xFF);
+    for (0..5) |_| try program.op(.MSIZE);
+    try program.expectTop(&.{ 32, 32, 32, 32, 32 });
 }
 
-// MCOPY comprehensive tests
 test "MCOPY opcode - various sizes" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test copying different sizes
-    const sizes = [_]usize{ 1, 31, 32, 33, 64, 100, 1024 };
-
-    for (sizes) |size| {
-        // Fill source with pattern
-        for (0..size) |i| {
-            frame.memory.set_byte_evm(testing.allocator, @as(u32, @intCast(i)), @as(u8, @truncate(i & 0xFF))) catch unreachable;
-        }
-
-        // Copy to destination at offset 2000
-        // Stack order: [dest, src, length]
-        try frame.stack.push(size); // length
-        try frame.stack.push(0); // src
-        try frame.stack.push(2000); // dest
-
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-
-        // Verify all bytes copied correctly
-        for (0..size) |i| {
-            const src_byte = frame.memory.get_byte(@as(u32, @intCast(i))) catch unreachable;
-            const dst_byte = frame.memory.get_byte(@as(u32, @intCast(2000 + i))) catch unreachable;
-            try testing.expectEqual(src_byte, dst_byte);
-        }
+    var pattern: [1024 + 32]u8 = undefined;
+    for (&pattern, 0..) |*b, index| b.* = @truncate(index);
+    for ([_]usize{ 1, 31, 32, 33, 64, 100, 1024 }) |size| {
+        var program = TestProgram{};
+        try program.storeBytes(0, pattern[0..size]);
+        try program.mcopy(2000, 0, size);
+        // The copy ends exactly at 2000 + size: the next 32 bytes stay zero.
+        var expected: [1024 + 32]u8 = @splat(0);
+        @memcpy(expected[0..size], pattern[0..size]);
+        try program.expectMemory(2000, expected[0 .. size + 32]);
     }
 }
 
 test "MCOPY opcode - self-overlapping forward" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.mstore(0, 0xAAAAAAAA);
+    try program.mstore(32, 0xBBBBBBBB);
+    try program.mstore(64, 0xCCCCCCCC);
+    try program.mcopy(16, 0, 64);
 
-    // Setup: [AAAA][BBBB][CCCC]
-    frame.memory.set_u256_evm(0, 0xAAAAAAAA) catch unreachable;
-    frame.memory.set_u256_evm(32, 0xBBBBBBBB) catch unreachable;
-    frame.memory.set_u256_evm(64, 0xCCCCCCCC) catch unreachable;
-
-    // Copy from 0 to 16 with size 64 (overlapping forward)
-    // Stack order: [dest, src, length]
-    try frame.stack.push(64); // length
-    try frame.stack.push(0); // src
-    try frame.stack.push(16); // dest
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Verify correct copying with overlap
-    const val0 = frame.memory.get_u256_evm(0) catch unreachable;
-    const val16 = frame.memory.get_u256_evm(16) catch unreachable;
-    const val32 = frame.memory.get_u256_evm(32) catch unreachable;
-    const val48 = frame.memory.get_u256_evm(48) catch unreachable;
-
-    try testing.expectEqual(@as(u256, 0xAAAAAAAA), val0);
-    try testing.expectEqual(@as(u256, 0xAAAAAAAA), val16);
-    try testing.expectEqual(@as(u256, 0xBBBBBBBB), val32);
-    try testing.expectEqual(@as(u256, 0xBBBBBBBB), val48);
+    var expected: [96]u8 = undefined;
+    expected[0..32].* = wordBytes(0xAAAAAAAA);
+    expected[32..64].* = wordBytes(0xBBBBBBBB);
+    expected[64..96].* = wordBytes(0xCCCCCCCC);
+    @memmove(expected[16..80], expected[0..64]);
+    try testing.expectEqual(@as(u256, 0xAAAAAAAA), std.mem.readInt(u256, expected[16..48], .big));
+    try testing.expectEqual(@as(u256, 0xBBBBBBBB), std.mem.readInt(u256, expected[48..80], .big));
+    try program.expectMemory(0, &expected);
 }
 
 test "MCOPY opcode - self-overlapping backward" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.mstore(32, 0x11111111);
+    try program.mstore(64, 0x22222222);
+    try program.mcopy(16, 32, 64);
 
-    // Setup pattern
-    frame.memory.set_u256_evm(32, 0x11111111) catch unreachable;
-    frame.memory.set_u256_evm(64, 0x22222222) catch unreachable;
-
-    // Copy from 32 to 16 with size 64 (overlapping backward)
-    // Stack order: [dest, src, length]
-    try frame.stack.push(64); // length
-    try frame.stack.push(32); // src
-    try frame.stack.push(16); // dest
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Verify
-    const val16 = frame.memory.get_u256_evm(16) catch unreachable;
-    const val48 = frame.memory.get_u256_evm(48) catch unreachable;
-
-    try testing.expectEqual(@as(u256, 0x11111111), val16);
-    try testing.expectEqual(@as(u256, 0x22222222), val48);
+    var expected: [96]u8 = @splat(0);
+    expected[32..64].* = wordBytes(0x11111111);
+    expected[64..96].* = wordBytes(0x22222222);
+    @memmove(expected[16..80], expected[32..96]);
+    try testing.expectEqual(@as(u256, 0x11111111), std.mem.readInt(u256, expected[16..48], .big));
+    try testing.expectEqual(@as(u256, 0x22222222), std.mem.readInt(u256, expected[48..80], .big));
+    try program.expectMemory(0, &expected);
 }
 
 test "MCOPY opcode - exact overlap" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store pattern
-    frame.memory.set_u256_evm(100, 0xDEADBEEF) catch unreachable;
-
-    // Copy to same location (should be no-op)
-    // Stack order: [dest, src, length]
-    try frame.stack.push(32); // length
-    try frame.stack.push(100); // src
-    try frame.stack.push(100); // dest
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Should still be same value
-    const val = frame.memory.get_u256_evm(100) catch unreachable;
-    try testing.expectEqual(@as(u256, 0xDEADBEEF), val);
+    var program = TestProgram{};
+    try program.mstore(100, 0xDEADBEEF);
+    try program.mcopy(100, 100, 32);
+    try program.expectMemory(100, &wordBytes(0xDEADBEEF));
 }
 
 test "MCOPY opcode - large copy" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Copy 10KB
     const size = 10240;
-
-    // Fill source with pattern
-    for (0..size) |i| {
-        const byte = @as(u8, @truncate((i * 7 + 3) % 256));
-        frame.memory.set_byte_evm(testing.allocator, @as(u32, @intCast(i)), byte) catch unreachable;
-    }
-
-    // Copy to high offset
-    // Stack order: [dest, src, length]
-    try frame.stack.push(size); // length
-    try frame.stack.push(0); // src
-    try frame.stack.push(50000); // dest
-
-    const dispatch = createMockDispatch();
-    _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-        TestFrame.Error.InvalidOpcode => {},
-        else => return err,
-    };
-
-    // Verify first and last few bytes
-    for ([_]usize{ 0, 1, 2, size - 3, size - 2, size - 1 }) |offset| {
-        const src = frame.memory.get_byte(@as(u32, @intCast(offset))) catch unreachable;
-        const dst = frame.memory.get_byte(@as(u32, @intCast(50000 + offset))) catch unreachable;
-        try testing.expectEqual(src, dst);
-    }
+    var pattern: [size]u8 = undefined;
+    for (&pattern, 0..) |*b, index| b.* = @truncate((index * 7 + 3) % 256);
+    var program = TestProgram{};
+    try program.storeBytes(0, &pattern);
+    try program.mcopy(50000, 0, size);
+    try program.expectMemory(50000, &pattern);
 }
 
-// Gas tests
+/// Gas MCOPY(dest, src, len) adds over pushing the same operands and popping them again.
+fn mcopyExtraGas(dest: u256, src: u256, len: u256) !u64 {
+    var base = TestProgram{};
+    try base.push(len);
+    try base.push(src);
+    try base.push(dest);
+    for (0..3) |_| try base.op(.POP);
+    var copy = TestProgram{};
+    try copy.mcopy(dest, src, len);
+    return (try copy.gasUsed() + 3 * 2) - try base.gasUsed();
+}
+
 test "memory operations - gas edge cases" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test gas consumption for various memory sizes
-    const test_cases = [_]struct { offset: usize, size: usize }{
-        .{ .offset = 0, .size = 32 }, // No expansion
-        .{ .offset = 32, .size = 32 }, // Small expansion
-        .{ .offset = 1024, .size = 32 }, // Medium expansion
-        .{ .offset = 10000, .size = 1000 }, // Large expansion
+    const cases = [_]struct { offset: u64, size: u64 }{
+        .{ .offset = 0, .size = 32 },
+        .{ .offset = 32, .size = 32 },
+        .{ .offset = 1024, .size = 32 },
+        .{ .offset = 10000, .size = 1000 },
     };
-
-    for (test_cases) |tc| {
-        frame.gas_remaining = 1_000_000; // Reset gas
-        const gas_before = frame.gas_remaining;
-
-        // MCOPY operation
-        // Stack order: [dest, src, length]
-        try frame.stack.push(tc.size); // length
-        try frame.stack.push(0); // src
-        try frame.stack.push(tc.offset + tc.size * 2); // dest
-
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-
-        const gas_used = gas_before - frame.gas_remaining;
-
-        // Verify gas was consumed
-        try testing.expect(gas_used > 0);
-
-        // Larger operations should use more gas
-        if (tc.offset > 1000) {
-            try testing.expect(gas_used > 1000);
-        }
+    for (cases) |case| {
+        const dest = case.offset + case.size * 2;
+        // 3 static + 3 per copied word + expansion to cover the destination range.
+        const expected = 3 + 3 * ((case.size + 31) / 32) + memoryCost(dest + case.size);
+        try testing.expectEqual(expected, try mcopyExtraGas(dest, 0, case.size));
     }
 }
 
 test "memory operations - out of bounds protection" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    const max = std.math.maxInt(u256);
+    var mload = TestProgram{};
+    try mload.push(max);
+    try mload.op(.MLOAD);
+    try mload.expectHalt();
 
-    // Test operations at max values
-    const max_tests = [_]struct {
-        op: enum { mload, mstore, mstore8, mcopy },
-        stack_values: []const u256,
-        expect_error: bool,
-    }{
-        // MLOAD at max offset
-        .{ .op = .mload, .stack_values = &[_]u256{std.math.maxInt(u256)}, .expect_error = true },
+    var mstore = TestProgram{};
+    try mstore.mstore(max, 42);
+    try mstore.expectHalt();
 
-        // MSTORE at max offset
-        .{ .op = .mstore, .stack_values = &[_]u256{ std.math.maxInt(u256), 42 }, .expect_error = true },
+    var mstore8 = TestProgram{};
+    try mstore8.push(0xFF);
+    try mstore8.push(max);
+    try mstore8.op(.MSTORE8);
+    try mstore8.expectHalt();
 
-        // MSTORE8 at max offset
-        .{ .op = .mstore8, .stack_values = &[_]u256{ std.math.maxInt(u256), 0xFF }, .expect_error = true },
+    var mcopy = TestProgram{};
+    try mcopy.mcopy(0, 0, max);
+    try mcopy.expectHalt();
 
-        // MCOPY with max size - Stack order: [dest, src, length]
-        .{ .op = .mcopy, .stack_values = &[_]u256{ std.math.maxInt(u256), 0, 0 }, .expect_error = true },
-    };
+    var mcopy_dest = TestProgram{};
+    try mcopy_dest.mcopy(max, 0, 1);
+    try mcopy_dest.expectHalt();
 
-    for (max_tests) |tc| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        // Push test values
-        for (tc.stack_values) |val| {
-            try frame.stack.push(val);
-        }
-
-        const dispatch = createMockDispatch();
-        const result = switch (tc.op) {
-            .mload => TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor),
-            .mstore => TestFrame.MemoryHandlers.mstore(&frame, dispatch.cursor),
-            .mstore8 => TestFrame.MemoryHandlers.mstore8(&frame, dispatch.cursor),
-            .mcopy => TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor),
-        };
-
-        if (tc.expect_error) {
-            try testing.expectError(TestFrame.Error.OutOfBounds, result);
-        }
-    }
+    var mcopy_src = TestProgram{};
+    try mcopy_src.mcopy(0, max, 1);
+    try mcopy_src.expectHalt();
 }
 
 test "memory operations - stack underflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-
-    // Test each operation with empty stack
-    const mload_result = TestFrame.MemoryHandlers.mload(&frame, dispatch.cursor);
-    try testing.expectError(TestFrame.Error.StackUnderflow, mload_result);
-
-    const mstore_result = TestFrame.MemoryHandlers.mstore(&frame, dispatch.cursor);
-    try testing.expectError(TestFrame.Error.StackUnderflow, mstore_result);
-
-    const mstore8_result = TestFrame.MemoryHandlers.mstore8(&frame, dispatch.cursor);
-    try testing.expectError(TestFrame.Error.StackUnderflow, mstore8_result);
-
-    const mcopy_result = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor);
-    try testing.expectError(TestFrame.Error.StackUnderflow, mcopy_result);
+    const cases = [_]struct { opcode: OpcodeEnum, operands: usize }{
+        .{ .opcode = .MLOAD, .operands = 0 },
+        .{ .opcode = .MSTORE, .operands = 0 },
+        .{ .opcode = .MSTORE, .operands = 1 },
+        .{ .opcode = .MSTORE8, .operands = 0 },
+        .{ .opcode = .MSTORE8, .operands = 1 },
+        .{ .opcode = .MCOPY, .operands = 0 },
+        .{ .opcode = .MCOPY, .operands = 2 },
+    };
+    for (cases) |case| {
+        var program = TestProgram{};
+        for (0..case.operands) |_| try program.op(.PUSH0);
+        try program.op(case.opcode);
+        try program.expectHalt();
+    }
 }
 
 test "MCOPY opcode - gas calculation" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test gas calculation for different copy sizes
-    const copy_sizes = [_]usize{ 32, 64, 128, 256, 512, 1024 };
-
-    for (copy_sizes) |size| {
-        frame.gas_remaining = 100_000;
-        const gas_before = frame.gas_remaining;
-
-        // Stack order: [dest, src, length]
-        try frame.stack.push(size); // length
-        try frame.stack.push(0); // src
-        try frame.stack.push(1000); // dest
-
-        const dispatch = createMockDispatch();
-        _ = TestFrame.MemoryHandlers.mcopy(&frame, dispatch.cursor) catch |err| switch (err) {
-            TestFrame.Error.InvalidOpcode => {},
-            else => return err,
-        };
-
-        const gas_used = gas_before - frame.gas_remaining;
-        const expected_words = (size + 31) / 32;
-        const expected_min_gas = GasConstants.GasFastestStep + expected_words * GasConstants.CopyGas;
-
-        // Gas used should be at least the copy cost
-        try testing.expect(gas_used >= expected_min_gas);
+    for ([_]u64{ 32, 64, 128, 256, 512, 1024 }) |size| {
+        const words = (size + 31) / 32;
+        const expected = 3 + words * 3 + memoryCost(1000 + size);
+        try testing.expectEqual(expected, try mcopyExtraGas(1000, 0, size));
     }
 }
 
 test "MLOAD opcode - memory expansion at exact boundaries" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test loading at exact 32-byte boundaries
-    const boundaries = [_]usize{ 0, 32, 64, 96, 128, 4064, 4096 };
-
-    for (boundaries) |boundary| {
-        frame.memory.set_u256_evm(boundary, 0x123456789ABCDEF0) catch unreachable;
-
-        try frame.stack.push(boundary);
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.MemoryHandlers.mload(&frame, dispatch);
-
-        const loaded = try frame.stack.pop();
-        try testing.expectEqual(@as(u256, 0x123456789ABCDEF0), loaded);
-
-        // Verify memory size is properly aligned
-        const expected_min_size = ((boundary + 32 + 31) / 32) * 32;
-        try testing.expect(frame.memory.len() >= expected_min_size);
+    for ([_]u64{ 0, 32, 64, 96, 128, 4064, 4096 }) |boundary| {
+        var program = TestProgram{};
+        try program.mstore(boundary, 0x123456789ABCDEF0);
+        try program.push(boundary);
+        try program.op(.MLOAD);
+        try program.op(.MSIZE);
+        try program.expectTop(&.{ boundary + 32, 0x123456789ABCDEF0 });
     }
 }
 
 test "MSTORE opcode - partial word overwrites" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store overlapping values to test partial overwrite behavior
-
-    // First, store a full pattern
-    frame.memory.set_u256_evm(0, std.math.maxInt(u256)) catch unreachable;
-
-    // Then store at overlapping offset 16
-    try frame.stack.push(16); // offset
-    try frame.stack.push(0); // value (all zeros)
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.MemoryHandlers.mstore(&frame, dispatch);
-    // Verify first 16 bytes remain unchanged
-    const first_half = frame.memory.get_slice(0, 16) catch unreachable;
-    for (first_half) |byte| {
-        try testing.expectEqual(@as(u8, 0xFF), byte);
-    }
-
-    // Verify next 32 bytes are zeros
-    const zero_part = frame.memory.get_slice(16, 32) catch unreachable;
-    for (zero_part) |byte| {
-        try testing.expectEqual(@as(u8, 0x00), byte);
-    }
+    var program = TestProgram{};
+    try program.mstore(0, std.math.maxInt(u256));
+    try program.mstore(16, 0);
+    var expected: [64]u8 = @splat(0);
+    @memset(expected[0..16], 0xFF);
+    try program.expectMemory(0, &expected);
 }
 
 test "memory operations - extreme gas scenarios" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test operations with exactly enough gas
-    const base_gas = GasConstants.GasFastestStep;
-
-    // MSTORE8 with minimal gas
-    frame.gas_remaining = @intCast(base_gas + 1);
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0xFF); // value
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.MemoryHandlers.mstore8(&frame, dispatch);
-    // Should succeed with gas remaining
-    try testing.expect(frame.gas_remaining >= 0);
-
-    // Verify byte was stored
-    const stored = frame.memory.get_byte(0) catch unreachable;
-    try testing.expectEqual(@as(u8, 0xFF), stored);
+    // 21000 intrinsic + 3 (PUSH1) + 3 (PUSH2) + 3 (MSTORE8) + 3 (one word of memory).
+    var program = TestProgram{};
+    try program.mstore8(0, 0xFF);
+    const needed: u64 = 21000 + 9 + memoryCost(1);
+    var outcome = try program.runWithGas(needed);
+    defer outcome.deinit();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(needed, outcome.gas_used);
+    try program.expectHaltWithGas(needed - 1);
+    try program.expectMemory(0, &.{ 0xFF, 0x00 });
 }
 
 test "MCOPY opcode - single byte copies" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test copying individual bytes
-    const test_bytes = [_]u8{ 0x00, 0xFF, 0xAA, 0x55, 0x0F, 0xF0 };
-
-    for (test_bytes, 0..) |test_byte, i| {
-        // Store test byte
-        frame.memory.set_byte_evm(testing.allocator, @as(u32, @intCast(i)), test_byte) catch unreachable;
-
-        // Copy single byte to destination
-        // Stack order: [dest, src, length]
-        try frame.stack.push(1); // length (1 byte)
-        try frame.stack.push(i); // src
-        try frame.stack.push(100 + i); // dest
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.MemoryHandlers.mcopy(&frame, dispatch);
-
-        // Verify copy
-        const copied = frame.memory.get_byte(@as(u32, @intCast(100 + i))) catch unreachable;
-        try testing.expectEqual(test_byte, copied);
+    const bytes = [_]u8{ 0x00, 0xFF, 0xAA, 0x55, 0x0F, 0xF0 };
+    var program = TestProgram{};
+    for (bytes, 0..) |value, index| {
+        try program.mstore8(@intCast(index), value);
+        try program.mcopy(100 + index, index, 1);
     }
+    try program.expectMemory(100, &(bytes ++ [_]u8{0}));
 }

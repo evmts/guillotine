@@ -10,6 +10,7 @@
 //! Every routine follows the EVM convention that division by zero yields zero.
 const std = @import("std");
 const builtin = @import("builtin");
+const verified_ops = @import("verified_ops.zig");
 
 /// True when `divWide(u64, ...)` is a single `divq` instruction.
 const has_divq = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows and builtin.zig_backend == .stage2_llvm;
@@ -257,7 +258,10 @@ pub inline fn rem(numerator: u256, divisor: u256) u256 {
 }
 
 /// `(a + b) % modulus` over the 257-bit sum, or 0 when `modulus` is 0.
+/// Addends that are already below `modulus`, the usual case in modular arithmetic,
+/// need no division. Everything else, a zero modulus included, takes algorithm D.
 pub inline fn addmod(a: u256, b: u256, modulus: u256) u256 {
+    if (verified_ops.addmodOperandsReduced(a, b, modulus)) return verified_ops.addmodReduced(a, b, modulus);
     const sum = @addWithOverflow(a, b);
     const low = toLimbs(sum[0]);
     const numerator = [5]u64{ low[0], low[1], low[2], low[3], sum[1] };
@@ -490,6 +494,32 @@ test "addmod matches 512-bit reference arithmetic" {
     try testing.expectEqual(@as(u256, 0), addmod(max, 1, 1));
     try testing.expectEqual(@as(u256, 2), addmod(max, 2, max));
     try testing.expectEqual(@as(u256, 0), addmod(max, 1, 2));
+}
+
+test "addmod with reduced addends matches 512-bit reference arithmetic" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_d1f1_de00_0008);
+    const random = prng.random();
+    var reduced_cases: usize = 0;
+    for (0..100_000) |round| {
+        var m = edgeWord(random);
+        if (round % 2 == 0) m |= @as(u256, 1) << 255;
+        // Addends on both sides of the modulus: below it, equal to it, one above it.
+        const a = if (m == 0) edgeWord(random) else switch (round % 4) {
+            0 => m - 1,
+            1 => m,
+            2 => m +% 1,
+            else => edgeWord(random) % m,
+        };
+        const b = if (m == 0) edgeWord(random) else switch ((round / 4) % 3) {
+            0 => m - 1,
+            1 => random.int(u256) % m,
+            else => random.int(u256),
+        };
+        if (verified_ops.addmodOperandsReduced(a, b, m)) reduced_cases += 1;
+        const want: u256 = if (m == 0) 0 else @intCast((@as(u512, a) + b) % m);
+        try testing.expectEqual(want, addmod(a, b, m));
+    }
+    try testing.expect(reduced_cases > 10_000);
 }
 
 test "mulmod matches 512-bit reference arithmetic" {

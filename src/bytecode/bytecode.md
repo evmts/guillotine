@@ -167,7 +167,7 @@ None - validation is comprehensive and follows EVM spec
 ## Performance Analysis
 
 ### Excellent Optimizations
-1. **Packed bitmaps**: 4 bits per byte (8x memory reduction)
+1. **One flags byte per code byte**: `PackedBits` holds four flags in one byte, replacing four separate bitmaps; it is freed once the schedule is built
 2. **PC type optimization**: u8/u12/u16 based on size
 3. **O(1) JUMPDEST lookup**: Pre-computed bitmap
 4. **Cache prefetching**: For large bytecode (though may need tuning)
@@ -337,7 +337,7 @@ bytecode/
 //! - Pretty-printing with visualization
 //!
 //! Architecture:
-//! - Single-pass validation builds packed bitmaps (4 bits per byte)
+//! - Single-pass validation builds one flags byte (`PackedBits`) per code byte
 //! - Iterator provides fusion-aware opcode traversal
 //! - Dispatch-based execution uses pre-computed analysis
 //!
@@ -382,7 +382,8 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
 }
 ```
 
-### 2. Packed Bitmaps for Space Efficiency
+### 2. One Flags Byte per Code Position
+`@sizeOf(PackedBits)` is 1: four flags in one byte, one entry per code byte.
 ```zig
 const PackedBits = packed struct(u4) {
     is_push_data: bool,

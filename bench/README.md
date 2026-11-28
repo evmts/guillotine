@@ -57,6 +57,11 @@ setting its unused build option cannot produce a real loop comparison.
 ## Workloads and validation
 
 - Arithmetic: ADD, MUL, DIV, SDIV, MOD, EXP; AND, OR, XOR, SHL, SHR, SAR, CLZ.
+- Wide arithmetic: ADDMOD with addends below a 256-bit modulus, with an addend
+  above the modulus, and with one-limb operands; EXP of 10^18 and of 3 raised to a
+  64-bit and to a 256-bit exponent.
+- Calldata: CALLDATALOAD of a whole word and of a word that runs past the end of
+  a 68-byte input.
 - Memory/crypto: MLOAD, MSTORE, 32-byte MCOPY and KECCAK256.
 - Storage: SLOAD and SSTORE, each with cold distinct keys or a warm repeated key.
   An untimed database seed gives each slot value 7. Each EVM invocation starts

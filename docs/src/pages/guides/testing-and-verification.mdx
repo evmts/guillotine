@@ -20,7 +20,7 @@ suite.
 | **Official EEST state tests** | Full Ethereum mainnet compliance (Frontier → Osaka), post-state MPT root & RLP logs hash, fusions ON & OFF | **66,652 / 66,652** (100.00%, 0 crashes) | `zig build state-tests -Doptimize=ReleaseSafe` | Every push & PR (`ci.yml`) |
 | **Zean direct Zig AIR → Lean `4.35.0`** | Machine-checked Lean 4 proofs directly over compiler-captured Zig `0.17.1` AIR (`src/core/verified_ops.zig`), with kernel-checked `Captured.decode` certificates & `#audit_proof` axiom audits | **24 functions / 55 audited theorems** (0 `sorry`) | `zig build verify-zean` | On-demand (`zig build verify`) |
 | **Lean `4.35.0` models & differential fuzzer** | Hand-authored Lean 4 proofs (`GuillotineVerify`) + Guillotine vs. executable Lean `4.35.0` spec (`GuillotineSpec`) across words, gas, bytecode, EVM, OP Stack/Base, RLP | **5 proof modules** + **116,384 / 116,384** (0 mismatches) | `zig build verify-lean` / `FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` | On-demand (`zig build verify`) & release gate |
-| **SMT bitvector proofs** | Bit-precise equivalence & overflow-freedom of fast paths and fusions via Bitwuzla + Z3 | **32 / 32** theorems (`unsat`) + vacuity (`sat`) | `zig build verify-smt` | On-demand (`zig build verify`) |
+| **SMT bitvector proofs** | Bit-precise equivalence & overflow-freedom of fast paths and fusions via Bitwuzla + Z3 | **78 / 78** theorems (`unsat`) + vacuity (`sat`) | `zig build verify-smt` | On-demand (`zig build verify`) |
 | **LLVM IR equivalence & UB** | Direct `ReleaseFast` LLVM SSA IR equivalence & poison/UB-freedom for `<op>_ref` vs `<op>_fast` | All exported pairs proved | `zig build verify-ir` | On-demand (`zig build verify`) |
 | **Core Zig test suites** | Unit, opcode differential (vs `MinimalEvm`), fusions, ModExp, precompiles, Layer 2 (`154/154`), integration, JIT, bench harness | 100% passing | `zig build test` | Every push & PR (`ci.yml`) |
 | **Multi-layer fuzzing** | 10 Zig fuzz targets, multi-threaded havoc campaign, Linux LLVM `--fuzz`, Rust FFI fuzz, TS SDK shrinking fuzzer | 0 open crashes | `zig build test-fuzz` / `zig build fuzz-campaign` | Every push, PR & nightly (`fuzz.yml`) |
@@ -157,7 +157,7 @@ ZEAN_BIN=/path/to/zean ZEAN_TOOLCHAIN=/path/to/report.json zig build verify-zean
 
 ### 2.2 SMT-LIB2 bitvector proofs (`zig build verify-smt`)
 
-`verify/smt/run_smt_suite.py` generates **32 self-contained `.smt2` theorems**
+`verify/smt/run_smt_suite.py` generates **78 self-contained `.smt2` theorems**
 into `verify/smt/proofs/` and discharges them using **Bitwuzla** (primary)
 and/or **Z3** over the full 256-bit input space:
 
@@ -230,7 +230,7 @@ Run all self-contained Zig suites with `zig build test`, or target individual la
 | `zig build test-layer2` | Base & OP Stack L2 rules (`154 / 154`): Bedrock → Jovian, deposits, L1/operator fees, EIP-7702 | `src/layer2/` |
 | `zig build test-integration` | Cross-module tests, `MinimalEvm` differential tracer, ERC20/DeFi fixtures, storage/forking | `test/root.zig` → `test/**/*.zig` |
 | `zig build test-fixtures-differential` | Differential checks on real contract benchmark fixtures (ERC20, Snailtracer, etc.) | `test/differential/` |
-| `zig build test-jit` | Native ARM64 JIT compiler, emitter, W^X mapping, and cache tests (`aarch64`) | `src/jit/root.zig` |
+| `zig build test-jit` | ARM64 JIT compiler, emitter, W^X mapping and cache tests; simulated execution on every host (native too on `aarch64`); differential against `Frame` and `MinimalEvm` | `src/jit/root.zig`, `test/jit/root.zig`, `test/jit/differential_root.zig` |
 | `zig build test-bench` | Benchmark statistics, CLI parsing, and workload construction tests | `bench/tests.zig` |
 | `zig build test-lib` | Vendored library wrapper tests | `lib/root.zig` |
 
@@ -334,6 +334,7 @@ reproduction commands, and measured numbers.
 
 `.github/workflows/ci.yml` enforces on every push and pull request:
 
-1. **`ast-check`** — runs `zig ast-check` on every tracked `*.zig` file in the repository.
+1. **`ast-check`** — runs `zig ast-check` on every tracked `*.zig` file in the repository, `zig fmt --check src/`, the production hygiene check, and the unit-test inventory check (`python3 scripts/check-unit-test-inventory.py`).
 2. **`build-test` (`macos-latest` arm64 & `ubuntu-latest` x86_64)** — runs `cargo test --locked`, `zig build`, `test-unit`, `test-opcodes`, `test-modexp`, `test-precompiles`, `test-layer2`, `test-bench`, `test-fusions`, `shared static -Doptimize=ReleaseFast`, C SDK tests, and TypeScript SDK tests. Linux additionally runs `test-integration` and a 5-second `fuzz-campaign`; macOS arm64 additionally runs `test-jit`.
-3. **`state-tests` (fusion ON & fusion OFF)** — fetches pinned EEST `tests@v21.0.3`, runs `zig build state-tests -Doptimize=ReleaseSafe` in both modes, and fails unless exactly `66,652 / 66,652` cases pass with `0` failures.
+3. **`release-fast` (`ubuntu-latest` x86_64)** — runs `test-opcodes`, `test-fusions` and `test-fuzz` with `-Doptimize=ReleaseFast`, the optimization mode of the released libraries, where a failed assertion is not checked and a failed `@intCast` is undefined behavior.
+4. **`state-tests` (`ReleaseSafe` & `ReleaseFast`, each with fusion ON & fusion OFF)** — fetches pinned EEST `tests@v21.0.3`, runs `zig build state-tests -Doptimize=<mode>` in all four combinations, and fails unless exactly `66,652 / 66,652` cases pass with `0` failures.

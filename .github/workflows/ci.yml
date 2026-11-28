@@ -32,6 +32,8 @@ jobs:
           test "$failed" -eq 0
       - name: Canonical Zig formatting (zig fmt --check src/)
         run: zig fmt --check src/
+      - name: Unit test inventory (every src test file is imported or accounted for)
+        run: python3 scripts/check-unit-test-inventory.py
       - name: TigerStyle hygiene check (no prod debug prints or empty catches)
         shell: bash
         run: |
@@ -248,11 +250,72 @@ jobs:
           bun install --frozen-lockfile
           bun test
 
+  # Releases ship -Doptimize=ReleaseFast, where a failed assertion is not checked
+  # and a failed @intCast is undefined behavior. These suites run the shipped
+  # code generation; the Debug and ReleaseSafe jobs cannot see a fault that only
+  # the optimizer exposes.
+  release-fast:
+    name: ReleaseFast opcode, fusion and fuzz tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Zig 0.17.1
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Record toolchain and architecture
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig version
+          rustc --version
+          cargo --version
+          uname -sm
+          test "$(uname -m)" = x86_64
+          echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: |
+            .smithers/cache/tools/zig/global
+            .smithers/cache/tools/zig/local
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-releasefast-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-releasefast-
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-
+      - name: Opcode differential tests (ReleaseFast)
+        run: zig build test-opcodes -Doptimize=ReleaseFast
+      - name: Fusion tests (ReleaseFast)
+        if: ${{ !cancelled() }}
+        run: zig build test-fusions -Doptimize=ReleaseFast
+      - name: Fuzz corpus replay (ReleaseFast)
+        if: ${{ !cancelled() }}
+        run: zig build test-fuzz -Doptimize=ReleaseFast
+
   state-tests:
-    name: state-tests (fusion ${{ matrix.fusion && 'on' || 'off' }})
+    name: state-tests (${{ matrix.optimize }}, fusion ${{ matrix.fusion && 'on' || 'off' }})
     strategy:
       fail-fast: false
       matrix:
+        # ReleaseSafe traps on a failed check; ReleaseFast is the shipped code generation.
+        optimize: [ReleaseSafe, ReleaseFast]
         fusion: [true, false]
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -280,14 +343,14 @@ jobs:
         run: scripts/fetch-eest-fixtures.sh
       - name: Official EEST state tests
         run: >-
-          zig build state-tests -Doptimize=ReleaseSafe
+          zig build state-tests -Doptimize=${{ matrix.optimize }}
           -Devm-enable-fusion=${{ matrix.fusion }}
-          -- --report=eest-report-fusion-${{ matrix.fusion }}.json
+          -- --report=eest-report-${{ matrix.optimize }}-fusion-${{ matrix.fusion }}.json
       - name: Every pinned case ran and passed
         shell: bash
         run: |
           set -euo pipefail
-          python3 -I - "eest-report-fusion-${{ matrix.fusion }}.json" "$EEST_EXPECTED_CASES" <<'PY'
+          python3 -I - "eest-report-${{ matrix.optimize }}-fusion-${{ matrix.fusion }}.json" "$EEST_EXPECTED_CASES" <<'PY'
           import json, sys
           totals = json.load(open(sys.argv[1]))["totals"]
           expected = int(sys.argv[2])
@@ -299,6 +362,6 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: eest-report-fusion-${{ matrix.fusion }}
-          path: eest-report-fusion-${{ matrix.fusion }}.json
+          name: eest-report-${{ matrix.optimize }}-fusion-${{ matrix.fusion }}
+          path: eest-report-${{ matrix.optimize }}-fusion-${{ matrix.fusion }}.json
           if-no-files-found: ignore

@@ -69,22 +69,42 @@ Gas costs encoded here are static base costs. Dynamic gas calculations happen in
 
 ### Synthetic Opcodes
 ```zig
-pub const OpcodeSynthetic = enum(u16) {
-    // Optimized arithmetic combinations
-    ADD_POP = 0x1000,              // ADD followed by POP
-    MUL_ADD = 0x1001,              // MUL followed by ADD
-    DUP_ADD = 0x1002,              // DUP followed by ADD
-    
-    // Optimized memory operations
-    MLOAD_ADD = 0x1100,            // MLOAD followed by ADD
-    MSTORE_POP = 0x1101,           // MSTORE followed by POP
-    
-    // Optimized control flow
-    ISZERO_JUMPI = 0x1200,         // ISZERO followed by JUMPI
-    EQ_JUMPI = 0x1201,             // EQ followed by JUMPI
-    
-    // Custom operations
-    CUSTOM_START = 0x2000,
+// Every value lies in 0xA5-0xEF, which no fork assigns to an EVM opcode.
+pub const OpcodeSynthetic = enum(u8) {
+    // PUSH + op, operand fits 64 bits (one inline limb)
+    PUSH_ADD_INLINE = 0xA5,
+    PUSH_MUL_INLINE = 0xA7,
+    PUSH_DIV_INLINE = 0xA9,
+    PUSH_SUB_INLINE = 0xAF,
+    PUSH_MLOAD_INLINE = 0xB1,
+    PUSH_MSTORE_INLINE = 0xB3,
+    PUSH_AND_INLINE = 0xB5,
+    PUSH_OR_INLINE = 0xB7,
+    PUSH_XOR_INLINE = 0xB9,
+    PUSH_MSTORE8_INLINE = 0xBB,
+
+    // Static jumps
+    JUMP_TO_STATIC_LOCATION = 0xBD,
+    JUMPI_TO_STATIC_LOCATION = 0xBE,
+
+    AND_MASK160 = 0xC0,            // PUSH (2^160 - 1) + AND, no metadata
+    PUSH_SHL_INLINE = 0xC1,        // PUSH0/PUSH1 shift + SHL
+    PUSH_SHR_INLINE = 0xC2,        // PUSH0/PUSH1 shift + SHR
+
+    // Compare + PUSH target + JUMPI, target resolved at build time
+    ISZERO_JUMPI = 0xC3,
+    EQ_JUMPI = 0xC4,
+    LT_JUMPI = 0xC5,
+    GT_JUMPI = 0xC6,
+
+    PUSH_MEMORY_OUT_OF_BOUNDS = 0xC7, // PUSH + MLOAD/MSTORE/MSTORE8, offset wider than 64 bits
+    PUSH_ADD_DUP1_INLINE = 0xCB,   // PUSH + ADD + DUP1
+    BLOCK_BEGIN = 0xCE,            // Fall-through basic block entry
+    INVALID_JUMP_TARGET = 0xCF,    // Static jump to a non-JUMPDEST
+
+    // PUSH + op, operand wider than 64 bits (2, 3 or 4 inline limbs): 0xD0-0xE7
+    // PUSH_ADD_LIMBS2..4, PUSH_MUL_LIMBS2..4, PUSH_DIV_LIMBS2..4, PUSH_SUB_LIMBS2..4,
+    // PUSH_AND_LIMBS2..4, PUSH_OR_LIMBS2..4, PUSH_XOR_LIMBS2..4, PUSH_ADD_DUP1_LIMBS2..4
 };
 ```
 

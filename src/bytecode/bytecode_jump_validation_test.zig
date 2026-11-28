@@ -15,7 +15,7 @@ test "bytecode: valid PUSH1+JUMP pattern with JUMPDEST" {
         0x5b, // JUMPDEST (at position 4)
     };
 
-    const bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
+    var bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
         log.debug("Error: {}\n", .{err});
         return err;
     };
@@ -36,7 +36,7 @@ test "bytecode: PUSH2+JUMP pattern with valid JUMPDEST" {
         0x5b, // JUMPDEST (at position 5)
     };
 
-    const bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
+    var bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
         log.debug("Error: {}\n", .{err});
         return err;
     };
@@ -57,7 +57,7 @@ test "bytecode: PUSH+PUSH+JUMPI pattern with valid JUMPDEST" {
         0x5b, // JUMPDEST (at position 6)
     };
 
-    const bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
+    var bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
         log.debug("Error: {}\n", .{err});
         return err;
     };
@@ -81,7 +81,7 @@ test "bytecode: PUSH32 containing JUMP byte should not be detected as JUMP" {
     };
 
     // This should succeed - the 0x56 bytes inside PUSH32 data should NOT be treated as JUMP opcodes
-    const bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
+    var bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
         log.debug("Error initializing bytecode with PUSH32 containing 0x56: {}\n", .{err});
         return err;
     };
@@ -90,10 +90,10 @@ test "bytecode: PUSH32 containing JUMP byte should not be detected as JUMP" {
     try testing.expect(bc.runtime_code.len == bytecode.len);
 
     // Verify that position 5 is marked as push data, not an opcode
-    try testing.expect(bc.isPushData(5));
+    try testing.expect(bc.packed_bitmap[5].is_push_data);
 
     // Verify that position 33 (STOP) is an opcode start
-    try testing.expect(bc.isOpStart(33));
+    try testing.expect(bc.packed_bitmap[33].is_op_start);
 }
 
 test "bytecode: PUSH4 with value that looks like JUMP target should not validate" {
@@ -107,7 +107,7 @@ test "bytecode: PUSH4 with value that looks like JUMP target should not validate
         0x00, // STOP
     };
 
-    const bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
+    var bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
         log.debug("Error: {}\n", .{err});
         return err;
     };
@@ -117,13 +117,13 @@ test "bytecode: PUSH4 with value that looks like JUMP target should not validate
     try testing.expect(bc.runtime_code.len == bytecode.len);
 
     // Verify positions 1-4 are push data
-    try testing.expect(bc.isPushData(1));
-    try testing.expect(bc.isPushData(2));
-    try testing.expect(bc.isPushData(3));
-    try testing.expect(bc.isPushData(4));
+    try testing.expect(bc.packed_bitmap[1].is_push_data);
+    try testing.expect(bc.packed_bitmap[2].is_push_data);
+    try testing.expect(bc.packed_bitmap[3].is_push_data);
+    try testing.expect(bc.packed_bitmap[4].is_push_data);
 
     // Position 5 should be the STOP opcode
-    try testing.expect(bc.isOpStart(5));
+    try testing.expect(bc.packed_bitmap[5].is_op_start);
 }
 
 test "bytecode: complex bytecode with mixed PUSH and JUMP patterns" {
@@ -141,7 +141,7 @@ test "bytecode: complex bytecode with mixed PUSH and JUMP patterns" {
         0x00, // STOP at position 9
     };
 
-    const bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
+    var bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
         log.debug("Error in complex bytecode test: {}\n", .{err});
         return err;
     };
@@ -150,13 +150,13 @@ test "bytecode: complex bytecode with mixed PUSH and JUMP patterns" {
     try testing.expect(bc.runtime_code.len == bytecode.len);
 
     // Position 2 should be a real JUMP opcode
-    try testing.expect(bc.isOpStart(2));
+    try testing.expect(bc.packed_bitmap[2].is_op_start);
 
     // Position 4 should be push data (even though it's 0x56)
-    try testing.expect(bc.isPushData(4));
+    try testing.expect(bc.packed_bitmap[4].is_push_data);
 
     // Position 8 should be JUMPDEST
-    try testing.expect(bc.isJumpDest(8));
+    try testing.expect(bc.isValidJumpDest(8));
 }
 
 test "bytecode: unreachable PUSH+JUMP pattern should still be valid" {
@@ -173,7 +173,7 @@ test "bytecode: unreachable PUSH+JUMP pattern should still be valid" {
 
     // This should succeed even though the jump target (16) doesn't exist,
     // because the PUSH+JUMP is unreachable
-    const bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
+    var bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
         log.debug("Error with unreachable code: {}\n", .{err});
         return err;
     };
@@ -193,7 +193,7 @@ test "bytecode: PUSH1+JUMP with out-of-bounds target should succeed at init" {
     };
 
     // Should succeed at initialization (validation happens at runtime)
-    const bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
+    var bc = BytecodeDefault.init(allocator, &bytecode) catch |err| {
         log.debug("Error: {}\n", .{err});
         return err;
     };

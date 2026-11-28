@@ -578,7 +578,9 @@ test "Authorization processor - raw designator code is accepted and normalized" 
     try processor.processAuthorization(auth, eoa_address);
 
     const after = (try db.get_account(eoa_address.bytes)).?;
-    try testing.expectEqualSlices(u8, &EMPTY_CODE_HASH, &after.code_hash);
+    // The raw designator is gone: the account reads as code-less (the database may
+    // store that as either no-code hash) and the delegation lives in its own field.
+    try testing.expect(!Account.is_code_hash_present(after.code_hash));
     try testing.expectEqual(new_target, after.get_effective_code_address().?);
     try testing.expectEqual(@as(u64, 3), after.nonce);
 }

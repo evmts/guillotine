@@ -10,6 +10,7 @@ const Address = primitives.Address.Address;
 const JournalConfig = @import("journal_config.zig").JournalConfig;
 const journal_entry = @import("journal_entry.zig");
 const slot_hash = @import("slot_hash.zig");
+const slot_key = @import("slot_key.zig");
 
 /// Creates a configured journal type for state tracking.
 pub fn Journal(comptime config: JournalConfig) type {
@@ -39,20 +40,14 @@ pub fn Journal(comptime config: JournalConfig) type {
         next_snapshot_id: SnapshotIdType,
         allocator: std.mem.Allocator,
 
-        const SlotKey = struct {
-            address: [20]u8,
-            slot: WordType,
-
-            fn eql(a: SlotKey, b: SlotKey) bool {
-                return a.slot == b.slot and std.mem.eql(u8, &a.address, &b.address);
-            }
-        };
+        /// The padding-free slot key shared with the slot stores (`slot_key.zig`).
+        const SlotKey = slot_key.SlotKeyOf(WordType);
 
         /// Hashes a slot with the shared `slot_hash`, so a caller that already has
         /// that hash can pass it in (the `*_hashed` functions).
         const SlotKeyContext = struct {
             pub fn hash(_: @This(), key: SlotKey) u64 {
-                return slot_hash.hash(key.address, key.slot);
+                return key.hash();
             }
             pub fn eql(_: @This(), a: SlotKey, b: SlotKey) bool {
                 return a.eql(b);
@@ -61,10 +56,17 @@ pub fn Journal(comptime config: JournalConfig) type {
 
         const PrehashedSlotKey = slot_hash.Prehashed(SlotKey.eql);
 
+        /// What the index holds for a slot. The value is kept here, next to the
+        /// key the lookup just matched, so `get_original_storage` never reads
+        /// `entries`. Under-aligned like the key: no padding between the two.
         const OriginalValue = struct {
-            value: WordType,
+            value: WordType align(slot_key.wordAlignment(WordType)),
             entry_index: u32,
         };
+
+        comptime {
+            if (@sizeOf(OriginalValue) != @sizeOf(WordType) + 4) @compileError("OriginalValue has padding");
+        }
 
         /// Initialize a new journal with pre-allocated capacity
         pub fn init(allocator: std.mem.Allocator) !Self {
@@ -150,7 +152,7 @@ pub fn Journal(comptime config: JournalConfig) type {
             for (self.entries.items[new_len..]) |entry| {
                 switch (entry.data) {
                     .storage_change => |sc| {
-                        const key = SlotKey{ .address = sc.address.bytes, .slot = sc.key };
+                        const key = SlotKey.init(sc.address.bytes, sc.key);
                         const original = self.original_storage.get(key) orelse continue;
                         if (original.entry_index >= new_len) _ = self.original_storage.remove(key);
                     },
@@ -173,10 +175,7 @@ pub fn Journal(comptime config: JournalConfig) type {
                 self.prefix_max.appendAssumeCapacity(highest);
                 switch (entry.data) {
                     .storage_change => |sc| {
-                        const slot = self.original_storage.getOrPutAssumeCapacity(.{
-                            .address = sc.address.bytes,
-                            .slot = sc.key,
-                        });
+                        const slot = self.original_storage.getOrPutAssumeCapacity(SlotKey.init(sc.address.bytes, sc.key));
                         if (!slot.found_existing) {
                             self.original_storage_dirty = true;
                             slot.value_ptr.* = .{ .value = sc.original_value, .entry_index = @intCast(index) };
@@ -229,16 +228,16 @@ pub fn Journal(comptime config: JournalConfig) type {
             try self.prefix_max.ensureUnusedCapacity(self.allocator, 1);
             // Checked before the index changes, so a failure leaves no half-made entry.
             const entry_index = std.math.cast(u32, self.entries.items.len) orelse return error.OutOfMemory;
-            const slot_key = SlotKey{ .address = address.bytes, .slot = key };
+            const storage_key = SlotKey.init(address.bytes, key);
             const slot = try self.original_storage.getOrPutContextAdapted(
                 self.allocator,
-                slot_key,
+                storage_key,
                 PrehashedSlotKey{ .value = hash },
                 SlotKeyContext{},
             );
             if (!slot.found_existing) {
                 self.original_storage_dirty = true;
-                slot.key_ptr.* = slot_key;
+                slot.key_ptr.* = storage_key;
                 slot.value_ptr.* = .{ .value = original_value, .entry_index = entry_index };
             }
             self.appendAssumeCapacity(Entry.storage_change(snapshot_id, address, key, original_value));
@@ -316,7 +315,7 @@ pub fn Journal(comptime config: JournalConfig) type {
         /// `get_original_storage` for a caller that already has the slot's `slot_hash`.
         pub fn get_original_storage_hashed(self: *const Self, address: Address, slot: WordType, hash: u64) ?WordType {
             if (self.prefixMaxIsCurrent()) {
-                const lookup_key = SlotKey{ .address = address.bytes, .slot = slot };
+                const lookup_key = SlotKey.init(address.bytes, slot);
                 const original = self.original_storage.getAdapted(lookup_key, PrehashedSlotKey{ .value = hash }) orelse return null;
                 return original.value;
             }
@@ -1224,4 +1223,171 @@ test "Journal - snapshot IDs are u64 and do not exhaust at 65,535" {
     var i: u32 = 0;
     while (i < 70_000) : (i += 1) _ = try journal.create_snapshot();
     try testing.expectEqual(@as(u64, 70_000), journal.next_snapshot_id);
+}
+
+test "Journal - layouts of the entry and the original-value index are pinned" {
+    const testing = std.testing;
+    // 8-byte snapshot ID + (84-byte storage change + tag, rounded to 4).
+    try testing.expectEqual(@as(usize, 96), @sizeOf(DefaultJournal.EntryType));
+    try testing.expectEqual(@as(usize, 4), @alignOf(DefaultJournal.EntryType));
+    // Index entry: 52-byte key + 32-byte value + 4-byte entry index, no padding.
+    try testing.expectEqual(@as(usize, 52), @sizeOf(DefaultJournal.SlotKey));
+    try testing.expectEqual(@as(usize, 36), @sizeOf(DefaultJournal.OriginalValue));
+    try testing.expectEqual(@as(usize, 4), @alignOf(DefaultJournal.OriginalValue));
+}
+
+test "Journal - original value is the one before the first write of the transaction" {
+    const testing = std.testing;
+    const addr: Address = .{ .bytes = @as([20]u8, @splat(0x2a)) };
+
+    var journal = try DefaultJournal.init(testing.allocator);
+    defer journal.deinit();
+
+    // EIP-2200 prices an SSTORE by (original, current, new). The slot holds 5 at
+    // the start; three frames write 7, 0 and 5 and each records what it replaced.
+    const outer = try journal.create_snapshot();
+    try journal.record_storage_change(outer, addr, 1, 5);
+    const middle = try journal.create_snapshot();
+    try journal.record_storage_change(middle, addr, 1, 7);
+    const inner = try journal.create_snapshot();
+    try journal.record_storage_change(inner, addr, 1, 0);
+    try testing.expectEqual(@as(?u256, 5), journal.get_original_storage(addr, 1));
+
+    // Reverting later frames never changes the original.
+    journal.revert_to_snapshot(inner);
+    try testing.expectEqual(@as(?u256, 5), journal.get_original_storage(addr, 1));
+    journal.revert_to_snapshot(middle);
+    try testing.expectEqual(@as(?u256, 5), journal.get_original_storage(addr, 1));
+    try testing.expectEqual(@as(usize, 1), journal.entry_count());
+
+    // Reverting the frame that wrote first forgets it: the slot is clean again and
+    // the next write records the value the database restored.
+    journal.revert_to_snapshot(outer);
+    try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, 1));
+    try journal.record_storage_change(outer, addr, 1, 5);
+    try testing.expectEqual(@as(?u256, 5), journal.get_original_storage(addr, 1));
+}
+
+test "Journal - an original value of zero is recorded, not confused with no record" {
+    const testing = std.testing;
+    const addr: Address = .{ .bytes = @as([20]u8, @splat(0x2b)) };
+
+    var journal = try DefaultJournal.init(testing.allocator);
+    defer journal.deinit();
+
+    // EIP-3529: clearing a slot whose original value is zero earns no refund, so
+    // "recorded as zero" must stay distinct from "never written".
+    const frame = try journal.create_snapshot();
+    try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, 9));
+    try journal.record_storage_change(frame, addr, 9, 0);
+    try testing.expectEqual(@as(?u256, 0), journal.get_original_storage(addr, 9));
+    try journal.record_storage_change(frame, addr, 9, 123);
+    try testing.expectEqual(@as(?u256, 0), journal.get_original_storage(addr, 9));
+
+    // A committed child's first write survives the child and dies with the parent.
+    const child = try journal.create_snapshot();
+    try journal.record_storage_change(child, addr, 10, std.math.maxInt(u256));
+    try journal.record_storage_change(frame, addr, 10, 1);
+    try testing.expectEqual(@as(?u256, std.math.maxInt(u256)), journal.get_original_storage(addr, 10));
+    journal.revert_to_snapshot(frame);
+    try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, 9));
+    try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, 10));
+    try testing.expectEqual(@as(usize, 0), journal.original_storage.count());
+}
+
+test "Journal - index separates keys that differ in one address byte or one slot limb" {
+    const testing = std.testing;
+
+    var journal = try DefaultJournal.init(testing.allocator);
+    defer journal.deinit();
+    const frame = try journal.create_snapshot();
+
+    // 20 addresses that differ in one byte each, under 4 slots that differ in one
+    // limb each; every value fills all 256 bits.
+    for (0..20) |byte| {
+        var addr: Address = .{ .bytes = @as([20]u8, @splat(0)) };
+        addr.bytes[byte] = 0x80;
+        for (0..4) |limb| {
+            const slot = @as(u256, 1) << @intCast(64 * limb + 63);
+            const value = @as(u256, std.math.maxInt(u256)) - (byte * 4 + limb);
+            try journal.record_storage_change(frame, addr, slot, value);
+        }
+    }
+    try testing.expectEqual(@as(usize, 80), journal.original_storage.count());
+    for (0..20) |byte| {
+        var addr: Address = .{ .bytes = @as([20]u8, @splat(0)) };
+        addr.bytes[byte] = 0x80;
+        for (0..4) |limb| {
+            const slot = @as(u256, 1) << @intCast(64 * limb + 63);
+            const value = @as(u256, std.math.maxInt(u256)) - (byte * 4 + limb);
+            try testing.expectEqual(@as(?u256, value), journal.get_original_storage(addr, slot));
+            const hash = slot_hash.hash(addr.bytes, slot);
+            try testing.expectEqual(@as(?u256, value), journal.get_original_storage_hashed(addr, slot, hash));
+        }
+    }
+    const zero: Address = .{ .bytes = @as([20]u8, @splat(0)) };
+    try testing.expectEqual(@as(?u256, null), journal.get_original_storage(zero, 0));
+    try testing.expectEqual(@as(?u256, null), journal.get_original_storage(zero, 1 << 63));
+}
+
+test "Journal - a storage record that runs out of memory changes nothing" {
+    const testing = std.testing;
+    const addr: Address = .{ .bytes = @as([20]u8, @splat(0x2c)) };
+
+    // An empty journal allocates its entry list, its prefix maxima and its index.
+    var failures: usize = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var journal = DefaultJournal.initEmpty(failing.allocator());
+        defer journal.deinit();
+        const frame = try journal.create_snapshot();
+        if (journal.record_storage_change(frame, addr, 1, 5)) |_| {
+            try testing.expectEqual(@as(?u256, 5), journal.get_original_storage(addr, 1));
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+        failures += 1;
+        try testing.expectEqual(@as(usize, 0), journal.entry_count());
+        try testing.expectEqual(@as(usize, 0), journal.prefix_max.items.len);
+        try testing.expectEqual(@as(usize, 0), journal.original_storage.count());
+        try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, 1));
+    }
+    try testing.expectEqual(@as(usize, 3), failures);
+
+    // The same at every later growth point: a failed record keeps the index and
+    // the entries exactly as they were, and reverting never allocates.
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var journal = DefaultJournal.initEmpty(failing.allocator());
+    defer journal.deinit();
+    const frame = try journal.create_snapshot();
+    var recorded: usize = 0;
+    var failed: usize = 0;
+    while (recorded < 2000) {
+        failing.fail_index = failing.alloc_index;
+        if (journal.record_storage_change(frame, addr, recorded, recorded + 1)) |_| {
+            recorded += 1;
+            continue;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+        failed += 1;
+        try testing.expectEqual(recorded, journal.entry_count());
+        try testing.expectEqual(recorded, journal.prefix_max.items.len);
+        try testing.expectEqual(recorded, journal.original_storage.count());
+        try testing.expectEqual(@as(?u256, null), journal.get_original_storage(addr, recorded));
+        failing.fail_index = std.math.maxInt(usize);
+        try journal.record_storage_change(frame, addr, recorded, recorded + 1);
+        recorded += 1;
+    }
+    try testing.expect(failed >= 5);
+    for (0..recorded) |slot| try testing.expectEqual(@as(?u256, slot + 1), journal.get_original_storage(addr, slot));
+
+    failing.fail_index = failing.alloc_index;
+    const allocations = failing.allocations;
+    journal.revert_to_snapshot(frame);
+    try testing.expectEqual(allocations, failing.allocations);
+    try testing.expectEqual(@as(usize, 0), journal.entry_count());
+    try testing.expectEqual(@as(usize, 0), journal.original_storage.count());
 }

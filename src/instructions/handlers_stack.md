@@ -38,7 +38,7 @@ pub fn pushHandler(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noret
         const value = op_data.metadata.value;
         self.stack.push_unsafe(value);  // ← NO OVERFLOW CHECK!
     } else {
-        const value = op_data.metadata.value_ptr.*;
+        const value = limbs(cursor[1..]);  // 2-4 inline `push_inline` limbs, least significant first
         self.stack.push_unsafe(value);  // ← NO OVERFLOW CHECK!
     }
     ...
@@ -64,7 +64,7 @@ pub fn pushHandler(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noret
         const value = op_data.metadata.value;
         self.stack.push_unsafe(value);  // Now safe
     } else {
-        const value = op_data.metadata.value_ptr.*;
+        const value = limbs(cursor[1..]);  // 2-4 inline `push_inline` limbs, least significant first
         self.stack.push_unsafe(value);  // Now safe
     }
     ...
@@ -391,7 +391,7 @@ In mission-critical financial infrastructure, these unvalidated operations could
 
 ### LOW (Future Enhancement)
 10. **Add performance benchmarks** for handler overhead
-11. **Document inline/pointer metadata threshold** (currently implicit at push_n <= 8)
+11. **Document the inline limb count per PUSH width** (1 limb for PUSH1-8, 2-4 for PUSH9-32)
 
 ## Conclusion
 

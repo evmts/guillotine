@@ -155,4 +155,7 @@ test {
     _ = @import("w3tracer_regressions_test.zig");
     _ = @import("w3core_regressions_test.zig");
     _ = @import("state_root.zig");
+    _ = @import("limb_fast_paths_test.zig");
+    _ = @import("framepool_regressions_test.zig");
+    _ = @import("blockguard_regressions_test.zig");
 }

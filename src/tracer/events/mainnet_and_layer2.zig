@@ -143,6 +143,6 @@ pub const SlashingReason = enum {
 };
 
 test "SlashingReason covers consensus slashing categories" {
-    try std.testing.expect(@typeInfo(SlashingReason).@"enum".fields.len == 5);
+    try std.testing.expect(@typeInfo(SlashingReason).@"enum".field_names.len == 5);
     try std.testing.expect(SlashingReason.double_vote != SlashingReason.proposer_slashing);
 }

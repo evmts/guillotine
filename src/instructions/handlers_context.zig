@@ -162,16 +162,17 @@ pub fn Handlers(FrameType: type) type {
             const calldata = self.calldata_slice;
             // Load 32 bytes big-endian. Bytes past the end of calldata read as zero, so an
             // offset at or beyond its length (including one wider than usize) loads zero.
+            // `full_words_end` is the last offset whose whole word lies inside calldata;
+            // one comparison against it decides the common case.
             var word: u256 = 0;
-            if (offset < calldata.len) {
+            const full_words_end = calldata.len -| 32;
+            if (calldata.len >= 32 and offset <= full_words_end) {
+                @branchHint(.likely);
                 const start: usize = @intCast(offset);
-                const available = calldata.len - start;
-                if (available >= 32) {
-                    @branchHint(.likely);
-                    word = memory_mod.loadWordBigEndian(calldata[start..][0..32]);
-                } else {
-                    word = loadCalldataTail(calldata[start..]);
-                }
+                word = memory_mod.loadWordBigEndian(calldata[start..][0..32]);
+            } else if (offset < calldata.len) {
+                const start: usize = @intCast(offset);
+                word = loadCalldataTail(calldata[start..]);
             }
             // Truncates for word types narrower than 256 bits.
             s.set_top_unsafe(@truncate(word));
@@ -790,1640 +791,895 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const block_info_mod = @import("../block/block_info.zig");
 const test_address_utils = @import("address_utils.zig");
+const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = @import("../storage/memory_database.zig").MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
-};
+/// Test-only address from its numeric value.
+fn testAddress(value: u160) Address {
+    var bytes: [20]u8 = undefined;
+    std.mem.writeInt(u160, &bytes, value, .big);
+    return .{ .bytes = bytes };
+}
 
-const TestFrame = Frame(test_config);
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
+const origin_value: u160 = 0xA11CE;
+const contract_value: u160 = 0xC0DE;
+const helper_value: u160 = 0xCA11;
+const one_ether: u256 = 1_000_000_000_000_000_000;
 
-// Mock host for testing
-const MockEvm = struct {
-    allocator: std.mem.Allocator,
-    contract_address: Address,
-    caller_address: Address,
-    origin_address: Address,
-    call_value: u256,
-    gas_price: u256,
-    chain_id: u64,
-    input_data: []const u8,
-    return_data: []const u8,
-    block_info: block_info_mod.BlockInfo,
-    code_map: std.AutoHashMap(Address, []const u8),
+/// Test-only bytecode builder.
+const TestProgram = struct {
+    code: [24576]u8 = undefined,
+    len: usize = 0,
 
-    pub fn init(allocator: std.mem.Allocator) MockEvm {
-        return .{
-            .allocator = allocator,
-            .contract_address = Address.zero(),
-            .caller_address = Address.zero(),
-            .origin_address = Address.zero(),
-            .call_value = 0,
-            .gas_price = 20_000_000_000, // 20 gwei
-            .chain_id = 1,
-            .input_data = &.{},
-            .return_data = &.{},
-            .block_info = .{
-                .coinbase = Address.zero(),
-                .timestamp = 1625097600,
-                .number = 12345678,
-                .difficulty = 1000000,
-                .gas_limit = 30_000_000,
-                .base_fee = 1_000_000_000,
-            },
-            .code_map = std.AutoHashMap(Address, []const u8).init(allocator),
-        };
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
     }
 
-    pub fn deinit(self: *MockEvm) void {
-        self.code_map.deinit();
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
     }
 
-    pub fn get_tx_origin(self: *const MockEvm) Address {
-        return self.origin_address;
+    /// Pushes `value` with the shortest PUSH (PUSH0 for zero).
+    fn push(self: *TestProgram, value: u256) !void {
+        const width: usize = (256 - @as(usize, @clz(value)) + 7) / 8;
+        try self.byte(@intCast(0x5f + width));
+        var word: [32]u8 = undefined;
+        std.mem.writeInt(u256, &word, value, .big);
+        for (word[32 - width ..]) |b| try self.byte(b);
     }
 
-    pub fn get_caller(self: *const MockEvm) Address {
-        return self.caller_address;
-    }
-
-    pub fn get_call_value(self: *const MockEvm) u256 {
-        return self.call_value;
-    }
-
-    pub fn get_input(self: *const MockEvm) []const u8 {
-        return self.input_data;
-    }
-
-    pub fn get_gas_price(self: *const MockEvm) u256 {
-        return self.gas_price;
-    }
-
-    pub fn get_balance(self: *const MockEvm, address: Address) u256 {
-        _ = self;
-        _ = address;
-        return 1_000_000_000_000_000_000; // 1 ETH
-    }
-
-    pub fn access_address(self: *const MockEvm, _: Address) !u64 {
-        _ = self;
-        return 100; // Mock gas cost
-    }
-
-    pub fn get_code(self: *const MockEvm, address: Address) []const u8 {
-        return self.code_map.get(address) orelse &.{};
-    }
-
-    pub fn account_exists(self: *const MockEvm, address: Address) bool {
-        _ = self;
-        // Mock: all addresses exist except 0xFFFF...
-        const all_f = Address{ .bytes = @as([20]u8, @splat(0xFF)) };
-        return !address.eql(all_f);
-    }
-
-    pub fn get_return_data(self: *const MockEvm) []const u8 {
-        return self.return_data;
-    }
-
-    pub fn get_block_hash(self: *const MockEvm, block_number: u256) ?[32]u8 {
-        _ = self;
-        // Mock: return a hash for blocks within 256 of current
-        const current_block = 12345678;
-        if (block_number < current_block and current_block - block_number <= 256) {
-            var hash: [32]u8 = undefined;
-            @memset(&hash, @intCast(block_number & 0xFF));
-            return hash;
+    /// Writes `data` to memory at `offset` with one MSTORE8 per byte.
+    fn store(self: *TestProgram, offset: u32, data: []const u8) !void {
+        for (data, 0..) |b, index| {
+            try self.push(b);
+            try self.push(offset + index);
+            try self.op(.MSTORE8);
         }
-        return null;
     }
 
-    pub fn get_block_info(self: *const MockEvm) block_info_mod.BlockInfo {
-        return self.block_info;
-    }
-
-    pub fn get_chain_id(self: *const MockEvm) u64 {
-        return self.chain_id;
-    }
-
-    pub fn get_blob_hash(self: *const MockEvm, index: u256) ?[32]u8 {
-        _ = self;
-        // Mock: return hash for first 3 blob indices
-        if (index < 3) {
-            var hash: [32]u8 = undefined;
-            @memset(&hash, @intCast(0xAA + index));
-            return hash;
+    /// Pops the top `count` items into memory words 0, 1, ...: the top item first.
+    fn storeTop(self: *TestProgram, count: usize) !void {
+        for (0..count) |index| {
+            try self.push(index * 32);
+            try self.op(.MSTORE);
         }
-        return null;
     }
 
-    pub fn get_blob_base_fee(self: *const MockEvm) u256 {
-        _ = self;
-        return 1; // Mock blob base fee
+    /// RETURN of memory `[offset, offset + length)`.
+    fn returnMemory(self: *TestProgram, offset: u256, length: u256) !void {
+        try self.push(length);
+        try self.push(offset);
+        try self.op(.RETURN);
+    }
+
+    /// Returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: usize) !void {
+        try self.storeTop(count);
+        try self.returnMemory(0, count * 32);
+    }
+
+    /// STATICCALL of `address` with no input and all gas; leaves the success flag.
+    fn staticCall(self: *TestProgram, address: u160) !void {
+        for (0..4) |_| try self.push(0);
+        try self.push(address);
+        try self.op(.GAS);
+        try self.op(.STATICCALL);
+    }
+
+    fn slice(self: *const TestProgram) []const u8 {
+        return self.code[0..self.len];
     }
 };
 
-fn createTestFrame(allocator: std.mem.Allocator, evm: ?*MockEvm) !TestFrame {
-    const evm_ptr = if (evm) |e| @as(*anyopaque, @ptrCast(e)) else @as(*anyopaque, @ptrFromInt(0x1000)); // Use a dummy pointer for tests without EVM
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{}; // Empty code by default
-    return frame;
+const Account = struct {
+    address: Address,
+    balance: u256 = 0,
+    nonce: u64 = 0,
+    code: []const u8 = &.{},
+};
+
+const default_block = BlockInfo{
+    .number = 1,
+    .timestamp = 1000,
+    .difficulty = 0,
+    .gas_limit = 30_000_000,
+    .coinbase = primitives.ZERO_ADDRESS,
+    .base_fee = 0,
+    .prev_randao = @as([32]u8, @splat(0)),
+};
+
+const Setup = struct {
+    /// Code of the contract at `contract_value`.
+    code: []const u8,
+    /// Called account; the contract when null.
+    to: ?Address = null,
+    input: []const u8 = &.{},
+    value: u256 = 0,
+    gas: u64 = 1_000_000,
+    gas_price: u256 = 0,
+    contract_balance: u256 = 0,
+    accounts: []const Account = &.{},
+    block: BlockInfo = default_block,
+    /// Versioned hashes; non-empty makes the transaction an EIP-4844 blob transaction.
+    blob_hashes: []const [32]u8 = &.{},
+};
+
+/// Runs one transaction from the origin (balance 10^24) to `setup.to`. The caller owns the result.
+fn run(setup: Setup) !TestEvm.CallResult {
+    const allocator = testing.allocator;
+    var db = TestEvm.Db.init(allocator);
+    defer db.deinit();
+
+    const origin = testAddress(origin_value);
+    const contract = Account{
+        .address = testAddress(contract_value),
+        .balance = setup.contract_balance,
+        .code = setup.code,
+    };
+    const sender = Account{ .address = origin, .balance = 1_000_000_000_000_000_000_000_000 };
+    for ([_]Account{ sender, contract }) |account| try install(&db, account);
+    for (setup.accounts) |account| try install(&db, account);
+
+    const block = setup.block;
+    var evm = try TestEvm.init(allocator, &db, block, .{
+        .gas_limit = setup.gas,
+        .coinbase = block.coinbase,
+        .chain_id = block.chain_id,
+        .blob_versioned_hashes = setup.blob_hashes,
+        .is_blob_transaction = setup.blob_hashes.len != 0,
+        .max_fee_per_blob_gas = block.blob_base_fee,
+        .allow_gas_price_below_base_fee = true,
+    }, setup.gas_price, origin);
+    defer evm.deinit();
+
+    return evm.call(.{ .call = .{
+        .caller = origin,
+        .to = setup.to orelse contract.address,
+        .value = setup.value,
+        .input = setup.input,
+        .gas = setup.gas,
+    } });
 }
 
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [1]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
+fn install(db: *TestEvm.Db, account: Account) !void {
+    const code_hash = if (account.code.len == 0) primitives.EMPTY_CODE_HASH else try db.set_code(account.code);
+    try db.set_account(account.address.bytes, .{
+        .balance = account.balance,
+        .nonce = account.nonce,
+        .code_hash = code_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
 }
 
-// Mock dispatch with PC metadata for PC opcode
-fn createMockDispatchWithPc(pc_value: u256) TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
+/// Runs `setup` and returns its single returned word; the run must succeed.
+fn runWord(setup: Setup) !u256 {
+    var result = try run(setup);
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.success);
+    try testing.expectEqual(@as(usize, 32), result.output.len);
+    return std.mem.readInt(u256, result.output[0..32], .big);
+}
 
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .metadata = .{ .pc = .{ .value = pc_value } } };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
+/// Runs `setup` and asserts an exceptional halt: no success, no REVERT, all gas spent.
+fn expectHalt(setup: Setup) !void {
+    var result = try run(setup);
+    defer result.deinit(testing.allocator);
+    try testing.expect(!result.success);
+    try testing.expect(!result.reverted);
+    try testing.expectEqual(@as(u64, 0), result.gas_left);
+}
 
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
+/// Runs `setup` and asserts it returns exactly `expected`.
+fn expectOutput(setup: Setup, expected: []const u8) !void {
+    var result = try run(setup);
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.success);
+    try testing.expectEqualSlices(u8, expected, result.output);
+}
+
+/// Code that pushes the result of `opcode` and returns it.
+fn opcodeProgram(opcode: Opcode) !TestProgram {
+    var program = TestProgram{};
+    try program.op(opcode);
+    try program.returnTop(1);
+    return program;
+}
+
+/// Code that returns `data`.
+fn returner(data: []const u8) !TestProgram {
+    var program = TestProgram{};
+    try program.store(0, data);
+    try program.returnMemory(0, data.len);
+    return program;
+}
+
+/// Code that STATICCALLs the helper account, then RETURNDATACOPYs `length` bytes from
+/// `offset` to memory `dest` and returns memory `[dest, dest + length)`.
+fn returnDataCopier(dest: u256, offset: u256, length: u256) !TestProgram {
+    var program = TestProgram{};
+    try program.staticCall(helper_value);
+    try program.op(.POP);
+    try program.push(length);
+    try program.push(offset);
+    try program.push(dest);
+    try program.op(.RETURNDATACOPY);
+    try program.returnMemory(dest, length);
+    return program;
+}
+
+/// A 32-byte value with every byte `fill`.
+fn filled(fill: u8) [32]u8 {
+    return @splat(fill);
+}
+
+/// An EIP-4844 versioned hash: version byte 0x01, then `fill`.
+fn versionedHash(fill: u8) [32]u8 {
+    var hash: [32]u8 = @splat(fill);
+    hash[0] = 0x01;
+    return hash;
 }
 
 test "ADDRESS opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    const test_address = Address.fromBytes([_]u8{0x12} ++ @as([19]u8, @splat(0))) catch unreachable;
-    evm.contract_address = test_address;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    frame.contract_address = test_address;
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.address(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0x12), result);
+    const program = try opcodeProgram(.ADDRESS);
+    try testing.expectEqual(@as(u256, contract_value), try runWord(.{ .code = program.slice() }));
 }
 
 test "BALANCE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.push(0x1234);
+    try program.op(.BALANCE);
+    try program.returnTop(1);
+    const accounts = [_]Account{.{ .address = testAddress(0x1234), .balance = one_ether }};
+    try testing.expectEqual(one_ether, try runWord(.{ .code = program.slice(), .accounts = &accounts }));
+}
 
-    // Test: get balance of address 0x1234
-    try frame.stack.push(0x1234);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.balance(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 1_000_000_000_000_000_000), result);
+/// Code that CALLs the contract and returns what the contract returned.
+fn relay() !TestProgram {
+    var program = TestProgram{};
+    for (0..5) |_| try program.push(0);
+    try program.push(contract_value);
+    try program.op(.GAS);
+    try program.op(.CALL);
+    try program.op(.POP);
+    try program.op(.RETURNDATASIZE);
+    try program.push(0);
+    try program.push(0);
+    try program.op(.RETURNDATACOPY);
+    try program.op(.RETURNDATASIZE);
+    try program.push(0);
+    try program.op(.RETURN);
+    return program;
 }
 
 test "ORIGIN opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    const origin = Address.fromBytes([_]u8{0xAB} ++ @as([19]u8, @splat(0))) catch unreachable;
-    evm.origin_address = origin;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.origin(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0xAB), result);
+    const program = try opcodeProgram(.ORIGIN);
+    try testing.expectEqual(@as(u256, origin_value), try runWord(.{ .code = program.slice() }));
+    // In a nested call ORIGIN is still the transaction sender.
+    const entry = try relay();
+    const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = entry.slice() }};
+    const setup = Setup{ .code = program.slice(), .to = testAddress(helper_value), .accounts = &accounts };
+    try testing.expectEqual(@as(u256, origin_value), try runWord(setup));
 }
 
 test "CALLER opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    const caller = Address.fromBytes([_]u8{0xCD} ++ @as([19]u8, @splat(0))) catch unreachable;
-    evm.caller_address = caller;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.caller(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0xCD), result);
+    const program = try opcodeProgram(.CALLER);
+    try testing.expectEqual(@as(u256, origin_value), try runWord(.{ .code = program.slice() }));
+    // In a nested call CALLER is the calling contract.
+    const entry = try relay();
+    const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = entry.slice() }};
+    const setup = Setup{ .code = program.slice(), .to = testAddress(helper_value), .accounts = &accounts };
+    try testing.expectEqual(@as(u256, helper_value), try runWord(setup));
 }
 
 test "CALLVALUE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    evm.call_value = 123456789;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.callvalue(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 123456789), result);
+    const program = try opcodeProgram(.CALLVALUE);
+    try testing.expectEqual(@as(u256, 123456789), try runWord(.{ .code = program.slice(), .value = 123456789 }));
 }
 
 test "CALLDATALOAD opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
     const calldata = [_]u8{ 0xFF, 0xEE, 0xDD, 0xCC } ++ @as([28]u8, @splat(0));
-    evm.input_data = &calldata;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Load from offset 0
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.calldataload(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    // First 4 bytes: 0xFFEEDDCC followed by 28 zeros
+    var program = TestProgram{};
+    try program.push(0);
+    try program.op(.CALLDATALOAD);
+    try program.returnTop(1);
     const expected = @as(u256, 0xFFEEDDCC) << (28 * 8);
-    try testing.expectEqual(expected, result);
+    try testing.expectEqual(expected, try runWord(.{ .code = program.slice(), .input = &calldata }));
 }
 
 test "CALLDATASIZE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
+    const program = try opcodeProgram(.CALLDATASIZE);
     const calldata = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    evm.input_data = &calldata;
+    try testing.expectEqual(@as(u256, 8), try runWord(.{ .code = program.slice(), .input = &calldata }));
+}
 
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.calldatasize(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 8), result);
+/// Code that CALLDATACOPYs `length` bytes from `offset` to memory 0 and returns them.
+fn calldataCopier(offset: u256, length: u256) !TestProgram {
+    var program = TestProgram{};
+    try program.push(length);
+    try program.push(offset);
+    try program.push(0);
+    try program.op(.CALLDATACOPY);
+    try program.returnMemory(0, length);
+    return program;
 }
 
 test "CALLDATACOPY opcode" {
-    var mock_evm = MockEvm.init(testing.allocator);
-    defer mock_evm.deinit();
-
     const calldata = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
-    mock_evm.input_data = &calldata;
-
-    var frame = try createTestFrame(testing.allocator, &mock_evm);
-    defer frame.deinit(testing.allocator);
-
-    // Copy 4 bytes from offset 1 to memory offset 0
-    try frame.stack.push(4); // length
-    try frame.stack.push(1); // offset
-    try frame.stack.push(0); // destOffset
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.calldatacopy(frame, dispatch);
-
-    // Check memory contents
-    const mem_slice = try frame.memory.get_slice(0, 4);
-    try testing.expectEqualSlices(u8, &[_]u8{ 0xBB, 0xCC, 0xDD, 0xEE }, mem_slice);
+    const program = try calldataCopier(1, 4);
+    try expectOutput(.{ .code = program.slice(), .input = &calldata }, &.{ 0xBB, 0xCC, 0xDD, 0xEE });
 }
 
 test "CODESIZE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Create frame with code
-    const code_data = [_]u8{ 0x60, 0x00, 0x60, 0x00 };
-    const evm_ptr = @as(*anyopaque, @ptrCast(&evm));
-    const database = try MemoryDatabase.init(testing.allocator);
-    const value = try testing.allocator.create(u256);
-    value.* = 0;
-    var frame = try TestFrame.init(testing.allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    defer frame.deinit(testing.allocator);
-    defer testing.allocator.destroy(value);
-    frame.code = &code_data;
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.codesize(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 4), result);
+    const program = try opcodeProgram(.CODESIZE);
+    try testing.expectEqual(@as(u256, program.len), try runWord(.{ .code = program.slice() }));
 }
 
 test "CODECOPY opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Create frame with code
-    const code_data = [_]u8{ 0x60, 0x40, 0x60, 0x80 };
-    const evm_ptr = @as(*anyopaque, @ptrCast(&evm));
-    const database = try MemoryDatabase.init(testing.allocator);
-    const value = try testing.allocator.create(u256);
-    value.* = 0;
-    var frame = try TestFrame.init(testing.allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    defer frame.deinit(testing.allocator);
-    defer testing.allocator.destroy(value);
-    frame.code = &code_data;
-
-    // Copy all 4 bytes to memory offset 0
-    try frame.stack.push(0); // destOffset
-    try frame.stack.push(0); // offset
-    try frame.stack.push(4); // length
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.codecopy(frame, dispatch);
-
-    // Check memory contents
-    const mem_slice = try frame.memory.get_slice(0, 4);
-    try testing.expectEqualSlices(u8, &code_data, mem_slice);
+    var program = TestProgram{};
+    try program.push(4);
+    try program.push(0);
+    try program.push(0);
+    try program.op(.CODECOPY);
+    try program.returnMemory(0, 4);
+    try expectOutput(.{ .code = program.slice() }, program.code[0..4]);
 }
 
 test "GASPRICE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    evm.gas_price = 25_000_000_000; // 25 gwei
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.gasprice(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 25_000_000_000), result);
+    const program = try opcodeProgram(.GASPRICE);
+    const gas_price: u256 = 25_000_000_000;
+    try testing.expectEqual(gas_price, try runWord(.{ .code = program.slice(), .gas_price = gas_price }));
 }
 
 test "EXTCODESIZE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    var program = TestProgram{};
+    try program.push(0x99);
+    try program.op(.EXTCODESIZE);
+    try program.returnTop(1);
+    const accounts = [_]Account{.{ .address = testAddress(0x99), .code = &.{ 0x60, 0x00, 0x60, 0x00, 0x50 } }};
+    try testing.expectEqual(@as(u256, 5), try runWord(.{ .code = program.slice(), .accounts = &accounts }));
+}
 
-    const test_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x50 };
-    const test_address = Address.fromBytes([_]u8{0x99} ++ @as([19]u8, @splat(0))) catch unreachable;
-    try evm.code_map.put(test_address, &test_code);
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Get code size of test address
-    try frame.stack.push(0x99);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.extcodesize(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 5), result);
+/// Code that EXTCODECOPYs `length` bytes of `address`'s code from `offset` to memory 0
+/// over 32 bytes of 0xFF, and returns memory `[0, 32)`.
+fn extcodeCopier(address: u160, offset: u256, length: u256) !TestProgram {
+    var program = TestProgram{};
+    try program.push(std.math.maxInt(u256));
+    try program.push(0);
+    try program.op(.MSTORE);
+    try program.push(length);
+    try program.push(offset);
+    try program.push(0);
+    try program.push(address);
+    try program.op(.EXTCODECOPY);
+    try program.returnMemory(0, 32);
+    return program;
 }
 
 test "EXTCODECOPY opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    const program = try extcodeCopier(0x88, 1, 4);
+    const accounts = [_]Account{.{ .address = testAddress(0x88), .code = &.{ 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE } }};
+    const expected = [_]u8{ 0xAD, 0xBE, 0xEF, 0xCA } ++ @as([28]u8, @splat(0xFF));
+    try expectOutput(.{ .code = program.slice(), .accounts = &accounts }, &expected);
+}
 
-    const test_code = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE };
-    const test_address = Address.fromBytes([_]u8{0x88} ++ @as([19]u8, @splat(0))) catch unreachable;
-    try evm.code_map.put(test_address, &test_code);
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Copy 4 bytes from offset 1 of external code to memory offset 0
-    try frame.stack.push(4); // length
-    try frame.stack.push(1); // offset
-    try frame.stack.push(0); // destOffset
-    try frame.stack.push(0x88); // address
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.extcodecopy(frame, dispatch);
-
-    // Check memory contents
-    const mem_slice = try frame.memory.get_slice(0, 4);
-    try testing.expectEqualSlices(u8, &[_]u8{ 0xAD, 0xBE, 0xEF, 0xCA }, mem_slice);
+/// Code that returns EXTCODEHASH of `address`.
+fn extcodehashProgram(address: u256) !TestProgram {
+    var program = TestProgram{};
+    try program.push(address);
+    try program.op(.EXTCODEHASH);
+    try program.returnTop(1);
+    return program;
 }
 
 test "EXTCODEHASH opcode - existing account with code" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    const test_code = [_]u8{ 0x60, 0x00 }; // PUSH1 0x00
-    const test_address = Address.fromBytes([_]u8{0x77} ++ @as([19]u8, @splat(0))) catch unreachable;
-    try evm.code_map.put(test_address, &test_code);
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Get code hash of test address
-    try frame.stack.push(0x77);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.extcodehash(frame, dispatch);
-
-    // Calculate expected hash of test_code
-    var expected_hash: [32]u8 = undefined;
-    keccak_asm.keccak256(&test_code, &expected_hash) catch unreachable;
-    var expected_u256: u256 = 0;
-    for (expected_hash) |b| {
-        expected_u256 = (expected_u256 << 8) | @as(u256, b);
-    }
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(expected_u256, result);
+    const code = [_]u8{ 0x60, 0x00 };
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(&code, &hash, .{});
+    const program = try extcodehashProgram(0x77);
+    const accounts = [_]Account{.{ .address = testAddress(0x77), .code = &code }};
+    const word = try runWord(.{ .code = program.slice(), .accounts = &accounts });
+    try testing.expectEqual(std.mem.readInt(u256, &hash, .big), word);
 }
 
 test "EXTCODEHASH opcode - existing account without code" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Get code hash of account without code (EOA)
-    try frame.stack.push(0x66);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.extcodehash(frame, dispatch);
-
-    // Expected hash is keccak256("") = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
-    const expected = @as(u256, 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470);
-    const result = try frame.stack.pop();
-    try testing.expectEqual(expected, result);
+    const program = try extcodehashProgram(0x66);
+    const accounts = [_]Account{.{ .address = testAddress(0x66), .balance = 1 }};
+    const expected: u256 = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470;
+    try testing.expectEqual(expected, try runWord(.{ .code = program.slice(), .accounts = &accounts }));
 }
 
 test "EXTCODEHASH opcode - non-existent account" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    const program = try extcodehashProgram(std.math.maxInt(u256));
+    try testing.expectEqual(@as(u256, 0), try runWord(.{ .code = program.slice() }));
+}
 
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Get code hash of non-existent account (mocked as 0xFFFF...)
-    const non_existent = std.math.maxInt(u256);
-    try frame.stack.push(non_existent);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.extcodehash(frame, dispatch);
-
-    // Non-existent account should return 0
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), result);
+/// Code that STATICCALLs the helper account and returns RETURNDATASIZE.
+fn returnDataSizer() !TestProgram {
+    var program = TestProgram{};
+    try program.staticCall(helper_value);
+    try program.op(.POP);
+    try program.op(.RETURNDATASIZE);
+    try program.returnTop(1);
+    return program;
 }
 
 test "RETURNDATASIZE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    const return_data = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
-    evm.return_data = &return_data;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.returndatasize(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 10), result);
+    const callee = try returner(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 });
+    const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = callee.slice() }};
+    const program = try returnDataSizer();
+    try testing.expectEqual(@as(u256, 10), try runWord(.{ .code = program.slice(), .accounts = &accounts }));
 }
 
 test "RETURNDATACOPY opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    const callee = try returner(&.{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+    const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = callee.slice() }};
+    const program = try returnDataCopier(0, 2, 3);
+    try expectOutput(.{ .code = program.slice(), .accounts = &accounts }, &.{ 0x33, 0x44, 0x55 });
+}
 
-    const return_data = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
-    evm.return_data = &return_data;
+const current_block: u64 = 12345678;
 
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+/// The 256 most recent block hashes before `current_block`, newest first; the hash
+/// of block n has every byte equal to n & 0xFF.
+fn recentHashes() [256][32]u8 {
+    var hashes: [256][32]u8 = undefined;
+    for (&hashes, 0..) |*hash, index| hash.* = filled(@truncate(current_block - 1 - index));
+    return hashes;
+}
 
-    // Copy 3 bytes from offset 2 to memory offset 0
-    try frame.stack.push(0); // destOffset
-    try frame.stack.push(2); // offset
-    try frame.stack.push(3); // length
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.returndatacopy(frame, dispatch);
-
-    // Check memory contents
-    const mem_slice = try frame.memory.get_slice(0, 3);
-    try testing.expectEqualSlices(u8, &[_]u8{ 0x33, 0x44, 0x55 }, mem_slice);
+/// BLOCKHASH of `requested` in block `current_block`.
+fn blockhashOf(requested: u256) !u256 {
+    const hashes = recentHashes();
+    var block = default_block;
+    block.number = current_block;
+    block.block_hashes = &hashes;
+    var program = TestProgram{};
+    try program.push(requested);
+    try program.op(.BLOCKHASH);
+    try program.returnTop(1);
+    return runWord(.{ .code = program.slice(), .block = block });
 }
 
 test "BLOCKHASH opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test: get hash of recent block
-    try frame.stack.push(12345677); // Current block - 1
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blockhash(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    // Mock returns hash filled with (block_number & 0xFF)
-    const expected_byte = @as(u8, @intCast(12345677 & 0xFF));
-    var expected: u256 = 0;
-    var i: u32 = 0;
-    while (i < 32) : (i += 1) {
-        expected = (expected << 8) | expected_byte;
-    }
-    try testing.expectEqual(expected, result);
+    const expected = filled(@truncate(current_block - 1));
+    try testing.expectEqual(std.mem.readInt(u256, &expected, .big), try blockhashOf(current_block - 1));
 }
 
 test "COINBASE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    const coinbase = Address.fromBytes([_]u8{0xF0} ++ @as([19]u8, @splat(0))) catch unreachable;
-    evm.block_info.coinbase = coinbase;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.coinbase(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0xF0), result);
+    const coinbase: u160 = 0xF0 << 152;
+    var block = default_block;
+    block.coinbase = testAddress(coinbase);
+    const program = try opcodeProgram(.COINBASE);
+    try testing.expectEqual(@as(u256, coinbase), try runWord(.{ .code = program.slice(), .block = block }));
 }
 
 test "TIMESTAMP opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    evm.block_info.timestamp = 1234567890;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.timestamp(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 1234567890), result);
+    var block = default_block;
+    block.timestamp = 1234567890;
+    const program = try opcodeProgram(.TIMESTAMP);
+    try testing.expectEqual(@as(u256, 1234567890), try runWord(.{ .code = program.slice(), .block = block }));
 }
 
 test "NUMBER opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.number(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 12345678), result);
+    var block = default_block;
+    block.number = current_block;
+    const program = try opcodeProgram(.NUMBER);
+    try testing.expectEqual(@as(u256, current_block), try runWord(.{ .code = program.slice(), .block = block }));
 }
 
 test "DIFFICULTY opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    evm.block_info.difficulty = 999999999;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.difficulty(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 999999999), result);
+    // From the Merge, 0x44 is PREVRANDAO: it reads prev_randao, not difficulty.
+    var block = default_block;
+    block.difficulty = 1000000;
+    std.mem.writeInt(u256, &block.prev_randao, 999999999, .big);
+    const program = try opcodeProgram(.DIFFICULTY);
+    try testing.expectEqual(@as(u256, 999999999), try runWord(.{ .code = program.slice(), .block = block }));
 }
 
 test "GASLIMIT opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.gaslimit(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 30_000_000), result);
+    const program = try opcodeProgram(.GASLIMIT);
+    try testing.expectEqual(@as(u256, 30_000_000), try runWord(.{ .code = program.slice() }));
 }
 
 test "CHAINID opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    evm.chain_id = 56; // BSC mainnet
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.chainid(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 56), result);
+    var block = default_block;
+    block.chain_id = 56;
+    const program = try opcodeProgram(.CHAINID);
+    try testing.expectEqual(@as(u256, 56), try runWord(.{ .code = program.slice(), .block = block }));
 }
 
 test "SELFBALANCE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.selfbalance(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 1_000_000_000_000_000_000), result);
+    const program = try opcodeProgram(.SELFBALANCE);
+    try testing.expectEqual(one_ether, try runWord(.{ .code = program.slice(), .contract_balance = one_ether }));
 }
 
 test "BASEFEE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    evm.block_info.base_fee = 15_000_000_000; // 15 gwei
+    var block = default_block;
+    block.base_fee = 15_000_000_000;
+    const program = try opcodeProgram(.BASEFEE);
+    try testing.expectEqual(@as(u256, 15_000_000_000), try runWord(.{ .code = program.slice(), .block = block }));
+}
 
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.basefee(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 15_000_000_000), result);
+/// BLOBHASH of `index` in a blob transaction with three versioned hashes.
+fn blobhashOf(index: u256) !u256 {
+    const hashes = [_][32]u8{ versionedHash(0xAA), versionedHash(0xAB), versionedHash(0xAC) };
+    var block = default_block;
+    block.blob_base_fee = 1;
+    var program = TestProgram{};
+    try program.push(index);
+    try program.op(.BLOBHASH);
+    try program.returnTop(1);
+    return runWord(.{ .code = program.slice(), .block = block, .blob_hashes = &hashes });
 }
 
 test "BLOBHASH opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test: get blob hash at index 1
-    try frame.stack.push(1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blobhash(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    // Mock returns hash filled with (0xAA + index)
-    const expected_byte = 0xAB; // 0xAA + 1
-    var expected: u256 = 0;
-    var i: u32 = 0;
-    while (i < 32) : (i += 1) {
-        expected = (expected << 8) | expected_byte;
-    }
-    try testing.expectEqual(expected, result);
+    const expected = versionedHash(0xAB);
+    try testing.expectEqual(std.mem.readInt(u256, &expected, .big), try blobhashOf(1));
 }
 
 test "BLOBBASEFEE opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blobbasefee(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 1), result);
+    var block = default_block;
+    block.blob_base_fee = 7;
+    const program = try opcodeProgram(.BLOBBASEFEE);
+    try testing.expectEqual(@as(u256, 7), try runWord(.{ .code = program.slice(), .block = block }));
 }
 
 test "GAS opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+    // 1,000,000 minus the 21,000 intrinsic gas minus GAS's own 2.
+    const program = try opcodeProgram(.GAS);
+    try testing.expectEqual(@as(u256, 978_998), try runWord(.{ .code = program.slice() }));
+}
 
-    frame.gas_remaining = 500000;
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.gas(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 500000), result);
+/// Code that runs `padding` JUMPDESTs, then returns PC.
+fn pcAfter(padding: usize) !u256 {
+    var program = TestProgram{};
+    for (0..padding) |_| try program.op(.JUMPDEST);
+    try program.op(.PC);
+    try program.returnTop(1);
+    return runWord(.{ .code = program.slice() });
 }
 
 test "PC opcode" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatchWithPc(42);
-    _ = try TestFrame.ContextHandlers.pc(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 42), result);
+    try testing.expectEqual(@as(u256, 42), try pcAfter(42));
 }
 
-// ====== COMPREHENSIVE TESTS ======
-
 test "Address conversion helpers - boundary values" {
-    // Test to_u256 and from_u256 roundtrip
-    const test_addresses = [_]Address{
-        Address.zero(),
-        Address.fromBytes(@as([20]u8, @splat(0xFF))) catch unreachable,
-        Address.fromBytes([_]u8{ 0x12, 0x34 } ++ @as([18]u8, @splat(0))) catch unreachable,
-        Address.fromBytes(@as([19]u8, @splat(0)) ++ [_]u8{0xFF}) catch unreachable,
-        Address.fromBytes([_]u8{0x80} ++ @as([19]u8, @splat(0))) catch unreachable,
+    const addresses = [_]Address{
+        testAddress(0),
+        testAddress(std.math.maxInt(u160)),
+        testAddress(0x1234 << 144),
+        testAddress(0xFF),
+        testAddress(0x80 << 152),
     };
-
-    for (test_addresses) |addr| {
-        const u256_val = test_address_utils.toWord(u256, addr);
-        const addr_back = test_address_utils.fromWord(u256, u256_val);
-        try testing.expect(addr.eql(addr_back));
+    for (addresses) |address| {
+        const word = test_address_utils.toWord(u256, address);
+        try testing.expectEqual(@as(u256, std.mem.readInt(u160, &address.bytes, .big)), word);
+        try testing.expectEqualSlices(u8, &address.bytes, &test_address_utils.fromWord(u256, word).bytes);
     }
 }
 
 test "ADDRESS opcode - various contract addresses" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    const test_cases = [_]Address{
-        Address.zero(),
-        Address.fromBytes(@as([20]u8, @splat(0xFF))) catch unreachable,
-        Address.fromBytes([_]u8{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }) catch unreachable,
-        Address.fromBytes([_]u8{ 0xDE, 0xAD, 0xBE, 0xEF } ++ @as([16]u8, @splat(0))) catch unreachable,
-    };
-
-    const host = evm.to_host();
-
-    for (test_cases) |test_addr| {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        frame.contract_address = test_addr;
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.address(frame, dispatch);
-
-        const result = try frame.stack.pop();
-        const expected = test_address_utils.toWord(u256, test_addr);
-        try testing.expectEqual(expected, result);
+    // Address 1 is the ECRECOVER precompile, so 0xFF stands for a small address.
+    const addresses = [_]u160{ 0, std.math.maxInt(u160), 0xFF, 0xDEADBEEF << 128 };
+    const program = try opcodeProgram(.ADDRESS);
+    for (addresses) |address| {
+        const accounts = [_]Account{.{ .address = testAddress(address), .code = program.slice() }};
+        const setup = Setup{ .code = &.{}, .to = testAddress(address), .accounts = &accounts };
+        try testing.expectEqual(@as(u256, address), try runWord(setup));
     }
 }
 
 test "BALANCE opcode - address overflow handling" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test with maximum u256 value (should truncate to valid address)
-    try frame.stack.push(std.math.maxInt(u256));
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.balance(frame, dispatch);
-
-    const result = try frame.stack.pop();
-    // Should return the mock balance
-    try testing.expectEqual(@as(u256, 1_000_000_000_000_000_000), result);
+    // Only the low 160 bits of the operand name the account.
+    var program = TestProgram{};
+    try program.push(std.math.maxInt(u256));
+    try program.op(.BALANCE);
+    try program.returnTop(1);
+    const accounts = [_]Account{.{ .address = testAddress(std.math.maxInt(u160)), .balance = one_ether }};
+    try testing.expectEqual(one_ether, try runWord(.{ .code = program.slice(), .accounts = &accounts }));
 }
 
 test "CALLDATALOAD opcode - edge cases" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
     const calldata = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05 };
-    evm.input_data = &calldata;
-
-    const host = evm.to_host();
-
-    // Test cases: offset, expected result description
-    const test_cases = [_]struct { offset: u256, check: fn (u256) anyerror!void }{
-        // Offset 0: should load first 32 bytes with zero padding
-        .{
-            .offset = 0,
-            .check = struct {
-                fn check(result: u256) !void {
-                    const expected = (@as(u256, 0x0102030405) << 216); // 27 bytes of zeros
-                    try testing.expectEqual(expected, result);
-                }
-            }.check,
-        },
-        // Offset at end: should load all zeros
-        .{ .offset = 5, .check = struct {
-            fn check(result: u256) !void {
-                try testing.expectEqual(@as(u256, 0), result);
-            }
-        }.check },
-        // Offset past end: should load all zeros
-        .{ .offset = 100, .check = struct {
-            fn check(result: u256) !void {
-                try testing.expectEqual(@as(u256, 0), result);
-            }
-        }.check },
-        // Offset at max u256: should load all zeros (overflow check)
-        .{ .offset = std.math.maxInt(u256), .check = struct {
-            fn check(result: u256) !void {
-                try testing.expectEqual(@as(u256, 0), result);
-            }
-        }.check },
-        // Offset 3: partial load
-        .{
-            .offset = 3,
-            .check = struct {
-                fn check(result: u256) !void {
-                    const expected = (@as(u256, 0x0405) << 240); // 30 bytes of zeros
-                    try testing.expectEqual(expected, result);
-                }
-            }.check,
-        },
+    const cases = [_]struct { offset: u256, expected: u256 }{
+        .{ .offset = 0, .expected = @as(u256, 0x0102030405) << 216 },
+        .{ .offset = 5, .expected = 0 },
+        .{ .offset = 100, .expected = 0 },
+        .{ .offset = std.math.maxInt(u256), .expected = 0 },
+        .{ .offset = 3, .expected = @as(u256, 0x0405) << 240 },
     };
-
-    for (test_cases) |tc| {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(tc.offset);
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.calldataload(frame, dispatch);
-
-        const result = try frame.stack.pop();
-        try tc.check(result);
+    for (cases) |case| {
+        var program = TestProgram{};
+        try program.push(case.offset);
+        try program.op(.CALLDATALOAD);
+        try program.returnTop(1);
+        try testing.expectEqual(case.expected, try runWord(.{ .code = program.slice(), .input = &calldata }));
     }
 }
 
 test "CALLDATACOPY opcode - boundary conditions" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
     const calldata = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
-    evm.input_data = &calldata;
 
-    const host = evm.to_host();
+    // A zero-length copy touches no memory, even at an unreachable destination.
+    var empty = TestProgram{};
+    try empty.push(0);
+    try empty.push(0);
+    try empty.push(std.math.maxInt(u256));
+    try empty.op(.CALLDATACOPY);
+    try empty.op(.MSIZE);
+    try empty.returnTop(1);
+    try testing.expectEqual(@as(u256, 0), try runWord(.{ .code = empty.slice(), .input = &calldata }));
 
-    // Test zero length copy
-    {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
+    // Bytes past the end of calldata read as zero.
+    const padded = try calldataCopier(3, 5);
+    try expectOutput(.{ .code = padded.slice(), .input = &calldata }, &.{ 0xDD, 0xEE, 0x00, 0x00, 0x00 });
 
-        try frame.stack.push(0); // length
-        try frame.stack.push(0); // offset
-        try frame.stack.push(0); // destOffset
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.calldatacopy(frame, dispatch);
-
-        // Should succeed without modifying memory
-        try testing.expectEqual(@as(usize, 0), frame.memory.size());
-    }
-
-    // Test copy beyond calldata length (should zero-pad)
-    {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(5); // length (need 3 bytes of padding)
-        try frame.stack.push(3); // offset (start at 0xDD)
-        try frame.stack.push(0); // destOffset
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.calldatacopy(frame, dispatch);
-
-        const result = try frame.memory.get_slice(0, 5);
-        try testing.expectEqualSlices(u8, &[_]u8{ 0xDD, 0xEE, 0x00, 0x00, 0x00 }, result);
-    }
-
-    // Test overflow protection
-    {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(1); // length
-        try frame.stack.push(0); // offset
-        try frame.stack.push(std.math.maxInt(u256)); // destOffset (overflow)
-
-        const dispatch = createMockDispatch();
-        const result = TestFrame.ContextHandlers.calldatacopy(frame, dispatch);
-
-        try testing.expectError(TestFrame.Error.OutOfBounds, result);
-    }
+    // A destination past addressable memory is an exceptional halt.
+    var overflow = TestProgram{};
+    try overflow.push(1);
+    try overflow.push(0);
+    try overflow.push(std.math.maxInt(u256));
+    try overflow.op(.CALLDATACOPY);
+    try expectHalt(.{ .code = overflow.slice(), .input = &calldata });
 }
 
 test "CODECOPY opcode - edge cases" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    const host = evm.to_host();
+    // Copy 5 bytes from CODESIZE - 2: the last two code bytes, then zeros.
+    var tail = TestProgram{};
+    try tail.push(5);
+    try tail.push(2);
+    try tail.op(.CODESIZE);
+    try tail.op(.SUB);
+    try tail.push(0);
+    try tail.op(.CODECOPY);
+    try tail.returnMemory(0, 5);
+    var expected_tail: [5]u8 = @splat(0);
+    @memcpy(expected_tail[0..2], tail.code[tail.len - 2 .. tail.len]);
+    try expectOutput(.{ .code = tail.slice() }, &expected_tail);
 
-    // Create code data
-    const code_data = [_]u8{ 0x60, 0x40, 0x60, 0x80, 0x50 };
-
-    // Test copy beyond code length (should zero-pad)
-    {
-        const database = try MemoryDatabase.init(testing.allocator);
-        const value = try testing.allocator.create(u256);
-        value.* = 0;
-        var frame = try TestFrame.init(testing.allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, host);
-        defer frame.deinit(testing.allocator);
-        defer testing.allocator.destroy(value);
-        frame.code = &code_data;
-
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(3); // offset
-        try frame.stack.push(5); // length (need 3 bytes of padding)
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.codecopy(frame, dispatch);
-
-        const result = try frame.memory.get_slice(0, 5);
-        try testing.expectEqualSlices(u8, &[_]u8{ 0x80, 0x50, 0x00, 0x00, 0x00 }, result);
-    }
-
-    // Test large offset (past code end)
-    {
-        const database = try MemoryDatabase.init(testing.allocator);
-        const value = try testing.allocator.create(u256);
-        value.* = 0;
-        var frame = try TestFrame.init(testing.allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, host);
-        defer frame.deinit(testing.allocator);
-        defer testing.allocator.destroy(value);
-        frame.code = &code_data;
-
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(1000); // offset (way past code end)
-        try frame.stack.push(32); // length
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.codecopy(frame, dispatch);
-
-        const result = try frame.memory.get_slice(0, 32);
-        // Should be all zeros
-        for (result) |byte| {
-            try testing.expectEqual(@as(u8, 0), byte);
-        }
-    }
+    // An offset past the end of the code copies zeros over the existing memory.
+    var past = TestProgram{};
+    try past.push(std.math.maxInt(u256));
+    try past.push(0);
+    try past.op(.MSTORE);
+    try past.push(32);
+    try past.push(1000);
+    try past.push(0);
+    try past.op(.CODECOPY);
+    try past.returnMemory(0, 32);
+    try expectOutput(.{ .code = past.slice() }, &(@as([32]u8, @splat(0))));
 }
 
 test "EXTCODECOPY opcode - boundary conditions" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    const accounts = [_]Account{.{ .address = testAddress(0x99), .code = &.{ 0x11, 0x22, 0x33 } }};
+    const padded = try extcodeCopier(0x99, 1, 5);
+    const expected_padded = [_]u8{ 0x22, 0x33, 0x00, 0x00, 0x00 } ++ @as([27]u8, @splat(0xFF));
+    try expectOutput(.{ .code = padded.slice(), .accounts = &accounts }, &expected_padded);
 
-    const test_code = [_]u8{ 0x11, 0x22, 0x33 };
-    const test_address = Address.fromBytes([_]u8{0x99} ++ @as([19]u8, @splat(0))) catch unreachable;
-    try evm.code_map.put(test_address, &test_code);
-
-    const host = evm.to_host();
-
-    // Test copy with zero-padding
-    {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(5); // length (need padding)
-        try frame.stack.push(1); // offset
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(0x99); // address
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.extcodecopy(frame, dispatch);
-
-        const result = try frame.memory.get_slice(0, 5);
-        try testing.expectEqualSlices(u8, &[_]u8{ 0x22, 0x33, 0x00, 0x00, 0x00 }, result);
-    }
-
-    // Test non-existent contract (empty code)
-    {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(4); // length
-        try frame.stack.push(0); // offset
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(0x77); // address with no code
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.extcodecopy(frame, dispatch);
-
-        const result = try frame.memory.get_slice(0, 4);
-        // Should be all zeros
-        try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x00, 0x00 }, result);
-    }
+    // An account without code copies zeros.
+    const absent = try extcodeCopier(0x77, 0, 4);
+    const expected_absent = @as([4]u8, @splat(0)) ++ @as([28]u8, @splat(0xFF));
+    try expectOutput(.{ .code = absent.slice(), .accounts = &accounts }, &expected_absent);
 }
 
 test "RETURNDATACOPY opcode - strict bounds checking" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
     const return_data = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
-    evm.return_data = &return_data;
+    const callee = try returner(&return_data);
+    const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = callee.slice() }};
 
-    const host = evm.to_host();
+    const exact = try returnDataCopier(0, 0, 4);
+    try expectOutput(.{ .code = exact.slice(), .accounts = &accounts }, &return_data);
 
-    // Test exact boundary read
-    {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(0); // offset
-        try frame.stack.push(4); // length (exact size)
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.returndatacopy(frame, dispatch);
-
-        const result = try frame.memory.get_slice(0, 4);
-        try testing.expectEqualSlices(u8, &return_data, result);
-    }
-
-    // Test read past end (should fail, unlike CALLDATACOPY)
-    {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(2); // offset
-        try frame.stack.push(3); // length (would need 1 byte past end)
-
-        const dispatch = createMockDispatch();
-        const result = TestFrame.ContextHandlers.returndatacopy(frame, dispatch);
-
-        try testing.expectError(TestFrame.Error.OutOfBounds, result);
-    }
-
-    // Test offset past end
-    {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(5); // offset (past end)
-        try frame.stack.push(1); // length
-
-        const dispatch = createMockDispatch();
-        const result = TestFrame.ContextHandlers.returndatacopy(frame, dispatch);
-
-        try testing.expectError(TestFrame.Error.OutOfBounds, result);
-    }
+    // Unlike CALLDATACOPY, reading past the end of the return data halts (EIP-211).
+    const past_end = try returnDataCopier(0, 2, 3);
+    try expectHalt(.{ .code = past_end.slice(), .accounts = &accounts });
+    const offset_past_end = try returnDataCopier(0, 5, 1);
+    try expectHalt(.{ .code = offset_past_end.slice(), .accounts = &accounts });
 }
 
 test "RETURNDATASIZE - comprehensive tests" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Test with empty return data
-    {
-        evm.return_data = &.{};
-        var frame = try createTestFrame(testing.allocator, &evm);
-        defer frame.deinit(testing.allocator);
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.returndatasize(frame, dispatch);
-
-        const result = try frame.stack.pop();
-        try testing.expectEqual(@as(u256, 0), result);
-    }
-
-    // Test with various sizes
-    const test_sizes = [_]usize{ 1, 32, 64, 128, 256, 1024, 4096 };
-    for (test_sizes) |size| {
-        const data = try testing.allocator.alloc(u8, size);
-        defer testing.allocator.free(data);
-        @memset(data, 0xAB);
-
-        evm.return_data = data;
-        var frame = try createTestFrame(testing.allocator, &evm);
-        defer frame.deinit(testing.allocator);
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.returndatasize(frame, dispatch);
-
-        const result = try frame.stack.pop();
-        try testing.expectEqual(@as(u256, size), result);
+    const sizes = [_]usize{ 0, 1, 32, 64, 128, 256, 1024, 4096 };
+    const program = try returnDataSizer();
+    for (sizes) |size| {
+        var callee = TestProgram{};
+        try callee.returnMemory(0, size);
+        const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = callee.slice() }};
+        try testing.expectEqual(@as(u256, size), try runWord(.{ .code = program.slice(), .accounts = &accounts }));
     }
 }
 
 test "RETURNDATACOPY - comprehensive tests" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    const whole_data = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    const whole_callee = try returner(&whole_data);
+    const whole_accounts = [_]Account{.{ .address = testAddress(helper_value), .code = whole_callee.slice() }};
+    const whole = try returnDataCopier(0, 0, 8);
+    try expectOutput(.{ .code = whole.slice(), .accounts = &whole_accounts }, &whole_data);
 
-    // Test copying entire return data
-    {
-        const return_data = [_]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
-        evm.return_data = &return_data;
+    const part_callee = try returner(&.{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF });
+    const part_accounts = [_]Account{.{ .address = testAddress(helper_value), .code = part_callee.slice() }};
+    const part = try returnDataCopier(10, 2, 3);
+    try expectOutput(.{ .code = part.slice(), .accounts = &part_accounts }, &.{ 0xCC, 0xDD, 0xEE });
 
-        var frame = try createTestFrame(testing.allocator, &evm);
-        defer frame.deinit(testing.allocator);
+    const one_callee = try returner(&.{0x42});
+    const one_accounts = [_]Account{.{ .address = testAddress(helper_value), .code = one_callee.slice() }};
+    const zero_length = try returnDataCopier(0, 0, 0);
+    try expectOutput(.{ .code = zero_length.slice(), .accounts = &one_accounts }, &.{});
+}
 
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(0); // offset
-        try frame.stack.push(8); // length
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.returndatacopy(frame, dispatch);
-
-        const mem_slice = try frame.memory.get_slice(0, 8);
-        try testing.expectEqualSlices(u8, &return_data, mem_slice);
-    }
-
-    // Test partial copy with offset
-    {
-        const return_data = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
-        evm.return_data = &return_data;
-
-        var frame = try createTestFrame(testing.allocator, &evm);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(10); // destOffset
-        try frame.stack.push(2); // offset (skip first 2 bytes)
-        try frame.stack.push(3); // length
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.returndatacopy(frame, dispatch);
-
-        const mem_slice = try frame.memory.get_slice(10, 3);
-        try testing.expectEqualSlices(u8, &[_]u8{ 0xCC, 0xDD, 0xEE }, mem_slice);
-    }
-
-    // Test zero-length copy (should succeed)
-    {
-        const return_data = [_]u8{0x42};
-        evm.return_data = &return_data;
-
-        var frame = try createTestFrame(testing.allocator, &evm);
-        defer frame.deinit(testing.allocator);
-
-        try frame.stack.push(0); // destOffset
-        try frame.stack.push(0); // offset
-        try frame.stack.push(0); // length = 0
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.returndatacopy(frame, dispatch);
-
-        // Should not error
-    }
+test "RETURNDATACOPY opcode - zero length past the end halts" {
+    // EIP-211: offset + length beyond the return data halts even when length is zero.
+    const callee = try returner(&.{0x42});
+    const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = callee.slice() }};
+    const program = try returnDataCopier(0, 2, 0);
+    try expectHalt(.{ .code = program.slice(), .accounts = &accounts });
 }
 
 test "BLOCKHASH opcode - edge cases" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+    try testing.expectEqual(@as(u256, 0), try blockhashOf(current_block - 257));
+    try testing.expectEqual(@as(u256, 0), try blockhashOf(current_block + 1));
+    try testing.expectEqual(@as(u256, 0), try blockhashOf(current_block));
+    const oldest = filled(@truncate(current_block - 256));
+    try testing.expectEqual(std.mem.readInt(u256, &oldest, .big), try blockhashOf(current_block - 256));
+}
 
-    // Current block number is 12345678 in mock
-
-    // Test: block too old (more than 256 blocks ago)
-    try frame.stack.push(12345678 - 257);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blockhash(frame, dispatch);
-    var result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), result);
-
-    // Test: future block
-    try frame.stack.push(12345678 + 1);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blockhash(frame, dispatch);
-    result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), result);
-
-    // Test: current block (should return 0)
-    try frame.stack.push(12345678);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blockhash(frame, dispatch);
-    result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), result);
-
-    // Test: valid recent block (256 blocks ago exactly)
-    try frame.stack.push(12345678 - 256);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blockhash(frame, dispatch);
-    result = try frame.stack.pop();
-    // Should get a valid hash
-    const expected_byte = @as(u8, @intCast((12345678 - 256) & 0xFF));
-    var expected: u256 = 0;
-    var i: u32 = 0;
-    while (i < 32) : (i += 1) {
-        expected = (expected << 8) | expected_byte;
-    }
-    try testing.expectEqual(expected, result);
+test "BLOCKHASH opcode - operand above 64 bits never aliases a recent block" {
+    try testing.expectEqual(@as(u256, 0), try blockhashOf((@as(u256, 1) << 64) + current_block - 1));
 }
 
 test "Block info opcodes - various values" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Set extreme values
-    evm.block_info = .{
-        .coinbase = Address.fromBytes(@as([20]u8, @splat(0xFF))) catch unreachable,
-        .timestamp = std.math.maxInt(u64),
-        .number = std.math.maxInt(u64),
-        .difficulty = std.math.maxInt(u256),
-        .gas_limit = std.math.maxInt(u64),
-        .base_fee = std.math.maxInt(u256),
+    var block = default_block;
+    block.coinbase = testAddress(std.math.maxInt(u160));
+    block.timestamp = std.math.maxInt(u64);
+    block.number = std.math.maxInt(u64);
+    block.prev_randao = filled(0xFF);
+    var program = TestProgram{};
+    try program.op(.COINBASE);
+    try program.op(.TIMESTAMP);
+    try program.op(.NUMBER);
+    try program.op(.DIFFICULTY);
+    try program.returnTop(4);
+    var result = try run(.{ .code = program.slice(), .block = block });
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.success);
+    try testing.expectEqual(@as(usize, 128), result.output.len);
+    const expected = [_]u256{
+        std.math.maxInt(u256), // PREVRANDAO
+        std.math.maxInt(u64), // NUMBER
+        std.math.maxInt(u64), // TIMESTAMP
+        std.math.maxInt(u160), // COINBASE
     };
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test COINBASE with max address
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.coinbase(frame, dispatch);
-    const coinbase = try frame.stack.pop();
-    const expected_coinbase = (@as(u256, 1) << 160) - 1; // Max 160-bit value
-    try testing.expectEqual(expected_coinbase, coinbase);
-
-    // Test TIMESTAMP with max value
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.timestamp(frame, dispatch);
-    const timestamp = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, std.math.maxInt(u64)), timestamp);
-
-    // Test DIFFICULTY with max value
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.difficulty(frame, dispatch);
-    const difficulty = try frame.stack.pop();
-    try testing.expectEqual(std.math.maxInt(u256), difficulty);
-
-    // Test PREVRANDAO (alias for DIFFICULTY)
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.prevrandao(frame, dispatch);
-    const prevrandao = try frame.stack.pop();
-    try testing.expectEqual(std.math.maxInt(u256), prevrandao);
+    for (expected, 0..) |value, index| {
+        try testing.expectEqual(value, std.mem.readInt(u256, result.output[index * 32 ..][0..32], .big));
+    }
 }
 
 test "BLOBHASH opcode - index boundaries" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test valid indices (0, 1, 2)
-    const valid_indices = [_]u256{ 0, 1, 2 };
-    for (valid_indices) |idx| {
-        try frame.stack.push(idx);
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.blobhash(frame, dispatch);
-        const result = try frame.stack.pop();
-
-        // Mock returns hash filled with (0xAA + index)
-        const expected_byte = @as(u8, @intCast(0xAA + idx));
-        var expected: u256 = 0;
-        var i: u32 = 0;
-        while (i < 32) : (i += 1) {
-            expected = (expected << 8) | expected_byte;
-        }
-        try testing.expectEqual(expected, result);
+    for ([_]u8{ 0, 1, 2 }) |index| {
+        const expected = versionedHash(0xAA + index);
+        try testing.expectEqual(std.mem.readInt(u256, &expected, .big), try blobhashOf(index));
     }
-
-    // Test invalid index
-    try frame.stack.push(3); // Beyond valid range
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blobhash(frame, dispatch);
-    const result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), result);
-
-    // Test max u256 index
-    try frame.stack.push(std.math.maxInt(u256));
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.blobhash(frame, dispatch);
-    const result_max = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), result_max);
+    try testing.expectEqual(@as(u256, 0), try blobhashOf(3));
+    try testing.expectEqual(@as(u256, 0), try blobhashOf(std.math.maxInt(u256)));
 }
 
-test "GAS opcode - negative gas handling" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+test "BLOBHASH opcode - zero outside a blob transaction" {
+    var program = TestProgram{};
+    try program.push(0);
+    try program.op(.BLOBHASH);
+    try program.returnTop(1);
+    try testing.expectEqual(@as(u256, 0), try runWord(.{ .code = program.slice() }));
+}
 
-    // Test with positive gas
-    frame.gas_remaining = 123456;
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.gas(frame, dispatch);
-    var result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 123456), result);
+test "GAS opcode - reports the gas left for several limits" {
+    const program = try opcodeProgram(.GAS);
+    for ([_]u64{ 21_000 + 100, 100_000, 1_000_000 }) |gas| {
+        try testing.expectEqual(@as(u256, gas - 21_000 - 2), try runWord(.{ .code = program.slice(), .gas = gas }));
+    }
 
-    // Test with zero gas
-    frame.gas_remaining = 0;
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.gas(frame, dispatch);
-    result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), result);
-
-    // Test with negative gas (should return 0)
-    frame.gas_remaining = -100;
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.gas(frame, dispatch);
-    result = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), result);
+    // Between two GAS readings: PUSH1 (3), POP (2) and the second GAS (2).
+    var pair = TestProgram{};
+    try pair.op(.GAS);
+    try pair.push(1);
+    try pair.op(.POP);
+    try pair.op(.GAS);
+    try pair.op(.SWAP1);
+    try pair.op(.SUB);
+    try pair.returnTop(1);
+    try testing.expectEqual(@as(u256, 7), try runWord(.{ .code = pair.slice() }));
 }
 
 test "PC opcode - various program counter values" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    const host = evm.to_host();
-
-    const pc_values = [_]u256{
-        0, // Start of code
-        1, // First instruction
-        255, // End of typical basic block
-        256, // Start of next page
-        65535, // Max 16-bit
-        65536, // Beyond 16-bit
-        16777215, // Max 24-bit (typical max contract size)
-        std.math.maxInt(u32), // Max 32-bit
-        std.math.maxInt(u256), // Max possible
-    };
-
-    for (pc_values) |pc_val| {
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        const dispatch = createMockDispatchWithPc(pc_val);
-        _ = try TestFrame.ContextHandlers.pc(frame, dispatch);
-
-        const result = try frame.stack.pop();
-        try testing.expectEqual(pc_val, result);
+    for ([_]usize{ 0, 1, 255, 256, 24000 }) |pc| {
+        try testing.expectEqual(@as(u256, pc), try pcAfter(pc));
     }
 }
 
 test "Context opcodes - stack underflow" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Opcodes that require stack items
-    const dispatch = createMockDispatch();
-
-    // BALANCE requires 1 stack item
-    var result = TestFrame.ContextHandlers.balance(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
-
-    // CALLDATALOAD requires 1 stack item
-    result = TestFrame.ContextHandlers.calldataload(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
-
-    // CALLDATACOPY requires 3 stack items
-    result = TestFrame.ContextHandlers.calldatacopy(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
-
-    try frame.stack.push(0);
-    result = TestFrame.ContextHandlers.calldatacopy(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
-
-    try frame.stack.push(0);
-    result = TestFrame.ContextHandlers.calldatacopy(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
+    const cases = [_]struct { items: usize, opcode: Opcode }{
+        .{ .items = 0, .opcode = .BALANCE },
+        .{ .items = 0, .opcode = .CALLDATALOAD },
+        .{ .items = 0, .opcode = .CALLDATACOPY },
+        .{ .items = 1, .opcode = .CALLDATACOPY },
+        .{ .items = 2, .opcode = .CALLDATACOPY },
+    };
+    for (cases) |case| {
+        var program = TestProgram{};
+        for (0..case.items) |_| try program.push(0);
+        try program.op(case.opcode);
+        try expectHalt(.{ .code = program.slice() });
+    }
 }
 
 test "Context opcodes - stack overflow" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+    // ADDRESS on a full 1024-item stack halts; with one free slot it succeeds.
+    var full = TestProgram{};
+    for (0..1024) |_| try full.op(.PUSH0);
+    try full.op(.ADDRESS);
+    try expectHalt(.{ .code = full.slice() });
 
-    // Fill stack to maximum
-    const max_stack = 1024;
-    for (0..max_stack) |_| {
-        try frame.stack.push(0);
-    }
-
-    // Any opcode that pushes should fail
-    const dispatch = createMockDispatch();
-
-    // ADDRESS pushes 1 value
-    const result = TestFrame.ContextHandlers.address(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackOverflow, result);
+    var almost = TestProgram{};
+    for (0..1023) |_| try almost.op(.PUSH0);
+    try almost.op(.ADDRESS);
+    var result = try run(.{ .code = almost.slice() });
+    defer result.deinit(testing.allocator);
+    try testing.expect(result.success);
 }
 
 test "Memory copy operations - large offsets" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    const test_data = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
-    evm.input_data = &test_data;
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test memory limit with CALLDATACOPY
-    const large_offset = @as(u256, test_config.memory_limit - 10);
-    try frame.stack.push(32); // length (would exceed limit)
-    try frame.stack.push(0); // offset
-    try frame.stack.push(large_offset); // destOffset (near memory limit)
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.ContextHandlers.calldatacopy(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.AllocationError, result);
+    // The copy would end past the 0xFFFFFF-byte memory limit.
+    var program = TestProgram{};
+    try program.push(32);
+    try program.push(0);
+    try program.push(0xFFFFFF - 10);
+    try program.op(.CALLDATACOPY);
+    try expectHalt(.{ .code = program.slice(), .input = &.{ 0x11, 0x22, 0x33, 0x44 } });
 }
 
 test "EXTCODEHASH opcode - empty code hash constant" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Verify the empty code hash constant is correct
-    const empty_code: []const u8 = &.{};
-    var expected_hash_bytes: [32]u8 = undefined;
-    keccak_asm.keccak256(empty_code, &expected_hash_bytes) catch unreachable;
-
-    var expected_hash_computed: u256 = 0;
-    for (expected_hash_bytes) |b| {
-        expected_hash_computed = (expected_hash_computed << 8) | @as(u256, b);
-    }
-
-    // The hardcoded constant in the code
-    const hardcoded_empty_hash = @as(u256, 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470);
-
-    // Verify they match
-    try testing.expectEqual(expected_hash_computed, hardcoded_empty_hash);
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(&.{}, &hash, .{});
+    try testing.expectEqualSlices(u8, &hash, &primitives.EMPTY_CODE_HASH);
+    const expected: u256 = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470;
+    try testing.expectEqual(expected, std.mem.readInt(u256, &hash, .big));
 }
 
 test "Chain ID values" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Test various chain IDs
-    const chain_ids = [_]u64{
-        1, // Ethereum mainnet
-        56, // BSC
-        137, // Polygon
-        42161, // Arbitrum One
-        std.math.maxInt(u64), // Maximum chain ID
-    };
-
-    const host = evm.to_host();
-
-    for (chain_ids) |chain_id| {
-        evm.chain_id = chain_id;
-
-        var frame = try createTestFrame(testing.allocator, host);
-        defer frame.deinit(testing.allocator);
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.ContextHandlers.chainid(frame, dispatch);
-
-        const result = try frame.stack.pop();
-        try testing.expectEqual(@as(u256, chain_id), result);
+    const program = try opcodeProgram(.CHAINID);
+    for ([_]u64{ 1, 56, 137, 42161, std.math.maxInt(u64) }) |chain_id| {
+        var block = default_block;
+        block.chain_id = chain_id;
+        try testing.expectEqual(@as(u256, chain_id), try runWord(.{ .code = program.slice(), .block = block }));
     }
-}
-
-test "WordType truncation behavior" {
-    // Test when WordType is smaller than u256
-    const SmallWordConfig = FrameConfig{
-        .stack_size = 1024,
-        .WordType = u64, // Smaller than u256
-        .max_bytecode_size = 1024,
-        .block_gas_limit = 30_000_000,
-        .DatabaseType = @import("../storage/memory_database.zig").MemoryDatabase,
-        .memory_initial_capacity = 4096,
-        .memory_limit = 0xFFFFFF,
-    };
-
-    const SmallFrame = Frame(SmallWordConfig);
-
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Set values that exceed u64
-    evm.block_info.difficulty = std.math.maxInt(u256);
-    evm.block_info.base_fee = std.math.maxInt(u256);
-
-    const host = evm.to_host();
-    const database = try @import("../storage/memory_database.zig").MemoryDatabase.init(testing.allocator);
-    const value = try testing.allocator.create(u64);
-    value.* = 0;
-    var frame = try SmallFrame.init(testing.allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, host);
-    defer frame.deinit(testing.allocator);
-    defer testing.allocator.destroy(value);
-    frame.code = &[_]u8{};
-
-    // Mock dispatch for SmallFrame
-    const mock_handler = struct {
-        fn handler(f: SmallFrame, d: SmallFrame.Dispatch) SmallFrame.Error!SmallFrame.Success {
-            _ = f;
-            _ = d;
-            return SmallFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [1]dispatch_mod.ScheduleElement(SmallFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    const dispatch = SmallFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    // Test DIFFICULTY with value larger than u64
-    _ = try SmallFrame.ContextHandlers.difficulty(frame, dispatch);
-    const difficulty = try frame.stack.pop();
-    // Should be truncated to u64 max
-    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), difficulty);
-
-    // Test BASEFEE with value larger than u64
-    _ = try SmallFrame.ContextHandlers.basefee(frame, dispatch);
-    const base_fee = try frame.stack.pop();
-    // Should be truncated to u64 max
-    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), base_fee);
 }
 
 test "RETURNDATASIZE and RETURNDATACOPY basic functionality" {
-    const allocator = testing.allocator;
-
-    // Create frame with test config
-    var frame = try createTestFrame(allocator);
-    defer frame.deinit(allocator);
-
-    // Initially, return data should be empty
-    try testing.expectEqual(@as(usize, 0), frame.output.len);
-
-    // Test RETURNDATASIZE with empty data
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ContextHandlers.returndatasize(&frame, dispatch);
-    const empty_size = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 0), empty_size);
-
-    // Set some return data - inline setOutput logic
-    const test_data = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0 };
-    // Free existing output if any
-    if (frame.output.len > 0) {
-        allocator.free(frame.output);
-    }
-    // Set new output
-    const new_output = try allocator.alloc(u8, test_data.len);
-    @memcpy(new_output, &test_data);
-    frame.output = new_output;
-
-    // Test RETURNDATASIZE with data
-    _ = try TestFrame.ContextHandlers.returndatasize(&frame, dispatch);
-    const data_size = try frame.stack.pop();
-    try testing.expectEqual(@as(u256, 8), data_size);
-
-    // Test RETURNDATACOPY
-    try frame.stack.push(0); // destOffset
-    try frame.stack.push(0); // offset
-    try frame.stack.push(8); // length
-
-    _ = try TestFrame.ContextHandlers.returndatacopy(&frame, dispatch);
-
-    // Verify data was copied to memory
-    const memory_data = frame.memory.get_slice(0, 8) catch unreachable;
-    try testing.expectEqualSlices(u8, &test_data, memory_data);
+    const return_data = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0 };
+    const callee = try returner(&return_data);
+    const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = callee.slice() }};
+    // Returns [size before the call, size after it] and then the copied data.
+    var program = TestProgram{};
+    try program.op(.RETURNDATASIZE);
+    try program.staticCall(helper_value);
+    try program.op(.POP);
+    try program.op(.RETURNDATASIZE);
+    try program.push(8);
+    try program.push(0);
+    try program.push(64);
+    try program.op(.RETURNDATACOPY);
+    try program.storeTop(2);
+    try program.returnMemory(0, 72);
+    var expected: [72]u8 = @splat(0);
+    expected[31] = 8;
+    @memcpy(expected[64..], &return_data);
+    try expectOutput(.{ .code = program.slice(), .accounts = &accounts }, &expected);
 }
 
 test "RETURNDATACOPY out of bounds" {
-    const allocator = testing.allocator;
-
-    var frame = try createTestFrame(allocator);
-    defer frame.deinit(allocator);
-
-    // Set small return data - inline setOutput logic
-    const test_data = [_]u8{ 0xAA, 0xBB };
-    // Free existing output if any
-    if (frame.output.len > 0) {
-        allocator.free(frame.output);
-    }
-    // Set new output
-    const new_output = try allocator.alloc(u8, test_data.len);
-    @memcpy(new_output, &test_data);
-    frame.output = new_output;
-
-    // Try to copy more data than available
-    try frame.stack.push(0); // destOffset
-    try frame.stack.push(0); // offset
-    try frame.stack.push(4); // length (more than available)
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.ContextHandlers.returndatacopy(&frame, dispatch);
-
-    // Should return OutOfBounds error
-    try testing.expectError(TestFrame.Error.OutOfBounds, result);
+    const callee = try returner(&.{ 0xAA, 0xBB });
+    const accounts = [_]Account{.{ .address = testAddress(helper_value), .code = callee.slice() }};
+    const program = try returnDataCopier(0, 0, 4);
+    try expectHalt(.{ .code = program.slice(), .accounts = &accounts });
 }

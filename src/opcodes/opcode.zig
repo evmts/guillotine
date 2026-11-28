@@ -447,35 +447,52 @@ pub const UnifiedOpcode = enum(u16) {
 
     // Synthetic opcodes 0x100+ (mapped from OpcodeSynthetic)
     PUSH_ADD_INLINE = 0x100 + 0xA5,
-    PUSH_ADD_POINTER = 0x100 + 0xA6,
     PUSH_MUL_INLINE = 0x100 + 0xA7,
-    PUSH_MUL_POINTER = 0x100 + 0xA8,
     PUSH_DIV_INLINE = 0x100 + 0xA9,
-    PUSH_DIV_POINTER = 0x100 + 0xAA,
-    // 0x100 + 0xAB-0xAE removed - deprecated jump handlers (use static jumps instead)
     PUSH_SUB_INLINE = 0x100 + 0xAF,
-    PUSH_SUB_POINTER = 0x100 + 0xB0,
     PUSH_MLOAD_INLINE = 0x100 + 0xB1,
-    PUSH_MLOAD_POINTER = 0x100 + 0xB2,
     PUSH_MSTORE_INLINE = 0x100 + 0xB3,
-    PUSH_MSTORE_POINTER = 0x100 + 0xB4,
     PUSH_AND_INLINE = 0x100 + 0xB5,
-    PUSH_AND_POINTER = 0x100 + 0xB6,
     PUSH_OR_INLINE = 0x100 + 0xB7,
-    PUSH_OR_POINTER = 0x100 + 0xB8,
     PUSH_XOR_INLINE = 0x100 + 0xB9,
-    PUSH_XOR_POINTER = 0x100 + 0xBA,
     PUSH_MSTORE8_INLINE = 0x100 + 0xBB,
-    PUSH_MSTORE8_POINTER = 0x100 + 0xBC,
-    // Static jump optimizations
     JUMP_TO_STATIC_LOCATION = 0x100 + 0xBD,
     JUMPI_TO_STATIC_LOCATION = 0x100 + 0xBE,
-    // Advanced synthetic opcodes
+    AND_MASK160 = 0x100 + 0xC0,
+    PUSH_SHL_INLINE = 0x100 + 0xC1,
+    PUSH_SHR_INLINE = 0x100 + 0xC2,
     ISZERO_JUMPI = 0x100 + 0xC3,
+    EQ_JUMPI = 0x100 + 0xC4,
+    LT_JUMPI = 0x100 + 0xC5,
+    GT_JUMPI = 0x100 + 0xC6,
+    PUSH_MEMORY_OUT_OF_BOUNDS = 0x100 + 0xC7,
     PUSH_ADD_DUP1_INLINE = 0x100 + 0xCB,
-    PUSH_ADD_DUP1_POINTER = 0x100 + 0xCC,
     BLOCK_BEGIN = 0x100 + 0xCE,
     INVALID_JUMP_TARGET = 0x100 + 0xCF,
+    PUSH_ADD_LIMBS2 = 0x100 + 0xD0,
+    PUSH_ADD_LIMBS3 = 0x100 + 0xD1,
+    PUSH_ADD_LIMBS4 = 0x100 + 0xD2,
+    PUSH_MUL_LIMBS2 = 0x100 + 0xD3,
+    PUSH_MUL_LIMBS3 = 0x100 + 0xD4,
+    PUSH_MUL_LIMBS4 = 0x100 + 0xD5,
+    PUSH_DIV_LIMBS2 = 0x100 + 0xD6,
+    PUSH_DIV_LIMBS3 = 0x100 + 0xD7,
+    PUSH_DIV_LIMBS4 = 0x100 + 0xD8,
+    PUSH_SUB_LIMBS2 = 0x100 + 0xD9,
+    PUSH_SUB_LIMBS3 = 0x100 + 0xDA,
+    PUSH_SUB_LIMBS4 = 0x100 + 0xDB,
+    PUSH_AND_LIMBS2 = 0x100 + 0xDC,
+    PUSH_AND_LIMBS3 = 0x100 + 0xDD,
+    PUSH_AND_LIMBS4 = 0x100 + 0xDE,
+    PUSH_OR_LIMBS2 = 0x100 + 0xDF,
+    PUSH_OR_LIMBS3 = 0x100 + 0xE0,
+    PUSH_OR_LIMBS4 = 0x100 + 0xE1,
+    PUSH_XOR_LIMBS2 = 0x100 + 0xE2,
+    PUSH_XOR_LIMBS3 = 0x100 + 0xE3,
+    PUSH_XOR_LIMBS4 = 0x100 + 0xE4,
+    PUSH_ADD_DUP1_LIMBS2 = 0x100 + 0xE5,
+    PUSH_ADD_DUP1_LIMBS3 = 0x100 + 0xE6,
+    PUSH_ADD_DUP1_LIMBS4 = 0x100 + 0xE7,
 
     /// Convert from regular Opcode
     pub fn fromOpcode(opcode: Opcode) UnifiedOpcode {
@@ -489,7 +506,7 @@ pub const UnifiedOpcode = enum(u16) {
 
     /// Convert from synthetic OpcodeSynthetic
     pub fn fromSynthetic(opcode: OpcodeSynthetic) UnifiedOpcode {
-        return @fromBackingInt(@intCast(0x100 + @backingInt(opcode)));
+        return @fromBackingInt(@as(u16, 0x100) + @backingInt(opcode));
     }
 
     /// Check if this is a regular EVM opcode (0x00-0xFF)

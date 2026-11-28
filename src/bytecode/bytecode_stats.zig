@@ -33,9 +33,7 @@ pub const BytecodeStats = struct {
         opcodes: []const u8,
         count: u32,
 
-        pub fn format(self: Pattern, comptime fmt: []const u8, options: std.fmt.FormatOptions, writer: anytype) !void {
-            _ = fmt;
-            _ = options;
+        pub fn format(self: Pattern, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.writeAll("[");
             for (self.opcodes, 0..) |op, i| {
                 if (i > 0) try writer.writeAll(", ");
@@ -98,6 +96,12 @@ pub const BytecodeStats = struct {
         var opcodes = try std.ArrayList(u8).initCapacity(allocator, bytecode.len);
         defer opcodes.deinit(allocator);
 
+        // The most recent PUSH: the pc just past its immediate bytes, and its value.
+        var last_push: ?struct { end: usize, value: u256 } = null;
+        // Heuristic for deployment code: it copies code to memory (CODECOPY) and later
+        // returns it (RETURN). Runtime code that does both is reported as well.
+        var seen_codecopy = false;
+        var is_create_code = false;
         var pc: usize = 0;
         while (pc < bytecode.len) {
             const opcode_byte = bytecode[pc];
@@ -116,6 +120,8 @@ pub const BytecodeStats = struct {
             if (opcode == .JUMPDEST) {
                 try jumpdests.append(allocator, pc);
             }
+            if (opcode == .CODECOPY) seen_codecopy = true;
+            if (opcode == .RETURN and seen_codecopy) is_create_code = true;
 
             // Check for PUSH opcodes
             if (@backingInt(opcode) >= @backingInt(Opcode.PUSH1) and
@@ -123,69 +129,41 @@ pub const BytecodeStats = struct {
             {
                 const push_size = @backingInt(opcode) - @backingInt(Opcode.PUSH1) + 1;
 
-                if (pc + push_size < bytecode.len) {
-                    // Extract push value
-                    var value: u256 = 0;
-                    for (1..push_size + 1) |i| {
-                        if (pc + i < bytecode.len) {
-                            value = (value << 8) | bytecode[pc + i];
-                        }
-                    }
-                    try push_values.append(allocator, .{ .pc = pc, .value = value });
+                // Immediate bytes past the end of the code read as zero (Yellow Paper, PUSH).
+                var value: u256 = 0;
+                for (1..push_size + 1) |i| {
+                    const byte: u8 = if (pc + i < bytecode.len) bytecode[pc + i] else 0;
+                    value = (value << 8) | byte;
+                }
+                try push_values.append(allocator, .{ .pc = pc, .value = value });
+                last_push = .{ .end = pc + 1 + push_size, .value = value };
 
-                    // Check for potential fusion with next opcode
-                    const next_pc = pc + 1 + push_size;
-                    if (next_pc < bytecode.len) {
-                        const next_opcode = std.enums.fromInt(Opcode, bytecode[next_pc]) orelse {
-                            pc += 1 + push_size;
-                            continue;
-                        };
+                // Check for potential fusion with next opcode
+                const next_pc = pc + 1 + push_size;
+                if (next_pc < bytecode.len) {
+                    const next_opcode = std.enums.fromInt(Opcode, bytecode[next_pc]) orelse {
+                        pc += 1 + push_size;
+                        continue;
+                    };
 
-                        // Common fusion patterns
-                        switch (next_opcode) {
-                            .ADD, .MUL, .SUB, .DIV, .JUMP, .JUMPI, .GT, .LT, .EQ => {
-                                try potential_fusions.append(allocator, .{ .pc = pc, .second_opcode = next_opcode });
-                            },
-                            else => {},
-                        }
+                    // Common fusion patterns
+                    switch (next_opcode) {
+                        .ADD, .MUL, .SUB, .DIV, .JUMP, .JUMPI, .GT, .LT, .EQ => {
+                            try potential_fusions.append(allocator, .{ .pc = pc, .second_opcode = next_opcode });
+                        },
+                        else => {},
                     }
                 }
 
                 pc += 1 + push_size;
             } else if (opcode == .JUMP or opcode == .JUMPI) {
-                // For static analysis, we can only track JUMP after PUSH
-                if (pc > 0) {
-                    // Check if previous instruction was a PUSH
-                    var push_pc = pc - 1;
-                    var found_push = false;
-                    var jump_target: u256 = 0;
-
-                    // Scan backwards for PUSH instruction
-                    while (push_pc > 0 and pc - push_pc < 33) : (push_pc -= 1) {
-                        const prev_opcode = std.enums.fromInt(Opcode, bytecode[push_pc]) orelse continue;
-                        if (@backingInt(prev_opcode) >= @backingInt(Opcode.PUSH1) and
-                            @backingInt(prev_opcode) <= @backingInt(Opcode.PUSH32))
-                        {
-                            const push_size = @backingInt(prev_opcode) - @backingInt(Opcode.PUSH1) + 1;
-                            if (push_pc + 1 + push_size == pc) {
-                                // This PUSH feeds into our JUMP
-                                jump_target = 0;
-                                for (1..push_size + 1) |i| {
-                                    if (push_pc + i < bytecode.len) {
-                                        jump_target = (jump_target << 8) | bytecode[push_pc + i];
-                                    }
-                                }
-                                found_push = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (found_push) {
-                        try jumps.append(allocator, .{ .pc = pc, .target = jump_target });
-                        if (jump_target < pc) {
-                            backwards_jumps += 1;
-                        }
+                // A jump target is static only when the instruction right before the
+                // jump is a PUSH. The forward scan remembers it, so push data that
+                // happens to hold a PUSH byte is never mistaken for one.
+                if (last_push) |push| {
+                    if (push.end == pc) {
+                        try jumps.append(allocator, .{ .pc = pc, .target = push.value });
+                        if (push.value < pc) backwards_jumps += 1;
                     }
                 }
                 pc += 1;
@@ -339,7 +317,7 @@ pub const BytecodeStats = struct {
             .jumpdests = try jumpdests.toOwnedSlice(allocator),
             .jumps = try jumps.toOwnedSlice(allocator),
             .backwards_jumps = backwards_jumps,
-            .is_create_code = false, // CREATE code pattern detection not implemented
+            .is_create_code = is_create_code,
             .patterns_2 = patterns_2,
             .patterns_3 = patterns_3,
             .patterns_4 = patterns_4,
@@ -633,6 +611,7 @@ pub const BytecodeStats = struct {
             if (count > 0) {
                 // https://ziglang.org/documentation/master/std/#std.meta.intToEnum
                 // Converts an integer to an enum value, returns error if invalid
+                total_opcodes += count;
                 const opcode_enum = std.enums.fromInt(Opcode, op) orelse {
                     try writer.print("  UNKNOWN(0x{x:0>2}): {}\n", .{ op, count });
                     continue;
@@ -640,7 +619,6 @@ pub const BytecodeStats = struct {
                 // https://ziglang.org/documentation/master/#tagName
                 // @tagName returns the string representation of an enum value
                 try writer.print("  {s}: {}\n", .{ @tagName(opcode_enum), count });
-                total_opcodes += count;
             }
         }
         try writer.print("Total opcodes: {}\n\n", .{total_opcodes});
@@ -680,49 +658,49 @@ pub const BytecodeStats = struct {
         if (self.patterns_2.len > 0) {
             try writer.writeAll("\nTop 2-opcode patterns:\n");
             for (self.patterns_2) |pattern| {
-                try writer.print("  {} × {}\n", .{ pattern.count, pattern });
+                try writer.print("  {} × {f}\n", .{ pattern.count, pattern });
             }
         }
 
         if (self.patterns_3.len > 0) {
             try writer.writeAll("\nTop 3-opcode patterns:\n");
             for (self.patterns_3) |pattern| {
-                try writer.print("  {} × {}\n", .{ pattern.count, pattern });
+                try writer.print("  {} × {f}\n", .{ pattern.count, pattern });
             }
         }
 
         if (self.patterns_4.len > 0) {
             try writer.writeAll("\nTop 4-opcode patterns:\n");
             for (self.patterns_4) |pattern| {
-                try writer.print("  {} × {}\n", .{ pattern.count, pattern });
+                try writer.print("  {} × {f}\n", .{ pattern.count, pattern });
             }
         }
 
         if (self.patterns_5.len > 0) {
             try writer.writeAll("\nTop 5-opcode patterns:\n");
             for (self.patterns_5) |pattern| {
-                try writer.print("  {} × {}\n", .{ pattern.count, pattern });
+                try writer.print("  {} × {f}\n", .{ pattern.count, pattern });
             }
         }
 
         if (self.patterns_6.len > 0) {
             try writer.writeAll("\nTop 6-opcode patterns:\n");
             for (self.patterns_6) |pattern| {
-                try writer.print("  {} × {}\n", .{ pattern.count, pattern });
+                try writer.print("  {} × {f}\n", .{ pattern.count, pattern });
             }
         }
 
         if (self.patterns_7.len > 0) {
             try writer.writeAll("\nTop 7-opcode patterns:\n");
             for (self.patterns_7) |pattern| {
-                try writer.print("  {} × {}\n", .{ pattern.count, pattern });
+                try writer.print("  {} × {f}\n", .{ pattern.count, pattern });
             }
         }
 
         if (self.patterns_8.len > 0) {
             try writer.writeAll("\nTop 8-opcode patterns:\n");
             for (self.patterns_8) |pattern| {
-                try writer.print("  {} × {}\n", .{ pattern.count, pattern });
+                try writer.print("  {} × {f}\n", .{ pattern.count, pattern });
             }
         }
 
@@ -1004,8 +982,8 @@ test "BytecodeStats formatStats invalid opcode handling" {
     const allocator = std.testing.allocator;
 
     var opcode_counts = @as([256]u32, @splat(0));
-    opcode_counts[0xFE] = 1; // Invalid opcode
-    opcode_counts[0xFF] = 2; // Invalid opcode
+    opcode_counts[0x0C] = 1; // No opcode is assigned to 0x0c
+    opcode_counts[0x0D] = 2; // No opcode is assigned to 0x0d
 
     const stats = BytecodeStats{
         .opcode_counts = opcode_counts,
@@ -1028,8 +1006,8 @@ test "BytecodeStats formatStats invalid opcode handling" {
     defer allocator.free(output);
 
     // Verify invalid opcodes are shown with hex notation
-    try std.testing.expect(std.mem.indexOf(u8, output, "UNKNOWN(0xfe): 1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "UNKNOWN(0xff): 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "UNKNOWN(0x0c): 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "UNKNOWN(0x0d): 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Total opcodes: 3") != null);
 }
 
@@ -1048,7 +1026,7 @@ test "BytecodeStats analyze - basic functionality" {
     defer stats.deinit(allocator);
 
     // Test opcode counts
-    try std.testing.expectEqual(@as(u32, 2), stats.opcode_counts[@backingInt(Opcode.PUSH1)]);
+    try std.testing.expectEqual(@as(u32, 1), stats.opcode_counts[@backingInt(Opcode.PUSH1)]);
     try std.testing.expectEqual(@as(u32, 1), stats.opcode_counts[@backingInt(Opcode.ADD)]);
     try std.testing.expectEqual(@as(u32, 1), stats.opcode_counts[@backingInt(Opcode.PUSH2)]);
     try std.testing.expectEqual(@as(u32, 1), stats.opcode_counts[@backingInt(Opcode.MUL)]);
@@ -1240,21 +1218,22 @@ test "BytecodeStats analyze - invalid opcodes handling" {
 test "BytecodeStats analyze - truncated push instructions" {
     const allocator = std.testing.allocator;
     const bytecode = [_]u8{
-        @backingInt(Opcode.PUSH2), 0x12, // Missing second byte
-        @backingInt(Opcode.PUSH4), 0x01, 0x02, // Missing two bytes
+        @backingInt(Opcode.PUSH2), 0x12, @backingInt(Opcode.PUSH4), // PUSH2 0x1263: 0x63 is data
+        @backingInt(Opcode.PUSH4), 0x01, 0x02, // Two of four immediate bytes are missing
     };
 
     var stats = try BytecodeStats.analyze(allocator, &bytecode);
     defer stats.deinit(allocator);
 
-    // Should still count the PUSH opcodes
+    // The PUSH4 byte inside the PUSH2 immediate is data, not an instruction.
     try std.testing.expectEqual(@as(u32, 1), stats.opcode_counts[@backingInt(Opcode.PUSH2)]);
     try std.testing.expectEqual(@as(u32, 1), stats.opcode_counts[@backingInt(Opcode.PUSH4)]);
 
-    // Should extract partial values
+    // A truncated immediate is right-padded with zeros (Yellow Paper, PUSH).
     try std.testing.expectEqual(@as(usize, 2), stats.push_values.len);
-    try std.testing.expectEqual(@as(u256, 0x12), stats.push_values[0].value); // Only got one byte
-    try std.testing.expectEqual(@as(u256, 0x0102), stats.push_values[1].value); // Only got two bytes
+    try std.testing.expectEqual(@as(u256, 0x1263), stats.push_values[0].value);
+    try std.testing.expectEqual(@as(usize, 3), stats.push_values[1].pc);
+    try std.testing.expectEqual(@as(u256, 0x01020000), stats.push_values[1].value);
 }
 
 test "BytecodeStats analyze - push32 maximum value" {
@@ -1279,11 +1258,10 @@ test "BytecodeStats analyze - complex jump pattern" {
         @backingInt(Opcode.JUMP), // pc=3
         @backingInt(Opcode.PUSH1), 0x00, // Target 0x00 = 0
         @backingInt(Opcode.PUSH1), 0x20, // Target 0x20 = 32
-        @backingInt(Opcode.JUMPI), // pc=7
-        @backingInt(Opcode.JUMPDEST), // pc=8 (not targeted)
-        @backingInt(Opcode.PUSH1), 0x08, // Target 0x08 = 8
-        @backingInt(Opcode.JUMP), // pc=11 (backwards to 8)
-        @backingInt(Opcode.JUMPDEST), // pc=12
+        @backingInt(Opcode.JUMPI), // pc=8
+        @backingInt(Opcode.JUMPDEST), // pc=9
+        @backingInt(Opcode.PUSH1), 0x09, // Target 0x09 = 9
+        @backingInt(Opcode.JUMP), // pc=12 (backwards to 9)
         @backingInt(Opcode.JUMPDEST), // pc=13
         @backingInt(Opcode.JUMPDEST), // pc=14
         @backingInt(Opcode.JUMPDEST), // pc=15
@@ -1301,12 +1279,12 @@ test "BytecodeStats analyze - complex jump pattern" {
     try std.testing.expectEqual(@as(u256, 16), stats.jumps[0].target);
 
     // Second jump: forward to 32 (JUMPI)
-    try std.testing.expectEqual(@as(usize, 7), stats.jumps[1].pc);
+    try std.testing.expectEqual(@as(usize, 8), stats.jumps[1].pc);
     try std.testing.expectEqual(@as(u256, 32), stats.jumps[1].target);
 
-    // Third jump: backward to 8
-    try std.testing.expectEqual(@as(usize, 11), stats.jumps[2].pc);
-    try std.testing.expectEqual(@as(u256, 8), stats.jumps[2].target);
+    // Third jump: backward to 9
+    try std.testing.expectEqual(@as(usize, 12), stats.jumps[2].pc);
+    try std.testing.expectEqual(@as(u256, 9), stats.jumps[2].target);
 
     // One backwards jump
     try std.testing.expectEqual(@as(usize, 1), stats.backwards_jumps);
@@ -1389,11 +1367,22 @@ test "BytecodeStats analyze - pattern tracking" {
 
     // Check 3-opcode patterns
     try std.testing.expect(stats.patterns_3.len > 0);
-    // Most common 3-pattern should be DUP1, PUSH1, DUP1
-    try std.testing.expectEqual(@backingInt(Opcode.DUP1), stats.patterns_3[0].opcodes[0]);
-    try std.testing.expectEqual(@backingInt(Opcode.PUSH1), stats.patterns_3[0].opcodes[1]);
-    try std.testing.expectEqual(@backingInt(Opcode.DUP1), stats.patterns_3[0].opcodes[2]);
-    try std.testing.expectEqual(@as(u32, 2), stats.patterns_3[0].count);
+    // Three 3-patterns occur twice and none more often: [PUSH1, DUP1, PUSH1],
+    // [DUP1, PUSH1, DUP1] and [ADD, MUL, SUB]. They fill the top three in any order.
+    try std.testing.expectEqual(@as(usize, 3), stats.patterns_3.len);
+    const tied = [_][3]u8{
+        .{ @backingInt(Opcode.PUSH1), @backingInt(Opcode.DUP1), @backingInt(Opcode.PUSH1) },
+        .{ @backingInt(Opcode.DUP1), @backingInt(Opcode.PUSH1), @backingInt(Opcode.DUP1) },
+        .{ @backingInt(Opcode.ADD), @backingInt(Opcode.MUL), @backingInt(Opcode.SUB) },
+    };
+    var seen: [3]bool = @splat(false);
+    for (stats.patterns_3) |pattern| {
+        try std.testing.expectEqual(@as(u32, 2), pattern.count);
+        for (tied, 0..) |candidate, i| {
+            if (std.mem.eql(u8, &candidate, pattern.opcodes)) seen[i] = true;
+        }
+    }
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true }, &seen);
 }
 
 test "BytecodeStats deinit memory management" {
@@ -1532,11 +1521,12 @@ test "BytecodeStats pattern extraction - 6-opcode patterns" {
 test "BytecodeStats pattern extraction - 7-opcode patterns" {
     const allocator = std.testing.allocator;
     var bytecode: [14]u8 = undefined;
+    // Seven distinct single-byte opcodes, twice: the window at 0 and the window at 7
+    // are the only two equal 7-opcode windows.
     const pattern = [_]u8{
-        @backingInt(Opcode.PUSH1),        0x00,
-        @backingInt(Opcode.CALLDATALOAD), @backingInt(Opcode.PUSH1),
-        0xE0,                             @backingInt(Opcode.SHR),
-        @backingInt(Opcode.DUP1),         @backingInt(Opcode.PUSH4),
+        @backingInt(Opcode.DUP1),  @backingInt(Opcode.DUP2), @backingInt(Opcode.ADD),
+        @backingInt(Opcode.SWAP1), @backingInt(Opcode.POP),  @backingInt(Opcode.JUMPDEST),
+        @backingInt(Opcode.MLOAD),
     };
     @memcpy(bytecode[0..7], &pattern);
     @memcpy(bytecode[7..14], &pattern);
@@ -1551,12 +1541,12 @@ test "BytecodeStats pattern extraction - 7-opcode patterns" {
 test "BytecodeStats pattern extraction - 8-opcode patterns" {
     const allocator = std.testing.allocator;
     var bytecode: [16]u8 = undefined;
+    // Eight distinct single-byte opcodes, twice: the window at 0 and the window at 8
+    // are the only two equal 8-opcode windows.
     const pattern = [_]u8{
-        @backingInt(Opcode.PUSH1),        0x00,
-        @backingInt(Opcode.CALLDATALOAD), @backingInt(Opcode.PUSH1),
-        0xE0,                             @backingInt(Opcode.SHR),
-        @backingInt(Opcode.DUP1),         @backingInt(Opcode.PUSH4),
-        0xAA,
+        @backingInt(Opcode.DUP1),  @backingInt(Opcode.DUP2),   @backingInt(Opcode.ADD),
+        @backingInt(Opcode.SWAP1), @backingInt(Opcode.POP),    @backingInt(Opcode.JUMPDEST),
+        @backingInt(Opcode.MLOAD), @backingInt(Opcode.ISZERO),
     };
     @memcpy(bytecode[0..8], &pattern);
     @memcpy(bytecode[8..16], &pattern);
@@ -1639,15 +1629,13 @@ test "BytecodeStats pattern Format implementation" {
     var stats = try BytecodeStats.analyze(allocator, &bytecode);
     defer stats.deinit(allocator);
 
-    // Test pattern formatting
-    if (stats.patterns_2.len > 0) {
-        var buffer: [256]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buffer);
-        const fba_alloc = fba.allocator();
+    // PUSH1 followed by ADD is the only 2-opcode window.
+    try std.testing.expectEqual(@as(usize, 1), stats.patterns_2.len);
+    var buffer: [64]u8 = undefined;
+    const pattern_str = try std.fmt.bufPrint(&buffer, "{f}", .{stats.patterns_2[0]});
+    try std.testing.expectEqualStrings("[PUSH1, ADD]", pattern_str);
 
-        const pattern_str = try std.fmt.allocPrint(fba_alloc, "{}", .{stats.patterns_2[0]});
-        // Should contain "[PUSH1, ADD]" or similar
-        try std.testing.expect(std.mem.indexOf(u8, pattern_str, "[") != null);
-        try std.testing.expect(std.mem.indexOf(u8, pattern_str, "]") != null);
-    }
+    // A byte no opcode is assigned to prints as hex.
+    const unknown = BytecodeStats.Pattern{ .opcodes = &.{ 0x0c, @backingInt(Opcode.STOP) }, .count = 1 };
+    try std.testing.expectEqualStrings("[0x0c, STOP]", try std.fmt.bufPrint(&buffer, "{f}", .{unknown}));
 }

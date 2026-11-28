@@ -48,7 +48,7 @@ pub fn Handlers(FrameType: type) type {
                 256 => blk: {
                     var hash_bytes: [32]u8 = undefined;
                     keccak_asm.keccak256(data, &hash_bytes) catch |err| return mapKeccakError(self, err);
-                    break :blk @as(WordType, std.mem.readInt(u256, &hash_bytes, .big));
+                    break :blk @as(WordType, memory_mod.loadWordBigEndian(&hash_bytes));
                 },
                 64 => blk: {
                     var hash_bytes: [64]u8 = undefined;
@@ -63,7 +63,7 @@ pub fn Handlers(FrameType: type) type {
                 else => blk: {
                     var hash_bytes: [32]u8 = undefined;
                     keccak_asm.keccak256(data, &hash_bytes) catch |err| return mapKeccakError(self, err);
-                    break :blk @as(WordType, @truncate(std.mem.readInt(u256, &hash_bytes, .big)));
+                    break :blk @as(WordType, @truncate(memory_mod.loadWordBigEndian(&hash_bytes)));
                 },
             };
         }
@@ -131,587 +131,363 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
-const Address = @import("voltaire").Address;
+const primitives = @import("voltaire");
+const OpcodeEnum = @import("../opcodes/opcode.zig").Opcode;
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-// Test configurations for different word sizes
-const test_config_u256 = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
+/// Test-only bytecode builder and runner. A test stores data in memory, hashes ranges of it
+/// with KECCAK256 and returns the resulting stack words from one call to the program.
+const TestProgram = struct {
+    code: [8192]u8 = undefined,
+    len: usize = 0,
+
+    const gas_limit: u64 = 1_000_000;
+
+    const Outcome = struct {
+        success: bool,
+        reverted: bool,
+        /// Gas charged to the transaction, including the 21000 intrinsic gas.
+        gas_used: u64,
+        output: []u8,
+
+        fn deinit(self: *Outcome) void {
+            testing.allocator.free(self.output);
+        }
+
+        /// The `index`-th returned word; word 0 is the item that was on top of the stack.
+        fn word(self: *const Outcome, index: usize) !u256 {
+            if ((index + 1) * 32 > self.output.len) return error.WordNotReturned;
+            return std.mem.readInt(u256, self.output[index * 32 ..][0..32], .big);
+        }
+    };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: OpcodeEnum) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    /// PUSH32 `value`.
+    fn push(self: *TestProgram, value: u256) !void {
+        try self.op(.PUSH32);
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        for (bytes) |b| try self.byte(b);
+    }
+
+    /// Stores `data` in memory at `offset`, 32 bytes at a time (the last word zero-padded).
+    fn storeBytes(self: *TestProgram, offset: u256, data: []const u8) !void {
+        var start: usize = 0;
+        while (start < data.len) : (start += 32) {
+            var chunk: [32]u8 = @splat(0);
+            const end = @min(start + 32, data.len);
+            @memcpy(chunk[0 .. end - start], data[start..end]);
+            try self.push(std.mem.readInt(u256, &chunk, .big));
+            try self.push(offset + start);
+            try self.op(.MSTORE);
+        }
+    }
+
+    /// KECCAK256 over memory [offset, offset + size); the hash is left on the stack.
+    fn keccak(self: *TestProgram, offset: u256, size: u256) !void {
+        try self.push(size);
+        try self.push(offset);
+        try self.op(.KECCAK256);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    /// The words are written over memory [0, 32 * count).
+    fn returnTop(self: *TestProgram, count: usize) !void {
+        for (0..count) |index| {
+            try self.push(index * 32);
+            try self.op(.MSTORE);
+        }
+        try self.push(count * 32);
+        try self.op(.PUSH0);
+        try self.op(.RETURN);
+    }
+
+    fn run(self: *const TestProgram) !Outcome {
+        const allocator = testing.allocator;
+        var db = TestEvm.Db.init(allocator);
+        defer db.deinit();
+
+        const caller: primitives.Address = .{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+        const contract: primitives.Address = .{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+        const code_hash = try db.set_code(self.code[0..self.len]);
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        var evm = try TestEvm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas_limit,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, caller);
+        defer evm.deinit();
+
+        var result = evm.call(.{ .call = .{
+            .caller = caller,
+            .to = contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas_limit,
+        } });
+        defer result.deinit(allocator);
+        return .{
+            .success = result.success,
+            .reverted = result.reverted,
+            .gas_used = gas_limit - result.gas_left,
+            .output = try allocator.dupe(u8, result.output),
+        };
+    }
+
+    /// Runs the program and expects its top stack items to be `expected`, top first.
+    fn expectTop(self: *const TestProgram, expected: []const u256) !void {
+        var program = self.*;
+        try program.returnTop(expected.len);
+        var outcome = try program.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        try testing.expectEqual(expected.len * 32, outcome.output.len);
+        for (expected, 0..) |value, index| try testing.expectEqual(value, try outcome.word(index));
+    }
+
+    /// Runs the program and expects an exceptional halt: no success, no revert, all gas used.
+    fn expectHalt(self: *const TestProgram) !void {
+        var outcome = try self.run();
+        defer outcome.deinit();
+        try testing.expect(!outcome.success);
+        try testing.expect(!outcome.reverted);
+        try testing.expectEqual(gas_limit, outcome.gas_used);
+    }
+
+    /// Gas the successful program charges, intrinsic gas included.
+    fn gasUsed(self: *const TestProgram) !u64 {
+        var outcome = try self.run();
+        defer outcome.deinit();
+        try testing.expect(outcome.success);
+        return outcome.gas_used;
+    }
 };
 
-const test_config_u64 = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u64,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
-};
-
-const test_config_u32 = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u32,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
-};
-
-const TestFrame = Frame(test_config_u256);
-const TestFrameU64 = Frame(test_config_u64);
-const TestFrameU32 = Frame(test_config_u32);
-
-fn createTestFrame(allocator: std.mem.Allocator) !TestFrame {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
-}
-
-fn createTestFrameU64(allocator: std.mem.Allocator) !TestFrameU64 {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u64);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrameU64.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
-}
-
-fn createTestFrameU32(allocator: std.mem.Allocator) !TestFrameU32 {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u32);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrameU32.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
-}
-
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [1]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-}
-
-fn createMockDispatchU64() TestFrameU64.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrameU64, dispatch: TestFrameU64.Dispatch) TestFrameU64.Error!TestFrameU64.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrameU64.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [1]dispatch_mod.ScheduleElement(TestFrameU64) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    return TestFrameU64.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-}
-
-fn createMockDispatchU32() TestFrameU32.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrameU32, dispatch: TestFrameU32.Dispatch) TestFrameU32.Error!TestFrameU32.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrameU32.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [1]dispatch_mod.ScheduleElement(TestFrameU32) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    return TestFrameU32.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-}
+/// keccak256 of the empty string.
+const keccak_empty: u256 = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470;
 
 test "KECCAK256 opcode - empty data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    try program.keccak(0, 0);
+    try program.expectTop(&.{keccak_empty});
+}
 
-    // Push offset and size (both 0 for empty data)
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    // Expected hash of empty data
-    const expected_hash: u256 = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470;
-    try testing.expectEqual(expected_hash, try frame.stack.pop());
+test "KECCAK256 opcode - empty data at a huge offset expands no memory" {
+    // A zero-size range touches no memory, so any offset is valid (Yellow Paper C_mem).
+    var program = TestProgram{};
+    try program.keccak(std.math.maxInt(u256), 0);
+    try program.op(.MSIZE);
+    try program.expectTop(&.{ 0, keccak_empty });
 }
 
 test "KECCAK256 opcode - single byte" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store single byte 'a' at offset 0
-    try frame.memory.set_byte(testing.allocator, 0, 'a');
-
-    // Push offset and size
-    try frame.stack.push(0); // offset
-    try frame.stack.push(1); // size
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    // Expected hash of 'a' = keccak256("a")
-    const expected_hash: u256 = 0x3ac225168df54212a25c1c01fd35bebfea408fdac2e31ddd6f80a4bbf9a5f1cb;
-    try testing.expectEqual(expected_hash, try frame.stack.pop());
+    var program = TestProgram{};
+    try program.storeBytes(0, "a");
+    try program.keccak(0, 1);
+    try program.expectTop(&.{0x3ac225168df54212a25c1c01fd35bebfea408fdac2e31ddd6f80a4bbf9a5f1cb});
 }
 
 test "KECCAK256 opcode - hello world" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store "Hello, World!" at offset 0
     const data = "Hello, World!";
-    try frame.memory.set_data_evm(testing.allocator, 0, data);
-
-    // Push offset and size
-    try frame.stack.push(0); // offset
-    try frame.stack.push(data.len); // size
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    // Expected hash of "Hello, World!"
-    const expected_hash: u256 = 0xacaf3289d7b601cbd114fb36c4d29c85bbfd5e133f14cb355c3fd8d99367964f;
-    try testing.expectEqual(expected_hash, try frame.stack.pop());
+    var program = TestProgram{};
+    try program.storeBytes(0, data);
+    try program.keccak(0, data.len);
+    try program.expectTop(&.{0xacaf3289d7b601cbd114fb36c4d29c85bbfd5e133f14cb355c3fd8d99367964f});
 }
 
 test "KECCAK256 opcode - 32 bytes" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store 32 bytes (a full word) at offset 0
     const word: u256 = 0x0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF;
-    try frame.memory.set_u256_evm(testing.allocator, 0, word);
-
-    // Push offset and size
-    try frame.stack.push(0); // offset
-    try frame.stack.push(32); // size
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    // Get the result hash
-    const result_hash = try frame.stack.pop();
-
-    // Verify it's not zero and not the input (should be properly hashed)
-    try testing.expect(result_hash != 0);
-    try testing.expect(result_hash != word);
+    var program = TestProgram{};
+    try program.push(word);
+    try program.push(0);
+    try program.op(.MSTORE);
+    try program.keccak(0, 32);
+    try program.expectTop(&.{0xf5e0be5ec5f0820f83decedf083468519a4e3c1c7568ab0a5f4ed56a2d5037a4});
 }
 
 test "KECCAK256 opcode - large data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store 1KB of data
-    const data_size = 1024;
-    for (0..data_size) |i| {
-        try frame.memory.set_byte(testing.allocator, i, @as(u8, @truncate(i & 0xFF)));
-    }
-
-    // Push offset and size
-    try frame.stack.push(0); // offset
-    try frame.stack.push(data_size); // size
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    // Verify we get a hash result (not checking exact value as it's complex to compute)
-    const result_hash = try frame.stack.pop();
-    try testing.expect(result_hash != 0);
+    var data: [1024]u8 = undefined;
+    for (&data, 0..) |*b, index| b.* = @truncate(index);
+    var program = TestProgram{};
+    try program.storeBytes(0, &data);
+    try program.keccak(0, data.len);
+    try program.expectTop(&.{0x5902e53903be0d0f9656bdbd5b9f0d8c2d815f865645d629eef77f5185f6cd7f});
 }
 
 test "KECCAK256 opcode - offset data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store data at offset 100
-    const offset = 100;
     const data = "test data";
-    try frame.memory.set_data_evm(testing.allocator, offset, data);
-
-    // Push offset and size
-    try frame.stack.push(offset); // offset
-    try frame.stack.push(data.len); // size
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    // Verify we get a hash result
-    const result_hash = try frame.stack.pop();
-    try testing.expect(result_hash != 0);
+    var program = TestProgram{};
+    try program.storeBytes(100, data);
+    try program.keccak(100, data.len);
+    try program.expectTop(&.{0x7d92c840d5f0ac4f83543201db6005d78414059c778169efa3760f67a451e7ef});
 }
 
 test "KECCAK256 opcode - out of bounds offset" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Try to hash from way out of bounds
-    try frame.stack.push(std.math.maxInt(u256)); // huge offset
-    try frame.stack.push(32); // size
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfBounds, result);
+    var program = TestProgram{};
+    try program.keccak(std.math.maxInt(u256), 32);
+    try program.expectHalt();
 }
 
 test "KECCAK256 opcode - overflow on size" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Try to hash with size that would overflow
-    try frame.stack.push(0); // offset
-    try frame.stack.push(std.math.maxInt(u256)); // huge size
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfBounds, result);
+    var program = TestProgram{};
+    try program.keccak(0, std.math.maxInt(u256));
+    try program.expectHalt();
 }
 
 test "KECCAK256 opcode - patterns" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test pattern: all zeros
-    const zeros = @as([64]u8, @splat(0));
-    try frame.memory.set_data_evm(testing.allocator, 0, &zeros);
-
-    try frame.stack.push(0); // offset
-    try frame.stack.push(64); // size
-
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    const zeros_hash = try frame.stack.pop();
-
-    // Test pattern: all ones
-    const ones = @as([64]u8, @splat(0xFF));
-    try frame.memory.set_data_evm(testing.allocator, 0, &ones);
-
-    try frame.stack.push(0); // offset
-    try frame.stack.push(64); // size
-
-    dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    const ones_hash = try frame.stack.pop();
-
-    // Hashes should be different
-    try testing.expect(zeros_hash != ones_hash);
+    var program = TestProgram{};
+    try program.keccak(0, 64); // 64 zero bytes of fresh memory
+    try program.storeBytes(0, &(@as([64]u8, @splat(0xFF))));
+    try program.keccak(0, 64);
+    try program.expectTop(&.{
+        0xbd8b151773dbbefd7b0df67f2dcc482901728b6df477f4fb2f192733a005d396,
+        0xad3228b676f7d3cd4284a5443f17f1962b36e491b30a40b2405849e597ba5fb5,
+    });
 }
 
 test "KECCAK256 opcode - incremental data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var data: [32]u8 = undefined;
+    for (&data, 0..) |*b, index| b.* = @intCast(index);
+    var program = TestProgram{};
+    try program.storeBytes(0, &data);
+    for (1..33) |size| try program.keccak(0, size);
+    try program.returnTop(32);
+    var outcome = try program.run();
+    defer outcome.deinit();
+    try testing.expect(outcome.success);
 
-    // Test that hashing 1, 2, 3... bytes gives different results
-    var previous_hash: u256 = 0;
-
-    for (1..33) |size| {
-        // Fill memory with incrementing bytes
-        for (0..size) |i| {
-            try frame.memory.set_byte(testing.allocator, i, @as(u8, @truncate(i)));
-        }
-
-        try frame.stack.push(0); // offset
-        try frame.stack.push(size); // size
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-        const hash = try frame.stack.pop();
-
-        // Each size should produce a different hash
-        if (size > 1) {
-            try testing.expect(hash != previous_hash);
-        }
-        previous_hash = hash;
+    // Word 0 hashes all 32 bytes, word 31 hashes byte 0 only; every prefix hashes differently.
+    try testing.expectEqual(
+        @as(u256, 0x8ae1aa597fa146ebd3aa2ceddf360668dea5e526567e92b0321816a4e895bd2d),
+        try outcome.word(0),
+    );
+    try testing.expectEqual(
+        @as(u256, 0xbc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a),
+        try outcome.word(31),
+    );
+    for (0..32) |left| {
+        for (left + 1..32) |right| try testing.expect(try outcome.word(left) != try outcome.word(right));
     }
 }
 
 test "KECCAK256 opcode - memory expansion" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Hash data that requires memory expansion
-    const offset = 10000;
     const data = "expand memory";
+    var program = TestProgram{};
+    try program.storeBytes(10000, data);
+    try program.keccak(10000, data.len);
+    try program.op(.MSIZE);
+    // The 32-byte store at 10000 reaches byte 10031, inside word 313: memory is 314 words.
+    try program.expectTop(&.{ 10048, 0xc9eda7157e9f5e9df972d9991d39c160eb5223998aad22818cfe4af6417625ea });
+}
 
-    // This should trigger memory expansion
-    try frame.memory.set_data_evm(testing.allocator, offset, data);
+test "KECCAK256 opcode - hashing untouched memory expands it" {
+    // [20000, 20013) ends in word 625, so memory grows to 20032 bytes of zeros.
+    var program = TestProgram{};
+    try program.keccak(20000, 13);
+    try program.op(.MSIZE);
+    try program.expectTop(&.{ 20032, 0x3184fc86524b0495db56f434fba34e478911db355cbb44815e987625ab42e557 });
+}
 
-    try frame.stack.push(offset); // offset
-    try frame.stack.push(data.len); // size
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    // Should succeed and produce a hash
-    const result_hash = try frame.stack.pop();
-    try testing.expect(result_hash != 0);
-
-    // Memory should have been expanded
-    try testing.expect(frame.memory.size() >= offset + data.len);
+test "KECCAK256 opcode - gas is 30 plus 6 per word plus expansion" {
+    const cases = [_]struct { size: u64, expected: u64 }{
+        // 30 + 6 * words + memory cost of the range (3 per word + words^2 / 512) on fresh memory.
+        .{ .size = 1, .expected = 30 + 6 + 3 },
+        .{ .size = 32, .expected = 30 + 6 + 3 },
+        .{ .size = 33, .expected = 30 + 12 + 6 },
+        .{ .size = 1024, .expected = 30 + 192 + 96 + 2 },
+    };
+    for (cases) |case| {
+        var base = TestProgram{};
+        try base.push(case.size);
+        try base.push(0);
+        try base.op(.POP);
+        try base.op(.POP);
+        var hash = TestProgram{};
+        try hash.keccak(0, case.size);
+        try hash.op(.POP);
+        // The hashing program swaps one POP (2 gas) for KECCAK256.
+        try testing.expectEqual(case.expected, try hash.gasUsed() + 2 - try base.gasUsed());
+    }
 }
 
 test "KECCAK256 opcode - known test vectors" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test vector 1: "abc"
-    const test1 = "abc";
-    try frame.memory.set_data_evm(testing.allocator, 0, test1);
-
-    try frame.stack.push(0);
-    try frame.stack.push(test1.len);
-
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    const hash1 = try frame.stack.pop();
-    const expected1: u256 = 0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45;
-    try testing.expectEqual(expected1, hash1);
-
-    // Test vector 2: "The quick brown fox jumps over the lazy dog"
-    const test2 = "The quick brown fox jumps over the lazy dog";
-    try frame.memory.set_data_evm(testing.allocator, 0, test2);
-
-    try frame.stack.push(0);
-    try frame.stack.push(test2.len);
-
-    dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-    const hash2 = try frame.stack.pop();
-    const expected2: u256 = 0x4d741b6f1eb29cb2a9b9911c82f56fa8d73b04959d3d9d222895df6c0b28aa15;
-    try testing.expectEqual(expected2, hash2);
+    const abc = "abc";
+    const fox = "The quick brown fox jumps over the lazy dog";
+    var program = TestProgram{};
+    try program.storeBytes(0, abc);
+    try program.keccak(0, abc.len);
+    try program.storeBytes(0, fox);
+    try program.keccak(0, fox.len);
+    try program.expectTop(&.{
+        0x4d741b6f1eb29cb2a9b9911c82f56fa8d73b04959d3d9d222895df6c0b28aa15,
+        0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45,
+    });
 }
 
 test "KECCAK256 opcode - alignment and boundaries" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test hashing data at various alignments
-    const test_data = "alignment test";
-
-    // Test at different offsets to check alignment handling
-    const offsets = [_]usize{ 0, 1, 7, 8, 15, 16, 31, 32, 63, 64 };
-
-    var hashes: [offsets.len]u256 = undefined;
-
-    for (offsets, 0..) |offset, i| {
-        // Clear memory and set data at offset
-        for (0..100) |j| {
-            try frame.memory.set_byte(testing.allocator, j, 0);
-        }
-        try frame.memory.set_data_evm(testing.allocator, offset, test_data);
-
-        try frame.stack.push(offset);
-        try frame.stack.push(test_data.len);
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-
-        hashes[i] = try frame.stack.pop();
+    const data = "alignment test";
+    const offsets = [_]u256{ 0, 1, 7, 8, 15, 16, 31, 32, 63, 64 };
+    var program = TestProgram{};
+    for (offsets) |offset| {
+        // Clear [0, 128) so only this copy of the data is in the hashed range.
+        try program.storeBytes(0, &(@as([128]u8, @splat(0))));
+        try program.storeBytes(offset, data);
+        try program.keccak(offset, data.len);
     }
-
-    // All hashes should be the same (same data, just at different offsets)
-    for (1..hashes.len) |i| {
-        try testing.expectEqual(hashes[0], hashes[i]);
-    }
+    const expected: u256 = 0x2c33e57876d0e18e9d594cf40f5974ff9ae523ec0ee848e486998bd525bab0c9;
+    try program.expectTop(&(@as([offsets.len]u256, @splat(expected))));
 }
 
 test "KECCAK256 opcode - consecutive hashes" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test multiple consecutive hash operations
-    const data1 = "first";
-    const data2 = "second";
-    const data3 = "third";
-
-    try frame.memory.set_data_evm(testing.allocator, 0, data1);
-    try frame.memory.set_data_evm(testing.allocator, 100, data2);
-    try frame.memory.set_data_evm(testing.allocator, 200, data3);
-
-    // Hash first data
-    try frame.stack.push(0);
-    try frame.stack.push(data1.len);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-    const hash1 = try frame.stack.pop();
-
-    // Hash second data
-    try frame.stack.push(100);
-    try frame.stack.push(data2.len);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-    const hash2 = try frame.stack.pop();
-
-    // Hash third data
-    try frame.stack.push(200);
-    try frame.stack.push(data3.len);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame, dispatch);
-    const hash3 = try frame.stack.pop();
-
-    // All hashes should be different
-    try testing.expect(hash1 != hash2);
-    try testing.expect(hash2 != hash3);
-    try testing.expect(hash1 != hash3);
+    var program = TestProgram{};
+    try program.storeBytes(0, "first");
+    try program.storeBytes(100, "second");
+    try program.storeBytes(200, "third");
+    try program.keccak(0, 5);
+    try program.keccak(100, 6);
+    try program.keccak(200, 5);
+    try program.expectTop(&.{
+        0xb4bcbe03ecedd13c604440a26cbdbc28cb7eea7fb31af3efe0e73d501c738c34,
+        0x45318970bfff215a328f56895f3a97d4f276a44c24c135c12c37867a1f667b8a,
+        0x692e3fbb06193c3a65b6ccb60c9ec6fb32af21c16d3f6ac10039258c2a5d4d2d,
+    });
 }
 
-// Tests for different word sizes
-
-test "KECCAK with u64 WordType - empty data" {
-    var frame = try createTestFrameU64(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push offset and size (both 0 for empty data)
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-
-    const dispatch = createMockDispatchU64();
-    _ = try TestFrameU64.KeccakHandlers.keccak(frame, dispatch);
-
-    // Expected first 64 bits of Keccak-512("")
-    const expected_hash: u64 = 0x0eab42de4c3ceb92;
-    try testing.expectEqual(expected_hash, try frame.stack.pop());
+test "KECCAK256 opcode - same input hashes to the 256-bit Keccak digest" {
+    const data = "same input";
+    var program = TestProgram{};
+    try program.storeBytes(0, data);
+    try program.keccak(0, data.len);
+    try program.expectTop(&.{0x08bf0ece0e87cb17c90c50896854ce3cfa83b99901340b8b891847656a2c8e31});
 }
 
-test "KECCAK with u64 WordType - test data" {
-    var frame = try createTestFrameU64(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store test data
-    const data = "test";
-    try frame.memory.set_data_evm(testing.allocator, 0, data);
-
-    // Push offset and size
-    try frame.stack.push(0);
-    try frame.stack.push(data.len);
-
-    const dispatch = createMockDispatchU64();
-    _ = try TestFrameU64.KeccakHandlers.keccak(frame, dispatch);
-
-    // Should get a non-zero hash
-    const result = try frame.stack.pop();
-    try testing.expect(result != 0);
-}
-
-test "KECCAK with u32 WordType - empty data" {
-    var frame = try createTestFrameU32(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push offset and size (both 0 for empty data)
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-
-    const dispatch = createMockDispatchU32();
-    _ = try TestFrameU32.KeccakHandlers.keccak(frame, dispatch);
-
-    // Expected first 32 bits of Keccak-224("")
-    const expected_hash: u32 = 0xf7183750;
-    try testing.expectEqual(expected_hash, try frame.stack.pop());
-}
-
-test "KECCAK with u32 WordType - test data" {
-    var frame = try createTestFrameU32(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store test data
-    const data = "Hello";
-    try frame.memory.set_data_evm(testing.allocator, 0, data);
-
-    // Push offset and size
-    try frame.stack.push(0);
-    try frame.stack.push(data.len);
-
-    const dispatch = createMockDispatchU32();
-    _ = try TestFrameU32.KeccakHandlers.keccak(frame, dispatch);
-
-    // Should get a non-zero hash
-    const result = try frame.stack.pop();
-    try testing.expect(result != 0);
-}
-
-test "KECCAK different word sizes - same input different outputs" {
-    // Test that the same input produces different outputs for different word sizes
-    const test_data = "same input";
-
-    // U256 test
-    var frame_u256 = try createTestFrame(testing.allocator);
-    defer frame_u256.deinit(testing.allocator);
-    try frame_u256.memory.set_data_evm(testing.allocator, 0, test_data);
-    try frame_u256.stack.push(0);
-    try frame_u256.stack.push(test_data.len);
-    const dispatch_u256 = createMockDispatch();
-    _ = try TestFrame.KeccakHandlers.keccak(frame_u256, dispatch_u256);
-    const hash_u256 = try frame_u256.stack.pop();
-
-    // U64 test
-    var frame_u64 = try createTestFrameU64(testing.allocator);
-    defer frame_u64.deinit(testing.allocator);
-    try frame_u64.memory.set_data_evm(testing.allocator, 0, test_data);
-    try frame_u64.stack.push(0);
-    try frame_u64.stack.push(test_data.len);
-    const dispatch_u64 = createMockDispatchU64();
-    _ = try TestFrameU64.KeccakHandlers.keccak(frame_u64, dispatch_u64);
-    const hash_u64 = try frame_u64.stack.pop();
-
-    // U32 test
-    var frame_u32 = try createTestFrameU32(testing.allocator);
-    defer frame_u32.deinit(testing.allocator);
-    try frame_u32.memory.set_data_evm(testing.allocator, 0, test_data);
-    try frame_u32.stack.push(0);
-    try frame_u32.stack.push(test_data.len);
-    const dispatch_u32 = createMockDispatchU32();
-    _ = try TestFrameU32.KeccakHandlers.keccak(frame_u32, dispatch_u32);
-    const hash_u32 = try frame_u32.stack.pop();
-
-    // All should be non-zero
-    try testing.expect(hash_u256 != 0);
-    try testing.expect(hash_u64 != 0);
-    try testing.expect(hash_u32 != 0);
-
-    // Note: We can't directly compare values across different word types,
-    // but we've verified they use different Keccak variants
+test "KECCAK256 opcode - stack underflow" {
+    var program = TestProgram{};
+    try program.op(.PUSH0);
+    try program.op(.KECCAK256);
+    try program.expectHalt();
 }

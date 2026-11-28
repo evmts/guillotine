@@ -323,18 +323,23 @@ assembler at runtime.
 :::warning[Not wired into `Evm`]
 In v0.1.0 the JIT is a library with its own tests. `Evm` and `EvmConfig` do not
 call it, so contracts always run on the dispatch-schedule interpreter. Run its
-tests with `zig build test-jit`; native code executes only on `aarch64` (CI
-runs the step on `macos-latest`).
+tests with `zig build test-jit`. The emitted AArch64 code is executed by an
+instruction-level simulator on every host and natively as well on `aarch64`,
+and is compared with `Frame` and `MinimalEvm`.
 :::
 
 | File | Role |
 | --- | --- |
-| `src/jit/root.zig` | Public types (`JitContext`, `ExitCode`, `RuntimeHelpers`) and the test root |
-| `src/jit/compiler.zig` | EVM-to-AArch64 compiler (`Program`, `Options`, `compile`) |
+| `src/jit/root.zig` | Public types (`JitContext`, `ExitCode`, `RuntimeHelpers`, `Frame`) and the unit-test root |
+| `src/jit/options.zig` | `Options` and `Options.forFork` (fork-gated opcodes, EXP byte gas) |
+| `src/jit/analysis.zig` | Opcode shapes, on-demand decoding, basic blocks |
+| `src/jit/codegen.zig`, `src/jit/lower.zig` | AArch64 code generation |
+| `src/jit/compiler.zig` | `assemble` (any host), `compile` (returns `null` unless `builtin.cpu.arch == .aarch64`), `Program`, `RunGuard` |
+| `src/jit/runtime_helpers.zig` | Helpers called by native code |
 | `src/jit/arm64_emitter.zig` | AArch64 instruction encoder |
-| `src/jit/x86_64_emitter.zig` | x86_64 instruction encoder; `compile` returns `null` unless `builtin.cpu.arch == .aarch64` |
+| `src/jit/x86_64_emitter.zig` | x86_64 instruction encoder (no compiler uses it yet) |
 | `src/jit/jit_mem.zig` | Executable page mapping (`MAP_JIT` with per-thread `pthread_jit_write_protect_np` toggling on macOS) |
-| `src/jit/jit_cache.zig` | Bounded LRU cache (`capacity = 64`, `hot_threshold = 2`) |
+| `src/jit/jit_cache.zig` | Bounded LRU cache with a hash index (`capacity = 64`, `hot_threshold = 2`), keyed by code hash and options |
 
 ### Eligibility and fallback
 
@@ -344,8 +349,12 @@ runs the step on `macos-latest`).
   `REVERT`.
 - **Ineligible:** storage, logs, calls and `CREATE`/`CREATE2`. `compile`
   returns `null` for such code.
-- **Fallback:** a JIT run has no external side effects. When it returns
-  `ExitCode.fallback`, or `compile` returns `null`, the host re-executes the
-  whole call in the interpreter with identical results.
+- **Forks:** compiled code embeds its fork through `Options.forFork`: the
+  opcode set and the EXP byte gas (10 before Spurious Dragon, 50 from it).
+- **Fallback:** a JIT run changes only its `JitContext`. When it returns
+  `ExitCode.fallback`, gas, stack pointer, memory length and memory cost hold
+  their entry values, so a call entered with an empty stack and no memory is
+  re-executed by the interpreter with identical results. `src/jit/README.md`
+  states the full contract.
 - **Safety:** compiled code checks stack bounds against a 1,024-word stack, and
   `JitContext.instruction_budget` defaults to 300,000,000.

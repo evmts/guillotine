@@ -34,7 +34,7 @@
 **System (0xF0-0xFF)**: CREATE/CALL/DELEGATECALL/SELFDESTRUCT - extreme caution
 
 ## Synthetic Opcodes
-**Fusions**: PUSH+arithmetic, PUSH+memory, ISZERO+JUMPI
+**Fusions**: PUSH+arithmetic, PUSH+bitwise (incl. `AND_MASK160`, PUSH+SHL/SHR), PUSH+memory, ISZERO/EQ/LT/GT+PUSH+JUMPI, PUSH+ADD+DUP1; operands wider than 64 bits use the `*_LIMBS2..4` variants (inline limbs)
 **Requirements**: Identical semantics, stack effects, gas costs, no observable differences
 **Static Jumps**: Pre-computed destinations, eliminate binary search
 

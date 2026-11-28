@@ -81,16 +81,16 @@ Synthetic opcodes represent multiple bytecode operations. The tracer executes th
 fn executeMinimalEvmForOpcode(self: *Tracer, opcode: UnifiedOpcode) void {
     const steps: usize = switch (opcode.toSynthetic()) {
         // 2-operation fusions
-        .PUSH_ADD_INLINE, .PUSH_ADD_POINTER,
-        .PUSH_SUB_INLINE, .PUSH_SUB_POINTER,
-        .PUSH_MUL_INLINE, .PUSH_MUL_POINTER,
-        .PUSH_DIV_INLINE, .PUSH_DIV_POINTER,
-        .PUSH_MSTORE_INLINE, .PUSH_MSTORE_POINTER,
-        .PUSH_MLOAD_INLINE, .PUSH_MLOAD_POINTER => 2,
+        .PUSH_ADD_INLINE, .PUSH_ADD_LIMBS2, .PUSH_ADD_LIMBS3, .PUSH_ADD_LIMBS4,
+        .PUSH_SUB_INLINE, .PUSH_MUL_INLINE, .PUSH_DIV_INLINE, // and their LIMBS2..4 forms
+        .PUSH_AND_INLINE, .PUSH_OR_INLINE, .PUSH_XOR_INLINE,  // and their LIMBS2..4 forms
+        .AND_MASK160, .PUSH_SHL_INLINE, .PUSH_SHR_INLINE,
+        .PUSH_MSTORE_INLINE, .PUSH_MSTORE8_INLINE, .PUSH_MLOAD_INLINE,
+        .PUSH_MEMORY_OUT_OF_BOUNDS => 2,
 
         // 3-operation fusions
-        .ISZERO_JUMPI,
-        .PUSH_ADD_DUP1_INLINE, .PUSH_ADD_DUP1_POINTER => 3,
+        .ISZERO_JUMPI, .EQ_JUMPI, .LT_JUMPI, .GT_JUMPI,
+        .PUSH_ADD_DUP1_INLINE, .PUSH_ADD_DUP1_LIMBS2, .PUSH_ADD_DUP1_LIMBS3, .PUSH_ADD_DUP1_LIMBS4 => 3,
 
         // Regular opcodes
         else => 1,

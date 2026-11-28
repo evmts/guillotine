@@ -252,7 +252,7 @@ test "the current frame lies above the reported stack low address" {
 }
 
 test "repeated lookups reuse the per-thread entry of the current fork generation" {
-    if (comptime !supported or builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !supported or builtin.os.tag != .linux) return;
     const low = lowAddress() orelse return error.TestUnexpectedResult;
     try std.testing.expect(forkHandlerRegistered());
     try std.testing.expectEqual(low, cached_low);
@@ -268,7 +268,7 @@ test "repeated lookups reuse the per-thread entry of the current fork generation
 }
 
 test "a forked child advances the fork generation and looks its stack up again" {
-    if (comptime !supported or builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime !supported or builtin.os.tag != .linux) return;
     _ = lowAddress() orelse return error.TestUnexpectedResult;
     const generation = fork_generation.load(.monotonic);
 

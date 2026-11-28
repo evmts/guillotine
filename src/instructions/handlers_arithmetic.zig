@@ -410,41 +410,90 @@ pub fn Handlers(FrameType: type) type {
             return N.next(self, .MULMOD, cursor, s, gas);
         }
 
+        /// EXP opcode (0x0a) - `base ^ exponent` modulo 2^256.
+        /// Stack: [base, exponent] → [result], base on top.
+        ///
+        /// EXP costs 10 + byte_gas * byte_len(exponent), where byte_gas is 10 before
+        /// EIP-160 (Spurious Dragon) and 50 from then on. The 10 gas base is static and
+        /// already charged with the basic block (OPCODE_INFO[EXP].gas_cost); the handler
+        /// charges only the dynamic part, from the verified branchless byte length
+        /// Single-limb exponentiation (`exponent <= maxInt(u64)`) skipping the
+        /// trailing squaring after the highest set bit.
+        inline fn expU64(base: u256, exponent: u64) u256 {
+            if (exponent == 0) return 1;
+            var result: u256 = 1;
+            var b = base;
+            var e = exponent;
+            while (true) {
+                if ((e & 1) != 0) result *%= b;
+                e >>= 1;
+                if (e == 0) return result;
+                b *%= b;
+            }
+        }
+
         /// EXP opcode (0x0a) - Exponential operation.
-        pub fn exp(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
-            // Pop base (top), then exponent (second); compute base^exponent
-            self.beforeInstruction(.EXP, cursor);
-            const base = self.stack.pop_unsafe(); // Top of stack (base)
-            const exponent = self.stack.peek_unsafe(); // Below top (exponent)
+        /// Native `preserve_none` handler: charges dynamic EIP-160 gas directly in registers,
+        /// handles single-limb exponents inline without wasted trailing squaring, and
+        /// tail-calls `exp_wide` for multi-limb exponents (> 2^64 - 1).
+        pub fn exp(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) Handler {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .EXP, cursor, s, gas);
+            const base = s.tos; // Top of stack (base)
+            const exponent = s.sp[1]; // Below top (exponent)
 
-            // EXP costs 10 + byte_gas * byte_len(exponent), where byte_gas is 10 before
-            // EIP-160 (Spurious Dragon) and 50 from then on. The 10 gas base is static and
-            // already charged with the basic block (OPCODE_INFO[EXP].gas_cost); the handler
-            // charges only the dynamic part.
-            // Byte length of the exponent, from the verified branchless form
-            // (`exp_gas_bytes_equiv`).
             const exp_bytes: u64 = verified_ops.expGasByteLenFast(exponent);
-
             const fork_eips = comptime eips.Eips{ .hardfork = FrameType.config.hardfork };
             const exp_byte_gas: u64 = comptime @intCast(fork_eips.eip_160_exp_byte_gas_cost());
-            const gas_cost = exp_byte_gas * exp_bytes;
-            if (!self.chargeDynamicGas(gas_cost)) {
-                self.afterComplete(.EXP);
-                return Error.OutOfGas;
+            const gas_after = if (comptime FrameType.gas_checks_disabled)
+                gas
+            else
+                verified_ops.chargeGasChecked(FrameType.GasType, gas, exp_byte_gas * exp_bytes) orelse {
+                    @branchHint(.unlikely);
+                    return N.exit(self, .EXP, s, gas, .out_of_gas);
+                };
+
+            if (!wide_arith.fitsU64(exponent)) {
+                @branchHint(.unlikely);
+                return @call(
+                    handler_abi.tail_mod,
+                    N.outlined(&exp_wide),
+                    .{ self, cursor, sp, gas_after, t0, t1, t2, t3 },
+                );
             }
 
-            // Calculate base^exponent with wrapping multiplication (mod 2^256)
-            var result: WordType = 1;
-            var base_working = base;
-            var exponent_working = exponent;
-            while (exponent_working > 0) : (exponent_working = std.math.shr(WordType, exponent_working, 1)) {
-                if (exponent_working & 1 == 1) {
-                    result *%= base_working;
-                }
-                base_working *%= base_working;
-            }
-            self.stack.set_top_unsafe(result);
-            return dispatch_next.nextInstruction(FrameType, self, cursor, .EXP);
+            s.sp += 1;
+            s.tos = @truncate(expU64(base, @truncate(exponent)));
+            return N.next(self, .EXP, cursor, s, gas_after);
+        }
+
+        /// EXP for multi-limb exponents (> 2^64 - 1). Entered by tail call from `exp`
+        /// after dynamic gas has already been charged.
+        fn exp_wide(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) Handler {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            const base = s.pop_unsafe();
+            const exponent = s.peek_unsafe();
+            const power = @call(.never_inline, verified_ops.expBySquaring, .{ base, exponent });
+            s.set_top_unsafe(@truncate(power));
+            return N.next(self, .EXP, cursor, s, gas);
         }
 
         /// SIGNEXTEND opcode (0x0b) - Sign extend operation.
@@ -473,496 +522,311 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const Address = @import("voltaire").Address;
+const primitives = @import("voltaire");
+const Opcode = @import("../opcodes/opcode.zig").Opcode;
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
+/// Test-only bytecode builder and runner. A test appends pushes and opcodes, asks for the
+/// top stack items to be returned, and runs the program as the callee of one call.
+const TestProgram = struct {
+    code: [4096]u8 = undefined,
+    len: usize = 0,
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
+    const max_words = 8;
+    const Outcome = struct {
+        success: bool,
+        /// Gas charged to the transaction, including the 21000 intrinsic gas.
+        gas_used: u64,
+        data: [max_words * 32]u8,
+        data_len: usize,
+
+        /// The `index`-th returned word; word 0 is the item that was on top of the stack.
+        fn word(self: *const Outcome, index: usize) !u256 {
+            if ((index + 1) * 32 > self.data_len) return error.WordNotReturned;
+            return std.mem.readInt(u256, self.data[index * 32 ..][0..32], .big);
+        }
+    };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    /// PUSH32 `value`.
+    fn push(self: *TestProgram, value: u256) !void {
+        try self.op(.PUSH32);
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        for (bytes) |b| try self.byte(b);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: u8) !void {
+        if (count > max_words) return error.TooManyWords;
+        for (0..count) |index| {
+            try self.op(.PUSH2);
+            try self.byte(@intCast((index * 32) >> 8));
+            try self.byte(@intCast((index * 32) & 0xff));
+            try self.op(.MSTORE);
+        }
+        try self.op(.PUSH2);
+        try self.byte(@intCast((@as(usize, count) * 32) >> 8));
+        try self.byte(@intCast((@as(usize, count) * 32) & 0xff));
+        try self.op(.PUSH1);
+        try self.byte(0);
+        try self.op(.RETURN);
+    }
+
+    fn run(self: *const TestProgram) !Outcome {
+        const allocator = testing.allocator;
+        var db = TestEvm.Db.init(allocator);
+        defer db.deinit();
+
+        const caller: primitives.Address = .{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+        const contract: primitives.Address = .{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+        const code_hash = try db.set_code(self.code[0..self.len]);
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        const gas: u64 = 1_000_000;
+        var evm = try TestEvm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, caller);
+        defer evm.deinit();
+
+        var result = evm.call(.{ .call = .{
+            .caller = caller,
+            .to = contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas,
+        } });
+        defer result.deinit(allocator);
+        var outcome = Outcome{
+            .success = result.success,
+            .gas_used = gas - result.gas_left,
+            .data = undefined,
+            .data_len = @min(result.output.len, max_words * 32),
+        };
+        @memcpy(outcome.data[0..outcome.data_len], result.output[0..outcome.data_len]);
+        return outcome;
+    }
+
+    /// Runs `opcode` on `operands` and returns the single word it leaves on the stack.
+    /// `operands[0]` is the top of the stack, as in the opcode's specification.
+    fn eval(opcode: Opcode, operands: []const u256) !u256 {
+        var program = TestProgram{};
+        var index = operands.len;
+        while (index > 0) : (index -= 1) try program.push(operands[index - 1]);
+        try program.op(opcode);
+        try program.returnTop(1);
+        const outcome = try program.run();
+        try testing.expect(outcome.success);
+        try testing.expectEqual(@as(usize, 32), outcome.data_len);
+        return outcome.word(0);
+    }
 };
 
-const TestFrame = Frame(test_config);
-
-fn createTestFrame(allocator: std.mem.Allocator) !TestFrame {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
-}
-
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: *TestFrame, cursor: [*]const TestFrame.Dispatch.Item) TestFrame.Error!noreturn {
-            _ = frame;
-            _ = cursor;
-            return TestFrame.Error.Stop;
-        }
-    }.handler;
-
-    var cursor: [1]TestFrame.Dispatch.Item = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    const empty_jump_table = TestFrame.Dispatch.JumpTable{ .entries = &[_]TestFrame.Dispatch.JumpTableEntry{} };
-
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .jump_table = &empty_jump_table,
-    };
-}
-
 test "ADD opcode - basic addition" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    try testing.expectEqual(@as(u256, 8), try TestProgram.eval(.ADD, &.{ 5, 3 }));
+}
 
-    // Test: 5 + 3 = 8
-    try frame.stack.push(5);
-    try frame.stack.push(3);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.add(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 8), try frame.stack.pop());
-    try testing.expectEqual(@as(usize, 0), frame.stack.size());
+test "SUB opcode - basic subtraction keeps the remaining stack" {
+    var program = TestProgram{};
+    try program.push(0xAA);
+    try program.push(3);
+    try program.push(10);
+    try program.op(.SUB);
+    try program.returnTop(2);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 7), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0xAA), try outcome.word(1));
 }
 
 test "ADD opcode - overflow wrapping" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MAX_U256 + 1 = 0 (wraps around)
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max);
-    try frame.stack.push(1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.add(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.ADD, &.{ max, 1 }));
 }
 
 test "MUL opcode - basic multiplication" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 7 * 6 = 42
-    try frame.stack.push(7);
-    try frame.stack.push(6);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mul(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 42), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 42), try TestProgram.eval(.MUL, &.{ 7, 6 }));
 }
 
 test "SUB opcode - basic subtraction" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 10 - 3 = 7
-    try frame.stack.push(10);
-    try frame.stack.push(3);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sub(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 7), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 7), try TestProgram.eval(.SUB, &.{ 10, 3 }));
 }
 
 test "SUB opcode - underflow wrapping" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 0 - 1 = MAX_U256 (wraps around)
-    try frame.stack.push(0);
-    try frame.stack.push(1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sub(&frame, dispatch.cursor);
-
-    try testing.expectEqual(std.math.maxInt(u256), try frame.stack.pop());
+    try testing.expectEqual(std.math.maxInt(u256), try TestProgram.eval(.SUB, &.{ 0, 1 }));
 }
 
 test "DIV opcode - basic division" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 20 / 4 = 5
-    try frame.stack.push(20);
-    try frame.stack.push(4);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.div(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 5), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 5), try TestProgram.eval(.DIV, &.{ 20, 4 }));
 }
 
 test "DIV opcode - division by zero" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 42 / 0 = 0 (EVM specification)
-    try frame.stack.push(42);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.div(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.DIV, &.{ 42, 0 }));
 }
 
 test "SDIV opcode - positive division" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 20 / 4 = 5
-    try frame.stack.push(20);
-    try frame.stack.push(4);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sdiv(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 5), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 5), try TestProgram.eval(.SDIV, &.{ 20, 4 }));
 }
 
 test "SDIV opcode - negative division" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -20 / 4 = -5
     // In two's complement: -20 = MAX_U256 - 19
     const neg_20 = std.math.maxInt(u256) - 19;
-    try frame.stack.push(neg_20);
-    try frame.stack.push(4);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sdiv(&frame, dispatch.cursor);
-
     // -5 in two's complement
     const neg_5 = std.math.maxInt(u256) - 4;
-    try testing.expectEqual(neg_5, try frame.stack.pop());
+    try testing.expectEqual(neg_5, try TestProgram.eval(.SDIV, &.{ neg_20, 4 }));
 }
 
 test "SDIV opcode - MIN/-1 overflow case" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MIN_SIGNED / -1 = MIN_SIGNED (special case)
     const min_signed = std.math.shl(u256, @as(u256, 1), 255); // 0x8000...000
     const neg_1 = std.math.maxInt(u256);
-
-    try frame.stack.push(min_signed);
-    try frame.stack.push(neg_1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sdiv(&frame, dispatch.cursor);
-
-    try testing.expectEqual(min_signed, try frame.stack.pop());
+    try testing.expectEqual(min_signed, try TestProgram.eval(.SDIV, &.{ min_signed, neg_1 }));
 }
 
 test "MOD opcode - basic modulo" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 17 % 5 = 2
-    try frame.stack.push(17);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 2), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 2), try TestProgram.eval(.MOD, &.{ 17, 5 }));
 }
 
 test "MOD opcode - modulo by zero" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 42 % 0 = 0 (EVM specification)
-    try frame.stack.push(42);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.MOD, &.{ 42, 0 }));
 }
 
 test "SMOD opcode - positive modulo" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 17 % 5 = 2
-    try frame.stack.push(17);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.smod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 2), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 2), try TestProgram.eval(.SMOD, &.{ 17, 5 }));
 }
 
 test "SMOD opcode - negative modulo" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -17 % 5 = -2
     const neg_17 = std.math.maxInt(u256) - 16;
-    try frame.stack.push(neg_17);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.smod(&frame, dispatch.cursor);
-
     // -2 in two's complement
     const neg_2 = std.math.maxInt(u256) - 1;
-    try testing.expectEqual(neg_2, try frame.stack.pop());
+    try testing.expectEqual(neg_2, try TestProgram.eval(.SMOD, &.{ neg_17, 5 }));
 }
 
 test "ADDMOD opcode - basic addmod" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: (10 + 20) % 7 = 2
-    try frame.stack.push(10);
-    try frame.stack.push(20);
-    try frame.stack.push(7);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.addmod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 2), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 2), try TestProgram.eval(.ADDMOD, &.{ 10, 20, 7 }));
 }
 
 test "ADDMOD opcode - overflow handling" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: (MAX-1 + 2) % 10 = 1
+    // (MAX - 1 + 2) % 10 = 2^256 % 10 = 6: the carry out of bit 255 takes part in the reduction.
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max - 1);
-    try frame.stack.push(2);
-    try frame.stack.push(10);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.addmod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 6), try TestProgram.eval(.ADDMOD, &.{ max - 1, 2, 10 }));
 }
 
 test "ADDMOD opcode - modulo zero" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: (10 + 20) % 0 = 0
-    try frame.stack.push(10);
-    try frame.stack.push(20);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.addmod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.ADDMOD, &.{ 10, 20, 0 }));
 }
 
 test "MULMOD opcode - basic mulmod" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: (10 * 20) % 7 = 4
-    try frame.stack.push(10);
-    try frame.stack.push(20);
-    try frame.stack.push(7);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mulmod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 4), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 4), try TestProgram.eval(.MULMOD, &.{ 10, 20, 7 }));
 }
 
 test "MULMOD opcode - modulo zero" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: (10 * 20) % 0 = 0
-    try frame.stack.push(10);
-    try frame.stack.push(20);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mulmod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.MULMOD, &.{ 10, 20, 0 }));
 }
 
 test "EXP opcode - basic exponentiation" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 2^10 = 1024
-    try frame.stack.push(2);
-    try frame.stack.push(10);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1024), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1024), try TestProgram.eval(.EXP, &.{ 2, 10 }));
 }
 
 test "EXP opcode - zero exponent" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 42^0 = 1
-    try frame.stack.push(42);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.EXP, &.{ 42, 0 }));
 }
 
 test "EXP opcode - overflow wrapping" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 2^256 wraps around
-    try frame.stack.push(2);
-    try frame.stack.push(256);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
     // 2^256 mod 2^256 = 0
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.EXP, &.{ 2, 256 }));
 }
 
 test "SIGNEXTEND opcode - extend positive byte" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: sign extend 0x7F (positive) from byte 0
-    try frame.stack.push(0); // byte index
-    try frame.stack.push(0x7F);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0x7F), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0x7F), try TestProgram.eval(.SIGNEXTEND, &.{ 0, 0x7F }));
 }
 
 test "SIGNEXTEND opcode - extend negative byte" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: sign extend 0x80 (negative) from byte 0
-    try frame.stack.push(0); // byte index
-    try frame.stack.push(0x80);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
     // Should be 0xFFFFFF...FF80
     const expected = std.math.maxInt(u256) - 0x7F;
-    try testing.expectEqual(expected, try frame.stack.pop());
+    try testing.expectEqual(expected, try TestProgram.eval(.SIGNEXTEND, &.{ 0, 0x80 }));
 }
 
 test "SIGNEXTEND opcode - no extension needed" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: sign extend with index >= 31 returns value unchanged
-    try frame.stack.push(31);
-    try frame.stack.push(0x123456789ABCDEF0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0x123456789ABCDEF0), try frame.stack.pop());
+    const value: u256 = 0x123456789ABCDEF0;
+    try testing.expectEqual(value, try TestProgram.eval(.SIGNEXTEND, &.{ 31, value }));
 }
 
 test "SIGNEXTEND opcode - index 32 returns unchanged" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: sign extend with index = 32 returns value unchanged
-    try frame.stack.push(32);
-    try frame.stack.push(0x123456789ABCDEF0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0x123456789ABCDEF0), try frame.stack.pop());
+    const value: u256 = 0x123456789ABCDEF0;
+    try testing.expectEqual(value, try TestProgram.eval(.SIGNEXTEND, &.{ 32, value }));
 }
 
 test "SIGNEXTEND opcode - very large index" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: sign extend with very large index (max u256) returns value unchanged
-    try frame.stack.push(std.math.maxInt(u256));
-    try frame.stack.push(0x123456789ABCDEF0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0x123456789ABCDEF0), try frame.stack.pop());
+    const value: u256 = 0x123456789ABCDEF0;
+    try testing.expectEqual(value, try TestProgram.eval(.SIGNEXTEND, &.{ std.math.maxInt(u256), value }));
 }
 
 test "SIGNEXTEND opcode - byte 2 with sign bit" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test case from failing differential test
-    // PUSH32 0x00000000000000000000000000000000000000000000000000000000FF8000
-    // PUSH1 2 (extend from byte 2)
-    const value: u256 = 0x00000000000000000000000000000000000000000000000000000000FF8000;
-    try frame.stack.push(2); // byte index
-    try frame.stack.push(value);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
-    // Byte 2 is 0x80 (sign bit set), so should extend with FFs
-    const expected = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF8000;
-    try testing.expectEqual(expected, try frame.stack.pop());
+    // Byte 2 of 0xFF8000 is 0xFF (sign bit set), so bytes 3..31 become 0xFF.
+    const value: u256 = 0xFF8000;
+    const expected: u256 = std.math.maxInt(u256) - 0x7FFF;
+    try testing.expectEqual(expected, try TestProgram.eval(.SIGNEXTEND, &.{ 2, value }));
 }
 
 test "SIGNEXTEND opcode - byte 2 without sign bit" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Similar to above but with positive value in byte 2
     const value: u256 = 0x00000000000000000000000000000000000000000000000000000000007F00;
-    try frame.stack.push(2); // byte index
-    try frame.stack.push(value);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
     // Byte 2 is 0x7F (sign bit not set), so no extension needed
     const expected: u256 = 0x007F00;
-    try testing.expectEqual(expected, try frame.stack.pop());
+    try testing.expectEqual(expected, try TestProgram.eval(.SIGNEXTEND, &.{ 2, value }));
 }
 
 test "SIGNEXTEND opcode - all edge indices" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     const test_cases = [_]struct { index: u256, value: u256, expected: u256 }{
         // Index 0: extend from byte 0
         .{ .index = 0, .value = 0xFF, .expected = std.math.maxInt(u256) },
@@ -973,7 +837,11 @@ test "SIGNEXTEND opcode - all edge indices" {
         .{ .index = 1, .value = 0x7FFF, .expected = 0x7FFF },
 
         // Index 30: extend from byte 30
-        .{ .index = 30, .value = std.math.shl(u256, 0x80, 30 * 8), .expected = std.math.maxInt(u256) - (std.math.shl(u256, 1, 31 * 8) - 1) + std.math.shl(u256, 0x80, 30 * 8) },
+        .{
+            .index = 30,
+            .value = std.math.shl(u256, 0x80, 30 * 8),
+            .expected = std.math.maxInt(u256) - (std.math.shl(u256, 1, 31 * 8) - 1) + std.math.shl(u256, 0x80, 30 * 8),
+        },
 
         // Index 31: no extension needed (full 32 bytes)
         .{ .index = 31, .value = std.math.maxInt(u256), .expected = std.math.maxInt(u256) },
@@ -986,532 +854,210 @@ test "SIGNEXTEND opcode - all edge indices" {
     };
 
     for (test_cases) |tc| {
-        // Clear stack
-        while (frame.stack.size() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        try frame.stack.push(tc.index);
-        try frame.stack.push(tc.value);
-
-        const dispatch2 = createMockDispatch();
-        _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch2.cursor);
-
-        const result = try frame.stack.pop();
-        try testing.expectEqual(tc.expected, result);
+        try testing.expectEqual(tc.expected, try TestProgram.eval(.SIGNEXTEND, &.{ tc.index, tc.value }));
     }
 }
 
-// Additional edge case tests
-
 test "ADD opcode - zero addition" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 42 + 0 = 42
-    try frame.stack.push(42);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.add(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 42), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 42), try TestProgram.eval(.ADD, &.{ 42, 0 }));
 }
 
 test "MUL opcode - multiplication by zero" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 42 * 0 = 0
-    try frame.stack.push(42);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mul(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.MUL, &.{ 42, 0 }));
 }
 
 test "MUL opcode - multiplication overflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: (2^128) * (2^128) = 0 (overflow wraps)
     const large = std.math.shl(u256, @as(u256, 1), 128);
-    try frame.stack.push(large);
-    try frame.stack.push(large);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mul(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.MUL, &.{ large, large }));
 }
 
 test "DIV opcode - large number division" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MAX_U256 / MAX_U256 = 1
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max);
-    try frame.stack.push(max);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.div(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.DIV, &.{ max, max }));
 }
 
 test "SDIV opcode - division by zero" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -42 / 0 = 0
     const neg_42 = std.math.maxInt(u256) - 41;
-    try frame.stack.push(neg_42);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sdiv(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SDIV, &.{ neg_42, 0 }));
 }
 
 test "SDIV opcode - negative by negative" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -20 / -4 = 5
     const neg_20 = std.math.maxInt(u256) - 19;
     const neg_4 = std.math.maxInt(u256) - 3;
-
-    try frame.stack.push(neg_20);
-    try frame.stack.push(neg_4);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sdiv(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 5), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 5), try TestProgram.eval(.SDIV, &.{ neg_20, neg_4 }));
 }
 
 test "MOD opcode - exact division" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 20 % 4 = 0 (exact division)
-    try frame.stack.push(20);
-    try frame.stack.push(4);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.MOD, &.{ 20, 4 }));
 }
 
 test "SMOD opcode - both operands negative" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -17 % -5 = -2
     const neg_17 = std.math.maxInt(u256) - 16;
     const neg_5 = std.math.maxInt(u256) - 4;
-
-    try frame.stack.push(neg_17);
-    try frame.stack.push(neg_5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.smod(&frame, dispatch.cursor);
-
     // Result is -2
     const neg_2 = std.math.maxInt(u256) - 1;
-    try testing.expectEqual(neg_2, try frame.stack.pop());
+    try testing.expectEqual(neg_2, try TestProgram.eval(.SMOD, &.{ neg_17, neg_5 }));
 }
 
 test "SMOD opcode - positive mod negative" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 17 % -5 = 2
     const neg_5 = std.math.maxInt(u256) - 4;
-
-    try frame.stack.push(17);
-    try frame.stack.push(neg_5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.smod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 2), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 2), try TestProgram.eval(.SMOD, &.{ 17, neg_5 }));
 }
 
 test "ADDMOD opcode - large numbers" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: ((2^255) + (2^255)) % 7 = expected
     const large = std.math.shl(u256, @as(u256, 1), 255);
-    try frame.stack.push(large);
-    try frame.stack.push(large);
-    try frame.stack.push(7);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.addmod(&frame, dispatch.cursor);
-
     // (2^256 % 7) = 2
-    try testing.expectEqual(@as(u256, 2), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 2), try TestProgram.eval(.ADDMOD, &.{ large, large, 7 }));
 }
 
 test "MULMOD opcode - large multiplication" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: ((2^200) * (2^200)) % 13
+    // ((2^200) * (2^200)) % 13 = 2^400 % 13 = 3; the 512-bit product must not be truncated first.
     const large = std.math.shl(u256, @as(u256, 1), 200);
-    try frame.stack.push(large);
-    try frame.stack.push(large);
-    try frame.stack.push(13);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mulmod(&frame, dispatch.cursor);
-
-    // Result should be consistent with proper modular arithmetic
-    const result = try frame.stack.pop();
-    try testing.expect(result < 13);
+    try testing.expectEqual(@as(u256, 3), try TestProgram.eval(.MULMOD, &.{ large, large, 13 }));
 }
 
 test "EXP opcode - base 0" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 0^5 = 0
-    try frame.stack.push(0);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.EXP, &.{ 0, 5 }));
 }
 
 test "EXP opcode - base 1" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 1^(MAX) = 1
     const max = std.math.maxInt(u256);
-    try frame.stack.push(1);
-    try frame.stack.push(max);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.EXP, &.{ 1, max }));
 }
 
 test "EXP opcode - power of 2" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 2^64 = 18446744073709551616
-    try frame.stack.push(2);
-    try frame.stack.push(64);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1) << 64, try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1) << 64, try TestProgram.eval(.EXP, &.{ 2, 64 }));
 }
 
 test "SIGNEXTEND opcode - extend from byte 1" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: sign extend 0x0080 from byte 1 (should not extend)
-    try frame.stack.push(1); // byte index
-    try frame.stack.push(0x0080);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0x0080), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0x0080), try TestProgram.eval(.SIGNEXTEND, &.{ 1, 0x0080 }));
 }
 
 test "SIGNEXTEND opcode - extend negative from byte 1" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: sign extend 0x8000 from byte 1 (should extend with FFs)
-    try frame.stack.push(1); // byte index
-    try frame.stack.push(0x8000);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
     // Should be 0xFFFF...FF8000
     const expected = std.math.maxInt(u256) - 0x7FFF;
-    try testing.expectEqual(expected, try frame.stack.pop());
+    try testing.expectEqual(expected, try TestProgram.eval(.SIGNEXTEND, &.{ 1, 0x8000 }));
 }
 
 test "SIGNEXTEND opcode - large index" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: sign extend with index 100 (>= 31) returns value unchanged
-    try frame.stack.push(100);
-    try frame.stack.push(0xDEADBEEF);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0xDEADBEEF), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0xDEADBEEF), try TestProgram.eval(.SIGNEXTEND, &.{ 100, 0xDEADBEEF }));
 }
 
-// Performance and stress tests
 test "arithmetic operations - sequential operations" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: ((10 + 20) * 3) - 15 = 75
-    try frame.stack.push(10);
-    try frame.stack.push(20);
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.add(&frame, dispatch.cursor);
-
-    try frame.stack.push(3);
-    const dispatch2 = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mul(&frame, dispatch2.cursor);
-
-    try frame.stack.push(15);
-    const dispatch3 = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sub(&frame, dispatch3.cursor);
-
-    try testing.expectEqual(@as(u256, 75), try frame.stack.pop());
+    // ((10 + 20) * 3) - 15 = 75
+    var program = TestProgram{};
+    try program.push(15);
+    try program.push(3);
+    try program.push(20);
+    try program.push(10);
+    try program.op(.ADD);
+    try program.op(.MUL);
+    try program.op(.SUB);
+    try program.returnTop(1);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 75), try outcome.word(0));
 }
 
 test "MULMOD opcode - edge case with overflow prevention" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: (MAX * MAX) % large_prime
+    // (MAX * MAX) % (2^200 - 357), computed over the full 512-bit product.
     const max = std.math.maxInt(u256);
-    const large_prime = (@as(u256, 1) << 200) - 357; // Large prime
-
-    try frame.stack.push(max);
-    try frame.stack.push(max);
-    try frame.stack.push(large_prime);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mulmod(&frame, dispatch.cursor);
-
-    const result = try frame.stack.pop();
-    // Result should be less than modulus
-    try testing.expect(result < large_prime);
+    const modulus = (@as(u256, 1) << 200) - 357;
+    const expected: u256 = 0x1f1d8fffffffffffd3600000000000001;
+    try testing.expectEqual(expected, try TestProgram.eval(.MULMOD, &.{ max, max, modulus }));
 }
 
 test "EXP opcode - special cases" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // 0^0 = 1 by EVM convention.
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.EXP, &.{ 0, 0 }));
 
-    // Test: 0^0 = 1 (by EVM convention)
-    try frame.stack.push(0);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-    // Test: MAX^2 (should wrap)
+    // MAX^2 = (-1)^2 = 1 modulo 2^256.
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max);
-    try frame.stack.push(2);
-
-    const dispatch2 = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch2.cursor);
-
-    // MAX * MAX = wraps to 1
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.EXP, &.{ max, 2 }));
 }
 
 test "ADDMOD/MULMOD consistency" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    const first: u256 = 12345;
+    const second: u256 = 67890;
+    const modulus: u256 = 997; // prime
 
-    // Test that (addend1 + addend2) % modulus == ((addend1 % modulus) + (addend2 % modulus)) % modulus
-    const addend1 = 12345;
-    const addend2 = 67890;
-    const modulus = 997; // prime
-
-    // Direct calculation
-    try frame.stack.push(addend1);
-    try frame.stack.push(addend2);
-    try frame.stack.push(modulus);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.addmod(&frame, dispatch.cursor);
-    const result1 = try frame.stack.pop();
-
-    // Manual calculation for verification
-    const expected = (addend1 + addend2) % modulus;
-    try testing.expectEqual(expected, result1);
+    try testing.expectEqual((first + second) % modulus, try TestProgram.eval(.ADDMOD, &.{ first, second, modulus }));
+    try testing.expectEqual((first * second) % modulus, try TestProgram.eval(.MULMOD, &.{ first, second, modulus }));
 }
 
 test "ADDMOD opcode - modulus equals 1" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: (100 + 200) % 1 = 0
-    try frame.stack.push(100);
-    try frame.stack.push(200);
-    try frame.stack.push(1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.addmod(&frame, dispatch.cursor);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.ADDMOD, &.{ 100, 200, 1 }));
 }
 
 test "SIGNEXTEND opcode - boundary byte indices" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // Index 30 extends from bit 247: a value with that bit set gains an all-ones top byte.
+    const negative_at_30 = std.math.shl(u256, 0x80, 30 * 8);
+    const extended = negative_at_30 | std.math.shl(u256, 0xFF, 31 * 8);
+    try testing.expectEqual(extended, try TestProgram.eval(.SIGNEXTEND, &.{ 30, negative_at_30 }));
 
-    // Test: sign extend with byte index 30 (edge case)
-    try frame.stack.push(30);
-    try frame.stack.push(0x80);
+    // Index 30 with bit 247 clear leaves the low bytes alone and clears nothing.
+    try testing.expectEqual(@as(u256, 0x80), try TestProgram.eval(.SIGNEXTEND, &.{ 30, 0x80 }));
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch.cursor);
-
-    // With index 30, should extend from bit 247
-    const result = try frame.stack.pop();
-    try testing.expect(result != 0x80); // Should have been sign extended
-
-    // Test: sign extend with byte index exactly 31 (no extension)
-    try frame.stack.push(31);
-    try frame.stack.push(0x80);
-
-    const dispatch2 = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.signextend(&frame, dispatch2.cursor);
-
-    try testing.expectEqual(@as(u256, 0x80), try frame.stack.pop());
+    // Index 31 covers the whole word: nothing to extend.
+    try testing.expectEqual(@as(u256, 0x80), try TestProgram.eval(.SIGNEXTEND, &.{ 31, 0x80 }));
 }
 
 test "MUL opcode - maximum value overflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MAX * 2 = MAX-1 (wraps due to overflow)
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max);
-    try frame.stack.push(2);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mul(&frame, dispatch.cursor);
-
     // MAX * 2 = MAX + MAX = wraps to MAX - 1
-    try testing.expectEqual(max - 1, try frame.stack.pop());
+    try testing.expectEqual(max - 1, try TestProgram.eval(.MUL, &.{ max, 2 }));
 }
 
 test "MUL opcode - edge overflow cases" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: (2^255) * 3 should wrap
     const half_max = @as(u256, 1) << 255;
-    try frame.stack.push(half_max);
-    try frame.stack.push(3);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mul(&frame, dispatch.cursor);
-
     // Result wraps around due to overflow
     const expected = half_max *% 3;
-    try testing.expectEqual(expected, try frame.stack.pop());
+    try testing.expectEqual(expected, try TestProgram.eval(.MUL, &.{ half_max, 3 }));
 }
 
 test "EXP opcode - large exponent overflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: 3^255 (should wrap due to repeated multiplication overflow)
-    try frame.stack.push(3);
-    try frame.stack.push(255);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
-    // Large exponentiation wraps due to overflow in intermediate steps
-    const result = try frame.stack.pop();
-    try testing.expect(result != 0); // Should have some non-zero wrapped result
+    // 3^255 modulo 2^256.
+    const expected: u256 = 0x428f4f92af1aaa80aa46162b1f71e981273601f4ad1dd4709b5aca650265a6ab;
+    try testing.expectEqual(expected, try TestProgram.eval(.EXP, &.{ 3, 255 }));
 }
 
 test "EXP opcode - overflow in intermediate calculations" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: 257^200 - tests overflow in base squaring
-    try frame.stack.push(257);
-    try frame.stack.push(200);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.exp(&frame, dispatch.cursor);
-
-    // Should complete without error, result will wrap due to overflow
-    const result = try frame.stack.pop();
-    try testing.expect(true); // Just verify no crash
-    _ = result;
+    // 257^200 modulo 2^256: the squared base wraps several times on the way.
+    const expected: u256 = 0x1e1c58cef8a20c5328a5d4afa0f3d27febad4579427efc64474a0fa0c5bcc801;
+    try testing.expectEqual(expected, try TestProgram.eval(.EXP, &.{ 257, 200 }));
 }
 
-test "MULMOD opcode - overflow bug reproduction" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test case that reproduces the overflow bug
-    // Use values where (factor1%modulus) * (factor2%modulus) overflows but factor1*factor2%modulus doesn't
-    const factor1 = (@as(u256, 1) << 200) + 1; // Large number
-    const factor2 = (@as(u256, 1) << 200) + 1; // Large number
-    const modulus = (@as(u256, 1) << 100) + 3; // Modulus
-
-    try frame.stack.push(factor1);
-    try frame.stack.push(factor2);
-    try frame.stack.push(modulus);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.mulmod(&frame, dispatch.cursor);
-    const buggy_result = try frame.stack.pop();
-
-    // Calculate correct result using proper modular arithmetic
-    // For proper MULMOD: we need arbitrary precision
-    // Since Zig u256 overflows, we'd expect different results
-    const factor1_mod = factor1 % modulus;
-    const factor2_mod = factor2 % modulus;
-    const incorrect_product = factor1_mod *% factor2_mod; // This overflows
-    const incorrect_result = incorrect_product % modulus;
-
-    // The current implementation returns the incorrect result due to overflow
-    try testing.expectEqual(incorrect_result, buggy_result);
+test "MULMOD opcode - reduces the full product, not the wrapped one" {
+    // (2^200 + 1)^2 does not fit in 256 bits. Reducing the wrapped product gives a
+    // different residue than reducing the true 512-bit product, which is 100.
+    const factor = (@as(u256, 1) << 200) + 1;
+    const modulus = (@as(u256, 1) << 100) + 3;
+    const wrapped = (factor *% factor) % modulus;
+    try testing.expect(wrapped != 100);
+    try testing.expectEqual(@as(u256, 100), try TestProgram.eval(.MULMOD, &.{ factor, factor, modulus }));
 }
 
-test "SUB opcode - ERC20 bug reproduction (2^64 - 1)" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Reproduce the exact values from the failing ERC20 test
-    // SHL produced 0x10000000000000000 (2^64)
-    // PUSH1 produced 1
-    // SUB should compute 0x10000000000000000 - 1 = 0xffffffffffffffff
-    const value_2_pow_64: u256 = @as(u256, 1) << 64; // 0x10000000000000000
-    const one: u256 = 1;
-
-    // Push values in correct order for SUB
-    // SUB pops b first, then peeks a, and computes a - b
-    try frame.stack.push(value_2_pow_64); // Will be 'a' (peeked)
-    try frame.stack.push(one); // Will be 'b' (popped first)
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ArithmeticHandlers.sub(&frame, dispatch.cursor);
-
-    const result = try frame.stack.pop();
-    const expected: u256 = 0xffffffffffffffff; // 18446744073709551615
-
-    try testing.expectEqual(expected, result);
+test "SUB opcode - 2^64 - 1 borrows across the low limb" {
+    const value_2_pow_64: u256 = @as(u256, 1) << 64;
+    const expected: u256 = 0xffffffffffffffff;
+    try testing.expectEqual(expected, try TestProgram.eval(.SUB, &.{ value_2_pow_64, 1 }));
 }

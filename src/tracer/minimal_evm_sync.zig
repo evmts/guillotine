@@ -7,15 +7,24 @@ const UnifiedOpcode = @import("../opcodes/opcode.zig").UnifiedOpcode;
 /// Number of bytecode instructions the Frame handler for `opcode` executes, which is
 /// the number of steps the sidecar takes to stay level with it.
 pub fn instructionsCovered(comptime opcode: UnifiedOpcode) u8 {
+    if (opcode.isSynthetic()) {
+        // Wide PUSH + op fusions cover the same instructions as their inline forms.
+        if (opcode.toSynthetic().wideLimbCount() != null) {
+            return switch (opcode) {
+                .PUSH_ADD_DUP1_LIMBS2, .PUSH_ADD_DUP1_LIMBS3, .PUSH_ADD_DUP1_LIMBS4 => 3,
+                else => 2,
+            };
+        }
+    }
     return switch (opcode) {
-        .PUSH_ADD_INLINE, .PUSH_ADD_POINTER, .PUSH_SUB_INLINE, .PUSH_SUB_POINTER => 2,
-        .PUSH_MUL_INLINE, .PUSH_MUL_POINTER, .PUSH_DIV_INLINE, .PUSH_DIV_POINTER => 2,
-        .PUSH_AND_INLINE, .PUSH_AND_POINTER, .PUSH_OR_INLINE, .PUSH_OR_POINTER => 2,
-        .PUSH_XOR_INLINE, .PUSH_XOR_POINTER => 2,
-        .PUSH_MLOAD_INLINE, .PUSH_MLOAD_POINTER, .PUSH_MSTORE_INLINE, .PUSH_MSTORE_POINTER => 2,
-        .PUSH_MSTORE8_INLINE, .PUSH_MSTORE8_POINTER => 2,
+        .PUSH_ADD_INLINE, .PUSH_SUB_INLINE, .PUSH_MUL_INLINE, .PUSH_DIV_INLINE => 2,
+        .PUSH_AND_INLINE, .PUSH_OR_INLINE, .PUSH_XOR_INLINE, .AND_MASK160 => 2,
+        .PUSH_SHL_INLINE, .PUSH_SHR_INLINE => 2,
+        .PUSH_MLOAD_INLINE, .PUSH_MSTORE_INLINE, .PUSH_MSTORE8_INLINE => 2,
+        // PUSH offset, then the MLOAD, MSTORE or MSTORE8 that halts on it.
+        .PUSH_MEMORY_OUT_OF_BOUNDS => 2,
         .JUMP_TO_STATIC_LOCATION, .JUMPI_TO_STATIC_LOCATION => 2,
-        .ISZERO_JUMPI, .PUSH_ADD_DUP1_INLINE, .PUSH_ADD_DUP1_POINTER => 3,
+        .ISZERO_JUMPI, .EQ_JUMPI, .LT_JUMPI, .GT_JUMPI, .PUSH_ADD_DUP1_INLINE => 3,
         // Block entry and the invalid-jump trap are not bytecode instructions.
         .BLOCK_BEGIN, .INVALID_JUMP_TARGET => 0,
         else => if (@backingInt(opcode) <= 0xFF)
@@ -54,6 +63,16 @@ test "instructionsCovered maps every handler to the instructions it covers" {
     try std.testing.expectEqual(@as(u8, 1), comptime instructionsCovered(.ADD));
     try std.testing.expectEqual(@as(u8, 2), comptime instructionsCovered(.PUSH_MSTORE_INLINE));
     try std.testing.expectEqual(@as(u8, 3), comptime instructionsCovered(.ISZERO_JUMPI));
+    try std.testing.expectEqual(@as(u8, 3), comptime instructionsCovered(.EQ_JUMPI));
+    try std.testing.expectEqual(@as(u8, 3), comptime instructionsCovered(.LT_JUMPI));
+    try std.testing.expectEqual(@as(u8, 3), comptime instructionsCovered(.GT_JUMPI));
+    try std.testing.expectEqual(@as(u8, 2), comptime instructionsCovered(.AND_MASK160));
+    try std.testing.expectEqual(@as(u8, 2), comptime instructionsCovered(.PUSH_SHL_INLINE));
+    try std.testing.expectEqual(@as(u8, 2), comptime instructionsCovered(.PUSH_SHR_INLINE));
+    try std.testing.expectEqual(@as(u8, 2), comptime instructionsCovered(.PUSH_MEMORY_OUT_OF_BOUNDS));
+    try std.testing.expectEqual(@as(u8, 2), comptime instructionsCovered(.PUSH_XOR_LIMBS2));
+    try std.testing.expectEqual(@as(u8, 2), comptime instructionsCovered(.PUSH_DIV_LIMBS4));
+    try std.testing.expectEqual(@as(u8, 3), comptime instructionsCovered(.PUSH_ADD_DUP1_LIMBS3));
     try std.testing.expectEqual(@as(u8, 0), comptime instructionsCovered(.BLOCK_BEGIN));
     try std.testing.expectEqual(@as(u8, 0), comptime instructionsCovered(.INVALID_JUMP_TARGET));
 }

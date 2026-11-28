@@ -399,6 +399,157 @@ test "fuzz big-endian memory word load and store against explicit byte order" {
     try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzWordBigEndianRoundtrip), .{ .corpus = word_corpus });
 }
 
+/// The EVM's frame memory pool and the memory type a frame uses on its buffers.
+const FramePool = evm.Evm(.{}).FrameMemory;
+const PooledMemory = evm.Memory(.{ .flat = true });
+
+/// One live frame of `fuzzFrameMemoryPool`: its memory, the address its bytes must
+/// keep, and the bytes it must hold.
+const PooledFrame = struct {
+    memory: PooledMemory,
+    start: [*]u8,
+    model: std.ArrayList(u8),
+};
+
+/// Compare a frame's memory with its model: all of a small memory, the two ends of
+/// a large one.
+fn expectPooledFrame(frame: *PooledFrame) !void {
+    const len = frame.model.items.len;
+    try std.testing.expectEqual(len, frame.memory.size());
+    try std.testing.expectEqual(frame.start, frame.memory.buffer_ptr.items.ptr);
+    if (len == 0) return;
+    const window: usize = 4096;
+    if (len <= 2 * window) {
+        try std.testing.expectEqualSlices(u8, frame.model.items, try frame.memory.get_slice(0, len));
+        return;
+    }
+    try std.testing.expectEqualSlices(u8, frame.model.items[0..window], try frame.memory.get_slice(0, window));
+    try std.testing.expectEqualSlices(u8, frame.model.items[len - window ..], try frame.memory.get_slice(len - window, window));
+}
+
+/// Frame memory pool model check: frames are acquired, grow their memory through
+/// commits, are released in and out of call order, and the pool is trimmed, in an
+/// order the input picks. Every live frame's bytes must match a plain byte-array
+/// model and never move; a buffer handed out again must read as zero; no growth
+/// may reach an allocator.
+pub fn fuzzFrameMemoryPool(_: void, input: []const u8) !void {
+    if (!FramePool.enabled) return;
+    const allocator = fuzz_alloc.get();
+    // Growth of a pooled buffer never allocates: this allocator refuses everything.
+    const never = std.testing.failing_allocator;
+    var pool = FramePool.init(allocator);
+    defer pool.deinit();
+
+    const max_frames = 12;
+    var frames: [max_frames]PooledFrame = undefined;
+    var live: usize = 0;
+    defer for (frames[0..live]) |*frame| frame.model.deinit(allocator);
+
+    var i: usize = 0;
+    while (i + 3 <= input.len) : (i += 3) {
+        const op = input[i];
+        const a = input[i + 1];
+        const b = input[i + 2];
+        switch (op % 10) {
+            0, 1 => { // a call: a new frame takes a buffer
+                if (live == max_frames) continue;
+                const buffer = try pool.acquire();
+                frames[live] = .{ .memory = PooledMemory.init_reserved(buffer), .start = buffer.items.ptr, .model = .empty };
+                live += 1;
+                try std.testing.expectEqual(@as(usize, 0), frames[live - 1].memory.size());
+            },
+            2 => { // a return: the innermost frame gives its buffer back
+                if (live == 0) continue;
+                live -= 1;
+                const frame = &frames[live];
+                defer frame.model.deinit(allocator);
+                try expectPooledFrame(frame);
+                try std.testing.expect(pool.release(frame.memory.buffer_ptr));
+            },
+            3, 4, 5 => { // a word written near the start of a frame's memory
+                if (live == 0) continue;
+                const frame = &frames[a % live];
+                const offset: usize = (@as(usize, a) << 3 | (b & 7)) * 7;
+                const value: u256 = (@as(u256, b) << 248) | (@as(u256, op) << 64) | offset;
+                try frame.memory.set_u256_evm(never, offset, value);
+                try ensureRefCapacity(&frame.model, allocator, wordAlign(offset + 32));
+                std.mem.writeInt(u256, frame.model.items[offset..][0..32], value, .big);
+                try std.testing.expectEqual(value, try frame.memory.get_u256(offset));
+            },
+            6 => { // a byte written far out: crosses commit steps and retain limits
+                if (live == 0) continue;
+                const frame = &frames[a % live];
+                const offset: usize = @as(usize, b) * 9973 + a;
+                try frame.memory.set_byte_evm(never, offset, op | 1);
+                try ensureRefCapacity(&frame.model, allocator, wordAlign(offset + 1));
+                frame.model.items[offset] = op | 1;
+            },
+            7 => pool.trim(), // a transaction end while frames are live touches free buffers only
+            8 => { // a frame released out of call order
+                if (live == 0) continue;
+                const index = a % live;
+                var frame = frames[index];
+                defer frame.model.deinit(allocator);
+                try expectPooledFrame(&frame);
+                try std.testing.expect(pool.release(frame.memory.buffer_ptr));
+                live -= 1;
+                frames[index] = frames[live];
+            },
+            else => { // the limit holds and a refused growth changes nothing
+                if (live == 0) continue;
+                const frame = &frames[a % live];
+                const over: usize = PooledMemory.MEMORY_LIMIT + 1 + @as(usize, b);
+                try std.testing.expectError(evm.MemoryError.MemoryOverflow, frame.memory.ensure_capacity(never, over));
+            },
+        }
+        try std.testing.expectEqual(live, pool.in_use);
+        try std.testing.expect(pool.buffers.items.len - pool.in_use <= FramePool.max_retained_buffers);
+        for (frames[0..live]) |*frame| try expectPooledFrame(frame);
+    }
+    // Every frame's whole memory, then an orderly unwind and a transaction end.
+    while (live > 0) {
+        live -= 1;
+        const frame = &frames[live];
+        defer frame.model.deinit(allocator);
+        const len = frame.model.items.len;
+        try std.testing.expectEqual(len, frame.memory.size());
+        if (len > 0) try std.testing.expectEqualSlices(u8, frame.model.items, try frame.memory.get_slice(0, len));
+        try std.testing.expect(pool.release(frame.memory.buffer_ptr));
+    }
+    pool.trim();
+    try std.testing.expectEqual(@as(usize, 0), pool.in_use);
+}
+
+const frame_pool_deep_seed = seed: {
+    const depth = 12;
+    var bytes: [depth * 9]u8 = undefined;
+    for (0..depth) |frame| {
+        bytes[frame * 6 ..][0..6].* = .{ 0, 0, 0, 3, 9, 1 };
+        bytes[depth * 6 + frame * 3 ..][0..3].* = .{ 2, 0, 0 };
+    }
+    break :seed bytes;
+};
+
+const frame_pool_corpus: []const []const u8 = &.{
+    &.{},
+    // Call, write, call, write, return, return.
+    &.{ 0, 0, 0, 3, 1, 2, 0, 0, 0, 3, 5, 6, 2, 0, 0, 2, 0, 0 },
+    // A buffer reused after stale writes must read as zero.
+    &.{ 0, 0, 0, 6, 0, 40, 2, 0, 0, 0, 0, 0, 3, 0, 0, 6, 0, 3 },
+    // Twelve frames, each writing a word, unwound in call order past the retain count.
+    &frame_pool_deep_seed,
+    // A large outer memory kept through a trim, then shrunk after a small transaction.
+    &.{ 0, 0, 0, 6, 0, 250, 2, 0, 0, 7, 0, 0, 0, 0, 0, 6, 0, 250, 2, 0, 0, 7, 0, 0, 0, 0, 0, 3, 1, 1, 2, 0, 0, 7, 0, 0, 0, 0, 0, 6, 0, 200 },
+    // A nested frame grows past the retain limit and its buffer is unmapped on return.
+    &.{ 0, 0, 0, 0, 0, 0, 6, 1, 60, 3, 0, 4, 2, 0, 0, 0, 0, 0, 6, 1, 2, 2, 0, 0, 2, 0, 0 },
+    // Out-of-order releases, a trim with live frames, and the memory limit.
+    &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 7, 6, 2, 90, 8, 0, 0, 7, 0, 0, 9, 1, 5, 3, 0, 3, 8, 1, 0, 2, 0, 0 },
+};
+
+test "fuzz frame memory pool against a byte-array model per frame" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzFrameMemoryPool), .{ .corpus = frame_pool_corpus });
+}
+
 test "fuzz memory stateful model checker and child checkpoints" {
     try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzMemoryModel), .{ .corpus = seed_corpus });
 }

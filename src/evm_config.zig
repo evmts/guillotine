@@ -101,6 +101,11 @@ pub const EvmConfig = struct {
     /// Memory configuration
     memory_initial_capacity: usize = 4096,
 
+    /// Most bytes one frame's memory may hold; at most `maxInt(u32)`.
+    /// The default costs 538_443_776 gas to fill, more than the default
+    /// `block_gas_limit`, so gas stops memory growth first, as Ethereum specifies.
+    /// `FrameConfig.memory_limit` states what a limit that gas can reach means;
+    /// `frame_config().memoryLimitBindsBeforeGas()` reports which case a config is in.
     memory_limit: u64 = 0xFFFFFF,
 
     /// Most call-arena capacity (in bytes) an EVM keeps from one call to the next.
@@ -221,7 +226,6 @@ test "EvmConfig - default initialization" {
     try testing.expectEqual(true, config.enable_fusion);
     try testing.expectEqual(false, config.disable_gas_checks);
     try testing.expectEqual(false, config.disable_balance_checks);
-    // TracerType is now part of EVM struct, not EvmConfig
 }
 
 test "EvmConfig - custom configuration" {
@@ -293,6 +297,27 @@ test "EvmConfig - call depth limits" {
     try testing.expectEqual(@as(u11, 2047), max_depth.max_call_depth);
 }
 
+test "EvmConfig - frame_config carries the memory and gas limits that FrameConfig validates" {
+    const default = (EvmConfig{}).frame_config();
+    comptime default.validate();
+    try testing.expectEqual(@as(u64, 0xFFFFFF), default.memory_limit);
+    try testing.expectEqual(@as(u64, 30_000_000), default.block_gas_limit);
+    try testing.expectEqual(@as(u64, 538_443_776), default.memoryLimitGas());
+    try testing.expect(!default.memoryLimitBindsBeforeGas());
+    try testing.expect(FrameConfig.memoryLimitGasFits(default.GasType(), default.memory_limit));
+
+    const capped = (EvmConfig{ .block_gas_limit = 3_000_000_000 }).frame_config();
+    comptime capped.validate();
+    try testing.expect(capped.memoryLimitBindsBeforeGas());
+
+    const large = (EvmConfig{ .memory_limit = 128 * 1024 * 1024 }).frame_config();
+    comptime large.validate();
+    try testing.expectEqual(@as(u64, 128 * 1024 * 1024), large.memory_limit);
+    try testing.expect(!large.memoryLimitBindsBeforeGas());
+    try testing.expect(!FrameConfig.memoryLimitGasFits(i32, large.memory_limit));
+    try testing.expect(FrameConfig.memoryLimitGasIsRefused(i32, large.memory_limit));
+}
+
 test "EvmConfig - precompiles and fusion combinations" {
     const configs = [_]EvmConfig{
         EvmConfig{ .enable_precompiles = true, .enable_fusion = true },
@@ -315,18 +340,16 @@ test "EvmConfig - precompiles and fusion combinations" {
 }
 
 test "EvmConfig - tracer type handling" {
-    _ = EvmConfig{};
-    // TracerType is now part of EVM struct, not EvmConfig
+    const TracerConfig = @import("tracer/tracer.zig").TracerConfig;
+    // Tracing and the inspector are off unless a configuration turns them on.
+    const config = EvmConfig{};
+    try testing.expectEqual(false, config.tracer_config.enabled);
+    try testing.expectEqual(TracerConfig.disabled.enabled, config.tracer_config.enabled);
+    try testing.expect(config.InspectorType == void);
 
-    // Test with a dummy tracer type
-    const DummyTracer = struct {
-        pub fn trace(_: @This()) void {}
-    };
-
-    const with_tracer_config = EvmConfig{};
-    // TracerType is now part of EVM struct, not EvmConfig
-    _ = with_tracer_config;
-    _ = DummyTracer;
+    const traced = EvmConfig{ .tracer_config = TracerConfig.debug };
+    try testing.expectEqual(true, traced.tracer_config.enabled);
+    try testing.expectEqual(true, traced.tracer_config.enable_validation);
 }
 
 test "EvmConfig - complete custom configuration" {
@@ -356,7 +379,10 @@ test "EvmConfig - EIP overrides" {
         },
     };
 
-    // London normally doesn't have PUSH0 (EIP-3855)
+    // London does not have PUSH0 (EIP-3855) or transient storage (EIP-1153) on its own.
+    const london = EvmConfig{ .eips = Eips{ .hardfork = Hardfork.LONDON } };
+    try testing.expect(!london.eips.eip_3855_push0_enabled());
+    try testing.expect(!london.eips.eip_1153_transient_storage_enabled());
     try testing.expect(enable_future.eips.eip_3855_push0_enabled());
     try testing.expect(enable_future.eips.eip_1153_transient_storage_enabled());
 
@@ -379,132 +405,102 @@ test "EvmConfig - EIP overrides" {
     try testing.expect(disable_existing.eips.eip_1153_transient_storage_enabled());
 }
 
+/// Test-only handler with the frame's handler ABI. Each `code` gives a distinct
+/// function that exits with that code.
+fn TestOverrideHandler(comptime TestFrame: type, comptime code: handler_abi.ExitCode) type {
+    return struct {
+        fn handler(
+            frame: *TestFrame,
+            cursor: [*]const TestFrame.Dispatch.Item,
+            sp: [*]TestFrame.WordType,
+            gas: TestFrame.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            _ = frame;
+            _ = cursor;
+            _ = sp;
+            _ = gas;
+            _ = t0;
+            _ = t1;
+            _ = t2;
+            _ = t3;
+            return code;
+        }
+    };
+}
+
+const handler_abi = @import("preprocessor/handler_abi.zig");
+
 test "EvmConfig - custom opcode handlers" {
     const frame_handlers = @import("frame/frame_handlers.zig");
-    const opcode_data = @import("opcodes/opcode_data.zig");
-    const Opcode = opcode_data.Opcode;
+    const Opcode = @import("opcodes/opcode_data.zig").Opcode;
+    const TestFrame = @import("evm.zig").Evm(.{}).Frame;
 
-    // Create a test frame type
-    const TestFrame = struct {
-        pub const OpcodeHandler = *const fn (*@This(), cursor: [*]const Dispatch.Item) Error!noreturn;
-        pub const Error = error{ TestError, OutOfGas };
-        pub const Dispatch = struct {
-            pub const Item = u8;
-        };
+    const custom_add = &TestOverrideHandler(TestFrame, .out_of_gas).handler;
+    const custom_invalid = &TestOverrideHandler(TestFrame, .stack_underflow).handler;
 
-        gas_remaining: u64,
-        custom_called: bool,
-        invalid_handler_called: bool,
-    };
-
-    // Create a custom handler for ADD opcode
-    const custom_add = struct {
-        fn handler(frame: *TestFrame, cursor: [*]const TestFrame.Dispatch.Item) TestFrame.Error!noreturn {
-            _ = cursor;
-            frame.custom_called = true;
-            return TestFrame.Error.TestError;
-        }
-    }.handler;
-
-    // Create a handler for an otherwise invalid opcode (0xFE)
-    const custom_invalid = struct {
-        fn handler(frame: *TestFrame, cursor: [*]const TestFrame.Dispatch.Item) TestFrame.Error!noreturn {
-            _ = cursor;
-            frame.invalid_handler_called = true;
-            return TestFrame.Error.TestError;
-        }
-    }.handler;
-
-    // Test with overrides
+    // ADD and the otherwise invalid byte 0xFE get custom handlers.
     const overrides = [_]frame_handlers.HandlerOverride(TestFrame){
-        .{ .opcode = @backingInt(Opcode.ADD), .handler = &custom_add },
-        .{ .opcode = 0xFE, .handler = &custom_invalid }, // Invalid opcode
+        .{ .opcode = @backingInt(Opcode.ADD), .handler = custom_add },
+        .{ .opcode = 0xFE, .handler = custom_invalid },
     };
+    const handlers = comptime frame_handlers.getOpcodeHandlers(TestFrame, &overrides);
 
-    const handlers = frame_handlers.getOpcodeHandlers(TestFrame, &overrides);
+    try testing.expect(handlers[@backingInt(Opcode.ADD)] == custom_add);
+    try testing.expect(handlers[0xFE] == custom_invalid);
+    try testing.expect(TestFrame.opcode_handlers[@backingInt(Opcode.ADD)] != custom_add);
 
-    // Verify ADD was overridden
-    try testing.expectEqual(@as(TestFrame.OpcodeHandler, &custom_add), handlers[@backingInt(Opcode.ADD)]);
-
-    // Verify invalid opcode 0xFE now has our custom handler
-    try testing.expectEqual(@as(TestFrame.OpcodeHandler, &custom_invalid), handlers[0xFE]);
-
-    // Verify other opcodes are not affected (SUB should still have its default)
-    try testing.expect(handlers[@backingInt(Opcode.SUB)] != &custom_add);
-    try testing.expect(handlers[@backingInt(Opcode.SUB)] != &custom_invalid);
+    // Every other opcode keeps its default handler.
+    for (handlers, TestFrame.opcode_handlers, 0..) |handler, default, byte| {
+        if (byte == @backingInt(Opcode.ADD) or byte == 0xFE) continue;
+        try testing.expect(handler == default);
+    }
 }
 
 test "EvmConfig - empty opcode overrides" {
     const frame_handlers = @import("frame/frame_handlers.zig");
+    const Opcode = @import("opcodes/opcode_data.zig").Opcode;
+    const TestFrame = @import("evm.zig").Evm(.{}).Frame;
 
-    const TestFrame = struct {
-        pub const OpcodeHandler = *const fn (*@This(), cursor: [*]const Dispatch.Item) Error!noreturn;
-        pub const Error = error{OutOfGas};
-        pub const Dispatch = struct {
-            pub const Item = u8;
-        };
-        gas_remaining: u64,
-    };
+    const handlers = comptime frame_handlers.getOpcodeHandlers(TestFrame, &.{});
 
-    // Test with empty overrides
-    const handlers_empty_override = frame_handlers.getOpcodeHandlers(TestFrame, &.{});
-
-    // All should be valid handlers (non-null)
-    for (0..256) |i| {
-        try testing.expect(handlers_empty_override[i] != undefined);
+    // No overrides gives exactly the frame's handler table.
+    for (handlers, TestFrame.opcode_handlers) |handler, default| {
+        try testing.expect(handler == default);
     }
+    // Undefined bytes go to the invalid handler; defined opcodes do not.
+    const invalid = frame_handlers.invalidHandler(TestFrame);
+    try testing.expect(handlers[0x0C] == invalid);
+    try testing.expect(handlers[0xEF] == invalid);
+    try testing.expect(handlers[@backingInt(Opcode.ADD)] != invalid);
+    try testing.expect(handlers[@backingInt(Opcode.STOP)] != invalid);
 }
 
 test "EvmConfig - multiple opcode overrides" {
     const frame_handlers = @import("frame/frame_handlers.zig");
-    const opcode_data = @import("opcodes/opcode_data.zig");
-    const Opcode = opcode_data.Opcode;
+    const Opcode = @import("opcodes/opcode_data.zig").Opcode;
+    const TestFrame = @import("evm.zig").Evm(.{}).Frame;
 
-    const TestFrame = struct {
-        pub const OpcodeHandler = *const fn (*@This(), cursor: [*]const Dispatch.Item) Error!noreturn;
-        pub const Error = error{ TestError, OutOfGas };
-        pub const Dispatch = struct {
-            pub const Item = u8;
-        };
-        last_opcode: u8,
-    };
-
-    // Create different handlers for different opcodes
-    const handler1 = struct {
-        fn h(frame: *TestFrame, cursor: [*]const TestFrame.Dispatch.Item) TestFrame.Error!noreturn {
-            _ = cursor;
-            frame.last_opcode = 1;
-            return TestFrame.Error.TestError;
-        }
-    }.h;
-
-    const handler2 = struct {
-        fn h(frame: *TestFrame, cursor: [*]const TestFrame.Dispatch.Item) TestFrame.Error!noreturn {
-            _ = cursor;
-            frame.last_opcode = 2;
-            return TestFrame.Error.TestError;
-        }
-    }.h;
-
-    const handler3 = struct {
-        fn h(frame: *TestFrame, cursor: [*]const TestFrame.Dispatch.Item) TestFrame.Error!noreturn {
-            _ = cursor;
-            frame.last_opcode = 3;
-            return TestFrame.Error.TestError;
-        }
-    }.h;
+    const handler1 = &TestOverrideHandler(TestFrame, .out_of_gas).handler;
+    const handler2 = &TestOverrideHandler(TestFrame, .stack_underflow).handler;
+    const handler3 = &TestOverrideHandler(TestFrame, .stack_overflow).handler;
+    try testing.expect(handler1 != handler2);
+    try testing.expect(handler2 != handler3);
 
     const overrides = [_]frame_handlers.HandlerOverride(TestFrame){
-        .{ .opcode = @backingInt(Opcode.ADD), .handler = &handler1 },
-        .{ .opcode = @backingInt(Opcode.MUL), .handler = &handler2 },
-        .{ .opcode = 0xFC, .handler = &handler3 }, // Invalid opcode
+        .{ .opcode = @backingInt(Opcode.ADD), .handler = handler1 },
+        .{ .opcode = @backingInt(Opcode.MUL), .handler = handler2 },
+        .{ .opcode = 0xFC, .handler = handler3 }, // Undefined byte
     };
+    const handlers = comptime frame_handlers.getOpcodeHandlers(TestFrame, &overrides);
 
-    const handlers = frame_handlers.getOpcodeHandlers(TestFrame, &overrides);
-
-    try testing.expectEqual(@as(TestFrame.OpcodeHandler, &handler1), handlers[@backingInt(Opcode.ADD)]);
-    try testing.expectEqual(@as(TestFrame.OpcodeHandler, &handler2), handlers[@backingInt(Opcode.MUL)]);
-    try testing.expectEqual(@as(TestFrame.OpcodeHandler, &handler3), handlers[0xFC]);
+    try testing.expect(handlers[@backingInt(Opcode.ADD)] == handler1);
+    try testing.expect(handlers[@backingInt(Opcode.MUL)] == handler2);
+    try testing.expect(handlers[0xFC] == handler3);
+    try testing.expect(handlers[@backingInt(Opcode.SUB)] == TestFrame.opcode_handlers[@backingInt(Opcode.SUB)]);
 }
 
 test "EvmConfig - gas and balance check disabling" {
@@ -543,45 +539,53 @@ test "EvmConfig - fusion disabling" {
     try testing.expectEqual(true, config_all_disabled.disable_gas_checks);
     try testing.expectEqual(true, config_all_disabled.disable_balance_checks);
     try testing.expectEqual(false, config_all_disabled.enable_fusion);
+
+    // The frame configuration carries the switches through.
+    try testing.expectEqual(false, config_default.frame_config().disable_fusion);
+    try testing.expectEqual(true, config_fusion_disabled.frame_config().disable_fusion);
+    try testing.expectEqual(true, config_all_disabled.frame_config().disable_gas_checks);
+    try testing.expectEqual(true, config_all_disabled.frame_config().disable_balance_checks);
 }
 
+/// Test-only precompile implementations for the precompile override test.
+const TestPrecompiles = struct {
+    fn ecrecover(allocator: std.mem.Allocator, input: []const u8, gas_limit: u64) anyerror!PrecompileOutput {
+        _ = allocator;
+        _ = input;
+        _ = gas_limit;
+        return PrecompileOutput{ .output = &.{}, .gas_used = 3000, .success = true };
+    }
+
+    fn custom(allocator: std.mem.Allocator, input: []const u8, gas_limit: u64) anyerror!PrecompileOutput {
+        _ = allocator;
+        _ = input;
+        _ = gas_limit;
+        return PrecompileOutput{ .output = &.{0x42}, .gas_used = 100, .success = true };
+    }
+};
+
 test "EvmConfig - precompile overrides" {
-    const config = EvmConfig{
+    const config = comptime EvmConfig{
         .precompile_overrides = &[_]PrecompileOverride{
-            .{
-                .address = Address.from_u256(1), // ECRECOVER
-                .execute = struct {
-                    fn exec(allocator: std.mem.Allocator, input: []const u8, gas_limit: u64) anyerror!PrecompileOutput {
-                        _ = allocator;
-                        _ = input;
-                        _ = gas_limit;
-                        return PrecompileOutput{
-                            .output = &.{},
-                            .gas_used = 3000,
-                            .success = true,
-                        };
-                    }
-                }.exec,
-            },
-            .{
-                .address = Address.from_u256(99), // Custom precompile
-                .execute = struct {
-                    fn exec(allocator: std.mem.Allocator, input: []const u8, gas_limit: u64) anyerror!PrecompileOutput {
-                        _ = allocator;
-                        _ = input;
-                        _ = gas_limit;
-                        return PrecompileOutput{
-                            .output = &.{0x42},
-                            .gas_used = 100,
-                            .success = true,
-                        };
-                    }
-                }.exec,
-            },
+            .{ .address = Address.fromU256(1), .execute = &TestPrecompiles.ecrecover }, // ECRECOVER
+            .{ .address = Address.fromU256(99), .execute = &TestPrecompiles.custom }, // Custom precompile
         },
     };
 
     try testing.expectEqual(@as(usize, 2), config.precompile_overrides.len);
-    try testing.expectEqual(Address.from_u256(1), config.precompile_overrides[0].address);
-    try testing.expectEqual(Address.from_u256(99), config.precompile_overrides[1].address);
+    try testing.expectEqual(Address.fromU256(1), config.precompile_overrides[0].address);
+    try testing.expectEqual(Address.fromU256(99), config.precompile_overrides[1].address);
+
+    // The address is the low 20 bytes of the number, big-endian.
+    const expected_99 = @as([19]u8, @splat(0)) ++ [_]u8{99};
+    try testing.expectEqualSlices(u8, &expected_99, &config.precompile_overrides[1].address.bytes);
+
+    const first = try config.precompile_overrides[0].execute(testing.allocator, &.{}, 10_000);
+    try testing.expectEqual(@as(u64, 3000), first.gas_used);
+    try testing.expect(first.success);
+    try testing.expectEqual(@as(usize, 0), first.output.len);
+
+    const second = try config.precompile_overrides[1].execute(testing.allocator, &.{}, 10_000);
+    try testing.expectEqual(@as(u64, 100), second.gas_used);
+    try testing.expectEqualSlices(u8, &.{0x42}, second.output);
 }

@@ -1,6 +1,6 @@
 const std = @import("std");
 const expect = std.testing.expect;
-const evm = @import("evm");
+const BytecodeDefault = @import("../bytecode/bytecode.zig").BytecodeDefault;
 
 test "SnailShellBenchmark bytecode validation" {
     const allocator = std.testing.allocator;
@@ -20,44 +20,23 @@ test "SnailShellBenchmark bytecode validation" {
     try expect(bytecode.len > 0);
 }
 
-test "SnailShellBenchmark EVM execution" {
-    std.testing.log_level = .warn;
+test "SnailShellBenchmark constructor prologue analyzes as code" {
     const allocator = std.testing.allocator;
-    var memory_db = evm.MemoryDatabase.init(allocator);
-    defer memory_db.deinit();
-    const db_interface = memory_db.to_database_interface();
-    var vm = try evm.Evm.init(
-        allocator,
-        db_interface,
-        null, // table
-        null, // chain_rules
-        null, // context
-        0, // depth
-        false, // read_only
-        null, // tracer
-    );
-    defer vm.deinit();
-    const simple_benchmark_bytecode = "608060405234801561001057600080fd5b50610100565b6101008061001f6000396000f3fe";
-    const bytecode_len = simple_benchmark_bytecode.len / 2;
-    const bytecode = try allocator.alloc(u8, bytecode_len);
-    defer allocator.free(bytecode);
+    const constructor_bytecode = "608060405234801561001057600080fd5b50610100565b6101008061001f6000396000f3fe";
+    var code: [constructor_bytecode.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&code, constructor_bytecode);
 
-    _ = try std.fmt.hexToBytes(bytecode, simple_benchmark_bytecode);
-    const contract_obj = evm.Contract.init(
-        evm.primitives.Address.ZERO, // caller
-        evm.primitives.Address.ZERO, // address
-        0, // value
-        10000000, // gas
-        bytecode, // code
-        @as([32]u8, @splat(0)), // code_hash
-        &.{}, // input
-        false, // is_static
-    );
-    var contract_obj_mut = contract_obj;
-    var frame = try evm.Frame.init(allocator, &contract_obj_mut);
-    defer frame.deinit(allocator);
-    const stack_size = frame.stack.size;
-    const memory_size = frame.memory.context_size();
-    try expect(stack_size == 0);
-    try expect(memory_size == 0);
+    var bytecode = try BytecodeDefault.init(allocator, &code);
+    defer bytecode.deinit();
+
+    try expect(bytecode.len() == code.len);
+    // Solidity's non-payable check jumps to the JUMPDEST at 0x10.
+    try expect(bytecode.isValidJumpDest(0x10));
+    // The fragment's `PUSH2 0x0100 JUMP` targets 0x100, which lies past its end; the
+    // byte after that JUMP is the next JUMPDEST.
+    try expect(!bytecode.isValidJumpDest(0x100));
+    try expect(bytecode.isValidJumpDest(0x16));
+    try expect(!bytecode.isValidJumpDest(0x15));
+    // The fragment ends in INVALID (0xfe), which is ordinary code that halts when run.
+    try expect(bytecode.get(@intCast(code.len - 1)).? == 0xfe);
 }

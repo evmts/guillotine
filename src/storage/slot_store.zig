@@ -26,20 +26,11 @@
 
 const std = @import("std");
 const slot_hash = @import("slot_hash.zig");
+const slot_key = @import("slot_key.zig");
 
-/// Key of one storage slot: the owning address and the slot number.
-pub const SlotKey = struct {
-    address: [20]u8,
-    key: u256,
-
-    pub fn eql(a: SlotKey, b: SlotKey) bool {
-        return a.key == b.key and std.mem.eql(u8, &a.address, &b.address);
-    }
-
-    pub fn hash(self: SlotKey) u64 {
-        return slot_hash.hash(self.address, self.key);
-    }
-};
+/// Key of one storage slot: the owning address and the slot number, packed
+/// into 52 bytes (`slot_key.zig`).
+pub const SlotKey = slot_key.SlotKey;
 
 /// Hash-map context for tables keyed by `SlotKey`. Uses the shared slot hash.
 pub const SlotKeyContext = struct {
@@ -174,10 +165,19 @@ pub const SlotStore = struct {
         if (self.slots.getPtrAdapted(key, prehashed)) |held| {
             const previous = held.*;
             held.* = value;
-            self.adjustNonZero(key.address, previous, value);
+            if ((previous == 0) != (value == 0)) {
+                @branchHint(.cold);
+                @call(.never_inline, adjustNonZero, .{ self, key.address, previous, value });
+            }
             return previous;
         }
 
+        return @call(.never_inline, putNewHashed, .{ self, key, hash, value });
+    }
+
+    fn putNewHashed(self: *SlotStore, key: SlotKey, hash: u64, value: u256) std.mem.Allocator.Error!?u256 {
+        @branchHint(.cold);
+        const prehashed = PrehashedSlot{ .value = hash };
         // A new key. Everything fallible runs before the first change. A failure
         // after the index entry is created leaves only an empty key list behind.
         self.dirty = true;
@@ -242,6 +242,10 @@ pub const SlotStore = struct {
 };
 
 const testing = std.testing;
+
+test {
+    _ = @import("slot_key.zig");
+}
 
 test "SlotStore put indexes keys per address" {
     var store = SlotStore.init(testing.allocator);

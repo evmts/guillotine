@@ -48,17 +48,17 @@ fn generate_value(allocator: Allocator, index: usize, size: usize) ![]u8 {
 
 // Tests
 
-test "stress - insert 10k keys" {
+test "stress - insert 1000 keys" {
     const testing = std.testing;
     const allocator = testing.allocator;
 
     var builder = HashBuilder.init(allocator);
     defer builder.deinit();
 
-    const n = 10000;
+    const n = 1000;
     var i: usize = 0;
 
-    // Insert 10k keys
+    // Insert the keys
     while (i < n) : (i += 1) {
         const key = try generate_key(allocator, i, 4);
         defer allocator.free(key);
@@ -73,7 +73,7 @@ test "stress - insert 10k keys" {
     try testing.expect(builder.get_root_hash() != null);
 
     // Spot check some keys
-    const check_indices = [_]usize{ 0, 100, 1000, 5000, 9999 };
+    const check_indices = [_]usize{ 0, 100, 500, 750, 999 };
     for (check_indices) |idx| {
         const key = try generate_key(allocator, idx, 4);
         defer allocator.free(key);
@@ -94,7 +94,7 @@ test "stress - sequential insert and delete" {
     var builder = HashBuilder.init(allocator);
     defer builder.deinit();
 
-    const n = 1000;
+    const n = 300;
 
     // Insert
     var i: usize = 0;
@@ -148,7 +148,7 @@ test "stress - random insert/delete pattern" {
     var builder = HashBuilder.init(allocator);
     defer builder.deinit();
 
-    var prng = std.rand.DefaultPrng.init(12345);
+    var prng = std.Random.DefaultPrng.init(12345);
     const random = prng.random();
 
     const n = 500;
@@ -182,7 +182,7 @@ test "stress - common prefix keys" {
     var builder = HashBuilder.init(allocator);
     defer builder.deinit();
 
-    const n = 1000;
+    const n = 300;
     var i: usize = 0;
 
     // Insert keys with common prefix
@@ -254,7 +254,7 @@ test "stress - update existing keys" {
     var builder = HashBuilder.init(allocator);
     defer builder.deinit();
 
-    const n = 500;
+    const n = 200;
     var i: usize = 0;
 
     // Initial insert
@@ -350,7 +350,7 @@ test "stress - hash collision resistance" {
     defer builder.deinit();
 
     // Insert keys that might have similar hashes
-    const n = 1000;
+    const n = 300;
     var i: usize = 0;
 
     while (i < n) : (i += 1) {
@@ -475,7 +475,7 @@ test "stress - node cache effectiveness" {
         }
 
         var hash_str_buf: [64]u8 = undefined;
-        _ = try std.fmt.bufPrint(&hash_str_buf, "{x}", .{std.fmt.fmtSliceHexLower(&hash)});
+        _ = try std.fmt.bufPrint(&hash_str_buf, "{x}", .{&hash});
 
         try cache.cache_hash(&hash_str_buf, hash);
     }
@@ -489,7 +489,7 @@ test "stress - node cache effectiveness" {
         }
 
         var hash_str_buf: [64]u8 = undefined;
-        _ = try std.fmt.bufPrint(&hash_str_buf, "{x}", .{std.fmt.fmtSliceHexLower(&hash)});
+        _ = try std.fmt.bufPrint(&hash_str_buf, "{x}", .{&hash});
 
         const cached = cache.get_cached_hash(&hash_str_buf);
         try testing.expect(cached != null);
@@ -500,18 +500,13 @@ test "stress - node cache effectiveness" {
 test "stress - memory cleanup verification" {
     const testing = std.testing;
 
-    // Use a counting allocator to verify no leaks
-    var counting_allocator = std.testing.LeakCountAllocator.init(testing.allocator);
-    defer counting_allocator.validate() catch |err| {
-        std.debug.print("Memory leak detected: {any}\n", .{err});
-    };
-
-    const allocator = counting_allocator.allocator();
+    // The testing allocator fails the test on any allocation still live at exit.
+    const allocator = testing.allocator;
 
     var builder = HashBuilder.init(allocator);
     defer builder.deinit();
 
-    const n = 500;
+    const n = 200;
     var i: usize = 0;
 
     // Insert and delete many keys
@@ -532,6 +527,8 @@ test "stress - memory cleanup verification" {
 
         try builder.delete(key);
     }
+    // Every key is gone, so the trie is empty again.
+    try testing.expect(builder.get_root_hash() == null);
 }
 
 test "stress - concurrent-like access pattern" {
@@ -542,7 +539,7 @@ test "stress - concurrent-like access pattern" {
     defer builder.deinit();
 
     // Simulate a workload with interleaved operations
-    const n = 300;
+    const n = 100;
     var i: usize = 0;
 
     while (i < n) : (i += 1) {

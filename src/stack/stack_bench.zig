@@ -391,7 +391,11 @@ fn bench_evm_push_pop(allocator: std.mem.Allocator) void {
         @panic("EVM push/pop benchmark failed");
     };
 
-    var account = db.get_account(CONTRACT_ADDRESS) catch null orelse evm_mod.Account{
+    const existing_account = db.get_account(CONTRACT_ADDRESS) catch |err| {
+        log.err("EVM stack benchmark failed to read the contract account: {}", .{err});
+        @panic("EVM stack benchmark failed");
+    };
+    var account = existing_account orelse evm_mod.Account{
         .balance = 0,
         .nonce = 0,
         .code_hash = HashUtils.EMPTY_KECCAK256,
@@ -468,7 +472,11 @@ fn bench_evm_large_stack(allocator: std.mem.Allocator) void {
         @panic("EVM large stack benchmark failed");
     };
 
-    var account = db.get_account(CONTRACT_ADDRESS) catch null orelse evm_mod.Account{
+    const existing_account = db.get_account(CONTRACT_ADDRESS) catch |err| {
+        log.err("EVM stack benchmark failed to read the contract account: {}", .{err});
+        @panic("EVM stack benchmark failed");
+    };
+    var account = existing_account orelse evm_mod.Account{
         .balance = 0,
         .nonce = 0,
         .code_hash = HashUtils.EMPTY_KECCAK256,

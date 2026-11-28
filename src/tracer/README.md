@@ -4,7 +4,7 @@ Execution tracing, JSON-RPC step capture, ring-buffer failure diagnostics, and l
 
 ## Modules
 
-- **`tracer.zig`** — Core `Tracer` recording execution steps, gas, schedule progress, ring-buffer opcode history, and `Tracer.assert()` checks.
+- **`tracer.zig`** — Core `Tracer` recording execution steps, gas, schedule progress, ring-buffer opcode history, and `Tracer.assert()` checks. `assert` is compiled in when `assertions_enabled` (Debug, ReleaseSafe, test binaries, or `-Denable-tracing`); in any other release build it is an empty inline function, so an assertion costs a handler no branch and no load.
 - **`minimal_evm.zig`** / **`minimal_frame.zig`** / **`minimal_host.zig`** — Sequential bytecode reference interpreter used as the differential oracle for dispatch and opcode-fusion verification.
 - **`minimal_evm_sync.zig`** — Maps each dispatch handler (including multi-opcode synthetic fusions) to the exact sequence of `MinimalEvm` steps on `beforeInstruction()`.
 - **`pc_tracker.zig`** — Translates dispatch schedule cursors back to canonical EVM bytecode program counters.

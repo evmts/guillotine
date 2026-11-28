@@ -146,44 +146,95 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         pub const MemorySyntheticHandlers = @import("../instructions/handlers_memory_synthetic.zig").Handlers(Self);
         pub const JumpSyntheticHandlers = @import("../instructions/handlers_jump_synthetic.zig").Handlers(Self);
 
-        // CACHE LINE 1 (pinned at comptime below)
-        stack: Stack, // 16B on 64-bit
-        gas_remaining: GasType, // 8B
-        evm_ptr: *anyopaque, // 8B
-        database: *anyopaque, // 8B - Direct database pointer for hot path (storage ops)
-        memory: Memory, // 32B on 64-bit: the bytes' address and size, then the buffer
-        contract_address: Address, // 20B
-        caller: Address, // 20B
+        // Fields are declared in the order of the base layout that every benchmark is
+        // measured on. Zig lays out an auto struct by decreasing alignment and keeps the
+        // declaration order among equal alignments, so on a 64-bit target with a u256
+        // word, `value` comes first and `contract_address` and `caller` come last.
+        // `hot_prefix_checked` pins the part of that layout that handlers depend on.
 
-        // These fields are rarely accessed (specific opcodes only)
-        // Note: database moved to EVM struct - access via evm_ptr for better cache locality
-        value: WordType, // 32B - Only for CALLVALUE opcode (per-call, cannot cache)
-        calldata_slice: []const u8, // 16B - Only for CALLDATALOAD/COPY (per-call, cannot cache)
-        // Cold-path slice for CODESIZE/CODECOPY; kept off cache line 1.
-        code: []const u8 = &[_]u8{}, // 16B - Only for CODESIZE/CODECOPY
-        // Cold-path jump table pointer for dynamic JUMP/JUMPI targets.
-        jump_table: *const Dispatch.JumpTable, // 8B - Jump table for JUMP/JUMPI
-        dispatch: Dispatch, // 16B
+        /// The word stack. Handlers keep the live stack pointer in a register and
+        /// read the buffer's bounds from here.
+        stack: Stack,
+        /// Gas left. Stale while handlers run: they keep the counter in a register
+        /// and write it back before they call out or exit.
+        gas_remaining: GasType,
+        /// The owning EVM; see `getEvm`.
+        evm_ptr: *anyopaque,
+        /// The EVM's database, for storage opcodes; see `getDatabase`.
+        database: *anyopaque,
+        /// Call memory. Its first two words are the address and the size of the
+        /// memory's bytes (`Memory.Flat`): MLOAD, MSTORE and MSTORE8 in bounds read
+        /// nothing else.
+        memory: Memory,
+        /// The account whose storage and balance this frame works on.
+        contract_address: Address,
+        caller: Address,
+        /// Only CALLVALUE reads it.
+        value: WordType,
+        /// For CALLDATALOAD, CALLDATASIZE and CALLDATACOPY.
+        calldata_slice: []const u8,
+        /// Raw bytecode, for CODESIZE and CODECOPY.
+        code: []const u8 = &[_]u8{},
+        /// The code's JUMPDEST table, for dynamic JUMP and JUMPI.
+        jump_table: *const Dispatch.JumpTable,
+        /// Where the frame entered the schedule.
+        dispatch: Dispatch,
         // When enabled (by default only in Debug and Safe mode) we track how many instructions we executed and limit it
         instruction_counter: config.createLoopSafetyCounter(),
         // Output data for RETURN and REVERT operations
         output_data: []const u8 = &[_]u8{},
 
-        comptime {
-            if (@sizeOf(usize) == 8) {
-                if (@sizeOf(Stack) != 16) {
-                    @compileError(std.fmt.comptimePrint(
-                        "Frame hot Stack must be 16 bytes on 64-bit, found {d}",
-                        .{@sizeOf(Stack)},
-                    ));
-                }
-                if (@sizeOf(Memory) != 32) {
-                    @compileError(std.fmt.comptimePrint(
-                        "Frame hot Memory must be 32 bytes on 64-bit, found {d}",
-                        .{@sizeOf(Memory)},
-                    ));
-                }
+        /// The fields most handlers read, in declaration order, and the bytes from
+        /// the frame's start that all of them must end within (two cache lines).
+        pub const hot_fields = [_][]const u8{ "stack", "gas_remaining", "evm_ptr", "database", "memory" };
+        pub const hot_prefix_bytes = 2 * 64;
+
+        /// Pins the layout of the hot fields. Every bound is derived from the sizes
+        /// and alignments of this configuration's field types, so the checks hold
+        /// whatever the word type, gas type, stack size, pointer width or tracer
+        /// configuration is:
+        ///
+        /// - every hot field ends within `hot_prefix_bytes` of the frame's start;
+        /// - the address and size of the memory's bytes are the first two words of
+        ///   `memory`, and `stack` is two pointers;
+        /// - where pointers are 8 bytes, the hot fields are contiguous and in
+        ///   declaration order (each starts where the previous one ends, rounded up
+        ///   to its alignment).
+        ///
+        /// A 32-bit target may lay a 64-bit gas counter out before the pointers, so
+        /// only the first two checks apply there.
+        pub const hot_prefix_checked = checked: {
+            for (hot_fields) |name| {
+                const end = @offsetOf(Self, name) + @sizeOf(@FieldType(Self, name));
+                if (end > hot_prefix_bytes) @compileError(std.fmt.comptimePrint(
+                    "Frame hot field '{s}' ends at byte {d}, past the hot prefix of {d}",
+                    .{ name, end, hot_prefix_bytes },
+                ));
             }
+            const Flat = @FieldType(Memory, "flat");
+            if (!Memory.is_flat or @offsetOf(Memory, "flat") != 0 or @sizeOf(Flat) != 2 * @sizeOf(usize))
+                @compileError("Frame memory must start with the address and size of its bytes");
+            if (@sizeOf(Stack) != 2 * @sizeOf(usize)) @compileError("Frame stack must be two pointers");
+            if (@offsetOf(Self, "contract_address") + @sizeOf(@FieldType(Self, "contract_address")) > 4 * 64)
+                @compileError("Frame.contract_address should stay within the first four cache lines");
+            if (@offsetOf(Self, "jump_table") + @sizeOf(@FieldType(Self, "jump_table")) > 5 * 64)
+                @compileError("Frame.jump_table should stay within the first five cache lines");
+            if (@sizeOf(usize) != 8) break :checked true;
+
+            var expected: usize = @offsetOf(Self, hot_fields[0]);
+            for (hot_fields) |name| {
+                expected = std.mem.alignForward(usize, expected, @alignOf(@FieldType(Self, name)));
+                if (@offsetOf(Self, name) != expected) @compileError(std.fmt.comptimePrint(
+                    "Frame hot field '{s}' is at offset {d}, expected {d}",
+                    .{ name, @offsetOf(Self, name), expected },
+                ));
+                expected += @sizeOf(@FieldType(Self, name));
+            }
+            break :checked true;
+        };
+
+        comptime {
+            if (!hot_prefix_checked) @compileError("Frame hot prefix layout is not checked");
         }
 
         /// Initialize a new frame for EVM bytecode execution.
@@ -207,12 +258,45 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         ///   AllocationError: Failed to allocate stack or memory
         ///   InvalidAmount: Gas value out of range
         pub fn init(allocator: std.mem.Allocator, gas_remaining: GasType, caller: Address, value: WordType, calldata_input: []const u8, evm_ptr: *anyopaque) Error!Self {
-            // Resolve the database pointer immediately from the provided EVM pointer
-            const evm = @as(*EvmType, @ptrCast(@alignCast(evm_ptr)));
             var stack = Stack.init(allocator, null) catch return Error.AllocationError;
             errdefer stack.deinit(allocator);
+            return initWithStack(stack, allocator, gas_remaining, caller, value, calldata_input, evm_ptr);
+        }
+
+        /// The words of one frame stack, sentinel included.
+        pub const StackBuffer = *align(64) [Stack.buffer_len]WordType;
+
+        /// `init` on a stack buffer the caller owns (the EVM's stack pool) and keeps
+        /// alive until `deinitBorrowed` has returned. `allocator` backs the frame's
+        /// memory when it does not come from the EVM's memory pool. No allocator is
+        /// called for the stack.
+        pub fn initBorrowed(
+            stack_buffer: StackBuffer,
+            allocator: std.mem.Allocator,
+            gas_remaining: GasType,
+            caller: Address,
+            value: WordType,
+            calldata_input: []const u8,
+            evm_ptr: *anyopaque,
+        ) Error!Self {
+            const stack = Stack.initBorrowed(stack_buffer);
+            return initWithStack(stack, allocator, gas_remaining, caller, value, calldata_input, evm_ptr);
+        }
+
+        /// The frame of `init` and `initBorrowed`, on a stack that is already set up.
+        fn initWithStack(
+            stack: Stack,
+            allocator: std.mem.Allocator,
+            gas_remaining: GasType,
+            caller: Address,
+            value: WordType,
+            calldata_input: []const u8,
+            evm_ptr: *anyopaque,
+        ) Error!Self {
+            // Resolve the database pointer immediately from the provided EVM pointer
+            const evm = @as(*EvmType, @ptrCast(@alignCast(evm_ptr)));
             var memory = if (comptime pooled_memory)
-                Memory.init_borrowed(evm.frame_memory.acquire() catch return Error.AllocationError, 0) catch return Error.AllocationError
+                Memory.init_reserved(evm.frame_memory.acquire() catch return Error.AllocationError)
             else
                 Memory.init(allocator) catch return Error.AllocationError;
             errdefer releaseMemory(evm, &memory, allocator);
@@ -242,7 +326,12 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         /// (a copied frame, or a target without the pool) to `allocator`.
         fn releaseMemory(evm: *EvmType, memory: *Memory, allocator: std.mem.Allocator) void {
             if (comptime pooled_memory) {
-                if (evm.frame_memory.release(memory.buffer_ptr)) return;
+                // Only a pooled buffer is a reservation; a copied frame owns its own.
+                if (memory.reserved) {
+                    const released = evm.frame_memory.release(memory.buffer_ptr);
+                    (&evm.tracer).assert(released, "Frame memory is not a live buffer of the pool");
+                    return;
+                }
             }
             memory.deinit(allocator);
         }
@@ -253,6 +342,12 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             self.stack.deinit(allocator);
             releaseMemory(self.getEvm(), &self.memory, allocator);
             (&self.getEvm().tracer).debug("Frame.deinit: Cleanup complete", .{});
+        }
+
+        /// Clean up a frame made by `initBorrowed`: its memory goes back where it came
+        /// from and its stack buffer stays with the caller.
+        pub fn deinitBorrowed(self: *Self, allocator: std.mem.Allocator) void {
+            releaseMemory(self.getEvm(), &self.memory, allocator);
         }
 
         /// Execute bytecode using the preprocessed dispatch schedule.
@@ -296,8 +391,15 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             var start_index: usize = 0;
 
             // Every schedule ends with two STOP handlers, so running off the end of
-            // the code stops the frame. The check is constant time.
-            (&self.getEvm().tracer).assert(dispatch_schedule.endsWithStops(), "Frame.interpret: Bytecode stream does not end with 2 stop handlers");
+            // the code stops the frame. The builder guarantees it; builds with
+            // instruction hooks check it, and every other build compiles the check
+            // and the loads it needs away.
+            if (comptime handler_abi.hooksEnabled(Self)) {
+                (&evm.tracer).assert(
+                    dispatch_schedule.endsWithStops(),
+                    "Frame.interpret: Bytecode stream does not end with 2 stop handlers",
+                );
+            }
 
             // The full structural walk is O(schedule length) and reads item tags, so it
             // runs only in Debug and ReleaseSafe builds, never per frame in ReleaseFast.
@@ -597,6 +699,11 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
 }
 
 test "Frame type constructor instantiates default configuration" {
-    const DefaultFrame = Frame(.{});
+    const DefaultEvm = @import("../evm.zig").Evm(.{});
+    const DefaultFrame = Frame(.{ .DatabaseType = DefaultEvm.Db }, DefaultEvm);
     try std.testing.expect(@sizeOf(DefaultFrame) > 0);
+    try std.testing.expect(DefaultFrame.Evm == DefaultEvm);
+    try std.testing.expect(DefaultFrame.WordType == u256);
+    try std.testing.expectEqual(@as(usize, 1024), @as(usize, DefaultFrame.config.stack_size));
+    try std.testing.expectEqual(@as(u32, 24576), DefaultFrame.config.max_bytecode_size);
 }

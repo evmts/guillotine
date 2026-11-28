@@ -10,7 +10,7 @@
 
 This file defines synthetic opcodes that combine common EVM instruction patterns for performance optimization. These opcodes are not part of the EVM specification but are generated during bytecode analysis to reduce instruction count and improve cache utilization while maintaining exact EVM semantics.
 
-Synthetic opcodes use values in the 0xA5-0xCC range, which are undefined in the EVM specification, to avoid conflicts with standard opcodes.
+Synthetic opcodes use values in the 0xA5-0xEF range, which are undefined in the EVM specification, to avoid conflicts with standard opcodes.
 
 ---
 
@@ -25,7 +25,7 @@ Synthetic opcodes use values in the 0xA5-0xCC range, which are undefined in the 
 
 ### Code Structure
 - Well-organized by operation type (arithmetic, memory, bitwise, etc.)
-- Consistent naming convention (PUSH_OP_INLINE/POINTER, MULTI_OP_N)
+- Consistent naming convention (PUSH_OP_INLINE for an operand that fits 64 bits, PUSH_OP_LIMBS2..4 for a wider one)
 - Clean separation from standard opcodes
 - Excellent compile-time safety checks
 

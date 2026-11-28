@@ -31,7 +31,7 @@ The `dispatch_opcode_data.zig` file provides the critical mapping between opcode
 **What Should Be Tested**:
 1. GetOpDataReturnType returns correct types for each opcode category
 2. getOpData advances cursor correctly for metadata vs non-metadata opcodes
-3. Metadata types match expectations (push_inline vs push_pointer)
+3. Metadata types match expectations (`push_inline` limb count per opcode: 1 for PUSH1-8 and `*_INLINE`, 2-4 for PUSH9-32 and `*_LIMBS2..4`)
 4. Cursor arithmetic is correct (+1, +2, +3, +4)
 5. Edge cases: first/last opcodes, boundary between categories
 
@@ -51,7 +51,6 @@ test "GetOpDataReturnType - PUSH1 expects push_inline" {
         TestItem,
         TestPcMetadata,
         TestPushInlineMetadata,
-        TestPushPointerMetadata,
         TestJumpDestMetadata,
         TestJumpStaticMetadata,
     );
@@ -257,10 +256,10 @@ comptime {
 **Scenario**: Attacker crafts bytecode that causes dispatch schedule construction to place wrong metadata type
 
 **Example**:
-1. Schedule constructed with push_pointer at cursor[1]
-2. Opcode handler expects push_inline
-3. Reads pointer as u64 value
-4. Dereferences arbitrary u64 as pointer (crash or exploit)
+1. Schedule constructed with push_inline at cursor[1]
+2. Opcode handler expects jump_static
+3. Reads the u64 value as a dispatch pointer
+4. Jumps through an arbitrary u64 as pointer (crash or exploit)
 
 **Current Protection**:
 - Dispatch schedule construction should be deterministic
@@ -292,14 +291,14 @@ comptime {
 
 **Scenario**: Metadata contains pointer that's freed before use
 
-**Example** (PushPointerMetadata):
-1. Schedule contains push_pointer metadata
-2. Pointed u256 value is freed
-3. Handler dereferences freed memory
+**Example** (JumpStaticMetadata):
+1. Schedule contains jump_static metadata, the only metadata type that holds a pointer
+2. The pointer targets an item of the same schedule
+3. A handler would dereference freed memory only if it ran after the schedule was freed
 
-**Current Protection**: dispatch.zig manages lifetime (allocates during construction, frees during destruction)
+**Current Protection**: PUSH values and fused operands are inline `push_inline` limbs, so no metadata points at separately allocated memory. dispatch.zig frees the item list once, in `DispatchSchedule.deinit`
 
-**Risk Level**: MEDIUM - Requires lifetime bug
+**Risk Level**: LOW - Requires use of a schedule after `deinit`
 
 **Recommendation**: Document lifetime requirements in module comment
 

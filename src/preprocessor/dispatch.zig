@@ -51,7 +51,6 @@ pub fn Preprocessor(FrameType: type) type {
             opcode_handler: OpcodeHandler,
             jump_dest: Metadata.JumpDestMetadata,
             push_inline: Metadata.PushInlineMetadata,
-            push_pointer: Metadata.PushPointerMetadata,
             pc: Metadata.PcMetadata,
             jump_static: Metadata.JumpStaticMetadata,
             first_block_gas: Metadata.FirstBlockMetadata,
@@ -59,7 +58,6 @@ pub fn Preprocessor(FrameType: type) type {
             opcode_handler: OpcodeHandler,
             jump_dest: Metadata.JumpDestMetadata,
             push_inline: Metadata.PushInlineMetadata,
-            push_pointer: Metadata.PushPointerMetadata,
             pc: Metadata.PcMetadata,
             jump_static: Metadata.JumpStaticMetadata,
             first_block_gas: Metadata.FirstBlockMetadata,
@@ -77,6 +75,25 @@ pub fn Preprocessor(FrameType: type) type {
             return (size + 7) / 8;
         }
 
+        /// Number of 64-bit limbs needed to hold `value`: 1 for anything that fits 64
+        /// bits (zero included), up to 4. A fused PUSH + op stores its operand in this
+        /// many inline limbs, so leading zero bytes of the immediate cost nothing.
+        pub fn operandLimbCount(value: u256) u8 {
+            const bits: u16 = 256 - @as(u16, @clz(value));
+            return @intCast(@max(1, (bits + 63) / 64));
+        }
+
+        /// Append the low `limbs` 64-bit limbs of `value` as inline metadata, least
+        /// significant first.
+        fn appendLimbs(schedule_items: anytype, schedule_allocator: std.mem.Allocator, value: u256, limbs: u8) !void {
+            var limb: u8 = 0;
+            while (limb < limbs) : (limb += 1) {
+                const shift: u8 = @intCast(@as(u16, limb) * 64);
+                const limb_value: u64 = @truncate(value >> shift);
+                try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = limb_value } });
+            }
+        }
+
         /// Append a PUSH handler followed by its value as `pushLimbCount(size)` inline
         /// 64-bit limbs, least significant first. The handler rebuilds the word from the
         /// schedule itself, so no PUSH reads through a pointer.
@@ -89,14 +106,7 @@ pub fn Preprocessor(FrameType: type) type {
             const push_opcode = 0x60 + data.size - 1;
 
             try schedule_items.append(schedule_allocator, .{ .opcode_handler = opcode_handlers.*[push_opcode] });
-
-            const value: u256 = data.value;
-            const limbs = pushLimbCount(data.size);
-            var limb: u8 = 0;
-            while (limb < limbs) : (limb += 1) {
-                const shift: u8 = @intCast(@as(u16, limb) * 64);
-                try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = @truncate(value >> shift) } });
-            }
+            try appendLimbs(schedule_items, schedule_allocator, data.value, pushLimbCount(data.size));
         }
 
         cursor: [*]const Item,
@@ -104,7 +114,6 @@ pub fn Preprocessor(FrameType: type) type {
         pub const JumpDestMetadata = Metadata.JumpDestMetadata;
         pub const FirstBlockMetadata = Metadata.FirstBlockMetadata;
         pub const PushInlineMetadata = Metadata.PushInlineMetadata;
-        pub const PushPointerMetadata = Metadata.PushPointerMetadata;
         pub const PcMetadata = Metadata.PcMetadata;
         pub const JumpStaticMetadata = Metadata.JumpStaticMetadata;
 
@@ -337,9 +346,21 @@ pub fn Preprocessor(FrameType: type) type {
                     tracerAssert(frame, self.cursor[1] == .push_inline, "Invalid metadata for synthetic opcode: expected push_inline");
                     // PUSH_ADD_INLINE handles empty stack case internally
                 },
-                .PUSH_MUL_INLINE, .PUSH_DIV_INLINE, .PUSH_SUB_INLINE, .PUSH_AND_INLINE, .PUSH_OR_INLINE, .PUSH_XOR_INLINE => {
+                .PUSH_MUL_INLINE,
+                .PUSH_DIV_INLINE,
+                .PUSH_SUB_INLINE,
+                .PUSH_AND_INLINE,
+                .PUSH_OR_INLINE,
+                .PUSH_XOR_INLINE,
+                .PUSH_SHL_INLINE,
+                .PUSH_SHR_INLINE,
+                => {
                     tracerAssert(frame, self.cursor[1] == .push_inline, "Invalid metadata for synthetic opcode: expected push_inline");
                     tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for synthetic opcode: requires 1 item");
+                },
+                // PUSH (2^160 - 1) + AND: no metadata, masks the top item in place.
+                .AND_MASK160 => {
+                    tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for AND_MASK160: requires 1 item");
                 },
 
                 // Synthetic memory load with inline metadata (no stack requirement)
@@ -354,43 +375,52 @@ pub fn Preprocessor(FrameType: type) type {
                     tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for synthetic store opcode: requires 1 item");
                 },
 
-                // Synthetic arithmetic opcodes with pointer metadata
-                // PUSH_ADD_POINTER can work with empty stack (just pushes), others require 1 item
-                .PUSH_ADD_POINTER => {
-                    tracerAssert(frame, self.cursor[1] == .push_pointer, "Invalid metadata for synthetic opcode: expected push_pointer");
-                    // PUSH_ADD_POINTER handles empty stack case internally
-                },
-                .PUSH_MUL_POINTER, .PUSH_DIV_POINTER, .PUSH_SUB_POINTER, .PUSH_AND_POINTER, .PUSH_OR_POINTER, .PUSH_XOR_POINTER => {
-                    tracerAssert(frame, self.cursor[1] == .push_pointer, "Invalid metadata for synthetic opcode: expected push_pointer");
-                    tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for synthetic opcode: requires 1 item");
-                },
+                // Terminal: raises OutOfBounds, reads no metadata or stack.
+                .PUSH_MEMORY_OUT_OF_BOUNDS => {},
 
-                // Synthetic memory load with pointer metadata (no stack requirement)
-                .PUSH_MLOAD_POINTER => {
-                    tracerAssert(frame, self.cursor[1] == .push_pointer, "Invalid metadata for PUSH_MLOAD_POINTER: expected push_pointer");
-                    // PUSH_MLOAD doesn't require anything on stack - it pushes offset then loads
-                },
-
-                // Synthetic memory store with pointer metadata (require 1 stack item for value)
-                .PUSH_MSTORE_POINTER, .PUSH_MSTORE8_POINTER => {
-                    tracerAssert(frame, self.cursor[1] == .push_pointer, "Invalid metadata for synthetic store opcode: expected push_pointer");
-                    tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for synthetic store opcode: requires 1 item");
+                // Wide PUSH + op fusions: 2, 3 or 4 inline operand limbs follow the handler.
+                .PUSH_ADD_LIMBS2,
+                .PUSH_ADD_LIMBS3,
+                .PUSH_ADD_LIMBS4,
+                .PUSH_MUL_LIMBS2,
+                .PUSH_MUL_LIMBS3,
+                .PUSH_MUL_LIMBS4,
+                .PUSH_DIV_LIMBS2,
+                .PUSH_DIV_LIMBS3,
+                .PUSH_DIV_LIMBS4,
+                .PUSH_SUB_LIMBS2,
+                .PUSH_SUB_LIMBS3,
+                .PUSH_SUB_LIMBS4,
+                .PUSH_AND_LIMBS2,
+                .PUSH_AND_LIMBS3,
+                .PUSH_AND_LIMBS4,
+                .PUSH_OR_LIMBS2,
+                .PUSH_OR_LIMBS3,
+                .PUSH_OR_LIMBS4,
+                .PUSH_XOR_LIMBS2,
+                .PUSH_XOR_LIMBS3,
+                .PUSH_XOR_LIMBS4,
+                .PUSH_ADD_DUP1_LIMBS2,
+                .PUSH_ADD_DUP1_LIMBS3,
+                .PUSH_ADD_DUP1_LIMBS4,
+                => {
+                    const limbs = comptime opcode.toSynthetic().wideLimbCount().?;
+                    inline for (1..@as(usize, limbs) + 1) |limb| {
+                        tracerAssert(frame, self.cursor[limb] == .push_inline, "Wide fusion: expected a .push_inline limb");
+                    }
+                    tracerAssert(frame, frame.stack.size() >= 1, "Wide fusion: stack underflow, requires 1 item");
                 },
 
                 // Three-opcode fusions
-                .ISZERO_JUMPI => {
-                    tracerAssert(frame, self.cursor[1] == .jump_static, "ISZERO_JUMPI: expected .jump_static metadata");
-                    tracerAssert(frame, self.cursor[2] == .jump_dest, "ISZERO_JUMPI: expected the target block's .jump_dest metadata");
-                    tracerAssert(frame, self.cursor[3] == .jump_dest, "ISZERO_JUMPI: expected the fall-through block's .jump_dest metadata");
-                    tracerAssert(frame, frame.stack.size() >= 1, "Dispatch validation failed"); // Requires value to check
+                .ISZERO_JUMPI, .EQ_JUMPI, .LT_JUMPI, .GT_JUMPI => {
+                    tracerAssert(frame, self.cursor[1] == .jump_static, "Fused JUMPI: expected .jump_static metadata");
+                    tracerAssert(frame, self.cursor[2] == .jump_dest, "Fused JUMPI: expected the target block's metadata");
+                    tracerAssert(frame, self.cursor[3] == .jump_dest, "Fused JUMPI: expected the fall-through block's metadata");
+                    const needed: usize = if (opcode == .ISZERO_JUMPI) 1 else 2;
+                    tracerAssert(frame, frame.stack.size() >= needed, "Fused JUMPI: stack underflow");
                 },
                 .PUSH_ADD_DUP1_INLINE => {
                     tracerAssert(frame, self.cursor[1] == .push_inline, "PUSH_ADD_DUP1_INLINE: expected .push_inline metadata");
-                    tracerAssert(frame, frame.stack.size() >= 1, "Dispatch validation failed"); // Requires 1 for ADD
-                    tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed"); // DUP1 needs space
-                },
-                .PUSH_ADD_DUP1_POINTER => {
-                    tracerAssert(frame, self.cursor[1] == .push_pointer, "PUSH_ADD_DUP1_POINTER: expected .push_pointer metadata");
                     tracerAssert(frame, frame.stack.size() >= 1, "Dispatch validation failed"); // Requires 1 for ADD
                     tracerAssert(frame, frame.stack.size() < @TypeOf(frame.stack).stack_capacity, "Dispatch validation failed"); // DUP1 needs space
                 },
@@ -479,7 +509,7 @@ pub fn Preprocessor(FrameType: type) type {
             /// A gas-observing instruction or a dynamic JUMPI: the next block is
             /// entered by falling through and gets a BLOCK_BEGIN.
             fallthrough,
-            /// A static JUMPI or ISZERO_JUMPI: the handler enters the fall-through
+            /// A static JUMPI or a fused compare/ISZERO + JUMPI: the handler enters the fall-through
             /// block itself, from metadata stored with the jump.
             folded,
         };
@@ -488,18 +518,18 @@ pub fn Preprocessor(FrameType: type) type {
         /// bytecode instruction decides, and the iterator already knows it, so the
         /// code is not scanned again (`blockBeginFollows` does that scan for
         /// consumers that have only PCs). No fused item holds a block-ending
-        /// instruction before its last one: every fusion is PUSH, ISZERO or ADD
-        /// followed by one final instruction.
+        /// instruction before its last one: every fusion is PUSH, ISZERO, EQ, LT, GT
+        /// or ADD followed by one final instruction.
         fn blockEndOf(comptime Iterator: type, op_data: anytype) BlockEnd {
             return switch (op_data) {
                 .regular => |data| if (Iterator.endsBlockWithFallthrough(data.opcode)) .fallthrough else .none,
                 .jumpi => .fallthrough,
-                .push_jumpi_fusion, .iszero_jumpi => .folded,
+                .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi => .folded,
                 else => .none,
             };
         }
 
-        const zero_block: Metadata.JumpDestMetadata = .{ .gas = 0, .min_stack = 0, .max_stack = 0 };
+        const zero_block: Metadata.JumpDestMetadata = .{};
 
         pub fn init(
             allocator: std.mem.Allocator,
@@ -511,12 +541,6 @@ pub fn Preprocessor(FrameType: type) type {
             log.debug("Dispatch.init: Starting bytecode analysis", .{});
 
             if (tracer) |t| t.onScheduleBuildStart(bytecode.len());
-
-            // Arena for the values of fused PUSH+op handlers whose operand is wider than
-            // 64 bits. Plain PUSH9-32 store their value inline and never touch it.
-            var push_values_arena = std.heap.ArenaAllocator.init(allocator);
-            errdefer push_values_arena.deinit();
-            const arena_allocator = push_values_arena.allocator();
 
             const ScheduleList = ArrayList(Self.Item, null);
             var schedule_items = ScheduleList.empty;
@@ -587,33 +611,41 @@ pub fn Preprocessor(FrameType: type) type {
                         });
 
                         try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.JUMPDEST)] });
-                        try schedule_items.append(allocator, .{ .jump_dest = .{
-                            .gas = data.gas_cost,
-                            .min_stack = data.min_stack,
-                            .max_stack = data.max_stack,
-                        } });
+                        try schedule_items.append(allocator, .{
+                            .jump_dest = .init(data.gas_cost, data.min_stack, data.max_stack),
+                        });
                     },
                     .push_add_fusion => |data| {
                         if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_add", 2);
-                        try Self.handleFusionOperation(&schedule_items, allocator, arena_allocator, data.value, .push_add);
+                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_add);
                     },
                     .push_mul_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, arena_allocator, data.value, .push_mul);
+                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_mul);
                     },
                     .push_sub_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, arena_allocator, data.value, .push_sub);
+                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_sub);
                     },
                     .push_div_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, arena_allocator, data.value, .push_div);
+                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_div);
                     },
                     .push_and_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, arena_allocator, data.value, .push_and);
+                        if (data.value == address_mask) {
+                            try Self.appendSynthetic(&schedule_items, allocator, .AND_MASK160);
+                        } else {
+                            try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_and);
+                        }
                     },
                     .push_or_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, arena_allocator, data.value, .push_or);
+                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_or);
                     },
                     .push_xor_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, arena_allocator, data.value, .push_xor);
+                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_xor);
+                    },
+                    .push_shl_fusion => |data| {
+                        try Self.handleShiftFusion(&schedule_items, allocator, data.value, .PUSH_SHL_INLINE);
+                    },
+                    .push_shr_fusion => |data| {
+                        try Self.handleShiftFusion(&schedule_items, allocator, data.value, .PUSH_SHR_INLINE);
                     },
                     .push_jump_fusion => |data| {
                         if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_jump", 2);
@@ -624,13 +656,13 @@ pub fn Preprocessor(FrameType: type) type {
                         try Self.handleStaticJumpFusion(&schedule_items, &unresolved_jumps, allocator, data.value, .JUMPI_TO_STATIC_LOCATION, tracer, @intCast(instr_pc));
                     },
                     .push_mload_fusion => |data| {
-                        try Self.handleMemoryFusion(&schedule_items, allocator, arena_allocator, data.value, .push_mload);
+                        try Self.handleMemoryFusion(&schedule_items, allocator, data.value, .push_mload);
                     },
                     .push_mstore_fusion => |data| {
-                        try Self.handleMemoryFusion(&schedule_items, allocator, arena_allocator, data.value, .push_mstore);
+                        try Self.handleMemoryFusion(&schedule_items, allocator, data.value, .push_mstore);
                     },
                     .push_mstore8_fusion => |data| {
-                        try Self.handleMemoryFusion(&schedule_items, allocator, arena_allocator, data.value, .push_mstore8);
+                        try Self.handleMemoryFusion(&schedule_items, allocator, data.value, .push_mstore8);
                     },
                     .stop => {
                         try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
@@ -643,9 +675,28 @@ pub fn Preprocessor(FrameType: type) type {
                         // like PUSH+JUMPI.
                         try Self.handleStaticJumpFusion(&schedule_items, &unresolved_jumps, allocator, ij.target, .ISZERO_JUMPI, tracer, @intCast(instr_pc));
                     },
+                    .compare_jumpi => |cj| {
+                        // Same build-time target resolution as ISZERO_JUMPI.
+                        if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "compare_jumpi", 3);
+                        const static_opcode: OpcodeSynthetic = switch (cj.compare) {
+                            0x10 => .LT_JUMPI,
+                            0x11 => .GT_JUMPI,
+                            0x14 => .EQ_JUMPI,
+                            else => return error.UnknownCompareFusion,
+                        };
+                        try Self.handleStaticJumpFusion(
+                            &schedule_items,
+                            &unresolved_jumps,
+                            allocator,
+                            cj.target,
+                            static_opcode,
+                            tracer,
+                            @intCast(instr_pc),
+                        );
+                    },
                     .push_add_dup1 => |pad| {
                         if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_add_dup1", 3);
-                        try Self.handleFusionOperation(&schedule_items, allocator, arena_allocator, pad.value, .push_add_dup1);
+                        try Self.handleFusionOperation(&schedule_items, allocator, pad.value, .push_add_dup1);
                     },
                 }
 
@@ -661,7 +712,7 @@ pub fn Preprocessor(FrameType: type) type {
                     iter.bytecode.get_unsafe(@intCast(next_pc)) != @backingInt(Opcode.JUMPDEST);
                 const block: Metadata.JumpDestMetadata = if (headless) info: {
                     const block_info = Iterator.calculateBlockInfo(iter.bytecode, @intCast(next_pc), 0);
-                    break :info .{ .gas = block_info.gas, .min_stack = block_info.min_stack, .max_stack = block_info.max_stack };
+                    break :info .init(block_info.gas, block_info.min_stack, block_info.max_stack);
                 } else zero_block;
                 switch (block_end) {
                     .none => {},
@@ -716,62 +767,70 @@ pub fn Preprocessor(FrameType: type) type {
                 .has_first_block = has_first_block,
                 .jump_table = jump_table,
                 .allocator = allocator,
-                .push_values_arena = push_values_arena,
             };
         }
 
+        /// The operand of `PUSH20 0xff..ff; AND`, the mask Solidity applies to addresses.
+        pub const address_mask: u256 = (1 << 160) - 1;
+
+        /// Append the handler of a synthetic opcode that carries no metadata.
+        fn appendSynthetic(
+            schedule_items: anytype,
+            schedule_allocator: std.mem.Allocator,
+            synthetic: OpcodeSynthetic,
+        ) !void {
+            const frame_handlers = @import("../frame/frame_handlers.zig");
+            const handler = frame_handlers.getSyntheticHandler(FrameType, synthetic);
+            try schedule_items.append(schedule_allocator, .{ .opcode_handler = handler });
+        }
+
+        /// Append a fused PUSH + op: its handler and the pushed operand as 1 to 4
+        /// inline 64-bit limbs, least significant first. The limb count selects the
+        /// handler, so every handler reads a fixed number of schedule items.
         fn handleFusionOperation(
             schedule_items: anytype,
             schedule_allocator: std.mem.Allocator,
-            arena_allocator: std.mem.Allocator,
             value: FrameType.WordType,
             fusion_type: ValueFusionType,
         ) !void {
-            const synthetic_opcode = getSyntheticOpcode(fusion_type, value <= std.math.maxInt(u64));
-            const frame_handlers = @import("../frame/frame_handlers.zig");
-            const synthetic_handler = frame_handlers.getSyntheticHandler(FrameType, synthetic_opcode);
-            try schedule_items.append(schedule_allocator, .{ .opcode_handler = synthetic_handler });
-
-            if (value <= std.math.maxInt(u64)) {
-                const inline_val: u64 = @intCast(value);
-                try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = inline_val } });
-            } else {
-                // Allocate u256 value from arena (single deallocation at schedule deinit)
-                const value_ptr = try arena_allocator.create(FrameType.WordType);
-                value_ptr.* = value;
-                try schedule_items.append(schedule_allocator, .{ .push_pointer = .{ .value_ptr = value_ptr } });
-            }
+            const limbs = operandLimbCount(value);
+            try appendSynthetic(schedule_items, schedule_allocator, getSyntheticOpcode(fusion_type, limbs));
+            try appendLimbs(schedule_items, schedule_allocator, value, limbs);
         }
 
+        /// Append a fused `PUSH shift; SHL` or `PUSH shift; SHR`. The bytecode iterator
+        /// only fuses PUSH0 and PUSH1, so the shift is below 256; anything else is a
+        /// schedule-building error, never a wrong shift.
+        fn handleShiftFusion(
+            schedule_items: anytype,
+            schedule_allocator: std.mem.Allocator,
+            shift: u256,
+            synthetic: OpcodeSynthetic,
+        ) !void {
+            if (shift > 255) return error.ShiftFusionOutOfRange;
+            try appendSynthetic(schedule_items, schedule_allocator, synthetic);
+            try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = @intCast(shift) } });
+        }
+
+        /// Append a fused PUSH + MLOAD/MSTORE/MSTORE8. An offset that fits 64 bits is
+        /// stored inline and bounds-checked by the handler at run time. A wider offset
+        /// can never address memory: the unfused MLOAD, MSTORE and MSTORE8 all halt
+        /// with OutOfBounds on it, so one handler without metadata does the same.
         fn handleMemoryFusion(
             schedule_items: anytype,
             schedule_allocator: std.mem.Allocator,
-            arena_allocator: std.mem.Allocator,
             value: FrameType.WordType,
-            fusion_type: ValueFusionType,
+            fusion_type: MemoryFusionType,
         ) !void {
-            // Always emit the fused handler (never silently drop consumed opcodes when
-            // `value` is near maxInt(usize); the runtime handler checks memory bounds
-            // and returns Error.OutOfBounds).
-            const synthetic_opcode = getSyntheticOpcode(fusion_type, value <= std.math.maxInt(u64));
-            const frame_handlers = @import("../frame/frame_handlers.zig");
-            const synthetic_handler = frame_handlers.getSyntheticHandler(FrameType, synthetic_opcode);
-
-            try schedule_items.append(schedule_allocator, .{ .opcode_handler = synthetic_handler });
-
-            if (value <= std.math.maxInt(u64)) {
-                const inline_val: u64 = @intCast(value);
-                try schedule_items.append(schedule_allocator, .{
-                    .push_inline = .{
-                        .value = inline_val,
-                    },
-                });
-            } else {
-                // Allocate u256 value from arena (single deallocation at schedule deinit)
-                const value_ptr = try arena_allocator.create(FrameType.WordType);
-                value_ptr.* = value;
-                try schedule_items.append(schedule_allocator, .{ .push_pointer = .{ .value_ptr = value_ptr } });
+            if (value > std.math.maxInt(u64)) {
+                return appendSynthetic(schedule_items, schedule_allocator, .PUSH_MEMORY_OUT_OF_BOUNDS);
             }
+            try appendSynthetic(schedule_items, schedule_allocator, switch (fusion_type) {
+                .push_mload => .PUSH_MLOAD_INLINE,
+                .push_mstore => .PUSH_MSTORE_INLINE,
+                .push_mstore8 => .PUSH_MSTORE8_INLINE,
+            });
+            try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = @intCast(value) } });
         }
 
         /// Append a static jump: its handler, the `jump_static` cursor and the target
@@ -783,7 +842,7 @@ pub fn Preprocessor(FrameType: type) type {
             unresolved_jumps: *ArrayList(UnresolvedJump, null),
             allocator: std.mem.Allocator,
             value: FrameType.WordType,
-            comptime static_opcode: OpcodeSynthetic,
+            static_opcode: OpcodeSynthetic,
             tracer: anytype,
             jump_pc: u32,
         ) !void {
@@ -854,25 +913,29 @@ pub fn Preprocessor(FrameType: type) type {
             push_or,
             push_xor,
             push_add_dup1,
-            push_mload,
-            push_mstore,
-            push_mstore8,
         };
 
-        fn getSyntheticOpcode(fusion_type: ValueFusionType, is_inline: bool) OpcodeSynthetic {
-            return switch (fusion_type) {
-                .push_add => if (is_inline) .PUSH_ADD_INLINE else .PUSH_ADD_POINTER,
-                .push_mul => if (is_inline) .PUSH_MUL_INLINE else .PUSH_MUL_POINTER,
-                .push_sub => if (is_inline) .PUSH_SUB_INLINE else .PUSH_SUB_POINTER,
-                .push_div => if (is_inline) .PUSH_DIV_INLINE else .PUSH_DIV_POINTER,
-                .push_and => if (is_inline) .PUSH_AND_INLINE else .PUSH_AND_POINTER,
-                .push_or => if (is_inline) .PUSH_OR_INLINE else .PUSH_OR_POINTER,
-                .push_xor => if (is_inline) .PUSH_XOR_INLINE else .PUSH_XOR_POINTER,
-                .push_add_dup1 => if (is_inline) .PUSH_ADD_DUP1_INLINE else .PUSH_ADD_DUP1_POINTER,
-                .push_mload => if (is_inline) .PUSH_MLOAD_INLINE else .PUSH_MLOAD_POINTER,
-                .push_mstore => if (is_inline) .PUSH_MSTORE_INLINE else .PUSH_MSTORE_POINTER,
-                .push_mstore8 => if (is_inline) .PUSH_MSTORE8_INLINE else .PUSH_MSTORE8_POINTER,
+        const MemoryFusionType = enum { push_mload, push_mstore, push_mstore8 };
+
+        /// The handler of a fused PUSH + op whose operand occupies `limbs` inline
+        /// limbs (`operandLimbCount`, 1 to 4).
+        fn getSyntheticOpcode(fusion_type: ValueFusionType, limbs: u8) OpcodeSynthetic {
+            const variants: [4]OpcodeSynthetic = switch (fusion_type) {
+                .push_add => .{ .PUSH_ADD_INLINE, .PUSH_ADD_LIMBS2, .PUSH_ADD_LIMBS3, .PUSH_ADD_LIMBS4 },
+                .push_mul => .{ .PUSH_MUL_INLINE, .PUSH_MUL_LIMBS2, .PUSH_MUL_LIMBS3, .PUSH_MUL_LIMBS4 },
+                .push_sub => .{ .PUSH_SUB_INLINE, .PUSH_SUB_LIMBS2, .PUSH_SUB_LIMBS3, .PUSH_SUB_LIMBS4 },
+                .push_div => .{ .PUSH_DIV_INLINE, .PUSH_DIV_LIMBS2, .PUSH_DIV_LIMBS3, .PUSH_DIV_LIMBS4 },
+                .push_and => .{ .PUSH_AND_INLINE, .PUSH_AND_LIMBS2, .PUSH_AND_LIMBS3, .PUSH_AND_LIMBS4 },
+                .push_or => .{ .PUSH_OR_INLINE, .PUSH_OR_LIMBS2, .PUSH_OR_LIMBS3, .PUSH_OR_LIMBS4 },
+                .push_xor => .{ .PUSH_XOR_INLINE, .PUSH_XOR_LIMBS2, .PUSH_XOR_LIMBS3, .PUSH_XOR_LIMBS4 },
+                .push_add_dup1 => .{
+                    .PUSH_ADD_DUP1_INLINE,
+                    .PUSH_ADD_DUP1_LIMBS2,
+                    .PUSH_ADD_DUP1_LIMBS3,
+                    .PUSH_ADD_DUP1_LIMBS4,
+                },
             };
+            return variants[std.math.clamp(limbs, 1, 4) - 1];
         }
 
         pub const DispatchSchedule = struct {
@@ -886,16 +949,12 @@ pub fn Preprocessor(FrameType: type) type {
             /// the JUMPDESTs the schedule keeps, and it points into `items`.
             jump_table: JumpTable,
             allocator: std.mem.Allocator,
-            /// Arena holding the operands of fused PUSH+op handlers that are wider than
-            /// 64 bits. Freed in one operation when the schedule is destroyed.
-            push_values_arena: std.heap.ArenaAllocator,
 
             pub fn init(allocator: std.mem.Allocator, bytecode: anytype, opcode_handlers: *const [256]OpcodeHandler, tracer: anytype) !DispatchSchedule {
                 return try Self.init(allocator, bytecode, opcode_handlers, tracer);
             }
 
             pub fn deinit(self: *DispatchSchedule) void {
-                self.push_values_arena.deinit();
                 self.jump_table.deinit(self.allocator);
                 self.allocator.free(self.items);
             }
@@ -944,7 +1003,7 @@ pub fn Preprocessor(FrameType: type) type {
                             // Skip the metadata that belongs to this handler: one item,
                             // or up to four inline limbs of a PUSH value.
                             switch (self.items[idx]) {
-                                .jump_dest, .push_pointer, .pc => idx += 1,
+                                .jump_dest, .pc => idx += 1,
                                 // A static jump: its target cursor, the target block's
                                 // metadata and, for the conditional forms, the
                                 // fall-through block's metadata.
@@ -966,7 +1025,7 @@ pub fn Preprocessor(FrameType: type) type {
                             }
                         },
                         // Metadata without a preceding handler.
-                        .jump_dest, .push_inline, .push_pointer, .pc, .jump_static => return false,
+                        .jump_dest, .push_inline, .pc, .jump_static => return false,
                         // Only valid as the first item.
                         .first_block_gas => return false,
                     }

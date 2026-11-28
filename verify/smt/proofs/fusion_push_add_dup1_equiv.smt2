@@ -8,13 +8,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_advanced_synthetic.zig:84 (push_add_dup1)
+;; --- src/instructions/handlers_advanced_synthetic.zig:138 (push_add_dup1)
 ;;   |         inline fn push_add_dup1(s: *N.StackView, push_value: WordType) void {
 ;;   |             const result = s.peek_unsafe() +% push_value;
 ;;   |             s.set_top_unsafe(result);
 ;;   |             s.push_unsafe(result);
 ;;   |         }
-;; --- src/instructions/handlers_advanced_synthetic.zig:48 (push_add_dup1_inline)
+;; --- src/instructions/handlers_advanced_synthetic.zig:51 (push_add_dup1_inline)
 ;;   |         pub fn push_add_dup1_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -30,21 +30,28 @@
 ;;   |             push_add_dup1(&s, cursor[1].push_inline.value);
 ;;   |             return N.next(self, .PUSH_ADD_DUP1_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/instructions/handlers_advanced_synthetic.zig:65 (push_add_dup1_pointer)
-;;   |         pub fn push_add_dup1_pointer(
-;;   |             self: *FrameType,
-;;   |             cursor: [*]const Dispatch.Item,
-;;   |             sp: [*]WordType,
-;;   |             gas: FrameType.GasType,
-;;   |             t0: u64,
-;;   |             t1: u64,
-;;   |             t2: u64,
-;;   |             t3: u64,
-;;   |         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-;;   |             var s = N.StackView.init(sp, t0, t1, t2, t3);
-;;   |             N.before(self, .PUSH_ADD_DUP1_POINTER, cursor, s, gas);
-;;   |             push_add_dup1(&s, cursor[1].push_pointer.value_ptr.*);
-;;   |             return N.next(self, .PUSH_ADD_DUP1_POINTER, cursor, s, gas);
+;; --- src/instructions/handlers_advanced_synthetic.zig:70 (pushAddDup1Wide)
+;;   |         pub fn pushAddDup1Wide(comptime synthetic: OpcodeSynthetic) FrameType.OpcodeHandler {
+;;   |             const limbs = comptime synthetic.wideLimbCount() orelse
+;;   |                 @compileError(@tagName(synthetic) ++ " is not a wide PUSH + op fusion");
+;;   |             const opcode = comptime Dispatch.UnifiedOpcode.fromSynthetic(synthetic);
+;;   |             return &struct {
+;;   |                 fn wideAddDup1Handler(
+;;   |                     self: *FrameType,
+;;   |                     cursor: [*]const Dispatch.Item,
+;;   |                     sp: [*]WordType,
+;;   |                     gas: FrameType.GasType,
+;;   |                     t0: u64,
+;;   |                     t1: u64,
+;;   |                     t2: u64,
+;;   |                     t3: u64,
+;;   |                 ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+;;   |                     var s = N.StackView.init(sp, t0, t1, t2, t3);
+;;   |                     N.before(self, opcode, cursor, s, gas);
+;;   |                     push_add_dup1(&s, N.inlineOperand(limbs, cursor));
+;;   |                     return N.next(self, opcode, cursor, s, gas);
+;;   |                 }
+;;   |             }.wideAddDup1Handler;
 ;;   |         }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
@@ -52,7 +59,7 @@
 (set-logic QF_BV)
 (define-sort Word () (_ BitVec 256))
 
-(declare-const v Word) ; PUSH immediate, any 256-bit value (inline and pointer forms)
+(declare-const v Word) ; PUSH immediate, any 256-bit value (inline and wide limb forms)
 (declare-const s0 Word)
 (declare-const s1 Word)
 (declare-const s2 Word)

@@ -10,7 +10,7 @@ The core Frame structure represents the EVM execution context. This is the most 
 - Well-structured with clear separation of concerns
 - Comprehensive error handling with specific error types
 - Good use of comptime for configuration
-- Cache-conscious struct layout with documented cache lines
+- Cache-conscious struct layout, verified at compile time (`Frame.hot_prefix_checked`)
 - Extensive inline documentation
 
 ### Concerns
@@ -359,24 +359,14 @@ Frame doesn't track call depth or prevent re-entrancy attacks. While this may be
 
 ## Performance Issues
 
-### 1. MEDIUM: Cache Line Optimization May Be Incorrect
+### 1. Resolved: hot field layout is checked at compile time
 
-**Priority: MEDIUM**
-
-```zig
-// CACHE LINE 1
-stack: Stack, // 16B
-gas_remaining: GasType, // 8B
-evm_ptr: *anyopaque, // 8B
-database: *anyopaque, // 8B - Direct database pointer for hot path (storage ops)
-memory: Memory, // 16B -
-contract_address: Address, // 20B
-caller: Address, // 20B
-```
-
-**Problem**: Comments claim "CACHE LINE 1" but total is 96 bytes (assuming 64-bit arch). A cache line is typically 64 bytes. Hot fields are split across multiple cache lines.
-
-**Recommendation**: Re-order fields to fit hot path fields in first 64 bytes.
+The stale cache-line comments are replaced by `Frame.hot_prefix_checked`, which
+verifies for every instantiated configuration that the hot fields (`stack`,
+`gas_remaining`, `evm_ptr`, `database`, `memory`) end within two cache lines and,
+on 64-bit targets, are contiguous in declaration order. A reordering that put
+`jump_table` and `contract_address` in the first two lines as well measured 2 to
+4% slower on the CALL benchmarks, so the field order is unchanged. See `README.md`.
 
 ---
 
@@ -396,7 +386,6 @@ caller: Address, // 20B
 2. Document memory ownership clearly
 3. Implement proper error context preservation
 4. Add call depth tracking
-5. Review and fix cache line layout
 
 ### Long-Term Enhancements
 

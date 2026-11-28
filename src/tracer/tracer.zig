@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const log = @import("../log.zig");
 const primitives = @import("voltaire");
 const pc_tracker_mod = @import("pc_tracker.zig");
@@ -25,6 +27,14 @@ const root = @import("root");
 /// file (src/evm_c_api.zig for libguillotine_ffi) declares `guillotine_embedded = true`.
 /// An embedded build never runs the MinimalEvm sidecar.
 pub const embedded_build = @hasDecl(root, "guillotine_embedded") and root.guillotine_embedded;
+
+/// True when `Tracer.assert` evaluates its condition. It does in Debug and
+/// ReleaseSafe builds, in every test binary, and in a release build made with
+/// `-Denable-tracing`. In any other ReleaseFast or ReleaseSmall build `assert` is
+/// an empty inline function: the call and the computation of its condition compile
+/// to nothing, in every handler, traced or not.
+pub const assertions_enabled = builtin.mode == .debug or builtin.mode == .safe or builtin.is_test or
+    (@hasDecl(build_options, "enable_tracing") and build_options.enable_tracing);
 
 /// What kind of tracer check failed. See `Tracer.FailureRecord`.
 pub const FailureKind = enum(u8) {
@@ -743,7 +753,8 @@ pub const Tracer = struct {
     }
 
     /// Stack (top first) after a non-final instruction of a fused handler. Fusions only
-    /// place PUSH, ISZERO and ADD before their last instruction (see `minimal_evm_sync.instructionsCovered`).
+    /// place PUSH, ISZERO, EQ, LT, GT and ADD before their last instruction (see
+    /// `minimal_evm_sync.instructionsCovered`).
     fn stackAfterFusedPrefix(self: *Tracer, op: u8, immediate: u256, before: []const u256) ![]u256 {
         switch (op) {
             0x5f...0x7f => {
@@ -758,10 +769,15 @@ pub const Tracer = struct {
                 after[0] = @intFromBool(before[0] == 0);
                 return after;
             },
-            0x01 => { // ADD
+            0x01, 0x10, 0x11, 0x14 => { // ADD, LT, GT, EQ: top (op) second
                 if (before.len < 2) return error.FusedStackUnderflow;
                 const after = try self.allocator.alloc(u256, before.len - 1);
-                after[0] = before[0] +% before[1];
+                after[0] = switch (op) {
+                    0x01 => before[0] +% before[1],
+                    0x10 => @intFromBool(before[0] < before[1]),
+                    0x11 => @intFromBool(before[0] > before[1]),
+                    else => @intFromBool(before[0] == before[1]),
+                };
                 @memcpy(after[1..], before[2..]);
                 return after;
             },
@@ -1171,7 +1187,12 @@ pub const Tracer = struct {
     /// safety happens before the code that asserts. A failed assertion is logged,
     /// counted in `failed_checks` and kept in `last_failure`; execution continues, so
     /// the EVM never crashes its host.
-    pub fn assert(self: *Tracer, condition: bool, comptime message: []const u8) void {
+    ///
+    /// Without `assertions_enabled` this is an empty inline function. The caller
+    /// still evaluates the condition expression, so write it free of side effects
+    /// (a comparison of loaded values): the optimizer then deletes it with the call.
+    pub inline fn assert(self: *Tracer, condition: bool, comptime message: []const u8) void {
+        if (comptime !assertions_enabled) return;
         if (!condition) {
             @branchHint(.cold);
             self.failKind(.assertion, "ASSERTION FAILED: {s}", .{message});

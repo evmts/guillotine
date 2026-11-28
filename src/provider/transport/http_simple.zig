@@ -2,6 +2,7 @@ const std = @import("std");
 const http = std.http;
 const Allocator = std.mem.Allocator;
 const RateLimiter = @import("../rate_limiter.zig").RateLimiter;
+const clock = @import("../clock.zig");
 // Define transport errors locally since we removed the errors.zig file
 const TransportError = error{
     NetworkError,
@@ -16,6 +17,9 @@ const TransportError = error{
 };
 const json_rpc = @import("json_rpc.zig");
 
+/// Largest response body a request accepts.
+const max_response_bytes = 10 * 1024 * 1024;
+
 pub const HttpTransport = struct {
     allocator: Allocator,
     client: http.Client,
@@ -29,8 +33,7 @@ pub const HttpTransport = struct {
     rate_limiter: ?RateLimiter,
 
     pub fn init(allocator: Allocator, url: []const u8) !HttpTransport {
-        var client = http.Client{ .allocator = allocator };
-        client.connection_pool.timeout_ns = 30 * std.time.ns_per_s;
+        const client = http.Client{ .allocator = allocator, .io = clock.io() };
 
         return HttpTransport{
             .allocator = allocator,
@@ -54,8 +57,7 @@ pub const HttpTransport = struct {
         max_retries: u8,
         retry_delay_ms: u32,
     ) !HttpTransport {
-        var client = http.Client{ .allocator = allocator };
-        client.connection_pool.timeout_ns = @as(u64, timeout_ms) * std.time.ns_per_ms;
+        const client = http.Client{ .allocator = allocator, .io = clock.io() };
 
         return HttpTransport{
             .allocator = allocator,
@@ -81,8 +83,7 @@ pub const HttpTransport = struct {
         rate_limit_per_second: u32,
         burst_size: u32,
     ) !HttpTransport {
-        var client = http.Client{ .allocator = allocator };
-        client.connection_pool.timeout_ns = @as(u64, timeout_ms) * std.time.ns_per_ms;
+        const client = http.Client{ .allocator = allocator, .io = clock.io() };
 
         const limiter = try RateLimiter.init(.{
             .tokens_per_second = @as(u64, rate_limit_per_second),
@@ -118,7 +119,7 @@ pub const HttpTransport = struct {
 
         while (true) {
             if (self.rate_limiter) |*limiter| {
-                limiter.waitAndAcquire();
+                limiter.waitAndAcquire() catch return TransportError.Timeout;
             }
 
             const result = self.request_once(method, params);
@@ -133,7 +134,8 @@ pub const HttpTransport = struct {
                     retries_remaining -= 1;
                     current_retry += 1;
                     const delay_ms = self.retry_delay_ms * (@as(u32, 1) << @as(u5, @intCast(current_retry - 1)));
-                    std.posix.nanosleep(0, delay_ms * std.time.ns_per_ms);
+                    // A cancelled wait ends the retry loop with the error that caused it.
+                    clock.sleep(@as(u64, delay_ms) * std.time.ns_per_ms) catch return err;
                 },
                 else => {
                     const is_transient = self.is_transient_error(err);
@@ -143,7 +145,8 @@ pub const HttpTransport = struct {
                     retries_remaining -= 1;
                     current_retry += 1;
                     const delay_ms = self.retry_delay_ms * (@as(u32, 1) << @as(u5, @intCast(current_retry - 1)));
-                    std.posix.nanosleep(0, delay_ms * std.time.ns_per_ms);
+                    // A cancelled wait ends the retry loop with the error that caused it.
+                    clock.sleep(@as(u64, delay_ms) * std.time.ns_per_ms) catch return err;
                 },
             }
         }
@@ -162,10 +165,11 @@ pub const HttpTransport = struct {
 
         const json_payload = req.to_json(self.allocator) catch |err| switch (err) {
             error.OutOfMemory => return TransportError.OutOfMemory,
+            error.InvalidRequest, error.InvalidParams => return TransportError.InvalidRequest,
         };
         defer self.allocator.free(json_payload);
 
-        var response_buffer = std.array_list.AlignedManaged(u8, null).init(self.allocator);
+        var response_buffer: std.Io.Writer.Allocating = .init(self.allocator);
         defer response_buffer.deinit();
 
         const response = self.client.fetch(.{
@@ -176,14 +180,12 @@ pub const HttpTransport = struct {
                 .user_agent = .{ .override = self.user_agent },
             },
             .payload = json_payload,
-            .response_storage = .{ .dynamic = &response_buffer },
-            .max_append_size = 10 * 1024 * 1024,
+            .response_writer = &response_buffer.writer,
         }) catch |err| {
             return switch (err) {
                 error.ConnectionRefused => TransportError.ConnectionFailed,
-                error.ConnectionTimedOut => TransportError.Timeout,
+                error.Timeout => TransportError.Timeout,
                 error.TlsInitializationFailed => TransportError.TlsError,
-                error.TlsFailure => TransportError.TlsError,
                 error.OutOfMemory => TransportError.OutOfMemory,
                 else => TransportError.NetworkError,
             };
@@ -197,7 +199,9 @@ pub const HttpTransport = struct {
             return TransportError.NetworkError;
         }
 
-        return json_rpc.JsonRpcResponse.from_json(self.allocator, response_buffer.items) catch |err| switch (err) {
+        if (response_buffer.written().len > max_response_bytes) return TransportError.InvalidResponse;
+
+        return json_rpc.JsonRpcResponse.from_json(self.allocator, response_buffer.written()) catch |err| switch (err) {
             error.OutOfMemory => TransportError.OutOfMemory,
             else => TransportError.InvalidResponse,
         };
@@ -613,7 +617,8 @@ test "HttpTransport rate limiter respects max tokens" {
     defer transport.deinit();
 
     if (transport.rate_limiter) |*limiter| {
-        std.posix.nanosleep(1, 0);
+        // A full second of refill is due; the bucket stays at its burst size.
+        limiter.last_refill -= std.time.ns_per_s;
         try std.testing.expectEqual(@as(u64, 10), limiter.getAvailableTokens());
     }
 }
@@ -736,13 +741,14 @@ test "HttpTransport rate limiter refills over time" {
         }
         try std.testing.expect(!limiter.tryAcquire());
 
-        std.posix.nanosleep(0, std.time.ns_per_s / 2);
+        // Half a second of refill is due: 5 tokens at 10 per second.
+        limiter.last_refill -= std.time.ns_per_s / 2;
 
         var refilled: u32 = 0;
         while (limiter.tryAcquire()) {
             refilled += 1;
         }
-        try std.testing.expect(refilled > 0);
+        try std.testing.expect(refilled >= 5);
     }
 }
 
@@ -766,10 +772,16 @@ test "HttpTransport fractional token accumulation" {
             try limiter.acquire();
         }
 
-        std.posix.nanosleep(0, std.time.ns_per_s / 2);
+        // Half a second of refill is due: exactly one token, plus at most `late`
+        // more for real time that passes while the test runs.
+        const start = clock.nanoTimestamp();
+        limiter.last_refill -= std.time.ns_per_s / 2;
 
-        try std.testing.expect(limiter.tryAcquire());
-        try std.testing.expect(!limiter.tryAcquire());
+        var refilled: u64 = 0;
+        while (limiter.tryAcquire()) refilled += 1;
+        const late: u64 = @intCast(@divFloor((clock.nanoTimestamp() - start) * 2, std.time.ns_per_s) + 1);
+        try std.testing.expect(refilled >= 1);
+        try std.testing.expect(refilled <= 1 + late);
     }
 }
 
@@ -790,6 +802,8 @@ test "HttpTransport concurrent rate limiting" {
     const ThreadContext = struct {
         limiter: *RateLimiter,
         success_count: *std.atomic.Value(u32),
+        /// Non-zero when a worker's sleep failed; holds the error's integer value.
+        sleep_error: *std.atomic.Value(u16),
 
         fn worker(ctx: *@This()) void {
             var i: u32 = 0;
@@ -797,16 +811,21 @@ test "HttpTransport concurrent rate limiting" {
                 if (ctx.limiter.tryAcquire()) {
                     _ = ctx.success_count.fetchAdd(1, .monotonic);
                 }
-                std.posix.nanosleep(0, 5 * std.time.ns_per_ms);
+                clock.sleep(5 * std.time.ns_per_ms) catch |err| {
+                    ctx.sleep_error.store(@intFromError(err), .monotonic);
+                    return;
+                };
             }
         }
     };
 
     if (transport.rate_limiter) |*limiter| {
         var success_count = std.atomic.Value(u32).init(0);
+        var sleep_error = std.atomic.Value(u16).init(0);
         var context = ThreadContext{
             .limiter = limiter,
             .success_count = &success_count,
+            .sleep_error = &sleep_error,
         };
 
         const thread1 = try std.Thread.spawn(.{}, ThreadContext.worker, .{&context});
@@ -814,6 +833,7 @@ test "HttpTransport concurrent rate limiting" {
 
         thread1.join();
         thread2.join();
+        try std.testing.expectEqual(@as(u16, 0), sleep_error.load(.monotonic));
 
         const final_count = success_count.load(.monotonic);
         try std.testing.expect(final_count > 0);
@@ -842,4 +862,14 @@ test "HttpTransport init_with_config has no rate limiter" {
     defer transport.deinit();
 
     try std.testing.expect(transport.rate_limiter == null);
+}
+
+test "HttpTransport request reports a URL it cannot parse as a network error, without retrying" {
+    const allocator = std.testing.allocator;
+    var transport = try HttpTransport.init_with_config(allocator, "not a url", 10, 10, 0, 0);
+    defer transport.deinit();
+
+    try std.testing.expectError(TransportError.NetworkError, transport.request("eth_chainId", "[]"));
+    // One request was attempted: the id counter advanced once.
+    try std.testing.expectEqual(@as(u64, 2), transport.request_id.load(.monotonic));
 }

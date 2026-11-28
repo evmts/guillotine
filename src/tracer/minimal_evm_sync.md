@@ -196,7 +196,6 @@ This feels like a hack to work around a deeper issue. Why does JUMPI failure nee
 fn getMaxStepsForOpcode(opcode: UnifiedOpcode) u32 {
     return switch (opcode) {
         .PUSH_ADD_INLINE => SyntheticOpcodeSteps.PUSH_ADD_INLINE, // 2
-        .PUSH_ADD_POINTER => SyntheticOpcodeSteps.PUSH_ADD_POINTER, // 2
         // ... many more all with value 2 ...
         .FUNCTION_DISPATCH => SyntheticOpcodeSteps.FUNCTION_DISPATCH, // 4
         // ...
@@ -204,6 +203,8 @@ fn getMaxStepsForOpcode(opcode: UnifiedOpcode) u32 {
     };
 }
 ```
+
+`instructionsCovered` returns 2 for every two-opcode fusion (`PUSH_<op>_INLINE`, `PUSH_<op>_LIMBS2..4`, `AND_MASK160`, `PUSH_SHL_INLINE`, `PUSH_SHR_INLINE`, `PUSH_MEMORY_OUT_OF_BOUNDS`, `JUMP_TO_STATIC_LOCATION`, `JUMPI_TO_STATIC_LOCATION`), 3 for `ISZERO_JUMPI`, `EQ_JUMPI`, `LT_JUMPI`, `GT_JUMPI`, `PUSH_ADD_DUP1_INLINE` and `PUSH_ADD_DUP1_LIMBS2..4`, 0 for `BLOCK_BEGIN` and `INVALID_JUMP_TARGET`, and 1 for every regular opcode.
 
 **Problem:** All the step counts are hardcoded constants. If the fusion detection changes (e.g., PUSH_ADD_INLINE now includes 3 instructions), this needs manual updating.
 

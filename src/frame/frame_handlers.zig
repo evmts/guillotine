@@ -94,7 +94,7 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.SMOD)] = &ArithmeticHandlers.smod;
     h[@backingInt(Opcode.ADDMOD)] = &ArithmeticHandlers.addmod;
     h[@backingInt(Opcode.MULMOD)] = &ArithmeticHandlers.mulmod;
-    h[@backingInt(Opcode.EXP)] = handler_abi.wrap(FrameType, ArithmeticHandlers.exp);
+    h[@backingInt(Opcode.EXP)] = &ArithmeticHandlers.exp;
     h[@backingInt(Opcode.SIGNEXTEND)] = &ArithmeticHandlers.signextend;
     h[@backingInt(Opcode.LT)] = &ComparisonHandlers.lt;
     h[@backingInt(Opcode.GT)] = &ComparisonHandlers.gt;
@@ -192,7 +192,7 @@ pub fn getOpcodeHandlers(
     // activated: EIP-7702 replaced it in Prague. Both are undefined on every mainnet fork.
     h[@backingInt(Opcode.AUTH)] = invalid;
     h[@backingInt(Opcode.AUTHCALL)] = invalid;
-    // Note: Synthetic opcodes (0xa5-0xbc) are NOT mapped here because they should only be used
+    // Note: Synthetic opcodes (0xa5-0xef) are NOT mapped here because they should only be used
     // internally by the dispatch system during optimization. Raw bytecode containing these values
     // should be treated as invalid opcodes and use the default invalid handler.
 
@@ -221,30 +221,51 @@ pub fn getSyntheticHandler(FrameType: type, synthetic_opcode: OpcodeSynthetic) F
 
     return switch (synthetic_opcode) {
         .PUSH_ADD_INLINE => &ArithmeticSyntheticHandlers.push_add_inline,
-        .PUSH_ADD_POINTER => &ArithmeticSyntheticHandlers.push_add_pointer,
         .PUSH_MUL_INLINE => &ArithmeticSyntheticHandlers.push_mul_inline,
-        .PUSH_MUL_POINTER => &ArithmeticSyntheticHandlers.push_mul_pointer,
         .PUSH_DIV_INLINE => &ArithmeticSyntheticHandlers.push_div_inline,
-        .PUSH_DIV_POINTER => &ArithmeticSyntheticHandlers.push_div_pointer,
         .PUSH_SUB_INLINE => &ArithmeticSyntheticHandlers.push_sub_inline,
-        .PUSH_SUB_POINTER => &ArithmeticSyntheticHandlers.push_sub_pointer,
+        inline .PUSH_ADD_LIMBS2,
+        .PUSH_ADD_LIMBS3,
+        .PUSH_ADD_LIMBS4,
+        .PUSH_MUL_LIMBS2,
+        .PUSH_MUL_LIMBS3,
+        .PUSH_MUL_LIMBS4,
+        .PUSH_DIV_LIMBS2,
+        .PUSH_DIV_LIMBS3,
+        .PUSH_DIV_LIMBS4,
+        .PUSH_SUB_LIMBS2,
+        .PUSH_SUB_LIMBS3,
+        .PUSH_SUB_LIMBS4,
+        => |wide| ArithmeticSyntheticHandlers.wide(wide),
         .JUMP_TO_STATIC_LOCATION => &JumpSyntheticHandlers.jump_to_static_location,
         .JUMPI_TO_STATIC_LOCATION => &JumpSyntheticHandlers.jumpi_to_static_location,
         .PUSH_MLOAD_INLINE => &MemorySyntheticHandlers.push_mload_inline,
-        .PUSH_MLOAD_POINTER => &MemorySyntheticHandlers.push_mload_pointer,
         .PUSH_MSTORE_INLINE => &MemorySyntheticHandlers.push_mstore_inline,
-        .PUSH_MSTORE_POINTER => &MemorySyntheticHandlers.push_mstore_pointer,
-        .PUSH_AND_INLINE => &BitwiseSyntheticHandlers.push_and_inline,
-        .PUSH_AND_POINTER => &BitwiseSyntheticHandlers.push_and_pointer,
-        .PUSH_OR_INLINE => &BitwiseSyntheticHandlers.push_or_inline,
-        .PUSH_OR_POINTER => &BitwiseSyntheticHandlers.push_or_pointer,
-        .PUSH_XOR_INLINE => &BitwiseSyntheticHandlers.push_xor_inline,
-        .PUSH_XOR_POINTER => &BitwiseSyntheticHandlers.push_xor_pointer,
         .PUSH_MSTORE8_INLINE => &MemorySyntheticHandlers.push_mstore8_inline,
-        .PUSH_MSTORE8_POINTER => &MemorySyntheticHandlers.push_mstore8_pointer,
+        .PUSH_MEMORY_OUT_OF_BOUNDS => &MemorySyntheticHandlers.push_memory_out_of_bounds,
+        .PUSH_AND_INLINE => &BitwiseSyntheticHandlers.push_and_inline,
+        .PUSH_OR_INLINE => &BitwiseSyntheticHandlers.push_or_inline,
+        .PUSH_XOR_INLINE => &BitwiseSyntheticHandlers.push_xor_inline,
+        inline .PUSH_AND_LIMBS2,
+        .PUSH_AND_LIMBS3,
+        .PUSH_AND_LIMBS4,
+        .PUSH_OR_LIMBS2,
+        .PUSH_OR_LIMBS3,
+        .PUSH_OR_LIMBS4,
+        .PUSH_XOR_LIMBS2,
+        .PUSH_XOR_LIMBS3,
+        .PUSH_XOR_LIMBS4,
+        => |wide| BitwiseSyntheticHandlers.wide(wide),
+        .AND_MASK160 => &BitwiseSyntheticHandlers.and_mask160,
+        .PUSH_SHL_INLINE => &BitwiseSyntheticHandlers.push_shl_inline,
+        .PUSH_SHR_INLINE => &BitwiseSyntheticHandlers.push_shr_inline,
         .ISZERO_JUMPI => &AdvancedSyntheticHandlers.iszero_jumpi,
+        inline .EQ_JUMPI, .LT_JUMPI, .GT_JUMPI => |compare| AdvancedSyntheticHandlers.compareJumpi(compare),
         .PUSH_ADD_DUP1_INLINE => &AdvancedSyntheticHandlers.push_add_dup1_inline,
-        .PUSH_ADD_DUP1_POINTER => &AdvancedSyntheticHandlers.push_add_dup1_pointer,
+        inline .PUSH_ADD_DUP1_LIMBS2,
+        .PUSH_ADD_DUP1_LIMBS3,
+        .PUSH_ADD_DUP1_LIMBS4,
+        => |wide| AdvancedSyntheticHandlers.pushAddDup1Wide(wide),
         .BLOCK_BEGIN => &JumpSyntheticHandlers.block_begin,
         .INVALID_JUMP_TARGET => &JumpSyntheticHandlers.invalid_jump_target,
     };

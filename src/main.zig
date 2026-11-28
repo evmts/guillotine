@@ -18,12 +18,5 @@ pub fn main(init: std.process.Init) !void {
     try stdout.print("Run `zig build test` to run the tests.\n", .{});
 }
 
-test "simple test" {
-    var list = std.ArrayList(i32).empty;
-    defer list.deinit(std.testing.allocator); // Try commenting this out and see if zig detects the memory leak!
-    try list.append(std.testing.allocator, 42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
-}
-
 /// This imports the separate module containing `root.zig`. Take a look in `build.zig` for details.
 const lib = @import("Guillotine_lib");

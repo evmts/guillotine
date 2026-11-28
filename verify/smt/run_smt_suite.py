@@ -53,6 +53,12 @@ GAS_CONSTANTS = "lib/voltaire/src/primitives/gas_constants.zig"
 ARITH_SYN = "src/instructions/handlers_arithmetic_synthetic.zig"
 BITWISE_SYN = "src/instructions/handlers_bitwise_synthetic.zig"
 ADV_SYN = "src/instructions/handlers_advanced_synthetic.zig"
+MEMORY_SYN = "src/instructions/handlers_memory_synthetic.zig"
+MEMORY_HANDLERS = "src/instructions/handlers_memory.zig"
+FUSED_LIMB_OPS = "src/instructions/fused_limb_ops.zig"
+HANDLER_ABI = "src/preprocessor/handler_abi.zig"
+DISPATCH = "src/preprocessor/dispatch.zig"
+BYTECODE = "src/bytecode/bytecode.zig"
 BYTECODE_ANALYZE = "src/bytecode/bytecode_analyze.zig"
 STACK = "src/stack/stack.zig"
 
@@ -764,6 +770,48 @@ cap <= 2^31: blockStackGuardFast = blockStackGuardRef. Covers every FrameConfig.
     )
 )
 
+SPAN_DEFS = """
+; verified_ops.zig blockEntrySpan (the @intCast to u16 is checked separately)
+(define-fun spanNeeded ((min_stack (_ BitVec 16)) (max_stack (_ BitVec 16))) (_ BitVec 32)
+  (bvadd ((_ zero_extend 16) min_stack) ((_ zero_extend 16) max_stack)))
+(define-fun blockEntrySpan32 ((min_stack (_ BitVec 16)) (max_stack (_ BitVec 16)) (cap (_ BitVec 32))) (_ BitVec 32)
+  (ite (bvugt (spanNeeded min_stack max_stack) cap) #x00000000
+    (bvadd (bvsub cap (spanNeeded min_stack max_stack)) #x00000001)))
+(define-fun blockEntrySpan ((min_stack (_ BitVec 16)) (max_stack (_ BitVec 16)) (cap (_ BitVec 32))) (_ BitVec 16)
+  ((_ extract 15 0) (blockEntrySpan32 min_stack max_stack cap)))
+; verified_ops.zig blockStackGuardSpanCode
+(define-fun blockStackGuardSpan ((size (_ BitVec 32)) (min_stack (_ BitVec 16)) (span (_ BitVec 16))) (_ BitVec 2)
+  (let ((min_u ((_ zero_extend 16) min_stack)))
+  (ite (bvult (bvsub size min_u) ((_ zero_extend 16) span)) OK
+    (ite (bvult size min_u) UNDERFLOW OVERFLOW))))"""
+
+theorem(
+    Theorem(
+        name="block_stack_guard_span_equiv",
+        claim="""For ALL u32 size, u16 min_stack, u16 max_stack, and ALL stack capacities
+cap < 65535 (blockEntrySpan's comptime bound; FrameConfig.stack_size is a u12):
+  blockStackGuardSpan(size, min_stack, blockEntrySpan(min_stack, max_stack, cap))
+    = blockStackGuardRef(size, min_stack, max_stack, cap),
+so the span JumpDestMetadata.init precomputes gives every block entry (checkBlock)
+the proven guard's ok / underflow / overflow. Also: the u16 @intCast of the span
+never truncates, and min_stack + max_stack cannot wrap u32.""",
+        logic="QF_BV",
+        decls=GUARD_DEFS + "\n(declare-const cap (_ BitVec 32))" + SPAN_DEFS,
+        hyps=[("domain: cap < 65535 (comptime check in blockEntrySpan)", "(bvult cap #x0000FFFF)")],
+        goal="""(and (= (blockStackGuardSpan size min_stack (blockEntrySpan min_stack max_stack cap))
+        (blockStackGuardRef size min_stack max_stack cap))
+     (bvule (blockEntrySpan32 min_stack max_stack cap) #x0000FFFF)
+     (bvuge (spanNeeded min_stack max_stack) ((_ zero_extend 16) min_stack)))""",
+        sources=src(VERIFIED_OPS, "blockStackGuardRefCode", "blockEntrySpan", "blockStackGuardSpanCode", "blockStackGuardSpan")
+        + [
+            SourceRef("src/preprocessor/dispatch_metadata.zig", "init"),
+            SourceRef("src/instructions/handlers_jump.zig", "checkBlock"),
+        ],
+        notes="""The schedule stores min_stack and the span (JumpDestMetadata.init); the
+handler's hot path is one wrapping subtraction and one unsigned compare.""",
+    )
+)
+
 for pc_bits in (8, 12, 16, 32):
     max_pc = (1 << pc_bits) - 1
     theorem(
@@ -874,7 +922,7 @@ def fusion_theorem(
 ) -> None:
     depth = min_depth + 2  # two untouched words below prove the rest of the stack is preserved
     decls, items = stack_vars(depth)
-    decls = "(declare-const v Word) ; PUSH immediate, any 256-bit value (inline and pointer forms)\n" + decls
+    decls = "(declare-const v Word) ; PUSH immediate, any 256-bit value (inline and wide limb forms)\n" + decls
     e = EvmStack(items)
     evm_run(e, "v")
     f = ZigStack(items)
@@ -898,13 +946,13 @@ bit-for-bit equal to the fused handler's stack (same depth, every word equal).""
 
 
 PUSH_BINOP_FUSIONS = [
-    # (name, opcode, SMT op, fused handler (inline, pointer), handler expression builder, file)
-    ("fusion_push_add_equiv", "ADD", "bvadd", ("push_add_inline", "push_add_pointer"), lambda v, t: f"(bvadd {v} {t})", ARITH_SYN),
-    ("fusion_push_sub_equiv", "SUB", "bvsub", ("push_sub_inline", "push_sub_pointer"), lambda v, t: f"(bvsub {v} {t})", ARITH_SYN),
-    ("fusion_push_mul_equiv", "MUL", "bvmul", ("push_mul_inline", "push_mul_pointer"), lambda v, t: f"(bvmul {v} {t})", ARITH_SYN),
-    ("fusion_push_and_equiv", "AND", "bvand", ("push_and_inline", "push_and_pointer"), lambda v, t: f"(bvand {t} {v})", BITWISE_SYN),
-    ("fusion_push_or_equiv", "OR", "bvor", ("push_or_inline", "push_or_pointer"), lambda v, t: f"(bvor {t} {v})", BITWISE_SYN),
-    ("fusion_push_xor_equiv", "XOR", "bvxor", ("push_xor_inline", "push_xor_pointer"), lambda v, t: f"(bvxor {t} {v})", BITWISE_SYN),
+    # (name, opcode, SMT op, fused handlers (inline, wide operation, wide handler), handler expression builder, file)
+    ("fusion_push_add_equiv", "ADD", "bvadd", ("push_add_inline", "pushAddWide", "wide"), lambda v, t: f"(bvadd {v} {t})", ARITH_SYN),
+    ("fusion_push_sub_equiv", "SUB", "bvsub", ("push_sub_inline", "pushSubWide", "wide"), lambda v, t: f"(bvsub {v} {t})", ARITH_SYN),
+    ("fusion_push_mul_equiv", "MUL", "bvmul", ("push_mul_inline", "pushMulWide", "wide"), lambda v, t: f"(bvmul {v} {t})", ARITH_SYN),
+    ("fusion_push_and_equiv", "AND", "bvand", ("push_and_inline", "pushAndWide", "wide"), lambda v, t: f"(bvand {t} {v})", BITWISE_SYN),
+    ("fusion_push_or_equiv", "OR", "bvor", ("push_or_inline", "pushOrWide", "wide"), lambda v, t: f"(bvor {t} {v})", BITWISE_SYN),
+    ("fusion_push_xor_equiv", "XOR", "bvxor", ("push_xor_inline", "pushXorWide", "wide"), lambda v, t: f"(bvxor {t} {v})", BITWISE_SYN),
 ]
 
 for _name, _op, _smt, _fns, _expr, _file in PUSH_BINOP_FUSIONS:
@@ -945,7 +993,7 @@ def _fused_push_add_dup1(s: ZigStack, v: str) -> None:
 
 
 fusion_theorem(
-    "fusion_push_add_dup1_equiv", "PUSH v; ADD; DUP1", 1, _evm_push_add_dup1, _fused_push_add_dup1, src(ADV_SYN, "push_add_dup1", "push_add_dup1_inline", "push_add_dup1_pointer")
+    "fusion_push_add_dup1_equiv", "PUSH v; ADD; DUP1", 1, _evm_push_add_dup1, _fused_push_add_dup1, src(ADV_SYN, "push_add_dup1", "push_add_dup1_inline", "pushAddDup1Wide")
 )
 
 
@@ -1040,6 +1088,304 @@ MUL -> first *% second (bytecode_analyze.zig constantFold).""",
 )
 
 # ---------------------------------------------------------------------------
+# Superinstructions: address mask, immediate shifts, compare-and-branch, and the
+# inline limbs of wide fused operands
+# ---------------------------------------------------------------------------
+
+
+def limb_decls(name: str) -> str:
+    """Declare `name` as a Word and name its four 64-bit limbs, least significant first."""
+    lines = [f"(declare-const {name} Word)"]
+    for i in range(4):
+        lines.append(f"(define-fun {name}{i} () (_ BitVec 64) ((_ extract {64 * i + 63} {64 * i}) {name}))")
+    return "\n".join(lines)
+
+
+def from_limbs(l0: str, l1: str, l2: str, l3: str) -> str:
+    """handler_abi.zig fromLimbs: the Word whose limbs are l0 (least significant) .. l3."""
+    return f"(concat {l3} {l2} {l1} {l0})"
+
+
+# PUSH20 (2^160 - 1); AND -> AND_MASK160
+ADDRESS_MASK = (1 << 160) - 1
+_decls, _items = stack_vars(3)
+_e = EvmStack(_items)
+_e.push(w(ADDRESS_MASK))
+_e.binop("bvand")
+_f = ZigStack(_items)
+_f.set_top_unsafe(from_limbs("m0", "m1", "m2", "m3"))
+_sgoal, _serr = stack_goal(_e.items, _f.items)
+theorem(
+    Theorem(
+        name="fusion_and_mask160_equiv",
+        claim="""For ALL 3-word stacks: `PUSH20 0xff..ff; AND` (Yellow Paper, a 256-bit AND with
+2^160 - 1) leaves a stack bit-for-bit equal to the one the AND_MASK160 handler builds
+from the top item's four register limbs with maskAddressLimbs (limbs 0 and 1 pass
+through, limb 2 keeps its low 32 bits, limb 3 is cleared). Same depth, the two words
+below untouched.""",
+        logic="QF_BV",
+        decls=f"""{_decls}
+; The top item as the handler receives it: t0..t3, least significant limb first.
+(define-fun t0 () (_ BitVec 64) ((_ extract 63 0) {_items[-1]}))
+(define-fun t1 () (_ BitVec 64) ((_ extract 127 64) {_items[-1]}))
+(define-fun t2 () (_ BitVec 64) ((_ extract 191 128) {_items[-1]}))
+(define-fun t3 () (_ BitVec 64) ((_ extract 255 192) {_items[-1]}))
+; fused_limb_ops.zig maskAddressLimbs: .{{ word[0], word[1], word[2] & 0xFFFF_FFFF, 0 }}
+(define-fun m0 () (_ BitVec 64) t0)
+(define-fun m1 () (_ BitVec 64) t1)
+(define-fun m2 () (_ BitVec 64) (bvand t2 {bv(0xFFFFFFFF, 64)}))
+(define-fun m3 () (_ BitVec 64) {bv(0, 64)})""",
+        hyps=[],
+        goal=_sgoal,
+        sources=src(FUSED_LIMB_OPS, "maskAddressLimbs") + src(BITWISE_SYN, "and_mask160"),
+        notes="""The schedule builder emits AND_MASK160 only for a pushed value equal to
+Dispatch.address_mask = 2^160 - 1, whatever the PUSH width (dispatch.zig, `.push_and_fusion`).""",
+        structural_error=_serr,
+    )
+)
+
+
+def shift_limb_defs(left: bool) -> str:
+    """fused_limb_ops.zig shlLimbs / shrLimbs over limbs x0..x3 and the 8-bit shift `s`."""
+    head = f"""; bits = @truncate(shift) as u6, widened to the limb width; back = 63 - bits
+(define-fun bits () (_ BitVec 64) ((_ zero_extend 58) ((_ extract 5 0) s)))
+(define-fun back () (_ BitVec 64) (bvsub {bv(63, 64)} bits))
+(define-fun whole () (_ BitVec 2) ((_ extract 7 6) s))
+(define-fun z () (_ BitVec 64) {bv(0, 64)})"""
+    if left:
+        body = """; b_i = (word[i] << bits) | ((word[i - 1] >> 1) >> back)
+(define-fun b0 () (_ BitVec 64) (bvshl x0 bits))
+(define-fun b1 () (_ BitVec 64) (bvor (bvshl x1 bits) (bvlshr (bvlshr x0 #x0000000000000001) back)))
+(define-fun b2 () (_ BitVec 64) (bvor (bvshl x2 bits) (bvlshr (bvlshr x1 #x0000000000000001) back)))
+(define-fun b3 () (_ BitVec 64) (bvor (bvshl x3 bits) (bvlshr (bvlshr x2 #x0000000000000001) back)))
+; switch (whole_limbs): 0 => b0 b1 b2 b3; 1 => 0 b0 b1 b2; 2 => 0 0 b0 b1; 3 => 0 0 0 b0
+(define-fun r0 () (_ BitVec 64) (ite (= whole #b00) b0 z))
+(define-fun r1 () (_ BitVec 64) (ite (= whole #b00) b1 (ite (= whole #b01) b0 z)))
+(define-fun r2 () (_ BitVec 64) (ite (= whole #b00) b2 (ite (= whole #b01) b1 (ite (= whole #b10) b0 z))))
+(define-fun r3 () (_ BitVec 64) (ite (= whole #b00) b3 (ite (= whole #b01) b2 (ite (= whole #b10) b1 b0))))"""
+    else:
+        body = """; b_i = (word[i] >> bits) | ((word[i + 1] << 1) << back)
+(define-fun b0 () (_ BitVec 64) (bvor (bvlshr x0 bits) (bvshl (bvshl x1 #x0000000000000001) back)))
+(define-fun b1 () (_ BitVec 64) (bvor (bvlshr x1 bits) (bvshl (bvshl x2 #x0000000000000001) back)))
+(define-fun b2 () (_ BitVec 64) (bvor (bvlshr x2 bits) (bvshl (bvshl x3 #x0000000000000001) back)))
+(define-fun b3 () (_ BitVec 64) (bvlshr x3 bits))
+; switch (whole_limbs): 0 => b0 b1 b2 b3; 1 => b1 b2 b3 0; 2 => b2 b3 0 0; 3 => b3 0 0 0
+(define-fun r0 () (_ BitVec 64) (ite (= whole #b00) b0 (ite (= whole #b01) b1 (ite (= whole #b10) b2 b3))))
+(define-fun r1 () (_ BitVec 64) (ite (= whole #b00) b1 (ite (= whole #b01) b2 (ite (= whole #b10) b3 z))))
+(define-fun r2 () (_ BitVec 64) (ite (= whole #b00) b2 (ite (= whole #b01) b3 z)))
+(define-fun r3 () (_ BitVec 64) (ite (= whole #b00) b3 z))"""
+    return head + "\n" + body
+
+
+for _name, _opname, _left, _limb_fn, _handler in [
+    ("fusion_push1_shl_equiv", "SHL", True, "shlLimbs", "push_shl_inline"),
+    ("fusion_push1_shr_equiv", "SHR", False, "shrLimbs", "push_shr_inline"),
+]:
+    _decls, _items = stack_vars(3)
+    _smt_shift = "bvshl" if _left else "bvlshr"
+    # Yellow Paper SHL/SHR: mu_s[0] is the shift, mu_s[1] the value; a shift of 256 or more gives 0.
+    _yp = f"(ite (bvuge shiftWord {w(256)}) {w(0)} ({_smt_shift} x shiftWord))"
+    _evm_items = _items[:-1] + [_yp]
+    _fused_items = _items[:-1] + [from_limbs("r0", "r1", "r2", "r3")]
+    _sgoal, _serr = stack_goal(_evm_items, _fused_items)
+    theorem(
+        Theorem(
+            name=_name,
+            claim=f"""For ALL one-byte shift immediates (every PUSH0/PUSH1 value) and ALL 3-word stacks:
+`PUSH1 shift; {_opname}` (Yellow Paper: 0 when shift >= 256, else the exact 256-bit shift)
+leaves a stack bit-for-bit equal to the one the fused handler builds with {_limb_fn}, the
+limb-wise shift over the top item's four register limbs. It also proves that a one-byte
+immediate is below 256, so the handler never needs the `shift >= 256` case.""",
+            logic="QF_BV",
+            decls=f"""(declare-const s (_ BitVec 8)) ; the PUSH1 immediate; PUSH0 is s = 0
+{_decls}
+(define-fun x () Word {_items[-1]})
+(define-fun x0 () (_ BitVec 64) ((_ extract 63 0) x))
+(define-fun x1 () (_ BitVec 64) ((_ extract 127 64) x))
+(define-fun x2 () (_ BitVec 64) ((_ extract 191 128) x))
+(define-fun x3 () (_ BitVec 64) ((_ extract 255 192) x))
+; The word PUSH1 puts on the stack.
+(define-fun shiftWord () Word ((_ zero_extend 248) s))
+{shift_limb_defs(_left)}""",
+            hyps=[],
+            goal=f"""(and (bvult shiftWord {w(256)})
+     {_sgoal})""",
+            sources=src(FUSED_LIMB_OPS, _limb_fn) + src(BITWISE_SYN, _handler) + src(DISPATCH, "handleShiftFusion") + src(BYTECODE, "fusesAfterPush"),
+            notes="""bytecode.zig fusesAfterPush fuses a shift only after a PUSH with at most one
+immediate byte, and dispatch.zig handleShiftFusion rejects a shift above 255, so `s`
+ranges over exactly the values the handler can read from its inline metadata.""",
+            structural_error=_serr,
+        )
+    )
+
+
+LIMB_COMPARE_DEFS = f"""; fused_limb_ops.zig eqLimbs: the OR of the limb-wise XORs is zero.
+(define-fun eqLimbs () Bool
+  (= (bvor (bvor (bvxor a0 b0) (bvxor a1 b1)) (bvor (bvxor a2 b2) (bvxor a3 b3))) {bv(0, 64)}))
+; fused_limb_ops.zig ltLimbs: the borrow out of the limb-wise subtraction top - second.
+; Per limb: first = t - s (borrow when t < s); rest = first - borrow_in (borrow when
+; first < borrow_in); borrow_out = either.
+(define-fun borrowOut ((t (_ BitVec 64)) (s (_ BitVec 64)) (c Bool)) Bool
+  (or (bvult t s) (bvult (bvsub t s) (ite c {bv(1, 64)} {bv(0, 64)}))))
+(define-fun ltLimbs ((t0 (_ BitVec 64)) (t1 (_ BitVec 64)) (t2 (_ BitVec 64)) (t3 (_ BitVec 64))
+                     (s0 (_ BitVec 64)) (s1 (_ BitVec 64)) (s2 (_ BitVec 64)) (s3 (_ BitVec 64))) Bool
+  (borrowOut t3 s3 (borrowOut t2 s2 (borrowOut t1 s1 (borrowOut t0 s0 false)))))"""
+
+for _name, _opname, _smt_cmp, _fused_cond in [
+    ("fusion_eq_push_jumpi_equiv", "EQ", "=", "eqLimbs"),
+    ("fusion_lt_push_jumpi_equiv", "LT", "bvult", "(ltLimbs a0 a1 a2 a3 b0 b1 b2 b3)"),
+    # GT_JUMPI calls ltLimbs(second, top).
+    ("fusion_gt_push_jumpi_equiv", "GT", "bvugt", "(ltLimbs b0 b1 b2 b3 a0 a1 a2 a3)"),
+]:
+    _decls, _items = stack_vars(4)
+    _e = EvmStack(_items)
+    _a = _e.items.pop()  # mu_s[0], the top
+    _b = _e.items.pop()  # mu_s[1]
+    _e.items.append(f"(ite ({_smt_cmp} {_a} {_b}) {w(1)} {w(0)})")
+    _e.push("target")
+    _evm_taken, _evm_dest = _e.jumpi()
+    # The handler drops both operands: `rest = sp + 2`.
+    _fused_stack = _items[:-2]
+    _sgoal, _serr = stack_goal(_e.items, _fused_stack)
+    if not _serr and len(_e.items) != len(_items) - 2:
+        _serr = f"stack height delta is {len(_e.items) - len(_items)}, expected -2"
+    theorem(
+        Theorem(
+            name=_name,
+            claim=f"""For ALL 256-bit jump targets, ALL 4-word stacks, and EVERY jumpdest table:
+`{_opname}; PUSH target; JUMPI` (Yellow Paper) and the fused {_opname}_JUMPI handler agree on
+  (a) the branch condition: the limb-wise comparison over 64-bit limbs holds exactly
+      when the 256-bit comparison does, which is exactly when the unfused JUMPI sees a
+      non-zero condition word,
+  (b) the control outcome: fall through / jump / exceptional halt (InvalidJump),
+  (c) the jump destination when the jump is taken,
+  (d) the remaining stack: two items fewer, the words below bit-for-bit unchanged.""",
+            logic="QF_UFBV",
+            decls=f"""(declare-const target Word)
+{_decls}
+; The top item (register limbs t0..t3) and the second item (sp[1]) as 64-bit limbs.
+(define-fun a0 () (_ BitVec 64) ((_ extract 63 0) {_items[-1]}))
+(define-fun a1 () (_ BitVec 64) ((_ extract 127 64) {_items[-1]}))
+(define-fun a2 () (_ BitVec 64) ((_ extract 191 128) {_items[-1]}))
+(define-fun a3 () (_ BitVec 64) ((_ extract 255 192) {_items[-1]}))
+(define-fun b0 () (_ BitVec 64) ((_ extract 63 0) {_items[-2]}))
+(define-fun b1 () (_ BitVec 64) ((_ extract 127 64) {_items[-2]}))
+(define-fun b2 () (_ BitVec 64) ((_ extract 191 128) {_items[-2]}))
+(define-fun b3 () (_ BitVec 64) ((_ extract 255 192) {_items[-2]}))
+{LIMB_COMPARE_DEFS}
+(define-fun fusedTaken () Bool {_fused_cond})
+(define-fun evmTaken () Bool {_evm_taken})
+; PcType = u16 (default max_bytecode_size 24576 <= 65535, enforced by FrameConfig.validate).
+(define-fun MAX_PC () Word {w(0xFFFF)})
+; jump_table.findJumpTarget(dest_pc: PcType) != null: uninterpreted, any jumpdest table.
+(declare-fun isJumpdest ((_ BitVec 16)) Bool)
+; Outcome encoding: 0 = fall through, 1 = jump, 2 = exceptional halt (InvalidJump)
+(define-fun FALL () (_ BitVec 2) #b00)
+(define-fun JUMP () (_ BitVec 2) #b01)
+(define-fun HALT () (_ BitVec 2) #b10)
+(define-fun evmValidDest ((d Word)) Bool
+  (and (bvule d MAX_PC) (isJumpdest ((_ extract 15 0) d))))
+(define-fun evmOutcome () (_ BitVec 2)
+  (ite evmTaken (ite (evmValidDest {_evm_dest}) JUMP HALT) FALL))
+; handlers_advanced_synthetic.zig compareJumpi with the target resolved by
+; dispatch.zig handleStaticJumpFusion / resolveStaticJumps.
+(define-fun fusedOutcome () (_ BitVec 2)
+  (ite fusedTaken
+       (ite (bvugt target MAX_PC) HALT
+         (ite (isJumpdest ((_ extract 15 0) target)) JUMP HALT))
+       FALL))""",
+            hyps=[],
+            goal=f"""(and (= fusedTaken ({_smt_cmp} {_items[-1]} {_items[-2]}))
+     (= fusedTaken evmTaken)
+     (= evmOutcome fusedOutcome)
+     (=> (= evmOutcome JUMP) (= {_evm_dest} target))
+     {_sgoal})""",
+            sources=src(ADV_SYN, "compareJumpi") + src(FUSED_LIMB_OPS, "eqLimbs", "ltLimbs"),
+            notes="""Stack depth >= 2 is a precondition established by the basic-block stack guard
+(the comparison needs 2 incoming items); see block_stack_guard_equiv.""",
+            structural_error=_serr,
+        )
+    )
+
+
+# Wide fused operands: the schedule builder splits the value into limbs and the
+# handler joins them again.
+for _limbs in (2, 3, 4):
+    _stored = [f"((_ extract {64 * i + 63} {64 * i}) v)" for i in range(_limbs)]
+    _read = _stored + [bv(0, 64)] * (4 - _limbs)
+    theorem(
+        Theorem(
+            name=f"fusion_wide_operand_limbs{_limbs}_roundtrip",
+            claim=f"""For ALL 256-bit operands v that fit {_limbs} limbs (v < 2^{64 * _limbs}): the {_limbs} inline
+64-bit limbs dispatch.zig appendLimbs stores (limb i = @truncate(v >> 64 i)), read back
+by handler_abi.zig inlineOperand with the limbs that are not stored taken as zero, give
+exactly v. So a PUSH_*_LIMBS{_limbs} handler computes on the pushed value, bit for bit.""",
+            logic="QF_BV",
+            decls=f"""(declare-const v Word)
+; inlineOperand({_limbs}, cursor): parts[0..{_limbs}] from the schedule, the rest zero; fromLimbs.
+(define-fun rebuilt () Word {from_limbs(*_read)})""",
+            hyps=[(f"the builder picked {_limbs} limbs: nothing of v lies above them", f"(bvult v {w(1 << (64 * _limbs))})")] if _limbs < 4 else [],
+            goal="(= rebuilt v)",
+            sources=src(DISPATCH, "appendLimbs", "handleFusionOperation") + src(HANDLER_ABI, "inlineOperand"),
+        )
+    )
+
+theorem(
+    Theorem(
+        name="fusion_operand_limb_count",
+        claim="""For ALL 256-bit operands v: dispatch.zig operandLimbCount(v) = max(1, (bits + 63) / 64)
+with bits = 256 - clz(v) is between 1 and 4, covers v (nothing of v lies above that many
+limbs, the hypothesis of fusion_wide_operand_limbs*_roundtrip), and is minimal (with more
+than one limb, the top stored limb is non-zero). It is 1 exactly when v fits 64 bits,
+which is when the inline handler is chosen.""",
+        logic="QF_BV",
+        decls=f"""(declare-const v Word)
+(define-fun clz () Word {clz_chain("v")})
+(define-fun bits () Word (bvsub {w(256)} clz))
+(define-fun raw () Word (bvudiv (bvadd bits {w(63)}) {w(64)}))
+(define-fun count () Word (ite (bvult raw {w(1)}) {w(1)} raw))
+; v >> (64 * n), written so that n = 4 gives 0 instead of an out-of-range shift.
+(define-fun above ((n Word)) Word (bvlshr v (bvmul {w(64)} n)))""",
+        hyps=[],
+        goal=f"""(and (bvuge count {w(1)}) (bvule count {w(4)})
+     (= (above count) {w(0)})
+     (=> (bvugt count {w(1)}) (not (= (above (bvsub count {w(1)})) {w(0)})))
+     (= (= count {w(1)}) (bvule v {w((1 << 64) - 1)})))""",
+        sources=src(DISPATCH, "operandLimbCount", "getSyntheticOpcode"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="fusion_push_memory_wide_offset_out_of_bounds",
+        claim="""For ALL fused memory offsets wider than 64 bits and ALL memory sizes a 64-bit
+machine can hold: the unfused MLOAD, MSTORE and MSTORE8 never take their in-bounds fast
+path (the offset is not inside memory, for a word or for a byte) and their general
+handler takes the `offset > maxInt(usize)` exit, which returns OutOfBounds before any
+dynamic gas is charged. PUSH_MEMORY_OUT_OF_BOUNDS returns the same OutOfBounds, so the
+fused and unfused sequences end the frame identically.""",
+        logic="QF_BV",
+        decls=f"""(declare-const offset Word)
+(declare-const memLen (_ BitVec 64)) ; current memory size in bytes (a usize)
+(define-fun MAX_USIZE () Word {w((1 << 64) - 1)})
+(define-fun len () Word ((_ zero_extend 192) memLen))
+; memory.zig word_in_bounds: len >= 32 and offset <= len - 32
+(define-fun wordInBounds () Bool (and (bvuge len {w(32)}) (bvule offset (bvsub len {w(32)}))))
+; memory.zig byte_in_bounds: len > 0 and offset < len
+(define-fun byteInBounds () Bool (and (bvugt len {w(0)}) (bvult offset len)))
+; handlers_memory.zig mload_general / mstore_general / mstore8_general, first check
+(define-fun generalOutOfBounds () Bool (bvugt offset MAX_USIZE))""",
+        hyps=[("dispatch.zig handleMemoryFusion routes exactly these offsets to the shared handler", "(bvugt offset MAX_USIZE)")],
+        goal="(and (not wordInBounds) (not byteInBounds) generalOutOfBounds)",
+        sources=src(DISPATCH, "handleMemoryFusion")
+        + src(MEMORY_SYN, "push_memory_out_of_bounds")
+        + src(MEMORY_HANDLERS, "mload_general", "mstore_general", "mstore8_general"),
+        notes="""usize is 64 bits on every target the register ABI supports (x86_64, aarch64). On a
+32-bit target the inline handler still range-checks an offset between 2^32 and 2^64.""",
+    )
+)
+
+# ---------------------------------------------------------------------------
 # Overflow-safe gas charging, blob fee, program counter width, stack saturation
 # ---------------------------------------------------------------------------
 
@@ -1113,6 +1459,98 @@ gas_remaining: a saturated composite cost always ends in out-of-gas.""",
         sources=src(VERIFIED_OPS, "saturatingGasSum", "chargeGasChecked"),
     )
 )
+
+FRAME_CONFIG = "src/frame/frame_config.zig"
+MAX_PRICED_MEMORY_WORDS = 134_217_727  # FrameConfig.max_priced_memory_words
+MAX_PRICED_MEMORY_GAS = 3 * MAX_PRICED_MEMORY_WORDS + MAX_PRICED_MEMORY_WORDS**2 // 512
+DEFAULT_MEMORY_LIMIT_GAS = 538_443_776  # memoryExpansionGas(0xFFFFFF)
+
+MEMORY_EXPANSION_GAS_DEFS = f"""; frame_config.zig memoryExpansionGas: words = (bytes >> 5) + @intFromBool(bytes & 31 != 0)
+(define-fun expansionWords ((bytes (_ BitVec 64))) (_ BitVec 64)
+  (bvadd (bvlshr bytes {bv(5, 64)})
+         (ite (distinct (bvand bytes {bv(31, 64)}) {bv(0, 64)}) {bv(1, 64)} {bv(0, 64)})))
+; verified_ops.zig memoryGasCost (u64 wrapping model)
+(define-fun memoryGasCost ((words (_ BitVec 64))) (_ BitVec 64)
+  (bvadd (bvmul words {bv(3, 64)}) (bvlshr (bvmul words words) {bv(9, 64)})))
+(define-fun memoryExpansionGas ((bytes (_ BitVec 64))) (_ BitVec 64)
+  (let ((words (expansionWords bytes)))
+    (ite (bvugt words {bv(MAX_PRICED_MEMORY_WORDS, 64)}) {bv((1 << 64) - 1, 64)} (memoryGasCost words))))
+; exact integer cost 3w + floor(w^2 / 512) in 128 bits
+(define-fun exactCost ((words (_ BitVec 64))) (_ BitVec 128)
+  (let ((x ((_ zero_extend 64) words)))
+    (bvadd (bvmul x {bv(3, 128)}) (bvlshr (bvmul x x) {bv(9, 128)}))))"""
+
+theorem(
+    Theorem(
+        name="memory_limit_gas_exact_and_bounded",
+        claim=f"""For ALL memory limits FrameConfig.validate accepts (bytes <= maxInt(u32)),
+memoryExpansionGas(bytes), the gas that fills a memory of that size:
+  (1) prices words = ceil(bytes / 32) (exact in 65 bits), and words <= 2^27,
+  (2) for words <= {MAX_PRICED_MEMORY_WORDS} is exactly 3w + floor(w^2 / 512): the u64 arithmetic
+      of memoryGasCost does not wrap, and the result is at most {MAX_PRICED_MEMORY_GAS} < 2^63,
+      so it is a value of an i64 GasType,
+  (3) for more words is maxInt(u64), which no gas type holds,
+  (4) for bytes <= 0xFFFFFF (the default limit) is at most {DEFAULT_MEMORY_LIMIT_GAS} < 2^31,
+      a value of an i32 GasType as well, and reaches that bound at 0xFFFFFF.""",
+        logic="QF_BV",
+        decls=f"""(declare-const bytes (_ BitVec 64))
+{MEMORY_EXPANSION_GAS_DEFS}
+(define-fun words () (_ BitVec 64) (expansionWords bytes))
+(define-fun gas () (_ BitVec 64) (memoryExpansionGas bytes))""",
+        hyps=[("FrameConfig.memoryLimitIsAddressable: bytes <= maxInt(u32)", f"(bvule bytes {bv((1 << 32) - 1, 64)})")],
+        goal=f"""(and (= (bvmul ((_ zero_extend 1) words) {bv(32, 65)})
+        (bvadd ((_ zero_extend 1) bytes)
+               (bvand (bvsub {bv(32, 65)} (bvand ((_ zero_extend 1) bytes) {bv(31, 65)})) {bv(31, 65)})))
+     (bvule words {bv(1 << 27, 64)})
+     (=> (bvule words {bv(MAX_PRICED_MEMORY_WORDS, 64)})
+         (and (= ((_ zero_extend 64) gas) (exactCost words))
+              (bvule gas {bv(MAX_PRICED_MEMORY_GAS, 64)})
+              (bvule gas {bv((1 << 63) - 1, 64)})))
+     (=> (bvugt words {bv(MAX_PRICED_MEMORY_WORDS, 64)}) (= gas {bv((1 << 64) - 1, 64)}))
+     (=> (bvule bytes {bv(MEMORY_LIMIT, 64)})
+         (and (bvule gas {bv(DEFAULT_MEMORY_LIMIT_GAS, 64)}) (bvule gas {bv((1 << 31) - 1, 64)})))
+     (= (memoryExpansionGas {bv(MEMORY_LIMIT, 64)}) {bv(DEFAULT_MEMORY_LIMIT_GAS, 64)}))""",
+        sources=src(FRAME_CONFIG, "memoryLimitIsAddressable", "memoryExpansionGas") + src(VERIFIED_OPS, "memoryGasCost"),
+        notes=f"""{MAX_PRICED_MEMORY_GAS} = 3 * (2^27 - 1) + floor((2^27 - 1)^2 / 512).
+Z3 5.3.3 does not finish the 128-bit products within 60 s; Bitwuzla 0.11.0 answers in under 1 s.""",
+    )
+)
+
+for _bits in (32, 64):
+    theorem(
+        Theorem(
+            name=f"memory_limit_gas_fits_or_refused_i{_bits}",
+            claim=f"""For GasType = i{_bits} and ALL u64 costs, in particular memoryExpansionGas(memory_limit)
+of every memory limit, with fits = memoryLimitGasFits and refused = memoryLimitGasIsRefused:
+  (1) refused = not fits: exactly one holds, so FrameConfig.validate, which rejects a
+      configuration only when neither holds, rejects none for the width of its gas type,
+  (2) when the cost does not fit, chargeGasChecked refuses it for EVERY gas_remaining, not
+      only for maxInt(i{_bits}): the frame halts out of gas before memory reaches the limit,
+  (3) when the cost fits and a frame pays it, the narrowing to i{_bits} is lossless and
+      the gas left is exactly gas_remaining - cost, in [0, gas_remaining].""",
+            logic="QF_BV",
+            decls=f"""(declare-const cost (_ BitVec 64))
+(declare-const gas (_ BitVec {_bits}))
+{charge_gas_defs(_bits)}
+; frame_config.zig memoryLimitGasFits: cost <= maxInt(i{_bits})
+(define-fun fits () Bool (bvule cost {bv((1 << (_bits - 1)) - 1, 64)}))
+; frame_config.zig memoryLimitGasIsRefused: chargeGasChecked(Gas, maxInt(Gas), cost) == null
+(define-fun refused () Bool (not (chargeSome{_bits} {bv((1 << (_bits - 1)) - 1, _bits)} cost)))
+(define-fun gasInt () (_ BitVec 128) ((_ sign_extend {128 - _bits}) gas))
+(define-fun costInt () (_ BitVec 128) ((_ zero_extend 64) cost))""",
+            hyps=[],
+            goal=f"""(let ((some (chargeSome{_bits} gas cost)) (value (chargeValue{_bits} gas cost)))
+  (and (= refused (not fits))
+       (=> (not fits) (not some))
+       (=> (and fits some)
+           (and (= ((_ sign_extend {128 - _bits}) (chargeNarrow{_bits} cost)) costInt)
+                (= ((_ sign_extend {128 - _bits}) value) (bvsub gasInt costInt))
+                (bvsge value {bv(0, _bits)})
+                (bvsle value gas)))))""",
+            sources=src(FRAME_CONFIG, "memoryLimitGasFits", "memoryLimitGasIsRefused")
+            + src(VERIFIED_OPS, "chargeGasChecked"),
+        )
+    )
 
 theorem(
     Theorem(
@@ -1736,6 +2174,519 @@ EIP-7685 computeRequestsHash) is a strict order:
         sources=src(VERIFIED_OPS, "requestTypeFollows"),
         notes="""Regression model: the earlier test refused only `current < previous`, which
 accepts current == previous, i.e. two requests of one type.""",
+    )
+)
+
+# ---------------------------------------------------------------------------
+# ADDMOD compare-subtract path and EXP limb-by-limb square-and-multiply
+# ---------------------------------------------------------------------------
+
+WIDE_ARITH = "src/core/wide_arith.zig"
+
+# verified_ops.zig addmodReduced over 256-bit vectors: wrapping add and subtract with
+# their carry and borrow flags, exactly as @addWithOverflow / @subWithOverflow give them.
+ADDMOD_REDUCED_BV = f"""(declare-const a Word)
+(declare-const b Word)
+(declare-const m Word)
+; sum = @addWithOverflow(a, b): sum[0] wraps, sum[1] is the carry out of bit 255
+(define-fun sumLow () Word (bvadd a b))
+(define-fun carry () Bool (bvult (bvadd a b) a))
+; difference = @subWithOverflow(sum[0], modulus): difference[1] is the borrow
+(define-fun difference () Word (bvsub sumLow m))
+(define-fun borrow () Bool (bvult sumLow m))
+; if (sum[1] != 0 or difference[1] == 0) difference[0] else sum[0]
+(define-fun addmodReduced () Word (ite (or carry (not borrow)) difference sumLow))
+; verified_ops.zig addmodOperandsReduced: a < modulus and b < modulus
+(define-fun operandsReduced () Bool (and (bvult a m) (bvult b m)))
+; The exact sum a + b and the operands in 258 bits, where nothing wraps.
+(define-fun exactSum () (_ BitVec 258) (bvadd ((_ zero_extend 2) a) ((_ zero_extend 2) b)))
+(define-fun wide ((x Word)) (_ BitVec 258) ((_ zero_extend 2) x))"""
+
+theorem(
+    Theorem(
+        name="addmod_reduced_equiv",
+        claim="""For ALL u256 a, b, modulus with a < modulus and b < modulus (the operands
+addmodOperandsReduced admits): r = addmodReduced(a, b, modulus) satisfies, over the
+exact 258-bit sum a + b (which never wraps),
+  (1) r < modulus, and
+  (2) a + b = r  or  a + b = r + modulus,
+i.e. a + b = q * modulus + r with q in {0, 1} and 0 <= r < modulus. That is the
+definition of r = (a + b) mod modulus, so r is exactly the ADDMOD result
+(addmodRef). The Zig @addWithOverflow carry is the true bit 256 of the sum (3).""",
+        logic="QF_BV",
+        decls=ADDMOD_REDUCED_BV,
+        hyps=[("both addends are reduced: addmodOperandsReduced(a, b, modulus)", "operandsReduced")],
+        goal=f"""(and
+  (bvult addmodReduced m)
+  (or (= exactSum (wide addmodReduced))
+      (= exactSum (bvadd (wide addmodReduced) (wide m))))
+  (= carry (= ((_ extract 256 256) exactSum) #b1)))""",
+        sources=src(VERIFIED_OPS, "addmodReduced", "addmodOperandsReduced"),
+        notes="""Division-free statement of the remainder: the quotient of a sum below
+2 * modulus is 0 or 1, so the Euclidean identity is linear. `addmod_reduced_euclid`
+proves the same function equal to the Euclidean remainder over the integers.""",
+        timeout=120,
+    )
+)
+
+theorem(
+    Theorem(
+        name="addmod_reduced_carry_case",
+        claim="""For ALL reduced a, b (a < modulus, b < modulus) whose sum a + b >= 2^256:
+  (1) addmodReduced returns the wrapped difference, and it equals the exact
+      a + b - modulus (computed in 258 bits),
+  (2) that value is below modulus and below 2^256, so nothing was lost to the wrap,
+  (3) modulus > 2^255: only a modulus with its top bit set reaches this case.
+The vacuity file shows the case exists (e.g. modulus = 2^256 - 1, a = b = modulus - 1).""",
+        logic="QF_BV",
+        decls=ADDMOD_REDUCED_BV,
+        hyps=[
+            ("both addends are reduced", "operandsReduced"),
+            ("the sum needs bit 256: a + b >= 2^256", f"(bvuge exactSum {bv(1 << 256, 258)})"),
+        ],
+        goal=f"""(and
+  carry
+  (= addmodReduced difference)
+  (= (wide addmodReduced) (bvsub exactSum (wide m)))
+  (bvult addmodReduced m)
+  (bvugt m {w(1 << 255)}))""",
+        sources=src(VERIFIED_OPS, "addmodReduced", "addmodOperandsReduced"),
+        timeout=120,
+    )
+)
+
+theorem(
+    Theorem(
+        name="addmod_reduced_guard_edges",
+        claim="""For ALL u256 a, b, at the three edge moduli:
+  (1) modulus = 0: addmodOperandsReduced is false for every a, b, so a zero modulus
+      never takes the compare-subtract path (the general path returns 0),
+  (2) modulus = 1: addmodOperandsReduced holds exactly for a = b = 0, and then
+      addmodReduced = 0,
+  (3) modulus = 2^256 - 1: addmodOperandsReduced holds exactly when neither addend
+      is 2^256 - 1, and then addmodReduced is a + b when that is below the modulus
+      and a + b + 1 (mod 2^256) otherwise, both below the modulus.""",
+        logic="QF_BV",
+        decls=f"""(declare-const a Word)
+(declare-const b Word)
+; verified_ops.zig addmodOperandsReduced
+(define-fun operandsReduced ((m Word)) Bool (and (bvult a m) (bvult b m)))
+; verified_ops.zig addmodReduced
+(define-fun addmodReduced ((m Word)) Word
+  (let ((sumLow (bvadd a b)))
+  (let ((carry (bvult sumLow a)) (borrow (bvult sumLow m)))
+    (ite (or carry (not borrow)) (bvsub sumLow m) sumLow))))
+(define-fun exactSum () (_ BitVec 258) (bvadd ((_ zero_extend 2) a) ((_ zero_extend 2) b)))""",
+        hyps=[],
+        goal=f"""(and
+  (not (operandsReduced {w(0)}))
+  (= (operandsReduced {w(1)}) (and (= a {w(0)}) (= b {w(0)})))
+  (=> (operandsReduced {w(1)}) (= (addmodReduced {w(1)}) {w(0)}))
+  (= (operandsReduced {ONES256}) (and (not (= a {ONES256})) (not (= b {ONES256}))))
+  (=> (operandsReduced {ONES256})
+      (and (bvult (addmodReduced {ONES256}) {ONES256})
+           (= (addmodReduced {ONES256})
+              (ite (bvult exactSum {bv((1 << 256) - 1, 258)}) (bvadd a b) (bvadd (bvadd a b) {w(1)}))))))""",
+        sources=src(VERIFIED_OPS, "addmodReduced", "addmodOperandsReduced"),
+    )
+)
+
+# Integer model of addmodReduced: the two wrapping operations written out with their flags.
+ADDMOD_REDUCED_INT = f"""(declare-const a Int)
+(declare-const b Int)
+(declare-const m Int)
+; sum = @addWithOverflow(a, b)
+(define-fun carry () Bool (>= (+ a b) {POW256}))
+(define-fun sumLow () Int (ite carry (- (+ a b) {POW256}) (+ a b)))
+; difference = @subWithOverflow(sum[0], modulus)
+(define-fun borrow () Bool (< sumLow m))
+(define-fun difference () Int (ite borrow (+ (- sumLow m) {POW256}) (- sumLow m)))
+; verified_ops.zig addmodReduced
+(define-fun addmodReduced () Int (ite (or carry (not borrow)) difference sumLow))
+; verified_ops.zig addmodOperandsReduced
+(define-fun operandsReduced () Bool (and (< a m) (< b m)))"""
+
+theorem(
+    Theorem(
+        name="addmod_reduced_euclid",
+        claim="""For ALL u256 a, b, modulus with a < modulus and b < modulus:
+  addmodReduced(a, b, modulus) == (a + b) mod modulus,
+where a + b is the exact integer sum (up to 2^257 - 2) and mod is the Euclidean
+remainder: the unique r with a + b = q * modulus + r, 0 <= r < modulus, q >= 0.
+The result is a u256 (0 <= result < 2^256). This is addmodRef on those operands.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=ADDMOD_REDUCED_INT
+        + """
+; addmodRef: (a + b) % modulus over the unreduced sum
+(declare-const q_ref Int)
+(declare-const r_ref Int)""",
+        hyps=[
+            ("a, b, modulus are u256", f"(and (<= 0 a) (< a {POW256}) (<= 0 b) (< b {POW256}) (<= 0 m) (< m {POW256}))"),
+            ("both addends are reduced: addmodOperandsReduced(a, b, modulus)", "operandsReduced"),
+            ("r_ref = (a + b) % m", euclid("(+ a b)", "m", "q_ref", "r_ref")),
+        ],
+        goal=f"""(and (= addmodReduced r_ref)
+     (<= 0 addmodReduced)
+     (< addmodReduced {POW256})
+     (< 0 m))""",
+        sources=src(VERIFIED_OPS, "addmodReduced", "addmodOperandsReduced", "addmodRef"),
+        notes="""Solved by Z3 over the integers. `addmod_reduced_equiv` proves the bit-vector
+form of the same function, with the carry and borrow flags of the 256-bit operations.""",
+    )
+)
+
+theorem(
+    Theorem(
+        name="addmod_fast_path_dispatch_total",
+        claim="""For ALL u256 a, b, modulus, including modulus = 0, modulus = 1,
+modulus = 2^256 - 1 and sums a + b >= 2^256: wide_arith.addmod, which the ADDMOD
+handler runs, returns
+  0                       if modulus = 0,
+  (a + b) mod modulus     otherwise (exact integer sum, Euclidean remainder),
+GIVEN that its general path (Knuth algorithm D over the five-limb sum) returns that
+same value. The theorem is about the dispatch: the compare-subtract path is taken
+only where it is exact, and never for modulus = 0.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=ADDMOD_REDUCED_INT
+        + """
+; The ADDMOD specification (addmodRef): 0 for a zero modulus, else the remainder r_ref.
+(declare-const q_ref Int)
+(declare-const r_ref Int)
+(define-fun spec () Int (ite (= m 0) 0 r_ref))
+; wide_arith.zig addmod: if (addmodOperandsReduced) return addmodReduced; else the
+; general path, whose result is ASSUMED equal to the specification.
+(define-fun addmod () Int (ite operandsReduced addmodReduced spec))""",
+        hyps=[
+            ("a, b, modulus are u256", f"(and (<= 0 a) (< a {POW256}) (<= 0 b) (< b {POW256}) (<= 0 m) (< m {POW256}))"),
+            ("r_ref = (a + b) % m when m > 0", f"(=> (> m 0) {euclid('(+ a b)', 'm', 'q_ref', 'r_ref')})"),
+        ],
+        goal=f"""(and (= addmod spec)
+     (=> (= m 0) (= addmod 0))
+     (=> (= m 1) (= addmod 0))
+     (=> operandsReduced (> m 0))
+     (<= 0 addmod)
+     (< addmod {POW256}))""",
+        sources=src(VERIFIED_OPS, "addmodReduced", "addmodOperandsReduced", "addmodRef") + src(WIDE_ARITH, "addmod"),
+        notes="""The general path is not modeled here; `wide_arith.zig` tests it against 512-bit
+arithmetic, and the opcode, state and fuzz suites against the reference interpreter.""",
+    )
+)
+
+EXP_LIMBS = 4
+EXP_LIMB_BITS = 64
+
+
+def exp_ref_model(elem: str, one: str, op: str) -> List[str]:
+    """expRef unrolled 256 times. After k iterations `remaining = exponent >> k`; once it
+    is zero the loop has exited and the state no longer changes."""
+    out = []
+    if op:
+        out += [f"(define-fun ref_result_0 () {elem} {one})", f"(define-fun ref_power_0 () {elem} base)"]
+    for k in range(EXP_LIMBS * EXP_LIMB_BITS):
+        out.append(f"(define-fun ref_runs_{k} () Bool (not (= (bvlshr exponent {w(k)}) {w(0)})))")
+        out.append(f"(define-fun ref_bit_{k} () Bool (= ((_ extract {k} {k}) exponent) #b1))")
+        if op:
+            out.append(
+                f"(define-fun ref_result_{k + 1} () {elem} "
+                f"(ite (and ref_runs_{k} ref_bit_{k}) ({op} ref_result_{k} ref_power_{k}) ref_result_{k}))"
+            )
+            out.append(
+                f"(define-fun ref_power_{k + 1} () {elem} "
+                f"(ite ref_runs_{k} ({op} ref_power_{k} ref_power_{k}) ref_power_{k}))"
+            )
+    return out
+
+
+def exp_limbs_model(elem: str, one: str, op: str) -> List[str]:
+    """expBySquaring unrolled: the limb scan, the 64-step loops over the low limbs, and
+    the loop over the top limb with its `break` before the square."""
+    limb = lambda v: bv(v, EXP_LIMB_BITS)
+    out = []
+    for j in range(EXP_LIMBS):
+        out.append(f"(define-fun limb_{j} () (_ BitVec 64) ((_ extract {64 * j + 63} {64 * j}) exponent))")
+    # while (count > 0 and limbs[count - 1] == 0) count -= 1;
+    scan = "#b000"
+    for j in range(EXP_LIMBS):
+        scan = f"(ite (not (= limb_{j} {limb(0)})) {bv(j + 1, 3)} {scan})"
+    out.append(f"(define-fun count () (_ BitVec 3) {scan})")
+    if op:
+        out.append(f"(define-fun new_result_0 () {elem} {one})")
+        out.append(f"(define-fun new_power_0 () {elem} base)")
+    step = 0
+    for j in range(EXP_LIMBS):
+        # limbs[0 .. count - 1] are the low limbs; limbs[count - 1] is the top limb.
+        out.append(f"(define-fun low_{j} () Bool (bvult {bv(j + 1, 3)} count))")
+        out.append(f"(define-fun top_{j} () Bool (= {bv(j + 1, 3)} count))")
+        for i in range(EXP_LIMB_BITS):
+            bits = f"(bvlshr limb_{j} {limb(i)})"
+            # The top loop reaches iteration i unless an earlier `bits == 0` broke out of it.
+            out.append(f"(define-fun new_runs_{step} () Bool (or low_{j} (and top_{j} (not (= {bits} {limb(0)})))))")
+            # It squares unless `bits >>= 1` left nothing: `if (bits == 0) break;`.
+            out.append(
+                f"(define-fun new_squares_{step} () Bool (or low_{j} (and top_{j} "
+                f"(not (= (bvlshr limb_{j} {limb(i + 1)}) {limb(0)})))))"
+                if i + 1 < EXP_LIMB_BITS
+                else f"(define-fun new_squares_{step} () Bool low_{j})"
+            )
+            out.append(f"(define-fun new_bit_{step} () Bool (= ((_ extract {i} {i}) limb_{j}) #b1))")
+            if op:
+                out.append(
+                    f"(define-fun new_result_{step + 1} () {elem} "
+                    f"(ite (and new_runs_{step} new_bit_{step}) ({op} new_result_{step} new_power_{step}) new_result_{step}))"
+                )
+                out.append(
+                    f"(define-fun new_power_{step + 1} () {elem} "
+                    f"(ite new_squares_{step} ({op} new_power_{step} new_power_{step}) new_power_{step}))"
+                )
+            step += 1
+    return out
+
+
+def count_true(prefix: str, n: int) -> str:
+    """Number of true `prefix_k` for k in [0, n), as a 16-bit vector."""
+    return "(bvadd " + " ".join(f"(ite {prefix}_{k} #x0001 #x0000)" for k in range(n)) + ")"
+
+
+theorem(
+    Theorem(
+        name="exp_limbs_equiv",
+        claim="""For ALL 2^256 exponents, ALL bases, and EVERY binary operation `mul` on EVERY
+set of values with EVERY element `one`: expBySquaring(base, exponent), unrolled in
+full (the limb scan, 64 steps per low limb, the top limb's loop with its break), is
+the same value as expRef(base, exponent), the 256-step square-and-multiply loop
+over a 256-bit shift. In particular exponent = 0 gives `one`.
+Instantiating mul := wrapping u256 multiplication and one := 1 gives the Zig
+functions, so EXP's limb-by-limb loop with the trailing square omitted returns
+exactly base ^ exponent mod 2^256 as the classic loop computes it.""",
+        logic="QF_UFBV",
+        solver="z3",
+        decls="\n".join(
+            [
+                "; Values are an uninterpreted sort and multiplication an uninterpreted function:",
+                "; the proof uses no property of multiplication, so it holds for u256 `*%`.",
+                "(declare-sort Elem 0)",
+                "(declare-const one Elem)",
+                "(declare-fun mul (Elem Elem) Elem)",
+                "(declare-const base Elem)",
+                "(declare-const exponent Word)",
+                "; verified_ops.zig expRef",
+            ]
+            + exp_ref_model("Elem", "one", "mul")
+            + ["; verified_ops.zig expBySquaring"]
+            + exp_limbs_model("Elem", "one", "mul")
+            + [
+                "; if (count == 0) return 1;",
+                "(define-fun expBySquaring () Elem (ite (= count #b000) one new_result_256))",
+                "(define-fun expRef () Elem ref_result_256)",
+            ]
+        ),
+        hyps=[],
+        goal=f"""(and (= expBySquaring expRef)
+     (=> (= exponent {w(0)}) (= expBySquaring one)))""",
+        sources=src(VERIFIED_OPS, "expBySquaring", "expRef"),
+        notes="""Solved by Z3 (Bitwuzla does not decide equalities over uninterpreted sorts). The
+two loops multiply the same operands in the same order; they differ only in how
+they walk the exponent and in the last square, whose result expRef never reads.""",
+        timeout=300,
+    )
+)
+
+theorem(
+    Theorem(
+        name="exp_limbs_terminates_and_skips_last_square",
+        claim="""For ALL 2^256 exponents, counting loop iterations of the unrolled models:
+  (1) expBySquaring executes exactly as many multiply-or-skip steps as expRef, one
+      per exponent bit up to the highest set bit, so at most 256,
+  (2) for exponent > 0 it squares exactly one time fewer than expRef (which squares
+      once per step); for exponent = 0 both do nothing,
+  (3) termination: the top limb's loop takes its `break` (no step runs after the
+      bits run out), so the 64-iteration bound of that loop is never what ends it
+      short of the answer, and no step runs in a limb above the top limb,
+  (4) the limb scan picks count = 0 exactly for exponent = 0.""",
+        logic="QF_BV",
+        decls="\n".join(
+            ["(declare-const exponent Word)", "; verified_ops.zig expRef (iteration predicates only)"]
+            + exp_ref_model("", "", "")
+            + ["; verified_ops.zig expBySquaring (iteration predicates only)"]
+            + exp_limbs_model("", "", "")
+            + [
+                f"(define-fun ref_steps () (_ BitVec 16) {count_true('ref_runs', 256)})",
+                f"(define-fun new_steps () (_ BitVec 16) {count_true('new_runs', 256)})",
+                f"(define-fun new_squares () (_ BitVec 16) {count_true('new_squares', 256)})",
+            ]
+        ),
+        hyps=[],
+        goal=f"""(and
+  (= new_steps ref_steps)
+  (bvule new_steps #x0100)
+  (ite (= exponent {w(0)})
+       (and (= new_steps #x0000) (= new_squares #x0000))
+       (= (bvadd new_squares #x0001) ref_steps))
+  (=> (not (= exponent {w(0)})) (not new_squares_255))
+  (= (= count #b000) (= exponent {w(0)}))
+  {" ".join(f"(= new_runs_{k} ref_runs_{k})" for k in range(256))})""",
+        sources=src(VERIFIED_OPS, "expBySquaring", "expRef"),
+        notes="""The last conjuncts state step-by-step agreement: iteration k of the limb walk
+runs exactly when iteration k of the 256-bit shift loop does (exponent >> k != 0).""",
+        timeout=120,
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# Native JIT (src/jit): EXP gas, block stack bounds, page rounding, cache index
+# ---------------------------------------------------------------------------
+
+JIT_HELPERS = "src/jit/runtime_helpers.zig"
+JIT_ANALYSIS = "src/jit/analysis.zig"
+JIT_CODEGEN = "src/jit/codegen.zig"
+JIT_MEM = "src/jit/jit_mem.zig"
+JIT_CACHE = "src/jit/jit_cache.zig"
+
+theorem(
+    Theorem(
+        name="jit_exp_gas_matches_interpreter",
+        claim="""For ALL 2^256 exponents and ALL u32 byte gas, the JIT's EXP helper charges what
+the interpreter charges:
+  (1) exponentBytes(exp) = expGasByteLenRef(exp), the interpreter's reference byte length,
+  (2) the u32 subtraction 256 - @clz(exp) never underflows and the result is at most 32,
+  (3) the u128 product byte_gas * exponentBytes(exp) stays below 2^37, so it is the
+      mathematical product: no wrap in ReleaseFast, no trap in Debug/ReleaseSafe,
+  (4) with the two historical schedules the dynamic charge is at most 320 gas
+      (10 per byte, before Spurious Dragon) and 1600 gas (50 per byte, EIP-160).""",
+        logic="QF_BV",
+        decls=f"""(declare-const exp Word)
+(declare-const byte_gas (_ BitVec 32))
+{clz_binary_search_fun("zigClz")}
+; runtime_helpers.zig exponentBytes: (256 - @as(u32, @clz(exponent)) + 7) / 8
+(define-fun exponentBytes ((e Word)) (_ BitVec 32)
+  (bvudiv (bvadd (bvsub #x00000100 ((_ extract 31 0) (zigClz e))) #x00000007) #x00000008))
+; verified_ops.zig expGasByteLenRef, loop unrolled 32 times
+(define-fun expGasByteLenRef ((e Word)) (_ BitVec 32)
+  {exp_ref_unrolled("e")})
+; runtime_helpers.zig exp: @as(u128, byte_gas) * exponentBytes(exponent)
+(define-fun cost () (_ BitVec 128)
+  (bvmul ((_ zero_extend 96) byte_gas) ((_ zero_extend 96) (exponentBytes exp))))""",
+        hyps=[],
+        goal=f"""(and (bvule (zigClz exp) {w(256)})
+     (= (exponentBytes exp) (expGasByteLenRef exp))
+     (bvule (exponentBytes exp) #x00000020)
+     (bvult cost {bv(1 << 37, 128)})
+     (=> (= byte_gas #x0000000a) (bvule cost {bv(320, 128)}))
+     (=> (= byte_gas #x00000032) (bvule cost {bv(1600, 128)})))""",
+        sources=src(JIT_HELPERS, "exponentBytes", "exp") + src(VERIFIED_OPS, "expGasByteLenRef"),
+        notes="""The byte gas is a compile option (src/jit/options.zig exp_byte_gas) that the native
+code passes to the helper; this theorem covers every value it can take.""",
+    )
+)
+
+JIT_STACK_CAPACITY = 1024
+JIT_MAX_CODE = 24576
+JIT_MAX_POPS = 17  # SWAP16
+JIT_MAX_EFFECT = JIT_MAX_CODE * JIT_MAX_POPS
+
+theorem(
+    Theorem(
+        name="jit_block_stack_bounds_cap_equiv",
+        claim="""A block's stack needs are stored in u16 after capping at stack_capacity + 1. For ALL
+running minima `lowest` and maxima `highest` a block of at most 24576 instructions can
+produce, and ALL stack heights depth <= 1024:
+  (1) both capped values are non-negative and fit u16, so `@intCast` is lossless,
+  (2) the native underflow check `(base - sp) < min_stack * 32` fires exactly when the
+      block pops below the stack: depth < -lowest,
+  (3) the native overflow check `(sp - limit) < max_growth * 32` fires exactly when the
+      block grows past the stack: depth + highest > 1024,
+so capping changes no outcome, and the u64 products by 32 cannot wrap.""",
+        logic="QF_BV",
+        decls=f"""(declare-const lowest (_ BitVec 32))
+(declare-const highest (_ BitVec 32))
+(declare-const depth (_ BitVec 64))
+(define-fun cap () (_ BitVec 32) {bv(JIT_STACK_CAPACITY + 1, 32)})
+; analysis.zig Open.close: @min(-self.lowest, cap) and @min(self.highest, cap)
+(define-fun minStack () (_ BitVec 32) (let ((need (bvneg lowest))) (ite (bvslt need cap) need cap)))
+(define-fun maxGrowth () (_ BitVec 32) (ite (bvslt highest cap) highest cap))
+; codegen.zig emitBlock: sub x9, base, sp ; cmp x9, #(min_stack * 32) ; b.lo underflow
+(define-fun nativeUnderflow () Bool
+  (bvult (bvmul depth {bv(32, 64)}) (bvmul ((_ zero_extend 32) minStack) {bv(32, 64)})))
+; codegen.zig emitBlock: sub x9, sp, limit ; cmp x9, #(max_growth * 32) ; b.lo overflow
+(define-fun free () (_ BitVec 64) (bvsub {bv(JIT_STACK_CAPACITY, 64)} depth))
+(define-fun nativeOverflow () Bool
+  (bvult (bvmul free {bv(32, 64)}) (bvmul ((_ zero_extend 32) maxGrowth) {bv(32, 64)})))""",
+        hyps=[
+            ("Open.add keeps lowest <= 0 (it starts at 0 and only takes minima)", f"(bvsle lowest {bv(0, 32)})"),
+            (
+                "at most 24576 instructions, each popping at most 17 items",
+                f"(bvsge lowest (bvneg {bv(JIT_MAX_EFFECT, 32)}))",
+            ),
+            ("Open.add keeps highest >= 0 (it starts at 0 and only takes maxima)", f"(bvsge highest {bv(0, 32)})"),
+            ("at most 24576 instructions, each pushing at most 17 items", f"(bvsle highest {bv(JIT_MAX_EFFECT, 32)})"),
+            ("RunGuard.validate: the stack holds at most 1024 items", f"(bvule depth {bv(JIT_STACK_CAPACITY, 64)})"),
+        ],
+        goal=f"""(and (bvsge minStack {bv(0, 32)}) (bvule minStack #x0000ffff)
+     (bvsge maxGrowth {bv(0, 32)}) (bvule maxGrowth #x0000ffff)
+     (= nativeUnderflow (bvult depth ((_ zero_extend 32) (bvneg lowest))))
+     (= nativeOverflow (bvult free ((_ zero_extend 32) highest))))""",
+        sources=src(JIT_ANALYSIS, "close", "add") + src(JIT_CODEGEN, "emitBlock"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_mapped_len_page_rounding",
+        claim="""For ALL usize code lengths and every power-of-two page size from 4 KiB to 64 KiB,
+mappedLen(code_len, page):
+  (1) reports OutOfMemory exactly when code_len + page - 1 exceeds maxInt(usize), so the
+      rounding can neither wrap (ReleaseFast) nor trap (Debug/ReleaseSafe),
+  (2) otherwise returns a multiple of the page size,
+  (3) that is at least code_len, and less than one page above it.""",
+        logic="QF_BV",
+        decls=f"""(declare-const len (_ BitVec 64))
+(declare-const page (_ BitVec 64))
+; jit_mem.zig mappedLen: std.math.add(usize, code_len, page - 1) catch return error.OutOfMemory
+(define-fun sum65 () (_ BitVec 65)
+  (bvadd ((_ zero_extend 1) len) ((_ zero_extend 1) (bvsub page {bv(1, 64)}))))
+(define-fun refused () Bool (= ((_ extract 64 64) sum65) #b1))
+(define-fun padded () (_ BitVec 64) ((_ extract 63 0) sum65))
+; jit_mem.zig mappedLen: padded - padded % page
+(define-fun mapped () (_ BitVec 64) (bvsub padded (bvurem padded page)))""",
+        hyps=[
+            ("the page size is a power of two", f"(= (bvand page (bvsub page {bv(1, 64)})) {bv(0, 64)})"),
+            ("from 4 KiB (x86_64, AArch64 Linux)", f"(bvuge page {bv(4096, 64)})"),
+            ("to 64 KiB (AArch64 with large pages; macOS uses 16 KiB)", f"(bvule page {bv(65536, 64)})"),
+        ],
+        goal=f"""(and (= refused (bvugt len (bvsub {bv(2**64 - 1, 64)} (bvsub page {bv(1, 64)}))))
+     (=> (not refused)
+         (and (= (bvurem mapped page) {bv(0, 64)})
+              (bvuge mapped len)
+              (bvult (bvsub mapped len) page))))""",
+        sources=src(JIT_MEM, "mappedLen"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_cache_home_slot_in_range",
+        claim="""For ALL 64-bit tags and every slot count 2^k the cache can allocate (k from 2 to 31:
+at least 4 slots, at most 2 * max_capacity), the first probe slot
+(tag *% 0xD6E8FEB86659FD93) >> (64 - k) is below the slot count, and the shift 64 - k
+fits the u6 the cache stores. Every index into `slots` and `tags` starts in range.""",
+        logic="QF_BV",
+        decls=f"""(declare-const tag (_ BitVec 64))
+(declare-const k (_ BitVec 64))
+(define-fun slotCount () (_ BitVec 64) (bvshl {bv(1, 64)} k))
+; jit_cache.zig init: home_shift = 64 - log2(slot_count)
+(define-fun homeShift () (_ BitVec 64) (bvsub {bv(64, 64)} k))
+; jit_cache.zig home: (tag *% 0xD6E8_FEB8_6659_FD93) >> self.home_shift
+(define-fun home () (_ BitVec 64) (bvlshr (bvmul tag #xd6e8feb86659fd93) homeShift))""",
+        hyps=[
+            ("init allocates at least 4 slots", f"(bvuge k {bv(2, 64)})"),
+            ("init refuses capacities above 2^30, so at most 2^31 slots", f"(bvule k {bv(31, 64)})"),
+        ],
+        goal=f"""(and (bvult home slotCount)
+     (bvule homeShift {bv(63, 64)}))""",
+        sources=src(JIT_CACHE, "home", "init"),
     )
 )
 

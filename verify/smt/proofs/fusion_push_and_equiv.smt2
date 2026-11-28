@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_bitwise_synthetic.zig:17 (push_and_inline)
+;; --- src/instructions/handlers_bitwise_synthetic.zig:18 (push_and_inline)
 ;;   |         pub fn push_and_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -36,30 +36,38 @@
 ;;   | 
 ;;   |             return N.next(self, .PUSH_AND_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/instructions/handlers_bitwise_synthetic.zig:43 (push_and_pointer)
-;;   |         pub fn push_and_pointer(
-;;   |             self: *FrameType,
-;;   |             cursor: [*]const Dispatch.Item,
-;;   |             sp: [*]WordType,
-;;   |             gas: FrameType.GasType,
-;;   |             t0: u64,
-;;   |             t1: u64,
-;;   |             t2: u64,
-;;   |             t3: u64,
-;;   |         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-;;   |             var s = N.StackView.init(sp, t0, t1, t2, t3);
-;;   |             N.before(self, .PUSH_AND_POINTER, cursor, s, gas);
-;;   |             const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
-;;   |             const op_data = dispatch_opcode_data.getOpData(.PUSH_AND_POINTER, Dispatch, Dispatch.Item, cursor);
-;;   | 
-;;   |             // For synthetic opcodes, cursor now points to metadata
-;;   |             const push_value = op_data.metadata.value_ptr.*;
-;;   | 
-;;   |             const top = s.peek_unsafe();
-;;   |             const result = top & push_value;
-;;   |             s.set_top_unsafe(result);
-;;   | 
-;;   |             return N.next(self, .PUSH_AND_POINTER, cursor, s, gas);
+;; --- src/instructions/handlers_bitwise_synthetic.zig:96 (pushAndWide)
+;;   |         fn pushAndWide(pushed: WordType, top: WordType) WordType {
+;;   |             return top & pushed;
+;;   |         }
+;; --- src/instructions/handlers_bitwise_synthetic.zig:113 (wide)
+;;   |         pub fn wide(comptime synthetic: OpcodeSynthetic) FrameType.OpcodeHandler {
+;;   |             const limbs = comptime synthetic.wideLimbCount() orelse
+;;   |                 @compileError(@tagName(synthetic) ++ " is not a wide PUSH + op fusion");
+;;   |             const op = comptime switch (synthetic) {
+;;   |                 .PUSH_AND_LIMBS2, .PUSH_AND_LIMBS3, .PUSH_AND_LIMBS4 => pushAndWide,
+;;   |                 .PUSH_OR_LIMBS2, .PUSH_OR_LIMBS3, .PUSH_OR_LIMBS4 => pushOrWide,
+;;   |                 .PUSH_XOR_LIMBS2, .PUSH_XOR_LIMBS3, .PUSH_XOR_LIMBS4 => pushXorWide,
+;;   |                 else => @compileError(@tagName(synthetic) ++ " is not a bitwise fusion"),
+;;   |             };
+;;   |             const opcode = comptime Dispatch.UnifiedOpcode.fromSynthetic(synthetic);
+;;   |             return &struct {
+;;   |                 fn wideBitwiseHandler(
+;;   |                     self: *FrameType,
+;;   |                     cursor: [*]const Dispatch.Item,
+;;   |                     sp: [*]WordType,
+;;   |                     gas: FrameType.GasType,
+;;   |                     t0: u64,
+;;   |                     t1: u64,
+;;   |                     t2: u64,
+;;   |                     t3: u64,
+;;   |                 ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+;;   |                     var s = N.StackView.init(sp, t0, t1, t2, t3);
+;;   |                     N.before(self, opcode, cursor, s, gas);
+;;   |                     s.set_top_unsafe(op(N.inlineOperand(limbs, cursor), s.peek_unsafe()));
+;;   |                     return N.next(self, opcode, cursor, s, gas);
+;;   |                 }
+;;   |             }.wideBitwiseHandler;
 ;;   |         }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
@@ -67,7 +75,7 @@
 (set-logic QF_BV)
 (define-sort Word () (_ BitVec 256))
 
-(declare-const v Word) ; PUSH immediate, any 256-bit value (inline and pointer forms)
+(declare-const v Word) ; PUSH immediate, any 256-bit value (inline and wide limb forms)
 (declare-const s0 Word)
 (declare-const s1 Word)
 (declare-const s2 Word)

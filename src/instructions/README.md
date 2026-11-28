@@ -124,35 +124,42 @@ This module implements the full EVM instruction set according to the Ethereum Ye
 
 #### `handlers_arithmetic_synthetic.zig` - Fused Arithmetic Operations
 **Functions**:
-- `push_add_inline()` / `push_add_pointer()` - PUSH + ADD fusion
-- `push_mul_inline()` / `push_mul_pointer()` - PUSH + MUL fusion
-- `push_div_inline()` / `push_div_pointer()` - PUSH + DIV fusion
-- `push_sub_inline()` / `push_sub_pointer()` - PUSH + SUB fusion
+- `push_add_inline()` - PUSH + ADD fusion, operand fits 64 bits
+- `push_mul_inline()` - PUSH + MUL fusion, operand fits 64 bits
+- `push_div_inline()` - PUSH + DIV fusion, operand fits 64 bits
+- `push_sub_inline()` - PUSH + SUB fusion, operand fits 64 bits
+- `wide(synthetic)` - handler of `PUSH_ADD_LIMBS2..4`, `PUSH_MUL_LIMBS2..4`, `PUSH_DIV_LIMBS2..4`, `PUSH_SUB_LIMBS2..4` (operand in 2, 3 or 4 inline limbs)
 
 #### `handlers_bitwise_synthetic.zig` - Fused Bitwise Operations
 **Functions**:
-- `push_and_inline()` / `push_and_pointer()` - PUSH + AND fusion
-- `push_or_inline()` / `push_or_pointer()` - PUSH + OR fusion
-- `push_xor_inline()` / `push_xor_pointer()` - PUSH + XOR fusion
+- `push_and_inline()` - PUSH + AND fusion, operand fits 64 bits
+- `push_or_inline()` - PUSH + OR fusion, operand fits 64 bits
+- `push_xor_inline()` - PUSH + XOR fusion, operand fits 64 bits
+- `wide(synthetic)` - handler of `PUSH_AND_LIMBS2..4`, `PUSH_OR_LIMBS2..4`, `PUSH_XOR_LIMBS2..4` (operand in 2, 3 or 4 inline limbs)
+- `and_mask160()` - `PUSH (2^160 - 1); AND`, no metadata
+- `push_shl_inline()` / `push_shr_inline()` - `PUSH0|PUSH1 shift; SHL|SHR`, shift stored inline
 
 #### `handlers_memory_synthetic.zig` - Fused Memory Operations
 **Functions**:
-- `push_mload_inline()` / `push_mload_pointer()` - PUSH + MLOAD fusion
-- `push_mstore_inline()` / `push_mstore_pointer()` - PUSH + MSTORE fusion
-- `push_mstore8_inline()` / `push_mstore8_pointer()` - PUSH + MSTORE8 fusion
+- `push_mload_inline()` - PUSH + MLOAD fusion, offset fits 64 bits
+- `push_mstore_inline()` - PUSH + MSTORE fusion, offset fits 64 bits
+- `push_mstore8_inline()` - PUSH + MSTORE8 fusion, offset fits 64 bits
+- `push_memory_out_of_bounds()` - PUSH + MLOAD/MSTORE/MSTORE8 with an offset wider than 64 bits; halts with OutOfBounds
 
 #### `handlers_jump_synthetic.zig` - Optimized Jump Operations
 **Functions**:
 - `jump_to_static_location()` - Direct jump without binary search
 - `jumpi_to_static_location()` - Direct conditional jump without binary search
-- `push_jump_inline()` / `push_jump_pointer()` - PUSH + JUMP fusion
-- `push_jumpi_inline()` / `push_jumpi_pointer()` - PUSH + JUMPI fusion
+- `invalid_jump_target()` - Target of a taken static jump to a non-JUMPDEST; raises InvalidJump
+- `block_begin()` - Charges a fall-through basic block's gas and checks its stack
 
 #### `handlers_advanced_synthetic.zig` - Complex Fusion Patterns
 **Functions**:
 - `multi_push_2()` / `multi_push_3()` - Push multiple values efficiently
 - `multi_pop_2()` / `multi_pop_3()` - Pop multiple values efficiently
 - `iszero_jumpi()` - Combined zero check and conditional jump
+- `compareJumpi(synthetic)` - handler of `EQ_JUMPI`, `LT_JUMPI`, `GT_JUMPI` (`EQ|LT|GT; PUSH target; JUMPI`)
+- `push_add_dup1_inline()` / `pushAddDup1Wide(synthetic)` - `PUSH; ADD; DUP1` with the operand in 1 or 2-4 inline limbs
 - `function_dispatch()` - Optimized function selector matching
 - `callvalue_check()` - Optimized payable function check
 - `push0_revert()` - Efficient revert with no data
@@ -337,7 +344,7 @@ pub fn jumpi(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
 ### Stack Handlers (0x50, 0x5F, 0x60-0x7F, 0x80-0x8F, 0x90-0x9F)
 - Stack removal: POP
 - Zero push: PUSH0 (EIP-3855)
-- Push operations: PUSH1-PUSH32 (with inline/pointer optimization)
+- Push operations: PUSH1-PUSH32 (values stored as 1 to 4 inline 64-bit limbs)
 - Duplication: DUP1-DUP16  
 - Swapping: SWAP1-SWAP16
 
@@ -365,33 +372,41 @@ The instruction handlers include several synthetic variants that fuse multiple o
 ### Bytecode Fusion Patterns
 
 #### PUSH+Arithmetic Fusion
-- **PUSH_ADD_INLINE/POINTER** - Combines PUSH + ADD in single operation
-- **PUSH_MUL_INLINE/POINTER** - Combines PUSH + MUL in single operation
-- **PUSH_DIV_INLINE/POINTER** - Combines PUSH + DIV in single operation
-- **PUSH_SUB_INLINE/POINTER** - Combines PUSH + SUB in single operation
+- **PUSH_ADD_INLINE / PUSH_ADD_LIMBS2..4** - Combines PUSH + ADD in single operation
+- **PUSH_MUL_INLINE / PUSH_MUL_LIMBS2..4** - Combines PUSH + MUL in single operation
+- **PUSH_DIV_INLINE / PUSH_DIV_LIMBS2..4** - Combines PUSH + DIV in single operation
+- **PUSH_SUB_INLINE / PUSH_SUB_LIMBS2..4** - Combines PUSH + SUB in single operation
 
 #### PUSH+Bitwise Fusion
-- **PUSH_AND_INLINE/POINTER** - Combines PUSH + AND in single operation
-- **PUSH_OR_INLINE/POINTER** - Combines PUSH + OR in single operation
-- **PUSH_XOR_INLINE/POINTER** - Combines PUSH + XOR in single operation
+- **PUSH_AND_INLINE / PUSH_AND_LIMBS2..4** - Combines PUSH + AND in single operation
+- **PUSH_OR_INLINE / PUSH_OR_LIMBS2..4** - Combines PUSH + OR in single operation
+- **PUSH_XOR_INLINE / PUSH_XOR_LIMBS2..4** - Combines PUSH + XOR in single operation
+- **AND_MASK160** - Combines `PUSH (2^160 - 1)` + AND; carries no metadata
+- **PUSH_SHL_INLINE / PUSH_SHR_INLINE** - Combines PUSH0/PUSH1 + SHL/SHR on forks that define the shifts
 
 #### PUSH+Memory Fusion
-- **PUSH_MLOAD_INLINE/POINTER** - Combines PUSH + MLOAD in single operation
-- **PUSH_MSTORE_INLINE/POINTER** - Combines PUSH + MSTORE in single operation
+- **PUSH_MLOAD_INLINE** - Combines PUSH + MLOAD in single operation
+- **PUSH_MSTORE_INLINE** - Combines PUSH + MSTORE in single operation
+- **PUSH_MSTORE8_INLINE** - Combines PUSH + MSTORE8 in single operation
+- **PUSH_MEMORY_OUT_OF_BOUNDS** - PUSH + MLOAD/MSTORE/MSTORE8 with an offset wider than 64 bits; halts with OutOfBounds
 
 #### Advanced Fusion Patterns
 - **MULTI_PUSH_2/3** - Push multiple values in single operation
 - **ISZERO_JUMPI** - Combined zero check and conditional jump
+- **EQ_JUMPI / LT_JUMPI / GT_JUMPI** - Combined comparison and conditional jump to a target resolved at build time
+- **PUSH_ADD_DUP1_INLINE / PUSH_ADD_DUP1_LIMBS2..4** - Combines PUSH + ADD + DUP1 in single operation
 - **JUMP_TO_STATIC_LOCATION** - Direct jump without binary search
 - **JUMPI_TO_STATIC_LOCATION** - Direct conditional jump without binary search
 - **FUNCTION_DISPATCH** - Optimized function selector matching
 - **CALLVALUE_CHECK** - Optimized payable function check
 
-### Inline vs Pointer Values
+### Inline Operand Limbs
 
-Synthetic operations distinguish between:
-- **Inline values** (≤8 bytes): Stored directly in dispatch metadata
-- **Pointer values** (>8 bytes): Stored in constant pool, referenced by index
+Every fused operand is stored in the dispatch schedule as 64-bit limbs, least significant first:
+- **`*_INLINE`** (value fits 64 bits): one limb after the handler
+- **`*_LIMBS2`, `*_LIMBS3`, `*_LIMBS4`** (wider value): two, three or four limbs after the handler
+
+The limb count comes from the value, not the PUSH width. PUSH0 fuses like PUSH1-PUSH32 on forks that define it.
 
 ## Error Handling
 

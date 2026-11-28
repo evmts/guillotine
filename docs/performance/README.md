@@ -70,8 +70,7 @@ pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
 pub const Item = union(enum) {
     opcode_handler: OpcodeHandler,          // Function pointer
     jump_dest: JumpDestMetadata,            // Gas cost, stack requirements
-    push_inline: PushInlineMetadata,        // One 64-bit limb of a PUSH value (PUSH9-32 use 2-4)
-    push_pointer: PushPointerMetadata,      // Fused PUSH+op operand wider than 64 bits
+    push_inline: PushInlineMetadata,        // One 64-bit limb of a PUSH value or fused operand (wide values use 2-4)
     pc: PcMetadata,                         // PC opcode metadata
     jump_static: JumpStaticMetadata,        // Pre-resolved jump destination
     first_block_gas: FirstBlockMetadata,    // Basic block gas requirement
@@ -132,13 +131,17 @@ src/
 Common patterns detected and combined:
 
 ```zig
-// src/opcodes/opcode_synthetic.zig:17-60
+// src/opcodes/opcode_synthetic.zig
 pub const OpcodeSynthetic = enum(u8) {
     PUSH_ADD_INLINE = 0xA5,           // PUSH + ADD
     PUSH_MUL_INLINE = 0xA7,           // PUSH + MUL
     PUSH_MSTORE_INLINE = 0xB3,        // PUSH + MSTORE
+    AND_MASK160 = 0xC0,               // PUSH (2^160 - 1) + AND
+    PUSH_SHL_INLINE = 0xC1,           // PUSH0/PUSH1 + SHL
     ISZERO_JUMPI = 0xC3,              // ISZERO + PUSH + JUMPI
+    EQ_JUMPI = 0xC4,                  // EQ + PUSH + JUMPI (also LT_JUMPI, GT_JUMPI)
     PUSH_ADD_DUP1_INLINE = 0xCB,      // PUSH + ADD + DUP1
+    PUSH_ADD_LIMBS2 = 0xD0,           // PUSH + ADD, operand in 2 inline limbs (LIMBS3, LIMBS4 likewise)
     // ... every listed fusion is emitted by the schedule builder
 };
 ```
@@ -162,8 +165,7 @@ Push values embedded directly in schedule:
 // PUSH values are stored inline as 64-bit limbs: 1 for PUSH1-8, up to 4 for PUSH25-32
 push_inline: PushInlineMetadata { .value: u64 }
 
-// Only a fused PUSH+op whose operand is wider than 64 bits points into the arena
-push_pointer: PushPointerMetadata { .value_ptr: *const u256 }
+// A fused PUSH+op stores its operand the same way: 1 limb (`*_INLINE`) or 2-4 (`*_LIMBS2..4`)
 ```
 
 ### 4. Gas Batching

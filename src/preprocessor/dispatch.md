@@ -8,7 +8,7 @@ The `dispatch.zig` file implements the core Preprocessor for Guillotine's dispat
 ### Strengths
 - **Well-structured architecture**: Clean separation between preprocessing and execution phases
 - **Comprehensive validation**: `validateOpcodeHandler` provides thorough compile-time and runtime checks
-- **Memory efficiency**: Smart use of inline vs pointer metadata based on value sizes
+- **Memory efficiency**: Every PUSH value and fused operand is stored as 1 to 4 inline 64-bit limbs
 - **Cache-friendly design**: Linear dispatch schedule layout optimizes CPU cache utilization
 - **Extensive opcode coverage**: Handles all standard opcodes plus synthetic fusion opcodes
 - **Good documentation**: Comments explain complex logic (e.g., stack effect calculations, interpolation search)
@@ -57,7 +57,7 @@ const new_gas = std.math.add(u64, gas, gas_to_add) catch gas;
 
 **Gaps**:
 - `calculateFirstBlockInfo` stack effect calculations
-- `processPushOpcode` inline vs pointer decision logic
+- `processPushOpcode` and `handleFusionOperation` limb-count logic
 - `validateOpcodeHandler` validation rules
 - `handleFusionOperation`, `handleMemoryFusion`, `handleStaticJumpFusion` fusion logic
 - `resolveStaticJumpsWithArray` jump resolution algorithm
@@ -77,30 +77,18 @@ const new_gas = std.math.add(u64, gas, gas_to_add) catch gas;
 
 ### 3. Incomplete Metadata Cleanup
 
-**Location**: Lines 1164-1175 (DispatchSchedule.deinit)
+**Location**: `DispatchSchedule.deinit`
 
 ```zig
 pub fn deinit(self: *DispatchSchedule) void {
-    // Free individually allocated u256 values
-    for (self.items) |item| {
-        switch (item) {
-            .push_pointer => |push_data| {
-                self.allocator.destroy(push_data.value_ptr);
-            },
-            else => {},
-        }
-    }
+    self.jump_table.deinit(self.allocator);
     self.allocator.free(self.items);
 }
 ```
 
-**Problem**: Only frees `push_pointer` metadata, but not other heap-allocated metadata
+**Analysis**: No metadata item owns a separate allocation. `jump_static` uses `*const anyopaque` which points to schedule items, and every other metadata type, including PUSH values and fused PUSH + op operands (`push_inline` limbs), is inline. Freeing `items` and the jump table releases the whole schedule.
 
-**Analysis**: Looking at the code, `jump_static` uses `*const anyopaque` which points to schedule items (not separately allocated), and other metadata types are inline. So this appears correct, but it's not documented.
-
-**Risk Level**: LOW (likely correct but unclear)
-
-**Recommendation**: Add comment explaining which metadata types require cleanup and why others don't
+**Risk Level**: LOW
 
 ### 4. Validation Schedule Mismatch
 
@@ -128,21 +116,16 @@ if (comptime (builtin_mode != .Debug and builtin_mode != .ReleaseSafe)) return;
 
 ### 5. Memory Safety Concerns
 
-**Location**: Lines 56-61 (processPushOpcode)
+**Location**: `processPushOpcode`, `handleFusionOperation`
 
 ```zig
-// Allocate individual u256 value on heap
-const value_ptr = try allocator.create(FrameType.WordType);
-errdefer allocator.destroy(value_ptr);
-value_ptr.* = data.value;
-try schedule_items.append(allocator, .{ .push_pointer = .{ .value_ptr = value_ptr } });
+try schedule_items.append(schedule_allocator, .{ .opcode_handler = opcode_handlers.*[push_opcode] });
+try appendLimbs(schedule_items, schedule_allocator, data.value, pushLimbCount(data.size));
 ```
 
-**Issue**: Proper errdefer usage, but no corresponding tracking for total allocations
+**Analysis**: A PUSH value or fused operand is appended to the schedule as 1 to 4 inline `push_inline` limbs, least significant first. No value is allocated on the heap, so the only allocation to track is the item list itself.
 
-**Risk Level**: LOW (code is correct, but tracking would help)
-
-**Recommendation**: Consider adding allocation counter for debugging and leak detection
+**Risk Level**: LOW
 
 ### 6. Duplicate STOP Handlers
 
@@ -253,12 +236,11 @@ if (min_required < min_stack) {
 
 **Current Behavior**:
 - Schedule size is O(n) where n = bytecode size
-- Additional allocations for push_pointer values
 - Jump table is O(m) where m = number of JUMPDESTs
 
 **Risk Level**: MEDIUM
 - Maximum bytecode size is 24KB (EVM limit)
-- Worst case: every byte is PUSH32 followed by fusion = ~48KB schedule + ~24KB u256 values
+- Worst case: every byte is PUSH32 followed by fusion = 5 schedule items (40 bytes) per 34 bytes of code, the value stored inline as 4 limbs
 - Jump table worst case: every other byte is JUMPDEST = ~12K entries
 
 **Analysis**: Memory usage is bounded by EVM limits, but should be documented
@@ -316,15 +298,7 @@ schedule[unresolved.schedule_index].jump_static = .{
 
 ### 3. Memory Allocations
 
-**Issue**: Individual heap allocations for each large PUSH value (lines 57, 686, 710, etc.)
-
-**Impact**: Potential memory fragmentation, allocation overhead
-
-**Alternative**: Allocate single arena for all u256 values, store offsets instead of pointers
-
-**Tradeoff**: Current approach is simpler and memory is freed together with schedule
-
-**Recommendation**: Profile memory allocator performance; optimize if bottleneck
+**Status**: Building a schedule allocates the item list and the jump table. PUSH values and fused PUSH + op operands wider than 64 bits are stored as 2 to 4 inline limbs in the item list, so no value has its own allocation and handlers read operands without a pointer dereference.
 
 ## Missing Features
 

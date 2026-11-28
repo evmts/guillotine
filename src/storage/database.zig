@@ -25,6 +25,10 @@
 //! ephemeral overlay (accounts, deletions, persistent storage, transient storage
 //! and code).
 //!
+//! The log (`undo_log.zig`) is an order stream of one-byte tags plus one payload
+//! array per kind of write, so a storage write records 85 bytes rather than an
+//! entry sized for an account, and discarding a layer scans only the tags.
+//!
 //! Rollback never allocates and cannot fail once a snapshot exists. All fallible
 //! work (growing the undo log and the target map) happens when the write is
 //! recorded. Restoring a value writes through an existing entry, removes an entry,
@@ -94,6 +98,7 @@ const EMPTY_STORAGE_ROOT = [_]u8{
 
 const slot_store = @import("slot_store.zig");
 const slot_hash = @import("slot_hash.zig");
+const undo = @import("undo_log.zig");
 const SlotKey = slot_store.SlotKey;
 pub const SlotStore = slot_store.SlotStore;
 
@@ -118,7 +123,7 @@ pub const Database = struct {
     /// Open snapshots, oldest first. Each one is a position in `undo_log`.
     snapshots: std.ArrayList(Snapshot),
     /// Previous values of every write made while a snapshot is open, oldest first.
-    undo_log: std.ArrayList(UndoEntry),
+    undo_log: undo.UndoLog,
     /// Delegate of every designator `set_code` has seen, by code hash. The mapping
     /// is a property of the code's content, so entries are never undone or removed.
     delegation_targets: std.HashMap([32]u8, [20]u8, CodeHashContext, std.hash_map.default_max_load_percentage),
@@ -208,27 +213,10 @@ pub const Database = struct {
     };
 
     /// The map a write landed in.
-    const Layer = enum(u1) { base, overlay };
+    const Layer = undo.Layer;
 
     /// What a layer held for an account before a write.
-    const PreviousAccount = union(enum) {
-        /// The layer had no entry for the address.
-        absent,
-        /// The layer held a deletion tombstone (overlay only).
-        deleted,
-        /// The layer held this account.
-        present: Account,
-    };
-
-    /// One undone-able write. `noop` replaces entries whose layer was discarded.
-    const UndoEntry = union(enum) {
-        account: struct { layer: Layer, address: [20]u8, previous: PreviousAccount },
-        storage: struct { layer: Layer, key: StorageKey, previous: ?u256 },
-        transient: struct { layer: Layer, key: StorageKey, previous: ?u256 },
-        /// Code inserted under `hash`. Code is content-addressed, so undo removes it.
-        code: struct { layer: Layer, hash: [32]u8 },
-        noop,
-    };
+    const PreviousAccount = undo.PreviousAccount;
 
     const ArrayHashContext = struct {
         pub fn hash(self: @This(), s: anytype) u64 {
@@ -297,7 +285,7 @@ pub const Database = struct {
     /// table was written, so a clean overlay skips the undo-log scan as well.
     fn clearOverlay(self: *Database) void {
         const dirty = self.overlay_dirty;
-        if (dirty.any()) self.discardUndoEntriesFor(.overlay);
+        if (dirty.any()) self.undo_log.discardLayer(.overlay);
         if (dirty.accounts or self.overlay_accounts.count() != 0) self.overlay_accounts.clearRetainingCapacity();
         if (dirty.storage or self.overlay_storage.count() != 0) self.overlay_storage.clearRetainingCapacity();
         if (dirty.transient or self.overlay_transient.count() != 0) self.overlay_transient.clearRetainingCapacity();
@@ -404,33 +392,36 @@ pub const Database = struct {
         return self.snapshots.items.len != 0;
     }
 
-    /// Make room for one undo entry, so that recording after the map write cannot fail.
-    inline fn reserveUndo(self: *Database) Error!void {
-        if (self.recording()) try self.undo_log.ensureUnusedCapacity(self.allocator, 1);
+    /// Make room for one undo record of `kind`, so that recording after the map
+    /// write cannot fail.
+    inline fn reserveUndo(self: *Database, comptime kind: undo.Kind) Error!void {
+        if (self.recording()) try self.undo_log.reserve(self.allocator, kind);
     }
 
-    /// Record `entry` in space reserved by `reserveUndo`.
-    inline fn recordUndo(self: *Database, entry: UndoEntry) void {
-        if (self.recording()) self.undo_log.appendAssumeCapacity(entry);
+    /// Record an account write in space reserved by `reserveUndo(.account)`.
+    inline fn recordAccountUndo(self: *Database, layer: Layer, address: [20]u8, previous: PreviousAccount) void {
+        if (self.recording()) self.undo_log.pushAccount(layer, address, previous);
     }
 
-    /// Replace the undo entries of a discarded layer with no-ops.
-    fn discardUndoEntriesFor(self: *Database, layer: Layer) void {
-        for (self.undo_log.items) |*entry| {
-            const entry_layer = switch (entry.*) {
-                .account => |e| e.layer,
-                .storage => |e| e.layer,
-                .transient => |e| e.layer,
-                .code => |e| e.layer,
-                .noop => continue,
-            };
-            if (entry_layer == layer) entry.* = .noop;
-        }
+    /// Record a slot write in space reserved by `reserveUndo(kind)`.
+    inline fn recordSlotUndo(
+        self: *Database,
+        comptime kind: undo.Kind,
+        layer: Layer,
+        key: StorageKey,
+        previous: ?u256,
+    ) void {
+        if (self.recording()) self.undo_log.pushSlot(kind, layer, key, previous);
+    }
+
+    /// Record a code insertion in space reserved by `reserveUndo(.code)`.
+    inline fn recordCodeUndo(self: *Database, layer: Layer, hash: [32]u8) void {
+        if (self.recording()) self.undo_log.pushCode(layer, hash);
     }
 
     /// Write `value` into a tombstone-capable account map and record what it replaces.
     fn writeLayeredAccount(self: *Database, map: anytype, layer: Layer, address: [20]u8, value: ?Account) Error!void {
-        try self.reserveUndo();
+        try self.reserveUndo(.account);
         if (layer == .overlay) self.overlay_dirty.accounts = true;
         const slot = try map.getOrPut(address);
         const previous: PreviousAccount = if (!slot.found_existing)
@@ -439,29 +430,33 @@ pub const Database = struct {
             .{ .present = account }
         else
             .deleted;
-        self.recordUndo(.{ .account = .{ .layer = layer, .address = address, .previous = previous } });
+        self.recordAccountUndo(layer, address, previous);
         slot.value_ptr.* = value;
     }
 
     /// Write a slot into a storage layer and record what it replaces. `hash` is
     /// the slot's `slot_hash`. The store keeps its per-address non-zero count.
     fn writeSlot(self: *Database, store: *SlotStore, layer: Layer, key: StorageKey, hash: u64, value: u256) Error!void {
-        try self.reserveUndo();
+        const should_record = if (self.snapshots.items.len == 0)
+            false
+        else
+            !self.undo_log.isTopLiveSlot(self.snapshots.items[self.snapshots.items.len - 1].undo_len, .storage, layer, key);
+        if (should_record) try self.undo_log.reserve(self.allocator, .storage);
         if (layer == .overlay) self.overlay_dirty.storage = true;
         const previous = try store.putHashed(key, hash, value);
-        self.recordUndo(.{ .storage = .{ .layer = layer, .key = key, .previous = previous } });
+        if (should_record) self.undo_log.pushSlot(.storage, layer, key, previous);
     }
 
     /// Write a transient slot and record what it replaces.
     fn writeTransientSlot(self: *Database, map: anytype, layer: Layer, key: StorageKey, value: u256) Error!void {
-        try self.reserveUndo();
+        try self.reserveUndo(.transient);
         switch (layer) {
             .base => self.transient_dirty = true,
             .overlay => self.overlay_dirty.transient = true,
         }
         const slot = try map.getOrPut(key);
         const previous: ?u256 = if (slot.found_existing) slot.value_ptr.* else null;
-        self.recordUndo(.{ .transient = .{ .layer = layer, .key = key, .previous = previous } });
+        self.recordSlotUndo(.transient, layer, key, previous);
         slot.value_ptr.* = value;
     }
 
@@ -489,9 +484,8 @@ pub const Database = struct {
     }
 
     /// Undo one recorded write. Never allocates and cannot fail.
-    fn applyUndo(self: *Database, entry: UndoEntry) void {
-        switch (entry) {
-            .noop => {},
+    fn applyUndo(self: *Database, record: undo.Record) void {
+        switch (record) {
             .account => |e| switch (e.layer) {
                 .base => switch (e.previous) {
                     .absent, .deleted => _ = self.accounts.remove(e.address),
@@ -556,13 +550,10 @@ pub const Database = struct {
         if (self.overlay_active) {
             return self.writeLayeredAccount(&self.overlay_accounts, .overlay, address, account);
         }
-        try self.reserveUndo();
+        try self.reserveUndo(.account);
         const slot = try self.accounts.getOrPut(address);
-        self.recordUndo(.{ .account = .{
-            .layer = .base,
-            .address = address,
-            .previous = if (slot.found_existing) .{ .present = slot.value_ptr.* } else .absent,
-        } });
+        const previous: PreviousAccount = if (slot.found_existing) .{ .present = slot.value_ptr.* } else .absent;
+        self.recordAccountUndo(.base, address, previous);
         slot.value_ptr.* = account;
     }
 
@@ -578,8 +569,8 @@ pub const Database = struct {
             return self.writeLayeredAccount(&self.overlay_accounts, .overlay, address, null);
         }
         const existing = self.accounts.get(address) orelse return;
-        try self.reserveUndo();
-        self.recordUndo(.{ .account = .{ .layer = .base, .address = address, .previous = .{ .present = existing } } });
+        try self.reserveUndo(.account);
+        self.recordAccountUndo(.base, address, .{ .present = existing });
         _ = self.accounts.remove(address);
     }
 
@@ -809,7 +800,7 @@ pub const Database = struct {
         }
         if (self.code_storage.contains(hash)) return hash;
 
-        try self.reserveUndo();
+        try self.reserveUndo(.code);
 
         // Make a copy of the code to own it
         const code_copy = self.allocator.alloc(u8, code.len) catch return Error.OutOfMemory;
@@ -819,10 +810,10 @@ pub const Database = struct {
         if (self.overlay_active) {
             self.overlay_dirty.code = true;
             try self.overlay_code.put(hash, code_copy);
-            self.recordUndo(.{ .code = .{ .layer = .overlay, .hash = hash } });
+            self.recordCodeUndo(.overlay, hash);
         } else {
             try self.code_storage.put(hash, code_copy);
-            self.recordUndo(.{ .code = .{ .layer = .base, .hash = hash } });
+            self.recordCodeUndo(.base, hash);
         }
         return hash;
     }
@@ -853,14 +844,7 @@ pub const Database = struct {
         // Undo entries for cleared slots must not bring the values back. Entries
         // older than the innermost nested view belong to the enclosing view, whose
         // transient slots that view's discard restores, so they are kept.
-        for (self.undo_log.items[self.transientClearStart(layer)..]) |*entry| {
-            switch (entry.*) {
-                .transient => |e| if (e.layer == layer) {
-                    entry.* = .noop;
-                },
-                else => {},
-            }
-        }
+        self.undo_log.discardTransient(layer, self.transientClearStart(layer));
         switch (layer) {
             .base => {
                 self.transient_storage.clearRetainingCapacity();
@@ -888,7 +872,7 @@ pub const Database = struct {
     pub fn create_snapshot(self: *Database) Error!u64 {
         errdefer self.noteAllocationFailure();
         const snapshot_id = self.next_snapshot_id;
-        try self.snapshots.append(self.allocator, .{ .id = snapshot_id, .undo_len = self.undo_log.items.len });
+        try self.snapshots.append(self.allocator, .{ .id = snapshot_id, .undo_len = self.undo_log.len() });
         self.next_snapshot_id += 1;
         return snapshot_id;
     }
@@ -914,10 +898,8 @@ pub const Database = struct {
     pub fn revert_to_depth(self: *Database, depth: usize) void {
         if (self.snapshots.items.len <= depth) return;
         const undo_len = self.snapshots.items[depth].undo_len;
-        while (self.undo_log.items.len > undo_len) {
-            const entry = self.undo_log.items[self.undo_log.items.len - 1];
-            self.undo_log.items.len -= 1;
-            self.applyUndo(entry);
+        while (self.undo_log.len() > undo_len) {
+            if (self.undo_log.pop()) |record| self.applyUndo(record);
         }
         self.snapshots.shrinkRetainingCapacity(depth);
     }
@@ -928,7 +910,7 @@ pub const Database = struct {
     pub fn commit_to_depth(self: *Database, depth: usize) void {
         if (self.snapshots.items.len <= depth) return;
         self.snapshots.shrinkRetainingCapacity(depth);
-        if (depth == 0) self.undo_log.clearRetainingCapacity();
+        if (depth == 0) self.undo_log.clear();
     }
 
     /// Revert state to the given snapshot and close it together with every snapshot
@@ -944,7 +926,7 @@ pub const Database = struct {
     pub fn commit_snapshot(self: *Database, snapshot_id: u64) Error!void {
         const index = self.snapshotIndex(snapshot_id) orelse return Error.SnapshotNotFound;
         _ = self.snapshots.orderedRemove(index);
-        if (self.snapshots.items.len == 0) self.undo_log.clearRetainingCapacity();
+        if (self.snapshots.items.len == 0) self.undo_log.clear();
     }
 
     // EIP-7702 Delegation operations
@@ -2858,16 +2840,16 @@ test "Database snapshot is O(1): it records a position, not a copy of the state"
 
     const snapshot = try db.create_snapshot();
     try testing.expectEqual(@as(usize, 1), db.snapshot_depth());
-    try testing.expectEqual(@as(usize, 0), db.undo_log.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.len());
 
     const address = @as([20]u8, @splat(0xAA));
     try db.set_storage(address, 1, 2);
-    try testing.expectEqual(@as(usize, 1), db.undo_log.items.len);
+    try testing.expectEqual(@as(usize, 1), db.undo_log.len());
 
     try db.revert_to_snapshot(snapshot);
     try testing.expectEqual(@as(u256, 0), try db.get_storage(address, 1));
     try testing.expectEqual(@as(usize, 1000), db.storage.count());
-    try testing.expectEqual(@as(usize, 0), db.undo_log.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.len());
 }
 
 test "Database revert restores accounts, deletions, storage, transient storage and code" {
@@ -2963,7 +2945,7 @@ test "Database failed write under a snapshot leaves state and undo log unchanged
     try testing.expectEqual(@as(?Database.Error, null), db.failure);
     try testing.expectError(Database.Error.OutOfMemory, db.set_storage(address, 1, 2));
     try testing.expectEqual(@as(u256, 1), try db.get_storage(address, 1));
-    try testing.expectEqual(@as(usize, 0), db.undo_log.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.len());
     // The failure stays readable after the caller has handled the error.
     try testing.expectEqual(@as(?Database.Error, Database.Error.OutOfMemory), db.failure);
 
@@ -2993,7 +2975,7 @@ test "Database nested snapshots: inner commit stays undoable by the outer revert
 
     try db.revert_to_snapshot(outer);
     try testing.expectEqual(@as(u256, 1), try db.get_storage(address, 1));
-    try testing.expectEqual(@as(usize, 0), db.undo_log.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.len());
 }
 
 test "Database revert_to_depth closes leaked snapshots" {
@@ -3138,6 +3120,9 @@ test "Database transaction: enclosing snapshot undoes a committed transaction" {
 
 test {
     _ = @import("slot_store.zig");
+    _ = @import("undo_log.zig");
+    _ = @import("database_undo_test.zig");
+    _ = @import("database_undo_oom_test.zig");
     _ = @import("database_proxy.zig");
 }
 
@@ -3160,7 +3145,7 @@ test "Database clear_account_storage zeroes only that account and is undone by r
     try testing.expectEqual(@as(u256, 99), try db.get_storage(neighbour, 1));
     // One undo entry per non-zero slot of the account: the cost does not depend
     // on the rest of the database.
-    try testing.expectEqual(@as(usize, 2), db.undo_log.items.len);
+    try testing.expectEqual(@as(usize, 2), db.undo_log.len());
 
     try db.revert_to_snapshot(snapshot);
     try testing.expectEqual(@as(u256, 11), try db.get_storage(doomed, 1));
@@ -3358,7 +3343,7 @@ test "Database commit_to_depth keeps writes and leaves them undoable by outer sn
     _ = try db.create_snapshot();
     try db.set_storage(address, 1, 4);
     db.commit_to_depth(0);
-    try testing.expectEqual(@as(usize, 0), db.undo_log.items.len);
+    try testing.expectEqual(@as(usize, 0), db.undo_log.len());
     try testing.expectEqual(@as(u256, 4), try db.get_storage(address, 1));
 }
 

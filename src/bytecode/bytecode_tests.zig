@@ -7,8 +7,9 @@ const ArrayList = std.ArrayListAligned;
 const Opcode = @import("../opcodes/opcode.zig").Opcode;
 const bytecode_config = @import("bytecode_config.zig");
 const BytecodeConfig = bytecode_config.BytecodeConfig;
-const BytecodeDefault = @import("bytecode.zig").BytecodeDefault;
-const Bytecode = @import("bytecode.zig").Bytecode;
+const bytecode_module = @import("bytecode.zig");
+const BytecodeDefault = bytecode_module.BytecodeDefault;
+const Bytecode = bytecode_module.Bytecode;
 
 // Constants used in tests
 const default_config = BytecodeConfig{};
@@ -50,7 +51,7 @@ test "snailtracer bytecode JUMP to 0x2e0 validation" {
     const allocator = std.testing.allocator;
 
     // Read the snailtracer bytecode
-    const bytecode_hex = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/_test_utils/fixtures/snailtracer/bytecode.txt", allocator, .limited(1024 * 1024));
+    const bytecode_hex = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "fixtures/snailtracer/bytecode.txt", allocator, .limited(1024 * 1024));
     defer allocator.free(bytecode_hex);
 
     // Count valid hex characters
@@ -98,7 +99,7 @@ test "snailtracer bytecode JUMP to 0x2e0 validation" {
     // Let's also check what opcode is at PC=0x2e0
     const opcode_at_2e0 = bytecode.get(0x2e0);
 
-    std.log.warn("PC=0x2e0: opcode=0x{x}, isValidJumpDest={}", .{ opcode_at_2e0 orelse 0xFF, is_valid_jumpdest });
+    log.debug("PC=0x2e0: opcode=0x{x}, isValidJumpDest={}", .{ opcode_at_2e0 orelse 0xFF, is_valid_jumpdest });
 
     // Check if there's any PUSH instruction containing 0x02e0 as data
     // that might be mistaken for a jump target
@@ -111,10 +112,10 @@ test "snailtracer bytecode JUMP to 0x2e0 validation" {
             const val = (@as(u16, bytecode.get_unsafe(@intCast(pc + 1))) << 8) |
                 @as(u16, bytecode.get_unsafe(@intCast(pc + 2)));
             if (val == 0x02e0) {
-                std.log.warn("Found PUSH2 0x02e0 at PC=0x{x}", .{pc});
+                log.debug("Found PUSH2 0x02e0 at PC=0x{x}", .{pc});
                 // Check if it's followed by a JUMP
                 if (pc + 3 < bytecode.len() and bytecode.get_unsafe(@intCast(pc + 3)) == 0x56) {
-                    std.log.warn("  Followed by JUMP at PC=0x{x}", .{pc + 3});
+                    log.debug("  Followed by JUMP at PC=0x{x}", .{pc + 3});
                 }
             }
             pc += 3;
@@ -187,7 +188,8 @@ test "Bytecode.getInstructionSize and getNextPc" {
     try std.testing.expectEqual(@as(BytecodeDefault.PcType, 1), bytecode.getInstructionSize(100)); // Out of bounds
     try std.testing.expectEqual(@as(?BytecodeDefault.PcType, 2), bytecode.getNextPc(0)); // After PUSH1
     try std.testing.expectEqual(@as(?BytecodeDefault.PcType, 3), bytecode.getNextPc(2)); // After ADD
-    try std.testing.expectEqual(@as(?BytecodeDefault.PcType, 36), bytecode.getNextPc(3)); // After PUSH32
+    // The PUSH32 at 3 ends exactly at the end of the code: no next instruction.
+    try std.testing.expectEqual(@as(?BytecodeDefault.PcType, null), bytecode.getNextPc(3));
     try std.testing.expectEqual(@as(?BytecodeDefault.PcType, null), bytecode.getNextPc(100)); // Out of bounds
 }
 
@@ -203,19 +205,18 @@ test "Bytecode.analyzeJumpDests" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
     const Context = struct {
-        // https://ziglang.org/documentation/master/std/#std.array_list.Aligned
-        jumpdests: std.ArrayList(BytecodeDefault.PcType),
+        jumpdests: [4]BytecodeDefault.PcType = @splat(0),
+        count: usize = 0,
         fn callback(self: *@This(), pc: BytecodeDefault.PcType) void {
-            self.jumpdests.append(std.testing.allocator, pc) catch unreachable;
+            if (self.count < self.jumpdests.len) self.jumpdests[self.count] = pc;
+            self.count += 1;
         }
     };
-    var jumpdests_list = try std.ArrayList(BytecodeDefault.PcType).initCapacity(std.testing.allocator, 0);
-    defer jumpdests_list.deinit(std.testing.allocator);
-    var context = Context{ .jumpdests = jumpdests_list };
+    var context = Context{};
     bytecode.analyzeJumpDests(&context, Context.callback);
-    try std.testing.expectEqual(@as(usize, 2), context.jumpdests.items.len);
-    try std.testing.expectEqual(@as(BytecodeDefault.PcType, 3), context.jumpdests.items[0]);
-    try std.testing.expectEqual(@as(BytecodeDefault.PcType, 7), context.jumpdests.items[1]);
+    try std.testing.expectEqual(@as(usize, 2), context.count);
+    try std.testing.expectEqual(@as(BytecodeDefault.PcType, 3), context.jumpdests[0]);
+    try std.testing.expectEqual(@as(BytecodeDefault.PcType, 7), context.jumpdests[1]);
 }
 
 test "Bytecode validation - invalid opcode" {
@@ -289,13 +290,8 @@ test "Bytecode.getStats - basic stats" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Check opcode counts
     try std.testing.expectEqual(@as(u32, 2), stats.opcode_counts[@backingInt(Opcode.PUSH1)]);
@@ -326,13 +322,8 @@ test "Bytecode.getStats - potential fusions" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Check for PUSH+JUMP fusion
     try std.testing.expectEqual(@as(usize, 2), stats.potential_fusions.len);
@@ -358,13 +349,8 @@ test "Bytecode.getStats - jumpdests and jumps" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Check jumpdests
     try std.testing.expectEqual(@as(usize, 2), stats.jumpdests.len);
@@ -394,13 +380,8 @@ test "Bytecode.getStats - backwards jumps (loops)" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Check backwards jumps
     try std.testing.expectEqual(@as(usize, 1), stats.backwards_jumps);
@@ -425,13 +406,8 @@ test "Bytecode.getStats - create code detection" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Check if identified as create code
     try std.testing.expect(stats.is_create_code);
@@ -444,13 +420,8 @@ test "Bytecode.getStats - runtime code detection" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Should not be identified as create code
     try std.testing.expect(!stats.is_create_code);
@@ -459,10 +430,15 @@ test "Bytecode.getStats - runtime code detection" {
 test "Bytecode opcode validation" {
     const allocator = std.testing.allocator;
 
-    // Test bytecode with invalid opcode (0x0C is not assigned)
-    const invalid_code = [_]u8{ 0x60, 0x01, 0x0C, 0x00 }; // PUSH1 1 <invalid> STOP
-    const result = BytecodeDefault.init(allocator, &invalid_code);
-    try std.testing.expectError(BytecodeDefault.ValidationError.InvalidOpcode, result);
+    // A byte no opcode is assigned to (0x0C) is valid code: it halts exceptionally
+    // only when executed (Yellow Paper, exceptional halting), so analysis accepts it
+    // and the iterator reports it as an ordinary instruction.
+    const undefined_code = [_]u8{ 0x60, 0x01, 0x0C, 0x00 }; // PUSH1 1 <undefined> STOP
+    var with_undefined = try BytecodeDefault.init(allocator, &undefined_code);
+    defer with_undefined.deinit();
+    try std.testing.expectEqual(@as(usize, 4), with_undefined.len());
+    try std.testing.expect(BytecodeDefault.Iterator.halts_as_invalid[0x0C]);
+    try std.testing.expect(!BytecodeDefault.Iterator.halts_as_invalid[0x01]);
 
     // Test bytecode with all valid opcodes
     const valid_code = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 }; // PUSH1 1 PUSH1 2 ADD STOP
@@ -487,34 +463,32 @@ test "Bytecode EIP-170 runtime size validation" {
     try std.testing.expect(bytecode.len() == default_config.max_bytecode_size + 1);
 }
 
-test "Bytecode initcode validation - EIP-3860" {
+test "Bytecode initcode size - analysis accepts any length its program counter can index" {
     const allocator = std.testing.allocator;
 
-    // Test with valid initcode size (under limit)
-    const valid_initcode = try allocator.alloc(u8, 1000);
-    defer allocator.free(valid_initcode);
-    @memset(valid_initcode, 0x00); // Fill with STOP opcodes
-
-    var bytecode = try BytecodeDefault.initFromInitcode(allocator, valid_initcode);
-    defer bytecode.deinit();
-    try std.testing.expectEqual(@as(usize, 1000), bytecode.len());
-
-    // Test with initcode at exactly the limit
+    // The EIP-3860 limit is enforced by the caller that knows it is running initcode.
+    // Analysis itself accepts the limit, and one byte over it.
     const max_initcode = try allocator.alloc(u8, default_config.max_initcode_size);
     defer allocator.free(max_initcode);
     @memset(max_initcode, 0x00);
 
-    var bytecode2 = try BytecodeDefault.initFromInitcode(allocator, max_initcode);
-    defer bytecode2.deinit();
-    try std.testing.expectEqual(@as(usize, default_config.max_initcode_size), bytecode2.len());
+    var at_limit = try BytecodeDefault.init(allocator, max_initcode);
+    defer at_limit.deinit();
+    try std.testing.expectEqual(@as(usize, default_config.max_initcode_size), at_limit.len());
 
-    // Test with initcode exceeding the limit
-    const oversized_initcode = try allocator.alloc(u8, default_config.max_initcode_size + 1);
-    defer allocator.free(oversized_initcode);
-    @memset(oversized_initcode, 0x00);
+    const over_limit = try allocator.alloc(u8, default_config.max_initcode_size + 1);
+    defer allocator.free(over_limit);
+    @memset(over_limit, 0x00);
 
-    const result = BytecodeDefault.initFromInitcode(allocator, oversized_initcode);
-    try std.testing.expectError(error.InitcodeTooLarge, result);
+    var one_over = try BytecodeDefault.init(allocator, over_limit);
+    defer one_over.deinit();
+    try std.testing.expectEqual(@as(usize, default_config.max_initcode_size + 1), one_over.len());
+
+    // Code the program counter type cannot index, with PUSH32 lookahead, is rejected.
+    const unindexable = try allocator.alloc(u8, std.math.maxInt(BytecodeDefault.PcType));
+    defer allocator.free(unindexable);
+    @memset(unindexable, 0x00);
+    try std.testing.expectError(error.InitcodeTooLarge, BytecodeDefault.init(allocator, unindexable));
 }
 
 test "Bytecode calculateInitcodeGas - EIP-3860" {
@@ -561,13 +535,8 @@ test "Bytecode fusion pattern detection" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Check that all 6 fusion opportunities were detected
     try std.testing.expectEqual(@as(usize, 6), stats.potential_fusions.len);
@@ -608,13 +577,8 @@ test "Bytecode.getStats - all opcode types counted" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Verify counts
     try std.testing.expectEqual(@as(u32, 3), stats.opcode_counts[@backingInt(Opcode.PUSH1)]);
@@ -640,19 +604,19 @@ test "Bytecode.countBitsInRange - basic functionality" {
     bitmap[3] = 0b00000000;
 
     // Test full range (0..32 includes bit 31)
-    try std.testing.expectEqual(@as(usize, 6), BytecodeDefault.countBitsInRange(bitmap, 0, 32));
+    try std.testing.expectEqual(@as(usize, 6), bytecode_module.countBitsInRange(bitmap, 0, 32));
 
     // Test partial ranges
-    try std.testing.expectEqual(@as(usize, 2), BytecodeDefault.countBitsInRange(bitmap, 0, 8));
-    try std.testing.expectEqual(@as(usize, 2), BytecodeDefault.countBitsInRange(bitmap, 8, 16));
-    try std.testing.expectEqual(@as(usize, 1), BytecodeDefault.countBitsInRange(bitmap, 16, 20));
+    try std.testing.expectEqual(@as(usize, 2), bytecode_module.countBitsInRange(bitmap, 0, 8));
+    try std.testing.expectEqual(@as(usize, 2), bytecode_module.countBitsInRange(bitmap, 8, 16));
+    try std.testing.expectEqual(@as(usize, 1), bytecode_module.countBitsInRange(bitmap, 16, 20));
 
     // Test single bit ranges
-    try std.testing.expectEqual(@as(usize, 1), BytecodeDefault.countBitsInRange(bitmap, 0, 1));
-    try std.testing.expectEqual(@as(usize, 0), BytecodeDefault.countBitsInRange(bitmap, 1, 2));
+    try std.testing.expectEqual(@as(usize, 1), bytecode_module.countBitsInRange(bitmap, 0, 1));
+    try std.testing.expectEqual(@as(usize, 0), bytecode_module.countBitsInRange(bitmap, 1, 2));
 
     // Test empty range
-    try std.testing.expectEqual(@as(usize, 0), BytecodeDefault.countBitsInRange(bitmap, 10, 10));
+    try std.testing.expectEqual(@as(usize, 0), bytecode_module.countBitsInRange(bitmap, 10, 10));
 }
 
 test "Bytecode.findNextSetBit - basic functionality" {
@@ -669,51 +633,28 @@ test "Bytecode.findNextSetBit - basic functionality" {
     bitmap[3] = 0b00000000; // none
 
     // Find from start
-    try std.testing.expectEqual(@as(?usize, 0), BytecodeDefault.findNextSetBit(bitmap, 0));
+    try std.testing.expectEqual(@as(?usize, 0), bytecode_module.findNextSetBit(bitmap, 0));
 
     // Find from after first bit
-    try std.testing.expectEqual(@as(?usize, 2), BytecodeDefault.findNextSetBit(bitmap, 1));
+    try std.testing.expectEqual(@as(?usize, 2), bytecode_module.findNextSetBit(bitmap, 1));
 
     // Find from after second bit
-    try std.testing.expectEqual(@as(?usize, 8), BytecodeDefault.findNextSetBit(bitmap, 3));
+    try std.testing.expectEqual(@as(?usize, 8), bytecode_module.findNextSetBit(bitmap, 3));
 
     // Find from middle of byte
-    try std.testing.expectEqual(@as(?usize, 15), BytecodeDefault.findNextSetBit(bitmap, 9));
+    try std.testing.expectEqual(@as(?usize, 15), bytecode_module.findNextSetBit(bitmap, 9));
 
     // Find last bit
-    try std.testing.expectEqual(@as(?usize, 23), BytecodeDefault.findNextSetBit(bitmap, 18));
+    try std.testing.expectEqual(@as(?usize, 23), bytecode_module.findNextSetBit(bitmap, 18));
 
     // No more bits after last
-    try std.testing.expectEqual(@as(?usize, null), BytecodeDefault.findNextSetBit(bitmap, 24));
+    try std.testing.expectEqual(@as(?usize, null), bytecode_module.findNextSetBit(bitmap, 24));
 
     // Start beyond bitmap
-    try std.testing.expectEqual(@as(?usize, null), BytecodeDefault.findNextSetBit(bitmap, 100));
+    try std.testing.expectEqual(@as(?usize, null), bytecode_module.findNextSetBit(bitmap, 100));
 }
 
-test "Bytecode cache-aligned allocations" {
-    // Skip this test since test allocator doesn't support aligned allocations
-    // In production, allocations will be cache-aligned
-    if (builtin.is_test) {
-        return;
-    }
-
-    const allocator = std.testing.allocator;
-    // Test that bitmaps are allocated with cache line alignment
-    const code = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 }; // PUSH1 1 PUSH1 2 ADD STOP
-    var bytecode = try BytecodeDefault.init(allocator, &code);
-    defer bytecode.deinit();
-
-    // Check that bitmaps are aligned to cache line boundaries
-    const push_data_addr = @intFromPtr(bytecode.is_push_data.ptr);
-    const op_start_addr = @intFromPtr(bytecode.is_op_start.ptr);
-    const jumpdest_addr = @intFromPtr(bytecode.is_jumpdest.ptr);
-
-    try std.testing.expect(push_data_addr % CACHE_LINE_SIZE == 0);
-    try std.testing.expect(op_start_addr % CACHE_LINE_SIZE == 0);
-    try std.testing.expect(jumpdest_addr % CACHE_LINE_SIZE == 0);
-}
-
-test "Bytecode.parseSolidityMetadata" {
+test "Bytecode keeps Solidity metadata as runtime code" {
     const allocator = std.testing.allocator;
 
     // Example bytecode with Solidity metadata
@@ -752,40 +693,23 @@ test "Bytecode.parseSolidityMetadata" {
     var bytecode = try BytecodeDefault.init(allocator, &code_with_metadata);
     defer bytecode.deinit();
 
-    // Parse metadata
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata != null);
-
-    if (metadata) |m| {
-        // Check IPFS hash (first few bytes)
-        try std.testing.expectEqual(@as(u8, 0x12), m.ipfs_hash[0]);
-        try std.testing.expectEqual(@as(u8, 0x20), m.ipfs_hash[1]);
-        try std.testing.expectEqual(@as(u8, 0x2c), m.ipfs_hash[2]);
-
-        // Check Solidity version
-        try std.testing.expectEqual(@as(u8, 0), m.solc_version[0]); // major
-        try std.testing.expectEqual(@as(u8, 8), m.solc_version[1]); // minor
-        try std.testing.expectEqual(@as(u8, 30), m.solc_version[2]); // patch (0x1e = 30)
-
-        // Check metadata length
-        try std.testing.expectEqual(@as(usize, 52), m.metadata_length); // 50 + 2 length bytes
-    }
+    // Metadata is ordinary code to the EVM: every byte stays in the runtime code.
+    try std.testing.expectEqualSlices(u8, &code_with_metadata, bytecode.rawWithoutMetadata());
+    try std.testing.expectEqual(code_with_metadata.len, @as(usize, bytecode.len()));
 
     // Test with bytecode that has no metadata
     const code_no_metadata = [_]u8{ 0x60, 0x80, 0x60, 0x40, 0x52, 0x00 };
     var bytecode2 = try BytecodeDefault.init(allocator, &code_no_metadata);
     defer bytecode2.deinit();
 
-    const no_metadata = bytecode2.parseSolidityMetadata();
-    try std.testing.expect(no_metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_no_metadata, bytecode2.rawWithoutMetadata());
 
     // Test with bytecode too short for metadata
     const short_code = [_]u8{ 0x60, 0x00 };
     var bytecode3 = try BytecodeDefault.init(allocator, &short_code);
     defer bytecode3.deinit();
 
-    const short_metadata = bytecode3.parseSolidityMetadata();
-    try std.testing.expect(short_metadata == null);
+    try std.testing.expectEqualSlices(u8, &short_code, bytecode3.rawWithoutMetadata());
 }
 
 test "Bytecode edge cases - very short bytecode" {
@@ -799,13 +723,8 @@ test "Bytecode edge cases - very short bytecode" {
     try std.testing.expectEqual(@as(usize, 1), bytecode.len());
 
     // Test that validation still works with short code
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     try std.testing.expectEqual(@as(u32, 1), stats.opcode_counts[@backingInt(Opcode.STOP)]);
 }
@@ -864,13 +783,8 @@ test "Bytecode fusion detection at boundaries" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // Should detect multiple PUSH+ADD fusions
     try std.testing.expect(stats.potential_fusions.len > 0);
@@ -900,19 +814,19 @@ test "Bytecode bitmap operations edge cases - bit boundaries" {
     }
 
     // Test countBitsInRange across boundaries
-    try std.testing.expectEqual(@as(usize, 2), BytecodeDefault.countBitsInRange(bitmap, 0, 8)); // bits 0,7
-    try std.testing.expectEqual(@as(usize, 2), BytecodeDefault.countBitsInRange(bitmap, 8, 16)); // bits 8,15
-    try std.testing.expectEqual(@as(usize, 2), BytecodeDefault.countBitsInRange(bitmap, 16, 32)); // bits 16,31
-    try std.testing.expectEqual(@as(usize, 2), BytecodeDefault.countBitsInRange(bitmap, 32, 64)); // bits 32,63
+    try std.testing.expectEqual(@as(usize, 2), bytecode_module.countBitsInRange(bitmap, 0, 8)); // bits 0,7
+    try std.testing.expectEqual(@as(usize, 2), bytecode_module.countBitsInRange(bitmap, 8, 16)); // bits 8,15
+    try std.testing.expectEqual(@as(usize, 2), bytecode_module.countBitsInRange(bitmap, 16, 32)); // bits 16,31
+    try std.testing.expectEqual(@as(usize, 2), bytecode_module.countBitsInRange(bitmap, 32, 64)); // bits 32,63
 
     // Test across multiple byte boundaries
-    try std.testing.expectEqual(@as(usize, 4), BytecodeDefault.countBitsInRange(bitmap, 0, 16)); // bits 0,7,8,15
+    try std.testing.expectEqual(@as(usize, 4), bytecode_module.countBitsInRange(bitmap, 0, 16)); // bits 0,7,8,15
 
     // Test findNextSetBit across boundaries
-    try std.testing.expectEqual(@as(?usize, 0), BytecodeDefault.findNextSetBit(bitmap, 0));
-    try std.testing.expectEqual(@as(?usize, 7), BytecodeDefault.findNextSetBit(bitmap, 1));
-    try std.testing.expectEqual(@as(?usize, 8), BytecodeDefault.findNextSetBit(bitmap, 8));
-    try std.testing.expectEqual(@as(?usize, 15), BytecodeDefault.findNextSetBit(bitmap, 9));
+    try std.testing.expectEqual(@as(?usize, 0), bytecode_module.findNextSetBit(bitmap, 0));
+    try std.testing.expectEqual(@as(?usize, 7), bytecode_module.findNextSetBit(bitmap, 1));
+    try std.testing.expectEqual(@as(?usize, 8), bytecode_module.findNextSetBit(bitmap, 8));
+    try std.testing.expectEqual(@as(?usize, 15), bytecode_module.findNextSetBit(bitmap, 9));
 }
 
 test "Bytecode bitmap operations - empty ranges" {
@@ -923,14 +837,14 @@ test "Bytecode bitmap operations - empty ranges" {
     @memset(bitmap, 0xFF); // All bits set
 
     // Test empty ranges
-    try std.testing.expectEqual(@as(usize, 0), BytecodeDefault.countBitsInRange(bitmap, 10, 10));
-    try std.testing.expectEqual(@as(usize, 0), BytecodeDefault.countBitsInRange(bitmap, 5, 5));
-    try std.testing.expectEqual(@as(usize, 0), BytecodeDefault.countBitsInRange(bitmap, 100, 50)); // Invalid range
+    try std.testing.expectEqual(@as(usize, 0), bytecode_module.countBitsInRange(bitmap, 10, 10));
+    try std.testing.expectEqual(@as(usize, 0), bytecode_module.countBitsInRange(bitmap, 5, 5));
+    try std.testing.expectEqual(@as(usize, 0), bytecode_module.countBitsInRange(bitmap, 100, 50)); // Invalid range
 
     // Test single bit ranges
-    try std.testing.expectEqual(@as(usize, 1), BytecodeDefault.countBitsInRange(bitmap, 0, 1));
-    try std.testing.expectEqual(@as(usize, 1), BytecodeDefault.countBitsInRange(bitmap, 15, 16));
-    try std.testing.expectEqual(@as(usize, 1), BytecodeDefault.countBitsInRange(bitmap, 31, 32));
+    try std.testing.expectEqual(@as(usize, 1), bytecode_module.countBitsInRange(bitmap, 0, 1));
+    try std.testing.expectEqual(@as(usize, 1), bytecode_module.countBitsInRange(bitmap, 15, 16));
+    try std.testing.expectEqual(@as(usize, 1), bytecode_module.countBitsInRange(bitmap, 31, 32));
 }
 
 test "Bytecode markJumpdest edge cases" {
@@ -1013,13 +927,8 @@ test "Bytecode complex PUSH patterns" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    const stats = try bytecode.getStats();
-    defer {
-        allocator.free(stats.push_values);
-        allocator.free(stats.potential_fusions);
-        allocator.free(stats.jumpdests);
-        allocator.free(stats.jumps);
-    }
+    var stats = try BytecodeDefault.Stats.analyze(allocator, bytecode.raw());
+    defer stats.deinit(allocator);
 
     // The number of PUSH opcodes detected should match recorded push_values
     var total_pushes: u32 = 0;
@@ -1049,7 +958,7 @@ test "Bytecode large initcode stress test" {
         large_code[i] = 0x00; // STOP
     }
 
-    var bytecode = try BytecodeDefault.initFromInitcode(allocator, large_code);
+    var bytecode = try BytecodeDefault.init(allocator, large_code);
     defer bytecode.deinit();
 
     try std.testing.expectEqual(@as(usize, large_size), bytecode.len());
@@ -1095,12 +1004,8 @@ test "Bytecode malformed metadata - invalid CBOR header" {
     var bytecode = try BytecodeDefault.init(allocator, &code_bad_header);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null); // Should fail to parse
+    try std.testing.expectEqualSlices(u8, &code_bad_header, bytecode.rawWithoutMetadata());
 }
-
-// NOTE: parseSolidityMetadata() is not yet implemented - future feature for extracting
-// Solidity compiler metadata from bytecode. This test is disabled until the feature is added.
 
 test "Bytecode malformed metadata - wrong key names" {
     const allocator = std.testing.allocator;
@@ -1137,8 +1042,7 @@ test "Bytecode malformed metadata - wrong key names" {
     var bytecode = try BytecodeDefault.init(allocator, &code_wrong_keys);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_wrong_keys, bytecode.rawWithoutMetadata());
 }
 
 test "Bytecode malformed metadata - invalid hash format" {
@@ -1174,8 +1078,7 @@ test "Bytecode malformed metadata - invalid hash format" {
     var bytecode = try BytecodeDefault.init(allocator, &code_bad_hash);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_bad_hash, bytecode.rawWithoutMetadata());
 }
 
 test "Bytecode malformed metadata - truncated data" {
@@ -1203,8 +1106,7 @@ test "Bytecode malformed metadata - truncated data" {
     var bytecode = try BytecodeDefault.init(allocator, &code_truncated);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_truncated, bytecode.rawWithoutMetadata());
 }
 
 test "Bytecode malformed metadata - invalid length encoding" {
@@ -1219,8 +1121,7 @@ test "Bytecode malformed metadata - invalid length encoding" {
     var bytecode = try BytecodeDefault.init(allocator, &code_bad_length);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_bad_length, bytecode.rawWithoutMetadata());
 }
 
 test "Bytecode malformed metadata - zero length" {
@@ -1235,8 +1136,7 @@ test "Bytecode malformed metadata - zero length" {
     var bytecode = try BytecodeDefault.init(allocator, &code_zero_length);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_zero_length, bytecode.rawWithoutMetadata());
 }
 
 test "Bytecode malformed metadata - minimum size violation" {
@@ -1251,8 +1151,7 @@ test "Bytecode malformed metadata - minimum size violation" {
     var bytecode = try BytecodeDefault.init(allocator, &code_too_small);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_too_small, bytecode.rawWithoutMetadata());
 }
 
 test "Bytecode malformed metadata - boundary conditions" {
@@ -1267,8 +1166,7 @@ test "Bytecode malformed metadata - boundary conditions" {
     var bytecode = try BytecodeDefault.init(allocator, &code_min_size);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_min_size, bytecode.rawWithoutMetadata());
 }
 
 test "Bytecode malformed metadata - wrong byte string markers" {
@@ -1305,8 +1203,7 @@ test "Bytecode malformed metadata - wrong byte string markers" {
     var bytecode = try BytecodeDefault.init(allocator, &code_wrong_markers);
     defer bytecode.deinit();
 
-    const metadata = bytecode.parseSolidityMetadata();
-    try std.testing.expect(metadata == null);
+    try std.testing.expectEqualSlices(u8, &code_wrong_markers, bytecode.rawWithoutMetadata());
 }
 
 test "Bytecode complex jump validation - nested patterns" {
@@ -1481,13 +1378,18 @@ test "Bytecode complex jump validation - edge case targets" {
     try std.testing.expect(bytecode.isValidJumpDest(0));
     try std.testing.expect(bytecode.isValidJumpDest(49));
 
-    // Test jump to position beyond bytecode should fail during validation
-    const invalid_code = [_]u8{
+    // A static jump past the end of the code is valid code that fails when the JUMP
+    // executes. Analysis accepts it; no position is a jump destination.
+    const out_of_range = [_]u8{
         0x60, 0x64, 0x56, // PUSH1 100 JUMP (beyond bytecode)
     };
 
-    const result = BytecodeDefault.init(allocator, &invalid_code);
-    try std.testing.expectError(BytecodeDefault.ValidationError.InvalidJumpDestination, result);
+    var past_end = try BytecodeDefault.init(allocator, &out_of_range);
+    defer past_end.deinit();
+    try std.testing.expect(!past_end.isValidJumpDest(100));
+    for (0..out_of_range.len) |pc| {
+        try std.testing.expect(!past_end.isValidJumpDest(@intCast(pc)));
+    }
 }
 
 test "Bytecode complex jump validation - deeply nested PUSH data" {
@@ -1569,18 +1471,23 @@ test "Bytecode complex jump validation - mixed valid/invalid patterns" {
         0x5b, // JUMPDEST (PC 8) - valid target
 
         // Valid JUMPI pattern
-        0x60, 0x0F, // PUSH1 15
+        0x60, 0x10, // PUSH1 16
         0x60, 0x01, // PUSH1 1
-        0x57, // JUMPI (PC 12)
-        0x00, // STOP (PC 13)
+        0x57, // JUMPI (PC 13)
         0x00, // STOP (PC 14)
-        0x5b, // JUMPDEST (PC 15) - valid target
+        0x00, // STOP (PC 15)
+        0x5b, // JUMPDEST (PC 16) - valid target
         0x00, // STOP
     };
 
-    // This should fail validation because of the invalid jump at PC 5
-    const result = BytecodeDefault.init(allocator, &code);
-    try std.testing.expectError(BytecodeDefault.ValidationError.InvalidJumpDestination, result);
+    // The jump at PC 5 targets PC 7, which is not a JUMPDEST. That makes the JUMP fail
+    // when it executes; the code itself is valid and is analyzed in full.
+    var bytecode = try BytecodeDefault.init(allocator, &code);
+    defer bytecode.deinit();
+    try std.testing.expect(!bytecode.isValidJumpDest(7));
+    try std.testing.expect(bytecode.isValidJumpDest(8));
+    try std.testing.expect(!bytecode.isValidJumpDest(15));
+    try std.testing.expect(bytecode.isValidJumpDest(16));
 }
 
 test "Bytecode complex jump validation - maximum PUSH32 target" {
@@ -1650,21 +1557,17 @@ test "Bytecode edge cases - single byte bytecode" {
     const allocator = std.testing.allocator;
 
     // Test various single-byte bytecodes
-    const single_bytes = [_]u8{ 0x00, 0x01, 0x5B, 0xFD, 0xFF };
+    const single_bytes = [_]u8{ 0x00, 0x01, 0x5B, 0xFD, 0xFE, 0xFF };
 
     for (single_bytes) |byte| {
         const code = [_]u8{byte};
 
-        if (byte == 0xFE) { // INVALID opcode
-            try std.testing.expectError(error.InvalidOpcode, BytecodeDefault.init(allocator, &code));
-        } else {
-            var bytecode = try BytecodeDefault.init(allocator, &code);
-            defer bytecode.deinit();
+        var bytecode = try BytecodeDefault.init(allocator, &code);
+        defer bytecode.deinit();
 
-            try std.testing.expectEqual(@as(usize, 1), bytecode.len());
-            try std.testing.expectEqual(@as(?u8, byte), bytecode.get(0));
-            try std.testing.expectEqual(byte == 0x5B, bytecode.isValidJumpDest(0)); // Only JUMPDEST
-        }
+        try std.testing.expectEqual(@as(usize, 1), bytecode.len());
+        try std.testing.expectEqual(@as(?u8, byte), bytecode.get(0));
+        try std.testing.expectEqual(byte == 0x5B, bytecode.isValidJumpDest(0)); // Only JUMPDEST
     }
 }
 
@@ -1725,13 +1628,21 @@ test "Bytecode edge cases - alternating valid/invalid opcodes" {
     // Bytecode with alternating valid and invalid opcodes
     const code = [_]u8{
         0x00, // STOP (valid)
-        0xFE, // INVALID (invalid)
+        0xFE, // INVALID
         0x01, // ADD (valid)
-        0x0C, // Invalid opcode
+        0x0C, // Unassigned
     };
 
-    // Should fail on first invalid opcode
-    try std.testing.expectError(error.InvalidOpcode, BytecodeDefault.init(allocator, &code));
+    // INVALID (0xFE) and an unassigned byte (0x0C) are valid code that halts when
+    // executed, so analysis accepts every byte and the iterator walks all four.
+    var bytecode = try BytecodeDefault.init(allocator, &code);
+    defer bytecode.deinit();
+    var iterator = bytecode.createIterator();
+    try std.testing.expect((try iterator.next()).? == .stop);
+    try std.testing.expect((try iterator.next()).? == .invalid);
+    try std.testing.expectEqual(@as(u8, 0x01), (try iterator.next()).?.regular.opcode);
+    try std.testing.expectEqual(@as(u8, 0x0C), (try iterator.next()).?.regular.opcode);
+    try std.testing.expectEqual(@as(?BytecodeDefault.OpcodeData, null), try iterator.next());
 }
 
 test "Bytecode edge cases - JUMPDEST in PUSH data" {
@@ -1827,11 +1738,9 @@ test "Bytecode edge cases - metadata parsing" {
     var bytecode = try BytecodeDefault.init(allocator, code_with_metadata.items);
     defer bytecode.deinit();
 
-    // Should have parsed metadata
-    try std.testing.expect(bytecode.metadata != null);
-
-    // Runtime code should exclude metadata
-    try std.testing.expect(bytecode.runtime_code.len < bytecode.full_code.len);
+    // Metadata is ordinary code to the EVM: the runtime code keeps every byte.
+    try std.testing.expectEqualSlices(u8, code_with_metadata.items, bytecode.rawWithoutMetadata());
+    try std.testing.expectEqual(code_with_metadata.items.len, @as(usize, bytecode.len()));
 }
 
 test "Bytecode edge cases - pathological jump patterns" {
@@ -1928,10 +1837,12 @@ test "Bytecode iterator - JUMPDEST detection" {
     defer bytecode.deinit();
 
     var iterator = bytecode.createIterator();
+    // Report the original instructions: with fusion on, PUSH1 + JUMP is one item.
+    iterator.enable_fusion = false;
 
     // Skip PUSH and JUMP opcodes
     _ = try iterator.next(); // PUSH1
-    _ = try iterator.next(); // JUMP (regular opcode)
+    _ = try iterator.next(); // JUMP
 
     // Should find JUMPDEST
     if (try iterator.next()) |opcode_data| {
@@ -2018,7 +1929,7 @@ test "PackedBits JUMPDEST detection" {
     try std.testing.expect(bytecode.packed_bitmap[0].is_fusion_candidate);
 }
 
-test "PackedBits bitmap consistency with legacy bitmaps" {
+test "PackedBits bitmap matches a linear reference scan of the code" {
     const allocator = std.testing.allocator;
 
     // Complex bytecode with all features
@@ -2034,22 +1945,22 @@ test "PackedBits bitmap consistency with legacy bitmaps" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    // Verify consistency between packed and legacy bitmaps for all positions
-    for (0..bytecode.len()) |i| {
-        const bit_idx = i >> 3; // Divide by 8
-        const bit_mask = @as(u8, 1) << @intCast(i & 7); // Mod 8
-
-        // Check is_op_start consistency
-        const legacy_op_start = (bytecode.is_op_start[bit_idx] & bit_mask) != 0;
-        try std.testing.expectEqual(legacy_op_start, bytecode.packed_bitmap[i].is_op_start);
-
-        // Check is_push_data consistency
-        const legacy_push_data = (bytecode.is_push_data[bit_idx] & bit_mask) != 0;
-        try std.testing.expectEqual(legacy_push_data, bytecode.packed_bitmap[i].is_push_data);
-
-        // Check is_jumpdest consistency
-        const legacy_jumpdest = (bytecode.is_jumpdest[bit_idx] & bit_mask) != 0;
-        try std.testing.expectEqual(legacy_jumpdest, bytecode.packed_bitmap[i].is_jumpdest);
+    // Reference scan (Yellow Paper, valid jump destinations): walk instruction by
+    // instruction; the immediate bytes of a PUSH are data, everything else starts an
+    // instruction, and only an instruction-start 0x5b is a jump destination.
+    var expect_op_start: [code.len]bool = @splat(false);
+    var pc: usize = 0;
+    while (pc < code.len) {
+        expect_op_start[pc] = true;
+        const op = code[pc];
+        pc += if (op >= 0x60 and op <= 0x7f) @as(usize, op - 0x5f) + 1 else 1;
+    }
+    for (0..code.len) |i| {
+        try std.testing.expectEqual(expect_op_start[i], bytecode.packed_bitmap[i].is_op_start);
+        try std.testing.expectEqual(!expect_op_start[i], bytecode.packed_bitmap[i].is_push_data);
+        const expect_jumpdest = expect_op_start[i] and code[i] == 0x5b;
+        try std.testing.expectEqual(expect_jumpdest, bytecode.packed_bitmap[i].is_jumpdest);
+        try std.testing.expectEqual(expect_jumpdest, bytecode.isValidJumpDest(@intCast(i)));
     }
 }
 
@@ -2101,25 +2012,11 @@ test "Bytecode bitmap generation - simple opcodes" {
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
 
-    // Verify is_op_start bitmap
-    try std.testing.expect((bytecode.is_op_start[0] & (1 << 0)) != 0); // ADD
-    try std.testing.expect((bytecode.is_op_start[0] & (1 << 1)) != 0); // MUL
-    try std.testing.expect((bytecode.is_op_start[0] & (1 << 2)) != 0); // PUSH1
-    try std.testing.expect((bytecode.is_op_start[0] & (1 << 3)) == 0); // push data
-    try std.testing.expect((bytecode.is_op_start[0] & (1 << 4)) != 0); // STOP
-
-    // Verify is_push_data bitmap
-    try std.testing.expect((bytecode.is_push_data[0] & (1 << 0)) == 0); // ADD
-    try std.testing.expect((bytecode.is_push_data[0] & (1 << 1)) == 0); // MUL
-    try std.testing.expect((bytecode.is_push_data[0] & (1 << 2)) == 0); // PUSH1
-    try std.testing.expect((bytecode.is_push_data[0] & (1 << 3)) != 0); // push data
-    try std.testing.expect((bytecode.is_push_data[0] & (1 << 4)) == 0); // STOP
-
-    // Verify packed bitmap consistency
-    try std.testing.expect(bytecode.packed_bitmap[0].is_op_start == true);
-    try std.testing.expect(bytecode.packed_bitmap[0].is_push_data == false);
-    try std.testing.expect(bytecode.packed_bitmap[3].is_op_start == false);
-    try std.testing.expect(bytecode.packed_bitmap[3].is_push_data == true);
+    // Every byte is an instruction start except the PUSH1 immediate at 3.
+    for ([_]bool{ true, true, true, false, true }, 0..) |is_start, i| {
+        try std.testing.expectEqual(is_start, bytecode.packed_bitmap[i].is_op_start);
+        try std.testing.expectEqual(!is_start, bytecode.packed_bitmap[i].is_push_data);
+    }
 }
 
 test "Bytecode bitmap generation - multiple PUSH opcodes" {
@@ -2174,13 +2071,6 @@ test "Bytecode bitmap generation - JUMPDEST validation" {
 
     var bytecode = try BytecodeDefault.init(allocator, &code);
     defer bytecode.deinit();
-
-    // Check JUMPDEST bitmap
-    try std.testing.expect((bytecode.is_jumpdest[0] & (1 << 0)) != 0); // Valid
-    try std.testing.expect((bytecode.is_jumpdest[0] & (1 << 3)) == 0); // Invalid (in push data)
-    try std.testing.expect((bytecode.is_jumpdest[0] & (1 << 4)) != 0); // Valid
-    try std.testing.expect((bytecode.is_jumpdest[0] & (1 << 6)) == 0); // Invalid (in push data)
-    try std.testing.expect((bytecode.is_jumpdest[0] & (1 << 7)) != 0); // Valid
 
     // Check packed bitmap
     try std.testing.expect(bytecode.packed_bitmap[0].is_jumpdest == true);
@@ -2261,8 +2151,9 @@ test "Bytecode bitmap generation - cross-byte boundaries" {
     defer bytecode.deinit();
 
     // Check that JUMPDESTs at byte boundary are correctly marked
-    try std.testing.expect((bytecode.is_jumpdest[0] & (1 << 7)) != 0); // bit 7 of first byte
-    try std.testing.expect((bytecode.is_jumpdest[1] & (1 << 0)) != 0); // bit 0 of second byte
+    for (0..10) |i| {
+        try std.testing.expectEqual(i == 7 or i == 8, bytecode.isValidJumpDest(@intCast(i)));
+    }
 
     // All should be operation starts
     for (0..10) |i| {

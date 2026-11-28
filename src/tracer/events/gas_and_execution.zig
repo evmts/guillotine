@@ -183,6 +183,6 @@ pub const CoinbasePaymentType = enum {
 };
 
 test "CoinbasePaymentType covers block and MEV payment variants" {
-    try std.testing.expect(@typeInfo(CoinbasePaymentType).@"enum".fields.len == 4);
+    try std.testing.expect(@typeInfo(CoinbasePaymentType).@"enum".field_names.len == 4);
     try std.testing.expect(CoinbasePaymentType.block_reward != CoinbasePaymentType.mev_payment);
 }

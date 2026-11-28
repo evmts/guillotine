@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_advanced_synthetic.zig:24 (iszero_jumpi)
+;; --- src/instructions/handlers_advanced_synthetic.zig:27 (iszero_jumpi)
 ;;   |         pub fn iszero_jumpi(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,

@@ -36,8 +36,8 @@ Unlike TigerBeetle, **Guillotine does not eagerly pre-allocate worst-case static
 
 EVM worst-case limits are large (e.g., `arena_capacity_limit = 64 MiB`, `memory_limit = 16 MiB` per call depth up to 1,024). Eagerly committing that memory inside `Evm.init` would make lightweight or multi-instance hosts pay tens of megabytes per idle EVM handle. Instead, Guillotine starts small (`initial_call_arena_capacity = 64 KiB`) and stabilizes resident memory through reusable pools:
 
-- **`FrameMemoryPool`** (`src/memory/frame_memory_pool.zig`): reserves virtual address space lazily committed by the OS (zero copy on EVM memory expansion), retains up to `max_retained_buffers = 8`, and trims oversized buffers via `madvise(MADV_DONTNEED)` at transaction end.
-- **`FrameStackPool`** (`src/evm.zig`): pools 64-byte-aligned 32 KiB stacks across nested frames (retaining up to 16).
+- **`FrameMemoryPool`** (`src/memory/frame_memory_pool.zig`): reserves one address range per live call depth and grows memory inside it without copying. On Linux the range is `PROT_NONE` and pages are committed with `mprotect` as memory grows (`src/memory/reservation.zig`), so a 1,024-deep call chain is charged for what it writes (64 KiB per frame that touches memory) instead of 1,025 × 16 MiB, and runs under `vm.overcommit_memory=2` or `RLIMIT_DATA`; a refused commit is a host failure, never a crash. The pool retains up to `max_retained_buffers = 8` and decommits the unused tail of an oversized buffer at transaction end.
+- **`FrameStackPool`** (`src/evm.zig`): pools 64-byte-aligned 32 KiB stacks across nested frames (retaining up to 16). `execute_frame` takes and returns them in call order, so neither direction searches or calls an allocator.
 - **`GrowingArenaAllocator`** (`src/evm_arena_allocator.zig`): grows on demand, retains up to `arena_capacity_limit` across transactions, and trims an arena that one call grew past that limit back to its initial size. The hard per-call limit is `MAX_ABSOLUTE_CAPACITY`.
 - **`DispatchCache`** (`src/evm.zig`): caches preprocessed bytecode schedules by code hash.
 
@@ -158,3 +158,4 @@ Every TigerStyle rule that has **zero runtime cost** or **improves performance**
 - **Strict host-failure propagation**: Mid-frame `error.AllocationError` and host/database failures always set `Evm.host_failure` and abort the transaction result instead of silently halting with gas consumed.
 - **No swallowed errors or debug prints**: Zero `catch {}` and zero `std.debug.print` in production `src/`.
 - **Continuous verification in `ReleaseSafe`**: 66,652 official EEST state tests (fusion on and off), coverage-guided `--fuzz`, multi-threaded `fuzz-campaign`, SMT proofs, LLVM IR checks, and Lean 4 differential fuzzing.
+- **Continuous verification in `ReleaseFast`**: the released optimization mode has no checked assertions and a failed `@intCast` is undefined behavior, so CI also runs the 66,652 EEST state tests (fusion on and off), `test-opcodes`, `test-fusions` and the `test-fuzz` corpus replay with `-Doptimize=ReleaseFast`.

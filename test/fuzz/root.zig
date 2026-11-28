@@ -33,6 +33,8 @@ pub const precompiles_fuzz = @import("precompiles_fuzz.zig");
 pub const trie_fuzz = @import("trie_fuzz.zig");
 pub const eip_hardfork_fuzz = @import("eip_hardfork_fuzz.zig");
 pub const c_api_fuzz = @import("c_api_fuzz.zig");
+pub const superinstruction_fuzz = @import("superinstruction_fuzz.zig");
+pub const limb_fast_paths_fuzz = @import("limb_fast_paths_fuzz.zig");
 
 test {
     _ = bytecode_fuzz;
@@ -45,4 +47,6 @@ test {
     _ = trie_fuzz;
     _ = eip_hardfork_fuzz;
     _ = c_api_fuzz;
+    _ = superinstruction_fuzz;
+    _ = limb_fast_paths_fuzz;
 }

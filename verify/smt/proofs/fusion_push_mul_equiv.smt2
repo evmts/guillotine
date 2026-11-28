@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_arithmetic_synthetic.zig:60 (push_mul_inline)
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:41 (push_mul_inline)
 ;;   |         pub fn push_mul_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -31,25 +31,39 @@
 ;;   | 
 ;;   |             return N.next(self, .PUSH_MUL_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/instructions/handlers_arithmetic_synthetic.zig:81 (push_mul_pointer)
-;;   |         pub fn push_mul_pointer(
-;;   |             self: *FrameType,
-;;   |             cursor: [*]const Dispatch.Item,
-;;   |             sp: [*]WordType,
-;;   |             gas: FrameType.GasType,
-;;   |             t0: u64,
-;;   |             t1: u64,
-;;   |             t2: u64,
-;;   |             t3: u64,
-;;   |         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-;;   |             var s = N.StackView.init(sp, t0, t1, t2, t3);
-;;   |             N.before(self, .PUSH_MUL_POINTER, cursor, s, gas);
-;;   | 
-;;   |             const op_data = dispatch_opcode_data.getOpData(.PUSH_MUL_POINTER, Dispatch, Dispatch.Item, cursor);
-;;   |             const top = s.peek_unsafe();
-;;   |             s.set_top_unsafe(op_data.metadata.value_ptr.* *% top);
-;;   | 
-;;   |             return N.next(self, .PUSH_MUL_POINTER, cursor, s, gas);
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:114 (pushMulWide)
+;;   |         fn pushMulWide(pushed: WordType, top: WordType) WordType {
+;;   |             return pushed *% top;
+;;   |         }
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:134 (wide)
+;;   |         pub fn wide(comptime synthetic: OpcodeSynthetic) FrameType.OpcodeHandler {
+;;   |             const limbs = comptime synthetic.wideLimbCount() orelse
+;;   |                 @compileError(@tagName(synthetic) ++ " is not a wide PUSH + op fusion");
+;;   |             const op = comptime switch (synthetic) {
+;;   |                 .PUSH_ADD_LIMBS2, .PUSH_ADD_LIMBS3, .PUSH_ADD_LIMBS4 => pushAddWide,
+;;   |                 .PUSH_MUL_LIMBS2, .PUSH_MUL_LIMBS3, .PUSH_MUL_LIMBS4 => pushMulWide,
+;;   |                 .PUSH_SUB_LIMBS2, .PUSH_SUB_LIMBS3, .PUSH_SUB_LIMBS4 => pushSubWide,
+;;   |                 .PUSH_DIV_LIMBS2, .PUSH_DIV_LIMBS3, .PUSH_DIV_LIMBS4 => pushDivWide,
+;;   |                 else => @compileError(@tagName(synthetic) ++ " is not an arithmetic fusion"),
+;;   |             };
+;;   |             const opcode = comptime Dispatch.UnifiedOpcode.fromSynthetic(synthetic);
+;;   |             return &struct {
+;;   |                 fn wideArithmeticHandler(
+;;   |                     self: *FrameType,
+;;   |                     cursor: [*]const Dispatch.Item,
+;;   |                     sp: [*]WordType,
+;;   |                     gas: FrameType.GasType,
+;;   |                     t0: u64,
+;;   |                     t1: u64,
+;;   |                     t2: u64,
+;;   |                     t3: u64,
+;;   |                 ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+;;   |                     var s = N.StackView.init(sp, t0, t1, t2, t3);
+;;   |                     N.before(self, opcode, cursor, s, gas);
+;;   |                     s.set_top_unsafe(op(N.inlineOperand(limbs, cursor), s.peek_unsafe()));
+;;   |                     return N.next(self, opcode, cursor, s, gas);
+;;   |                 }
+;;   |             }.wideArithmeticHandler;
 ;;   |         }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
@@ -57,7 +71,7 @@
 (set-logic QF_BV)
 (define-sort Word () (_ BitVec 256))
 
-(declare-const v Word) ; PUSH immediate, any 256-bit value (inline and pointer forms)
+(declare-const v Word) ; PUSH immediate, any 256-bit value (inline and wide limb forms)
 (declare-const s0 Word)
 (declare-const s1 Word)
 (declare-const s2 Word)

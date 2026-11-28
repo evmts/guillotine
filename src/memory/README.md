@@ -24,6 +24,8 @@ Default configuration (see `memory_config.zig`):
 
 - `memory.zig` — Core implementation with SIMD optimizations
 - `memory_config.zig` — Compile-time configuration and validation
+- `frame_memory_pool.zig` — Pool of reusable frame memory buffers, one per live call depth
+- `reservation.zig` — One reserved address range whose pages are committed on demand
 - `memory_bench.zig` — Performance benchmarking suite
 
 ## Core API
@@ -31,6 +33,7 @@ Default configuration (see `memory_config.zig`):
 ### Memory Lifecycle
 - `init(allocator)` / `deinit(allocator)` — create/destroy owned memory
 - `init_borrowed(buffer_ptr, checkpoint)` — create borrowed memory view
+- `init_reserved(buffer_ptr)` — create a view of a pool buffer (`Reservation`) that grows in place by committing pages
 - `init_child()` — create child memory with shared buffer
 - `clear()` — reset memory to initial state
 
@@ -156,6 +159,48 @@ fn calculate_memory_cost(words: u64) u64 {
 }
 ```
 
+## Frame Memory Pool
+
+An EVM gives each live frame a buffer from its `FrameMemoryPool`
+(`frame_memory_pool.zig`). A buffer is a `Reservation` (`reservation.zig`): an
+address range as large as the memory limit, so memory grows in place and its bytes
+never move.
+
+```
+Linux: one reservation (memory_limit rounded up to 64 KiB)
+
+base                 capacity                                     reserved
+ |--- committed RW ---|------------- PROT_NONE ---------------------|
+ |  items.len  |
+   frame memory   grows -> Reservation.commit (mprotect) doubles the committed prefix
+```
+
+- **Reserve, then commit.** On Linux the range is mapped `PROT_NONE`: it costs no
+  memory and no commit charge. `Memory` calls `Reservation.commit` when it grows
+  past the committed prefix; the prefix at least doubles (64 KiB minimum), so a
+  memory that grows a word at a time makes a logarithmic number of `mprotect`
+  calls. Reads and writes inside the current memory size never reach this path.
+- **Strict overcommit.** With `vm.overcommit_memory=2` or `RLIMIT_DATA` the kernel
+  charges every writable private page when it is mapped. 1,025 call depths of
+  writable 16 MiB mappings are 16 GiB of charge; `MAP_NORESERVE` does not avoid
+  it, because strict mode ignores the flag. `PROT_NONE` reservations are not
+  charged: a 1,025-frame call chain whose frames each touch memory is charged
+  64 KiB per frame, 64 MiB in all.
+- **Refusal is an error.** When the kernel refuses a commit, the growing
+  operation returns `MemoryError.OutOfMemory` and memory is unchanged. A frame
+  reports it as `AllocationError`, which the EVM reports as a host failure: the
+  transaction is aborted with no state change, and the process keeps running.
+- **Decommit.** `trim` (transaction end) maps the unused tail of a large kept
+  buffer `PROT_NONE` again, which frees its pages and its commit charge. Nested
+  buffers that touched more than 256 KiB are unmapped on release, and at most 8
+  free buffers are kept.
+- **Other targets.** On other 64-bit POSIX systems (macOS, the BSDs) the range is
+  mapped writable at once and the OS commits pages lazily; `commit` has nothing to
+  do and `trim` unmaps a large buffer. 32-bit targets, wasm, Windows and
+  freestanding targets have no pool (`FrameMemoryPool.enabled` is false): frames
+  use allocator-backed memory, as do configurations whose `memory_limit` exceeds
+  64 MiB.
+
 ## Memory Configuration
 
 ```zig
@@ -204,7 +249,7 @@ Memory operations use comprehensive error types:
 
 ```zig
 pub const MemoryError = error{
-    OutOfMemory,      // System allocation failure
+    OutOfMemory,      // System allocation failure, or a page commit the host refused
     MemoryOverflow,   // Size exceeds configured limits
     OutOfBounds,      // Access beyond valid memory range
 };

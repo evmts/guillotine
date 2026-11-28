@@ -624,6 +624,122 @@ pub inline fn jumpTableInterpolationIndex(target_offset: u32, len: u32, pc_range
     if (pc_range == 0 or target_offset >= pc_range) return last;
     return (@as(u64, target_offset) * @as(u64, len)) / @as(u64, pc_range);
 }
+
+/// ADDMOD specification: the exact sum `a + b`, which needs 257 bits, reduced once.
+/// A zero modulus gives 0.
+pub inline fn addmodRef(a: u256, b: u256, modulus: u256) u256 {
+    if (modulus == 0) return 0;
+    const sum = @as(u512, a) + @as(u512, b);
+    return @intCast(sum % modulus);
+}
+
+/// True when ADDMOD may take the compare-subtract path (`addmodReduced`): both
+/// addends are already reduced. It is false for every `a`, `b` when `modulus` is 0.
+pub inline fn addmodOperandsReduced(a: u256, b: u256, modulus: u256) bool {
+    return a < modulus and b < modulus;
+}
+
+/// ADDMOD for `a < modulus` and `b < modulus` (`addmodOperandsReduced`): one
+/// addition and one conditional subtraction, no division.
+///
+/// Then `a + b < 2 * modulus`, so the remainder is `a + b` or `a + b - modulus`.
+/// The subtraction applies when the 257-bit sum is at least `modulus`: when the
+/// addition carried out of 256 bits, or when the low 256 bits are not below
+/// `modulus`. In the carry case the wrapped difference is exact, because the true
+/// difference `a + b - modulus` is below `modulus` and so fits 256 bits.
+/// Equal to `addmodRef` on those operands (`addmod_reduced_equiv`).
+pub inline fn addmodReduced(a: u256, b: u256, modulus: u256) u256 {
+    const sum = @addWithOverflow(a, b);
+    const difference = @subWithOverflow(sum[0], modulus);
+    return if (sum[1] != 0 or difference[1] == 0) difference[0] else sum[0];
+}
+
+/// EXP specification: right-to-left square-and-multiply over the whole 256-bit
+/// exponent, modulo 2^256. It squares once per exponent bit up to the highest set
+/// bit, including a last square whose result is never used.
+pub inline fn expRef(base: u256, exponent: u256) u256 {
+    var result: u256 = 1;
+    var power = base;
+    var remaining = exponent;
+    while (remaining > 0) : (remaining >>= 1) {
+        if (remaining & 1 == 1) result *%= power;
+        power *%= power;
+    }
+    return result;
+}
+
+/// EXP, `base ^ exponent` modulo 2^256, by right-to-left square-and-multiply over
+/// the exponent's 64-bit limbs.
+///
+/// The limbs below the most significant non-zero limb take 64 steps each. The most
+/// significant limb stops at its highest set bit and skips the square that would
+/// follow it, so an exponent of bit length `n > 0` costs `n - 1` squarings where
+/// `expRef` costs `n`. Shifting one limb replaces the 256-bit shift per bit.
+/// Every loop has a constant bound: at most 256 steps in total.
+/// Equal to `expRef` for every operand (`exp_limbs_equiv`).
+pub fn expBySquaring(base: u256, exponent: u256) u256 {
+    const limbs = [4]u64{
+        @truncate(exponent),
+        @truncate(exponent >> 64),
+        @truncate(exponent >> 128),
+        @truncate(exponent >> 192),
+    };
+    var count: usize = limbs.len;
+    while (count > 0 and limbs[count - 1] == 0) count -= 1;
+    if (count == 0) return 1;
+
+    var result: u256 = 1;
+    var power = base;
+    for (limbs[0 .. count - 1]) |limb| {
+        var bits = limb;
+        for (0..64) |_| {
+            if (bits & 1 == 1) result *%= power;
+            power *%= power;
+            bits >>= 1;
+        }
+    }
+    var bits = limbs[count - 1];
+    for (0..64) |_| {
+        if (bits & 1 == 1) result *%= power;
+        bits >>= 1;
+        if (bits == 0) break;
+        power *%= power;
+    }
+    return result;
+}
+
+/// Number of entry stack heights a basic block accepts: `stack_capacity - min_stack -
+/// max_stack + 1` when `min_stack + max_stack <= stack_capacity`, else 0 (no height is
+/// valid). The schedule stores it as `JumpDestMetadata.entry_span`, so the guard run on
+/// every block entry, `blockStackGuardSpan`, needs no addition and no capacity test.
+pub inline fn blockEntrySpan(min_stack: u16, max_stack: u16, comptime stack_capacity: u32) u16 {
+    comptime {
+        if (stack_capacity >= std.math.maxInt(u16)) @compileError("stack_capacity + 1 must fit in u16");
+    }
+    const needed: u32 = @as(u32, min_stack) + @as(u32, max_stack);
+    if (needed > stack_capacity) return 0;
+    return @intCast(stack_capacity - needed + 1);
+}
+
+/// Basic-block stack guard status code on a precomputed span (`0 = ok`,
+/// `1 = underflow`, `2 = overflow`). With `span == blockEntrySpan(min_stack, max_stack,
+/// cap)` it equals `blockStackGuardRefCode(size, min_stack, max_stack, cap)` for every
+/// `size` (SMT: `block_stack_guard_span_equiv`): `size` is accepted exactly when
+/// `size - min_stack` is one of the `span` heights `0 .. span - 1`. A height below
+/// `min_stack` wraps to at least `2^32 - 2^16`, above every span.
+pub inline fn blockStackGuardSpanCode(size: u32, min_stack: u16, span: u16) u8 {
+    if (size -% @as(u32, min_stack) < @as(u32, span)) {
+        @branchHint(.likely);
+        return 0;
+    }
+    return if (size < min_stack) 1 else 2;
+}
+
+/// Basic-block stack guard on a precomputed span; see `blockStackGuardSpanCode`.
+pub inline fn blockStackGuardSpan(size: u32, min_stack: u16, span: u16) BlockStackResult {
+    return @fromBackingInt(@intCast(blockStackGuardSpanCode(size, min_stack, span)));
+}
+
 // ====== UNIT TESTS ======
 
 const testing = std.testing;
@@ -820,6 +936,31 @@ test "verified_ops: blockStackGuardFast matches blockStackGuardRef exhaustively 
     }
 }
 
+test "verified_ops: blockStackGuardSpan on blockEntrySpan matches blockStackGuardRef" {
+    // Every size up to past the capacity, against requirements around the edges,
+    // including blocks no height satisfies (span 0).
+    const mins = [_]u16{ 0, 1, 2, 16, 1023, 1024, 1025, 2000, 0xFFFF };
+    const maxs = [_]u16{ 0, 1, 2, 16, 1023, 1024, 1025, 2000, 0xFFFF };
+    for (mins) |mn| {
+        for (maxs) |mx| {
+            const span = blockEntrySpan(mn, mx, 1024);
+            try testing.expect(span <= 1025);
+            try testing.expectEqual(@as(u32, mn) + mx > 1024, span == 0);
+            var size: u32 = 0;
+            while (size <= 1100) : (size += 1) {
+                try testing.expectEqual(blockStackGuardRef(size, mn, mx, 1024), blockStackGuardSpan(size, mn, span));
+            }
+            for ([_]u32{ 0xFFFF, 0x10000, 0x7FFF_FFFF, 0xFFFF_FFFF }) |far| {
+                try testing.expectEqual(blockStackGuardRef(far, mn, mx, 1024), blockStackGuardSpan(far, mn, span));
+            }
+        }
+    }
+    // The empty block accepts every height from 0 to the capacity.
+    try testing.expectEqual(@as(u16, 1025), blockEntrySpan(0, 0, 1024));
+    try testing.expectEqual(@as(u16, 1), blockEntrySpan(4095, 0, 4095));
+    try testing.expectEqual(@as(u16, 0), blockEntrySpan(4095, 1, 4095));
+}
+
 test "verified_ops: checkMemoryBoundsFast matches checkMemoryBoundsRef" {
     const offsets = [_]u256{ 0, 1, 0xFFFFDF, 0xFFFFE0, 0xFFFFFE, 0xFFFFFF, 0x1000000, std.math.maxInt(u64), std.math.maxInt(u256) };
     const sizes = [_]u64{ 0, 1, 32, 64, 0xFFFFFF, 0x1000000, std.math.maxInt(u64) };
@@ -906,6 +1047,178 @@ test "verified_ops: mulmodDirect matches mulmodRef on boundary values" {
     try std.testing.expectEqual(@as(u256, 0), mulmodDirect(max, max, 1));
     // (2^256 - 1)^2 mod 2^255 = 1: the high half of the product is needed.
     try std.testing.expectEqual(@as(u256, 1), mulmodDirect(max, max, 1 << 255));
+}
+
+test "verified_ops: addmodReduced matches addmodRef on reduced operands" {
+    const max = std.math.maxInt(u256);
+    const values = [_]u256{
+        0,
+        1,
+        2,
+        0xFFFF_FFFF_FFFF_FFFF,
+        1 << 64,
+        (1 << 128) - 1,
+        1 << 128,
+        (1 << 192) + 1,
+        (1 << 255) - 1,
+        1 << 255,
+        (1 << 255) + 1,
+        max - 1,
+        max,
+        // The secp256k1 field prime and the BN254 scalar field prime.
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F,
+        0x30644E72E131A029B85045B68181585D2833E84879B9709143E1F593F0000001,
+    };
+    var reduced_cases: usize = 0;
+    var carry_cases: usize = 0;
+    for (values) |a| {
+        for (values) |b| {
+            for (values) |modulus| {
+                if (!addmodOperandsReduced(a, b, modulus)) continue;
+                reduced_cases += 1;
+                if (@addWithOverflow(a, b)[1] != 0) carry_cases += 1;
+                try testing.expectEqual(addmodRef(a, b, modulus), addmodReduced(a, b, modulus));
+            }
+        }
+    }
+    // The table reaches both the plain path and the path whose sum needs bit 256.
+    try testing.expect(reduced_cases > 500);
+    try testing.expect(carry_cases > 20);
+
+    // The guard refuses a zero modulus and every operand that is not reduced.
+    try testing.expect(!addmodOperandsReduced(0, 0, 0));
+    try testing.expect(addmodOperandsReduced(0, 0, 1));
+    try testing.expect(!addmodOperandsReduced(1, 0, 1));
+    try testing.expect(!addmodOperandsReduced(0, max, max));
+    try testing.expect(addmodOperandsReduced(max - 1, max - 1, max));
+
+    // modulus == 1 admits only 0 + 0; modulus == maxInt wraps a carried sum.
+    try testing.expectEqual(@as(u256, 0), addmodReduced(0, 0, 1));
+    try testing.expectEqual(max - 2, addmodReduced(max - 1, max - 1, max));
+    try testing.expectEqual(@as(u256, 0), addmodReduced(1, max - 1, max));
+    try testing.expectEqual(max - 1, addmodReduced(0, max - 1, max));
+    // a + b == modulus exactly, and a sum of 2^256 + 1 that carries out of 256 bits.
+    try testing.expectEqual(@as(u256, 0), addmodReduced(3, 4, 7));
+    try testing.expectEqual(@as(u256, (1 << 255) - 1), addmodReduced(1 << 255, (1 << 255) + 1, (1 << 255) + 2));
+    // The reference itself: zero modulus, and a sum that needs 257 bits.
+    try testing.expectEqual(@as(u256, 0), addmodRef(max, max, 0));
+    try testing.expectEqual(@as(u256, 0), addmodRef(max, max, max));
+    try testing.expectEqual(@as(u256, 2), addmodRef(max, 2, max));
+}
+
+test "verified_ops: addmodReduced matches addmodRef over a seeded sweep" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_add0_0d00_0001);
+    const random = prng.random();
+    var carry_cases: usize = 0;
+    for (0..200_000) |round| {
+        // Moduli of every limb count; every fourth has its top bit set, which is
+        // where two reduced addends can carry out of 256 bits.
+        const limb_count = 1 + random.uintLessThan(u8, 4);
+        var modulus: u256 = random.int(u256) >> @intCast(64 * @as(u16, 4 - limb_count));
+        if (round % 4 == 0) modulus |= @as(u256, 1) << 255;
+        if (modulus == 0) modulus = 1;
+        const a = switch (round % 3) {
+            0 => random.int(u256) % modulus,
+            1 => modulus - 1,
+            else => modulus - 1 - (random.int(u64) % modulus),
+        };
+        const b = if (round % 5 == 0) modulus - 1 else random.int(u256) % modulus;
+        try testing.expect(addmodOperandsReduced(a, b, modulus));
+        if (@addWithOverflow(a, b)[1] != 0) carry_cases += 1;
+        const want: u256 = @intCast((@as(u512, a) + @as(u512, b)) % modulus);
+        try testing.expectEqual(want, addmodReduced(a, b, modulus));
+        try testing.expectEqual(want, addmodRef(a, b, modulus));
+    }
+    try testing.expect(carry_cases > 1000);
+}
+
+test "verified_ops: expBySquaring matches expRef at exponent limb boundaries" {
+    const max = std.math.maxInt(u256);
+    const bases = [_]u256{
+        0,
+        1,
+        2,
+        3,
+        10,
+        0xFFFF_FFFF_FFFF_FFFF,
+        1 << 64,
+        (1 << 128) + 1,
+        1 << 255,
+        0x123456789ABCDEF0FEDCBA9876543210_0F1E2D3C4B5A69788796A5B4C3D2E1F1,
+        0x123456789ABCDEF0FEDCBA9876543210_0F1E2D3C4B5A69788796A5B4C3D2E1F0,
+        max - 1,
+        max,
+    };
+    const exponents = [_]u256{
+        0,
+        1,
+        2,
+        3,
+        255,
+        256,
+        (1 << 63) - 1,
+        1 << 63,
+        (1 << 64) - 1,
+        1 << 64,
+        (1 << 64) + 1,
+        (1 << 127) + 1,
+        (1 << 128) - 1,
+        1 << 128,
+        (1 << 128) + (1 << 63),
+        (1 << 192) - 1,
+        1 << 192,
+        (1 << 192) + 1,
+        (1 << 255) - 1,
+        1 << 255,
+        (1 << 255) + 1,
+        max - 1,
+        max,
+    };
+    for (bases) |base| {
+        for (exponents) |exponent| {
+            try testing.expectEqual(expRef(base, exponent), expBySquaring(base, exponent));
+        }
+    }
+    // Known values, independent of expRef.
+    try testing.expectEqual(@as(u256, 1), expBySquaring(0, 0));
+    try testing.expectEqual(@as(u256, 0), expBySquaring(0, max));
+    try testing.expectEqual(@as(u256, 1), expBySquaring(1, max));
+    try testing.expectEqual(@as(u256, 1), expBySquaring(max, 1 << 64));
+    try testing.expectEqual(max, expBySquaring(max, (1 << 64) + 1));
+    try testing.expectEqual(@as(u256, 1) << 255, expBySquaring(2, 255));
+    try testing.expectEqual(@as(u256, 0), expBySquaring(2, 256));
+    try testing.expectEqual(@as(u256, 0), expBySquaring(2, 1 << 64));
+    try testing.expectEqual(@as(u256, 1_000_000_000_000_000_000), expBySquaring(10, 18));
+    // An odd base is a unit modulo 2^256 whose order divides 2^254.
+    try testing.expectEqual(@as(u256, 1), expBySquaring(3, 1 << 254));
+    try testing.expectEqual(@as(u256, 3), expBySquaring(3, (1 << 254) + 1));
+}
+
+test "verified_ops: expBySquaring matches a plain multiplication loop and expRef over a seeded sweep" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_e4b0_0e00_0001);
+    const random = prng.random();
+    // Small exponents against repeated multiplication.
+    for (0..2_000) |_| {
+        const base = random.int(u256);
+        const exponent = random.uintLessThan(u16, 600);
+        var want: u256 = 1;
+        for (0..exponent) |_| want *%= base;
+        try testing.expectEqual(want, expBySquaring(base, exponent));
+    }
+    // Exponents of every bit length against the 256-bit shift loop.
+    for (0..20_000) |round| {
+        const base = if (round % 7 == 0) random.int(u256) | 1 else random.int(u256);
+        const bit_length = random.uintLessThan(u16, 257);
+        const exponent: u256 = if (bit_length == 0) 0 else random.int(u256) >> @intCast(256 - bit_length);
+        try testing.expectEqual(expRef(base, exponent), expBySquaring(base, exponent));
+    }
+    // Sparse exponents: one or two set bits anywhere, which leaves whole limbs zero.
+    for (0..256) |high| {
+        const base = random.int(u256) | 1;
+        const low = random.uintLessThan(u16, 256);
+        const exponent = (@as(u256, 1) << @intCast(high)) | (@as(u256, 1) << @intCast(low));
+        try testing.expectEqual(expRef(base, exponent), expBySquaring(base, exponent));
+    }
 }
 
 test "verified_ops: pushDivU64 matches pushDivRef and keeps the operand order" {

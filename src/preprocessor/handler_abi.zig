@@ -288,6 +288,18 @@ pub fn Native(comptime FrameType: type) type {
             }
         };
 
+        /// The operand of a fused PUSH + op: the `limbs` inline 64-bit limbs stored
+        /// after the handler at `cursor`, least significant first. Limbs the schedule
+        /// does not store are zero.
+        pub inline fn inlineOperand(comptime limbs: u8, cursor: [*]const Item) Word {
+            comptime if (limbs < 1 or limbs > tos_limb_count) {
+                @compileError("a fused operand occupies 1 to 4 inline limbs");
+            };
+            var parts: [tos_limb_count]u64 = @splat(0);
+            inline for (0..limbs) |index| parts[index] = cursor[1 + index].push_inline.value;
+            return fromLimbs(Word, parts[0], parts[1], parts[2], parts[3]);
+        }
+
         /// Write the register state back to the frame. The top item goes to its spill
         /// slot, which makes the stack memory match `frame.stack` semantics. On an empty
         /// stack that write lands on the sentinel word.
@@ -411,6 +423,7 @@ test {
     // what those import) whose own tests no longer compile. Run them with
     // `zig build test-unit -Dtest-filter='<test name>'` after adding their import here.
     _ = @import("dispatch_metadata.zig");
+    _ = @import("../instructions/fused_limb_ops.zig");
 }
 
 test "exit codes round-trip through frame errors" {

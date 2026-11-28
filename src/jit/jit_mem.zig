@@ -39,6 +39,13 @@ fn protect(bytes: []align(std.heap.page_size_min) u8, prot: std.posix.PROT) Prot
     }
 }
 
+/// `code_len` rounded up to whole pages. A length within one page of
+/// `maxInt(usize)` cannot be rounded and is reported as out of memory.
+fn mappedLen(code_len: usize, page: usize) error{OutOfMemory}!usize {
+    const padded = std.math.add(usize, code_len, page - 1) catch return error.OutOfMemory;
+    return padded - padded % page;
+}
+
 /// A sealed, executable copy of machine code. Owns its pages.
 pub const ExecMemory = struct {
     bytes: []align(std.heap.page_size_min) u8,
@@ -49,7 +56,7 @@ pub const ExecMemory = struct {
         if (comptime !supported) return error.UnsupportedPlatform;
         if (code.len == 0) return error.EmptyCode;
         const page = std.heap.pageSize();
-        const len = std.mem.alignForward(usize, code.len, page);
+        const len = try mappedLen(code.len, page);
 
         if (comptime use_map_jit) {
             const bytes = try std.posix.mmap(
@@ -82,8 +89,10 @@ pub const ExecMemory = struct {
         return .{ .bytes = bytes, .code_len = code.len };
     }
 
+    /// Unmaps the pages. Calling it again is a no-op.
     pub fn deinit(self: *ExecMemory) void {
         if (comptime !supported) return;
+        if (self.bytes.len == 0) return;
         std.posix.munmap(self.bytes);
         self.bytes = &.{};
         self.code_len = 0;
@@ -121,7 +130,7 @@ fn clearCache(start: usize, end: usize) void {
 }
 
 test "ExecMemory maps, seals, and runs a tiny function" {
-    if (comptime !supported) return error.SkipZigTest;
+    if (comptime !supported) return;
     if (comptime is_aarch64) {
         // movz w0, #42 ; ret
         const words = [_]u32{ 0x52800540, 0xD65F03C0 };
@@ -140,6 +149,38 @@ test "ExecMemory maps, seals, and runs a tiny function" {
 }
 
 test "ExecMemory rejects empty code" {
-    if (comptime !supported) return error.SkipZigTest;
+    if (comptime !supported) return;
     try std.testing.expectError(error.EmptyCode, ExecMemory.create(&.{}));
+}
+
+test "mappedLen rounds up to whole pages and rejects lengths that overflow" {
+    const max = std.math.maxInt(usize);
+    try std.testing.expectEqual(@as(usize, 4096), try mappedLen(1, 4096));
+    try std.testing.expectEqual(@as(usize, 4096), try mappedLen(4096, 4096));
+    try std.testing.expectEqual(@as(usize, 8192), try mappedLen(4097, 4096));
+    try std.testing.expectEqual(@as(usize, 16384), try mappedLen(1, 16384));
+    try std.testing.expectEqual(max - 4095, try mappedLen(max - 4095, 4096));
+    try std.testing.expectError(error.OutOfMemory, mappedLen(max - 4094, 4096));
+    try std.testing.expectError(error.OutOfMemory, mappedLen(max, 4096));
+    try std.testing.expectError(error.OutOfMemory, mappedLen(max, 16384));
+}
+
+test "ExecMemory.create reports a length that cannot be page-aligned as out of memory" {
+    if (comptime !supported) return;
+    // Only the length is inspected before the mapping is refused.
+    const byte = [_]u8{0xC3};
+    const huge = @as([*]const u8, &byte)[0..std.math.maxInt(usize)];
+    try std.testing.expectError(error.OutOfMemory, ExecMemory.create(huge));
+}
+
+test "ExecMemory.deinit twice unmaps once" {
+    if (comptime !supported) return;
+    const code = if (is_aarch64) [_]u8{ 0xC0, 0x03, 0x5F, 0xD6 } else [_]u8{ 0xC3, 0x90, 0x90, 0x90 };
+    var mem = try ExecMemory.create(&code);
+    try std.testing.expect(mem.bytes.len >= code.len);
+    mem.deinit();
+    try std.testing.expectEqual(@as(usize, 0), mem.bytes.len);
+    try std.testing.expectEqual(@as(usize, 0), mem.code_len);
+    mem.deinit();
+    try std.testing.expectEqual(@as(usize, 0), mem.bytes.len);
 }

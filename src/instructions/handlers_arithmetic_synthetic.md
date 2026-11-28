@@ -1,17 +1,17 @@
 # Code Review: handlers_arithmetic_synthetic.zig
 
 ## Overview
-This file implements synthetic (fused) arithmetic opcode handlers for the Guillotine EVM. These handlers combine PUSH operations with arithmetic operations (ADD, MUL, DIV, SUB) into single dispatch instructions to optimize performance. The file handles two variants: inline (values ≤8 bytes stored in dispatch metadata) and pointer (values >8 bytes stored in constant pool).
+This file implements synthetic (fused) arithmetic opcode handlers for the Guillotine EVM. These handlers combine PUSH operations with arithmetic operations (ADD, MUL, DIV, SUB) into single dispatch instructions to optimize performance. Operands are stored inline in the dispatch schedule as 64-bit limbs, least significant first: a value that fits 64 bits uses one limb (`PUSH_<op>_INLINE`), a wider value uses 2, 3 or 4 limbs (`PUSH_<op>_LIMBS2..4`, built by `wide`).
 
 ## Code Quality: VERY GOOD
 
 ### Strengths
-- **Clear optimization strategy**: Inline vs. pointer variants based on value size
+- **Clear optimization strategy**: Inline vs. wide-limb variants based on value size
 - **Proper tracer synchronization**: All handlers call `beforeInstruction()` and use `next_instruction()`
 - **Good test coverage**: 20+ tests covering basic operations, edge cases, and overflow behavior
 - **Memory safety**: Consistent use of `_unsafe` variants with validation
 - **Smart PUSH_ADD optimization**: Special case handles empty stack (line 38-43)
-- **Clean separation**: Inline and pointer variants follow consistent patterns
+- **Clean separation**: Inline and wide-limb variants follow consistent patterns
 
 ### Code Structure
 - Generic handler pattern matches main arithmetic handlers
@@ -90,7 +90,6 @@ pub fn push_add_inline(self: *FrameType, cursor: [*]const Dispatch.Item) Error!n
 
 **Comparison with Compliant Handlers**:
 - `push_mul_inline` (line 76-85): Has `validate_stack()` - CORRECT
-- `push_mul_pointer` (line 88-97): Has `validate_stack()` - CORRECT
 
 **Fix Required**:
 ```zig
@@ -481,7 +480,6 @@ self.getTracer().assert(...)
 
 ### Priority 1: MUST FIX (Security/Correctness)
 1. **Add stack validation to push_div_inline** (Issue #2) - Missing validation is security bug
-2. **Add stack validation to push_div_pointer** (Issue #2) - Missing validation is security bug
 3. **Simplify and fix PUSH_ADD validation** (Issue #1) - Inconsistent validation logic
 4. **Standardize validation pattern across all handlers** (Issue #3) - Prevents future bugs
 
@@ -500,7 +498,7 @@ self.getTracer().assert(...)
 ### Priority 4: DOCUMENTATION
 13. Document that wrapping_div handles division by zero correctly
 14. Add comment explaining synthetic opcode = multiple MinimalEvm steps
-15. Document inline vs pointer variant selection criteria (≤8 bytes vs >8 bytes)
+15. Document inline vs wide-limb variant selection criteria (value fits 64 bits vs wider)
 16. Add function-level documentation for validation helpers
 
 ## Comparison with handlers_arithmetic.zig
@@ -512,7 +510,7 @@ self.getTracer().assert(...)
 - Both have comprehensive test coverage
 
 ### Differences
-- **Synthetic handlers** must handle inline/pointer variants (arithmetic doesn't)
+- **Synthetic handlers** must handle inline/wide-limb variants (arithmetic doesn't)
 - **Synthetic handlers** have special PUSH_ADD logic for empty stack (arithmetic doesn't)
 - **Synthetic handlers** have fewer operations (only ADD/MUL/DIV/SUB, no SDIV/SMOD/etc)
 - **Arithmetic handlers** have explicit tracer assertions (synthetic inconsistent)
@@ -535,7 +533,7 @@ This is **good quality optimization code** with proper tracer synchronization an
 **Overall Assessment**: GOOD with critical validation fixes required
 
 The main concerns are:
-1. Missing stack validation in `push_div_inline` and `push_div_pointer` (issue #2)
+1. Missing stack validation in `push_div_inline` (issue #2)
 2. Inconsistent validation in PUSH_ADD handlers (issue #1)
 3. Inconsistent validation patterns across handlers (issue #3)
 

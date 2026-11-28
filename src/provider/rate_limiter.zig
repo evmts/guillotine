@@ -244,17 +244,16 @@ test "RateLimiter token refill" {
         try std.testing.expect(limiter.tryAcquire());
     }
 
-    // Sleep for 1 second to allow refill (5 tokens should be added)
-    try clock.sleep(std.time.ns_per_s);
+    // Move the last refill one second into the past: 5 tokens are due. Real time
+    // that passes while the test runs can add more, at most `late` of them.
+    const start = clock.nanoTimestamp();
+    limiter.last_refill -= std.time.ns_per_s;
 
-    // Should be able to acquire 5 more tokens
-    i = 0;
-    while (i < 5) : (i += 1) {
-        try std.testing.expect(limiter.tryAcquire());
-    }
-
-    // Next one should fail
-    try std.testing.expect(!limiter.tryAcquire());
+    var refilled: u64 = 0;
+    while (limiter.tryAcquire()) refilled += 1;
+    const late: u64 = @intCast(@divFloor((clock.nanoTimestamp() - start) * 5, std.time.ns_per_s) + 1);
+    try std.testing.expect(refilled >= 5);
+    try std.testing.expect(refilled <= 5 + late);
 }
 
 test "RateLimiter refill respects max tokens" {
@@ -263,8 +262,8 @@ test "RateLimiter refill respects max tokens" {
         .tokens_per_second = 10,
     });
 
-    // Don't consume any tokens, just wait
-    try clock.sleep(std.time.ns_per_s);
+    // Don't consume any tokens; a full second of refill is due.
+    limiter.last_refill -= std.time.ns_per_s;
 
     // Should still be at max, not exceeded
     try std.testing.expectEqual(@as(u64, 5), limiter.getAvailableTokens());
@@ -305,6 +304,8 @@ test "RateLimiter concurrent access" {
     const ThreadContext = struct {
         limiter: *RateLimiter,
         success_count: *std.atomic.Value(u32),
+        /// Non-zero when a worker's sleep failed; holds the error's integer value.
+        sleep_error: *std.atomic.Value(u16),
 
         fn worker(ctx: *@This()) void {
             var i: u32 = 0;
@@ -312,7 +313,10 @@ test "RateLimiter concurrent access" {
                 if (ctx.limiter.tryAcquire()) {
                     _ = ctx.success_count.fetchAdd(1, .monotonic);
                 }
-                std.posix.nanosleep(0, 10 * std.time.ns_per_ms);
+                clock.sleep(10 * std.time.ns_per_ms) catch |err| {
+                    ctx.sleep_error.store(@intFromError(err), .monotonic);
+                    return;
+                };
             }
         }
     };
@@ -323,9 +327,11 @@ test "RateLimiter concurrent access" {
     });
 
     var success_count = std.atomic.Value(u32).init(0);
+    var sleep_error = std.atomic.Value(u16).init(0);
     var context = ThreadContext{
         .limiter = &limiter,
         .success_count = &success_count,
+        .sleep_error = &sleep_error,
     };
 
     // Spawn multiple threads
@@ -334,6 +340,7 @@ test "RateLimiter concurrent access" {
 
     thread1.join();
     thread2.join();
+    try std.testing.expectEqual(@as(u16, 0), sleep_error.load(.monotonic));
 
     // Should have acquired some tokens from concurrent access
     const final_count = success_count.load(.monotonic);
@@ -384,8 +391,8 @@ test "RateLimiter low rate limit" {
     try std.testing.expect(limiter.tryAcquire());
     try std.testing.expect(!limiter.tryAcquire());
 
-    // Wait for 1 second
-    try clock.sleep(std.time.ns_per_s);
+    // One second of refill is due.
+    limiter.last_refill -= std.time.ns_per_s;
 
     // Should be able to acquire one more
     try std.testing.expect(limiter.tryAcquire());
@@ -403,9 +410,14 @@ test "RateLimiter fractional token accumulation" {
         try limiter.acquire();
     }
 
-    // Wait for 0.5 seconds (should refill 1 token)
-    std.posix.nanosleep(0, std.time.ns_per_s / 2);
+    // Half a second of refill is due: exactly one token, plus at most `late` more
+    // for real time that passes while the test runs.
+    const start = clock.nanoTimestamp();
+    limiter.last_refill -= std.time.ns_per_s / 2;
 
-    try std.testing.expect(limiter.tryAcquire());
-    try std.testing.expect(!limiter.tryAcquire());
+    var refilled: u64 = 0;
+    while (limiter.tryAcquire()) refilled += 1;
+    const late: u64 = @intCast(@divFloor((clock.nanoTimestamp() - start) * 2, std.time.ns_per_s) + 1);
+    try std.testing.expect(refilled >= 1);
+    try std.testing.expect(refilled <= 1 + late);
 }

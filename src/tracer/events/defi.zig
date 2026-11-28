@@ -166,6 +166,6 @@ pub const CurvePoolType = enum {
 };
 
 test "CurvePoolType covers expected pool variants" {
-    try std.testing.expect(@typeInfo(CurvePoolType).@"enum".fields.len >= 8);
+    try std.testing.expect(@typeInfo(CurvePoolType).@"enum".field_names.len >= 8);
     try std.testing.expectEqual(CurvePoolType.plain, @as(CurvePoolType, .plain));
 }

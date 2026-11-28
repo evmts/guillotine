@@ -1,119 +1,329 @@
-//! Bounded cache of compiled programs keyed by code hash, with byte-checked hits.
+//! Bounded cache of compiled programs.
 //!
-//! Each `lookup` counts a hit. Code compiles on the hit that reaches
-//! `hot_threshold`; until then, and forever for ineligible code, `lookup`
-//! returns null and the host interprets. At capacity the least recently used
-//! entry is evicted and its pages unmapped.
+//! Key: the caller's 32-byte code hash plus `Options.bits()`. Compiled code
+//! embeds its options (opcode set, EXP byte gas), so the same bytecode under
+//! two forks is two entries.
+//!
+//! Index: an open-addressed table of `2 * capacity` or more slots (a power of
+//! two) with linear probing. A slot holds a 64-bit tag and an entry number,
+//! so a probe reads dense arrays and touches an entry only on a tag match.
+//! Tag collisions, even of all 64 bits, are resolved by comparing the full
+//! key; removal shifts later slots back, so there are no tombstones.
+//!
+//! Hit: each `lookup` counts a hit and makes the entry the most recently
+//! used. Code compiles on the hit that reaches `hot_threshold`; until then,
+//! and forever for ineligible code, `lookup` returns null and the host
+//! interprets. A compiled entry is returned only when the presented bytes
+//! equal the bytes it was compiled from; a different code under the same key
+//! gets null and leaves the entry unchanged.
+//!
+//! Eviction: inserting a new key at `capacity` first removes the least
+//! recently used entry, whatever its state, and frees its program.
 
 const std = @import("std");
 const compiler = @import("compiler.zig");
+const options_mod = @import("options.zig");
+
+const Options = options_mod.Options;
 
 pub const Program = compiler.Program;
 
 pub const Config = struct {
     capacity: usize = 64,
     hot_threshold: u32 = 2,
-    options: compiler.Options = .{},
+    options: Options = .{},
 };
+
+/// Largest supported `capacity`: entry numbers and slot counts stay in u32.
+pub const max_capacity = 1 << 30;
+
+/// Compiles to mapped native code. Available on AArch64 hosts only.
+pub const NativeBackend = struct {
+    pub const Program = compiler.Program;
+    pub const Error = compiler.CompileError;
+    pub const available = compiler.native_supported;
+    pub const compile = compiler.compile;
+
+    pub fn destroy(program: *compiler.Program, allocator: std.mem.Allocator) void {
+        _ = allocator;
+        program.deinit();
+    }
+};
+
+/// Compiles to unmapped machine code. Available on every host.
+pub const AssemblyBackend = struct {
+    pub const Program = compiler.Assembly;
+    pub const Error = compiler.AssembleError;
+    pub const available = true;
+    pub const compile = compiler.assemble;
+
+    pub fn destroy(program: *compiler.Assembly, allocator: std.mem.Allocator) void {
+        program.deinit(allocator);
+    }
+};
+
+pub const JitCache = Cache(NativeBackend);
+pub const AssemblyCache = Cache(AssemblyBackend);
 
 const State = enum { counting, compiled, ineligible };
+const none = std.math.maxInt(u32);
+/// Per entry: its neighbours in the recency list and its slot in the index.
+const Link = struct { newer: u32, older: u32, slot: u32 };
 
-const Entry = struct {
-    hash: [32]u8,
-    hits: u32,
-    last_used: u64,
-    state: State,
-    program: ?Program,
-    code: []const u8 = &.{},
+pub fn Cache(comptime Backend: type) type {
+    return struct {
+        allocator: std.mem.Allocator,
+        config: Config,
+        /// Per slot: the key tag. Meaningful only where `slots` is nonzero.
+        tags: []u64,
+        /// Per slot: entry number + 1, or 0 when the slot is empty.
+        slots: []u32,
+        /// Entries `[0..count)` are live. An evicted entry's number is reused
+        /// by the insert that evicted it.
+        entries: []Entry,
+        /// Recency list threaded through the entries, and each entry's slot.
+        links: []Link,
+        /// 64 minus log2 of the slot count.
+        home_shift: u6,
+        count: u32 = 0,
+        newest: u32 = none,
+        oldest: u32 = none,
+        compiled_count: usize = 0,
 
-    fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
-        if (self.program) |*program| {
-            program.deinit();
-            allocator.free(self.code);
-        }
-    }
-};
+        const Self = @This();
 
-pub const JitCache = struct {
-    allocator: std.mem.Allocator,
-    config: Config,
-    entries: std.ArrayList(Entry) = .empty,
-    tick: u64 = 0,
-    compiled_count: usize = 0,
-
-    pub fn init(allocator: std.mem.Allocator, config: Config) error{InvalidConfig}!JitCache {
-        if (config.capacity == 0 or config.hot_threshold == 0) return error.InvalidConfig;
-        return .{ .allocator = allocator, .config = config };
-    }
-
-    pub fn deinit(self: *JitCache) void {
-        for (self.entries.items) |*entry| entry.deinit(self.allocator);
-        self.entries.deinit(self.allocator);
-    }
-
-    fn find(self: *JitCache, hash: *const [32]u8) ?*Entry {
-        for (self.entries.items) |*entry| {
-            if (std.mem.eql(u8, &entry.hash, hash)) return entry;
-        }
-        return null;
-    }
-
-    fn evictLeastRecent(self: *JitCache) void {
-        var victim: usize = 0;
-        for (self.entries.items, 0..) |entry, i| {
-            if (entry.last_used < self.entries.items[victim].last_used) victim = i;
-        }
-        var removed = self.entries.swapRemove(victim);
-        if (removed.program != null) self.compiled_count -= 1;
-        removed.deinit(self.allocator);
-    }
-
-    /// Records a hit for `hash` and returns the compiled program once the
-    /// code is hot and eligible. A compiled hash hit also requires identical bytes.
-    /// The returned pointer is valid until the next `lookup` or `deinit`.
-    pub fn lookup(self: *JitCache, hash: *const [32]u8, code: []const u8) compiler.CompileError!?*const Program {
-        if (comptime !compiler.native_supported) return null;
-        self.tick +%= 1;
-        const entry = self.find(hash) orelse blk: {
-            if (self.entries.items.len >= self.config.capacity) self.evictLeastRecent();
-            try self.entries.append(self.allocator, .{
-                .hash = hash.*,
-                .hits = 0,
-                .last_used = self.tick,
-                .state = .counting,
-                .program = null,
-            });
-            break :blk &self.entries.items[self.entries.items.len - 1];
+        const Entry = struct {
+            hash: [32]u8,
+            options_bits: u64,
+            hits: u32,
+            state: State,
+            /// Valid only in state `.compiled`.
+            program: Backend.Program,
+            /// The bytes `program` was compiled from; owned.
+            code: []const u8,
         };
-        entry.last_used = self.tick;
-        entry.hits +|= 1;
-        switch (entry.state) {
-            .ineligible => return null,
-            .compiled => return if (std.mem.eql(u8, entry.code, code)) &entry.program.? else null,
-            .counting => {},
+
+        pub fn init(allocator: std.mem.Allocator, config: Config) error{ InvalidConfig, OutOfMemory }!Self {
+            if (config.capacity == 0 or config.capacity > max_capacity) return error.InvalidConfig;
+            if (config.hot_threshold == 0) return error.InvalidConfig;
+            const slot_count = @max(4, std.math.ceilPowerOfTwo(usize, config.capacity * 2) catch
+                return error.InvalidConfig);
+            const tags = try allocator.alloc(u64, slot_count);
+            errdefer allocator.free(tags);
+            const slots = try allocator.alloc(u32, slot_count);
+            errdefer allocator.free(slots);
+            @memset(slots, 0);
+            const entries = try allocator.alloc(Entry, config.capacity);
+            errdefer allocator.free(entries);
+            const links = try allocator.alloc(Link, config.capacity);
+            return .{
+                .allocator = allocator,
+                .config = config,
+                .tags = tags,
+                .slots = slots,
+                .entries = entries,
+                .links = links,
+                .home_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, slot_count))),
+            };
         }
-        if (entry.hits < self.config.hot_threshold) return null;
-        var program = (try compiler.compile(self.allocator, code, self.config.options)) orelse {
-            entry.state = .ineligible;
+
+        pub fn deinit(self: *Self) void {
+            for (self.entries[0..self.count]) |*entry| self.release(entry);
+            self.allocator.free(self.tags);
+            self.allocator.free(self.slots);
+            self.allocator.free(self.entries);
+            self.allocator.free(self.links);
+            self.count = 0;
+        }
+
+        fn release(self: *Self, entry: *Entry) void {
+            if (entry.state != .compiled) return;
+            Backend.destroy(&entry.program, self.allocator);
+            self.allocator.free(entry.code);
+            entry.state = .counting;
+            self.compiled_count -= 1;
+        }
+
+        /// Mixes the first 8 hash bytes with the options. Equal keys have
+        /// equal tags; unequal keys may too.
+        fn makeTag(hash: *const [32]u8, options_bits: u64) u64 {
+            return std.mem.readInt(u64, hash[0..8], .little) ^ (options_bits *% 0x9E37_79B9_7F4A_7C15);
+        }
+
+        /// The slot a tag probes first: the top bits of a multiplicative mix,
+        /// so hashes that differ only in their low or high bytes still spread.
+        fn home(self: *const Self, tag: u64) usize {
+            return @intCast((tag *% 0xD6E8_FEB8_6659_FD93) >> self.home_shift);
+        }
+
+        fn findSlot(self: *const Self, tag: u64, hash: *const [32]u8, options_bits: u64) ?usize {
+            const mask = self.slots.len - 1;
+            var slot = self.home(tag);
+            while (self.slots[slot] != 0) : (slot = (slot + 1) & mask) {
+                if (self.tags[slot] != tag) continue;
+                const entry = &self.entries[self.slots[slot] - 1];
+                if (entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) return slot;
+            }
             return null;
-        };
-        errdefer program.deinit();
-        entry.code = try self.allocator.dupe(u8, code);
-        entry.program = program;
-        entry.state = .compiled;
-        self.compiled_count += 1;
-        return &entry.program.?;
-    }
+        }
 
-    pub fn len(self: *const JitCache) usize {
-        return self.entries.items.len;
-    }
-};
+        fn insertSlot(self: *Self, tag: u64, number: u32) void {
+            const mask = self.slots.len - 1;
+            var slot = self.home(tag);
+            while (self.slots[slot] != 0) slot = (slot + 1) & mask;
+            self.slots[slot] = number + 1;
+            self.tags[slot] = tag;
+            self.links[number].slot = @intCast(slot);
+        }
 
-test "JitCache compiles at the hot threshold and evicts LRU" {
-    if (comptime !compiler.native_supported) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var cache = try JitCache.init(allocator, .{ .capacity = 2, .hot_threshold = 2 });
+        /// Empties `slot` and moves back every later slot of the same probe
+        /// run that would otherwise be cut off from its home.
+        fn removeSlot(self: *Self, slot: usize) void {
+            const mask = self.slots.len - 1;
+            var hole = slot;
+            var next = slot;
+            while (true) {
+                next = (next + 1) & mask;
+                if (self.slots[next] == 0) break;
+                const origin = self.home(self.tags[next]);
+                // `next` may stay when its home lies cyclically in (hole, next].
+                const stays = if (hole <= next) hole < origin and origin <= next else hole < origin or origin <= next;
+                if (stays) continue;
+                self.slots[hole] = self.slots[next];
+                self.tags[hole] = self.tags[next];
+                self.links[self.slots[hole] - 1].slot = @intCast(hole);
+                hole = next;
+            }
+            self.slots[hole] = 0;
+        }
+
+        fn unlink(self: *Self, number: u32) void {
+            const link = self.links[number];
+            if (link.newer == none) self.newest = link.older else self.links[link.newer].older = link.older;
+            if (link.older == none) self.oldest = link.newer else self.links[link.older].newer = link.newer;
+        }
+
+        fn linkNewest(self: *Self, number: u32) void {
+            self.links[number].newer = none;
+            self.links[number].older = self.newest;
+            if (self.newest != none) self.links[self.newest].newer = number;
+            self.newest = number;
+            if (self.oldest == none) self.oldest = number;
+        }
+
+        /// Removes the least recently used entry and returns its number.
+        fn evictOldest(self: *Self) u32 {
+            const number = self.oldest;
+            self.removeSlot(self.links[number].slot);
+            self.unlink(number);
+            self.release(&self.entries[number]);
+            return number;
+        }
+
+        /// Finds or creates the entry for a key and makes it the newest.
+        fn touch(self: *Self, hash: *const [32]u8, options_bits: u64) *Entry {
+            const tag = makeTag(hash, options_bits);
+            if (self.findSlot(tag, hash, options_bits)) |slot| {
+                const number = self.slots[slot] - 1;
+                if (self.newest != number) {
+                    self.unlink(number);
+                    self.linkNewest(number);
+                }
+                return &self.entries[number];
+            }
+            var number = self.count;
+            if (self.count == self.entries.len) number = self.evictOldest() else self.count += 1;
+            self.entries[number] = .{
+                .hash = hash.*,
+                .options_bits = options_bits,
+                .hits = 0,
+                .state = .counting,
+                .program = undefined,
+                .code = &.{},
+            };
+            self.insertSlot(tag, number);
+            self.linkNewest(number);
+            return &self.entries[number];
+        }
+
+        /// `lookupWith` under the cache's configured options.
+        pub fn lookup(self: *Self, hash: *const [32]u8, code: []const u8) Backend.Error!?*const Backend.Program {
+            return self.lookupWith(hash, code, self.config.options);
+        }
+
+        /// Records a hit for `(hash, options)` and returns the compiled
+        /// program once the code is hot and eligible. A compiled hit also
+        /// requires identical bytes. The returned pointer is valid until the
+        /// next `lookup`, `lookupWith` or `deinit`.
+        pub fn lookupWith(
+            self: *Self,
+            hash: *const [32]u8,
+            code: []const u8,
+            options: Options,
+        ) Backend.Error!?*const Backend.Program {
+            if (comptime !Backend.available) return null;
+            const entry = self.touch(hash, options.bits());
+            entry.hits +|= 1;
+            switch (entry.state) {
+                .ineligible => return null,
+                .compiled => return if (std.mem.eql(u8, entry.code, code)) &entry.program else null,
+                .counting => {},
+            }
+            if (entry.hits < self.config.hot_threshold) return null;
+            var program = (try Backend.compile(self.allocator, code, options)) orelse {
+                entry.state = .ineligible;
+                return null;
+            };
+            errdefer Backend.destroy(&program, self.allocator);
+            entry.code = try self.allocator.dupe(u8, code);
+            entry.program = program;
+            entry.state = .compiled;
+            self.compiled_count += 1;
+            return &entry.program;
+        }
+
+        pub fn len(self: *const Self) usize {
+            return self.count;
+        }
+
+        /// True when the index and the recency list describe exactly the live
+        /// entries. For tests.
+        pub fn isConsistent(self: *const Self) bool {
+            var occupied: usize = 0;
+            for (self.slots) |slot| occupied += @intFromBool(slot != 0);
+            if (occupied != self.count) return false;
+            var compiled: usize = 0;
+            for (self.entries[0..self.count], 0..) |*entry, number| {
+                const tag = makeTag(&entry.hash, entry.options_bits);
+                const slot = self.findSlot(tag, &entry.hash, entry.options_bits) orelse return false;
+                if (self.slots[slot] - 1 != number or self.links[number].slot != slot) return false;
+                compiled += @intFromBool(entry.state == .compiled);
+            }
+            if (compiled != self.compiled_count) return false;
+            var listed: usize = 0;
+            var newer: u32 = none;
+            var number = self.newest;
+            while (number != none) : (number = self.links[number].older) {
+                if (listed == self.count or self.links[number].newer != newer) return false;
+                newer = number;
+                listed += 1;
+            }
+            return listed == self.count and newer == self.oldest;
+        }
+    };
+}
+
+const testing = std.testing;
+
+fn key(first: u64, tail: u8) [32]u8 {
+    var hash = @as([32]u8, @splat(tail));
+    std.mem.writeInt(u64, hash[0..8], first, .little);
+    return hash;
+}
+
+test "cache compiles at the hot threshold and evicts the least recently used" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{ .capacity = 2, .hot_threshold = 2 });
     defer cache.deinit();
 
     const stop = [_]u8{0x00};
@@ -123,33 +333,164 @@ test "JitCache compiles at the hot threshold and evicts LRU" {
     const h2 = @as([32]u8, @splat(2));
     const h3 = @as([32]u8, @splat(3));
 
-    try std.testing.expect((try cache.lookup(&h1, &stop)) == null);
-    try std.testing.expect((try cache.lookup(&h1, &stop)) != null);
-    try std.testing.expectEqual(@as(usize, 1), cache.compiled_count);
+    try testing.expect((try cache.lookup(&h1, &stop)) == null);
+    try testing.expect((try cache.lookup(&h1, &stop)) != null);
+    try testing.expectEqual(@as(usize, 1), cache.compiled_count);
 
-    try std.testing.expect((try cache.lookup(&h3, &sload)) == null);
-    try std.testing.expect((try cache.lookup(&h3, &sload)) == null);
-    try std.testing.expect((try cache.lookup(&h3, &sload)) == null);
+    try testing.expect((try cache.lookup(&h3, &sload)) == null);
+    try testing.expect((try cache.lookup(&h3, &sload)) == null);
+    try testing.expect((try cache.lookup(&h3, &sload)) == null);
 
-    // h1 is least recently used and gets evicted (and unmapped) for h2.
-    try std.testing.expect((try cache.lookup(&h2, &add)) == null);
-    try std.testing.expectEqual(@as(usize, 2), cache.len());
-    try std.testing.expectEqual(@as(usize, 0), cache.compiled_count);
-    try std.testing.expect((try cache.lookup(&h2, &add)) != null);
-    try std.testing.expectEqual(@as(usize, 1), cache.compiled_count);
+    // h1 is least recently used and gets evicted (and freed) for h2.
+    try testing.expect((try cache.lookup(&h2, &add)) == null);
+    try testing.expectEqual(@as(usize, 2), cache.len());
+    try testing.expectEqual(@as(usize, 0), cache.compiled_count);
+    try testing.expect((try cache.lookup(&h2, &add)) != null);
+    try testing.expectEqual(@as(usize, 1), cache.compiled_count);
+    // h1 starts counting again from zero.
+    try testing.expect((try cache.lookup(&h1, &stop)) == null);
+    try testing.expect(cache.isConsistent());
 }
 
-test "JitCache rejects a zero threshold" {
-    try std.testing.expectError(error.InvalidConfig, JitCache.init(std.testing.allocator, .{ .hot_threshold = 0 }));
+test "cache rejects a zero threshold and impossible capacities" {
+    const allocator = testing.allocator;
+    try testing.expectError(error.InvalidConfig, AssemblyCache.init(allocator, .{ .hot_threshold = 0 }));
+    try testing.expectError(error.InvalidConfig, AssemblyCache.init(allocator, .{ .capacity = 0 }));
+    try testing.expectError(error.InvalidConfig, AssemblyCache.init(allocator, .{ .capacity = max_capacity + 1 }));
+    try testing.expectError(error.InvalidConfig, JitCache.init(allocator, .{ .hot_threshold = 0 }));
 }
 
-test "a hash hit cannot execute native code compiled for different bytes" {
-    if (comptime !compiler.native_supported) return error.SkipZigTest;
-    var cache = try JitCache.init(std.testing.allocator, .{});
+test "a hash hit never returns code compiled from different bytes" {
+    var cache = try AssemblyCache.init(testing.allocator, .{});
     defer cache.deinit();
     const hash = @as([32]u8, @splat(3));
-    try std.testing.expectEqual(null, try cache.lookup(&hash, &.{0x00}));
-    try std.testing.expect((try cache.lookup(&hash, &.{0x00})) != null);
-    try std.testing.expect((try cache.lookup(&hash, &.{0xfe})) == null);
-    try std.testing.expect((try cache.lookup(&hash, &.{0x00})) != null);
+    try testing.expectEqual(null, try cache.lookup(&hash, &.{0x00}));
+    const first = (try cache.lookup(&hash, &.{0x00})).?;
+    try testing.expect((try cache.lookup(&hash, &.{0xfe})) == null);
+    try testing.expect((try cache.lookup(&hash, &.{ 0x00, 0x00 })) == null);
+    try testing.expect((try cache.lookup(&hash, &.{})) == null);
+    try testing.expectEqual(first, (try cache.lookup(&hash, &.{0x00})).?);
+    try testing.expectEqual(@as(usize, 1), cache.len());
+}
+
+test "keys with a fully equal 64-bit tag stay distinct entries" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{ .capacity = 3, .hot_threshold = 1 });
+    defer cache.deinit();
+    // Same first 8 bytes and same options: the tags are identical.
+    const a = key(0xDEAD_BEEF, 1);
+    const b = key(0xDEAD_BEEF, 2);
+    const c = key(0xDEAD_BEEF, 3);
+    const d = key(0xDEAD_BEEF, 4);
+    const code_a = [_]u8{ 0x60, 0x0A, 0x00 };
+    const code_b = [_]u8{ 0x60, 0x0B, 0x00 };
+    const code_c = [_]u8{ 0x60, 0x0C, 0x00 };
+    const code_d = [_]u8{ 0x60, 0x0D, 0x00 };
+
+    const program_a = (try cache.lookup(&a, &code_a)).?;
+    const words_a = try allocator.dupe(u32, program_a.words);
+    defer allocator.free(words_a);
+    const program_b = (try cache.lookup(&b, &code_b)).?;
+    try testing.expect(!std.mem.eql(u32, words_a, program_b.words));
+    _ = (try cache.lookup(&c, &code_c)).?;
+    try testing.expectEqual(@as(usize, 3), cache.len());
+    try testing.expectEqual(@as(usize, 3), cache.compiled_count);
+    // Each key still resolves to the program for its own bytes.
+    try testing.expectEqualSlices(u32, words_a, (try cache.lookup(&a, &code_a)).?.words);
+    try testing.expect((try cache.lookup(&a, &code_b)) == null);
+    try testing.expect(cache.isConsistent());
+
+    // A fourth colliding key evicts b, the least recently used. The other
+    // keys of the same probe run stay reachable.
+    _ = (try cache.lookup(&c, &code_c)).?;
+    _ = (try cache.lookup(&d, &code_d)).?;
+    try testing.expectEqual(@as(usize, 3), cache.len());
+    try testing.expect(cache.isConsistent());
+    try testing.expectEqualSlices(u32, words_a, (try cache.lookup(&a, &code_a)).?.words);
+    _ = (try cache.lookup(&c, &code_c)).?;
+    _ = (try cache.lookup(&d, &code_d)).?;
+    try testing.expectEqual(@as(usize, 3), cache.compiled_count);
+    // b was evicted: its hit count restarted, so with threshold 1 it
+    // recompiles and evicts a, now the least recently used.
+    _ = (try cache.lookup(&b, &code_b)).?;
+    try testing.expectEqual(@as(usize, 3), cache.len());
+    try testing.expect(cache.isConsistent());
+}
+
+test "the same bytecode under two gas schedules is two programs" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{ .hot_threshold = 1 });
+    defer cache.deinit();
+    // PUSH1 0xFF PUSH1 2 EXP STOP
+    const code = [_]u8{ 0x60, 0xFF, 0x60, 0x02, 0x0A, 0x00 };
+    const hash = @as([32]u8, @splat(9));
+    const old = Options.forFork(.tangerine_whistle);
+    const new = Options.forFork(.spurious_dragon);
+
+    const before = (try cache.lookupWith(&hash, &code, old)).?;
+    const before_words = try allocator.dupe(u32, before.words);
+    defer allocator.free(before_words);
+    const after = (try cache.lookupWith(&hash, &code, new)).?;
+    try testing.expectEqual(@as(usize, 2), cache.len());
+    try testing.expectEqual(before_words.len, after.words.len);
+    // The only difference is the EXP byte gas constant: movz w1, #10 / #50.
+    var differing: usize = 0;
+    for (before_words, after.words) |x, y| {
+        if (x == y) continue;
+        differing += 1;
+        try testing.expectEqual(@as(u32, 0x52800141), x);
+        try testing.expectEqual(@as(u32, 0x52800641), y);
+    }
+    try testing.expectEqual(@as(usize, 1), differing);
+    try testing.expectEqualSlices(u32, before_words, (try cache.lookupWith(&hash, &code, old)).?.words);
+    try testing.expect(cache.isConsistent());
+}
+
+test "random lookups match a list-based LRU model" {
+    const allocator = testing.allocator;
+    const capacity = 5;
+    var cache = try AssemblyCache.init(allocator, .{ .capacity = capacity, .hot_threshold = 3 });
+    defer cache.deinit();
+    const Model = struct { id: u8, hits: u32 };
+    // Most recently used first.
+    var model: std.ArrayList(Model) = .empty;
+    defer model.deinit(allocator);
+
+    var prng = std.Random.DefaultPrng.init(0x1CACE);
+    const random = prng.random();
+    for (0..4000) |_| {
+        // 12 keys over 3 distinct tags; odd ids are ineligible code.
+        const id = random.uintLessThan(u8, 12);
+        const hash = key(id % 3, id);
+        const code = [_]u8{ 0x60, id, if (id % 2 == 1) 0x54 else 0x50, 0x00 };
+
+        var hits: u32 = 0;
+        for (model.items, 0..) |item, at| {
+            if (item.id != id) continue;
+            hits = item.hits;
+            _ = model.orderedRemove(at);
+            break;
+        }
+        if (model.items.len == capacity) _ = model.pop();
+        hits += 1;
+        try model.insert(allocator, 0, .{ .id = id, .hits = hits });
+
+        const got = try cache.lookup(&hash, &code);
+        const want_program = hits >= 3 and id % 2 == 0;
+        try testing.expectEqual(want_program, got != null);
+        try testing.expectEqual(model.items.len, cache.len());
+        if (!cache.isConsistent()) return error.TestUnexpectedResult;
+    }
+    var expected_compiled: usize = 0;
+    for (model.items) |item| expected_compiled += @intFromBool(item.hits >= 3 and item.id % 2 == 0);
+    try testing.expectEqual(expected_compiled, cache.compiled_count);
+}
+
+test "the native cache reports no program where native code cannot run" {
+    if (comptime compiler.native_supported) return;
+    var cache = try JitCache.init(testing.allocator, .{ .hot_threshold = 1 });
+    defer cache.deinit();
+    const hash = @as([32]u8, @splat(1));
+    try testing.expect((try cache.lookup(&hash, &.{0x00})) == null);
+    try testing.expectEqual(@as(usize, 0), cache.len());
 }

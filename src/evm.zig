@@ -326,11 +326,14 @@ pub fn Evm(config: EvmConfig) type {
         /// gigabytes for a transaction that makes a hundred thousand calls. The pool
         /// hands the same buffers to one frame after another instead. Frames end in
         /// the reverse order they start, so `stacks[0..in_use]` are the live ones.
+        ///
+        /// `execute_frame` takes a stack before it creates its frame and gives it back
+        /// when the frame is gone, on every path out. A nested frame does the same
+        /// inside that window, so the stack given back is always the one taken last:
+        /// `acquire` and `release` move `in_use` and never search.
         const FrameStackPool = struct {
-            const Buffer = []align(alignment.toByteUnits()) u8;
             /// The whole stack buffer, sentinel word included (`Stack.buffer_len`).
-            const size = Frame.Stack.buffer_len * @sizeOf(Frame.WordType);
-            const alignment: std.mem.Alignment = .@"64";
+            const Buffer = Frame.StackBuffer;
             /// Free stacks kept after a transaction (512 KiB). A deeper call chain
             /// frees the rest when its transaction ends.
             const max_retained = 16;
@@ -349,34 +352,23 @@ pub fn Evm(config: EvmConfig) type {
                 self.in_use = 0;
             }
 
-            /// True for the one allocation shape the pool serves: a frame stack.
-            fn serves(len: usize, requested: std.mem.Alignment) bool {
-                return len == size and requested == alignment;
-            }
-
-            fn acquire(self: *FrameStackPool) ?[*]u8 {
+            /// Take the next stack, allocating one when every stack is in use.
+            fn acquire(self: *FrameStackPool) error{OutOfMemory}!Buffer {
                 if (self.in_use == self.stacks.items.len) {
-                    self.stacks.ensureUnusedCapacity(self.allocator, 1) catch return null;
-                    const buffer = self.allocator.alignedAlloc(u8, alignment, size) catch return null;
-                    self.stacks.appendAssumeCapacity(buffer);
+                    @branchHint(.unlikely);
+                    try self.stacks.ensureUnusedCapacity(self.allocator, 1);
+                    const words = try self.allocator.alignedAlloc(Frame.WordType, .@"64", Frame.Stack.buffer_len);
+                    self.stacks.appendAssumeCapacity(words[0..Frame.Stack.buffer_len]);
                 }
                 const buffer = self.stacks.items[self.in_use];
                 self.in_use += 1;
-                return buffer.ptr;
+                return buffer;
             }
 
-            /// Return a stack to the pool. False when `pointer` is not a live stack
-            /// of this pool.
-            fn release(self: *FrameStackPool, pointer: [*]u8) bool {
-                var index = self.in_use;
-                while (index > 0) {
-                    index -= 1;
-                    if (self.stacks.items[index].ptr != pointer) continue;
-                    self.in_use -= 1;
-                    std.mem.swap(Buffer, &self.stacks.items[index], &self.stacks.items[self.in_use]);
-                    return true;
-                }
-                return false;
+            /// Give back the stack taken last. Every `acquire` is paired with one
+            /// `release`; a `release` without one changes nothing.
+            fn release(self: *FrameStackPool) void {
+                self.in_use -|= 1;
             }
 
             /// Free the stacks beyond `max_retained` that no frame uses.
@@ -388,54 +380,6 @@ pub fn Evm(config: EvmConfig) type {
                 }
             }
         };
-
-        /// Allocator for `Frame.init` and `Frame.deinit`: the frame's stack comes
-        /// from `frame_stacks`, anything else from the call arena.
-        fn frameAllocator(self: *Self) std.mem.Allocator {
-            return .{ .ptr = self, .vtable = &frame_allocator_vtable };
-        }
-
-        const frame_allocator_vtable = std.mem.Allocator.VTable{
-            .alloc = frameAlloc,
-            .resize = frameResize,
-            .remap = frameRemap,
-            .free = frameFree,
-        };
-
-        fn frameAlloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
-            const self: *Self = @ptrCast(@alignCast(context));
-            if (FrameStackPool.serves(len, alignment)) {
-                return self.frame_stacks.acquire() orelse {
-                    self.failHost(error.OutOfMemory);
-                    return null;
-                };
-            }
-            return callAlloc(context, len, alignment, return_address);
-        }
-
-        fn frameResize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) bool {
-            const self: *Self = @ptrCast(@alignCast(context));
-            // A stack has one size. Refusing also keeps every other block from
-            // growing into the shape that `frameFree` hands to the pool.
-            if (FrameStackPool.serves(memory.len, alignment) or FrameStackPool.serves(new_len, alignment)) return false;
-            return self.call_arena.allocator().rawResize(memory, alignment, new_len, return_address);
-        }
-
-        fn frameRemap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, return_address: usize) ?[*]u8 {
-            const self: *Self = @ptrCast(@alignCast(context));
-            if (FrameStackPool.serves(memory.len, alignment) or FrameStackPool.serves(new_len, alignment)) return null;
-            return self.call_arena.allocator().rawRemap(memory, alignment, new_len, return_address);
-        }
-
-        fn frameFree(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
-            const self: *Self = @ptrCast(@alignCast(context));
-            if (FrameStackPool.serves(memory.len, alignment)) {
-                if (self.frame_stacks.release(memory.ptr)) return;
-                log.err("Frame stack {*} is not a live stack of the pool", .{memory.ptr});
-                return;
-            }
-            self.call_arena.allocator().rawFree(memory, alignment, return_address);
-        }
 
         /// Run the block-start system updates enabled in the configuration: the
         /// EIP-4788 beacon root and the EIP-2935 parent block hash. Call it once per
@@ -2875,12 +2819,11 @@ pub fn Evm(config: EvmConfig) type {
             }
 
             /// Bytes `analysis` and its copy of the code hold: the entry, the code,
-            /// the schedule, the wide PUSH operands and the jump table. The
-            /// validation bitmap is gone by the time an analysis exists.
+            /// the schedule (which stores every PUSH operand inline) and the jump
+            /// table. The validation bitmap is gone by the time an analysis exists.
             fn analysisBytes(code: []const u8, analysis: *const Analysis) usize {
                 return @sizeOf(Entry) + code.len +
                     std.mem.sliceAsBytes(analysis.schedule.items).len +
-                    analysis.schedule.push_values_arena.queryCapacity() +
                     analysis.schedule.jump_table.byteSize();
             }
 
@@ -2996,10 +2939,15 @@ pub fn Evm(config: EvmConfig) type {
 
             const gas_cast = std.math.cast(Frame.GasType, gas) orelse return error.GasExceedsFrameCapacity;
             const arena_allocator = self.getCallArenaAllocator();
-            const frame_allocator = self.frameAllocator();
-            var frame = try Frame.init(frame_allocator, gas_cast, caller, value, input, @as(*anyopaque, @ptrCast(self)));
+            const stack_buffer = self.frame_stacks.acquire() catch |err| {
+                self.failHost(err);
+                return error.AllocationError;
+            };
+            defer self.frame_stacks.release();
+            const evm_ptr: *anyopaque = @ptrCast(self);
+            var frame = try Frame.initBorrowed(stack_buffer, arena_allocator, gas_cast, caller, value, input, evm_ptr);
             frame.contract_address = address;
-            defer frame.deinit(frame_allocator);
+            defer frame.deinitBorrowed(arena_allocator);
 
             // The transaction's entry frame warms its own address. A nested frame's
             // address is warm already: CALL-family opcodes access their target before
@@ -3221,7 +3169,9 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Take ownership of the accumulated logs and clear internal storage
         pub fn takeLogs(self: *Self) ![]@import("frame/call_result.zig").Log {
-            return try self.logs.toOwnedSlice(self.allocator);
+            const logs = try call_result_module.cloneLogs(self.allocator, self.logs.items);
+            self.logs.clearRetainingCapacity();
+            return logs;
         }
 
         /// Register a contract as created in the current transaction
@@ -3657,148 +3607,74 @@ test "EVM error type definition" {
 }
 
 test "EVM call() entry point method" {
-    const TestEvm = Evm(.{});
     const allocator = std.testing.allocator;
-
-    // Create test database
     var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    // Create EVM instance
-    const block_info = BlockInfo{
-        .chain_id = 1,
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 0,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const tx_context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
     const BerlinEvm = Evm(.{ .eips = eips.Eips{ .hardfork = .BERLIN } });
-    var evm = try BerlinEvm.init(allocator, &db, block_info, tx_context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try BerlinEvm.init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test that call method exists and has correct signature
-    const call_params = TestEvm.CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .input = &.{},
-            .gas = 1000000,
-        },
-    };
-
-    // This should return Error!CallResult
-    const result = evm.call(call_params);
-
-    // Test that method returns expected error type
-    comptime {
-        const ReturnType = @TypeOf(result);
-        const expected_type = TestEvm.Error!TestEvm.CallResult;
-        _ = ReturnType;
-        _ = expected_type;
-        // We can't directly compare error union types, but this ensures it compiles
-    }
+    // A call to an account without code runs nothing: only the 21000 intrinsic gas is spent.
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = origin,
+        .value = 0,
+        .input = &.{},
+        .gas = 1_000_000,
+    } });
+    defer result.deinit(allocator);
+    try std.testing.expect(result.success);
+    try std.testing.expect(!result.reverted);
+    try std.testing.expectEqual(@as(u64, 979_000), result.gas_left);
+    try std.testing.expectEqual(@as(usize, 0), result.output.len);
+    try std.testing.expectEqual(@as(u64, 1), ((try db.get_account(origin.bytes)) orelse Account.zero()).nonce);
 }
 
 test "EVM call() method routes to different handlers" {
-    const TestEvm = Evm(.{});
     const allocator = std.testing.allocator;
-
-    // Create test database
     var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    // Create EVM instance
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 0,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const tx_context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
     const BerlinEvm = Evm(.{ .eips = eips.Eips{ .hardfork = .BERLIN } });
-    var evm = try BerlinEvm.init(allocator, &db, block_info, tx_context, 0, primitives.ZERO_ADDRESS);
+    const zero = primitives.ZERO_ADDRESS;
+    var evm = try BerlinEvm.init(allocator, &db, regression_block_info, regression_context, 0, zero);
     defer evm.deinit();
 
-    // Test CALL routing
-    const call_params = TestEvm.CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .input = &.{},
-            .gas = 1000000,
-        },
+    // Every message kind aimed at an account without code runs no instruction, so the
+    // transaction pays only its intrinsic gas: 21000, or 53000 for a creation.
+    const messages = [_]BerlinEvm.CallParams{
+        .{ .call = .{ .caller = zero, .to = zero, .value = 0, .input = &.{}, .gas = 1_000_000 } },
+        .{ .delegatecall = .{ .caller = zero, .to = zero, .input = &.{}, .gas = 1_000_000 } },
+        .{ .staticcall = .{ .caller = zero, .to = zero, .input = &.{}, .gas = 1_000_000 } },
     };
-    _ = evm.call(call_params);
+    for (messages) |message| {
+        var result = evm.call(message);
+        defer result.deinit(allocator);
+        try std.testing.expect(result.success);
+        try std.testing.expectEqual(@as(u64, 979_000), result.gas_left);
+    }
 
-    // Test DELEGATECALL routing
-    const delegatecall_params = TestEvm.CallParams{
-        .delegatecall = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .input = &.{},
-            .gas = 1000000,
-        },
-    };
-    _ = evm.call(delegatecall_params);
+    // The sender's fourth transaction creates at the address of nonce 3 (Yellow Paper eq. 85).
+    var created = evm.call(.{ .create = .{ .caller = zero, .value = 0, .init_code = &.{}, .gas = 1_000_000 } });
+    defer created.deinit(allocator);
+    try std.testing.expect(created.success);
+    try std.testing.expectEqual(@as(u64, 947_000), created.gas_left);
+    const create_address = try primitives.Address.fromHex("0x8be503bcded90ed42eff31f56199399b2b0154ca");
+    try std.testing.expectEqual(create_address, created.created_address orelse return error.TestExpectedAddress);
 
-    // Test STATICCALL routing
-    const staticcall_params = TestEvm.CallParams{
-        .staticcall = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .input = &.{},
-            .gas = 1000000,
-        },
-    };
-    _ = evm.call(staticcall_params);
-
-    // Test CREATE routing
-    const create_params = TestEvm.CallParams{
-        .create = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .init_code = &.{},
-            .gas = 1000000,
-        },
-    };
-    _ = evm.call(create_params);
-
-    // Test CREATE2 routing
-    const create2_params = TestEvm.CallParams{
-        .create2 = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .init_code = &.{},
-            .salt = 0,
-            .gas = 1000000,
-        },
-    };
-    _ = evm.call(create2_params);
+    // EIP-1014: keccak256(0xff ++ sender ++ salt ++ keccak256(init code))[12..].
+    var created2 = evm.call(.{ .create2 = .{
+        .caller = zero,
+        .value = 0,
+        .init_code = &.{},
+        .salt = 0,
+        .gas = 1_000_000,
+    } });
+    defer created2.deinit(allocator);
+    try std.testing.expect(created2.success);
+    const create2_address = try primitives.Address.fromHex("0xe33c0c7f7df4809055c3eba6c09cfe4baf1bd9e0");
+    try std.testing.expectEqual(create2_address, created2.created_address orelse return error.TestExpectedAddress);
+    try std.testing.expectEqual(@as(u64, 5), ((try db.get_account(zero.bytes)) orelse Account.zero()).nonce);
 }
 
 test "Evm creation with custom config" {
@@ -4134,191 +4010,119 @@ test "Evm call depth limit" {
 
 // TDD Tests for call method implementation
 test "call method basic functionality - simple STOP" {
-    // Create test database
-    var db = Database.init(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, primitives.ZERO_ADDRESS);
     defer evm.deinit();
 
-    _ = [_]u8{0x00};
+    const code_hash = try db.set_code(&[_]u8{0x00});
+    try db.set_account(regression_contract.bytes, Account{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = code_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    };
+    var result = evm.call(.{ .call = .{
+        .caller = primitives.ZERO_ADDRESS,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
 
-    // This should work when call method is properly implemented
-    const result = evm.call(call_params);
-
+    // STOP costs nothing: the transaction pays the 21000 intrinsic gas.
     try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
+    try std.testing.expectEqual(@as(u64, 79000), result.gas_left);
+    try std.testing.expectEqual(@as(usize, 0), result.output.len);
 }
 
 test "call method loads contract code from state" {
-    // Create test database
-    var db = Database.init(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, primitives.ZERO_ADDRESS);
     defer evm.deinit();
 
-    // Set up contract with bytecode [0x00] (STOP)
-    const contract_address: primitives.Address = .{ .bytes = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56, 0x78, 0x90 } };
-    const bytecode = [_]u8{0x00};
+    // PUSH1 42, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN: 18 gas, returns the word 42.
+    const contract_address: primitives.Address = .{ .bytes = [_]u8{
+        0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56, 0x78, 0x90,
+        0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56, 0x78, 0x90,
+    } };
+    const bytecode = [_]u8{ 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
     const code_hash = try db.set_code(&bytecode);
-
-    // Create account with the code
-    const account = Account{
+    try db.set_account(contract_address.bytes, Account{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(contract_address.bytes, account);
+    });
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
+    var result = evm.call(.{ .call = .{
+        .caller = primitives.ZERO_ADDRESS,
+        .to = contract_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
 
     try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
+    try std.testing.expectEqual(@as(u64, 100000 - 21000 - 18), result.gas_left);
+    try std.testing.expectEqual(@as(usize, 32), result.output.len);
+    try std.testing.expectEqual(@as(u256, 42), std.mem.readInt(u256, result.output[0..32], .big));
 }
 
 test "call method handles CREATE operation" {
-    // Create test database
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Create contract with simple init code that returns [0x00] (STOP)
-    const init_code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x01, 0x60, 0x00, 0xF3 }; // PUSH1 1 PUSH1 0 MSTORE PUSH1 1 PUSH1 0 RETURN
-
-    const create_params = Evm(.{}).CallParams{
-        .create = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .init_code = &init_code,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(create_params);
+    // PUSH1 1, PUSH1 0, MSTORE, PUSH1 1, PUSH1 0, RETURN: deploys the 1-byte code 0x00 (STOP).
+    const init_code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x01, 0x60, 0x00, 0xF3 };
+    var result = evm.call(.{ .create = .{ .caller = origin, .value = 0, .init_code = &init_code, .gas = 100000 } });
+    defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
+    // Intrinsic 53000 + calldata 8*16 + 2*4 + 1 initcode word * 2 (EIP-3860), 18 gas of
+    // execution and 200 gas of code deposit for 1 byte.
+    try std.testing.expectEqual(@as(u64, 100000 - 53138 - 18 - 200), result.gas_left);
+    const expected = try primitives.Address.fromHex("0xbd770416a3345f91e4b34576cb804a576fa48eb1");
+    const created = result.created_address orelse return error.TestExpectedAddress;
+    try std.testing.expectEqual(expected, created);
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x00}, try db.get_code_by_address(created.bytes));
+    try std.testing.expectEqual(@as(u64, 1), ((try db.get_account(origin.bytes)) orelse Account.zero()).nonce);
 }
 
 test "call method handles gas limit properly" {
-    // Create test database
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Call with very low gas (should fail or return with low gas left)
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .input = &.{},
-            .gas = 10, // Very low gas
-        },
-    };
+    // A gas limit below the 21000 intrinsic gas makes the transaction invalid: it changes
+    // no state, not even the sender nonce, and reports why.
+    for ([_]u64{ 10, 20999 }) |gas| {
+        var refused = evm.call(.{ .call = .{ .caller = origin, .to = origin, .value = 0, .input = &.{}, .gas = gas } });
+        defer refused.deinit(std.testing.allocator);
+        try std.testing.expect(!refused.success);
+        try std.testing.expectEqual(@as(u64, 0), refused.gas_left);
+        const info = refused.error_info orelse return error.TestExpectedErrorInfo;
+        try std.testing.expectEqualStrings("invalid transaction: gas limit is below the intrinsic gas cost", info);
+        try std.testing.expectEqual(@as(u64, 0), ((try db.get_account(origin.bytes)) orelse Account.zero()).nonce);
+    }
 
-    const result = evm.call(call_params);
-
-    // Should either fail or consume most/all gas
-    try std.testing.expect(result.gas_left <= 10);
+    // Exactly the intrinsic gas is a valid transaction with no gas left.
+    var exact = evm.call(.{ .call = .{ .caller = origin, .to = origin, .value = 0, .input = &.{}, .gas = 21000 } });
+    defer exact.deinit(std.testing.allocator);
+    try std.testing.expect(exact.success);
+    try std.testing.expectEqual(@as(u64, 0), exact.gas_left);
+    try std.testing.expectEqual(@as(u64, 1), ((try db.get_account(origin.bytes)) orelse Account.zero()).nonce);
 }
 
 test "Journal - snapshot creation and management" {
@@ -4454,16 +4258,18 @@ test "Journal - empty revert" {
     var journal = try JournalType.init(std.testing.allocator);
     defer journal.deinit();
 
-    // Revert with no entries should not crash
+    // Reverting an empty journal is a no-op.
     journal.revert_to_snapshot(0);
     try std.testing.expectEqual(@as(usize, 0), journal.entry_count());
 
-    // Create entries and revert to future snapshot
     const snapshot = try journal.create_snapshot();
     try journal.record_storage_change(snapshot, primitives.ZERO_ADDRESS, 1, 100);
 
-    // Revert to future snapshot (should remove all entries)
+    // A revert removes the entries recorded at or after its snapshot. A later snapshot
+    // than every entry removes nothing; the entry's own snapshot removes it.
     journal.revert_to_snapshot(999);
+    try std.testing.expectEqual(@as(usize, 1), journal.entry_count());
+    journal.revert_to_snapshot(snapshot);
     try std.testing.expectEqual(@as(usize, 0), journal.entry_count());
 }
 
@@ -4704,610 +4510,60 @@ test "Host interface - account_exists functionality" {
 }
 
 test "Host interface - call type differentiation" {
-    var db = Database.init(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const sender = regression_sender;
+    const target = regression_callee;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, sender);
     defer evm.deinit();
-
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 100,
-            .input = &.{},
-            .gas = 100000,
-        },
-    };
-
-    const call_result = evm.call(call_params);
-    try std.testing.expect(call_result.success);
-
-    // Test STATICCALL operation (no value transfer allowed)
-    const static_params = Evm(.{}).CallParams{
-        .staticcall = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .input = &.{},
-            .gas = 100000,
-        },
-    };
-
-    const static_result = evm.call(static_params);
-    try std.testing.expect(static_result.success);
-
-    // Test DELEGATECALL operation (preserves caller context)
-    const delegate_params = Evm(.{}).CallParams{
-        .delegatecall = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .input = &.{},
-            .gas = 100000,
-        },
-    };
-
-    const delegate_result = evm.call(delegate_params);
-    try std.testing.expect(delegate_result.success);
-}
-
-test "EVM CREATE operation - basic contract creation" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    // Set up caller with balance
-    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
-    const caller_account = Account{
-        .balance = 1000000,
+    try db.set_account(sender.bytes, Account{
+        .balance = 1000,
         .nonce = 0,
         .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(caller_address.bytes, caller_account);
-
-    // Simple init code that returns a contract with STOP opcode
-    // PUSH1 0x01 (size)
-    // PUSH1 0x00 (offset)
-    // PUSH1 0x00 (value for MSTORE8)
-    // PUSH1 0x00 (offset for MSTORE8)
-    // MSTORE8
-    // RETURN
-    const init_code = [_]u8{
-        0x60, 0x01, // PUSH1 1
-        0x60, 0x00, // PUSH1 0
-        0x60, 0x00, // PUSH1 0 (value)
-        0x60, 0x00, // PUSH1 0 (offset)
-        0x53, // MSTORE8
-        0xF3, // RETURN
-    };
-
-    const create_params = Evm(.{}).CallParams{
-        .create = .{
-            .caller = caller_address,
-            .value = 0,
-            .init_code = &init_code,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(create_params);
-    defer if (result.output.len > 0) evm.allocator.free(result.output);
-
-    // Verify successful creation
-    try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
-    try std.testing.expectEqual(@as(usize, 20), result.output.len);
-
-    // Extract contract address from output
-    const contract_address: primitives.Address = .{ .bytes = result.output[0..20].* };
-
-    // Verify contract was created
-    const created_account = (try db.get_account(contract_address.bytes)).?;
-    try std.testing.expectEqual(@as(u64, 1), created_account.nonce);
-
-    // Verify caller nonce was incremented
-    const updated_caller = (try db.get_account(caller_address.bytes)).?;
-    try std.testing.expectEqual(@as(u64, 1), updated_caller.nonce);
-}
-
-test "EVM CREATE operation - with value transfer" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    // Set up caller with balance
-    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
-    const initial_balance: u256 = 1000000;
-    const transfer_value: u256 = 12345;
-    const caller_account = Account{
-        .balance = initial_balance,
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(caller_address.bytes, caller_account);
-
-    // Init code that returns empty contract
-    const init_code = [_]u8{ 0x00, 0x00, 0xF3 }; // STOP STOP RETURN
-
-    const create_params = Evm(.{}).CallParams{
-        .create = .{
-            .caller = caller_address,
-            .value = transfer_value,
-            .init_code = &init_code,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(create_params);
-    defer if (result.output.len > 0) evm.allocator.free(result.output);
-
-    try std.testing.expect(result.success);
-
-    // Extract contract address
-    const contract_address: primitives.Address = .{ .bytes = result.output[0..20].* };
-
-    // Verify balances
-    const caller_after = (try db.get_account(caller_address.bytes)).?;
-    try std.testing.expectEqual(initial_balance - transfer_value, caller_after.balance);
-
-    const contract_account = (try db.get_account(contract_address.bytes)).?;
-    try std.testing.expectEqual(transfer_value, contract_account.balance);
-}
-
-test "EVM CREATE operation - insufficient balance fails" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
-    const caller_account = Account{
-        .balance = 100,
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(caller_address.bytes, caller_account);
-
-    const create_params = Evm(.{}).CallParams{
-        .create = .{
-            .caller = caller_address,
-            .value = 1000, // More than balance
-            .init_code = &.{0x00}, // STOP
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(create_params);
-
-    // Should fail due to insufficient balance
-    try std.testing.expect(!result.success);
-    try std.testing.expectEqual(@as(u64, 0), result.gas_left);
-}
-
-test "EVM CREATE2 operation - deterministic address creation" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
-    const caller_account = Account{
-        .balance = 1000000,
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(caller_address.bytes, caller_account);
-
-    // Simple init code
-    const init_code = [_]u8{
-        0x60, 0x01, // PUSH1 1
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
-    };
-
-    const salt: u256 = 0x1234567890ABCDEF;
-
-    const create2_params = Evm(.{}).CallParams{
-        .create2 = .{
-            .caller = caller_address,
-            .value = 0,
-            .init_code = &init_code,
-            .salt = salt,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(create2_params);
-    defer if (result.output.len > 0) evm.allocator.free(result.output);
-
-    // Verify successful creation
-    try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
-    try std.testing.expectEqual(@as(usize, 20), result.output.len);
-
-    // Extract contract address
-    const contract_address: primitives.Address = .{ .bytes = result.output[0..20].* };
-
-    // Verify contract was created
-    const created_account = (try db.get_account(contract_address.bytes)).?;
-    try std.testing.expectEqual(@as(u64, 1), created_account.nonce);
-
-    // Calculate expected address using CREATE2 formula
-    const keccak_asm = @import("crypto").keccak_asm;
-    var init_code_hash: [32]u8 = undefined;
-    try keccak_asm.keccak256(&init_code, &init_code_hash);
-    const salt_bytes = @as([32]u8, @bitCast(salt));
-    const expected_address = primitives.Address.getCreate2Address(caller_address, salt_bytes, init_code_hash);
-
-    // Verify the address matches the expected CREATE2 address
-    try std.testing.expectEqual(expected_address, contract_address);
-}
-
-test "EVM CREATE2 operation - same parameters produce same address" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
-    const init_code = [_]u8{ 0x00, 0x00, 0xF3 }; // STOP STOP RETURN
-    const salt: u256 = 0xDEADBEEF;
-
-    // Calculate expected address
-    const keccak_asm = @import("crypto").keccak_asm;
-    var init_code_hash: [32]u8 = undefined;
-    try keccak_asm.keccak256(&init_code, &init_code_hash);
-    const salt_bytes = @as([32]u8, @bitCast(salt));
-    const expected_address = primitives.Address.getCreate2Address(caller_address, salt_bytes, init_code_hash);
-
-    // Create caller account
-    const caller_account = Account{
-        .balance = 1000000,
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(caller_address.bytes, caller_account);
-
-    const create2_params = Evm(.{}).CallParams{
-        .create2 = .{
-            .caller = caller_address,
-            .value = 0,
-            .init_code = &init_code,
-            .salt = salt,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(create2_params);
-    defer if (result.output.len > 0) evm.allocator.free(result.output);
-
-    try std.testing.expect(result.success);
-
-    const actual_address: primitives.Address = .{ .bytes = result.output[0..20].* };
-    try std.testing.expectEqual(expected_address, actual_address);
-}
-
-test "EVM CREATE operation - collision detection" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
-
-    // Calculate what the contract address will be
-    const expected_address = try primitives.Address.getContractAddress(std.testing.allocator, caller_address, 0);
-
-    // Pre-create an account at that address with code
-    const existing_code = [_]u8{ 0x60, 0x00 }; // PUSH1 0
-    const code_hash = try db.set_code(&existing_code);
-    const existing_account = Account{
-        .balance = 0,
-        .nonce = 1,
-        .code_hash = code_hash,
-        .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(expected_address.bytes, existing_account);
-
-    // Create caller account
-    const caller_account = Account{
-        .balance = 1000000,
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(caller_address.bytes, caller_account);
-
-    const create_params = Evm(.{}).CallParams{
-        .create = .{
-            .caller = caller_address,
-            .value = 0,
-            .init_code = &.{0x00}, // STOP
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(create_params);
-
-    // Should fail due to collision
-    try std.testing.expect(!result.success);
-    try std.testing.expectEqual(@as(u64, 0), result.gas_left);
-}
-
-test "EVM CREATE operation - init code execution and storage" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
-    const caller_account = Account{
-        .balance = 1000000,
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(caller_address.bytes, caller_account);
-
-    // Init code that stores a value and returns code with PUSH1 and ADD
-    // This tests that init code can access storage and return runtime code
-    const init_code = [_]u8{
-        // Store value 42 at key 0
-        0x60, 0x2A, // PUSH1 42
-        0x60, 0x00, // PUSH1 0
-        0x55, // SSTORE
-
-        // Return runtime code: PUSH1 1 ADD
-        0x60, 0x04, // PUSH1 4 (size)
-        0x60, 0x1C, // PUSH1 28 (offset in this code)
-        0xF3, // RETURN
-
-        // Runtime code at offset 28:
-        0x60, 0x01, // PUSH1 1
-        0x01, // ADD
-        0x00, // STOP
-    };
-
-    const create_params = Evm(.{}).CallParams{
-        .create = .{
-            .caller = caller_address,
-            .value = 0,
-            .init_code = &init_code,
-            .gas = 200000,
-        },
-    };
-
-    const result = evm.call(create_params);
-    defer if (result.output.len > 0) evm.allocator.free(result.output);
-
-    try std.testing.expect(result.success);
-
-    const contract_address: primitives.Address = .{ .bytes = result.output[0..20].* };
-
-    // Verify the storage was set during init
-    const stored_value = try db.get_storage(contract_address.bytes, 0);
-    try std.testing.expectEqual(@as(u256, 42), stored_value);
-
-    // Verify the runtime code was stored
-    const runtime_code = try db.get_code_by_address(contract_address.bytes);
-    try std.testing.expectEqual(@as(usize, 4), runtime_code.len);
-    try std.testing.expectEqual(@as(u8, 0x60), runtime_code[0]); // PUSH1
-    try std.testing.expectEqual(@as(u8, 0x01), runtime_code[1]); // 1
-    try std.testing.expectEqual(@as(u8, 0x01), runtime_code[2]); // ADD
-    try std.testing.expectEqual(@as(u8, 0x00), runtime_code[3]); // STOP
-}
-
-test "EVM CREATE/CREATE2 - nested contract creation" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 3000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    // Create a factory contract that creates another contract
-    // Factory bytecode: CREATE opcode that deploys a simple contract
-    const factory_bytecode = [_]u8{
-        // Push init code for child contract (just returns empty code)
-        0x60, 0x03, // PUSH1 3 (size of init code)
-        0x60, 0x1A, // PUSH1 26 (offset of init code)
-        0x60, 0x00, // PUSH1 0 (value)
-        0xF0, // CREATE
-        // Return the created address
-        0x60, 0x00, // PUSH1 0
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 32
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
-        // Child init code at offset 26:
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
-    };
-
-    const factory_address: primitives.Address = .{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
-    const code_hash = try db.set_code(&factory_bytecode);
-    try db.set_account(factory_address.bytes, Account{
-        .balance = 0,
-        .nonce = 0,
-        .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
+    // CALL transfers its value to the target.
+    var call_result = evm.call(.{ .call = .{
+        .caller = sender,
+        .to = target,
+        .value = 100,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer call_result.deinit(allocator);
+    try std.testing.expect(call_result.success);
+    try std.testing.expectEqual(@as(u64, 79000), call_result.gas_left);
+    try std.testing.expectEqual(@as(u256, 100), ((try db.get_account(target.bytes)) orelse Account.zero()).balance);
+    try std.testing.expectEqual(@as(u256, 900), ((try db.get_account(sender.bytes)) orelse Account.zero()).balance);
+
+    // STATICCALL and DELEGATECALL carry no value: balances do not move.
+    var static_result = evm.call(.{ .staticcall = .{ .caller = sender, .to = target, .input = &.{}, .gas = 100000 } });
+    defer static_result.deinit(allocator);
+    try std.testing.expect(static_result.success);
+    try std.testing.expectEqual(@as(u64, 79000), static_result.gas_left);
+
+    var delegate_result = evm.call(.{ .delegatecall = .{
+        .caller = sender,
+        .to = target,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer delegate_result.deinit(allocator);
+    try std.testing.expect(delegate_result.success);
+    try std.testing.expectEqual(@as(u64, 79000), delegate_result.gas_left);
+    try std.testing.expectEqual(@as(u256, 100), ((try db.get_account(target.bytes)) orelse Account.zero()).balance);
+    try std.testing.expectEqual(@as(u256, 900), ((try db.get_account(sender.bytes)) orelse Account.zero()).balance);
+}
+
+test "EVM CREATE operation - basic contract creation" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
     const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
+    defer evm.deinit();
     try db.set_account(caller_address.bytes, Account{
         .balance = 1000000,
         .nonce = 0,
@@ -5315,145 +4571,390 @@ test "EVM CREATE/CREATE2 - nested contract creation" {
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Call the factory to create a child contract
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = caller_address,
-            .to = factory_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 500000,
-        },
-    };
-
-    const result = evm.call(call_params);
-    defer if (result.output.len > 0) evm.allocator.free(result.output);
+    // PUSH1 1 (size), PUSH1 0 (offset), PUSH1 0 (value), PUSH1 0 (offset), MSTORE8, RETURN:
+    // deploys the 1-byte code 0x00 (STOP).
+    const init_code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x53, 0xF3 };
+    var result = evm.call(.{ .create = .{
+        .caller = caller_address,
+        .value = 0,
+        .init_code = &init_code,
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
 
     try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 20), result.output.len);
+    // Intrinsic 53000 + calldata 7*16 + 3*4 + 1 initcode word * 2 (EIP-3860), 18 gas of
+    // execution and 200 gas of code deposit.
+    try std.testing.expectEqual(@as(u64, 100000 - 53126 - 18 - 200), result.gas_left);
 
-    // The output should contain the address of the created child contract
-    const child_address: primitives.Address = .{ .bytes = result.output[0..20].* };
+    // The address of the sender's nonce 0 (Yellow Paper eq. 85).
+    const expected = try primitives.Address.fromHex("0x0742cb5613c40c305fdea246be6304dbce829c3c");
+    const contract_address = result.created_address orelse return error.TestExpectedAddress;
+    try std.testing.expectEqual(expected, contract_address);
 
-    // Verify child contract exists
-    const child_account = try db.get_account(child_address.bytes);
-    try std.testing.expect(child_account != null);
-    try std.testing.expectEqual(@as(u64, 1), child_account.?.nonce);
+    // EIP-161: the new account starts at nonce 1. The transaction incremented the sender nonce.
+    const created_account = (try db.get_account(contract_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 1), created_account.nonce);
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x00}, try db.get_code_by_address(contract_address.bytes));
+    const updated_caller = (try db.get_account(caller_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 1), updated_caller.nonce);
 }
-test "EVM logs - emit_log functionality" {
-    var db = Database.init(std.testing.allocator);
+
+test "EVM CREATE operation - with value transfer" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
+    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
+    defer evm.deinit();
+    const initial_balance: u256 = 1000000;
+    const transfer_value: u256 = 12345;
+    try db.set_account(caller_address.bytes, Account{
+        .balance = initial_balance,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
 
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
+    // STOP STOP RETURN: the init code stops at once and deploys empty code.
+    const init_code = [_]u8{ 0x00, 0x00, 0xF3 };
+    var result = evm.call(.{ .create = .{
+        .caller = caller_address,
+        .value = transfer_value,
+        .init_code = &init_code,
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
 
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
+    try std.testing.expect(result.success);
+    // Intrinsic 53000 + calldata 2*4 + 16 + 1 initcode word * 2.
+    try std.testing.expectEqual(@as(u64, 100000 - 53026), result.gas_left);
+    const contract_address = result.created_address orelse return error.TestExpectedAddress;
+    const expected = try primitives.Address.fromHex("0x0742cb5613c40c305fdea246be6304dbce829c3c");
+    try std.testing.expectEqual(expected, contract_address);
 
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    // Gas price 0: the sender pays only the value.
+    const caller_after = (try db.get_account(caller_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(initial_balance - transfer_value, caller_after.balance);
+    const contract_account = (try db.get_account(contract_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(transfer_value, contract_account.balance);
+    try std.testing.expectEqual(@as(usize, 0), (try db.get_code_by_address(contract_address.bytes)).len);
+}
+
+test "EVM CREATE operation - insufficient balance fails" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
+    defer evm.deinit();
+    try db.set_account(caller_address.bytes, Account{
+        .balance = 100,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    var result = evm.call(.{ .create = .{
+        .caller = caller_address,
+        .value = 1000,
+        .init_code = &.{0x00},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
+
+    // A sender that cannot pay the value makes the transaction invalid: no gas is spent
+    // and no state changes, not even the sender nonce.
+    try std.testing.expect(!result.success);
+    try std.testing.expectEqual(@as(u64, 0), result.gas_left);
+    const info = result.error_info orelse return error.TestExpectedErrorInfo;
+    try std.testing.expect(std.mem.startsWith(u8, info, "invalid transaction: "));
+    const caller_after = (try db.get_account(caller_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 0), caller_after.nonce);
+    try std.testing.expectEqual(@as(u256, 100), caller_after.balance);
+    const would_be = try primitives.Address.fromHex("0x0742cb5613c40c305fdea246be6304dbce829c3c");
+    try std.testing.expect((try db.get_account(would_be.bytes)) == null);
+}
+
+test "EVM CREATE2 operation - deterministic address creation" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
+    defer evm.deinit();
+    try db.set_account(caller_address.bytes, Account{
+        .balance = 1000000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    // PUSH1 1 (size), PUSH1 0 (offset), RETURN: deploys one zero byte of memory.
+    const init_code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0xF3 };
+    var result = evm.call(.{ .create2 = .{
+        .caller = caller_address,
+        .value = 0,
+        .init_code = &init_code,
+        .salt = 0x1234567890ABCDEF,
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
+    try std.testing.expect(result.success);
+
+    // EIP-1014: keccak256(0xff ++ sender ++ salt as 32 big-endian bytes ++ keccak256(init code))[12..].
+    const expected_address = try primitives.Address.fromHex("0x4914aef2bca5a5606621889260b7557990c09e41");
+    const contract_address = result.created_address orelse return error.TestExpectedAddress;
+    try std.testing.expectEqual(expected_address, contract_address);
+    const created_account = (try db.get_account(contract_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 1), created_account.nonce);
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x00}, try db.get_code_by_address(contract_address.bytes));
+}
+
+test "EVM CREATE2 operation - same parameters produce same address" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
+    defer evm.deinit();
+    try db.set_account(caller_address.bytes, Account{
+        .balance = 1000000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    // The CREATE2 address ignores the sender nonce (EIP-1014), so a second creation with the
+    // same sender, salt and init code targets the account the first one made and collides
+    // with it (EIP-684): it fails with all gas consumed and leaves that account untouched.
+    const init_code = [_]u8{ 0x00, 0x00, 0xF3 };
+    const params = Evm(.{}).CallParams{ .create2 = .{
+        .caller = caller_address,
+        .value = 0,
+        .init_code = &init_code,
+        .salt = 0xDEADBEEF,
+        .gas = 100000,
+    } };
+    const expected_address = try primitives.Address.fromHex("0xfcd7da4229fc65d0c80156d0daca37666487b847");
+
+    var first = evm.call(params);
+    defer first.deinit(allocator);
+    try std.testing.expect(first.success);
+    try std.testing.expectEqual(expected_address, first.created_address orelse return error.TestExpectedAddress);
+
+    var second = evm.call(params);
+    defer second.deinit(allocator);
+    try std.testing.expect(!second.success);
+    try std.testing.expect(!second.reverted);
+    try std.testing.expectEqual(@as(u64, 0), second.gas_left);
+    try std.testing.expect(second.created_address == null);
+    const created_account = (try db.get_account(expected_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 1), created_account.nonce);
+    const caller_after = (try db.get_account(caller_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 2), caller_after.nonce);
+}
+
+test "EVM CREATE operation - collision detection" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
     defer evm.deinit();
 
-    // Test emit_log functionality
+    // An account with code and nonce 1 already sits at the address of the sender's nonce 0.
+    const expected_address = try primitives.Address.fromHex("0x0742cb5613c40c305fdea246be6304dbce829c3c");
+    const existing_code = [_]u8{ 0x60, 0x00 };
+    const code_hash = try db.set_code(&existing_code);
+    try db.set_account(expected_address.bytes, Account{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = code_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+    try db.set_account(caller_address.bytes, Account{
+        .balance = 1000000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    var result = evm.call(.{ .create = .{
+        .caller = caller_address,
+        .value = 0,
+        .init_code = &.{0x00},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
+
+    // EIP-684: the creation fails as an exceptional halt with all gas consumed. The sender
+    // nonce increment of the transaction stays; the existing account is untouched.
+    try std.testing.expect(!result.success);
+    try std.testing.expect(!result.reverted);
+    try std.testing.expectEqual(@as(u64, 0), result.gas_left);
+    try std.testing.expect(result.created_address == null);
+    const caller_after = (try db.get_account(caller_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 1), caller_after.nonce);
+    const existing_after = (try db.get_account(expected_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 1), existing_after.nonce);
+    try std.testing.expectEqualSlices(u8, &existing_code, try db.get_code_by_address(expected_address.bytes));
+}
+
+test "EVM CREATE operation - init code execution and storage" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
+    defer evm.deinit();
+    try db.set_account(caller_address.bytes, Account{
+        .balance = 1000000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    // SSTORE(0, 42); CODECOPY(0, 17, 4); RETURN(0, 4): stores 42 in the new account and
+    // deploys the 4 bytes at offset 17 of the init code (PUSH1 1, ADD, STOP).
+    const runtime_code = [_]u8{ 0x60, 0x01, 0x01, 0x00 };
+    const init_code = [_]u8{
+        0x60, 0x2A, 0x60, 0x00, 0x55, // SSTORE(0, 42)
+        0x60, 0x04, 0x60, 0x11, 0x60, 0x00, 0x39, // CODECOPY(dest 0, offset 17, size 4)
+        0x60, 0x04, 0x60, 0x00, 0xF3, // RETURN(0, 4)
+    } ++ runtime_code;
+
+    var result = evm.call(.{ .create = .{
+        .caller = caller_address,
+        .value = 0,
+        .init_code = &init_code,
+        .gas = 200000,
+    } });
+    defer result.deinit(allocator);
+    try std.testing.expect(result.success);
+
+    const contract_address = result.created_address orelse return error.TestExpectedAddress;
+    const expected = try primitives.Address.fromHex("0x0742cb5613c40c305fdea246be6304dbce829c3c");
+    try std.testing.expectEqual(expected, contract_address);
+    try std.testing.expectEqual(@as(u256, 42), try db.get_storage(contract_address.bytes, 0));
+    try std.testing.expectEqualSlices(u8, &runtime_code, try db.get_code_by_address(contract_address.bytes));
+}
+
+test "EVM CREATE/CREATE2 - nested contract creation" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const caller_address: primitives.Address = .{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
+    defer evm.deinit();
+
+    // Child init code: MSTORE8(0, 0); RETURN(0, 1). It deploys the 1-byte code 0x00.
+    const child_init = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xF3 };
+    // Factory: CODECOPY(0, 22, 10) copies the child init code; CREATE(0, 0, 10); then
+    // MSTORE(0, address) and RETURN(0, 32).
+    const factory_bytecode = [_]u8{
+        0x60, 0x0a, 0x60, 0x16, 0x60, 0x00, 0x39, // CODECOPY(dest 0, offset 22, size 10)
+        0x60, 0x0a, 0x60, 0x00, 0x60, 0x00, 0xF0, // CREATE(value 0, offset 0, size 10)
+        0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3, // MSTORE(0, address); RETURN(0, 32)
+    } ++ child_init;
+    const factory_address: primitives.Address = .{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
+    const code_hash = try db.set_code(&factory_bytecode);
+    try db.set_account(factory_address.bytes, Account{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = code_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+    try db.set_account(caller_address.bytes, Account{
+        .balance = 1000000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    var result = evm.call(.{ .call = .{
+        .caller = caller_address,
+        .to = factory_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 500000,
+    } });
+    defer result.deinit(allocator);
+    try std.testing.expect(result.success);
+    try std.testing.expectEqual(@as(usize, 32), result.output.len);
+
+    // The returned word holds the address of the factory's nonce 1.
+    const expected = try primitives.Address.fromHex("0x09c131eb14678e02bd53736036872aa9995c94d7");
+    try std.testing.expectEqualSlices(u8, &@as([12]u8, @splat(0)), result.output[0..12]);
+    try std.testing.expectEqualSlices(u8, &expected.bytes, result.output[12..32]);
+    const child_account = (try db.get_account(expected.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 1), child_account.nonce);
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x00}, try db.get_code_by_address(expected.bytes));
+    const factory_after = (try db.get_account(factory_address.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 2), factory_after.nonce);
+}
+test "EVM logs - emit_log functionality" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, primitives.ZERO_ADDRESS);
+    defer evm.deinit();
+
     const test_address = primitives.ZERO_ADDRESS;
     const topics = [_]u256{ 0x1234, 0x5678 };
-    const data = "test log data";
+    try evm.emit_log(test_address, &topics, "test log data");
 
-    // Emit a log
-    try evm.emit_log(test_address, &topics, data);
-
-    // Verify log was stored
     try std.testing.expectEqual(@as(usize, 1), evm.logs.items.len);
     const event_log = evm.logs.items[0];
     try std.testing.expectEqual(test_address, event_log.address);
-    try std.testing.expectEqual(@as(usize, 2), event_log.topics.len);
-    try std.testing.expectEqual(@as(u256, 0x1234), event_log.topics[0]);
-    try std.testing.expectEqual(@as(u256, 0x5678), event_log.topics[1]);
+    try std.testing.expectEqualSlices(u256, &topics, event_log.topics);
     try std.testing.expectEqualStrings("test log data", event_log.data);
 
-    // Test takeLogs
+    // takeLogs deep-clones topics and data onto evm.allocator so callers can free
+    // the returned slice via CallResult.deinitLogsSlice / call_result_module.freeLogs
+    // and keep using it safely after the EVM call arena resets.
     const taken_logs = try evm.takeLogs();
-    defer Evm(.{}).CallResult.deinitLogsSlice(taken_logs, evm.allocator);
+    defer call_result_module.freeLogs(evm.allocator, taken_logs);
     try std.testing.expectEqual(@as(usize, 1), taken_logs.len);
-    try std.testing.expectEqual(@as(usize, 0), evm.logs.items.len); // Should be empty after taking
+    try std.testing.expectEqualSlices(u256, &topics, taken_logs[0].topics);
+    try std.testing.expectEqualStrings("test log data", taken_logs[0].data);
+    try std.testing.expectEqual(@as(usize, 0), evm.logs.items.len);
 }
 
 test "EVM logs - included in CallResult" {
-    var db = Database.init(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, primitives.ZERO_ADDRESS);
     defer evm.deinit();
 
-    // Create bytecode that emits LOG0 (0xA0 opcode)
-    // PUSH1 0x05 (data length)
-    // PUSH1 0x00 (data offset)
-    // LOG0
-    const bytecode = [_]u8{ 0x60, 0x05, 0x60, 0x00, 0xA0, 0x00 }; // Last 0x00 is STOP
+    // PUSH1 5 (size), PUSH1 0 (offset), LOG0, STOP: one log of 5 zero bytes, no topics.
+    const bytecode = [_]u8{ 0x60, 0x05, 0x60, 0x00, 0xA0, 0x00 };
     const code_hash = try db.set_code(&bytecode);
-
     const contract_address: primitives.Address = .{ .bytes = [_]u8{0x12} ++ @as([19]u8, @splat(0)) };
-    const account = Account{
+    try db.set_account(contract_address.bytes, Account{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
-    };
-    try db.set_account(contract_address.bytes, account);
+    });
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    };
+    var result = evm.call(.{ .call = .{
+        .caller = primitives.ZERO_ADDRESS,
+        .to = contract_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
 
-    const result = evm.call(call_params);
-    defer {
-        // Clean up logs
-        for (result.logs) |event_log| {
-            std.testing.allocator.free(event_log.topics);
-            std.testing.allocator.free(event_log.data);
-        }
-        std.testing.allocator.free(result.logs);
-    }
-
-    // For now, we expect no logs because LOG0 isn't implemented in the frame
-    // This test just verifies the infrastructure works
     try std.testing.expect(result.success);
-    try std.testing.expect(result.logs.len == 0); // Will be > 0 when LOG opcodes are implemented
+    // 3 + 3 + LOG0 (375 + 8 per byte * 5 + 3 for one memory word).
+    try std.testing.expectEqual(@as(u64, 100000 - 21000 - 424), result.gas_left);
+    try std.testing.expectEqual(@as(usize, 1), result.logs.len);
+    try std.testing.expectEqual(contract_address, result.logs[0].address);
+    try std.testing.expectEqual(@as(usize, 0), result.logs[0].topics.len);
+    try std.testing.expectEqualSlices(u8, &@as([5]u8, @splat(0)), result.logs[0].data);
 }
 
 test "Host interface - hardfork compatibility checks" {
@@ -5535,93 +5036,61 @@ test "Host interface - access cost operations" {
 }
 
 test "Host interface - input size validation" {
-    var db = Database.init(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Create input that exceeds max_input_size (131072 bytes)
-    const large_input = try std.testing.allocator.alloc(u8, 200000);
-    defer std.testing.allocator.free(large_input);
+    const large_input = try allocator.alloc(u8, 200000);
+    defer allocator.free(large_input);
     @memset(large_input, 0xFF);
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .input = large_input,
-            .gas = 100000,
-        },
-    };
+    // 200000 nonzero calldata bytes cost 3.2M gas, far above the 100000 gas limit: the
+    // transaction is invalid and changes no state.
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = origin,
+        .value = 0,
+        .input = large_input,
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
 
-    const result = evm.call(call_params);
-
-    // Should fail due to input size limit
     try std.testing.expect(!result.success);
     try std.testing.expectEqual(@as(u64, 0), result.gas_left);
+    const info = result.error_info orelse return error.TestExpectedErrorInfo;
+    try std.testing.expect(std.mem.startsWith(u8, info, "invalid transaction: "));
+    try std.testing.expectEqual(@as(u64, 0), ((try db.get_account(origin.bytes)) orelse Account.zero()).nonce);
 }
 
 test "Call types - CREATE2 with salt" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    const init_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xF3 }; // PUSH1 0 PUSH1 0 RETURN (empty contract)
-    const salt: u256 = 0x1234567890ABCDEF;
+    // PUSH1 0, PUSH1 0, RETURN: deploys empty code.
+    const init_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xF3 };
+    var result = evm.call(.{ .create2 = .{
+        .caller = origin,
+        .value = 0,
+        .init_code = &init_code,
+        .salt = 0x1234567890ABCDEF,
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
-    const create2_params = Evm(.{}).CallParams{
-        .create2 = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .init_code = &init_code,
-            .salt = salt,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(create2_params);
     try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
+    // EIP-1014 address of (sender 0, salt, keccak256(init code)).
+    const expected = try primitives.Address.fromHex("0x1c6941e007c71a9a55dfa7ca10b23d787235a940");
+    const created = result.created_address orelse return error.TestExpectedAddress;
+    try std.testing.expectEqual(expected, created);
+    try std.testing.expectEqual(@as(usize, 0), (try db.get_code_by_address(created.bytes)).len);
+    const account = (try db.get_account(created.bytes)) orelse return error.TestExpectedAccount;
+    try std.testing.expectEqual(@as(u64, 1), account.nonce);
 }
 
 test "Error handling - nested call depth tracking" {
@@ -5684,753 +5153,340 @@ test "Error handling - nested call depth tracking" {
 test "Error handling - precompile execution" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test calling ECRECOVER precompile (address 0x01)
-    const ecrecover_address = @as([19]u8, @splat(0)) ++ [_]u8{1}; // 0x0000...0001
-    const input_data = @as([128]u8, @splat(0)); // Invalid ECRECOVER input (all zeros)
+    // ECRECOVER of an all-zero input (v = 0) recovers nothing: the call succeeds with
+    // empty output and still costs the 3000 gas of the precompile.
+    const input_data = @as([128]u8, @splat(0));
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(1),
+        .value = 0,
+        .input = &input_data,
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
+    try std.testing.expect(result.success);
+    try std.testing.expectEqual(@as(usize, 0), result.output.len);
+    // 21000 + 128 zero calldata bytes * 4 + 3000.
+    try std.testing.expectEqual(@as(u64, 100000 - 21512 - 3000), result.gas_left);
+}
+
+test "Error handling - REVERT returns its data and the unused gas with and without step tracing" {
+    const allocator = std.testing.allocator;
+    // PUSH4 "FAIL", PUSH1 0, MSTORE, PUSH1 4 (size), PUSH1 28 (offset), REVERT: 18 gas.
+    const bytecode = [_]u8{ 0x63, 0x46, 0x41, 0x49, 0x4c, 0x60, 0x00, 0x52, 0x60, 0x04, 0x60, 0x1c, 0xfd };
+    const TracingEvm = Evm(.{ .tracer_config = .{ .enabled = true, .enable_step_capture = true } });
+    inline for (.{ Evm(.{}), TracingEvm }) |E| {
+        var db = Database.init(allocator);
+        defer db.deinit();
+        var vm = try E.init(allocator, &db, regression_block_info, regression_context, 0, primitives.ZERO_ADDRESS);
+        defer vm.deinit();
+
+        const code_hash = try db.set_code(&bytecode);
+        try db.set_account(regression_contract.bytes, Account{
+            .balance = 0,
+            .nonce = 1,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        var result = vm.call(.{ .call = .{
             .caller = primitives.ZERO_ADDRESS,
-            .to = .{ .bytes = ecrecover_address },
-            .value = 0,
-            .input = &input_data,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
-    // ECRECOVER should handle invalid input gracefully
-    try std.testing.expect(result.gas_left < 100000); // Some gas should be consumed
-}
-
-test "Error handling - REVERT should preserve data and error message in both tracing and non-tracing modes" {
-    const allocator = std.testing.allocator;
-
-    // Initialize database and EVM
-    var db = Database.init(allocator);
-    defer db.deinit();
-
-    const block_info = BlockInfo{
-        .chain_id = 1,
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.Address.ZERO_ADDRESS,
-        .base_fee = 0,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const tx_context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.Address.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    // Test non-tracing mode first (this is where the critical bug is)
-    {
-        var vm = try Evm(.{}).init(allocator, &db, block_info, tx_context, 0, primitives.Address.ZERO_ADDRESS);
-        defer vm.deinit();
-
-        const contract_addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x12)) };
-
-        // Bytecode: Store "FAIL" (0x4641494c) in memory and revert with it
-        // PUSH4 0x4641494c (FAIL), PUSH1 0, MSTORE
-        // PUSH1 4 (size), PUSH1 28 (offset), REVERT
-        const bytecode = [_]u8{
-            0x63, 0x46, 0x41, 0x49, 0x4c, // PUSH4 "FAIL"
-            0x60, 0x00, // PUSH1 0
-            0x52, // MSTORE
-            0x60, 0x04, // PUSH1 4 (size)
-            0x60, 0x1c, // PUSH1 28 (offset)
-            0xfd, // REVERT
-        };
-
-        const code_hash = try db.set_code(&bytecode);
-        const account = Account{
-            .balance = 0,
-            .code_hash = code_hash,
-            .storage_root = @as([32]u8, @splat(0)),
-            .nonce = 0,
-            .delegated_address = null,
-        };
-        try db.set_account(contract_addr.bytes, account);
-
-        // Execute call that should revert (non-tracing mode)
-        const params = Evm(.{}).CallParams{ .call = .{
-            .caller = primitives.Address.ZERO_ADDRESS,
-            .to = contract_addr,
+            .to = regression_contract,
             .value = 0,
             .input = &.{},
             .gas = 100_000,
-        } };
+        } });
+        defer result.deinit(allocator);
 
-        const result = vm.call(params);
-
-        // Verify revert was handled correctly
+        // A REVERT is a failure flagged as reverted, not an invalid transaction.
         try std.testing.expect(!result.success);
-
-        // After fix: Output should contain "FAIL" in non-tracing mode
-        log.debug("Non-tracing mode - Output length: {d}", .{result.output.len});
-        if (result.output.len > 0) {
-            log.debug("Non-tracing mode - Output data: {s}", .{result.output});
+        try std.testing.expect(result.reverted);
+        try std.testing.expect(result.error_info == null);
+        try std.testing.expectEqualStrings("FAIL", result.output);
+        try std.testing.expectEqual(@as(u64, 100_000 - 21000 - 18), result.gas_left);
+        if (E.tracing_enabled) {
+            const trace = result.trace orelse return error.TestExpectedTrace;
+            try std.testing.expect(trace.steps.len > 0);
+            try std.testing.expectEqual(@as(u8, 0x63), trace.steps[0].opcode);
+            try std.testing.expectEqual(@as(u8, 0xfd), trace.steps[trace.steps.len - 1].opcode);
         }
-
-        // After fix: This should work because non-tracing mode now preserves revert data
-        try std.testing.expect(result.output.len == 4);
-        try std.testing.expect(std.mem.eql(u8, result.output, "FAIL"));
-
-        // After fix: Error message should not be empty
-        log.debug("Non-tracing mode - Error info: {any}", .{result.error_info});
-        try std.testing.expect(result.error_info != null);
-        if (result.error_info) |info| {
-            try std.testing.expect(std.mem.eql(u8, info, "execution reverted"));
-        }
-
-        // Gas should be partially consumed, not zero
-        log.debug("Non-tracing mode - Gas left: {d}", .{result.gas_left});
-        try std.testing.expect(result.gas_left < 100_000); // Some gas should be consumed
-
-        // Clean up result
-        var mutable_result = result;
-        mutable_result.deinit(allocator);
-    }
-
-    // Test tracing mode (this should work better but still has error_info issue)
-    {
-        const TracingEvm = Evm(.{});
-        var vm = try TracingEvm.init(allocator, &db, block_info, tx_context, 0, primitives.Address.ZERO_ADDRESS);
-        defer vm.deinit();
-
-        const contract_addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x13)) };
-
-        // Same bytecode as above
-        const bytecode = [_]u8{
-            0x63, 0x46, 0x41, 0x49, 0x4c, // PUSH4 "FAIL"
-            0x60, 0x00, // PUSH1 0
-            0x52, // MSTORE
-            0x60, 0x04, // PUSH1 4 (size)
-            0x60, 0x1c, // PUSH1 28 (offset)
-            0xfd, // REVERT
-        };
-
-        const code_hash = try db.set_code(&bytecode);
-        const account = Account{
-            .balance = 0,
-            .code_hash = code_hash,
-            .storage_root = @as([32]u8, @splat(0)),
-            .nonce = 0,
-            .delegated_address = null,
-        };
-        try db.set_account(contract_addr.bytes, account);
-
-        // Execute call that should revert (tracing mode)
-        const params = TracingEvm.CallParams{ .call = .{
-            .caller = primitives.Address.ZERO_ADDRESS,
-            .to = contract_addr,
-            .value = 0,
-            .input = &.{},
-            .gas = 100_000,
-        } };
-
-        const result = vm.call(params);
-
-        // Verify revert was handled correctly
-        try std.testing.expect(!result.success);
-
-        // In tracing mode, output should be preserved
-        log.debug("Tracing mode - Output length: {d}", .{result.output.len});
-        if (result.output.len > 0) {
-            log.debug("Tracing mode - Output data: {s}", .{result.output});
-        }
-
-        // This should work in tracing mode
-        try std.testing.expect(result.output.len == 4);
-        try std.testing.expect(std.mem.eql(u8, result.output, "FAIL"));
-
-        // After fix: Error message should not be empty even in tracing mode
-        log.debug("Tracing mode - Error info: {any}", .{result.error_info});
-        try std.testing.expect(result.error_info != null);
-        if (result.error_info) |info| {
-            try std.testing.expect(std.mem.eql(u8, info, "execution reverted"));
-        }
-
-        // Gas should be partially consumed
-        log.debug("Tracing mode - Gas left: {d}", .{result.gas_left});
-        try std.testing.expect(result.gas_left > 0);
-        try std.testing.expect(result.gas_left < 100_000);
-
-        // Verify trace is present
-        try std.testing.expect(result.trace != null);
-
-        // Clean up result
-        var mutable_result = result;
-        mutable_result.deinit(allocator);
     }
 }
 
-test "Error handling - REVERT with empty data should still have error message" {
+test "Error handling - REVERT with empty data is reported as a revert" {
     const allocator = std.testing.allocator;
-
-    // Initialize database and EVM
     var db = Database.init(allocator);
     defer db.deinit();
-
-    const block_info = BlockInfo{
-        .chain_id = 1,
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.Address.ZERO_ADDRESS,
-        .base_fee = 0,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const tx_context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.Address.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var vm = try Evm(.{}).init(allocator, &db, block_info, tx_context, 0, primitives.Address.ZERO_ADDRESS);
+    var vm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, primitives.ZERO_ADDRESS);
     defer vm.deinit();
 
-    const contract_addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x14)) };
-
-    // Bytecode: Simple REVERT with no data
-    // PUSH1 0 (size), PUSH1 0 (offset), REVERT
-    const bytecode = [_]u8{
-        0x60, 0x00, // PUSH1 0 (size)
-        0x60, 0x00, // PUSH1 0 (offset)
-        0xfd, // REVERT
-    };
-
+    // PUSH1 0 (size), PUSH1 0 (offset), REVERT: 6 gas.
+    const bytecode = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xfd };
     const code_hash = try db.set_code(&bytecode);
-    const account = Account{
+    try db.set_account(regression_contract.bytes, Account{
         .balance = 0,
+        .nonce = 1,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
-        .nonce = 0,
-        .delegated_address = null,
-    };
-    try db.set_account(contract_addr.bytes, account);
+    });
 
-    // Execute call that should revert
-    const params = Evm(.{}).CallParams{ .call = .{
-        .caller = primitives.Address.ZERO_ADDRESS,
-        .to = contract_addr,
+    var result = vm.call(.{ .call = .{
+        .caller = primitives.ZERO_ADDRESS,
+        .to = regression_contract,
         .value = 0,
         .input = &.{},
         .gas = 100_000,
-    } };
+    } });
+    defer result.deinit(allocator);
 
-    const result = vm.call(params);
-
-    // Verify revert was handled correctly
+    // Empty revert data still tells a REVERT apart from an exceptional halt: the flag is
+    // set and the unused gas is returned.
     try std.testing.expect(!result.success);
-
-    // Output should be empty
-    try std.testing.expect(result.output.len == 0);
-
-    // After fix: Error message should indicate revert even with empty data
-    log.debug("Empty revert - Error info: {any}", .{result.error_info});
-    try std.testing.expect(result.error_info != null);
-    if (result.error_info) |info| {
-        try std.testing.expect(std.mem.eql(u8, info, "execution reverted"));
-    }
-
-    // Gas should be partially consumed
-    try std.testing.expect(result.gas_left < 100_000);
-
-    // Clean up result
-    var mutable_result = result;
-    mutable_result.deinit(allocator);
+    try std.testing.expect(result.reverted);
+    try std.testing.expect(result.isRevert());
+    try std.testing.expect(result.error_info == null);
+    try std.testing.expectEqual(@as(usize, 0), result.output.len);
+    try std.testing.expectEqual(@as(u64, 100_000 - 21000 - 6), result.gas_left);
 }
 
 test "Precompiles - IDENTITY precompile (0x04)" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test IDENTITY precompile - should return input data unchanged
-    const identity_address = @as([19]u8, @splat(0)) ++ [_]u8{4}; // 0x0000...0004
     const test_data = "Hello, World!";
-
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = .{ .bytes = identity_address },
-            .value = 0,
-            .input = test_data,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
-    defer if (result.success and result.output.len > 0) std.testing.allocator.free(result.output);
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(4),
+        .value = 0,
+        .input = test_data,
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(result.success);
-    try std.testing.expectEqual(test_data.len, result.output.len);
     try std.testing.expectEqualStrings(test_data, result.output);
-
-    // Gas cost should be 15 + 3 * 1 = 18 (base + 3 * word count)
-    const expected_gas_cost = 15 + 3 * ((test_data.len + 31) / 32);
-    try std.testing.expectEqual(100000 - expected_gas_cost, result.gas_left);
+    // Execution costs 21000 + 13 * 16 calldata + 15 + 3 per word = 21226, below the
+    // EIP-7623 floor of 21000 + 10 * 4 * 13 = 21520, so the floor is charged.
+    try std.testing.expectEqual(@as(u64, 100000 - 21520), result.gas_left);
 }
 
 test "Precompiles - SHA256 precompile (0x02)" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test SHA256 precompile
-    const sha256_address = @as([19]u8, @splat(0)) ++ [_]u8{2}; // 0x0000...0002
-    const test_input = "";
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(2),
+        .value = 0,
+        .input = "",
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = .{ .bytes = sha256_address },
-            .value = 0,
-            .input = test_input,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
-    defer if (result.success and result.output.len > 0) std.testing.allocator.free(result.output);
-
+    // SHA-256 of the empty string (FIPS 180-4), for the base cost of 60 gas.
+    var expected: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 32), result.output.len); // SHA256 always returns 32 bytes
-    try std.testing.expect(result.gas_left < 100000); // Gas should be consumed
+    try std.testing.expectEqualSlices(u8, &expected, result.output);
+    try std.testing.expectEqual(@as(u64, 100000 - 21000 - 60), result.gas_left);
 }
 
 test "Precompiles - disabled configuration" {
-    // Create EVM with precompiles disabled
+    const allocator = std.testing.allocator;
     const NoPrecompileEvm = Evm(.{ .enable_precompiles = false });
-
-    var db = Database.init(std.testing.allocator);
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try NoPrecompileEvm.init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try NoPrecompileEvm.init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Try to call IDENTITY precompile - should be treated as regular call
-    const identity_address = @as([19]u8, @splat(0)) ++ [_]u8{4}; // 0x0000...0004
     const test_data = "Hello, World!";
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(4),
+        .value = 0,
+        .input = test_data,
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
 
-    const call_params = NoPrecompileEvm.CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = .{ .bytes = identity_address },
-            .value = 0,
-            .input = test_data,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
-
-    // Should succeed but not execute as precompile (no special precompile behavior)
+    // Without precompiles, 0x04 is an account without code: no output, and the
+    // transaction pays only its calldata, here the EIP-7623 floor of 21000 + 10 * 4 * 13.
     try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 0), result.output.len); // No precompile output
-    try std.testing.expectEqual(@as(u64, 100000), result.gas_left); // No gas consumed by precompile
+    try std.testing.expectEqual(@as(usize, 0), result.output.len);
+    try std.testing.expectEqual(@as(u64, 100000 - 21520), result.gas_left);
 }
 test "Precompiles - invalid precompile addresses" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test invalid precompile address (0x0B - beyond supported range)
-    const invalid_address = @as([19]u8, @splat(0)) ++ [_]u8{11}; // 0x0000...000B
+    // 0x12 follows the last Osaka precompile in the 0x01-0x11 range: it is an account
+    // without code, and the call pays only the intrinsic gas.
+    var plain = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(0x12),
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer plain.deinit(std.testing.allocator);
+    try std.testing.expect(plain.success);
+    try std.testing.expectEqual(@as(u64, 79000), plain.gas_left);
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = .{ .bytes = invalid_address },
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
-
-    // Should succeed as regular call (not precompile)
-    try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(u64, 100000), result.gas_left); // No gas consumed by precompile
+    // 0x0b is BLS12_G1ADD from Prague (EIP-2537). Its input must be 256 bytes; an empty
+    // input is an error that consumes all gas.
+    var bls = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(0x0b),
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer bls.deinit(std.testing.allocator);
+    try std.testing.expect(!bls.success);
+    try std.testing.expect(!bls.reverted);
+    try std.testing.expectEqual(@as(u64, 0), bls.gas_left);
 }
 
 // ============================================================================
 // Minimal Debug Tests for Benchmark Investigation
 // ============================================================================
 
-test "Debug - Gas limit affects execution" {
-    std.testing.log_level = .warn;
-
+test "Gas limit - an infinite loop is invalid below the intrinsic gas and halts out of gas above it" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Deploy a simple infinite loop contract
-    // JUMPDEST (0x5b) PUSH1 0x00 (0x6000) JUMP (0x56)
+    // JUMPDEST, PUSH1 0, JUMP: loops until the gas runs out.
     const loop_bytecode = [_]u8{ 0x5b, 0x60, 0x00, 0x56 };
-    const deploy_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{1} };
     const code_hash = try db.set_code(&loop_bytecode);
-    try db.set_account(deploy_address.bytes, Account{
-        .nonce = 0,
+    try db.set_account(regression_contract.bytes, Account{
+        .nonce = 1,
         .balance = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Test 1: Very low gas limit - should fail quickly
-    {
-        const result = evm.call(.{
-            .call = .{
-                .caller = primitives.ZERO_ADDRESS,
-                .to = deploy_address,
-                .value = 0,
-                .input = &.{},
-                .gas = 100, // Very low gas
-            },
-        });
-
-        try std.testing.expect(!result.success); // Should fail
-        try std.testing.expectEqual(@as(u64, 0), result.gas_left); // All gas consumed
-    }
-
-    // Test 2: Medium gas limit
-    {
-        const result = evm.call(.{
-            .call = .{
-                .caller = primitives.ZERO_ADDRESS,
-                .to = deploy_address,
-                .value = 0,
-                .input = &.{},
-                .gas = 10000,
-            },
-        });
-
-        try std.testing.expect(!result.success); // Should still fail (infinite loop)
+    for ([_]u64{ 100, 30_000, 1_000_000 }) |gas| {
+        var result = evm.call(.{ .call = .{
+            .caller = origin,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas,
+        } });
+        defer result.deinit(std.testing.allocator);
+        // Below 21000 the transaction is invalid; above, the loop is an exceptional halt
+        // that consumes all gas.
+        try std.testing.expect(!result.success);
+        try std.testing.expect(!result.reverted);
         try std.testing.expectEqual(@as(u64, 0), result.gas_left);
+        try std.testing.expectEqual(gas < 21000, result.error_info != null);
     }
+    // Only the two valid transactions incremented the sender nonce.
+    try std.testing.expectEqual(@as(u64, 2), ((try db.get_account(origin.bytes)) orelse Account.zero()).nonce);
+}
 
-    // Test 3: High gas limit
-    {
-        const result = evm.call(.{
-            .call = .{
-                .caller = primitives.ZERO_ADDRESS,
-                .to = deploy_address,
-                .value = 0,
-                .input = &.{},
-                .gas = 1000000,
-            },
-        });
+test "Gas accounting - calls to an empty account, a STOP and a short program" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
+    defer evm.deinit();
 
-        try std.testing.expect(!result.success); // Should fail after consuming all gas
-        try std.testing.expectEqual(@as(u64, 0), result.gas_left);
+    const stop_address: primitives.Address = .{ .bytes = [_]u8{0x62} ++ @as([19]u8, @splat(0)) };
+    const add_address: primitives.Address = .{ .bytes = [_]u8{0x63} ++ @as([19]u8, @splat(0)) };
+    // PUSH1 5, PUSH1 3, ADD, PUSH1 0, MSTORE, STOP: 3 + 3 + 3 + 3 + 6 = 18 gas.
+    const add_bytecode = [_]u8{ 0x60, 0x05, 0x60, 0x03, 0x01, 0x60, 0x00, 0x52, 0x00 };
+    const stop_hash = try db.set_code(&[_]u8{0x00});
+    try db.set_account(stop_address.bytes, Account{
+        .nonce = 1,
+        .balance = 0,
+        .code_hash = stop_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+    const add_hash = try db.set_code(&add_bytecode);
+    try db.set_account(add_address.bytes, Account{
+        .nonce = 1,
+        .balance = 0,
+        .code_hash = add_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    // Every transaction pays the 21000 intrinsic gas; an empty account and STOP add nothing.
+    const empty_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{99} };
+    const Case = struct { to: primitives.Address, execution_gas: u64 };
+    const cases = [_]Case{
+        .{ .to = empty_address, .execution_gas = 0 },
+        .{ .to = stop_address, .execution_gas = 0 },
+        .{ .to = add_address, .execution_gas = 18 },
+    };
+    for (cases) |case| {
+        var result = evm.call(.{ .call = .{
+            .caller = origin,
+            .to = case.to,
+            .value = 0,
+            .input = &.{},
+            .gas = 100000,
+        } });
+        defer result.deinit(allocator);
+        try std.testing.expect(result.success);
+        try std.testing.expectEqual(100000 - 21000 - case.execution_gas, result.gas_left);
     }
 }
 
-test "Debug - Contract deployment and execution" {
-    std.testing.log_level = .warn;
-
+test "Gas accounting - a 3001-byte program is charged per instruction" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test 1: Call to non-existent contract
-    {
-        const empty_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{99} };
-        const result = evm.call(.{
-            .call = .{
-                .caller = primitives.ZERO_ADDRESS,
-                .to = empty_address,
-                .value = 0,
-                .input = &.{},
-                .gas = 100000,
-            },
-        });
-
-        try std.testing.expect(result.success); // Empty contract succeeds immediately
-        try std.testing.expectEqual(@as(u64, 100000), result.gas_left); // No gas consumed
-    }
-
-    // Test 2: Simple contract that returns immediately (STOP opcode)
-    {
-        const stop_bytecode = [_]u8{0x00}; // STOP
-        const stop_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{2} };
-        const code_hash = try db.set_code(&stop_bytecode);
-        try db.set_account(stop_address.bytes, Account{
-            .nonce = 0,
-            .balance = 0,
-            .code_hash = code_hash,
-            .storage_root = @as([32]u8, @splat(0)),
-        });
-
-        const result = evm.call(.{
-            .call = .{
-                .caller = primitives.ZERO_ADDRESS,
-                .to = stop_address,
-                .value = 0,
-                .input = &.{},
-                .gas = 100000,
-            },
-        });
-
-        try std.testing.expect(result.success);
-        // STOP should consume minimal gas
-        const gas_used = 100000 - result.gas_left;
-        try std.testing.expect(gas_used < 100); // Should use very little gas
-    }
-
-    // Test 3: Contract with some computation
-    {
-        // PUSH1 0x05, PUSH1 0x03, ADD, PUSH1 0x00, MSTORE, STOP
-        // Adds 3 + 5 and stores in memory
-        const add_bytecode = [_]u8{ 0x60, 0x05, 0x60, 0x03, 0x01, 0x60, 0x00, 0x52, 0x00 };
-        const add_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{3} };
-        const code_hash = try db.set_code(&add_bytecode);
-        try db.set_account(add_address.bytes, Account{
-            .nonce = 0,
-            .balance = 0,
-            .code_hash = code_hash,
-            .storage_root = @as([32]u8, @splat(0)),
-        });
-
-        const result = evm.call(.{
-            .call = .{
-                .caller = primitives.ZERO_ADDRESS,
-                .to = add_address,
-                .value = 0,
-                .input = &.{},
-                .gas = 100000,
-            },
-        });
-
-        try std.testing.expect(result.success);
-        const gas_used = 100000 - result.gas_left;
-        try std.testing.expect(gas_used > 0); // Should use some gas
-        try std.testing.expect(gas_used < 1000); // But not too much
-    }
-}
-
-test "Debug - Bytecode size affects execution time" {
-    std.testing.log_level = .warn;
-
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    // Create a large contract that does simple operations
-    var large_bytecode = std.ArrayList(u8).empty;
-    defer large_bytecode.deinit(std.testing.allocator);
-
-    // Add many PUSH1/POP pairs (each costs gas but doesn't loop)
-    for (0..1000) |_| {
-        try large_bytecode.append(std.testing.allocator, 0x60); // PUSH1
-        try large_bytecode.append(std.testing.allocator, 0x42); // value
-        try large_bytecode.append(std.testing.allocator, 0x50); // POP
-    }
-    try large_bytecode.append(std.testing.allocator, 0x00); // STOP
-
-    const large_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{4} };
-    const code_hash = try db.set_code(large_bytecode.items);
-    try db.set_account(large_address.bytes, Account{
-        .nonce = 0,
+    // 1000 * (PUSH1 0x42, POP), STOP: 1000 * (3 + 2) = 5000 gas of execution.
+    var large_bytecode: [3001]u8 = undefined;
+    for (0..1000) |i| large_bytecode[i * 3 ..][0..3].* = .{ 0x60, 0x42, 0x50 };
+    large_bytecode[3000] = 0x00;
+    const code_hash = try db.set_code(&large_bytecode);
+    try db.set_account(regression_contract.bytes, Account{
+        .nonce = 1,
         .balance = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Test with different gas limits
-    const gas_limits = [_]u64{ 10000, 50000, 100000, 500000 };
-
-    for (gas_limits) |gas_limit| {
-        const result = evm.call(.{
-            .call = .{
-                .caller = primitives.ZERO_ADDRESS,
-                .to = large_address,
-                .value = 0,
-                .input = &.{},
-                .gas = gas_limit,
-            },
-        });
-
-        _ = gas_limit - result.gas_left; // gas_used
-
-        // With low gas, should fail before completing
-        if (gas_limit < 50000) {
+    for ([_]u64{ 10000, 50000, 100000, 500000 }) |gas_limit| {
+        var result = evm.call(.{ .call = .{
+            .caller = origin,
+            .to = regression_contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas_limit,
+        } });
+        defer result.deinit(std.testing.allocator);
+        if (gas_limit < 21000) {
+            // Below the intrinsic gas the transaction is invalid.
             try std.testing.expect(!result.success);
             try std.testing.expectEqual(@as(u64, 0), result.gas_left);
         } else {
-            // With enough gas, should complete
             try std.testing.expect(result.success);
-            try std.testing.expect(result.gas_left > 0);
+            try std.testing.expectEqual(gas_limit - 21000 - 5000, result.gas_left);
         }
     }
 }
@@ -6438,659 +5494,390 @@ test "Debug - Bytecode size affects execution time" {
 test "Security - bounds checking and edge cases" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test maximum gas limit
-    const max_gas_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .input = &.{},
-            .gas = std.math.maxInt(u64),
-        },
-    };
+    // The largest u64 gas limit exceeds every limit the EVM accepts (frame gas capacity,
+    // EIP-7825 cap): the transaction is invalid and returns no gas.
+    var max_gas_result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = origin,
+        .value = 0,
+        .input = &.{},
+        .gas = std.math.maxInt(u64),
+    } });
+    defer max_gas_result.deinit(std.testing.allocator);
+    try std.testing.expect(!max_gas_result.success);
+    try std.testing.expectEqual(@as(u64, 0), max_gas_result.gas_left);
+    const info = max_gas_result.error_info orelse return error.TestExpectedErrorInfo;
+    try std.testing.expect(std.mem.startsWith(u8, info, "invalid transaction: "));
 
-    const max_gas_result = evm.call(max_gas_params);
-    try std.testing.expect(max_gas_result.gas_left <= std.math.maxInt(u64));
-
-    // Test invalid address operations
     const invalid_address: primitives.Address = .{ .bytes = @as([20]u8, @splat(0xFF)) };
-    const balance = evm.get_balance(invalid_address);
-    try std.testing.expectEqual(@as(u256, 0), balance);
+    try std.testing.expectEqual(@as(u256, 0), evm.get_balance(invalid_address));
+    try std.testing.expect(!evm.account_exists(invalid_address));
 
-    const exists = evm.account_exists(invalid_address);
-    try std.testing.expect(!exists);
-
-    // Test max u256 storage operations
     const max_key: u256 = std.math.maxInt(u256);
     const max_value: u256 = std.math.maxInt(u256);
-
     try evm.set_storage(primitives.ZERO_ADDRESS, max_key, max_value);
-    const retrieved_max = evm.get_storage(primitives.ZERO_ADDRESS, max_key);
-    try std.testing.expectEqual(max_value, retrieved_max);
+    try std.testing.expectEqual(max_value, evm.get_storage(primitives.ZERO_ADDRESS, max_key));
 }
 
-test "EVM with minimal planner strategy" {
-    // Define EVM config with minimal planner strategy
-    const MinimalEvmConfig = EvmConfig{};
-    const MinimalEvm = Evm(MinimalEvmConfig);
-
-    // Create test database
-    var db = Database.init(std.testing.allocator);
+test "EVM with fusion disabled - PUSH PUSH ADD returns the sum" {
+    const allocator = std.testing.allocator;
+    const UnfusedEvm = Evm(.{ .enable_fusion = false });
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try MinimalEvm.init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try UnfusedEvm.init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test basic execution with minimal planner
-    const simple_bytecode = [_]u8{
-        0x60, 0x05, // PUSH1 5
-        0x60, 0x03, // PUSH1 3
-        0x01, // ADD
-        0x00, // STOP
-    };
+    // PUSH1 5, PUSH1 3, ADD, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN: 24 gas.
+    const bytecode = [_]u8{ 0x60, 0x05, 0x60, 0x03, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    const code_hash = try db.set_code(&bytecode);
+    try db.set_account(regression_contract.bytes, Account{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = code_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
 
-    const call_params = MinimalEvm.CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .input = &simple_bytecode,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
     try std.testing.expect(result.success);
+    try std.testing.expectEqual(@as(usize, 32), result.output.len);
+    try std.testing.expectEqual(@as(u256, 8), std.mem.readInt(u256, result.output[0..32], .big));
+    try std.testing.expectEqual(@as(u64, 100000 - 21000 - 24), result.gas_left);
 }
 
-test "EVM with advanced planner strategy" {
-    // Define EVM config with advanced planner strategy
-    const AdvancedEvmConfig = EvmConfig{};
-    const AdvancedEvm = Evm(AdvancedEvmConfig);
-
-    // Create test database
-    var db = Database.init(std.testing.allocator);
+test "EVM with fusion enabled - PUSH PUSH ADD returns the sum" {
+    const allocator = std.testing.allocator;
+    const FusedEvm = Evm(.{});
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try AdvancedEvm.init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try FusedEvm.init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test basic execution with advanced planner
-    const simple_bytecode = [_]u8{
-        0x60, 0x05, // PUSH1 5
-        0x60, 0x03, // PUSH1 3
-        0x01, // ADD
-        0x00, // STOP
-    };
+    // PUSH1 5, PUSH1 3, ADD, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN: 24 gas, whether
+    // or not pushes are fused with the instructions that consume them.
+    const bytecode = [_]u8{ 0x60, 0x05, 0x60, 0x03, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    const code_hash = try db.set_code(&bytecode);
+    try db.set_account(regression_contract.bytes, Account{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = code_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
 
-    const call_params = AdvancedEvm.CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = primitives.ZERO_ADDRESS,
-            .value = 0,
-            .input = &simple_bytecode,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
     try std.testing.expect(result.success);
+    try std.testing.expectEqual(@as(usize, 32), result.output.len);
+    try std.testing.expectEqual(@as(u256, 8), std.mem.readInt(u256, result.output[0..32], .big));
+    try std.testing.expectEqual(@as(u64, 100000 - 21000 - 24), result.gas_left);
 }
 
-test "EVM contract execution - minimal benchmark reproduction" {
-    // Create test database
-    var db = Database.init(std.testing.allocator);
+test "EVM contract execution - MSTORE and RETURN of one word" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21000000, // Higher gas for contract execution
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Simple test contract bytecode: PUSH1 0x42 PUSH1 0x00 MSTORE PUSH1 0x20 PUSH1 0x00 RETURN
-    // This stores 0x42 in memory at position 0 and returns 32 bytes
-    const test_bytecode = [_]u8{
-        0x60, 0x42, // PUSH1 0x42
-        0x60, 0x00, // PUSH1 0x00
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 0x20
-        0x60, 0x00, // PUSH1 0x00
-        0xf3, // RETURN
-    };
-
-    // Deploy the contract first
-    const deploy_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{1} }; // Address 0x000...001
-
-    // Store contract code in database
+    // PUSH1 0x42, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN: 18 gas.
+    const test_bytecode = [_]u8{ 0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
     const code_hash = try db.set_code(&test_bytecode);
-    try db.set_account(deploy_address.bytes, Account{
-        .nonce = 0,
+    try db.set_account(regression_contract.bytes, Account{
+        .nonce = 1,
         .balance = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = deploy_address,
-            .value = 0,
-            .input = &.{}, // No input data
-            .gas = 100000,
-        },
-    };
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = regression_contract,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
 
-    // Execute the contract - this should reproduce the benchmark scenario
-    const result = evm.call(call_params);
-
-    // Verify execution succeeded
     try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
+    try std.testing.expectEqual(@as(u64, 100000 - 21000 - 18), result.gas_left);
     try std.testing.expectEqual(@as(usize, 32), result.output.len);
+    try std.testing.expectEqual(@as(u256, 0x42), std.mem.readInt(u256, result.output[0..32], .big));
 }
 
 test "Precompile - IDENTITY (0x04) basic functionality" {
-    // Create test database
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test calling IDENTITY precompile (0x04) - should return input as-is
-    const precompile_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{4} }; // Address 0x000...004
     const input_data = "Hello, World!";
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(4),
+        .value = 0,
+        .input = input_data,
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = precompile_address,
-            .value = 0,
-            .input = input_data,
-            .gas = 100000,
-        },
-    };
-
-    // Execute the precompile
-    const result = evm.call(call_params);
-
-    // Verify execution succeeded
     try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
     try std.testing.expectEqualSlices(u8, input_data, result.output);
+    // The EIP-7623 calldata floor (21000 + 10 * 4 * 13) exceeds 21000 + 208 + 18.
+    try std.testing.expectEqual(@as(u64, 100000 - 21520), result.gas_left);
 }
 
 test "Precompile - SHA256 (0x02) basic functionality" {
-    // Create test database
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test calling SHA256 precompile (0x02)
-    const precompile_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{2} }; // Address 0x000...002
-    const input_data = "abc";
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(2),
+        .value = 0,
+        .input = "abc",
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = precompile_address,
-            .value = 0,
-            .input = input_data,
-            .gas = 100000,
-        },
-    };
-
-    // Execute the precompile
-    const result = evm.call(call_params);
-
-    // Verify execution succeeded
-    try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
-    try std.testing.expectEqual(@as(usize, 32), result.output.len);
-
-    // Expected SHA-256 hash of "abc"
+    // SHA-256("abc") (FIPS 180-4 example); 21000 + 3 * 16 calldata + 60 + 12 per word.
     const expected = [_]u8{
         0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
         0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
     };
+    try std.testing.expect(result.success);
     try std.testing.expectEqualSlices(u8, &expected, result.output);
+    try std.testing.expectEqual(@as(u64, 100000 - 21048 - 72), result.gas_left);
 }
 
-test "Precompile diagnosis - ECRECOVER (0x01) placeholder implementation" {
+test "Precompile - ECRECOVER (0x01) recovers the signer and returns nothing for an invalid signature" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-
-    // Database is now used directly
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1_000_000_000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test ECRECOVER with invalid signature (all zeros)
-    const precompile_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{1} };
-    const input_data = @as([128]u8, @splat(0)); // Invalid signature
+    // geth core/vm/contracts_test.go "ValidKey": hash, v = 28, r, s.
+    var valid_input: [128]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&valid_input, "18c547e4f7b0f325ad1e56f57e26c745b09a3e503d86e00e5255ff7f715d3d1c" ++
+        "000000000000000000000000000000000000000000000000000000000000001c" ++
+        "73b1693892219d736caba55bdb67216e485557ea6b6af75f37096c9aa6a5a75f" ++
+        "eeb940b1d03b21e36b0e47e79769f095fe2ab855bd91e3a38756b7d75a9c4549");
+    var expected: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "000000000000000000000000a94f5374fce5edbc8e2a8697c15331677e6ebf0b");
+    // An all-zero input has v = 0, which is not 27 or 28: nothing is recovered.
+    const invalid_input = @as([128]u8, @splat(0));
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = precompile_address,
-            .value = 0,
-            .input = &input_data,
-            .gas = 100000,
-        },
+    const Case = struct { input: []const u8, output: []const u8, gas_left: u64 };
+    const cases = [_]Case{
+        // 3000 gas plus calldata: the floor does not apply.
+        .{ .input = &valid_input, .output = &expected, .gas_left = 74324 },
+        .{ .input = &invalid_input, .output = &.{}, .gas_left = 100000 - 21512 - 3000 },
     };
-
-    const result = evm.call(call_params);
-
-    try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 32), result.output.len);
-
-    // ECRECOVER returns zero address for invalid signatures (placeholder behavior)
-    for (result.output) |byte| {
-        try std.testing.expectEqual(@as(u8, 0), byte);
+    for (cases) |case| {
+        var result = evm.call(.{ .call = .{
+            .caller = origin,
+            .to = primitives.Address.fromU256(1),
+            .value = 0,
+            .input = case.input,
+            .gas = 100000,
+        } });
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(result.success);
+        try std.testing.expectEqualSlices(u8, case.output, result.output);
+        try std.testing.expectEqual(case.gas_left, result.gas_left);
     }
 }
 
-test "Precompile diagnosis - RIPEMD160 (0x03) unimplemented" {
+test "Precompile - RIPEMD160 (0x03) returns the digest left-padded to 32 bytes" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-
-    // Database is now used directly
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1_000_000_000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    const precompile_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{3} };
-    const input_data = "test data";
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(3),
+        .value = 0,
+        .input = "test data",
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = precompile_address,
-            .value = 0,
-            .input = input_data,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
-
-    // RIPEMD160 is a placeholder implementation (returns zeros)
+    // RIPEMD-160("test data") = feaf1fb8e0a8cd67d52ac4b437cd0660addd947b, after 12 zero bytes.
+    var expected = @as([32]u8, @splat(0));
+    _ = try std.fmt.hexToBytes(expected[12..], "feaf1fb8e0a8cd67d52ac4b437cd0660addd947b");
     try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 32), result.output.len);
-
-    // Should be zeros (placeholder behavior)
-    for (result.output) |byte| {
-        try std.testing.expectEqual(@as(u8, 0), byte);
-    }
+    try std.testing.expectEqualSlices(u8, &expected, result.output);
+    // 21000 + 9 * 16 calldata + 600 + 120 per word.
+    try std.testing.expectEqual(@as(u64, 100000 - 21144 - 720), result.gas_left);
 }
 
-test "Precompile diagnosis - MODEXP (0x05) basic case works" {
+test "Precompile - MODEXP (0x05) computes 3^4 mod 5" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-
-    // Database is now used directly
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1_000_000_000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    const precompile_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{5} };
-
-    // 3^4 mod 5 = 81 mod 5 = 1
+    // base_len = exp_len = mod_len = 1, base 3, exponent 4, modulus 5 (EIP-198).
     var input: [99]u8 = @as([99]u8, @splat(0));
-    input[31] = 1; // base_len = 1
-    input[63] = 1; // exp_len = 1
-    input[95] = 1; // mod_len = 1
-    input[96] = 3; // base = 3
-    input[97] = 4; // exp = 4
-    input[98] = 5; // mod = 5
-
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = precompile_address,
-            .value = 0,
-            .input = &input,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
+    input[31] = 1;
+    input[63] = 1;
+    input[95] = 1;
+    input[96] = 3;
+    input[97] = 4;
+    input[98] = 5;
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(5),
+        .value = 0,
+        .input = &input,
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 1), result.output.len);
-    try std.testing.expectEqual(@as(u8, 1), result.output[0]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{1}, result.output);
+    // 21000 + 6 * 16 + 93 * 4 + 500 (EIP-7883 minimum) = 21968 is below the EIP-7623 floor
+    // of 21000 + 10 * (93 + 4 * 6) = 22170.
+    try std.testing.expectEqual(@as(u64, 100000 - 22170), result.gas_left);
 }
 
-test "Precompile diagnosis - BN254 operations disabled" {
+test "Precompile - BN254 ECADD (0x06) of two points at infinity is the point at infinity" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-
-    // Database is now used directly
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1_000_000_000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test ECADD (0x06)
-    const ecadd_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{6} };
-    const ecadd_input = @as([128]u8, @splat(0)); // Two zero points
-
-    const ecadd_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = ecadd_address,
-            .value = 0,
-            .input = &ecadd_input,
-            .gas = 100000,
-        },
-    };
-
-    const ecadd_result = evm.call(ecadd_params);
-
-    // BN254 operations might be disabled (check build_options.no_bn254)
-    // The precompile will either succeed with placeholder output or fail
-    if (ecadd_result.success) {
-        try std.testing.expectEqual(@as(usize, 64), ecadd_result.output.len);
-        // Placeholder implementation returns all zeros
-        for (ecadd_result.output) |byte| {
-            try std.testing.expectEqual(@as(u8, 0), byte);
-        }
-    } else {
-        // BN254 operations disabled - this is expected behavior
-        const logger = @import("log.zig");
-        logger.warn("BN254 operations are disabled (no_bn254 build option)", .{});
-    }
-}
-
-test "Precompile diagnosis - BLAKE2F (0x09) placeholder" {
-    var db = Database.init(std.testing.allocator);
-    defer db.deinit();
-
-    // Database is now used directly
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1_000_000_000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    const precompile_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{9} };
-    const input = @as([213]u8, @splat(0)); // Valid BLAKE2F input length
-
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = precompile_address,
-            .value = 0,
-            .input = &input,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm.call(call_params);
+    // (0, 0) encodes the point at infinity (EIP-196).
+    const ecadd_input = @as([128]u8, @splat(0));
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = primitives.Address.fromU256(6),
+        .value = 0,
+        .input = &ecadd_input,
+        .gas = 100000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 64), result.output.len);
-
-    // BLAKE2F placeholder returns all zeros
-    for (result.output) |byte| {
-        try std.testing.expectEqual(@as(u8, 0), byte);
-    }
+    try std.testing.expectEqualSlices(u8, &@as([64]u8, @splat(0)), result.output);
+    // 21000 + 128 * 4 + 150 (EIP-1108) is below the EIP-7623 floor of 21000 + 10 * 128.
+    try std.testing.expectEqual(@as(u64, 100000 - 22280), result.gas_left);
 }
 
-test "EVM benchmark scenario - reproduces segfault" {
+test "Precompile - BLAKE2F (0x09) compresses EIP-152 vectors" {
     const allocator = std.testing.allocator;
-
-    // Create test database
     var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
+    defer evm.deinit();
 
-    // Deploy contract first (ERC20 approval bytecode snippet)
-    const stop_bytecode = [_]u8{0x00}; // Simple STOP for now
-    const deploy_address: primitives.Address = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{1} };
-    const code_hash = try db.set_code(&stop_bytecode);
-    try db.set_account(deploy_address.bytes, Account{
-        .nonce = 0,
+    // EIP-152 test vector 5: 12 rounds over "abc" with the BLAKE2b-512 parameter block
+    // and the final flag set. The output is BLAKE2b-512("abc") (RFC 7693 appendix A).
+    var abc_input: [213]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&abc_input, "0000000c48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f3" ++
+        "6e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b616263" ++
+        "00000000000000000000000000000000000000000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ++
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ++
+        "0300000000000000" ++ "0000000000000000" ++ "01");
+    var abc_output: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&abc_output, "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1" ++
+        "7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923");
+    // Zero rounds over a zero state, block and counter: h'[i] = h[i] ^ v[i] ^ v[i + 8] with
+    // v = h ++ IV, so the output is the BLAKE2b IV in little-endian words.
+    const zero_input = @as([213]u8, @splat(0));
+    var iv_output: [64]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&iv_output, "08c9bcf367e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5" ++
+        "d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b");
+
+    const Case = struct { input: []const u8, output: []const u8, gas_left: u64 };
+    const cases = [_]Case{
+        // 1 gas per round; both inputs pay the EIP-7623 calldata floor.
+        .{ .input = &abc_input, .output = &abc_output, .gas_left = 74770 },
+        .{ .input = &zero_input, .output = &iv_output, .gas_left = 100000 - 21000 - 10 * 213 },
+    };
+    for (cases) |case| {
+        var result = evm.call(.{ .call = .{
+            .caller = origin,
+            .to = primitives.Address.fromU256(9),
+            .value = 0,
+            .input = case.input,
+            .gas = 100000,
+        } });
+        defer result.deinit(allocator);
+        try std.testing.expect(result.success);
+        try std.testing.expectEqualSlices(u8, case.output, result.output);
+        try std.testing.expectEqual(case.gas_left, result.gas_left);
+    }
+}
+
+test "EVM instances sharing one database run calls one after another" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
+    defer db.deinit();
+
+    const code_hash = try db.set_code(&[_]u8{0x00});
+    try db.set_account(regression_contract.bytes, Account{
+        .nonce = 1,
         .balance = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
+    const origin = primitives.ZERO_ADDRESS;
+    const call_params = Evm(.{}).CallParams{ .call = .{
+        .caller = origin,
+        .to = regression_contract,
+        .value = 0,
+        .input = &[_]u8{0x00},
+        .gas = 100000,
+    } };
 
-    // Create EVM instance
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 21000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm_instance = try Evm(.{}).init(allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    // One zero calldata byte: the EIP-7623 floor of 21000 + 10 is charged.
+    var evm_instance = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm_instance.deinit();
-
-    // Simple calldata
-    const calldata = [_]u8{0x00};
-
-    // Execute call (simulating benchmark)
-    const call_params = Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = deploy_address,
-            .value = 0,
-            .input = &calldata,
-            .gas = 100000,
-        },
-    };
-
-    const result = evm_instance.call(call_params);
+    var result = evm_instance.call(call_params);
+    defer result.deinit(allocator);
     try std.testing.expect(result.success);
+    try std.testing.expectEqual(@as(u64, 100000 - 21010), result.gas_left);
 
-    // The segfault happens in deinit, so let's explicitly test that
-    // by creating and destroying multiple times
+    // Short-lived instances on the same database, each destroyed before the next one runs.
     for (0..3) |_| {
-        var temp_evm = try Evm(.{}).init(allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-        const temp_result = temp_evm.call(call_params);
+        var temp_evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
+        defer temp_evm.deinit();
+        var temp_result = temp_evm.call(call_params);
+        defer temp_result.deinit(allocator);
         try std.testing.expect(temp_result.success);
-        temp_evm.deinit(); // This is where the segfault happens
+        try std.testing.expectEqual(@as(u64, 100000 - 21010), temp_result.gas_left);
     }
+    try std.testing.expectEqual(@as(u64, 4), ((try db.get_account(origin.bytes)) orelse Account.zero()).nonce);
 }
 
 // ============================================================================
@@ -7099,963 +5886,447 @@ test "EVM benchmark scenario - reproduces segfault" {
 
 test "CREATE interaction - deployed contract can be called" {
     const allocator = std.testing.allocator;
-
     var db = Database.init(allocator);
     defer db.deinit();
-
-    // Database is now used directly
-    var evm_instance = try Evm(.{}).init(
-        allocator,
-        &db,
-        BlockInfo{
-            .number = 1,
-            .timestamp = 1000,
-            .difficulty = 100,
-            .gas_limit = 30_000_000,
-            .coinbase = primitives.ZERO_ADDRESS,
-            .base_fee = 1_000_000_000,
-            .prev_randao = @as([32]u8, @splat(0)),
-        },
-        TransactionContext{
-            .gas_limit = 10_000_000,
-            .coinbase = primitives.ZERO_ADDRESS,
-            .chain_id = 1,
-            .allow_gas_price_below_base_fee = true,
-        },
-        20_000_000_000,
-        .{ .bytes = @as([20]u8, @splat(0x01)) },
-    );
+    const sender: primitives.Address = .{ .bytes = @as([20]u8, @splat(0x01)) };
+    const gas_price: u256 = 20_000_000_000;
+    var evm_instance = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, gas_price, sender);
     defer evm_instance.deinit();
-
-    // Step 1: Deploy a simple contract that returns 42
-    // Init code: stores runtime code and returns it
-    const runtime_code = [_]u8{
-        0x60, 0x2A, // PUSH1 42
-        0x60, 0x00, // PUSH1 0
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 32
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
-    };
-
-    var init_code = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer init_code.deinit();
-
-    // Store runtime code in memory
-    for (runtime_code, 0..) |byte, i| {
-        try init_code.append(0x60); // PUSH1
-        try init_code.append(@intCast(i));
-        try init_code.append(0x60); // PUSH1
-        try init_code.append(byte);
-        try init_code.append(0x53); // MSTORE8
-    }
-
-    // Return runtime code
-    try init_code.append(0x60); // PUSH1
-    try init_code.append(@intCast(runtime_code.len)); // size
-    try init_code.append(0x60); // PUSH1
-    try init_code.append(0x00); // offset
-    try init_code.append(0xF3); // RETURN
-
-    // Deploy the contract
-    const create_result = evm_instance.call(.{
-        .create = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x01)) },
-            .value = 0,
-            .init_code = init_code.items,
-            .gas = 1_000_000,
-        },
+    try db.set_account(sender.bytes, Account{
+        .balance = 1_000_000_000_000_000_000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
     });
-    defer if (create_result.output.len > 0) allocator.free(create_result.output);
 
+    // Runtime: MSTORE(0, 42); RETURN(0, 32). The init code CODECOPYs the 10 runtime bytes
+    // that follow its 12 bytes and returns them.
+    const runtime_code = [_]u8{ 0x60, 0x2A, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    const init_code = [_]u8{
+        0x60, 0x0a, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x0a, 0x60, 0x00, 0xF3,
+    } ++ runtime_code;
+
+    var create_result = evm_instance.call(.{ .create = .{
+        .caller = sender,
+        .value = 0,
+        .init_code = &init_code,
+        .gas = 1_000_000,
+    } });
+    defer create_result.deinit(allocator);
     try std.testing.expect(create_result.success);
-    try std.testing.expectEqual(@as(usize, 20), create_result.output.len);
+    const contract_address = create_result.created_address orelse return error.TestExpectedAddress;
+    const expected = try primitives.Address.fromHex("0x1c81a61a407017c58397a47d2ab28191b9b8ec9b");
+    try std.testing.expectEqual(expected, contract_address);
+    try std.testing.expectEqualSlices(u8, &runtime_code, try db.get_code_by_address(contract_address.bytes));
 
-    // Get deployed contract address
-    var contract_address: primitives.Address = undefined;
-    @memcpy(&contract_address.bytes, create_result.output[0..20]);
-
-    // Step 2: Call the deployed contract
-    const call_result = evm_instance.call(.{
-        .call = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x01)) },
-            .to = contract_address,
-            .value = 0,
-            .input = &[_]u8{}, // No input data
-            .gas = 100_000,
-        },
-    });
-    defer if (call_result.output.len > 0) allocator.free(call_result.output);
-
+    var call_result = evm_instance.call(.{ .call = .{
+        .caller = sender,
+        .to = contract_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100_000,
+    } });
+    defer call_result.deinit(allocator);
     try std.testing.expect(call_result.success);
     try std.testing.expectEqual(@as(usize, 32), call_result.output.len);
-
-    // Verify returned value is 42
-    var returned_value: u256 = 0;
-    for (call_result.output) |byte| {
-        returned_value = std.math.shl(u256, returned_value, 8) | byte;
-    }
-    try std.testing.expectEqual(@as(u256, 42), returned_value);
+    try std.testing.expectEqual(@as(u256, 42), std.mem.readInt(u256, call_result.output[0..32], .big));
 }
 test "CREATE interaction - factory creates and initializes child contracts" {
     const allocator = std.testing.allocator;
-
     var db = Database.init(allocator);
     defer db.deinit();
-
-    // Database is now used directly
-    var evm_instance = try Evm(.{}).init(
-        allocator,
-        &db,
-        BlockInfo{
-            .number = 1,
-            .timestamp = 1000,
-            .difficulty = 100,
-            .gas_limit = 30_000_000,
-            .coinbase = primitives.ZERO_ADDRESS,
-            .base_fee = 1_000_000_000,
-            .prev_randao = @as([32]u8, @splat(0)),
-        },
-        TransactionContext{
-            .gas_limit = 10_000_000,
-            .coinbase = primitives.ZERO_ADDRESS,
-            .chain_id = 1,
-            .allow_gas_price_below_base_fee = true,
-        },
-        20_000_000_000,
-        .{ .bytes = @as([20]u8, @splat(0x01)) },
-    );
+    const sender: primitives.Address = .{ .bytes = @as([20]u8, @splat(0x01)) };
+    const gas_price: u256 = 20_000_000_000;
+    var evm_instance = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, gas_price, sender);
     defer evm_instance.deinit();
+    try db.set_account(sender.bytes, Account{
+        .balance = 1_000_000_000_000_000_000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
 
-    // Child contract: stores initialization value and returns it
-    const child_runtime = [_]u8{
-        0x60, 0x00, // PUSH1 0
-        0x54, // SLOAD (load value from slot 0)
-        0x60, 0x00, // PUSH1 0
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 32
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
+    // Child runtime: MSTORE(0, SLOAD(0)); RETURN(0, 32).
+    const child_runtime = [_]u8{ 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    // Child init code (36 bytes, then a 32-byte constructor argument): CODECOPY(0, 36, 32)
+    // and SSTORE(0, MLOAD(0)) store the argument; CODECOPY(0, 25, 11) and RETURN(0, 11)
+    // deploy the runtime.
+    const child_init = [_]u8{
+        0x60, 0x20, 0x60, 0x24, 0x60, 0x00, 0x39, 0x60, 0x00, 0x51, 0x60, 0x00, 0x55,
+        0x60, 0x0b, 0x60, 0x19, 0x60, 0x00, 0x39, 0x60, 0x0b, 0x60, 0x00, 0xF3,
+    } ++ child_runtime;
+    // Factory: CODECOPY(0, 28, 36) copies the child init code; MSTORE(36, CALLDATALOAD(0))
+    // appends the argument; CREATE(0, 0, 68); MSTORE(0, address); RETURN(0, 32).
+    const factory_code = [_]u8{
+        0x60, 0x24, 0x60, 0x1c, 0x60, 0x00, 0x39, 0x60, 0x00, 0x35, 0x60, 0x24, 0x52, 0x60,
+        0x44, 0x60, 0x00, 0x60, 0x00, 0xF0, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+    } ++ child_init;
+    const factory_address: primitives.Address = .{ .bytes = [_]u8{0x33} ++ @as([19]u8, @splat(0)) };
+    const factory_hash = try db.set_code(&factory_code);
+    try db.set_account(factory_address.bytes, Account{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = factory_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    // The factory's nonces 1 and 2 give the two children their addresses.
+    const Child = struct { value: u256, address: []const u8 };
+    const children = [_]Child{
+        .{ .value = 123, .address = "0x9d1847504118f4c25bd72278ff21dc73bc2bc4e0" },
+        .{ .value = 7, .address = "0xf2e83a7bca0a0b968253f58d3e313c3f1ceb8382" },
     };
-
-    // Child init code: stores constructor argument in slot 0
-    var child_init = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer child_init.deinit();
-
-    // Store caller-provided value in slot 0
-    try child_init.append(0x60); // PUSH1
-    try child_init.append(0x00); // 0 (calldata offset)
-    try child_init.append(0x35); // CALLDATALOAD
-    try child_init.append(0x60); // PUSH1
-    try child_init.append(0x00); // 0 (storage slot)
-    try child_init.append(0x55); // SSTORE
-
-    // Store runtime code in memory
-    for (child_runtime, 0..) |byte, i| {
-        try child_init.append(0x60); // PUSH1
-        try child_init.append(@intCast(i));
-        try child_init.append(0x60); // PUSH1
-        try child_init.append(byte);
-        try child_init.append(0x53); // MSTORE8
-    }
-
-    // Return runtime code
-    try child_init.append(0x60); // PUSH1
-    try child_init.append(@intCast(child_runtime.len));
-    try child_init.append(0x60); // PUSH1
-    try child_init.append(0x00);
-    try child_init.append(0xF3); // RETURN
-
-    // Factory contract: creates child with initialization value
-    var factory_code = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer factory_code.deinit();
-
-    // Load initialization value from calldata
-    try factory_code.append(0x60); // PUSH1
-    try factory_code.append(0x00); // 0
-    try factory_code.append(0x35); // CALLDATALOAD
-
-    // Store child init code in memory (with constructor arg appended)
-    for (child_init.items, 0..) |byte, i| {
-        try factory_code.append(0x60); // PUSH1
-        try factory_code.append(byte);
-        try factory_code.append(0x60); // PUSH1
-        try factory_code.append(@intCast(i));
-        try factory_code.append(0x53); // MSTORE8
-    }
-
-    // Append constructor argument to init code
-    const init_size = child_init.items.len;
-    try factory_code.append(0x60); // PUSH1
-    try factory_code.append(@intCast(init_size)); // offset for constructor arg
-    try factory_code.append(0x52); // MSTORE (store 32-byte constructor arg)
-
-    // CREATE child contract
-    try factory_code.append(0x60); // PUSH1
-    try factory_code.append(@intCast(init_size + 32)); // size including constructor arg
-    try factory_code.append(0x60); // PUSH1
-    try factory_code.append(0x00); // offset
-    try factory_code.append(0x60); // PUSH1
-    try factory_code.append(0x00); // value
-    try factory_code.append(0xF0); // CREATE
-
-    // Return created address
-    try factory_code.append(0x60); // PUSH1
-    try factory_code.append(0x00); // 0
-    try factory_code.append(0x52); // MSTORE
-    try factory_code.append(0x60); // PUSH1
-    try factory_code.append(0x20); // 32
-    try factory_code.append(0x60); // PUSH1
-    try factory_code.append(0x00); // 0
-    try factory_code.append(0xF3); // RETURN
-
-    // Deploy factory with initialization value 123
-    var deploy_data = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer deploy_data.deinit();
-    const init_value = @as([31]u8, @splat(0)) ++ [_]u8{123}; // 123 as uint256
-    try deploy_data.appendSlice(&init_value);
-
-    const factory_result = evm_instance.call(.{
-        .create = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x01)) },
+    for (children) |child| {
+        var argument: [32]u8 = undefined;
+        std.mem.writeInt(u256, &argument, child.value, .big);
+        var factory_result = evm_instance.call(.{ .call = .{
+            .caller = sender,
+            .to = factory_address,
             .value = 0,
-            .init_code = deploy_data.items,
-            .gas = 5_000_000,
-        },
-    });
-    defer if (factory_result.output.len > 0) allocator.free(factory_result.output);
+            .input = &argument,
+            .gas = 1_000_000,
+        } });
+        defer factory_result.deinit(allocator);
+        try std.testing.expect(factory_result.success);
+        const expected = try primitives.Address.fromHex(child.address);
+        const word = std.mem.readInt(u256, factory_result.output[0..32], .big);
+        try std.testing.expectEqual(@as(u256, std.mem.readInt(u160, &expected.bytes, .big)), word);
+        try std.testing.expectEqual(child.value, try db.get_storage(expected.bytes, 0));
 
-    try std.testing.expect(factory_result.success);
-
-    // Extract child contract address from output
-    var child_address: primitives.Address = undefined;
-    @memcpy(&child_address.bytes, factory_result.output[0..20]); // Contract address
-
-    // Call child contract to verify initialization
-    const verify_result = evm_instance.call(.{
-        .call = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x01)) },
-            .to = child_address,
+        var verify_result = evm_instance.call(.{ .call = .{
+            .caller = sender,
+            .to = expected,
             .value = 0,
-            .input = &[_]u8{},
+            .input = &.{},
             .gas = 100_000,
-        },
-    });
-    defer if (verify_result.output.len > 0) allocator.free(verify_result.output);
-
-    try std.testing.expect(verify_result.success);
-
-    // Verify returned value is 123
-    var returned_value: u256 = 0;
-    for (verify_result.output) |byte| {
-        returned_value = std.math.shl(u256, returned_value, 8) | byte;
+        } });
+        defer verify_result.deinit(allocator);
+        try std.testing.expect(verify_result.success);
+        try std.testing.expectEqual(child.value, std.mem.readInt(u256, verify_result.output[0..32], .big));
     }
-    try std.testing.expectEqual(@as(u256, 123), returned_value);
 }
 
 test "CREATE interaction - contract creates contract that creates contract" {
     const allocator = std.testing.allocator;
-
     var db = Database.init(allocator);
     defer db.deinit();
-
-    // Database is now used directly
-    var evm_instance = try Evm(.{}).init(
-        allocator,
-        &db,
-        BlockInfo{
-            .number = 1,
-            .timestamp = 1000,
-            .difficulty = 100,
-            .gas_limit = 30_000_000,
-            .coinbase = primitives.ZERO_ADDRESS,
-            .base_fee = 1_000_000_000,
-            .prev_randao = @as([32]u8, @splat(0)),
-        },
-        TransactionContext{
-            .gas_limit = 20_000_000,
-            .coinbase = primitives.ZERO_ADDRESS,
-            .chain_id = 1,
-            .allow_gas_price_below_base_fee = true,
-        },
-        20_000_000_000,
-        .{ .bytes = @as([20]u8, @splat(0x01)) },
-    );
+    const sender: primitives.Address = .{ .bytes = @as([20]u8, @splat(0x01)) };
+    const gas_price: u256 = 20_000_000_000;
+    var evm_instance = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, gas_price, sender);
     defer evm_instance.deinit();
-
-    // Level 3 contract (grandchild): returns constant 99
-    const level3_runtime = [_]u8{
-        0x60, 0x63, // PUSH1 99
-        0x60, 0x00, // PUSH1 0
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 32
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
-    };
-
-    // Level 3 init code
-    var level3_init = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer level3_init.deinit();
-    for (level3_runtime, 0..) |byte, i| {
-        try level3_init.append(0x60); // PUSH1
-        try level3_init.append(@intCast(i));
-        try level3_init.append(0x60); // PUSH1
-        try level3_init.append(byte);
-        try level3_init.append(0x53); // MSTORE8
-    }
-    try level3_init.append(0x60); // PUSH1
-    try level3_init.append(@intCast(level3_runtime.len));
-    try level3_init.append(0x60); // PUSH1
-    try level3_init.append(0x00);
-    try level3_init.append(0xF3); // RETURN
-
-    // Level 2 contract (child): creates level 3 and returns its address
-    var level2_runtime = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer level2_runtime.deinit();
-
-    // Store level 3 init code
-    for (level3_init.items, 0..) |byte, i| {
-        try level2_runtime.append(0x60); // PUSH1
-        try level2_runtime.append(byte);
-        try level2_runtime.append(0x60); // PUSH1
-        try level2_runtime.append(@intCast(i));
-        try level2_runtime.append(0x53); // MSTORE8
-    }
-
-    // CREATE level 3
-    try level2_runtime.append(0x60); // PUSH1
-    try level2_runtime.append(@intCast(level3_init.items.len));
-    try level2_runtime.append(0x60); // PUSH1
-    try level2_runtime.append(0x00); // offset
-    try level2_runtime.append(0x60); // PUSH1
-    try level2_runtime.append(0x00); // value
-    try level2_runtime.append(0xF0); // CREATE
-
-    // Return address
-    try level2_runtime.append(0x60); // PUSH1
-    try level2_runtime.append(0x00); // 0
-    try level2_runtime.append(0x52); // MSTORE
-    try level2_runtime.append(0x60); // PUSH1
-    try level2_runtime.append(0x20); // 32
-    try level2_runtime.append(0x60); // PUSH1
-    try level2_runtime.append(0x00); // 0
-    try level2_runtime.append(0xF3); // RETURN
-
-    // Level 2 init code
-    var level2_init = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer level2_init.deinit();
-    for (level2_runtime.items, 0..) |byte, i| {
-        try level2_init.append(0x60); // PUSH1
-        try level2_init.append(@as(u8, @truncate(i)));
-        try level2_init.append(0x60); // PUSH1
-        try level2_init.append(byte);
-        try level2_init.append(0x53); // MSTORE8
-    }
-    try level2_init.append(0x61); // PUSH2
-    try level2_init.append(@as(u8, @truncate(std.math.shr(usize, level2_runtime.items.len, 8))));
-    try level2_init.append(@as(u8, @truncate(level2_runtime.items.len & 0xFF)));
-    try level2_init.append(0x60); // PUSH1
-    try level2_init.append(0x00);
-    try level2_init.append(0xF3); // RETURN
-
-    // Level 1 contract (parent): creates level 2
-    var level1_code = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer level1_code.deinit();
-
-    // Store level 2 init code
-    for (level2_init.items, 0..) |byte, i| {
-        try level1_code.append(0x60); // PUSH1
-        try level1_code.append(byte);
-        try level1_code.append(0x61); // PUSH2
-        try level1_code.append(@as(u8, @truncate(i >> 8)));
-        try level1_code.append(@as(u8, @truncate(i & 0xFF)));
-        try level1_code.append(0x53); // MSTORE8
-    }
-
-    // CREATE level 2
-    try level1_code.append(0x61); // PUSH2
-    try level1_code.append(@as(u8, @truncate(std.math.shr(usize, level2_init.items.len, 8))));
-    try level1_code.append(@as(u8, @truncate(level2_init.items.len & 0xFF)));
-    try level1_code.append(0x60); // PUSH1
-    try level1_code.append(0x00); // offset
-    try level1_code.append(0x60); // PUSH1
-    try level1_code.append(0x00); // value
-    try level1_code.append(0xF0); // CREATE
-
-    // Store level 2 address
-    try level1_code.append(0x60); // PUSH1
-    try level1_code.append(0x00); // slot 0
-    try level1_code.append(0x55); // SSTORE
-    try level1_code.append(0x00); // STOP
-
-    // Execute level 1
-    const result1 = evm_instance.call(.{
-        .create = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x01)) },
-            .value = 0,
-            .init_code = level1_code.items,
-            .gas = 10_000_000,
-        },
+    try db.set_account(sender.bytes, Account{
+        .balance = 1_000_000_000_000_000_000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
     });
-    defer if (result1.output.len > 0) allocator.free(result1.output);
 
+    // Level 3 runtime returns 99. Its init code CODECOPYs and returns the 10 bytes after it.
+    const level3_runtime = [_]u8{ 0x60, 0x63, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    const level3_init = [_]u8{
+        0x60, 0x0a, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x0a, 0x60, 0x00, 0xF3,
+    } ++ level3_runtime;
+    // Level 2 runtime: CODECOPY(0, 22, 22) the level 3 init code, CREATE it and return the
+    // address. Its 56-byte init code deploys the 44 bytes after its own 12.
+    const level2_runtime = [_]u8{
+        0x60, 0x16, 0x60, 0x16, 0x60, 0x00, 0x39, 0x60, 0x16, 0x60, 0x00, 0x60, 0x00, 0xF0,
+        0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+    } ++ level3_init;
+    const level2_init = [_]u8{
+        0x60, 0x2c, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x2c, 0x60, 0x00, 0xF3,
+    } ++ level2_runtime;
+    // Level 1 init code: CODECOPY(0, 18, 56) the level 2 init code, CREATE it and store the
+    // address in slot 0 of the level 1 account. It deploys empty code.
+    const level1_init = [_]u8{
+        0x60, 0x38, 0x60, 0x12, 0x60, 0x00, 0x39, 0x60, 0x38, 0x60, 0x00, 0x60, 0x00, 0xF0,
+        0x60, 0x00, 0x55, 0x00,
+    } ++ level2_init;
+
+    // Each new contract starts at nonce 1 (EIP-161), so its first child uses nonce 1.
+    const level1_address = try primitives.Address.fromHex("0x1c81a61a407017c58397a47d2ab28191b9b8ec9b");
+    const level2_address = try primitives.Address.fromHex("0x9cb241067a4345ad9587cab95126def624dbaac5");
+    const level3_address = try primitives.Address.fromHex("0xbbef949f74f78b8c1695772af658e80c72df836c");
+
+    var result1 = evm_instance.call(.{ .create = .{
+        .caller = sender,
+        .value = 0,
+        .init_code = &level1_init,
+        .gas = 10_000_000,
+    } });
+    defer result1.deinit(allocator);
     try std.testing.expect(result1.success);
+    try std.testing.expectEqual(level1_address, result1.created_address orelse return error.TestExpectedAddress);
+    const stored = try db.get_storage(level1_address.bytes, 0);
+    try std.testing.expectEqual(@as(u256, std.mem.readInt(u160, &level2_address.bytes, .big)), stored);
+    try std.testing.expectEqualSlices(u8, &level2_runtime, try db.get_code_by_address(level2_address.bytes));
 
-    // Get level 2 address from storage
-    const level2_addr_u256 = evm_instance.get_storage(.{ .bytes = @as([20]u8, @splat(0x01)) }, 0);
-    var level2_addr: primitives.Address = undefined;
-    const bytes = std.mem.toBytes(level2_addr_u256);
-    @memcpy(&level2_addr.bytes, bytes[12..32]);
-
-    // Call level 2 to get level 3 address
-    const result2 = evm_instance.call(.{
-        .call = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x01)) },
-            .to = level2_addr,
-            .value = 0,
-            .input = &[_]u8{},
-            .gas = 1_000_000,
-        },
-    });
-    defer if (result2.output.len > 0) allocator.free(result2.output);
-
+    var result2 = evm_instance.call(.{ .call = .{
+        .caller = sender,
+        .to = level2_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 1_000_000,
+    } });
+    defer result2.deinit(allocator);
     try std.testing.expect(result2.success);
+    const returned = std.mem.readInt(u256, result2.output[0..32], .big);
+    try std.testing.expectEqual(@as(u256, std.mem.readInt(u160, &level3_address.bytes, .big)), returned);
 
-    // Get level 3 address
-    var level3_addr: primitives.Address = undefined;
-    @memcpy(&level3_addr.bytes, result2.output[0..20]);
-
-    // Call level 3 to verify it returns 99
-    const result3 = evm_instance.call(.{
-        .call = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x01)) },
-            .to = level3_addr,
-            .value = 0,
-            .input = &[_]u8{},
-            .gas = 100_000,
-        },
-    });
-    defer if (result3.output.len > 0) allocator.free(result3.output);
-
+    var result3 = evm_instance.call(.{ .call = .{
+        .caller = sender,
+        .to = level3_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100_000,
+    } });
+    defer result3.deinit(allocator);
     try std.testing.expect(result3.success);
-
-    var returned_value: u256 = 0;
-    for (result3.output) |byte| {
-        returned_value = std.math.shl(u256, returned_value, 8) | byte;
-    }
-    try std.testing.expectEqual(@as(u256, 99), returned_value);
+    try std.testing.expectEqual(@as(u256, 99), std.mem.readInt(u256, result3.output[0..32], .big));
 }
 
 test "CREATE interaction - created contract modifies parent storage" {
     const allocator = std.testing.allocator;
-
     var db = Database.init(allocator);
     defer db.deinit();
-
-    // Database is now used directly
-    var evm_instance = try Evm(.{}).init(
-        allocator,
-        &db,
-        BlockInfo{
-            .number = 1,
-            .timestamp = 1000,
-            .difficulty = 100,
-            .gas_limit = 30_000_000,
-            .coinbase = primitives.ZERO_ADDRESS,
-            .base_fee = 1_000_000_000,
-            .prev_randao = @as([32]u8, @splat(0)),
-        },
-        TransactionContext{
-            .gas_limit = 10_000_000,
-            .coinbase = primitives.ZERO_ADDRESS,
-            .chain_id = 1,
-            .allow_gas_price_below_base_fee = true,
-        },
-        20_000_000_000,
-        primitives.Address{ .bytes = @as([20]u8, @splat(0x01)) },
-    );
+    const sender: primitives.Address = .{ .bytes = @as([20]u8, @splat(0x01)) };
+    const gas_price: u256 = 20_000_000_000;
+    var evm_instance = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, gas_price, sender);
     defer evm_instance.deinit();
-
-    // Child contract that calls back to parent
-    const child_runtime = [_]u8{
-        // Call parent's setValue(42) function
-        0x60, 0x2A, // PUSH1 42 (value to set)
-        0x60, 0x00, // PUSH1 0
-        0x52, // MSTORE (store at memory[0])
-        0x60, 0x20, // PUSH1 32 (return data size)
-        0x60, 0x00, // PUSH1 0 (return data offset)
-        0x60, 0x20, // PUSH1 32 (input size)
-        0x60, 0x00, // PUSH1 0 (input offset)
-        0x60, 0x00, // PUSH1 0 (value)
-        0x33, // CALLER (parent address)
-        0x5A, // GAS
-        0xF1, // CALL parent
-
-        // Return success
-        0x60, 0x00, // PUSH1 0
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 32
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
-    };
-
-    // Child init code
-    var child_init = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer child_init.deinit();
-    for (child_runtime, 0..) |byte, i| {
-        try child_init.append(0x60); // PUSH1
-        try child_init.append(@intCast(i));
-        try child_init.append(0x60); // PUSH1
-        try child_init.append(byte);
-        try child_init.append(0x53); // MSTORE8
-    }
-    try child_init.append(0x60); // PUSH1
-    try child_init.append(@intCast(child_runtime.len));
-    try child_init.append(0x60); // PUSH1
-    try child_init.append(0x00);
-    try child_init.append(0xF3); // RETURN
-
-    // Parent contract with setValue function
-    var parent_code = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer parent_code.deinit();
-
-    // Check if being called (calldata size > 0)
-    try parent_code.append(0x36); // CALLDATASIZE
-    try parent_code.append(0x60); // PUSH1
-    try parent_code.append(0x23); // Jump destination for setValue
-    try parent_code.append(0x57); // JUMPI
-
-    // CREATE path (no calldata)
-    // Store child init code
-    for (child_init.items, 0..) |byte, i| {
-        try parent_code.append(0x60); // PUSH1
-        try parent_code.append(byte);
-        try parent_code.append(0x60); // PUSH1
-        try parent_code.append(@intCast(i));
-        try parent_code.append(0x53); // MSTORE8
-    }
-
-    // CREATE child
-    try parent_code.append(0x60); // PUSH1
-    try parent_code.append(@intCast(child_init.items.len));
-    try parent_code.append(0x60); // PUSH1
-    try parent_code.append(0x00); // offset
-    try parent_code.append(0x60); // PUSH1
-    try parent_code.append(0x00); // value
-    try parent_code.append(0xF0); // CREATE
-
-    // Store child address at slot 1
-    try parent_code.append(0x60); // PUSH1
-    try parent_code.append(0x01); // slot 1
-    try parent_code.append(0x55); // SSTORE
-    try parent_code.append(0x00); // STOP
-
-    // setValue function (JUMPDEST at 0x23)
-    try parent_code.append(0x5B); // JUMPDEST
-    try parent_code.append(0x60); // PUSH1
-    try parent_code.append(0x00); // 0
-    try parent_code.append(0x35); // CALLDATALOAD (load value)
-    try parent_code.append(0x60); // PUSH1
-    try parent_code.append(0x00); // slot 0
-    try parent_code.append(0x55); // SSTORE
-    try parent_code.append(0x00); // STOP
-
-    // Deploy parent contract
-    const deploy_result = evm_instance.call(.{
-        .create = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x01)) },
-            .value = 0,
-            .init_code = parent_code.items,
-            .gas = 5_000_000,
-        },
+    try db.set_account(sender.bytes, Account{
+        .balance = 1_000_000_000_000_000_000,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
     });
-    defer if (deploy_result.output.len > 0) allocator.free(deploy_result.output);
 
+    // Child runtime: MSTORE(0, 42); CALL(GAS, SLOAD(0), 0, 0, 32, 0, 0) sends the word 42
+    // to the address in slot 0; returns the CALL success flag.
+    const child_runtime = [_]u8{
+        0x60, 0x2A, 0x60, 0x00, 0x52, 0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60,
+        0x00, 0x60, 0x00, 0x54, 0x5A, 0xF1, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+    };
+    // Child init code: SSTORE(0, CALLER) records the parent; it deploys the 28 bytes at 16.
+    const child_init = [_]u8{
+        0x33, 0x60, 0x00, 0x55, 0x60, 0x1c, 0x60, 0x10, 0x60, 0x00, 0x39, 0x60, 0x1c, 0x60, 0x00, 0xF3,
+    } ++ child_runtime;
+    // Parent: with calldata, jump to 22 and SSTORE(0, CALLDATALOAD(0)). Without, CODECOPY
+    // the 44-byte child init code at 30, CREATE it and SSTORE(1, address).
+    const parent_code = [_]u8{
+        0x36, 0x60, 0x16, 0x57, 0x60, 0x2c, 0x60, 0x1e, 0x60, 0x00, 0x39, 0x60, 0x2c, 0x60, 0x00,
+        0x60, 0x00, 0xF0, 0x60, 0x01, 0x55, 0x00, 0x5B, 0x60, 0x00, 0x35, 0x60, 0x00, 0x55, 0x00,
+    } ++ child_init;
+    const parent_address: primitives.Address = .{ .bytes = [_]u8{0x44} ++ @as([19]u8, @splat(0)) };
+    const parent_hash = try db.set_code(&parent_code);
+    try db.set_account(parent_address.bytes, Account{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = parent_hash,
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+
+    var deploy_result = evm_instance.call(.{ .call = .{
+        .caller = sender,
+        .to = parent_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 1_000_000,
+    } });
+    defer deploy_result.deinit(allocator);
     try std.testing.expect(deploy_result.success);
 
-    // Get parent address (deterministic based on sender nonce)
-    const parent_addr: primitives.Address = .{ .bytes = @as([20]u8, @splat(0x01)) }; // Simplified for test
+    // The child sits at the address of the parent's nonce 1 and knows its parent.
+    const child_addr = try primitives.Address.fromHex("0x1e18d485544304672cca3eab70ff0e5304148afd");
+    const child_word: u256 = std.mem.readInt(u160, &child_addr.bytes, .big);
+    try std.testing.expectEqual(child_word, try db.get_storage(parent_address.bytes, 1));
+    const parent_word: u256 = std.mem.readInt(u160, &parent_address.bytes, .big);
+    try std.testing.expectEqual(parent_word, try db.get_storage(child_addr.bytes, 0));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(parent_address.bytes, 0));
 
-    // Get child address from parent's storage
-    const child_addr_u256 = evm_instance.get_storage(parent_addr, 1);
-    var child_addr: primitives.Address = undefined;
-    const bytes = std.mem.toBytes(child_addr_u256);
-    @memcpy(&child_addr.bytes, bytes[12..32]);
-
-    // Verify parent's value storage is initially 0
-    const initial_value = evm_instance.get_storage(parent_addr, 0);
-    try std.testing.expectEqual(@as(u256, 0), initial_value);
-
-    // Call child contract, which should call back to parent
-    const call_result = evm_instance.call(.{
-        .call = .{
-            .caller = .{ .bytes = @as([20]u8, @splat(0x02)) },
-            .to = child_addr,
-            .value = 0,
-            .input = &[_]u8{},
-            .gas = 1_000_000,
-        },
-    });
-    defer if (call_result.output.len > 0) allocator.free(call_result.output);
-
+    var call_result = evm_instance.call(.{ .call = .{
+        .caller = sender,
+        .to = child_addr,
+        .value = 0,
+        .input = &.{},
+        .gas = 1_000_000,
+    } });
+    defer call_result.deinit(allocator);
     try std.testing.expect(call_result.success);
-
-    // Verify parent's storage was modified by child
-    const final_value = evm_instance.get_storage(parent_addr, 0);
-    try std.testing.expectEqual(@as(u256, 42), final_value);
+    try std.testing.expectEqual(@as(u256, 1), std.mem.readInt(u256, call_result.output[0..32], .big));
+    try std.testing.expectEqual(@as(u256, 42), try db.get_storage(parent_address.bytes, 0));
 }
 
 test "Arena allocator - resets between calls" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Simple contract that emits a log
-    // PUSH1 0x20 PUSH1 0x00 LOG0 STOP
+    // PUSH1 0x20 (size), PUSH1 0 (offset), LOG0, STOP: one log of 32 zero bytes.
     const bytecode = [_]u8{ 0x60, 0x20, 0x60, 0x00, 0xA0, 0x00 };
     const contract_addr: primitives.Address = .{ .bytes = @as([20]u8, @splat(0x01)) };
     const code_hash = try db.set_code(&bytecode);
     try db.set_account(contract_addr.bytes, .{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
+    const params = Evm(.{}).CallParams{ .call = .{
+        .caller = origin,
+        .to = contract_addr,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } };
 
-    // Track arena bytes allocated before first call
     const initial_arena_bytes = evm.call_arena.queryCapacity();
-
-    // First call - should allocate in arena
-    const result1 = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = contract_addr,
-            .value = 0,
-            .input = &[_]u8{},
-            .gas = 100000,
-        },
-    });
-    defer if (result1.output.len > 0) std.testing.allocator.free(result1.output);
-
+    var result1 = evm.call(params);
+    defer result1.deinit(std.testing.allocator);
     try std.testing.expect(result1.success);
     try std.testing.expectEqual(@as(usize, 1), result1.logs.len);
-
-    // Arena should have allocated memory for the log
+    try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), result1.logs[0].data);
     const after_first_call = evm.call_arena.queryCapacity();
     try std.testing.expect(after_first_call >= initial_arena_bytes);
 
-    // Second call - arena should be reset
-    const result2 = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = contract_addr,
-            .value = 0,
-            .input = &[_]u8{},
-            .gas = 100000,
-        },
-    });
-    defer if (result2.output.len > 0) std.testing.allocator.free(result2.output);
-
+    // The second transaction reuses the capacity the first one left in the arena.
+    var result2 = evm.call(params);
+    defer result2.deinit(std.testing.allocator);
     try std.testing.expect(result2.success);
     try std.testing.expectEqual(@as(usize, 1), result2.logs.len);
-
-    // Arena capacity should be retained but memory reused
-    const after_second_call = evm.call_arena.queryCapacity();
-    try std.testing.expectEqual(after_first_call, after_second_call);
+    try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), result2.logs[0].data);
+    try std.testing.expectEqual(after_first_call, evm.call_arena.queryCapacity());
 }
 
 test "Arena allocator - handles multiple logs efficiently" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 10000000, // Higher gas limit for many logs
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Contract that emits 100 logs
-    // Build bytecode dynamically: (PUSH1 0x20 PUSH1 0x00 LOG0) * 100 + STOP
+    // 100 * (PUSH1 0x20, PUSH1 0, LOG0), STOP.
     var bytecode: [501]u8 = undefined;
-    for (0..100) |i| {
-        const offset = i * 5;
-        bytecode[offset] = 0x60; // PUSH1
-        bytecode[offset + 1] = 0x20; // 32 bytes of data
-        bytecode[offset + 2] = 0x60; // PUSH1
-        bytecode[offset + 3] = 0x00; // offset 0
-        bytecode[offset + 4] = 0xA0; // LOG0
-    }
-    bytecode[500] = 0x00; // STOP
-
+    for (0..100) |i| bytecode[i * 5 ..][0..5].* = .{ 0x60, 0x20, 0x60, 0x00, 0xA0 };
+    bytecode[500] = 0x00;
     const contract_addr: primitives.Address = .{ .bytes = @as([20]u8, @splat(0x02)) };
     const code_hash = try db.set_code(&bytecode);
     try db.set_account(contract_addr.bytes, .{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Execute contract
-    const result = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = contract_addr,
-            .value = 0,
-            .input = &[_]u8{},
-            .gas = 5000000,
-        },
-    });
-    defer if (result.success and result.output.len > 0) std.testing.allocator.free(result.output);
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = contract_addr,
+        .value = 0,
+        .input = &.{},
+        .gas = 5000000,
+    } });
+    defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 100), result.logs.len);
-
-    // All logs should have been allocated from arena
     for (result.logs) |event_log| {
+        try std.testing.expectEqual(contract_addr, event_log.address);
         try std.testing.expectEqual(@as(usize, 0), event_log.topics.len);
-        try std.testing.expectEqual(@as(usize, 32), event_log.data.len);
+        try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), event_log.data);
     }
+    // Each log: 3 + 3 + 375 + 8 * 32; the first also expands memory by one word (3).
+    try std.testing.expectEqual(@as(u64, 5000000 - 21000 - 100 * 637 - 3), result.gas_left);
 }
 
 test "Arena allocator - precompile outputs use arena" {
-    var db = Database.init(std.testing.allocator);
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Call SHA256 precompile (address 0x02)
-    const precompile_addr = primitives.Address.fromU256(2);
-    const input = "Hello, World!";
-
-    const result = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = precompile_addr,
-            .value = 0,
-            .input = input,
-            .gas = 100000,
-        },
-    });
-    defer if (result.success and result.output.len > 0) std.testing.allocator.free(result.output);
-
-    try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 32), result.output.len); // SHA256 output is 32 bytes
-
-    // Multiple precompile calls should reuse arena
-    const result2 = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = precompile_addr,
-            .value = 0,
+    // Two SHA-256 calls in a row: the second result is not affected by the first one's
+    // arena memory being reused.
+    const Case = struct { input: []const u8, digest: []const u8 };
+    const cases = [_]Case{
+        .{ .input = "Hello, World!", .digest = "dffd6021bb2bd5b0af676290809ec3a53191dd81c7f70a4b28688a362182986f" },
+        .{
             .input = "Another test input",
-            .gas = 100000,
+            .digest = "a1d74ac1c2651901cfc910b734a7dcc3110368ce44b237f9efa7f461f271ad64",
         },
-    });
-    defer if (result2.output.len > 0) std.testing.allocator.free(result2.output);
-
-    try std.testing.expect(result2.success);
-    try std.testing.expectEqual(@as(usize, 32), result2.output.len);
+    };
+    for (cases) |case| {
+        var result = evm.call(.{ .call = .{
+            .caller = origin,
+            .to = primitives.Address.fromU256(2),
+            .value = 0,
+            .input = case.input,
+            .gas = 100000,
+        } });
+        defer result.deinit(allocator);
+        var expected: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&expected, case.digest);
+        try std.testing.expect(result.success);
+        try std.testing.expectEqualSlices(u8, &expected, result.output);
+    }
 }
 test "Arena allocator - memory efficiency with nested calls" {
     var db = Database.init(std.testing.allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(std.testing.allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Parent contract that calls child and emits log
-    // PUSH20 <child_addr> PUSH1 0 PUSH1 0 PUSH1 0 PUSH1 0 PUSH1 0 PUSH2 <gas> CALL
-    // PUSH1 0x20 PUSH1 0x00 LOG0 STOP
     const child_addr = @as([20]u8, @splat(0x03));
-    var parent_bytecode: [100]u8 = undefined;
-    var idx: usize = 0;
-
-    // PUSH20 child_addr
-    parent_bytecode[idx] = 0x73;
-    idx += 1;
-    @memcpy(parent_bytecode[idx .. idx + 20], &child_addr);
-    idx += 20;
-
-    // PUSH1 0 (value)
-    parent_bytecode[idx] = 0x60;
-    parent_bytecode[idx + 1] = 0x00;
-    idx += 2;
-
-    // PUSH1 0 (out_size)
-    parent_bytecode[idx] = 0x60;
-    parent_bytecode[idx + 1] = 0x00;
-    idx += 2;
-
-    // PUSH1 0 (out_offset)
-    parent_bytecode[idx] = 0x60;
-    parent_bytecode[idx + 1] = 0x00;
-    idx += 2;
-
-    // PUSH1 0 (in_size)
-    parent_bytecode[idx] = 0x60;
-    parent_bytecode[idx + 1] = 0x00;
-    idx += 2;
-
-    // PUSH1 0 (in_offset)
-    parent_bytecode[idx] = 0x60;
-    parent_bytecode[idx + 1] = 0x00;
-    idx += 2;
-
-    // PUSH2 gas
-    parent_bytecode[idx] = 0x61;
-    parent_bytecode[idx + 1] = 0x01;
-    parent_bytecode[idx + 2] = 0x00; // 256 gas
-    idx += 3;
-
-    // CALL
-    parent_bytecode[idx] = 0xF1;
-    idx += 1;
-
-    // PUSH1 0x20 PUSH1 0x00 LOG0
-    parent_bytecode[idx] = 0x60;
-    parent_bytecode[idx + 1] = 0x20;
-    parent_bytecode[idx + 2] = 0x60;
-    parent_bytecode[idx + 3] = 0x00;
-    parent_bytecode[idx + 4] = 0xA0;
-    idx += 5;
-
-    // STOP
-    parent_bytecode[idx] = 0x00;
-    idx += 1;
-
-    const parent_addr = @as([20]u8, @splat(0x04));
-    const parent_address: primitives.Address = .{ .bytes = parent_addr };
-    const parent_code_hash = try db.set_code(parent_bytecode[0..idx]);
-    try db.set_account(parent_addr, .{
+    // Parent: CALL(gas 4096, child, value 0, in 0/0, out 0/0); LOG0(0, 32); STOP. The child
+    // needs 3 + 3 + 375 + 8 * 16 + 3 = 512 gas for its log.
+    const parent_bytecode = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73 } ++ child_addr ++
+        [_]u8{ 0x61, 0x10, 0x00, 0xF1, 0x60, 0x20, 0x60, 0x00, 0xA0, 0x00 };
+    const parent_address: primitives.Address = .{ .bytes = @as([20]u8, @splat(0x04)) };
+    const parent_code_hash = try db.set_code(&parent_bytecode);
+    try db.set_account(parent_address.bytes, .{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = parent_code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
-
-    // Child contract that also emits log
-    const child_bytecode = [_]u8{ 0x60, 0x10, 0x60, 0x00, 0xA0, 0x00 }; // PUSH1 0x10 PUSH1 0x00 LOG0 STOP
+    // Child: PUSH1 0x10, PUSH1 0, LOG0, STOP.
+    const child_bytecode = [_]u8{ 0x60, 0x10, 0x60, 0x00, 0xA0, 0x00 };
     const child_code_hash = try db.set_code(&child_bytecode);
     try db.set_account(child_addr, .{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = child_code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
+    const params = Evm(.{}).CallParams{ .call = .{
+        .caller = origin,
+        .to = parent_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 1000000,
+    } };
 
-    // Track arena capacity before call
     const initial_capacity = evm.call_arena.queryCapacity();
-
-    // Execute parent contract
-    const result = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = parent_address,
-            .value = 0,
-            .input = &[_]u8{},
-            .gas = 1000000,
-        },
-    });
-    defer if (result.success and result.output.len > 0) std.testing.allocator.free(result.output);
-
+    var result = evm.call(params);
+    defer result.deinit(std.testing.allocator);
     try std.testing.expect(result.success);
-    try std.testing.expectEqual(@as(usize, 2), result.logs.len); // Parent and child logs
-
-    // Arena should have grown to accommodate logs
+    // Logs are in execution order: the child's first, then the parent's.
+    try std.testing.expectEqual(@as(usize, 2), result.logs.len);
+    try std.testing.expectEqual(primitives.Address{ .bytes = child_addr }, result.logs[0].address);
+    try std.testing.expectEqual(@as(usize, 16), result.logs[0].data.len);
+    try std.testing.expectEqual(parent_address, result.logs[1].address);
+    try std.testing.expectEqual(@as(usize, 32), result.logs[1].data.len);
     const final_capacity = evm.call_arena.queryCapacity();
     try std.testing.expect(final_capacity >= initial_capacity);
 
-    // Second call should reuse arena capacity
-    const result2 = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = parent_address,
-            .value = 0,
-            .input = &[_]u8{},
-            .gas = 1000000,
-        },
-    });
-    defer if (result2.output.len > 0) std.testing.allocator.free(result2.output);
-
+    // The second transaction fits in the capacity the first one left.
+    var result2 = evm.call(params);
+    defer result2.deinit(std.testing.allocator);
     try std.testing.expect(result2.success);
     try std.testing.expectEqual(@as(usize, 2), result2.logs.len);
-
-    // Arena capacity should be retained
-    const final_capacity2 = evm.call_arena.queryCapacity();
-    try std.testing.expectEqual(final_capacity, final_capacity2);
+    try std.testing.expectEqual(final_capacity, evm.call_arena.queryCapacity());
 }
 
 test "Call context tracking - get_caller and get_call_value" {
@@ -8113,545 +6384,235 @@ test "Call context tracking - get_caller and get_call_value" {
 
 test "CREATE stores deployed code bytes" {
     const allocator = std.testing.allocator;
-
     var db = Database.init(allocator);
     defer db.deinit();
-
-    // Database is now used directly
-
-    // Create EVM instance
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const tx_context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(allocator, &db, block_info, tx_context, 20_000_000_000, primitives.ZERO_ADDRESS);
+    const sender = regression_sender;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 20_000_000_000, sender);
     defer evm.deinit();
-
-    // Give creator account some balance
-    const creator_address: primitives.Address = .{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) };
-    try db.set_account(creator_address.bytes, Account{
-        .balance = 1_000_000,
+    try db.set_account(sender.bytes, Account{
+        .balance = 1_000_000_000_000_000_000,
         .nonce = 0,
         .code_hash = @as([32]u8, @splat(0)),
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Contract that uses CREATE to deploy a simple contract
-    // The deployed contract just returns 42
-    const deployed_runtime = [_]u8{
-        0x60, 0x2A, // PUSH1 42
-        0x60, 0x00, // PUSH1 0
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 32
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
-    };
-
-    // Init code that deploys the runtime code
-    var init_code = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer init_code.deinit();
-
-    // Store runtime code length
-    try init_code.append(0x60); // PUSH1
-    try init_code.append(@intCast(deployed_runtime.len));
-    try init_code.append(0x60); // PUSH1 0
-    try init_code.append(0x00);
-    try init_code.append(0x52); // MSTORE at 0
-
-    // Store actual runtime code bytes
-    for (deployed_runtime, 0..) |byte, i| {
-        try init_code.append(0x60); // PUSH1
-        try init_code.append(byte);
-        try init_code.append(0x60); // PUSH1
-        try init_code.append(@intCast(i + 32)); // offset after length
-        try init_code.append(0x53); // MSTORE8
-    }
-
-    // Return the runtime code
-    try init_code.append(0x60); // PUSH1
-    try init_code.append(@intCast(deployed_runtime.len + 32)); // size
-    try init_code.append(0x60); // PUSH1
-    try init_code.append(0x00); // offset
-    try init_code.append(0xF3); // RETURN
-
-    // Contract that calls CREATE with the init code
-    var creator_bytecode = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer creator_bytecode.deinit();
-
-    // Push init code to memory
-    for (init_code.items, 0..) |byte, i| {
-        try creator_bytecode.append(0x60); // PUSH1
-        try creator_bytecode.append(byte);
-        try creator_bytecode.append(0x60); // PUSH1
-        try creator_bytecode.append(@intCast(i));
-        try creator_bytecode.append(0x53); // MSTORE8
-    }
-
-    // CREATE: value=0, offset=0, size=init_code.len
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(@intCast(init_code.items.len)); // size
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x00); // offset
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x00); // value
-    try creator_bytecode.append(0xF0); // CREATE
-
-    // Return the created address
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x00); // offset
-    try creator_bytecode.append(0x52); // MSTORE
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x20); // size
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x00); // offset
-    try creator_bytecode.append(0xF3); // RETURN
-
-    // Deploy creator contract
-    const creator_code_hash = try db.set_code(creator_bytecode.items);
+    // Runtime returns 42. Its init code CODECOPYs and returns the 10 bytes after its own 12.
+    const deployed_runtime = [_]u8{ 0x60, 0x2A, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    const init_code = [_]u8{
+        0x60, 0x0a, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x0a, 0x60, 0x00, 0xF3,
+    } ++ deployed_runtime;
+    // Creator: CODECOPY(0, 22, 22) the init code; CREATE(0, 0, 22); MSTORE(0, address);
+    // RETURN(0, 32).
+    const creator_bytecode = [_]u8{
+        0x60, 0x16, 0x60, 0x16, 0x60, 0x00, 0x39, 0x60, 0x16, 0x60, 0x00, 0x60, 0x00, 0xF0,
+        0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+    } ++ init_code;
+    const creator_address: primitives.Address = .{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) };
+    const creator_code_hash = try db.set_code(&creator_bytecode);
     try db.set_account(creator_address.bytes, Account{
         .balance = 1_000_000,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = creator_code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Execute CREATE
-    const result = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = creator_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 500000,
-        },
-    });
-
+    var result = evm.call(.{ .call = .{
+        .caller = sender,
+        .to = creator_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 500000,
+    } });
+    defer result.deinit(allocator);
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 32), result.output.len);
 
-    // Extract created contract address from output
-    var created_address: primitives.Address = undefined;
-    @memcpy(&created_address.bytes, result.output[0..20]);
+    // The address of the creator's nonce 1.
+    const created_address = try primitives.Address.fromHex("0xaf3f93eb45f1088ce7068119e285b1a56ee660a4");
+    try std.testing.expectEqualSlices(u8, &@as([12]u8, @splat(0)), result.output[0..12]);
+    try std.testing.expectEqualSlices(u8, &created_address.bytes, result.output[12..32]);
+    try std.testing.expectEqualSlices(u8, &deployed_runtime, try db.get_code_by_address(created_address.bytes));
 
-    // Verify the deployed contract exists and has the correct code
-    const deployed_code = try db.get_code_by_address(created_address.bytes);
-    try std.testing.expectEqualSlices(u8, &deployed_runtime, deployed_code);
-
-    // Call the deployed contract to verify it works
-    const call_result = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = created_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    });
-
+    var call_result = evm.call(.{ .call = .{
+        .caller = sender,
+        .to = created_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer call_result.deinit(allocator);
     try std.testing.expect(call_result.success);
     try std.testing.expectEqual(@as(usize, 32), call_result.output.len);
-
-    // Verify it returns 42
-    var returned_value: u256 = 0;
-    for (call_result.output) |b| {
-        returned_value = (returned_value << 8) | @as(u256, b);
-    }
-    try std.testing.expectEqual(@as(u256, 42), returned_value);
+    try std.testing.expectEqual(@as(u256, 42), std.mem.readInt(u256, call_result.output[0..32], .big));
 }
 
 test "CREATE2 stores deployed code bytes" {
     const allocator = std.testing.allocator;
-
     var db = Database.init(allocator);
     defer db.deinit();
-
-    // Database is now used directly
-
-    // Create EVM instance
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const tx_context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(allocator, &db, block_info, tx_context, 20_000_000_000, primitives.ZERO_ADDRESS);
+    const sender = regression_sender;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 20_000_000_000, sender);
     defer evm.deinit();
-
-    // Give creator account some balance
-    const creator_address: primitives.Address = .{ .bytes = [_]u8{0x22} ++ @as([19]u8, @splat(0)) };
-    try db.set_account(creator_address.bytes, Account{
-        .balance = 1_000_000,
+    try db.set_account(sender.bytes, Account{
+        .balance = 1_000_000_000_000_000_000,
         .nonce = 0,
         .code_hash = @as([32]u8, @splat(0)),
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Contract that uses CREATE2 to deploy a simple contract
-    // The deployed contract just returns 99
-    const deployed_runtime = [_]u8{
-        0x60, 0x63, // PUSH1 99
-        0x60, 0x00, // PUSH1 0
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 32
-        0x60, 0x00, // PUSH1 0
-        0xF3, // RETURN
-    };
-
-    // Init code that deploys the runtime code
-    var init_code = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer init_code.deinit();
-
-    // Store runtime code length
-    try init_code.append(0x60); // PUSH1
-    try init_code.append(@intCast(deployed_runtime.len));
-    try init_code.append(0x60); // PUSH1 0
-    try init_code.append(0x00);
-    try init_code.append(0x52); // MSTORE at 0
-
-    // Store actual runtime code bytes
-    for (deployed_runtime, 0..) |byte, i| {
-        try init_code.append(0x60); // PUSH1
-        try init_code.append(byte);
-        try init_code.append(0x60); // PUSH1
-        try init_code.append(@intCast(i + 32)); // offset after length
-        try init_code.append(0x53); // MSTORE8
-    }
-
-    // Return the runtime code
-    try init_code.append(0x60); // PUSH1
-    try init_code.append(@intCast(deployed_runtime.len + 32)); // size
-    try init_code.append(0x60); // PUSH1
-    try init_code.append(0x00); // offset
-    try init_code.append(0xF3); // RETURN
-
-    // Contract that calls CREATE2 with the init code
-    var creator_bytecode = std.array_list.AlignedManaged(u8, null).init(allocator);
-    defer creator_bytecode.deinit();
-
-    // Push init code to memory
-    for (init_code.items, 0..) |byte, i| {
-        try creator_bytecode.append(0x60); // PUSH1
-        try creator_bytecode.append(byte);
-        try creator_bytecode.append(0x60); // PUSH1
-        try creator_bytecode.append(@intCast(i));
-        try creator_bytecode.append(0x53); // MSTORE8
-    }
-
-    // CREATE2: salt, size, offset, value
-    // Use salt = 0x42
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x42); // salt
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(@intCast(init_code.items.len)); // size
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x00); // offset
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x00); // value
-    try creator_bytecode.append(0xF5); // CREATE2
-
-    // Return the created address
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x00); // offset
-    try creator_bytecode.append(0x52); // MSTORE
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x20); // size
-    try creator_bytecode.append(0x60); // PUSH1
-    try creator_bytecode.append(0x00); // offset
-    try creator_bytecode.append(0xF3); // RETURN
-
-    // Deploy creator contract
-    const creator_code_hash = try db.set_code(creator_bytecode.items);
+    // Runtime returns 99. Its init code CODECOPYs and returns the 10 bytes after its own 12.
+    const deployed_runtime = [_]u8{ 0x60, 0x63, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    const init_code = [_]u8{
+        0x60, 0x0a, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x0a, 0x60, 0x00, 0xF3,
+    } ++ deployed_runtime;
+    // Creator: CODECOPY(0, 24, 22) the init code; CREATE2(value 0, offset 0, size 22,
+    // salt 0x42); MSTORE(0, address); RETURN(0, 32).
+    const creator_bytecode = [_]u8{
+        0x60, 0x16, 0x60, 0x18, 0x60, 0x00, 0x39, 0x60, 0x42, 0x60, 0x16, 0x60, 0x00, 0x60, 0x00, 0xF5,
+        0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3,
+    } ++ init_code;
+    const creator_address: primitives.Address = .{ .bytes = [_]u8{0x22} ++ @as([19]u8, @splat(0)) };
+    const creator_code_hash = try db.set_code(&creator_bytecode);
     try db.set_account(creator_address.bytes, Account{
         .balance = 1_000_000,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = creator_code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Execute CREATE2
-    const result = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = creator_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 500000,
-        },
-    });
-
+    var result = evm.call(.{ .call = .{
+        .caller = sender,
+        .to = creator_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 500000,
+    } });
+    defer result.deinit(allocator);
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 32), result.output.len);
 
-    // Extract created contract address from output
-    var created_address: primitives.Address = undefined;
-    @memcpy(&created_address.bytes, result.output[0..20]);
+    // EIP-1014 address of (creator, salt 0x42, keccak256(init code)).
+    const created_address = try primitives.Address.fromHex("0xf91f396acc472d9a0eea953b93a094bd4c75e167");
+    try std.testing.expectEqualSlices(u8, &@as([12]u8, @splat(0)), result.output[0..12]);
+    try std.testing.expectEqualSlices(u8, &created_address.bytes, result.output[12..32]);
+    try std.testing.expectEqualSlices(u8, &deployed_runtime, try db.get_code_by_address(created_address.bytes));
 
-    // Verify the deployed contract exists and has the correct code
-    const deployed_code = try db.get_code_by_address(created_address.bytes);
-    try std.testing.expectEqualSlices(u8, &deployed_runtime, deployed_code);
-
-    // Call the deployed contract to verify it works
-    const call_result = evm.call(.{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = created_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    });
-
+    var call_result = evm.call(.{ .call = .{
+        .caller = sender,
+        .to = created_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer call_result.deinit(allocator);
     try std.testing.expect(call_result.success);
     try std.testing.expectEqual(@as(usize, 32), call_result.output.len);
-
-    // Verify it returns 99
-    var returned_value: u256 = 0;
-    for (call_result.output) |b| {
-        returned_value = (returned_value << 8) | @as(u256, b);
-    }
-    try std.testing.expectEqual(@as(u256, 99), returned_value);
+    try std.testing.expectEqual(@as(u256, 99), std.mem.readInt(u256, call_result.output[0..32], .big));
 }
 
-test "EVM bytecode iterator execution - simple STOP" {
-    // Create test database
-    var db = Database.init(std.testing.allocator);
+test "EVM dispatch execution - simple STOP" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test bytecode iterator execution with simple STOP
-    const stop_bytecode = [_]u8{0x00}; // STOP opcode
-
-    // Add contract with STOP bytecode
     const contract_address: primitives.Address = .{ .bytes = [_]u8{0x42} ++ @as([19]u8, @splat(0)) };
-    const code_hash = try db.set_code(&stop_bytecode);
+    const code_hash = try db.set_code(&[_]u8{0x00});
     try db.set_account(contract_address.bytes, Account{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Call the contract using bytecode iterator execution
-    const result = evm.call(Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    });
-
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = contract_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
     try std.testing.expect(result.success);
-    try std.testing.expect(result.gas_left > 0);
+    try std.testing.expectEqual(@as(u64, 100000 - 21000), result.gas_left);
     try std.testing.expectEqual(@as(usize, 0), result.output.len);
 }
 
-test "EVM bytecode iterator execution - PUSH and RETURN" {
-    // Create test database
-    var db = Database.init(std.testing.allocator);
+test "EVM dispatch execution - PUSH and RETURN" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test bytecode that pushes a value and returns it
-    // PUSH1 0x42, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
-    const return_bytecode = [_]u8{
-        0x60, 0x42, // PUSH1 0x42
-        0x60, 0x00, // PUSH1 0x00
-        0x52, // MSTORE
-        0x60, 0x20, // PUSH1 0x20
-        0x60, 0x00, // PUSH1 0x00
-        0xF3, // RETURN
-    };
-
-    // Add contract
+    // PUSH1 0x42, PUSH1 0, MSTORE, PUSH1 0x20, PUSH1 0, RETURN: 18 gas.
+    const return_bytecode = [_]u8{ 0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
     const contract_address: primitives.Address = .{ .bytes = [_]u8{0x43} ++ @as([19]u8, @splat(0)) };
     const code_hash = try db.set_code(&return_bytecode);
     try db.set_account(contract_address.bytes, Account{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Call the contract
-    const result = evm.call(Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    });
-
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = contract_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
     try std.testing.expect(result.success);
+    try std.testing.expectEqual(@as(u64, 100000 - 21000 - 18), result.gas_left);
     try std.testing.expectEqual(@as(usize, 32), result.output.len);
-
-    // Verify returned value is 0x42
-    var returned_value: u256 = 0;
-    for (result.output) |b| {
-        returned_value = (returned_value << 8) | @as(u256, b);
-    }
-    try std.testing.expectEqual(@as(u256, 0x42), returned_value);
+    try std.testing.expectEqual(@as(u256, 0x42), std.mem.readInt(u256, result.output[0..32], .big));
 }
 
-test "EVM bytecode iterator execution - handles jumps" {
-    // Create test database
-    var db = Database.init(std.testing.allocator);
+test "EVM dispatch execution - handles jumps" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-    // Database is now used directly
-
-    const block_info = BlockInfo{
-        .number = 1,
-        .timestamp = 1000,
-        .difficulty = 100,
-        .gas_limit = 30000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 1000000000,
-        .prev_randao = @as([32]u8, @splat(0)),
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1000000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
+    const origin = primitives.ZERO_ADDRESS;
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, origin);
     defer evm.deinit();
 
-    // Test bytecode with JUMP
-    // PUSH1 0x04, JUMP, 0x00 (invalid), JUMPDEST, STOP
-    const jump_bytecode = [_]u8{
-        0x60, 0x04, // PUSH1 0x04 (jump destination)
-        0x56, // JUMP
-        0x00, // Should be skipped
-        0x5B, // JUMPDEST at PC=4
-        0x00, // STOP
-    };
-
-    // Add contract
+    // PUSH1 4, JUMP, INVALID, JUMPDEST, STOP: the jump skips the INVALID at pc 3.
+    // 3 + 8 + 1 = 12 gas.
+    const jump_bytecode = [_]u8{ 0x60, 0x04, 0x56, 0xFE, 0x5B, 0x00 };
     const contract_address: primitives.Address = .{ .bytes = [_]u8{0x44} ++ @as([19]u8, @splat(0)) };
     const code_hash = try db.set_code(&jump_bytecode);
     try db.set_account(contract_address.bytes, Account{
         .balance = 0,
-        .nonce = 0,
+        .nonce = 1,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Call the contract
-    const result = evm.call(Evm(.{}).CallParams{
-        .call = .{
-            .caller = primitives.ZERO_ADDRESS,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 100000,
-        },
-    });
-
-    // Jump bytecode should execute successfully
+    var result = evm.call(.{ .call = .{
+        .caller = origin,
+        .to = contract_address,
+        .value = 0,
+        .input = &.{},
+        .gas = 100000,
+    } });
+    defer result.deinit(allocator);
     try std.testing.expect(result.success);
+    try std.testing.expectEqual(@as(u64, 100000 - 21000 - 12), result.gas_left);
     try std.testing.expectEqual(@as(usize, 0), result.output.len);
 }
 
-test "Minimal ERC20 deployment reproduction - benchmark runner issue" {
-    // This test reproduces the stack underflow issue from the benchmark runner
-    var db = Database.init(std.testing.allocator);
+test "ERC20 deployment - a CREATE transaction stores the runtime code, name and symbol" {
+    const allocator = std.testing.allocator;
+    var db = Database.init(allocator);
     defer db.deinit();
-
-    const block_info = BlockInfo{
-        .chain_id = 1,
-        .number = 20_000_000,
-        .timestamp = 1_800_000_000,
-        .difficulty = 0,
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 7,
-        .prev_randao = @as([32]u8, @splat(0)),
-        .blob_base_fee = 1000000000,
-        .blob_versioned_hashes = &.{},
-    };
-
-    const context = TransactionContext{
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-
-    var evm = try Evm(.{}).init(std.testing.allocator, &db, block_info, context, 0, primitives.ZERO_ADDRESS);
-    defer evm.deinit();
-
-    // Set up caller with large balance (same as benchmark runner)
     const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
+    var evm = try Evm(.{}).init(allocator, &db, regression_block_info, regression_context, 0, caller_address);
+    defer evm.deinit();
     try db.set_account(caller_address.bytes, Account{
         .balance = std.math.maxInt(u256),
         .nonce = 0,
@@ -8659,61 +6620,31 @@ test "Minimal ERC20 deployment reproduction - benchmark runner issue" {
         .storage_root = @as([32]u8, @splat(0)),
     });
 
-    // Read the actual ERC20 bytecode from file
-    const bytecode_hex = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/evm/fixtures/erc20-transfer/bytecode.txt", std.testing.allocator, .limited(16 * 1024 * 1024));
-    defer std.testing.allocator.free(bytecode_hex);
+    const hex = comptime std.mem.trim(u8, @embedFile("solidity/erc20_bytecode.txt"), &std.ascii.whitespace);
+    var init_code: [hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&init_code, hex);
 
-    // Hex decode helper
-    const hex_decode = struct {
-        fn decode(allocator: std.mem.Allocator, hex_str: []const u8) ![]u8 {
-            const clean_hex = if (std.mem.startsWith(u8, hex_str, "0x")) hex_str[2..] else hex_str;
-            const trimmed = std.mem.trim(u8, clean_hex, &std.ascii.whitespace);
-            if (trimmed.len == 0) return allocator.alloc(u8, 0);
+    var result = evm.call(.{ .create = .{
+        .caller = caller_address,
+        .value = 0,
+        .init_code = &init_code,
+        .gas = 10_000_000,
+    } });
+    defer result.deinit(allocator);
+    try std.testing.expect(result.success);
 
-            const result = try allocator.alloc(u8, trimmed.len / 2);
-            var i: usize = 0;
-            while (i < trimmed.len) : (i += 2) {
-                const byte_str = trimmed[i .. i + 2];
-                result[i / 2] = std.fmt.parseInt(u8, byte_str, 16) catch return error.InvalidHexCharacter;
-            }
-            return result;
-        }
-    }.decode;
-
-    const trimmed_hex = std.mem.trim(u8, bytecode_hex, " \t\n\r");
-    const init_code = try hex_decode(std.testing.allocator, trimmed_hex);
-    defer std.testing.allocator.free(init_code);
-
-    log.debug("\n=== Testing ERC20 deployment ===\n", .{});
-    log.debug("Init code length: {}\n", .{init_code.len});
-    log.debug("First 10 bytes: {x}\n", .{init_code[0..10]});
-
-    // Create the contract using CREATE (same as benchmark runner)
-    const create_params = @TypeOf(evm).CallParams{
-        .create = .{
-            .caller = caller_address,
-            .value = 0,
-            .init_code = init_code,
-            .gas = 10_000_000,
-        },
-    };
-
-    // This should reproduce the stack underflow issue
-    const result = evm.call(create_params);
-
-    // Log the result for debugging
-    if (result.success) {
-        log.debug("✅ Contract deployment succeeded!\n", .{});
-        log.debug("Gas left: {}\n", .{result.gas_left});
-        log.debug("Output length: {}\n", .{result.output.len});
-    } else {
-        log.debug("❌ Contract deployment failed\n", .{});
-        log.debug("Gas left: {}\n", .{result.gas_left});
-    }
-
-    // For now, we expect this to fail (reproducing the issue)
-    // Once fixed, change this to: try std.testing.expect(result.success);
-    try std.testing.expect(!result.success);
+    const created = result.created_address orelse return error.TestExpectedAddress;
+    try std.testing.expectEqual(try primitives.Address.fromHex("0x5dddfce53ee040d9eb21afbc0ae1bb4dbb0ba643"), created);
+    // The constructor ends with CODECOPY(0, 0x1d2, 0x90d) and RETURN(0, 0x90d): the runtime
+    // is the tail of the init code.
+    try std.testing.expectEqual(@as(usize, 0x1d2 + 0x90d), init_code.len);
+    try std.testing.expectEqualSlices(u8, init_code[0x1d2..], try db.get_code_by_address(created.bytes));
+    // Solidity stores a short string left-aligned with twice its length in the low byte:
+    // name "ERC20Mint" in slot 3, symbol "E20M" in slot 4.
+    const name_word = "ERC20Mint".* ++ @as([22]u8, @splat(0)) ++ [_]u8{18};
+    const symbol_word = "E20M".* ++ @as([27]u8, @splat(0)) ++ [_]u8{8};
+    try std.testing.expectEqual(std.mem.readInt(u256, &name_word, .big), try db.get_storage(created.bytes, 3));
+    try std.testing.expectEqual(std.mem.readInt(u256, &symbol_word, .big), try db.get_storage(created.bytes, 4));
 }
 
 test "SSTORE gas - cold 0->1 via PUSH1 PUSH0 SSTORE costs exactly 22105" {

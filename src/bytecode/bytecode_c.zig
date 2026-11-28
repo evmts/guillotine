@@ -630,7 +630,7 @@ test "Bytecode C API analysis" {
     try std.testing.expectEqual(@as(u64, 8), analysis.advanced_fusions[0].info.folded_value_low);
 }
 
-test "W3-12: Bytecode C API getters treat a NULL handle or buffer as an error value" {
+test "Bytecode C API getters treat a NULL handle or buffer as an error value" {
     try std.testing.expect(evm_bytecode_create(null, 4) == null);
     evm_bytecode_destroy(null);
 
@@ -652,7 +652,7 @@ test "W3-12: Bytecode C API getters treat a NULL handle or buffer as an error va
     for (buffer) |byte| try std.testing.expectEqual(@as(u8, 0xAA), byte);
 }
 
-test "W3-12: evm_bytecode_find_jump_dests reports NULL pointers and zeroes the count" {
+test "evm_bytecode_find_jump_dests reports NULL pointers and zeroes the count" {
     // JUMPDEST STOP JUMPDEST
     const code = [_]u8{ 0x5b, 0x00, 0x5b };
     const handle = evm_bytecode_create(&code, code.len).?;
@@ -681,7 +681,7 @@ test "W3-12: evm_bytecode_find_jump_dests reports NULL pointers and zeroes the c
     try std.testing.expectEqual(@as(u32, 2), found);
 }
 
-test "W3-12: evm_bytecode_analyze and evm_bytecode_free_analysis accept NULL without touching memory" {
+test "evm_bytecode_analyze and evm_bytecode_free_analysis accept NULL without touching memory" {
     const code = [_]u8{ 0x60, 0x05, 0x60, 0x03, 0x01 };
     const handle = evm_bytecode_create(&code, code.len).?;
     defer evm_bytecode_destroy(handle);
@@ -702,7 +702,7 @@ test "W3-12: evm_bytecode_analyze and evm_bytecode_free_analysis accept NULL wit
     evm_bytecode_free_analysis(null);
 }
 
-test "W3-12: evm_bytecode_pretty_print rejects NULL data and a NULL buffer with a length" {
+test "evm_bytecode_pretty_print rejects NULL data and a NULL buffer with a length" {
     const code = [_]u8{ 0x60, 0x01, 0x00 };
     var buffer: [256]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), evm_bytecode_pretty_print(null, code.len, &buffer, buffer.len));
@@ -714,7 +714,8 @@ test "W3-12: evm_bytecode_pretty_print rejects NULL data and a NULL buffer with 
 test "Pretty print basic bytecode" {
     // PUSH1 0x2A PUSH1 0x0A ADD STOP
     const code = [_]u8{ 0x60, 0x2A, 0x60, 0x0A, 0x01, 0x00 };
-    var buffer: [1024]u8 = undefined;
+    // The listing carries ANSI colors and a summary: a few kilobytes for six bytes.
+    var buffer: [16384]u8 = undefined;
 
     const written = evm_bytecode_pretty_print(&code, code.len, &buffer, buffer.len);
 
@@ -843,13 +844,16 @@ test "Pretty print memory leak detection" {
 }
 
 test "Pretty print with truncated PUSH data" {
-    // PUSH2 but only 1 byte of data follows (malformed)
+    // PUSH2 with one of its two immediate bytes. That is valid code: the missing
+    // byte reads as zero (Yellow Paper, PUSH), so the listing is produced.
     const code = [_]u8{ 0x61, 0x2A };
-    var buffer: [256]u8 = undefined;
+    var buffer: [16384]u8 = undefined;
 
-    // Should return 0 on init error (truncated PUSH)
     const written = evm_bytecode_pretty_print(&code, code.len, &buffer, buffer.len);
-    try std.testing.expectEqual(@as(usize, 0), written);
+    try std.testing.expect(written > 0);
+    try std.testing.expect(written < buffer.len);
+    try std.testing.expectEqual(@as(u8, 0), buffer[written - 1]);
+    try std.testing.expect(std.mem.indexOf(u8, buffer[0 .. written - 1], "PUSH2") != null);
 }
 
 test "Pretty print with all PUSH variants" {

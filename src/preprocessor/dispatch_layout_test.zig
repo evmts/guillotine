@@ -22,7 +22,7 @@ const TestBytecode = bytecode_mod.Bytecode(.{
 });
 
 test "PUSH9-PUSH32 store their value as inline 64-bit limbs" {
-    if (!Dispatch.item_tagged) return error.SkipZigTest;
+    if (!Dispatch.item_tagged) return;
     const allocator = testing.allocator;
 
     // PUSH9, PUSH16, PUSH20, PUSH24, PUSH25, PUSH32, each with distinct bytes, then STOP.
@@ -66,9 +66,6 @@ test "PUSH9-PUSH32 store their value as inline 64-bit limbs" {
         }
         try testing.expectEqual(value, rebuilt);
     }
-
-    // No PUSH value went through the arena.
-    try testing.expectEqual(@as(usize, 0), schedule.push_values_arena.queryCapacity());
 }
 
 test "push limb counts match the item counts handlers advance by" {
@@ -89,8 +86,8 @@ test "push limb counts match the item counts handlers advance by" {
     try testing.expectEqual(@as(usize, 5), comptime dispatch_opcode_data.itemCount(.PUSH32));
 }
 
-test "PUSH+ADD+DUP1 selects the inline or the pointer handler by operand width" {
-    if (!Dispatch.item_tagged) return error.SkipZigTest;
+test "PUSH+ADD+DUP1 selects the inline or the two-limb handler by operand width" {
+    if (!Dispatch.item_tagged) return;
     const allocator = testing.allocator;
 
     // PUSH1 7, PUSH1 1, ADD, DUP1 | PUSH9 <9 bytes>, ADD, DUP1 | STOP
@@ -105,21 +102,23 @@ test "PUSH+ADD+DUP1 selects the inline or the pointer handler by operand width" 
     try testing.expect(schedule.validate());
 
     const inline_handler = frame_handlers.getSyntheticHandler(TestFrame, .PUSH_ADD_DUP1_INLINE);
-    const pointer_handler = frame_handlers.getSyntheticHandler(TestFrame, .PUSH_ADD_DUP1_POINTER);
+    const wide_handler = frame_handlers.getSyntheticHandler(TestFrame, .PUSH_ADD_DUP1_LIMBS2);
 
-    // [0] first block, [1..2] PUSH1 7, [3..4] PUSH_ADD_DUP1_INLINE 1, [5..6] PUSH_ADD_DUP1_POINTER.
+    // [0] first block, [1..2] PUSH1 7, [3..4] PUSH_ADD_DUP1_INLINE 1, [5..7] PUSH_ADD_DUP1_LIMBS2.
     try testing.expect(schedule.items[1].opcode_handler == TestFrame.opcode_handlers[0x60]);
     try testing.expectEqual(@as(u64, 7), schedule.items[2].push_inline.value);
     try testing.expect(schedule.items[3].opcode_handler == inline_handler);
     try testing.expect(schedule.items[4] == .push_inline);
     try testing.expectEqual(@as(u64, 1), schedule.items[4].push_inline.value);
-    try testing.expect(schedule.items[5].opcode_handler == pointer_handler);
-    try testing.expect(schedule.items[6] == .push_pointer);
-    try testing.expectEqual(@as(u256, 0x010203040506070809), schedule.items[6].push_pointer.value_ptr.*);
+    try testing.expect(schedule.items[5].opcode_handler == wide_handler);
+    try testing.expect(schedule.items[6] == .push_inline);
+    try testing.expect(schedule.items[7] == .push_inline);
+    try testing.expectEqual(@as(u64, 0x0203040506070809), schedule.items[6].push_inline.value);
+    try testing.expectEqual(@as(u64, 0x01), schedule.items[7].push_inline.value);
 }
 
 test "consecutive PUSH and POP instructions are not fused" {
-    if (!Dispatch.item_tagged) return error.SkipZigTest;
+    if (!Dispatch.item_tagged) return;
     const allocator = testing.allocator;
 
     // PUSH1 1, PUSH1 2, PUSH1 3, POP, POP, POP, STOP
@@ -149,7 +148,7 @@ test "consecutive PUSH and POP instructions are not fused" {
 }
 
 test "a schedule without first-block metadata starts with a handler" {
-    if (!Dispatch.item_tagged) return error.SkipZigTest;
+    if (!Dispatch.item_tagged) return;
     const allocator = testing.allocator;
 
     // Empty code: the first block charges nothing and needs no stack.

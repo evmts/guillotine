@@ -725,3 +725,9 @@ test "fusion: No fusion when disabled" {
     
     log.info("Confirmed: no fusion when disabled", .{});
 }
+
+test {
+    _ = @import("fusion/superinstruction_detection_test.zig");
+    _ = @import("fusion/superinstruction_execution_test.zig");
+    _ = @import("fusion/superinstruction_bounds_test.zig");
+}

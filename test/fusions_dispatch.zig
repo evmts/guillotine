@@ -184,7 +184,12 @@ test "fusion dispatch: a static jump to a non-JUMPDEST targets the invalid-jump 
     try testing.expectEqual(frame_handlers.getSyntheticHandler(TestFrame, .JUMP_TO_STATIC_LOCATION), items[1].opcode_handler);
     try testing.expectEqual(frame_handlers.getSyntheticHandler(TestFrame, .INVALID_JUMP_TARGET), items[6].opcode_handler);
     try testing.expectEqual(@intFromPtr(&items[6]), @intFromPtr(items[2].jump_static.dispatch));
-    try testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(items[3].jump_dest)));
+    // The empty block: no gas, no stack requirement, every entry height accepted.
+    const empty: TestDispatch.JumpDestMetadata = .{};
+    try testing.expectEqual(@as(u64, @bitCast(empty)), @as(u64, @bitCast(items[3].jump_dest)));
+    try testing.expectEqual(@as(u32, 0), items[3].jump_dest.gas);
+    try testing.expectEqual(@as(u16, 0), items[3].jump_dest.min_stack);
+    try testing.expectEqual(@as(u16, TestFrame.Stack.stack_capacity + 1), items[3].jump_dest.entry_span);
     try testing.expectEqual(@as(usize, 0), schedule.jump_table.count());
     try testing.expectEqual(@as(usize, 0), schedule.jump_table.byteSize());
 }
@@ -231,7 +236,8 @@ test "fusion dispatch: the schedule keeps one compact jump table and BLOCK_BEGIN
             },
             else => try testing.expect(schedule.jump_table.findJumpTarget(pc) == null),
         }
-        const enters_own_successor = op_data == .push_jumpi_fusion or op_data == .iszero_jumpi;
+        const enters_own_successor = op_data == .push_jumpi_fusion or op_data == .iszero_jumpi or
+            op_data == .compare_jumpi;
         if (!enters_own_successor and try TestDispatch.blockBeginFollows(iter.bytecode, pc, iter.pc)) {
             expected_block_begins += 1;
         }

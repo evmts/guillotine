@@ -34,19 +34,19 @@ The preprocessor module transforms raw EVM bytecode into highly optimized dispat
 
 ### Instruction Fusion (15+ Synthetic Opcodes)
 
-- **Arithmetic fusion** - PUSH+ADD/MUL/SUB/DIV with inline/pointer value storage
-- **Bitwise fusion** - PUSH+AND/OR/XOR optimizations for common patterns
-- **Memory fusion** - PUSH+MLOAD/MSTORE/MSTORE8 with static offset optimization
+- **Arithmetic fusion** - PUSH+ADD/MUL/SUB/DIV with the operand stored as 1 to 4 inline 64-bit limbs (`*_INLINE`, `*_LIMBS2..4`)
+- **Bitwise fusion** - PUSH+AND/OR/XOR with the same operand storage, `AND_MASK160` for `PUSH (2^160 - 1); AND`, `PUSH_SHL_INLINE`/`PUSH_SHR_INLINE` for `PUSH0|PUSH1 shift; SHL|SHR`
+- **Memory fusion** - PUSH+MLOAD/MSTORE/MSTORE8 with a 64-bit inline offset; a wider offset becomes `PUSH_MEMORY_OUT_OF_BOUNDS`, which halts with OutOfBounds
+- **PUSH0** - Fuses like PUSH1-PUSH32 on forks that define it; never a fusion candidate on earlier forks
 - **Static jump resolution** - Direct dispatch pointer jumps bypassing binary search
 - **Multi-operation fusion** - Advanced patterns: MULTI_PUSH, DUP3_ADD_MSTORE, FUNCTION_DISPATCH
-- **Control flow optimization** - ISZERO_JUMPI, CALLVALUE_CHECK, PUSH0_REVERT patterns
+- **Control flow optimization** - ISZERO_JUMPI, EQ_JUMPI, LT_JUMPI, GT_JUMPI, CALLVALUE_CHECK, PUSH0_REVERT patterns
 
 ### Dispatch Optimization
 
 - **O(1) dispatch** - Prebuilt schedule eliminates bytecode parsing during execution
 - **Cache-friendly layout** - 64-bit aligned dispatch items for optimal memory access
-- **Value deduplication** - Hash-based u256 storage with pointer metadata for large values
-- **Inline optimization** - Small values (≤64-bit) stored directly in dispatch stream
+- **Inline values** - Every PUSH value and fused operand is stored in the dispatch stream as 1 to 4 64-bit limbs, least significant first; no item points at a value
 - **Forward reference resolution** - Single-pass static jump resolution without backpatching
 
 ### Jump Table Generation
@@ -95,13 +95,15 @@ const target = schedule.jump_table.findJumpTarget(pc); // null: not a JUMPDEST
 
 ### Static Jumps
 
-A static jump (`PUSH target; JUMP`, `PUSH target; JUMPI`, `ISZERO; PUSH target; JUMPI`)
+A static jump (`PUSH target; JUMP`, `PUSH target; JUMPI`, `ISZERO; PUSH target; JUMPI`,
+`EQ|LT|GT; PUSH target; JUMPI`)
 enters its successor block from its own handler. Its item carries the metadata it needs:
 
 ```
 JUMP_TO_STATIC_LOCATION:   [handler] [jump_static] [jump_dest: target block]
 JUMPI_TO_STATIC_LOCATION:  [handler] [jump_static] [jump_dest: target block] [jump_dest: fall-through block]
 ISZERO_JUMPI:              [handler] [jump_static] [jump_dest: target block] [jump_dest: fall-through block]
+EQ_JUMPI/LT_JUMPI/GT_JUMPI: [handler] [jump_static] [jump_dest: target block] [jump_dest: fall-through block]
 ```
 
 `jump_static` points at the first instruction after the target JUMPDEST, and the target
@@ -146,11 +148,6 @@ pub fn executeWithDispatch(
                 try frame.stack.push_unsafe(@intCast(metadata.value));
                 dispatch.cursor += 1;
             },
-            .push_pointer => |metadata| {
-                const value = dispatch_schedule.getU256Value(metadata.index);
-                try frame.stack.push_unsafe(value);
-                dispatch.cursor += 1;
-            },
             .jump_static => |metadata| {
                 // Direct jump to resolved dispatch location
                 dispatch.cursor = @ptrCast(metadata.dispatch);
@@ -163,49 +160,26 @@ pub fn executeWithDispatch(
 ### Instruction Fusion
 
 ```zig
-// Example of PUSH + ADD fusion with value deduplication using U256Storage
-const OpcodeSynthetic = @import("../opcodes/opcode_synthetic.zig").OpcodeSynthetic;
-
+// A fused PUSH + op: the handler, then the operand as 1 to 4 inline 64-bit limbs,
+// least significant first. The limb count comes from the value, not the PUSH width,
+// and selects the handler: PUSH_<op>_INLINE for one limb, PUSH_<op>_LIMBS2..4 for more.
 fn handleFusionOperation(
-    self: *Self,
-    allocator: std.mem.Allocator,
-    value: u256,
-    next_opcode: u8,
+    schedule_items: anytype,
+    schedule_allocator: std.mem.Allocator,
+    value: FrameType.WordType,
+    fusion_type: ValueFusionType,
 ) !void {
-    // Determine synthetic opcode based on next instruction
-    const synthetic_opcode: OpcodeSynthetic = switch (next_opcode) {
-        0x01 => OpcodeSynthetic.PUSH_ADD_INLINE, // or PUSH_ADD_POINTER
-        0x02 => OpcodeSynthetic.PUSH_MUL_INLINE, // or PUSH_MUL_POINTER
-        0x03 => OpcodeSynthetic.PUSH_SUB_INLINE, // or PUSH_SUB_POINTER
-        0x04 => OpcodeSynthetic.PUSH_DIV_INLINE, // or PUSH_DIV_POINTER
-        0x16 => OpcodeSynthetic.PUSH_AND_INLINE, // or PUSH_AND_POINTER
-        0x17 => OpcodeSynthetic.PUSH_OR_INLINE,  // or PUSH_OR_POINTER
-        0x18 => OpcodeSynthetic.PUSH_XOR_INLINE, // or PUSH_XOR_POINTER
-        else => return, // No fusion available
-    };
-    
-    // Use U256Storage for value deduplication
-    if (value <= std.math.maxInt(u64)) {
-        // Small values: use inline variant
-        const handler = self.getSyntheticHandler(@intFromEnum(synthetic_opcode));
-        try self.schedule_items.append(.{ .opcode_handler = handler });
-        try self.schedule_items.append(.{ 
-            .push_inline = .{ .value = @intCast(value) }
-        });
-    } else {
-        // Large values: use pointer variant with deduplication
-        const pointer_opcode = @intFromEnum(synthetic_opcode) + 1; // _POINTER variant
-        const handler = self.getSyntheticHandler(pointer_opcode);
-        try self.schedule_items.append(.{ .opcode_handler = handler });
-        
-        // Deduplicate via U256Storage hash map
-        const value_index = try self.u256_storage.getOrPut(allocator, value);
-        try self.schedule_items.append(.{ 
-            .push_pointer = .{ .index = value_index }
-        });
-    }
+    const limbs = operandLimbCount(value);
+    try appendSynthetic(schedule_items, schedule_allocator, getSyntheticOpcode(fusion_type, limbs));
+    try appendLimbs(schedule_items, schedule_allocator, value, limbs);
 }
 ```
+
+`PUSH (2^160 - 1); AND` becomes `AND_MASK160`, one handler without metadata.
+`handleShiftFusion` emits `PUSH_SHL_INLINE` or `PUSH_SHR_INLINE` with the shift
+(0 to 255) as one inline item. `handleMemoryFusion` emits `PUSH_MLOAD_INLINE`,
+`PUSH_MSTORE_INLINE` or `PUSH_MSTORE8_INLINE` with a 64-bit offset, and the
+metadata-free `PUSH_MEMORY_OUT_OF_BOUNDS` for a wider offset.
 
 ### Gas Cost Optimization
 
@@ -256,7 +230,6 @@ pub fn Dispatch(comptime FrameType: type) type {
             opcode_handler: OpcodeHandler,
             jump_dest: JumpDestMetadata,
             push_inline: PushInlineMetadata,
-            push_pointer: PushPointerMetadata,
             pc: PcMetadata,
             jump_static: JumpStaticMetadata,
             first_block_gas: FirstBlockMetadata,
@@ -268,8 +241,7 @@ pub fn Dispatch(comptime FrameType: type) type {
 #### Metadata Types
 
 - `JumpDestMetadata` - Jump destination information and gas costs
-- `PushInlineMetadata` - Small values embedded directly in dispatch
-- `PushPointerMetadata` - Large values stored as heap pointers
+- `PushInlineMetadata` - One 64-bit limb of a PUSH value or fused operand, embedded directly in dispatch
 - `PcMetadata` - Program counter values for PC instruction
 - `JumpStaticMetadata` - Static jump destination pointers
 
@@ -291,6 +263,11 @@ pub fn Dispatch(comptime FrameType: type) type {
 - `push_and_fusion` - PUSH followed by AND
 - `push_or_fusion` - PUSH followed by OR
 - `push_xor_fusion` - PUSH followed by XOR
+- `push_shl_fusion` / `push_shr_fusion` - PUSH0 or PUSH1 followed by SHL / SHR
+- `push_mload_fusion` / `push_mstore_fusion` / `push_mstore8_fusion` - PUSH followed by MLOAD / MSTORE / MSTORE8
+- `iszero_jumpi` - ISZERO, PUSH, JUMPI
+- `compare_jumpi` - EQ, LT or GT, then PUSH, JUMPI
+- `push_add_dup1` - PUSH, ADD, DUP1
 - `push_jump_fusion` - PUSH followed by JUMP (static jumps)
 - `push_jumpi_fusion` - PUSH followed by JUMPI (conditional static jumps)
 
@@ -298,9 +275,8 @@ pub fn Dispatch(comptime FrameType: type) type {
 
 ### Memory Management
 
-- **Pointer ownership** - Push pointer metadata owns heap-allocated values
+- **Value ownership** - PUSH values and fused operands are inline schedule items; the schedule owns no separate value storage
 - **Cleanup responsibility** - Caller must free dispatch schedule memory
-- **Value lifetime** - Pointer values must outlive dispatch schedule usage
 - **Allocation tracking** - Optional memory allocation tracking for debugging
 
 ### Performance Optimization

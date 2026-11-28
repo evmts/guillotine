@@ -64,11 +64,11 @@ on all 116,384 cases, with zero mismatches and zero crashes, across word
 operations, gas and refunds, bytecode analysis, EVM execution, Base/OP Stack
 rules, and RLP.
 
-### SMT proofs: 32 / 32 & LLVM IR equivalence: 19 / 19
+### SMT proofs: 78 / 78 & LLVM IR equivalence: 19 / 19
 
 `zig build verify-smt` checks the SMT-LIB2 equivalence proofs under
 `verify/smt/proofs` (fast paths against reference definitions, for example
-`BYTE`, `CLZ`, `EXP` gas and dense jump-table bounds). All 32 theorems are
+`BYTE`, `CLZ`, `EXP` gas and dense jump-table bounds). All 78 theorems are
 proved. `zig build verify-ir` checks 19/19 compiled `ReleaseFast` LLVM SSA IR
 pairs for equivalence and poison/UB freedom. `zig build verify` runs LLVM IR,
 SMT, hand-authored Lean 4, and Zean direct Zig AIR suites together.

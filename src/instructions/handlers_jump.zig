@@ -110,9 +110,7 @@ pub fn Handlers(FrameType: type) type {
             };
 
             const size: u32 = @intCast(s.size(self));
-            const min_stack: u16 = if (meta.min_stack > 0) @intCast(meta.min_stack) else 0;
-            const max_stack: u16 = if (meta.max_stack > 0) @intCast(meta.max_stack) else 0;
-            switch (verified_ops.blockStackGuardFast(size, min_stack, max_stack, FrameType.Stack.stack_capacity)) {
+            switch (verified_ops.blockStackGuardSpan(size, meta.min_stack, meta.entry_span)) {
                 .ok => {},
                 .underflow => {
                     @branchHint(.unlikely);
@@ -245,212 +243,291 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
-const Address = @import("voltaire").Address;
-const bytecode_mod = @import("../bytecode/bytecode.zig");
-const BytecodeConfig = @import("../bytecode/bytecode_config.zig").BytecodeConfig;
+const primitives = @import("voltaire");
+const Opcode = @import("../opcodes/opcode.zig").Opcode;
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
+/// Test-only bytecode builder and runner. A test appends instructions, places jump
+/// destinations, and runs the program as the callee of one call.
+const TestProgram = struct {
+    code: [max_code]u8 = undefined,
+    len: usize = 0,
+
+    /// The largest code an account can hold (EIP-170).
+    const max_code = 24576;
+    /// Bytes `returnTop(1)` appends.
+    const return_one_len = 10;
+    const max_words = 4;
+    const Outcome = struct {
+        success: bool,
+        reverted: bool,
+        /// Gas charged to the transaction, including the 21000 intrinsic gas.
+        gas_used: u64,
+        gas_left: u64,
+        data: [max_words * 32]u8,
+        data_len: usize,
+
+        /// The `index`-th returned word; word 0 is the item that was on top of the stack.
+        fn word(self: *const Outcome, index: usize) !u256 {
+            if ((index + 1) * 32 > self.data_len) return error.WordNotReturned;
+            return std.mem.readInt(u256, self.data[index * 32 ..][0..32], .big);
+        }
+
+        /// An exceptional halt: not a REVERT, and every unit of gas consumed.
+        fn expectHalt(self: *const Outcome) !void {
+            try testing.expect(!self.success);
+            try testing.expect(!self.reverted);
+            try testing.expectEqual(@as(u64, 0), self.gas_left);
+        }
+    };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    fn repeat(self: *TestProgram, opcode: Opcode, count: usize) !void {
+        for (0..count) |_| try self.op(opcode);
+    }
+
+    fn push1(self: *TestProgram, value: u8) !void {
+        try self.op(.PUSH1);
+        try self.byte(value);
+    }
+
+    /// PUSH32 `value`.
+    fn push32(self: *TestProgram, value: u256) !void {
+        try self.op(.PUSH32);
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        for (bytes) |b| try self.byte(b);
+    }
+
+    /// `count` times PUSH1 0, POP: a block body of 5 gas per pair that leaves the stack as it was.
+    fn pushPop(self: *TestProgram, count: usize) !void {
+        for (0..count) |_| {
+            try self.push1(0);
+            try self.op(.POP);
+        }
+    }
+
+    /// PUSH2 of a forward jump destination that `jumpdest` fills in. Returns the label.
+    fn pushLabel(self: *TestProgram) !usize {
+        try self.op(.PUSH2);
+        const label = self.len;
+        try self.byte(0);
+        try self.byte(0);
+        return label;
+    }
+
+    /// Places a JUMPDEST here and points the PUSH2 of `label` at it.
+    fn jumpdest(self: *TestProgram, label: usize) !void {
+        self.code[label] = @intCast(self.len >> 8);
+        self.code[label + 1] = @intCast(self.len & 0xff);
+        try self.op(.JUMPDEST);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: u8) !void {
+        if (count > max_words) return error.TooManyWords;
+        for (0..count) |index| {
+            try self.op(.PUSH2);
+            try self.byte(@intCast((index * 32) >> 8));
+            try self.byte(@intCast((index * 32) & 0xff));
+            try self.op(.MSTORE);
+        }
+        try self.op(.PUSH2);
+        try self.byte(@intCast((@as(usize, count) * 32) >> 8));
+        try self.byte(@intCast((@as(usize, count) * 32) & 0xff));
+        try self.push1(0);
+        try self.op(.RETURN);
+    }
+
+    /// Appends `PUSH2 taken; JUMPI`, code that returns 0 on the fall-through path and
+    /// 1 at `taken`, runs the program, and returns which path ran.
+    fn branch(self: *TestProgram) !u256 {
+        const taken = try self.pushLabel();
+        try self.op(.JUMPI);
+        try self.push1(0);
+        try self.returnTop(1);
+        try self.jumpdest(taken);
+        try self.push1(1);
+        try self.returnTop(1);
+        const outcome = try self.run();
+        try testing.expect(outcome.success);
+        return outcome.word(0);
+    }
+
+    /// 1 when JUMPI with `condition` jumps, 0 when it falls through.
+    fn jumpiTaken(condition: u256) !u256 {
+        var program = TestProgram{};
+        try program.push32(condition);
+        return program.branch();
+    }
+
+    /// The value PC pushes when it sits at `position`, after `position` JUMPDESTs.
+    fn pcAt(position: usize) !u256 {
+        var program = TestProgram{};
+        try program.repeat(.JUMPDEST, position);
+        try program.op(.PC);
+        try program.returnTop(1);
+        const outcome = try program.run();
+        try testing.expect(outcome.success);
+        return outcome.word(0);
+    }
+
+    fn run(self: *const TestProgram) !Outcome {
+        return self.runWithGas(1_000_000);
+    }
+
+    fn runWithGas(self: *const TestProgram, gas: u64) !Outcome {
+        const allocator = testing.allocator;
+        var db = TestEvm.Db.init(allocator);
+        defer db.deinit();
+
+        const caller: primitives.Address = .{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+        const contract: primitives.Address = .{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+        const code_hash = try db.set_code(self.code[0..self.len]);
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        var evm = try TestEvm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, caller);
+        defer evm.deinit();
+
+        var result = evm.call(.{ .call = .{
+            .caller = caller,
+            .to = contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas,
+        } });
+        defer result.deinit(allocator);
+        var outcome = Outcome{
+            .success = result.success,
+            .reverted = result.reverted,
+            .gas_used = gas - result.gas_left,
+            .gas_left = result.gas_left,
+            .data = undefined,
+            .data_len = @min(result.output.len, max_words * 32),
+        };
+        @memcpy(outcome.data[0..outcome.data_len], result.output[0..outcome.data_len]);
+        return outcome;
+    }
 };
 
-const TestFrame = Frame(test_config);
-const TestBytecode = bytecode_mod.Bytecode(BytecodeConfig{});
-
-fn createTestFrame(allocator: std.mem.Allocator) !TestFrame {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
-}
-
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [1]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-}
-
 test "JUMP opcode - basic jump" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    var program = TestProgram{};
+    const target = try program.pushLabel();
+    try program.op(.JUMP);
+    try program.op(.INVALID);
+    try program.jumpdest(target);
+    try program.push1(0x42);
+    try program.returnTop(1);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 0x42), try outcome.word(0));
 
-    // Push jump destination
-    try frame.stack.push(100); // Jump to PC 100
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.JumpHandlers.jump(frame, dispatch);
-
-    // Currently returns Stop as placeholder
-    try testing.expectEqual(TestFrame.Success.Stop, try result);
-
-    // Stack should be empty after jump
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    // JUMP pops its destination: the stack is empty at the target.
+    var popped = TestProgram{};
+    const popped_target = try popped.pushLabel();
+    try popped.op(.JUMP);
+    try popped.jumpdest(popped_target);
+    try popped.op(.POP);
+    const underflow = try popped.run();
+    try underflow.expectHalt();
 }
 
 test "JUMPI opcode - conditional jump taken" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    try testing.expectEqual(@as(u256, 1), try TestProgram.jumpiTaken(1));
 
-    // Push condition and destination (stack order: bottom to top)
-    try frame.stack.push(1); // condition (non-zero = jump)
-    try frame.stack.push(200); // destination (top of stack)
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-    // Should take the jump (returns Stop as placeholder)
-    try testing.expectEqual(TestFrame.Success.Stop, try result);
-
-    // Stack should be empty
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    // JUMPI pops destination and condition: the stack is empty at the target.
+    var program = TestProgram{};
+    try program.push1(1);
+    const target = try program.pushLabel();
+    try program.op(.JUMPI);
+    try program.op(.STOP);
+    try program.jumpdest(target);
+    try program.op(.POP);
+    const underflow = try program.run();
+    try underflow.expectHalt();
 }
 
 test "JUMPI opcode - conditional jump not taken" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    try testing.expectEqual(@as(u256, 0), try TestProgram.jumpiTaken(0));
 
-    // Push condition and destination (stack order: bottom to top)
-    try frame.stack.push(0); // condition (zero = no jump)
-    try frame.stack.push(200); // destination (top of stack)
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-    // Should continue to next instruction
-    // Stack should be empty
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    // JUMPI pops destination and condition: the stack is empty after the fall-through.
+    var program = TestProgram{};
+    try program.push1(0);
+    const target = try program.pushLabel();
+    try program.op(.JUMPI);
+    try program.op(.POP);
+    try program.jumpdest(target);
+    const underflow = try program.run();
+    try underflow.expectHalt();
 }
 
 test "JUMPDEST opcode - gas consumption" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // PUSH2 (3) + JUMP (8) + JUMPDEST (1).
+    var empty_block = TestProgram{};
+    const empty_target = try empty_block.pushLabel();
+    try empty_block.op(.JUMP);
+    try empty_block.jumpdest(empty_target);
+    try empty_block.op(.STOP);
+    const empty = try empty_block.run();
+    try testing.expect(empty.success);
+    try testing.expectEqual(@as(u64, 21000 + 12), empty.gas_used);
 
-    // Set initial gas
-    frame.gas_remaining = 10_000;
-    const initial_gas = frame.gas_remaining;
-
-    // Create dispatch with jump dest metadata
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    // Set jump dest metadata with gas cost for the basic block
-    cursor[0].metadata = .{ .jump_dest = .{ .gas = 500, .min_stack = 0, .max_stack = 0 } };
-
-    const dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    _ = try TestFrame.JumpHandlers.jumpdest(frame, dispatch);
-
-    // Gas should be consumed
-    try testing.expectEqual(@as(i64, initial_gas - 500), frame.gas_remaining);
+    // The block a JUMPDEST heads is charged in full: PUSH1 (3) + POP (2) more.
+    var program = TestProgram{};
+    const target = try program.pushLabel();
+    try program.op(.JUMP);
+    try program.jumpdest(target);
+    try program.pushPop(1);
+    try program.op(.STOP);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u64, 21000 + 17), outcome.gas_used);
 }
 
 test "JUMPDEST opcode - out of gas" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Set very low gas
-    frame.gas_remaining = 100;
-
-    // Create dispatch with high gas cost
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    // Set jump dest metadata with high gas cost
-    cursor[0].metadata = .{ .jump_dest = .{ .gas = 1000, .min_stack = 0, .max_stack = 0 } };
-
-    const dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    const result = TestFrame.JumpHandlers.jumpdest(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfGas, result);
+    // First block: PUSH2 + JUMP = 11. Target block: JUMPDEST + 200 * (PUSH1 + POP) = 1001.
+    var program = TestProgram{};
+    const target = try program.pushLabel();
+    try program.op(.JUMP);
+    try program.jumpdest(target);
+    try program.pushPop(200);
+    try program.op(.STOP);
+    const outcome = try program.runWithGas(21000 + 11 + 500);
+    try outcome.expectHalt();
 }
 
 test "PC opcode - push program counter" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Create dispatch with PC metadata
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    // Set PC metadata
-    cursor[0].metadata = .{ .pc = .{ .value = 42 } };
-
-    const dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    _ = try TestFrame.JumpHandlers.pc(frame, dispatch);
-
-    // PC value should be on stack
-    try testing.expectEqual(@as(u256, 42), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 42), try TestProgram.pcAt(42));
 }
 
 test "JUMPI opcode - various conditions" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test with different condition values
     const test_cases = [_]struct { condition: u256, should_jump: bool }{
         .{ .condition = 0, .should_jump = false },
         .{ .condition = 1, .should_jump = true },
@@ -458,359 +535,189 @@ test "JUMPI opcode - various conditions" {
         .{ .condition = std.math.maxInt(u256), .should_jump = true },
         .{ .condition = 0x8000000000000000, .should_jump = true },
     };
-
     for (test_cases) |tc| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        // Push condition and destination (stack order: bottom to top)
-        try frame.stack.push(tc.condition); // condition
-        try frame.stack.push(300); // destination (top of stack)
-
-        const dispatch = createMockDispatch();
-        const result = TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-        if (tc.should_jump) {
-            // Should jump (returns Stop)
-            try testing.expectEqual(TestFrame.Success.Stop, try result);
-        } else {
-            // Should continue (mock returns stop)
-            try testing.expectEqual(TestFrame.Success.stop, try result);
-        }
-
-        // Stack should be empty
-        try testing.expectEqual(@as(usize, 0), frame.stack.len());
+        const expected: u256 = @intFromBool(tc.should_jump);
+        try testing.expectEqual(expected, try TestProgram.jumpiTaken(tc.condition));
     }
 }
 
 test "Jump operations - stack underflow" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // JUMP with an empty stack.
+    var jump = TestProgram{};
+    try jump.op(.JUMP);
+    const jump_outcome = try jump.run();
+    try jump_outcome.expectHalt();
 
-    // Test JUMP with empty stack
-    const dispatch = createMockDispatch();
-    var result = TestFrame.JumpHandlers.jump(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
+    // JUMPI with one item.
+    var jumpi_one = TestProgram{};
+    try jumpi_one.push1(100);
+    try jumpi_one.op(.JUMPI);
+    const jumpi_one_outcome = try jumpi_one.run();
+    try jumpi_one_outcome.expectHalt();
 
-    // Test JUMPI with only one element
-    try frame.stack.push(100);
-    result = TestFrame.JumpHandlers.jumpi(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
-
-    // Clear stack
-    _ = try frame.stack.pop();
-
-    // Test JUMPI with empty stack
-    result = TestFrame.JumpHandlers.jumpi(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, result);
+    // JUMPI with an empty stack.
+    var jumpi_empty = TestProgram{};
+    try jumpi_empty.op(.JUMPI);
+    const jumpi_empty_outcome = try jumpi_empty.run();
+    try jumpi_empty_outcome.expectHalt();
 }
 
 test "PC opcode - different values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test various PC values
-    const pc_values = [_]u256{ 0, 1, 100, 1000, 65535, std.math.maxInt(u32) };
-
-    for (pc_values) |pc_val| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        // Create dispatch with PC metadata
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        cursor[0].metadata = .{ .pc = .{ .value = pc_val } };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        _ = try TestFrame.JumpHandlers.pc(frame, dispatch);
-
-        try testing.expectEqual(pc_val, try frame.stack.pop());
+    // The last position is the largest one that leaves room for PC and the return code.
+    const positions = [_]usize{ 0, 1, 100, 1000, TestProgram.max_code - 1 - TestProgram.return_one_len };
+    for (positions) |position| {
+        try testing.expectEqual(@as(u256, position), try TestProgram.pcAt(position));
     }
 }
 
-test "JUMPDEST opcode - zero gas cost" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+test "JUMPDEST opcode - empty block charges only the JUMPDEST" {
+    // A JUMPDEST at the end of the code heads an empty block: PUSH2 (3) + JUMP (8) + JUMPDEST (1).
+    var program = TestProgram{};
+    const target = try program.pushLabel();
+    try program.op(.JUMP);
+    try program.jumpdest(target);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u64, 21000 + 12), outcome.gas_used);
 
-    // Set initial gas
-    frame.gas_remaining = 1_000;
-    const initial_gas = frame.gas_remaining;
-
-    // Create dispatch with zero gas cost (empty basic block)
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    cursor[0].metadata = .{ .jump_dest = .{ .gas = 0, .min_stack = 0, .max_stack = 0 } };
-
-    const dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    _ = try TestFrame.JumpHandlers.jumpdest(frame, dispatch);
-
-    // No gas should be consumed
-    try testing.expectEqual(initial_gas, frame.gas_remaining);
+    // Consecutive JUMPDESTs each head an empty block of 1 gas.
+    var chain = TestProgram{};
+    try chain.repeat(.JUMPDEST, 3);
+    const chain_outcome = try chain.run();
+    try testing.expect(chain_outcome.success);
+    try testing.expectEqual(@as(u64, 21000 + 3), chain_outcome.gas_used);
 }
 
 test "JUMP opcode - dynamic validation with valid destination" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push the jump destination
-    try frame.stack.push(5); // Valid JUMPDEST at PC 5
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.JumpHandlers.jump(frame, dispatch);
-
-    // Currently returns Stop as placeholder - will be updated with actual validation
-    try testing.expectEqual(TestFrame.Success.Stop, try result);
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    // PUSH1 5, JUMP, INVALID, INVALID, JUMPDEST (pc 5), PUSH1 0x42, return.
+    var program = TestProgram{};
+    try program.push1(5);
+    try program.op(.JUMP);
+    try program.op(.INVALID);
+    try program.op(.INVALID);
+    try testing.expectEqual(@as(usize, 5), program.len);
+    try program.op(.JUMPDEST);
+    try program.push1(0x42);
+    try program.returnTop(1);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 0x42), try outcome.word(0));
 }
 
 test "JUMP opcode - dynamic validation with invalid destination" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push invalid jump destination (no JUMPDEST at PC 10)
-    try frame.stack.push(10);
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.JumpHandlers.jump(frame, dispatch);
-
-    // Should fail with invalid jump destination
-    try testing.expectError(TestFrame.Error.InvalidJump, result);
+    // PUSH1 10, JUMP, STOP * 8 (pc 3..10), JUMPDEST (pc 11): pc 10 is a STOP.
+    var program = TestProgram{};
+    try program.push1(10);
+    try program.op(.JUMP);
+    try program.repeat(.STOP, 8);
+    try program.op(.JUMPDEST);
+    const outcome = try program.run();
+    try outcome.expectHalt();
 }
 
 test "JUMPI opcode - dynamic validation with valid destination when taken" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push condition and destination (stack order: bottom to top)
-    try frame.stack.push(1); // Non-zero condition
-    try frame.stack.push(5); // Valid destination (top of stack)
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-    // Currently returns Stop as placeholder - validation occurs
-    try testing.expectEqual(TestFrame.Success.Stop, try result);
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    // PUSH1 1, PUSH1 6, JUMPI, INVALID, JUMPDEST (pc 6), PUSH1 0x42, return.
+    var program = TestProgram{};
+    try program.push1(1);
+    try program.push1(6);
+    try program.op(.JUMPI);
+    try program.op(.INVALID);
+    try testing.expectEqual(@as(usize, 6), program.len);
+    try program.op(.JUMPDEST);
+    try program.push1(0x42);
+    try program.returnTop(1);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 0x42), try outcome.word(0));
 }
 
 test "JUMPI opcode - dynamic validation with invalid destination when taken" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push condition and invalid destination (stack order: bottom to top)
-    try frame.stack.push(1); // Non-zero condition
-    try frame.stack.push(10); // Invalid destination (top of stack)
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-    // Should fail with invalid jump destination when condition is non-zero
-    try testing.expectError(TestFrame.Error.InvalidJump, result);
+    // PUSH1 1, PUSH1 10, JUMPI, STOP * 6 (pc 5..10), JUMPDEST (pc 11): pc 10 is a STOP.
+    var program = TestProgram{};
+    try program.push1(1);
+    try program.push1(10);
+    try program.op(.JUMPI);
+    try program.repeat(.STOP, 6);
+    try program.op(.JUMPDEST);
+    const outcome = try program.run();
+    try outcome.expectHalt();
 }
 
 test "JUMPI opcode - no validation when not taken" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Push condition and invalid destination (stack order: bottom to top)
-    try frame.stack.push(0); // Zero condition - jump not taken
-    try frame.stack.push(10); // Invalid destination (top of stack, but won't be used)
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-    // Should succeed - no validation when jump not taken
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    // A zero condition ignores the destination, even one that is not a JUMPDEST.
+    var program = TestProgram{};
+    try program.push1(0);
+    try program.push1(10);
+    try program.op(.JUMPI);
+    try program.push1(0x42);
+    try program.returnTop(1);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 0x42), try outcome.word(0));
 }
 
-test "JUMP opcode - invalid destination should revert" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+test "JUMP opcode - invalid destination halts exceptionally" {
+    // PUSH1 dest, JUMP, STOP (pc 3), JUMPDEST (pc 4), STOP.
+    const code = [_]u8{ 0x60, 0x03, 0x56, 0x00, 0x5b, 0x00 };
+    var invalid = TestProgram{};
+    for (code) |b| try invalid.byte(b);
+    const invalid_outcome = try invalid.run();
+    try invalid_outcome.expectHalt();
 
-    // Create bytecode with JUMPDEST at position 5
-    const bytecode_data = [_]u8{
-        0x60, 0x03, // PUSH1 3 (invalid destination - not a JUMPDEST)
-        0x56, // JUMP
-        0x00, // STOP (should not reach here)
-        0x5b, // JUMPDEST at position 5
-        0x00, // STOP
-    };
-    var bytecode = try TestBytecode.init(testing.allocator, &bytecode_data, null);
-    defer bytecode.deinit();
-
-    // Create dispatch with jump table
-    const schedule = try TestFrame.Dispatch.init(testing.allocator, &bytecode, &TestFrame.opcode_handlers);
-    defer testing.allocator.free(schedule);
-
-    const jump_table = try TestFrame.Dispatch.createJumpTable(testing.allocator, schedule, bytecode);
-    defer testing.allocator.free(jump_table.entries);
-
-    // Find the JUMP handler in the schedule
-    var jump_handler_index: ?usize = null;
-    for (schedule, 0..) |item, i| {
-        if (item == .opcode_handler) {
-            // This is a simplification - in real code we'd check if it's the JUMP handler
-            // For this test, we know the third handler is JUMP (after two PUSH1s)
-            if (i == 2) {
-                jump_handler_index = i;
-                break;
-            }
-        }
-    }
-
-    try testing.expect(jump_handler_index != null);
-
-    // Push invalid destination (3)
-    try frame.stack.push(3);
-
-    // Call the JUMP handler
-    const result = TestFrame.JumpHandlers.jump(&frame, schedule.ptr + jump_handler_index.?);
-
-    // Should return InvalidJump error
-    try testing.expectError(TestFrame.Error.InvalidJump, result);
+    // The same code jumping to pc 4 reaches the JUMPDEST and stops.
+    var valid = invalid;
+    valid.code[1] = 0x04;
+    const valid_outcome = try valid.run();
+    try testing.expect(valid_outcome.success);
 }
 
-test "JUMPI opcode - invalid destination should revert when taken" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+test "JUMPI opcode - invalid destination halts when taken" {
+    // PUSH1 1, PUSH1 dest, JUMPI (pc 4), JUMPDEST (pc 5), STOP.
+    const code = [_]u8{ 0x60, 0x01, 0x60, 0x04, 0x57, 0x5b, 0x00 };
+    var invalid = TestProgram{};
+    for (code) |b| try invalid.byte(b);
+    const invalid_outcome = try invalid.run();
+    try invalid_outcome.expectHalt();
 
-    // Create bytecode with JUMPDEST at position 6
-    const bytecode_data = [_]u8{
-        0x60, 0x01, // PUSH1 1 (condition - true)
-        0x60, 0x04, // PUSH1 4 (invalid destination - not a JUMPDEST)
-        0x57, // JUMPI
-        0x5b, // JUMPDEST at position 6
-        0x00, // STOP
-    };
-    var bytecode = try TestBytecode.init(testing.allocator, &bytecode_data, null);
-    defer bytecode.deinit();
+    var valid = invalid;
+    valid.code[3] = 0x05;
+    const valid_outcome = try valid.run();
+    try testing.expect(valid_outcome.success);
+}
 
-    // Create dispatch with jump table
-    const schedule = try TestFrame.Dispatch.init(testing.allocator, &bytecode, &TestFrame.opcode_handlers);
-    defer testing.allocator.free(schedule);
-
-    const jump_table = try TestFrame.Dispatch.createJumpTable(testing.allocator, schedule, bytecode);
-    defer testing.allocator.free(jump_table.entries);
-
-    // Find the JUMPI handler in the schedule
-    var jumpi_handler_index: ?usize = null;
-    for (schedule, 0..) |item, i| {
-        if (item == .opcode_handler) {
-            // This is a simplification - in real code we'd check if it's the JUMPI handler
-            // For this test, we know the fifth handler is JUMPI (after four PUSH1s)
-            if (i == 4) {
-                jumpi_handler_index = i;
-                break;
-            }
-        }
-    }
-
-    try testing.expect(jumpi_handler_index != null);
-
-    // Push condition and destination (stack order: bottom to top)
-    try frame.stack.push(1); // Condition (true)
-    try frame.stack.push(4); // Invalid destination (top of stack)
-
-    // Call the JUMPI handler
-    const result = TestFrame.JumpHandlers.jumpi(&frame, schedule.ptr + jumpi_handler_index.?);
-
-    // Should return InvalidJump error
-    try testing.expectError(TestFrame.Error.InvalidJump, result);
+test "JUMP opcode - a 0x5b byte inside PUSH data is not a destination" {
+    // PUSH1 4, JUMP, PUSH1 0x5b (pc 3, its data byte at pc 4), STOP.
+    const code = [_]u8{ 0x60, 0x04, 0x56, 0x60, 0x5b, 0x00 };
+    var program = TestProgram{};
+    for (code) |b| try program.byte(b);
+    const outcome = try program.run();
+    try outcome.expectHalt();
 }
 
 test "Jump operations - integration test" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // PC at pc 50, compared with 50, decides a JUMPI.
+    var program = TestProgram{};
+    try program.repeat(.JUMPDEST, 50);
+    try program.op(.PC);
+    try program.push1(50);
+    try program.op(.EQ);
+    try testing.expectEqual(@as(u256, 1), try program.branch());
 
-    // Simulate a common pattern: PC, conditional jump based on comparison
-
-    // First, get current PC
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    cursor[0].metadata = .{ .pc = .{ .value = 50 } };
-
-    const dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    _ = try TestFrame.JumpHandlers.pc(frame, dispatch);
-
-    // Stack: [50]
-
-    // Push comparison value and destination
-    try frame.stack.push(50); // Compare with current PC
-    try frame.stack.push(100); // Jump destination
-
-    // Stack: [50, 50, 100]
-
-    // Simulate EQ comparison (would normally be done by comparison handler)
-    const top_minus_1 = try frame.stack.pop();
-    const top = try frame.stack.pop();
-    try frame.stack.push(if (top == top_minus_1) @as(u256, 1) else 0);
-
-    // Stack: [50, 1]
-
-    // Now JUMPI with condition = 1 (should jump)
-    const dispatch2 = createMockDispatch();
-    const result = TestFrame.JumpHandlers.jumpi(frame, dispatch2);
-
-    try testing.expectEqual(TestFrame.Success.Stop, try result);
-    try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    var unequal = TestProgram{};
+    try unequal.repeat(.JUMPDEST, 50);
+    try unequal.op(.PC);
+    try unequal.push1(51);
+    try unequal.op(.EQ);
+    try testing.expectEqual(@as(u256, 0), try unequal.branch());
 }
 
 // ====== COMPREHENSIVE TESTS ======
 
 test "JUMP opcode - boundary destinations" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test various jump destinations
+    // PUSH32 dest, JUMP, STOP: the code holds no JUMPDEST, so every destination halts.
     const destinations = [_]u256{
         0, // Beginning of code
-        1, // First byte
+        1, // Inside PUSH data
         0x5B, // JUMPDEST opcode value
         0xFF, // Byte boundary
         0xFFFF, // Word boundary
@@ -818,533 +725,216 @@ test "JUMP opcode - boundary destinations" {
         std.math.maxInt(u32), // Max 32-bit value
         std.math.maxInt(u256), // Max destination
     };
-
     for (destinations) |dest| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        try frame.stack.push(dest);
-
-        const dispatch = createMockDispatch();
-        const result = TestFrame.JumpHandlers.jump(frame, dispatch);
-
-        // Should handle all destinations (placeholder returns Stop)
-        try testing.expectEqual(TestFrame.Success.Stop, try result);
-        try testing.expectEqual(@as(usize, 0), frame.stack.len());
+        var program = TestProgram{};
+        try program.push32(dest);
+        try program.op(.JUMP);
+        try program.op(.STOP);
+        const outcome = try program.run();
+        try outcome.expectHalt();
     }
 }
 
 test "JUMPI opcode - edge case conditions" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test edge case condition values
-    const edge_cases = [_]struct {
-        condition: u256,
-        destination: u256,
-        should_jump: bool,
-        description: []const u8,
-    }{
-        .{ .condition = 0, .destination = 100, .should_jump = false, .description = "zero" },
-        .{ .condition = 1, .destination = 200, .should_jump = true, .description = "one" },
-        .{ .condition = 2, .destination = 300, .should_jump = true, .description = "two" },
-        .{ .condition = 0x80, .destination = 400, .should_jump = true, .description = "0x80" },
-        .{ .condition = 0xFF, .destination = 500, .should_jump = true, .description = "0xFF" },
-        .{ .condition = 0x100, .destination = 600, .should_jump = true, .description = "0x100" },
-        .{ .condition = 0x8000000000000000, .destination = 700, .should_jump = true, .description = "high bit" },
-        .{ .condition = std.math.maxInt(u128), .destination = 800, .should_jump = true, .description = "max u128" },
-        .{ .condition = std.math.maxInt(u256) - 1, .destination = 900, .should_jump = true, .description = "max-1" },
-        .{ .condition = std.math.maxInt(u256), .destination = 1000, .should_jump = true, .description = "max u256" },
+    const edge_cases = [_]struct { condition: u256, should_jump: bool }{
+        .{ .condition = 0, .should_jump = false },
+        .{ .condition = 1, .should_jump = true },
+        .{ .condition = 2, .should_jump = true },
+        .{ .condition = 0x80, .should_jump = true },
+        .{ .condition = 0xFF, .should_jump = true },
+        .{ .condition = 0x100, .should_jump = true },
+        .{ .condition = 0x8000000000000000, .should_jump = true },
+        .{ .condition = std.math.maxInt(u128), .should_jump = true },
+        .{ .condition = std.math.maxInt(u256) - 1, .should_jump = true },
+        .{ .condition = std.math.maxInt(u256), .should_jump = true },
+        .{ .condition = @as(u256, 1) << 255, .should_jump = true },
     };
-
     for (edge_cases) |tc| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        try frame.stack.push(tc.condition);
-        try frame.stack.push(tc.destination);
-
-        const dispatch = createMockDispatch();
-        const result = TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-        if (tc.should_jump) {
-            try testing.expectEqual(TestFrame.Success.Stop, try result);
-        } else {
-            try testing.expectEqual(TestFrame.Success.stop, try result);
-        }
-
-        try testing.expectEqual(@as(usize, 0), frame.stack.len());
+        const expected: u256 = @intFromBool(tc.should_jump);
+        try testing.expectEqual(expected, try TestProgram.jumpiTaken(tc.condition));
     }
 }
 
 test "JUMPDEST opcode - various gas costs" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test different gas costs for basic blocks
-    const gas_costs = [_]i64{
-        0, // Empty block
-        1, // Single gas
-        3, // Base cost
-        10, // Small block
-        100, // Medium block
-        1000, // Large block
-        10000, // Very large block
-        100000, // Huge block
-    };
-
-    for (gas_costs) |gas_cost| {
-        // Set sufficient gas
-        frame.gas_remaining = 1_000_000;
-        const initial_gas = frame.gas_remaining;
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        cursor[0].metadata = .{ .jump_dest = .{ .gas = gas_cost, .min_stack = 0, .max_stack = 0 } };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        _ = try TestFrame.JumpHandlers.jumpdest(frame, dispatch);
-
-        // Verify exact gas consumption
-        try testing.expectEqual(initial_gas - gas_cost, frame.gas_remaining);
+    // Blocks of JUMPDEST + n * (PUSH1 + POP): 1 + 5n gas after the 11-gas first block.
+    const pairs = [_]usize{ 0, 1, 3, 10, 100, 1000 };
+    for (pairs) |n| {
+        var program = TestProgram{};
+        const target = try program.pushLabel();
+        try program.op(.JUMP);
+        try program.jumpdest(target);
+        try program.pushPop(n);
+        try program.op(.STOP);
+        const outcome = try program.run();
+        try testing.expect(outcome.success);
+        try testing.expectEqual(@as(u64, 21000 + 11 + 1 + 5 * n), outcome.gas_used);
     }
 }
 
 test "JUMPDEST opcode - exact gas boundary" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // First block 11 gas, target block JUMPDEST + 20 * (PUSH1 + POP) = 101 gas.
+    var program = TestProgram{};
+    const target = try program.pushLabel();
+    try program.op(.JUMP);
+    try program.jumpdest(target);
+    try program.pushPop(20);
+    try program.op(.STOP);
+    const required: u64 = 21000 + 112;
 
-    // Test exact gas boundary conditions
-    const test_cases = [_]struct {
-        available_gas: i64,
-        required_gas: i64,
-        should_succeed: bool,
-    }{
-        .{ .available_gas = 100, .required_gas = 99, .should_succeed = true },
-        .{ .available_gas = 100, .required_gas = 100, .should_succeed = true },
-        .{ .available_gas = 100, .required_gas = 101, .should_succeed = false },
-        .{ .available_gas = 1, .required_gas = 1, .should_succeed = true },
-        .{ .available_gas = 0, .required_gas = 0, .should_succeed = true },
-        .{ .available_gas = 0, .required_gas = 1, .should_succeed = false },
-    };
+    const spare = try program.runWithGas(required + 1);
+    try testing.expect(spare.success);
+    try testing.expectEqual(@as(u64, 1), spare.gas_left);
 
-    for (test_cases) |tc| {
-        frame.gas_remaining = tc.available_gas;
+    const exact = try program.runWithGas(required);
+    try testing.expect(exact.success);
+    try testing.expectEqual(@as(u64, 0), exact.gas_left);
 
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
+    const short = try program.runWithGas(required - 1);
+    try short.expectHalt();
 
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
+    // Code that is a lone JUMPDEST needs 1 gas beyond the intrinsic gas.
+    var lone = TestProgram{};
+    try lone.op(.JUMPDEST);
+    const lone_short = try lone.runWithGas(21000);
+    try lone_short.expectHalt();
+    const lone_exact = try lone.runWithGas(21001);
+    try testing.expect(lone_exact.success);
+    try testing.expectEqual(@as(u64, 0), lone_exact.gas_left);
 
-        cursor[0].metadata = .{ .jump_dest = .{ .gas = tc.required_gas, .min_stack = 0, .max_stack = 0 } };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        const result = TestFrame.JumpHandlers.jumpdest(frame, dispatch);
-
-        if (tc.should_succeed) {
-            _ = try result;
-            try testing.expectEqual(tc.available_gas - tc.required_gas, frame.gas_remaining);
-        } else {
-            try testing.expectError(TestFrame.Error.OutOfGas, result);
-        }
-    }
+    // Empty code needs nothing beyond the intrinsic gas.
+    const empty = TestProgram{};
+    const empty_outcome = try empty.runWithGas(21000);
+    try testing.expect(empty_outcome.success);
+    try testing.expectEqual(@as(u64, 0), empty_outcome.gas_left);
 }
 
 test "PC opcode - boundary values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test PC at various boundaries
-    const pc_boundaries = [_]u256{
-        0, // Start of code
-        1, // First instruction
-        0x5B, // JUMPDEST value
-        0xFF, // Max single byte
-        0x100, // First two-byte value
-        0xFFFF, // Max two bytes
-        0x10000, // First three-byte value
-        0xFFFFFF, // Max three bytes (typical max contract size)
-        0x1000000, // Beyond typical contract size
-        std.math.maxInt(u32), // Max 32-bit PC
-        std.math.maxInt(u64), // Max 64-bit PC
-        (1 << 128) - 1, // Max 128-bit PC
-        std.math.maxInt(u256) - 1, // Near max
-        std.math.maxInt(u256), // Max possible PC
-    };
-
-    for (pc_boundaries) |pc_val| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        cursor[0].metadata = .{ .pc = .{ .value = pc_val } };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        _ = try TestFrame.JumpHandlers.pc(frame, dispatch);
-
-        const stack_val = try frame.stack.pop();
-        try testing.expectEqual(pc_val, stack_val);
-        try testing.expectEqual(@as(usize, 0), frame.stack.len());
+    const positions = [_]usize{ 0x5B, 0xFF, 0x100, 0xFFF, 0x1000, 0x4000 };
+    for (positions) |position| {
+        try testing.expectEqual(@as(u256, position), try TestProgram.pcAt(position));
     }
 }
 
 test "Jump operations - gas consumption patterns" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // JUMP costs 8: PUSH2 (3) + JUMP (8) + JUMPDEST (1).
+    var jump = TestProgram{};
+    const jump_target = try jump.pushLabel();
+    try jump.op(.JUMP);
+    try jump.jumpdest(jump_target);
+    const jump_outcome = try jump.run();
+    try testing.expectEqual(@as(u64, 21000 + 12), jump_outcome.gas_used);
 
-    // JUMP and JUMPI should not consume gas directly (gas is consumed by JUMPDEST)
-    frame.gas_remaining = 100;
-    const initial_gas = frame.gas_remaining;
+    // JUMPI costs 10 taken or not: PUSH1 (3) + PUSH2 (3) + JUMPI (10) + JUMPDEST (1).
+    for ([_]u8{ 1, 0 }) |condition| {
+        var jumpi = TestProgram{};
+        try jumpi.push1(condition);
+        const jumpi_target = try jumpi.pushLabel();
+        try jumpi.op(.JUMPI);
+        try jumpi.jumpdest(jumpi_target);
+        const jumpi_outcome = try jumpi.run();
+        try testing.expect(jumpi_outcome.success);
+        try testing.expectEqual(@as(u64, 21000 + 17), jumpi_outcome.gas_used);
+    }
 
-    // Test JUMP
-    try frame.stack.push(50);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.JumpHandlers.jump(frame, dispatch);
-
-    // Gas should not change
-    try testing.expectEqual(initial_gas, frame.gas_remaining);
-
-    // Test JUMPI (taken)
-    try frame.stack.push(1);
-    try frame.stack.push(100);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-    // Gas should not change
-    try testing.expectEqual(initial_gas, frame.gas_remaining);
-
-    // Test JUMPI (not taken)
-    try frame.stack.push(0);
-    try frame.stack.push(100);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-    // Gas should not change
-    try testing.expectEqual(initial_gas, frame.gas_remaining);
-
-    // Test PC
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    cursor[0].metadata = .{ .pc = .{ .value = 42 } };
-
-    dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    _ = try TestFrame.JumpHandlers.pc(frame, dispatch);
-
-    // Gas should not change (PC is a simple push operation, gas handled elsewhere)
-    try testing.expectEqual(initial_gas, frame.gas_remaining);
+    // PC costs 2: PC (2) + POP (2).
+    var pc = TestProgram{};
+    try pc.op(.PC);
+    try pc.op(.POP);
+    const pc_outcome = try pc.run();
+    try testing.expect(pc_outcome.success);
+    try testing.expectEqual(@as(u64, 21000 + 4), pc_outcome.gas_used);
 }
 
 test "JUMPDEST opcode - stack requirements validation" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
+    // The target block needs 3 items (ADD, ADD) but the stack holds 2.
+    var underflow = TestProgram{};
+    try underflow.push1(100);
+    try underflow.push1(200);
+    const underflow_target = try underflow.pushLabel();
+    try underflow.op(.JUMP);
+    try underflow.jumpdest(underflow_target);
+    try underflow.repeat(.ADD, 2);
+    try underflow.op(.STOP);
+    const underflow_outcome = try underflow.run();
+    try underflow_outcome.expectHalt();
 
-    // Test stack underflow check
-    {
-        // Set stack with 2 items
-        try frame.stack.push(100);
-        try frame.stack.push(200);
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        // Require 3 items minimum but we only have 2
-        cursor[0].metadata = .{ .jump_dest = .{ .gas = 100, .min_stack = 3, .max_stack = 0 } };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        const result = TestFrame.JumpHandlers.jumpdest(frame, dispatch);
-        try testing.expectError(TestFrame.Error.StackUnderflow, result);
+    // 1020 items: a block that pushes 4 more fits, one that pushes 5 overflows.
+    for ([_]struct { pushes: usize, fits: bool }{
+        .{ .pushes = 4, .fits = true },
+        .{ .pushes = 5, .fits = false },
+    }) |case| {
+        var program = TestProgram{};
+        try program.repeat(.PUSH0, 1020);
+        const target = try program.pushLabel();
+        try program.op(.JUMP);
+        try program.jumpdest(target);
+        try program.repeat(.PUSH0, case.pushes);
+        try program.op(.STOP);
+        const outcome = try program.run();
+        if (case.fits) try testing.expect(outcome.success) else try outcome.expectHalt();
     }
 
-    // Clear stack
-    while (frame.stack.len() > 0) {
-        _ = try frame.stack.pop();
-    }
+    // 5 items: a block that needs 3 and grows the stack by 1 runs.
+    var valid = TestProgram{};
+    try valid.repeat(.PUSH0, 5);
+    const valid_target = try valid.pushLabel();
+    try valid.op(.JUMP);
+    try valid.jumpdest(valid_target);
+    try valid.repeat(.ADD, 2);
+    try valid.repeat(.PUSH0, 3);
+    try valid.returnTop(1);
+    const valid_outcome = try valid.run();
+    try testing.expect(valid_outcome.success);
+    try testing.expectEqual(@as(u256, 0), try valid_outcome.word(0));
+}
 
-    // Test stack overflow check
-    {
-        // Fill stack to near maximum (leave room for testing)
-        const near_max = 1020;
-        for (0..near_max) |i| {
-            try frame.stack.push(@as(u256, i));
-        }
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        // max_stack of 10 would overflow (1020 + 10 > 1024)
-        cursor[0].metadata = .{ .jump_dest = .{ .gas = 100, .min_stack = 0, .max_stack = 10 } };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        const result = TestFrame.JumpHandlers.jumpdest(frame, dispatch);
-        try testing.expectError(TestFrame.Error.StackOverflow, result);
-    }
-
-    // Clear stack
-    while (frame.stack.len() > 0) {
-        _ = try frame.stack.pop();
-    }
-
-    // Test valid stack requirements
-    {
-        // Set stack with 5 items
-        for (0..5) |i| {
-            try frame.stack.push(@as(u256, i));
-        }
-
-        var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-        const mock_handler = struct {
-            fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-                _ = f;
-                _ = d;
-                return TestFrame.Success.stop;
-            }
-        }.handler;
-
-        cursor[0] = .{ .opcode_handler = &mock_handler };
-        cursor[1] = .{ .opcode_handler = &mock_handler };
-
-        // Valid requirements: min=3 (we have 5), max=2 (5+2=7 < 1024)
-        cursor[0].metadata = .{ .jump_dest = .{ .gas = 100, .min_stack = 3, .max_stack = 2 } };
-
-        const dispatch = TestFrame.Dispatch{
-            .cursor = &cursor,
-            .bytecode_length = 0,
-        };
-
-        _ = try TestFrame.JumpHandlers.jumpdest(frame, dispatch);
-        // Should succeed - no error
-    }
+/// 1022 items, a JUMP and a taken JUMPI, then two pushes fill the stack to 1024;
+/// `with_pc` appends a PC that has no room left.
+fn maxDepthProgram(with_pc: bool) !TestProgram.Outcome {
+    var program = TestProgram{};
+    try program.repeat(.PUSH0, 1022);
+    const after_jump = try program.pushLabel();
+    try program.op(.JUMP);
+    try program.jumpdest(after_jump);
+    try program.push1(1);
+    const after_jumpi = try program.pushLabel();
+    try program.op(.JUMPI);
+    try program.jumpdest(after_jumpi);
+    try program.repeat(.PUSH0, 2);
+    if (with_pc) try program.op(.PC);
+    try program.op(.STOP);
+    return program.run();
 }
 
 test "Jump operations - maximum stack depth" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Fill stack to near maximum
-    const max_items = 1022; // Leave room for 2 items
-    for (0..max_items) |i| {
-        try frame.stack.push(@as(u256, i));
-    }
-
-    // JUMP should work with full stack (pops 1)
-    try frame.stack.push(100);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.JumpHandlers.jump(frame, dispatch);
-    try testing.expectEqual(@as(usize, max_items), frame.stack.len());
-
-    // JUMPI should work with full stack (pops 2)
-    try frame.stack.push(1);
-    try frame.stack.push(200);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.JumpHandlers.jumpi(frame, dispatch);
-    try testing.expectEqual(@as(usize, max_items), frame.stack.len());
-
-    // PC with full stack should fail
-    // Fill to maximum
-    try frame.stack.push(0);
-    try frame.stack.push(0);
-
-    var cursor: [2]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    const mock_handler = struct {
-        fn handler(f: TestFrame, d: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = f;
-            _ = d;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-    cursor[1] = .{ .opcode_handler = &mock_handler };
-
-    cursor[0].metadata = .{ .pc = .{ .value = 42 } };
-
-    dispatch = TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-
-    const result = TestFrame.JumpHandlers.pc(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackOverflow, result);
+    const full = try maxDepthProgram(false);
+    try testing.expect(full.success);
+    const overflow = try maxDepthProgram(true);
+    try overflow.expectHalt();
 }
 
 test "JUMPI opcode - pattern analysis" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Common JUMPI patterns
-    const patterns = [_]struct {
-        name: []const u8,
-        setup: fn (*TestFrame) anyerror!void,
-        destination: u256,
-        should_jump: bool,
-    }{
-        .{
-            .name = "after equality check",
-            .setup = struct {
-                fn setup(f: *TestFrame) !void {
-                    // Simulate: PUSH 5, PUSH 5, EQ, JUMPI
-                    const eq_result: u256 = 1; // 5 == 5
-                    try f.stack.push(eq_result);
-                }
-            }.setup,
-            .destination = 100,
-            .should_jump = true,
-        },
-        .{
-            .name = "after inequality check",
-            .setup = struct {
-                fn setup(f: *TestFrame) !void {
-                    // Simulate: PUSH 5, PUSH 6, EQ, JUMPI
-                    const eq_result: u256 = 0; // 5 != 6
-                    try f.stack.push(eq_result);
-                }
-            }.setup,
-            .destination = 200,
-            .should_jump = false,
-        },
-        .{
-            .name = "after ISZERO true",
-            .setup = struct {
-                fn setup(f: *TestFrame) !void {
-                    // Simulate: PUSH 0, ISZERO, JUMPI
-                    const iszero_result: u256 = 1; // 0 == 0
-                    try f.stack.push(iszero_result);
-                }
-            }.setup,
-            .destination = 300,
-            .should_jump = true,
-        },
-        .{
-            .name = "after ISZERO false",
-            .setup = struct {
-                fn setup(f: *TestFrame) !void {
-                    // Simulate: PUSH 5, ISZERO, JUMPI
-                    const iszero_result: u256 = 0; // 5 != 0
-                    try f.stack.push(iszero_result);
-                }
-            }.setup,
-            .destination = 400,
-            .should_jump = false,
-        },
-        .{
-            .name = "after LT true",
-            .setup = struct {
-                fn setup(f: *TestFrame) !void {
-                    // Simulate: PUSH 10, PUSH 5, LT, JUMPI
-                    const lt_result: u256 = 1; // 5 < 10
-                    try f.stack.push(lt_result);
-                }
-            }.setup,
-            .destination = 500,
-            .should_jump = true,
-        },
+    const patterns = [_]struct { name: []const u8, code: []const u8, should_jump: bool }{
+        // PUSH1 5, PUSH1 5, EQ
+        .{ .name = "after equality check", .code = &.{ 0x60, 0x05, 0x60, 0x05, 0x14 }, .should_jump = true },
+        // PUSH1 5, PUSH1 6, EQ
+        .{ .name = "after inequality check", .code = &.{ 0x60, 0x05, 0x60, 0x06, 0x14 }, .should_jump = false },
+        // PUSH1 0, ISZERO
+        .{ .name = "after ISZERO true", .code = &.{ 0x60, 0x00, 0x15 }, .should_jump = true },
+        // PUSH1 5, ISZERO
+        .{ .name = "after ISZERO false", .code = &.{ 0x60, 0x05, 0x15 }, .should_jump = false },
+        // PUSH1 10, PUSH1 5, LT: 5 < 10
+        .{ .name = "after LT true", .code = &.{ 0x60, 0x0a, 0x60, 0x05, 0x10 }, .should_jump = true },
+        // PUSH1 5, PUSH1 10, LT: 10 < 5
+        .{ .name = "after LT false", .code = &.{ 0x60, 0x05, 0x60, 0x0a, 0x10 }, .should_jump = false },
     };
-
     for (patterns) |pattern| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        // Setup condition
-        try pattern.setup(&frame);
-
-        // Push destination (destination goes on top of condition)
-        try frame.stack.push(pattern.destination);
-
-        const dispatch = createMockDispatch();
-        const result = TestFrame.JumpHandlers.jumpi(frame, dispatch);
-
-        if (pattern.should_jump) {
-            try testing.expectEqual(TestFrame.Success.Stop, try result);
-        } else {
-            try testing.expectEqual(TestFrame.Success.stop, try result);
-        }
+        var program = TestProgram{};
+        for (pattern.code) |b| try program.byte(b);
+        const expected: u256 = @intFromBool(pattern.should_jump);
+        testing.expectEqual(expected, try program.branch()) catch |err| {
+            log.err("JUMPI pattern '{s}' took the wrong path", .{pattern.name});
+            return err;
+        };
     }
 }

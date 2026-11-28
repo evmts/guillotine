@@ -29,10 +29,12 @@ const memory_fuzz = @import("memory_fuzz.zig");
 const storage_journal_fuzz = @import("storage_journal_fuzz.zig");
 const arithmetic_u256_fuzz = @import("arithmetic_u256_fuzz.zig");
 const differential_evm_fuzz = @import("differential_evm_fuzz.zig");
+const superinstruction_fuzz = @import("superinstruction_fuzz.zig");
 const precompiles_fuzz = @import("precompiles_fuzz.zig");
 const trie_fuzz = @import("trie_fuzz.zig");
 const eip_hardfork_fuzz = @import("eip_hardfork_fuzz.zig");
 const c_api_fuzz = @import("c_api_fuzz.zig");
+const limb_fast_paths_fuzz = @import("limb_fast_paths_fuzz.zig");
 
 const TargetFn = *const fn (void, []const u8) anyerror!void;
 
@@ -48,6 +50,7 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "differential_hardforks", .weight = 10, .max_len = 160, .func = differential_evm_fuzz.fuzzMultiHardforkDifferential },
     .{ .name = "differential_create", .weight = 8, .max_len = 160, .func = differential_evm_fuzz.fuzzCreateAndCreate2Parity },
     .{ .name = "differential_jumps_memory", .weight = 12, .max_len = 192, .func = differential_evm_fuzz.fuzzStaticJumpsMemoryAndReturnData },
+    .{ .name = "superinstructions", .weight = 12, .max_len = 192, .func = superinstruction_fuzz.fuzzSuperinstructions },
     .{ .name = "arithmetic_u256", .weight = 14, .max_len = 128, .func = arithmetic_u256_fuzz.fuzzBinaryAndTernaryArithmetic },
     .{ .name = "arithmetic_mulmod_push_div", .weight = 6, .max_len = 128, .func = arithmetic_u256_fuzz.fuzzMulmodAndPushDiv },
     .{ .name = "bytecode_oracle", .weight = 8, .max_len = 512, .func = bytecode_fuzz.fuzzBytecodeJumpdestOracle },
@@ -63,9 +66,11 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "bytecode_block_info_invalid", .weight = 4, .max_len = 128, .func = bytecode_fuzz.fuzzBlockInfoStopsAtInvalidOpcodes },
     .{ .name = "bytecode_analyze_jumps", .weight = 4, .max_len = 128, .func = bytecode_fuzz.fuzzBytecodeAnalyzeStaticJumps },
     .{ .name = "memory_model", .weight = 8, .max_len = 192, .func = memory_fuzz.fuzzMemoryModel },
+    .{ .name = "frame_memory_pool", .weight = 6, .max_len = 192, .func = memory_fuzz.fuzzFrameMemoryPool },
     .{ .name = "storage_db", .weight = 8, .max_len = 192, .func = storage_journal_fuzz.fuzzDatabaseSnapshotsAndViews },
     .{ .name = "storage_slot_store", .weight = 8, .max_len = 192, .func = storage_journal_fuzz.fuzzSlotStoreAndOverlayDirtiness },
     .{ .name = "storage_journal", .weight = 6, .max_len = 192, .func = storage_journal_fuzz.fuzzJournalOriginalStorageIndex },
+    .{ .name = "storage_sequence", .weight = 8, .max_len = 384, .func = storage_journal_fuzz.fuzzStorageSequenceModel },
     .{ .name = "access_list", .weight = 4, .max_len = 128, .func = storage_journal_fuzz.fuzzAccessListWarmCold },
     .{ .name = "precompiles_hash", .weight = 5, .max_len = 256, .func = precompiles_fuzz.fuzzSha256AndIdentityAndRipemd },
     .{ .name = "precompiles_modexp", .weight = 6, .max_len = 128, .func = precompiles_fuzz.fuzzModExpOracle },
@@ -85,6 +90,9 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "c_api_bytecode_null", .weight = 2, .max_len = 64, .func = c_api_fuzz.fuzzBytecodeCNullSafety },
     .{ .name = "c_api_trace_budget", .weight = 2, .max_len = 8, .func = c_api_fuzz.fuzzSimulateIsolationAndTraceBudget },
     .{ .name = "c_api_handle_lifetime", .weight = 2, .max_len = 48, .func = c_api_fuzz.fuzzCApiHandleLifetime },
+    .{ .name = "limb_calldataload", .weight = 4, .max_len = 96, .func = limb_fast_paths_fuzz.fuzzCalldataLoadBoundaries },
+    .{ .name = "limb_addmod", .weight = 4, .max_len = 104, .func = limb_fast_paths_fuzz.fuzzAddmodModulusEdges },
+    .{ .name = "limb_exp", .weight = 4, .max_len = 72, .func = limb_fast_paths_fuzz.fuzzExpLimbBoundaries },
 };
 
 const INTERESTING_BYTES = [_]u8{

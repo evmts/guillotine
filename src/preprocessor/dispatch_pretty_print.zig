@@ -28,7 +28,6 @@ pub fn DispatchDebugInfo(comptime FrameType: type) type {
             opcode_handler,
             jump_dest,
             push_inline,
-            push_pointer,
             pc,
             jump_static,
             first_block_gas,
@@ -37,7 +36,6 @@ pub fn DispatchDebugInfo(comptime FrameType: type) type {
 
         pub const MetadataInfo = union(enum) {
             push_inline: struct { value: u64 },
-            push_pointer: struct { value_ptr: *const FrameType.WordType, value: FrameType.WordType },
             jump_dest: struct {
                 gas: u32,
                 min_stack: u16,
@@ -294,14 +292,6 @@ pub fn pretty_print(
                         }
                     }
                 },
-                .push_pointer => {
-                    try output.print(allocator, "{s}PUSH_POINTER{s}", .{ Colors.green, Colors.reset });
-                    if (entry.metadata) |meta| {
-                        if (meta == .push_pointer) {
-                            try output.print(allocator, " {s}value=0x{x}{s}", .{ Colors.dim, meta.push_pointer.value, Colors.reset });
-                        }
-                    }
-                },
                 .pc => {
                     try output.print(allocator, "{s}PC{s}", .{ Colors.blue, Colors.reset });
                     if (entry.pc) |pc_val| {
@@ -359,7 +349,6 @@ const ItemKind = enum {
     opcode_handler,
     jump_dest,
     push_inline,
-    push_pointer,
     pc,
     jump_static,
     first_block_gas,
@@ -374,7 +363,6 @@ fn kindOf(comptime Item: type, item: Item, expected: ItemKind) ItemKind {
         .opcode_handler => .opcode_handler,
         .jump_dest => .jump_dest,
         .push_inline => .push_inline,
-        .push_pointer => .push_pointer,
         .pc => .pc,
         .jump_static => .jump_static,
         .first_block_gas => .first_block_gas,
@@ -387,10 +375,37 @@ fn itemTypeOf(comptime DebugInfo: type, kind: ItemKind) DebugInfo.ItemType {
         .opcode_handler => .opcode_handler,
         .jump_dest => .jump_dest,
         .push_inline => .push_inline,
-        .push_pointer => .push_pointer,
         .pc => .pc,
         .jump_static => .jump_static,
         .first_block_gas => .first_block_gas,
+    };
+}
+
+/// Number of inline operand limbs the schedule builder stores after the handler of the
+/// fused PUSH + op that `op_data` decodes to. Mirrors `Dispatch.handleFusionOperation`,
+/// `handleShiftFusion` and `handleMemoryFusion`: the address mask and an out-of-range
+/// memory offset have a dedicated handler and no operand.
+fn fusedOperandLimbs(comptime FrameType: type, op_data: anytype) u8 {
+    const Dispatch = FrameType.Dispatch;
+    return switch (op_data) {
+        .push_and_fusion => |fusion| if (fusion.value == Dispatch.address_mask)
+            0
+        else
+            Dispatch.operandLimbCount(fusion.value),
+        inline .push_add_fusion,
+        .push_mul_fusion,
+        .push_sub_fusion,
+        .push_div_fusion,
+        .push_or_fusion,
+        .push_xor_fusion,
+        .push_add_dup1,
+        => |fusion| Dispatch.operandLimbCount(fusion.value),
+        .push_shl_fusion, .push_shr_fusion => 1,
+        inline .push_mload_fusion,
+        .push_mstore_fusion,
+        .push_mstore8_fusion,
+        => |fusion| if (fusion.value > std.math.maxInt(u64)) 0 else 1,
+        else => 0,
     };
 }
 
@@ -799,7 +814,20 @@ pub fn getDebugInfo(
             },
 
             // Handle other fusion types
-            .push_add_fusion, .push_mul_fusion, .push_sub_fusion, .push_div_fusion, .push_and_fusion, .push_or_fusion, .push_xor_fusion, .push_mload_fusion, .push_mstore_fusion, .push_mstore8_fusion, .push_add_dup1 => {
+            .push_add_fusion,
+            .push_mul_fusion,
+            .push_sub_fusion,
+            .push_div_fusion,
+            .push_and_fusion,
+            .push_or_fusion,
+            .push_xor_fusion,
+            .push_shl_fusion,
+            .push_shr_fusion,
+            .push_mload_fusion,
+            .push_mstore_fusion,
+            .push_mstore8_fusion,
+            .push_add_dup1,
+            => {
                 if (schedule_idx >= schedule_items.len) {
                     try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Schedule underrun", "fusion handler", "end of schedule");
                     break;
@@ -835,45 +863,33 @@ pub fn getDebugInfo(
                 }
                 schedule_idx += 1;
 
-                // Expect the fused push value: inline when it fits 64 bits, otherwise a
-                // pointer into the schedule's value arena.
-                if (schedule_idx < schedule_items.len) {
-                    const fused_value: u256 = switch (op_data) {
-                        inline .push_add_fusion, .push_mul_fusion, .push_sub_fusion, .push_div_fusion, .push_and_fusion, .push_or_fusion, .push_xor_fusion, .push_mload_fusion, .push_mstore_fusion, .push_mstore8_fusion, .push_add_dup1 => |fusion| fusion.value,
-                        else => return error.UnexpectedPushFusionMetadata,
-                    };
+                // The fused operand follows as inline limbs, least significant first.
+                var limb: u8 = 0;
+                const limbs = fusedOperandLimbs(FrameType, op_data);
+                while (limb < limbs and schedule_idx < schedule_items.len) : (limb += 1) {
                     const metadata_item = schedule_items[schedule_idx];
-                    switch (kindOf(Item, metadata_item, if (fused_value <= std.math.maxInt(u64)) .push_inline else .push_pointer)) {
-                        .push_inline => {
-                            const meta = metadata_item.push_inline;
-                            try entries.append(allocator, .{
-                                .schedule_index = schedule_idx,
-                                .pc = @intCast(bytecode_pc),
-                                .item_type = .push_inline,
-                                .handler_ptr = null,
-                                .handler_name = null,
-                                .metadata = .{ .push_inline = .{ .value = meta.value } },
-                                .expected_from_bytecode = null,
-                                .validation_status = .valid,
-                            });
-                        },
-                        .push_pointer => {
-                            const meta = metadata_item.push_pointer;
-                            try entries.append(allocator, .{
-                                .schedule_index = schedule_idx,
-                                .pc = @intCast(bytecode_pc),
-                                .item_type = .push_pointer,
-                                .handler_ptr = null,
-                                .handler_name = null,
-                                .metadata = .{ .push_pointer = .{ .value_ptr = meta.value_ptr, .value = @truncate(fused_value) } }, // Value expected from the bytecode
-                                .expected_from_bytecode = null,
-                                .validation_status = .valid,
-                            });
-                        },
-                        else => |kind| {
-                            try addValidationError(&debug_info, schedule_idx, bytecode_pc, "Expected fusion value metadata", "push_inline or push_pointer", @tagName(kind));
-                        },
+                    const kind = kindOf(Item, metadata_item, .push_inline);
+                    if (kind != .push_inline) {
+                        try addValidationError(
+                            &debug_info,
+                            schedule_idx,
+                            bytecode_pc,
+                            "Expected fusion value metadata",
+                            "push_inline",
+                            @tagName(kind),
+                        );
+                        break;
                     }
+                    try entries.append(allocator, .{
+                        .schedule_index = schedule_idx,
+                        .pc = @intCast(bytecode_pc),
+                        .item_type = .push_inline,
+                        .handler_ptr = null,
+                        .handler_name = null,
+                        .metadata = .{ .push_inline = .{ .value = metadata_item.push_inline.value } },
+                        .expected_from_bytecode = null,
+                        .validation_status = .valid,
+                    });
                     schedule_idx += 1;
                 }
             },
@@ -903,8 +919,26 @@ pub fn getDebugInfo(
             // PC occupies a handler and one metadata item.
             .pc => schedule_idx += 2,
 
-            // ISZERO_JUMPI: handler, target cursor and two blocks' metadata.
-            .iszero_jumpi => schedule_idx += 4,
+            // ISZERO_JUMPI and EQ/LT/GT_JUMPI: handler, target cursor and two blocks' metadata.
+            .iszero_jumpi, .compare_jumpi => {
+                if (schedule_idx < schedule_items.len and
+                    kindOf(Item, schedule_items[schedule_idx], .opcode_handler) == .opcode_handler)
+                {
+                    const handler_ptr = @as(*const anyopaque, @ptrCast(schedule_items[schedule_idx].opcode_handler));
+                    const handler_info = debug_info.handler_map.get(handler_ptr);
+                    try entries.append(allocator, .{
+                        .schedule_index = schedule_idx,
+                        .pc = @intCast(bytecode_pc),
+                        .item_type = .opcode_handler,
+                        .handler_ptr = handler_ptr,
+                        .handler_name = if (handler_info) |info| info.name else "UNKNOWN",
+                        .metadata = null,
+                        .expected_from_bytecode = null,
+                        .validation_status = .valid,
+                    });
+                }
+                schedule_idx += 4;
+            },
 
             // Dynamic JUMP and JUMPI are a bare handler.
             .jump, .jumpi => schedule_idx += 1,
@@ -913,7 +947,8 @@ pub fn getDebugInfo(
         // The builder inserts BLOCK_BEGIN and its jump_dest metadata after an
         // instruction that ends a basic block by falling through.
         // A static conditional jump enters its fall-through block itself.
-        const enters_own_successor = op_data == .push_jumpi_fusion or op_data == .iszero_jumpi;
+        const enters_own_successor = op_data == .push_jumpi_fusion or op_data == .iszero_jumpi or
+            op_data == .compare_jumpi;
         if (!enters_own_successor and try FrameType.Dispatch.blockBeginFollows(bytecode_iter.bytecode, bytecode_pc, bytecode_iter.pc)) {
             if (schedule_idx + 1 < schedule_items.len) {
                 const handler_item = schedule_items[schedule_idx];

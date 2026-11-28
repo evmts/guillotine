@@ -31,6 +31,29 @@ This module handles all persistent state for EVM execution including account bal
 - **`database_proxy.zig`** - `DatabaseProxy`: pass-through, static (read-only, EIP-214) and write-buffering views of a database
 - **`slot_store.zig`** - `SlotStore`: storage slots of one database layer with a per-address key list and non-zero count
 - **`slot_hash.zig`** - The one hash of `(address, slot)` shared by the access list, the journal and the slot stores, so SLOAD and SSTORE hash a slot once
+- **`slot_key.zig`** - The padding-free `(address, slot)` key (52 bytes) shared by the slot stores and the journal's original-value index, and the word-wise key comparison the access list uses too
+- **`undo_log.zig`** - `UndoLog`: the database's undo log as a one-byte order stream plus one payload array per kind of write (accounts, slots, code)
+- **`database_undo_test.zig`** - Rollback order, discarded-layer and snapshot-position tests for `Database`
+- **`database_undo_oom_test.zig`** - Allocation-failure tests for `Database` writes and rollbacks
+
+### Layouts
+
+Sizes with the default 256-bit word. Each is pinned by a compile-time check next to its type.
+
+| Type | Bytes | Where |
+| --- | --- | --- |
+| `SlotKey` (slot store key, journal index key) | 52, align 4 | `slot_key.zig` |
+| `AccessList.StorageKey` (warm slot; the list also stores each entry's 32-bit hash) | 52, align 4 | `access_list.zig` |
+| Journal entry | 96, align 4 | `journal_entry.zig` |
+| Journal original-value index value (value + entry index) | 36, align 4 | `journal.zig` |
+| Undo tag (kind, layer, previous state, live) | 1 | `undo_log.zig` |
+| Undo payload of a slot write (key + previous value) | 84, align 4 | `undo_log.zig` |
+| Undo payload of an account write (account + address) | 160 | `undo_log.zig` |
+| Undo payload of a code insertion (code hash) | 32 | `undo_log.zig` |
+
+Words wider than four bytes are stored under-aligned in these types, so a 20-byte
+address is followed directly by the word after it. A slot key therefore has no
+padding and two keys are equal exactly when their bytes are equal.
 
 ### Benchmarking and Testing
 

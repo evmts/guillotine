@@ -298,1201 +298,1018 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
+const primitives = @import("voltaire");
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
+const test_address_utils = @import("address_utils.zig");
 
-// Test configuration with database enabled
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = @import("../storage/memory_database.zig").MemoryDatabase, // Always provide database type
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
-};
-
-const TestFrame = Frame(test_config);
-const TestHandlers = Handlers(TestFrame);
-
-// Mock EVM for testing
-const MockEvm = struct {
-    storage: std.AutoHashMap(StorageKey, u256),
-    transient_storage: std.AutoHashMap(StorageKey, u256),
-    accessed_slots: std.AutoHashMap(StorageKey, void),
-    is_static: bool = false,
-    database: MockDatabase, // Mock database for Frame.init compatibility
-
-    const StorageKey = struct {
-        address: Address,
-        slot: u256,
-    };
-
-    pub fn init(allocator: std.mem.Allocator) MockEvm {
-        return .{
-            .storage = std.AutoHashMap(StorageKey, u256).init(allocator),
-            .transient_storage = std.AutoHashMap(StorageKey, u256).init(allocator),
-            .accessed_slots = std.AutoHashMap(StorageKey, void).init(allocator),
-            .database = MockDatabase{},
-        };
-    }
-
-    pub fn deinit(self: *MockEvm) void {
-        self.storage.deinit();
-        self.transient_storage.deinit();
-        self.accessed_slots.deinit();
-    }
-
-    pub fn access_storage_slot(self: *MockEvm, address: Address, slot: u256) !u64 {
-        const key = StorageKey{ .address = address, .slot = slot };
-        try self.accessed_slots.put(key, {});
-        return 0; // Return 0 gas cost for testing
-    }
-
-    pub fn get_storage(self: *MockEvm, address: Address, slot: u256) u256 {
-        const key = StorageKey{ .address = address, .slot = slot };
-        return self.storage.get(key) orelse 0;
-    }
-
-    pub fn set_storage(self: *MockEvm, address: Address, slot: u256, value: u256) !void {
-        const key = StorageKey{ .address = address, .slot = slot };
-        try self.storage.put(key, value);
-    }
-
-    pub fn get_transient_storage(self: *MockEvm, address: Address, slot: u256) u256 {
-        const key = StorageKey{ .address = address, .slot = slot };
-        return self.transient_storage.get(key) orelse 0;
-    }
-
-    pub fn set_transient_storage(self: *MockEvm, address: Address, slot: u256, value: u256) !void {
-        const key = StorageKey{ .address = address, .slot = slot };
-        try self.transient_storage.put(key, value);
-    }
-
-    pub fn get_is_static(self: *const MockEvm) bool {
-        return self.is_static;
-    }
-
-    // Mock database struct for compatibility
-    const MockDatabase = struct {
-        pub fn get_storage(self: *const MockDatabase, address: [20]u8, slot: u256) !u256 {
-            _ = self;
-            _ = address;
-            _ = slot;
-            return 0; // Mock implementation
-        }
-
-        pub fn set_storage(self: *MockDatabase, address: [20]u8, slot: u256, value: u256) !void {
-            _ = self;
-            _ = address;
-            _ = slot;
-            _ = value;
-            // Mock implementation
-        }
-
-        pub fn get_transient_storage(self: *const MockDatabase, address: [20]u8, slot: u256) !u256 {
-            _ = self;
-            _ = address;
-            _ = slot;
-            return 0; // Mock implementation
-        }
-
-        pub fn set_transient_storage(self: *MockDatabase, address: [20]u8, slot: u256, value: u256) !void {
-            _ = self;
-            _ = address;
-            _ = slot;
-            _ = value;
-            // Mock implementation
-        }
-    };
-};
-
-fn createTestFrame(allocator: std.mem.Allocator, evm: *MockEvm) !TestFrame {
-    _ = @import("../storage/memory_database.zig").MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrCast(evm));
-    var frame = try TestFrame.init(allocator, 1_000_000, Address.ZERO_ADDRESS, value.*, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
+fn testAddress(tag: u8) primitives.Address {
+    return .{ .bytes = [_]u8{tag} ++ @as([19]u8, @splat(0)) };
 }
 
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
+const test_caller = testAddress(0x10);
+const test_contract = testAddress(0x20);
+const test_other = testAddress(0x30);
+const test_gas: u64 = 1_000_000;
+const max_u256 = std.math.maxInt(u256);
+
+/// Test-only bytecode builder. Pushes use the narrowest PUSHn (every PUSHn costs 3 gas).
+const TestProgram = struct {
+    code: [4096]u8 = undefined,
+    len: usize = 0,
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    fn push(self: *TestProgram, value: u256) !void {
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        var first: usize = 0;
+        while (first < 31 and bytes[first] == 0) first += 1;
+        try self.byte(@backingInt(Opcode.PUSH1) + @as(u8, @intCast(31 - first)));
+        for (bytes[first..]) |b| try self.byte(b);
+    }
+
+    fn pushAddress(self: *TestProgram, address: primitives.Address) !void {
+        try self.push(test_address_utils.toWord(u256, address));
+    }
+
+    /// SSTORE or TSTORE of `value` at `slot` (the slot is the top operand).
+    fn store(self: *TestProgram, opcode: Opcode, slot: u256, value: u256) !void {
+        try self.push(value);
+        try self.push(slot);
+        try self.op(opcode);
+    }
+
+    /// SLOAD or TLOAD of `slot`; leaves the loaded word on the stack.
+    fn load(self: *TestProgram, opcode: Opcode, slot: u256) !void {
+        try self.push(slot);
+        try self.op(opcode);
+    }
+
+    /// Ends a measurement started with `GAS`: leaves (gas at start - gas now) on the stack.
+    /// The value includes 2 gas for this closing `GAS`.
+    fn endMeasure(self: *TestProgram) !void {
+        try self.op(.GAS);
+        try self.op(.SWAP1);
+        try self.op(.SUB);
+    }
+
+    /// Calls this contract itself with one byte of calldata; the callee code starts at the
+    /// `JUMPDEST` placed by `branchTarget`. The output lands in memory [0, 32).
+    fn callSelf(self: *TestProgram, opcode: Opcode) !void {
+        try self.push(32);
+        try self.push(0);
+        try self.push(1);
+        try self.push(0);
+        if (opcode == .CALL) try self.push(0);
+        try self.pushAddress(test_contract);
+        try self.op(.GAS);
+        try self.op(opcode);
+    }
+
+    /// `CALLDATASIZE PUSH2 target JUMPI`: jumps when there is calldata. Returns the index
+    /// of the PUSH2 immediate that `branchTarget` fills in.
+    fn branchOnCalldata(self: *TestProgram) !usize {
+        try self.op(.CALLDATASIZE);
+        try self.op(.PUSH2);
+        const at = self.len;
+        try self.byte(0);
+        try self.byte(0);
+        try self.op(.JUMPI);
+        return at;
+    }
+
+    fn branchTarget(self: *TestProgram, at: usize) !void {
+        self.code[at] = @intCast(self.len >> 8);
+        self.code[at + 1] = @intCast(self.len & 0xff);
+        try self.op(.JUMPDEST);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: u8) !void {
+        for (0..count) |index| {
+            try self.push(index * 32);
+            try self.op(.MSTORE);
         }
-    }.handler;
+        try self.push(@as(u256, count) * 32);
+        try self.push(0);
+        try self.op(.RETURN);
+    }
 
-    var cursor: [1]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
+    fn slice(self: *const TestProgram) []const u8 {
+        return self.code[0..self.len];
+    }
+};
 
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .jump_table = undefined, // Mock dispatch doesn't need jump table
-    };
+const Outcome = struct {
+    result: TestEvm.CallResult,
+    /// Gas charged to the transaction, including the 21000 intrinsic gas.
+    gas_used: u64,
+
+    /// The `index`-th returned word; word 0 is the item that was on top of the stack.
+    fn word(self: *const Outcome, index: usize) !u256 {
+        if ((index + 1) * 32 > self.result.output.len) return error.WordNotReturned;
+        return std.mem.readInt(u256, self.result.output[index * 32 ..][0..32], .big);
+    }
+
+    /// An exceptional halt: neither success nor REVERT, and all gas consumed.
+    fn halted(self: *const Outcome) bool {
+        return !self.result.success and !self.result.reverted and self.result.gas_left == 0;
+    }
+
+    fn deinit(self: *Outcome) void {
+        self.result.deinit(testing.allocator);
+    }
+};
+
+/// Test-only state: a database with deployed contracts, and transactions run against it.
+const TestWorld = struct {
+    db: TestEvm.Db,
+
+    fn init() TestWorld {
+        return .{ .db = TestEvm.Db.init(testing.allocator) };
+    }
+
+    fn deinit(self: *TestWorld) void {
+        self.db.deinit();
+    }
+
+    fn deploy(self: *TestWorld, address: primitives.Address, code: []const u8) !void {
+        const code_hash = try self.db.set_code(code);
+        try self.db.set_account(address.bytes, .{
+            .balance = 0,
+            .nonce = 1,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+    }
+
+    fn storage(self: *TestWorld, address: primitives.Address, slot: u256) !u256 {
+        return self.db.get_storage(address.bytes, slot);
+    }
+
+    /// Runs one transaction from `test_caller` to `to` with empty calldata.
+    fn run(self: *TestWorld, to: primitives.Address, gas: u64) !Outcome {
+        var evm = try TestEvm.init(testing.allocator, &self.db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, test_caller);
+        defer evm.deinit();
+        const result = evm.call(.{ .call = .{
+            .caller = test_caller,
+            .to = to,
+            .value = 0,
+            .input = &.{},
+            .gas = gas,
+        } });
+        return .{ .result = result, .gas_used = gas - result.gas_left };
+    }
+
+    /// Deploys `program` at `test_contract` and runs it with `test_gas`.
+    fn runProgram(self: *TestWorld, program: *const TestProgram) !Outcome {
+        try self.deploy(test_contract, program.slice());
+        return self.run(test_contract, test_gas);
+    }
+};
+
+/// Runs `inner` as the target of a STATICCALL from an outer contract and returns the
+/// STATICCALL success flag. `inner` runs at `test_other`.
+fn staticCallFlag(world: *TestWorld, inner: *const TestProgram) !u256 {
+    try world.deploy(test_other, inner.slice());
+    var outer = TestProgram{};
+    try outer.push(0);
+    try outer.push(0);
+    try outer.push(0);
+    try outer.push(0);
+    try outer.pushAddress(test_other);
+    try outer.op(.GAS);
+    try outer.op(.STATICCALL);
+    try outer.returnTop(1);
+    var outcome = try world.runProgram(&outer);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    return outcome.word(0);
+}
+
+/// Deploys `program` and expects its transaction to halt exceptionally.
+fn expectHalt(program: *const TestProgram) !void {
+    var world = TestWorld.init();
+    defer world.deinit();
+    var outcome = try world.runProgram(program);
+    defer outcome.deinit();
+    try testing.expect(outcome.halted());
 }
 
 test "SLOAD opcode - load from empty slot" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Load from slot 0 (empty, should return 0)
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.sload(&frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.load(.SLOAD, 0);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.word(0));
 }
 
 test "SLOAD opcode - load existing value" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Pre-store a value
-    const contract_addr = Address{ .bytes = @splat(0) };
-    try evm.set_storage(contract_addr, 42, 0xDEADBEEF);
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    frame.contract_address = contract_addr;
-
-    // Load from slot 42
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.sload(&frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0xDEADBEEF), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.load(.SLOAD, 42);
+    try program.returnTop(1);
+    try world.deploy(test_contract, program.slice());
+    try world.db.set_storage(test_contract.bytes, 42, 0xDEADBEEF);
+    var outcome = try world.run(test_contract, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0xDEADBEEF), try outcome.word(0));
 }
 
 test "SSTORE opcode - basic store" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false; // Ensure not in static context
-
-    // Store value 0x1234 at slot 100
-    try frame.stack.push(100); // slot
-    try frame.stack.push(0x1234); // value
-
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    // Verify the value was stored
-    const stored_value = evm.get_storage(frame.contract_address, 100);
-    try testing.expectEqual(@as(u256, 0x1234), stored_value);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.SSTORE, 100, 0x1234);
+    try program.load(.SLOAD, 100);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0x1234), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0x1234), try world.storage(test_contract, 100));
 }
 
 test "SSTORE opcode - write protection in static call" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = true; // Set static context
-
-    // Try to store in static context
-    try frame.stack.push(0); // slot
-    try frame.stack.push(42); // value
-
-    const dispatch = createMockDispatch();
-    const result = TestHandlers.sstore(&frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.WriteProtection, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var inner = TestProgram{};
+    try inner.store(.SSTORE, 0, 42);
+    try inner.op(.STOP);
+    try testing.expectEqual(@as(u256, 0), try staticCallFlag(&world, &inner));
+    try testing.expectEqual(@as(u256, 0), try world.storage(test_other, 0));
 }
 
 test "TLOAD opcode - transient storage load" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Pre-store a transient value
-    const contract_addr = Address{ .bytes = @splat(0) };
-    try evm.set_transient_storage(contract_addr, 5, 0xABCD);
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    frame.contract_address = contract_addr;
-
-    // Load from transient slot 5
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0xABCD), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.TSTORE, 5, 0xABCD);
+    try program.load(.TLOAD, 5);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0xABCD), try outcome.word(0));
 }
 
 test "TSTORE opcode - transient storage store" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // Store value 0x5678 at transient slot 10
-    try frame.stack.push(10); // slot
-    try frame.stack.push(0x5678); // value
-
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // Verify the value was stored
-    const stored_value = try evm.get_transient_storage(frame.contract_address, 10);
-    try testing.expectEqual(@as(u256, 0x5678), stored_value);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.TSTORE, 10, 0x5678);
+    try program.load(.TLOAD, 10);
+    try program.load(.SLOAD, 10);
+    try program.returnTop(2);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0x5678), try outcome.word(1));
+    try testing.expectEqual(@as(u256, 0), try world.storage(test_contract, 10));
+    // EIP-1153: transient storage is discarded when the transaction ends.
+    try testing.expectEqual(@as(u256, 0), try world.db.get_transient_storage(test_contract.bytes, 10));
 }
 
 test "TSTORE opcode - write protection in static call" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = true; // Set static context
-
-    // Try to store in static context
-    try frame.stack.push(0); // slot
-    try frame.stack.push(42); // value
-
-    const dispatch = createMockDispatch();
-    const result = TestHandlers.tstore(&frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.WriteProtection, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var inner = TestProgram{};
+    try inner.store(.TSTORE, 0, 42);
+    try inner.op(.STOP);
+    try testing.expectEqual(@as(u256, 0), try staticCallFlag(&world, &inner));
 }
 
 test "storage operations - gas consumption" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    // Each op is measured against a program that pushes the same operands and pops them.
+    var baseline = TestProgram{};
+    try baseline.push(42);
+    try baseline.push(1000);
+    try baseline.op(.POP);
+    try baseline.op(.POP);
+    try baseline.op(.STOP);
 
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // Set initial gas
-    frame.gas_remaining = 100_000;
-    const initial_gas = frame.gas_remaining;
-
-    // SSTORE to new slot (cold, expensive)
-    try frame.stack.push(1000); // slot
-    try frame.stack.push(42); // value
-
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    // Should consume significant gas
-    const gas_consumed = initial_gas - frame.gas_remaining;
-    try testing.expect(gas_consumed > 0);
-
-    // TSTORE has fixed lower cost
-    const gas_before_tstore = frame.gas_remaining;
-    try frame.stack.push(2000); // slot
-    try frame.stack.push(99); // value
-
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    const tstore_gas = gas_before_tstore - frame.gas_remaining;
-    try testing.expect(tstore_gas == GasConstants.GasWarmStorageRead);
+    var gas_baseline: u64 = 0;
+    {
+        var world = TestWorld.init();
+        defer world.deinit();
+        var outcome = try world.runProgram(&baseline);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.success);
+        gas_baseline = outcome.gas_used;
+    }
+    for ([_]Opcode{ .SSTORE, .TSTORE }) |opcode| {
+        var program = TestProgram{};
+        try program.store(opcode, 1000, 42);
+        try program.op(.STOP);
+        var world = TestWorld.init();
+        defer world.deinit();
+        var outcome = try world.runProgram(&program);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.success);
+        // SSTORE of a new non-zero value into a cold slot: 20000 + 2100 (EIP-2929). TSTORE: 100.
+        const expected: u64 = if (opcode == .SSTORE) 22100 else GasConstants.TStoreGas;
+        try testing.expectEqual(expected, outcome.gas_used - gas_baseline + 4);
+    }
 }
 
 test "SLOAD/SSTORE - multiple operations" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // Store multiple values
-    const test_data = [_]struct { slot: u256, value: u256 }{
-        .{ .slot = 0, .value = 111 },
-        .{ .slot = 1, .value = 222 },
-        .{ .slot = 100, .value = 333 },
-    };
-
-    for (test_data) |data| {
-        try frame.stack.push(data.slot);
-        try frame.stack.push(data.value);
-        const dispatch = createMockDispatch();
-        _ = try TestHandlers.sstore(&frame, dispatch);
-    }
-
-    // Read back and verify
-    for (test_data) |data| {
-        try frame.stack.push(data.slot);
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.StorageHandlers.sload(frame, dispatch);
-        try testing.expectEqual(data.value, try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    const slots = [_]u256{ 0, 1, 100 };
+    const values = [_]u256{ 111, 222, 333 };
+    var program = TestProgram{};
+    for (slots, values) |slot, value| try program.store(.SSTORE, slot, value);
+    var index = slots.len;
+    while (index > 0) : (index -= 1) try program.load(.SLOAD, slots[index - 1]);
+    try program.returnTop(slots.len);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    for (slots, values, 0..) |slot, value, word_index| {
+        try testing.expectEqual(value, try outcome.word(word_index));
+        try testing.expectEqual(value, try world.storage(test_contract, slot));
     }
 }
 
-// ====== COMPREHENSIVE TESTS ======
-
-// SLOAD edge cases
 test "SLOAD opcode - boundary values" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test loading from various slot numbers
-    const test_slots = [_]u256{
-        0, // Zero slot
-        1, // Small slot
-        255, // Byte boundary
-        256, // Word boundary
-        0xFFFFFFFF, // 32-bit max
-        std.math.maxInt(u256), // Max slot
+    var world = TestWorld.init();
+    defer world.deinit();
+    const slots = [_]u256{
+        0,
+        1,
+        255,
+        256,
+        0xFFFFFFFF,
+        max_u256,
         0xDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF,
     };
-
-    // Store unique values in each slot
-    for (test_slots, 0..) |slot, i| {
-        try evm.set_storage(frame.contract_address, slot, @as(u256, i + 1000));
-    }
-
-    // Load and verify each
-    for (test_slots, 0..) |slot, i| {
-        try frame.stack.push(slot);
-
-        const dispatch = createMockDispatch();
-        _ = try TestFrame.StorageHandlers.sload(frame, dispatch);
-
-        const loaded = try frame.stack.pop();
-        try testing.expectEqual(@as(u256, i + 1000), loaded);
-    }
+    var program = TestProgram{};
+    var index = slots.len;
+    while (index > 0) : (index -= 1) try program.load(.SLOAD, slots[index - 1]);
+    try program.returnTop(slots.len);
+    try world.deploy(test_contract, program.slice());
+    for (slots, 0..) |slot, i| try world.db.set_storage(test_contract.bytes, slot, i + 1000);
+    var outcome = try world.run(test_contract, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    for (0..slots.len) |i| try testing.expectEqual(@as(u256, i + 1000), try outcome.word(i));
 }
 
 test "SLOAD opcode - access tracking" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Load from slot should mark it as accessed
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.sload(&frame, dispatch);
-
-    // Verify slot was marked as accessed
-    const key = MockEvm.StorageKey{ .address = frame.contract_address, .slot = 42 };
-    try testing.expect(evm.accessed_slots.contains(key));
-
-    _ = try frame.stack.pop(); // Clear result
+    // EIP-2929: the first SLOAD of a slot is cold (2100), a repeated one is warm (100).
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.op(.GAS);
+    try program.load(.SLOAD, 42);
+    try program.op(.POP);
+    try program.endMeasure();
+    try program.op(.GAS);
+    try program.load(.SLOAD, 42);
+    try program.op(.POP);
+    try program.endMeasure();
+    try program.returnTop(2);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // Each measurement adds PUSH (3), POP (2) and the closing GAS (2).
+    try testing.expectEqual(@as(u256, 100 + 7), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 2100 + 7), try outcome.word(1));
 }
 
-// SSTORE comprehensive tests
 test "SSTORE opcode - overwrite patterns" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // Test various overwrite scenarios
-    const slot: u256 = 100;
-
-    // Store initial value
-    try frame.stack.push(slot);
-    try frame.stack.push(0xAAAA);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    // Overwrite with different value
-    try frame.stack.push(slot);
-    try frame.stack.push(0xBBBB);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    // Overwrite with zero (clearing)
-    try frame.stack.push(slot);
-    try frame.stack.push(0);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    // Verify final state
-    const final_value = evm.get_storage(frame.contract_address, slot);
-    try testing.expectEqual(@as(u256, 0), final_value);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.SSTORE, 100, 0xAAAA);
+    try program.load(.SLOAD, 100);
+    try program.store(.SSTORE, 100, 0xBBBB);
+    try program.load(.SLOAD, 100);
+    try program.store(.SSTORE, 100, 0);
+    try program.load(.SLOAD, 100);
+    try program.returnTop(3);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0xBBBB), try outcome.word(1));
+    try testing.expectEqual(@as(u256, 0xAAAA), try outcome.word(2));
+    try testing.expectEqual(@as(u256, 0), try world.storage(test_contract, 100));
 }
 
 test "SSTORE opcode - gas edge cases" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    // EIP-2200/EIP-2929 costs, slots originally zero, one transaction.
+    const Case = struct { slot: u256, value: u256, cost: u256 };
+    const cases = [_]Case{
+        .{ .slot = 1, .value = 100, .cost = 22100 }, // new slot: cold 2100 + set 20000
+        .{ .slot = 1, .value = 200, .cost = 100 }, // dirty slot: warm read
+        .{ .slot = 1, .value = 0, .cost = 100 }, // dirty slot cleared: warm read
+        .{ .slot = 2, .value = 300, .cost = 22100 }, // new slot
+        .{ .slot = 2, .value = 300, .cost = 100 }, // no-op: warm read
+    };
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    for (cases) |case| {
+        try program.op(.GAS);
+        try program.store(.SSTORE, case.slot, case.value);
+        try program.endMeasure();
+    }
+    try program.returnTop(cases.len);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    for (cases, 0..) |case, i| {
+        // Each measurement adds two pushes (6) and the closing GAS (2).
+        try testing.expectEqual(case.cost + 8, try outcome.word(cases.len - 1 - i));
+    }
+    try testing.expectEqual(@as(u256, 0), try world.storage(test_contract, 1));
+    try testing.expectEqual(@as(u256, 300), try world.storage(test_contract, 2));
+}
 
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
+test "SSTORE opcode - clearing an originally non-zero slot refunds 4800" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.SSTORE, 1, 0);
+    try program.op(.STOP);
+    try world.deploy(test_contract, program.slice());
+    try world.db.set_storage(test_contract.bytes, 1, 5);
+    var outcome = try world.run(test_contract, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // 21000 + 6 + 5000 (cold reset) = 26006 before the refund; 4800 is below 26006 / 5.
+    try testing.expectEqual(@as(u64, 26006 - 4800), outcome.gas_used);
+    try testing.expectEqual(@as(u256, 0), try world.storage(test_contract, 1));
+}
 
-    // Test different gas scenarios
-
-    // 1. Store to new slot (most expensive)
-    frame.gas_remaining = 100_000;
-    var gas_before = frame.gas_remaining;
-    try frame.stack.push(1);
-    try frame.stack.push(100);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-    const new_slot_gas = gas_before - frame.gas_remaining;
-
-    // 2. Overwrite existing non-zero with non-zero
-    gas_before = frame.gas_remaining;
-    try frame.stack.push(1);
-    try frame.stack.push(200);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-    _ = gas_before - frame.gas_remaining; // overwrite_gas (currently not used in comparisons)
-
-    // 3. Clear storage (non-zero to zero)
-    gas_before = frame.gas_remaining;
-    try frame.stack.push(1);
-    try frame.stack.push(0);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-    const clear_gas = gas_before - frame.gas_remaining;
-
-    // 4. No-op (store same value)
-    try frame.stack.push(2);
-    try frame.stack.push(300);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    gas_before = frame.gas_remaining;
-    try frame.stack.push(2);
-    try frame.stack.push(300); // Same value
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-    const noop_gas = gas_before - frame.gas_remaining;
-
-    // Verify gas relationships
-    try testing.expect(new_slot_gas > 0);
-    try testing.expect(clear_gas > 0);
-    try testing.expect(noop_gas < new_slot_gas);
+test "SSTORE opcode - refund is capped at one fifth of the gas used" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.SSTORE, 1, 1);
+    try program.store(.SSTORE, 1, 0);
+    try program.op(.STOP);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // 21000 + 6 + 22100 + 6 + 100 = 43212 before the refund. The refund counter holds
+    // 19900 (slot restored to its original zero); EIP-3529 caps it at 43212 / 5 = 8642.
+    try testing.expectEqual(@as(u64, 43212 - 8642), outcome.gas_used);
 }
 
 test "SSTORE opcode - out of gas" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // Set very low gas
-    frame.gas_remaining = 1;
-
-    try frame.stack.push(0);
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    const result = TestHandlers.sstore(&frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfGas, result);
+    // Two pushes cost 6. EIP-2200 refuses SSTORE when 2300 gas or less is left, even when
+    // the store itself (0 -> 0 into a cold slot: 2200) would fit.
+    const Case = struct { execution_gas: u64, succeeds: bool };
+    const cases = [_]Case{
+        .{ .execution_gas = 6 + 1, .succeeds = false },
+        .{ .execution_gas = 6 + 2300, .succeeds = false },
+        .{ .execution_gas = 6 + 2301, .succeeds = true },
+    };
+    var program = TestProgram{};
+    try program.store(.SSTORE, 0, 0);
+    try program.op(.STOP);
+    for (cases) |case| {
+        var world = TestWorld.init();
+        defer world.deinit();
+        try world.deploy(test_contract, program.slice());
+        var outcome = try world.run(test_contract, 21000 + case.execution_gas);
+        defer outcome.deinit();
+        if (case.succeeds) {
+            try testing.expect(outcome.result.success);
+            try testing.expectEqual(@as(u64, 21000 + 6 + 2200), outcome.gas_used);
+        } else {
+            try testing.expect(outcome.halted());
+        }
+    }
 }
 
-// TLOAD/TSTORE comprehensive tests
 test "TLOAD opcode - empty transient storage" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Load from empty transient slot
-    try frame.stack.push(999);
-
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-
-    // Should return 0
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.load(.TLOAD, 999);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.word(0));
 }
 
 test "TSTORE opcode - transient storage patterns" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // Store various patterns in transient storage
-    const patterns = [_]struct { slot: u256, value: u256 }{
+    const Pattern = struct { slot: u256, value: u256 };
+    const patterns = [_]Pattern{
         .{ .slot = 0, .value = 0 },
-        .{ .slot = 1, .value = std.math.maxInt(u256) },
+        .{ .slot = 1, .value = max_u256 },
         .{ .slot = 100, .value = 0xDEADBEEF },
         .{ .slot = std.math.maxInt(u128), .value = 12345 },
-        .{ .slot = std.math.maxInt(u256), .value = 1 },
+        .{ .slot = max_u256, .value = 1 },
     };
-
-    // Store all patterns
-    for (patterns) |p| {
-        try frame.stack.push(p.slot);
-        try frame.stack.push(p.value);
-        const dispatch = createMockDispatch();
-        _ = try TestHandlers.tstore(&frame, dispatch);
-    }
-
-    // Load and verify all
-    for (patterns) |p| {
-        try frame.stack.push(p.slot);
-        const dispatch = createMockDispatch();
-        _ = try TestHandlers.tload(&frame, dispatch);
-        const loaded = try frame.stack.pop();
-        try testing.expectEqual(p.value, loaded);
-    }
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    for (patterns) |p| try program.store(.TSTORE, p.slot, p.value);
+    var index = patterns.len;
+    while (index > 0) : (index -= 1) try program.load(.TLOAD, patterns[index - 1].slot);
+    try program.returnTop(patterns.len);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    for (patterns, 0..) |p, i| try testing.expectEqual(p.value, try outcome.word(i));
 }
 
 test "TSTORE opcode - fixed gas cost" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // TSTORE should always cost the same (100 gas)
-    const test_cases = [_]struct { slot: u256, value: u256 }{
+    const Case = struct { slot: u256, value: u256 };
+    const cases = [_]Case{
         .{ .slot = 0, .value = 0 },
-        .{ .slot = 0, .value = 1 }, // Overwrite
-        .{ .slot = 1000, .value = 999 }, // New slot
-        .{ .slot = 1000, .value = 0 }, // Clear
-        .{ .slot = 1000, .value = 0 }, // No-op
+        .{ .slot = 0, .value = 1 }, // overwrite
+        .{ .slot = 1000, .value = 999 }, // new slot
+        .{ .slot = 1000, .value = 0 }, // clear
+        .{ .slot = 1000, .value = 0 }, // no-op
     };
-
-    for (test_cases) |tc| {
-        frame.gas_remaining = 1000;
-        const gas_before = frame.gas_remaining;
-
-        try frame.stack.push(tc.slot);
-        try frame.stack.push(tc.value);
-        const dispatch = createMockDispatch();
-        _ = try TestHandlers.tstore(&frame, dispatch);
-
-        const gas_used = gas_before - frame.gas_remaining;
-        try testing.expectEqual(@as(i64, GasConstants.GasWarmStorageRead), gas_used);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    for (cases) |case| {
+        try program.op(.GAS);
+        try program.store(.TSTORE, case.slot, case.value);
+        try program.endMeasure();
+    }
+    try program.returnTop(cases.len);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // Each measurement adds two pushes (6) and the closing GAS (2).
+    for (0..cases.len) |i| {
+        try testing.expectEqual(@as(u256, GasConstants.TStoreGas + 8), try outcome.word(i));
     }
 }
 
-// Cross-contract storage tests
 test "storage operations - different addresses" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    var world = TestWorld.init();
+    defer world.deinit();
+    var second = TestProgram{};
+    try second.store(.SSTORE, 42, 222);
+    try second.load(.SLOAD, 42);
+    try second.returnTop(1);
+    try world.deploy(test_other, second.slice());
 
-    // Create two frames with different contract addresses
-    const addr1 = Address{ .bytes = @as([20]u8, @splat(1)) };
-    const addr2 = Address{ .bytes = @as([20]u8, @splat(2)) };
-
-    var frame1 = try createTestFrame(testing.allocator, &evm);
-    defer frame1.deinit(testing.allocator);
-    frame1.contract_address = addr1;
-    evm.is_static = false;
-
-    var frame2 = try createTestFrame(testing.allocator, &evm);
-    defer frame2.deinit(testing.allocator);
-    frame2.contract_address = addr2;
-    // Both frames use the same evm instance, so is_static is controlled by evm
-
-    // Store value in same slot for both contracts
-    const slot: u256 = 42;
-
-    // Contract 1 stores 111
-    try frame1.stack.push(slot);
-    try frame1.stack.push(111);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.StorageHandlers.sstore(frame1, dispatch);
-
-    // Contract 2 stores 222
-    try frame2.stack.push(slot);
-    try frame2.stack.push(222);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.StorageHandlers.sstore(frame2, dispatch);
-
-    // Verify storage is isolated
-    try frame1.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.StorageHandlers.sload(frame1, dispatch);
-    try testing.expectEqual(@as(u256, 111), try frame1.stack.pop());
-
-    try frame2.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.StorageHandlers.sload(frame2, dispatch);
-    try testing.expectEqual(@as(u256, 222), try frame2.stack.pop());
+    var first = TestProgram{};
+    try first.store(.SSTORE, 42, 111);
+    try first.push(32);
+    try first.push(0);
+    try first.push(0);
+    try first.push(0);
+    try first.push(0);
+    try first.pushAddress(test_other);
+    try first.op(.GAS);
+    try first.op(.CALL);
+    try first.push(0);
+    try first.op(.MLOAD);
+    try first.load(.SLOAD, 42);
+    try first.returnTop(3);
+    var outcome = try world.runProgram(&first);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 111), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 222), try outcome.word(1));
+    try testing.expectEqual(@as(u256, 1), try outcome.word(2));
+    try testing.expectEqual(@as(u256, 111), try world.storage(test_contract, 42));
+    try testing.expectEqual(@as(u256, 222), try world.storage(test_other, 42));
 }
 
-// Stack underflow tests
 test "storage operations - stack underflow" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-
-    // SLOAD needs 1 item
-    const sload_result = TestHandlers.sload(&frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, sload_result);
-
-    // SSTORE needs 2 items
-    const sstore_result = TestHandlers.sstore(&frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, sstore_result);
-
-    try frame.stack.push(42); // Add one item
-    const sstore_result2 = TestHandlers.sstore(&frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, sstore_result2);
-
-    // TLOAD needs 1 item
-    _ = try frame.stack.pop();
-    const tload_result = TestHandlers.tload(&frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, tload_result);
-
-    // TSTORE needs 2 items
-    const tstore_result = TestHandlers.tstore(&frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, tstore_result);
+    // SLOAD and TLOAD need one item, SSTORE and TSTORE two.
+    for ([_]Opcode{ .SLOAD, .TLOAD }) |opcode| {
+        var program = TestProgram{};
+        try program.op(opcode);
+        try expectHalt(&program);
+    }
+    for ([_]Opcode{ .SSTORE, .TSTORE }) |opcode| {
+        var empty = TestProgram{};
+        try empty.op(opcode);
+        try expectHalt(&empty);
+        var one = TestProgram{};
+        try one.push(42);
+        try one.op(opcode);
+        try expectHalt(&one);
+    }
 }
 
-// Transient vs persistent storage interaction
 test "transient vs persistent storage" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const slot: u256 = 100;
-
-    // Store in persistent storage
-    try frame.stack.push(slot);
-    try frame.stack.push(111);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    // Store different value in transient storage
-    try frame.stack.push(slot);
-    try frame.stack.push(222);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // Load from persistent - should be 111
-    try frame.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.StorageHandlers.sload(frame, dispatch);
-    try testing.expectEqual(@as(u256, 111), try frame.stack.pop());
-
-    // Load from transient - should be 222
-    try frame.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-    try testing.expectEqual(@as(u256, 222), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.SSTORE, 100, 111);
+    try program.store(.TSTORE, 100, 222);
+    try program.load(.TLOAD, 100);
+    try program.load(.SLOAD, 100);
+    try program.returnTop(2);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 111), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 222), try outcome.word(1));
 }
 
-// Maximum value tests
 test "storage operations - max values" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const max_slot = std.math.maxInt(u256);
-    const max_value = std.math.maxInt(u256);
-
-    // Store max value at max slot (persistent)
-    try frame.stack.push(max_slot);
-    try frame.stack.push(max_value);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    // Load and verify
-    try frame.stack.push(max_slot);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.StorageHandlers.sload(frame, dispatch);
-    try testing.expectEqual(max_value, try frame.stack.pop());
-
-    // Same for transient storage
-    try frame.stack.push(max_slot);
-    try frame.stack.push(max_value);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    try frame.stack.push(max_slot);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-    try testing.expectEqual(max_value, try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.SSTORE, max_u256, max_u256);
+    try program.store(.TSTORE, max_u256, max_u256 - 1);
+    try program.load(.TLOAD, max_u256);
+    try program.load(.SLOAD, max_u256);
+    try program.returnTop(2);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(max_u256, try outcome.word(0));
+    try testing.expectEqual(max_u256 - 1, try outcome.word(1));
+    try testing.expectEqual(max_u256, try world.storage(test_contract, max_u256));
 }
-
-// NOTE: Database is now always required - no test needed for disabled database
-
-// ====== EIP-1153 TRANSIENT STORAGE COMPREHENSIVE TESTS ======
 
 test "EIP-1153 - TSTORE then TLOAD in same transaction" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const slot: u256 = 42;
-    const value: u256 = 0xDEADBEEF;
-
-    // TSTORE value at slot
-    try frame.stack.push(slot);
-    try frame.stack.push(value);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // TLOAD from same slot
-    try frame.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-
-    // Should return the stored value
-    try testing.expectEqual(value, try frame.stack.pop());
+    // The value written by the outer frame is visible to a nested call into the same contract.
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    const inner = try program.branchOnCalldata();
+    try program.store(.TSTORE, 42, 0xDEADBEEF);
+    try program.callSelf(.CALL);
+    try program.push(0);
+    try program.op(.MLOAD);
+    try program.returnTop(2);
+    try program.branchTarget(inner);
+    try program.load(.TLOAD, 42);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0xDEADBEEF), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 1), try outcome.word(1));
 }
 
 test "EIP-1153 - TLOAD of unset key returns zero" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const slot: u256 = 999;
-
-    // TLOAD from unset slot
-    try frame.stack.push(slot);
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-
-    // Should return zero
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.TSTORE, 998, 1);
+    try program.load(.TLOAD, 999);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.word(0));
 }
 
 test "EIP-1153 - transient storage isolated from permanent storage" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const slot: u256 = 100;
-
-    // Store value in permanent storage
-    try frame.stack.push(slot);
-    try frame.stack.push(111);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.sstore(&frame, dispatch);
-
-    // Store different value in transient storage
-    try frame.stack.push(slot);
-    try frame.stack.push(222);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // SLOAD should return permanent value
-    try frame.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.StorageHandlers.sload(frame, dispatch);
-    try testing.expectEqual(@as(u256, 111), try frame.stack.pop());
-
-    // TLOAD should return transient value
-    try frame.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-    try testing.expectEqual(@as(u256, 222), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.SSTORE, 100, 111);
+    try program.store(.TSTORE, 100, 222);
+    try program.store(.TSTORE, 101, 333);
+    try program.load(.SLOAD, 101);
+    try program.load(.TLOAD, 100);
+    try program.load(.SLOAD, 100);
+    try program.returnTop(3);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 111), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 222), try outcome.word(1));
+    try testing.expectEqual(@as(u256, 0), try outcome.word(2));
+    try testing.expectEqual(@as(u256, 111), try world.storage(test_contract, 100));
+    try testing.expectEqual(@as(u256, 0), try world.storage(test_contract, 101));
 }
 
 test "EIP-1153 - TSTORE overwrite previous value" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const slot: u256 = 50;
-
-    // Store initial value
-    try frame.stack.push(slot);
-    try frame.stack.push(100);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // Overwrite with new value
-    try frame.stack.push(slot);
-    try frame.stack.push(200);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // Load should return latest value
-    try frame.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-    try testing.expectEqual(@as(u256, 200), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.TSTORE, 50, 100);
+    try program.store(.TSTORE, 50, 200);
+    try program.load(.TLOAD, 50);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 200), try outcome.word(0));
 }
 
 test "EIP-1153 - TSTORE with zero value" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const slot: u256 = 77;
-
-    // Store zero value
-    try frame.stack.push(slot);
-    try frame.stack.push(0);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // Load should return zero
-    try frame.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.TSTORE, 77, 5);
+    try program.store(.TSTORE, 77, 0);
+    try program.load(.TLOAD, 77);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.word(0));
 }
 
 test "EIP-1153 - multiple TSTORE/TLOAD operations" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // Store multiple values in different slots
-    const test_data = [_]struct { slot: u256, value: u256 }{
-        .{ .slot = 0, .value = 10 },
-        .{ .slot = 1, .value = 20 },
-        .{ .slot = 10, .value = 30 },
-        .{ .slot = 100, .value = 40 },
-        .{ .slot = 1000, .value = 50 },
-    };
-
-    // Store all values
-    for (test_data) |data| {
-        try frame.stack.push(data.slot);
-        try frame.stack.push(data.value);
-        const dispatch = createMockDispatch();
-        _ = try TestHandlers.tstore(&frame, dispatch);
-    }
-
-    // Load and verify all values
-    for (test_data) |data| {
-        try frame.stack.push(data.slot);
-        const dispatch = createMockDispatch();
-        _ = try TestHandlers.tload(&frame, dispatch);
-        try testing.expectEqual(data.value, try frame.stack.pop());
-    }
+    const slots = [_]u256{ 0, 1, 10, 100, 1000 };
+    const values = [_]u256{ 10, 20, 30, 40, 50 };
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    for (slots, values) |slot, value| try program.store(.TSTORE, slot, value);
+    var index = slots.len;
+    while (index > 0) : (index -= 1) try program.load(.TLOAD, slots[index - 1]);
+    try program.returnTop(slots.len);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    for (values, 0..) |value, i| try testing.expectEqual(value, try outcome.word(i));
 }
 
 test "EIP-1153 - TLOAD gas cost is always 100" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Store a value first
-    try evm.set_transient_storage(frame.contract_address, 42, 123);
-
-    const test_slots = [_]u256{ 42, 43, 44 }; // Warm and cold slots
-
-    for (test_slots) |slot| {
-        frame.gas_remaining = 1000;
-        const gas_before = frame.gas_remaining;
-
-        try frame.stack.push(slot);
-        const dispatch = createMockDispatch();
-        _ = try TestHandlers.tload(&frame, dispatch);
-        _ = try frame.stack.pop(); // Clear result
-
-        // Gas should always be 100 (no cold/warm distinction for transient storage)
-        const gas_used = gas_before - frame.gas_remaining;
-        try testing.expectEqual(@as(i64, 100), gas_used);
+    // Set, unset and repeated keys all cost 100: transient storage has no cold access.
+    const slots = [_]u256{ 42, 43, 44, 42 };
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.TSTORE, 42, 123);
+    for (slots) |slot| {
+        try program.op(.GAS);
+        try program.load(.TLOAD, slot);
+        try program.op(.POP);
+        try program.endMeasure();
     }
+    try program.returnTop(slots.len);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // Each measurement adds PUSH (3), POP (2) and the closing GAS (2).
+    for (0..slots.len) |i| try testing.expectEqual(@as(u256, 100 + 7), try outcome.word(i));
 }
 
 test "EIP-1153 - TSTORE gas cost is always 100" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const test_cases = [_]struct { slot: u256, value: u256 }{
-        .{ .slot = 0, .value = 1 }, // New slot
-        .{ .slot = 0, .value = 2 }, // Overwrite
-        .{ .slot = 1, .value = 999 }, // Another new slot
-        .{ .slot = 1, .value = 0 }, // Clear to zero
-        .{ .slot = 1, .value = 0 }, // No-op (already zero)
+    const Case = struct { slot: u256, value: u256 };
+    const cases = [_]Case{
+        .{ .slot = 0, .value = 1 }, // new slot
+        .{ .slot = 0, .value = 2 }, // overwrite
+        .{ .slot = 1, .value = 999 }, // another new slot
+        .{ .slot = 1, .value = 0 }, // clear to zero
+        .{ .slot = 1, .value = 0 }, // no-op
     };
-
-    for (test_cases) |tc| {
-        frame.gas_remaining = 1000;
-        const gas_before = frame.gas_remaining;
-
-        try frame.stack.push(tc.slot);
-        try frame.stack.push(tc.value);
-        const dispatch = createMockDispatch();
-        _ = try TestHandlers.tstore(&frame, dispatch);
-
-        // Gas should always be 100 regardless of operation type
-        const gas_used = gas_before - frame.gas_remaining;
-        try testing.expectEqual(@as(i64, 100), gas_used);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    for (cases) |case| {
+        try program.op(.GAS);
+        try program.store(.TSTORE, case.slot, case.value);
+        try program.endMeasure();
     }
+    try program.returnTop(cases.len);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // Each measurement adds two pushes (6) and the closing GAS (2).
+    for (0..cases.len) |i| try testing.expectEqual(@as(u256, 100 + 8), try outcome.word(i));
 }
 
 test "EIP-1153 - different contracts have isolated transient storage" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    var world = TestWorld.init();
+    defer world.deinit();
+    var second = TestProgram{};
+    try second.load(.TLOAD, 42);
+    try second.store(.TSTORE, 42, 222);
+    try second.load(.TLOAD, 42);
+    try second.returnTop(2);
+    try world.deploy(test_other, second.slice());
 
-    const addr1 = Address{ .bytes = @as([20]u8, @splat(1)) };
-    const addr2 = Address{ .bytes = @as([20]u8, @splat(2)) };
-
-    var frame1 = try createTestFrame(testing.allocator, &evm);
-    defer frame1.deinit(testing.allocator);
-    frame1.contract_address = addr1;
-    evm.is_static = false;
-
-    var frame2 = try createTestFrame(testing.allocator, &evm);
-    defer frame2.deinit(testing.allocator);
-    frame2.contract_address = addr2;
-
-    const slot: u256 = 42;
-
-    // Contract 1 stores value
-    try frame1.stack.push(slot);
-    try frame1.stack.push(111);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame1, dispatch);
-
-    // Contract 2 stores different value in same slot
-    try frame2.stack.push(slot);
-    try frame2.stack.push(222);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame2, dispatch);
-
-    // Verify isolation
-    try frame1.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame1, dispatch);
-    try testing.expectEqual(@as(u256, 111), try frame1.stack.pop());
-
-    try frame2.stack.push(slot);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame2, dispatch);
-    try testing.expectEqual(@as(u256, 222), try frame2.stack.pop());
+    var first = TestProgram{};
+    try first.store(.TSTORE, 42, 111);
+    try first.push(64);
+    try first.push(0);
+    try first.push(0);
+    try first.push(0);
+    try first.push(0);
+    try first.pushAddress(test_other);
+    try first.op(.GAS);
+    try first.op(.CALL);
+    try first.push(32);
+    try first.op(.MLOAD);
+    try first.push(0);
+    try first.op(.MLOAD);
+    try first.load(.TLOAD, 42);
+    try first.returnTop(4);
+    var outcome = try world.runProgram(&first);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 111), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 222), try outcome.word(1));
+    try testing.expectEqual(@as(u256, 0), try outcome.word(2));
+    try testing.expectEqual(@as(u256, 1), try outcome.word(3));
 }
 
 test "EIP-1153 - TSTORE respects write protection in static call" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = true; // Static call
-
-    // TSTORE should fail in static context
-    try frame.stack.push(0);
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    const result = TestHandlers.tstore(&frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.WriteProtection, result);
+    // A static call into the same contract cannot change the value the outer frame wrote.
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    const inner = try program.branchOnCalldata();
+    try program.store(.TSTORE, 0, 1);
+    try program.callSelf(.STATICCALL);
+    try program.load(.TLOAD, 0);
+    try program.returnTop(2);
+    try program.branchTarget(inner);
+    try program.store(.TSTORE, 0, 42);
+    try program.op(.STOP);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0), try outcome.word(1));
 }
 
 test "EIP-1153 - TLOAD works in static call" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    // Pre-populate transient storage (would happen before static call)
-    const contract_addr = Address{ .bytes = @splat(0) };
-    try evm.set_transient_storage(contract_addr, 5, 123);
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    frame.contract_address = contract_addr;
-    evm.is_static = true; // Static call
-
-    // TLOAD should work in static context
-    try frame.stack.push(5);
-    const dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 123), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    const inner = try program.branchOnCalldata();
+    try program.store(.TSTORE, 5, 123);
+    try program.callSelf(.STATICCALL);
+    try program.push(0);
+    try program.op(.MLOAD);
+    try program.returnTop(2);
+    try program.branchTarget(inner);
+    try program.load(.TLOAD, 5);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 123), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 1), try outcome.word(1));
 }
 
 test "EIP-1153 - boundary values in transient storage" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const max_u256 = std.math.maxInt(u256);
-
-    // Test max slot with max value
-    try frame.stack.push(max_u256);
-    try frame.stack.push(max_u256);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    try frame.stack.push(max_u256);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-    try testing.expectEqual(max_u256, try frame.stack.pop());
-
-    // Test zero slot with zero value
-    try frame.stack.push(0);
-    try frame.stack.push(0);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    try frame.stack.push(0);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tload(&frame, dispatch);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.TSTORE, max_u256, max_u256);
+    try program.store(.TSTORE, 0, 0);
+    try program.load(.TLOAD, 0);
+    try program.load(.TLOAD, max_u256);
+    try program.returnTop(2);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(max_u256, try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0), try outcome.word(1));
 }
 
 test "EIP-1153 - transient storage does not affect gas refunds" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // TSTORE should NOT generate gas refunds (unlike SSTORE clearing)
-    const slot: u256 = 10;
-
-    // Store non-zero value
-    try frame.stack.push(slot);
-    try frame.stack.push(100);
-    var dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // Store zero value (this does NOT generate refunds for transient storage)
-    try frame.stack.push(slot);
-    try frame.stack.push(0);
-    dispatch = createMockDispatch();
-    _ = try TestHandlers.tstore(&frame, dispatch);
-
-    // Gas cost should be exactly 200 (100 + 100), no refunds
-    try testing.expect(frame.gas_remaining == 1_000_000 - 200);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.TSTORE, 10, 100);
+    try program.store(.TSTORE, 10, 0);
+    try program.op(.STOP);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // Four pushes and two TSTOREs, no refund for clearing the slot.
+    try testing.expectEqual(@as(u64, 21000 + 4 * 3 + 2 * 100), outcome.gas_used);
 }
 
 test "EIP-1153 - TSTORE/TLOAD with rapid succession" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    const slot: u256 = 88;
-
-    // Rapidly store and load values
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
     for (0..10) |i| {
-        const value: u256 = @intCast(i * 100);
-
-        // Store
-        try frame.stack.push(slot);
-        try frame.stack.push(value);
-        var dispatch = createMockDispatch();
-        _ = try TestHandlers.tstore(&frame, dispatch);
-
-        // Load immediately
-        try frame.stack.push(slot);
-        dispatch = createMockDispatch();
-        _ = try TestHandlers.tload(&frame, dispatch);
-
-        // Verify
-        try testing.expectEqual(value, try frame.stack.pop());
+        try program.store(.TSTORE, 88, i * 100);
+        try program.load(.TLOAD, 88);
     }
+    try program.returnTop(10);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    for (0..10) |i| try testing.expectEqual(@as(u256, (9 - i) * 100), try outcome.word(i));
 }
 
 test "EIP-1153 - TLOAD/TSTORE stack requirements" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-
-    // TLOAD requires 1 stack item
-    const tload_result = TestHandlers.tload(&frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, tload_result);
-
-    // TSTORE requires 2 stack items
-    const tstore_result = TestHandlers.tstore(&frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, tstore_result);
-
-    // TSTORE with only 1 item
-    try frame.stack.push(42);
-    const tstore_result2 = TestHandlers.tstore(&frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, tstore_result2);
+    var tload = TestProgram{};
+    try tload.op(.TLOAD);
+    try expectHalt(&tload);
+    var tstore = TestProgram{};
+    try tstore.op(.TSTORE);
+    try expectHalt(&tstore);
+    var tstore_one = TestProgram{};
+    try tstore_one.push(42);
+    try tstore_one.op(.TSTORE);
+    try expectHalt(&tstore_one);
+    var tstore_two = TestProgram{};
+    try tstore_two.store(.TSTORE, 0, 42);
+    try tstore_two.op(.STOP);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var outcome = try world.runProgram(&tstore_two);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
 }
 
 test "EIP-1153 - TSTORE with out of gas" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
-
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-    evm.is_static = false;
-
-    // Set gas below cost
-    frame.gas_remaining = 99; // Less than 100 required
-
-    try frame.stack.push(0);
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    const result = TestHandlers.tstore(&frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfGas, result);
+    // Two pushes (6) then TSTORE (100).
+    var program = TestProgram{};
+    try program.store(.TSTORE, 0, 42);
+    try program.op(.STOP);
+    for ([_]u64{ 99, 100 }) |tstore_gas| {
+        var world = TestWorld.init();
+        defer world.deinit();
+        try world.deploy(test_contract, program.slice());
+        var outcome = try world.run(test_contract, 21000 + 6 + tstore_gas);
+        defer outcome.deinit();
+        if (tstore_gas < 100) {
+            try testing.expect(outcome.halted());
+        } else {
+            try testing.expect(outcome.result.success);
+            try testing.expectEqual(@as(u64, 21000 + 6 + 100), outcome.gas_used);
+        }
+    }
 }
 
 test "EIP-1153 - TLOAD with out of gas" {
-    var evm = MockEvm.init(testing.allocator);
-    defer evm.deinit();
+    // One push (3) then TLOAD (100).
+    var program = TestProgram{};
+    try program.load(.TLOAD, 0);
+    try program.op(.STOP);
+    for ([_]u64{ 99, 100 }) |tload_gas| {
+        var world = TestWorld.init();
+        defer world.deinit();
+        try world.deploy(test_contract, program.slice());
+        var outcome = try world.run(test_contract, 21000 + 3 + tload_gas);
+        defer outcome.deinit();
+        if (tload_gas < 100) {
+            try testing.expect(outcome.halted());
+        } else {
+            try testing.expect(outcome.result.success);
+            try testing.expectEqual(@as(u64, 21000 + 3 + 100), outcome.gas_used);
+        }
+    }
+}
 
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+test "EIP-1153 - transient storage is cleared between transactions" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.load(.TLOAD, 7);
+    try program.store(.TSTORE, 7, 0x99);
+    try program.returnTop(1);
+    try world.deploy(test_contract, program.slice());
+    for (0..2) |_| {
+        var outcome = try world.run(test_contract, test_gas);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.success);
+        try testing.expectEqual(@as(u256, 0), try outcome.word(0));
+    }
+}
 
-    // Set gas below cost
-    frame.gas_remaining = 99; // Less than 100 required
-
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    const result = TestHandlers.tload(&frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfGas, result);
+test "SSTORE opcode - reverted call leaves storage unchanged" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.store(.SSTORE, 3, 0x77);
+    try program.push(0);
+    try program.push(0);
+    try program.op(.REVERT);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.reverted);
+    try testing.expectEqual(@as(u256, 0), try world.storage(test_contract, 3));
 }

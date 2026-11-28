@@ -35,8 +35,7 @@ pub fn add(self: *Frame, cursor: [*]const Dispatch.Item) !noreturn {
 pub const Item = union(enum) {
     opcode_handler: *const fn(*Frame, [*]const Item) Error!noreturn,
     jump_dest: JumpDestMetadata,      // Gas cost, stack requirements
-    push_inline: PushInlineMetadata,  // Values ≤8 bytes
-    push_pointer: PushPointerMetadata,// Values >8 bytes
+    push_inline: PushInlineMetadata,  // One 64-bit limb of a PUSH value or fused operand (wide values use 2-4)
     pc: PcMetadata,
     jump_static: JumpStaticMetadata,  // Pre-resolved jumps
     first_block_gas: FirstBlockMetadata, // Gas per basic block

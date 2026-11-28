@@ -186,13 +186,15 @@ calldata: []const u8,
 #### Performance Frame
 
 ```zig
-// src/frame/frame.zig:134-157
-// CACHE LINE 1 (hot data - 64 bytes aligned)
-stack: Stack,                          // Cache-aligned, pre-validated ops
+// src/frame/frame.zig: Zig orders fields by decreasing alignment, so a u256
+// `value` is laid out first and the 1-byte-aligned addresses last.
+// `Frame.hot_prefix_checked` pins the hot fields (stack .. memory) at compile
+// time: contiguous, in this order, within the first two cache lines.
+stack: Stack,                          // Pre-validated ops on a pooled buffer
 gas_remaining: GasType,
 evm_ptr: *anyopaque,
 database: *anyopaque,
-memory: Memory,
+memory: Memory,                        // Starts with the bytes' address and size
 contract_address: Address,
 caller: Address,
 
@@ -203,6 +205,7 @@ code: []const u8,
 jump_table: *const Dispatch.JumpTable,
 dispatch: Dispatch,                    // Schedule cursor (NOT PC!)
 instruction_counter: LoopSafetyCounter,
+output_data: []const u8,
 ```
 
 ### 3. Stack Implementation
@@ -437,19 +440,15 @@ pub fn interpret(
 │   └─────────────────┘                                                       │
 │                                                                             │
 │   ┌─────────────────┐   Basic block metadata                                │
-│   │ first_block_gas │   { gas: u32, min_stack: u8, max_stack: u8 }          │
+│   │ first_block_gas │   { gas: u32, min_stack: i16, max_stack: i16 }        │
 │   └─────────────────┘                                                       │
 │                                                                             │
 │   ┌─────────────────┐   Jump target metadata                                │
-│   │ jump_dest       │   { gas: u32, min_stack: u8, cursor_offset: u16 }     │
+│   │ jump_dest       │   { gas: u32, min_stack: u16, entry_span: u16 }       │
 │   └─────────────────┘                                                       │
 │                                                                             │
-│   ┌─────────────────┐   Small PUSH values (≤8 bytes)                        │
-│   │ push_inline     │   { value: u64 }                                      │
-│   └─────────────────┘                                                       │
-│                                                                             │
-│   ┌─────────────────┐   Large PUSH values (>8 bytes)                        │
-│   │ push_pointer    │   { ptr: *const [32]u8 }                              │
+│   ┌─────────────────┐   One 64-bit limb of a PUSH value or fused operand    │
+│   │ push_inline     │   { value: u64 }  (wider values use 2-4 limbs)        │
 │   └─────────────────┘                                                       │
 │                                                                             │
 │   ┌─────────────────┐   Pre-resolved static jump                            │
@@ -468,8 +467,7 @@ pub fn interpret(
 pub const Item = union(enum) {
     opcode_handler: OpcodeHandler,      // Function pointer
     jump_dest: JumpDestMetadata,        // Block gas/stack info
-    push_inline: PushInlineMetadata,    // One 64-bit limb of a PUSH value (PUSH9-32 use 2-4)
-    push_pointer: PushPointerMetadata,  // Fused PUSH+op operand wider than 64 bits
+    push_inline: PushInlineMetadata,    // One 64-bit limb of a PUSH value or fused operand (wide values use 2-4)
     pc: PcMetadata,
     jump_static: JumpStaticMetadata,    // Pre-resolved jumps
     first_block_gas: FirstBlockMetadata,

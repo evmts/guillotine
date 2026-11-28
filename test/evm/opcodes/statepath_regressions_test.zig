@@ -566,7 +566,7 @@ test "storage: SELFDESTRUCT of a contract created in the transaction zeroes ever
     slot = 0;
     while (slot < 500) : (slot += 1) try std.testing.expectEqual(@as(u256, 0), try db.get_storage(address, slot));
     // One undo entry per non-zero slot plus the account: zero slots are skipped.
-    try std.testing.expectEqual(non_zero_before + 1, db.undo_log.items.len);
+    try std.testing.expectEqual(non_zero_before + 1, db.undo_log.len());
     // The neighbour is untouched.
     try std.testing.expectEqual(@as(usize, 500), db.storage.nonZeroCount(neighbour));
 
@@ -964,7 +964,7 @@ test "simulate: large and empty simulations alternate under a live outer snapsho
     // A host snapshot stays open across every simulation, with a base write under it.
     const outer = try db.create_snapshot();
     try db.set_storage(writer.bytes, 2, 0xCCCC);
-    var undo_under_snapshot = db.undo_log.items.len;
+    var undo_under_snapshot = db.undo_log.len();
 
     for (0..6) |round| {
         var large = vm.simulate(.{ .call = .{ .caller = origin, .to = writer, .value = 0, .input = &.{}, .gas = 10_000_000 } });
@@ -982,7 +982,7 @@ test "simulate: large and empty simulations alternate under a live outer snapsho
         try std.testing.expectEqual(@as(u256, 0), try db.get_storage(writer.bytes, 3));
         try std.testing.expectEqual(@as(u256, 0), try db.get_transient_storage(writer.bytes, 1));
         try std.testing.expectEqual(@as(usize, 1), db.snapshot_depth());
-        for (db.undo_log.items[undo_under_snapshot..]) |entry| try std.testing.expect(entry == .noop);
+        for (undo_under_snapshot..db.undo_log.len()) |index| try std.testing.expect(db.undo_log.isDead(index));
 
         // Simulations that write nothing find a clean overlay and leave it clean.
         for (0..3) |_| {
@@ -1012,7 +1012,7 @@ test "simulate: large and empty simulations alternate under a live outer snapsho
             while (slot <= 200) : (slot += 1) try db.set_storage(writer.bytes, slot, 0);
             // Those base writes are recorded for the outer snapshot; later rounds
             // check the entries after them.
-            undo_under_snapshot = db.undo_log.items.len;
+            undo_under_snapshot = db.undo_log.len();
         }
     }
 

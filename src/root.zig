@@ -213,26 +213,19 @@ pub const Provider = @import("provider");
 pub const dispatch_pretty_print = @import("preprocessor/dispatch_pretty_print.zig");
 pub const verified_ops = @import("core/verified_ops.zig");
 
-// Unit tests: every src module whose inline tests compile and pass on Zig 0.17.1.
-// Files whose tests are already reached through another import (for example
-// log.zig, trie/proof.zig, storage/journal_entry.zig) are not listed again.
+// Unit tests. `zig build test-unit` runs the inline tests of every file imported in
+// the block below. An `@import` in a `test` block is what pins a file: a file that
+// is only reached through a declaration runs its tests by accident, if at all.
 //
-// Not imported, measured one file at a time on top of this list (2026-11-25):
-// - Fail to compile because their tests use pre-0.17 or pre-refactor APIs, or
-//   instantiate `Evm` and so compile the handlers' stale inline tests:
-//   evm.zig, evm_tests.zig, evm_config.zig,
-//   bytecode/{bytecode,bytecode_stats,bytecode_bench,
-//   bytecode_tests,bytecode_jump_validation_test,bytecode_jump_validation_tests}.zig,
-//   eips_and_hardforks/{authorization_processor,eips,hardfork}.zig,
-//   frame/{call_params,fork_gas,frame_config}.zig, stack/stack.zig,
-//   storage/{access_list,journal_bench}.zig, tracer/{tracer,minimal_frame,minimal_evm_precompile_test}.zig,
-//   preprocessor/{dispatch_test,dispatch_layout_test}.zig, every instructions/handlers_*.zig
-//   except handlers_advanced_synthetic.zig, trie/{memory_tests,serialization_test,
-//   stress_tests}.zig, root_c.zig.
-// - Compile but fail: eips_and_hardforks/{beacon_roots,historical_block_hashes}.zig
-//   (1 each), trie/iterator_test.zig (3), tracer/minimal_host.zig (run step fails
-//   after all tests pass), tracer/pc_tracker.zig and tracer/events/{events,lifecycle}.zig.
-// Repair a file's tests before importing it here.
+// Some src files are outside this module and run from their own roots in build.zig.
+// Under `zig build test-unit`: bytecode/bytecode_c.zig, root_c.zig and evm_c_api.zig
+// (they import `evm` by name), layer2_package.zig, and provider/ (rooted at
+// provider/root.zig). evmc_c_api.zig, evmc_host_db.zig and evmc_types.zig run under
+// `zig build test-evmc`, src/layer2 under `zig build test-layer2` and src/jit under
+// `zig build test-jit`.
+//
+// scripts/check-unit-test-inventory.py fails when a src file with `test`
+// declarations is pinned by no test root; `--list` prints every file and its root.
 test {
     _ = @import("preprocessor/dispatch.zig");
     _ = @import("preprocessor/handler_abi.zig");
@@ -289,4 +282,81 @@ test {
     _ = @import("trie/optimized_branch.zig");
     _ = @import("tracer/inspectors.zig");
     _ = @import("callback_host_db.zig");
+
+    // bytecode, eips_and_hardforks, storage, tracer, trie and the remaining top-level files.
+    _ = @import("build.zig");
+    _ = @import("bytecode/bytecode.zig");
+    _ = @import("bytecode/bytecode_bench.zig");
+    _ = @import("bytecode/bytecode_bench_simple.zig");
+    _ = @import("bytecode/bytecode_jump_validation_test.zig");
+    _ = @import("bytecode/bytecode_jump_validation_tests.zig");
+    _ = @import("bytecode/bytecode_stats.zig");
+    _ = @import("bytecode/bytecode_tests.zig");
+    _ = @import("eips_and_hardforks/authorization_processor.zig");
+    _ = @import("eips_and_hardforks/beacon_roots.zig");
+    _ = @import("eips_and_hardforks/eips.zig");
+    _ = @import("eips_and_hardforks/hardfork.zig");
+    _ = @import("eips_and_hardforks/historical_block_hashes.zig");
+    _ = @import("log.zig");
+    _ = @import("log_wasm.zig");
+    _ = @import("modules.build.zig");
+    _ = @import("solidity/snail_shell_benchmark_test.zig");
+    _ = @import("storage/access_list.zig");
+    _ = @import("storage/journal_bench.zig");
+    _ = @import("storage/journal_config.zig");
+    _ = @import("storage/journal_entry.zig");
+    _ = @import("tracer/events/defi.zig");
+    _ = @import("tracer/events/events.zig");
+    _ = @import("tracer/events/gas_and_execution.zig");
+    _ = @import("tracer/events/lifecycle.zig");
+    _ = @import("tracer/events/mainnet_and_layer2.zig");
+    _ = @import("tracer/events/metadata.zig");
+    _ = @import("tracer/events/proxy_and_contracts.zig");
+    _ = @import("tracer/events/state.zig");
+    _ = @import("tracer/events/token.zig");
+    _ = @import("tracer/lifecycle_events.zig");
+    _ = @import("tracer/pc_tracker.zig");
+    _ = @import("tracer/tracer.zig");
+    _ = @import("trie/iterator_test.zig");
+    _ = @import("trie/memory_tests.zig");
+    _ = @import("trie/merkle_trie.zig");
+    _ = @import("trie/proof.zig");
+    _ = @import("trie/root.zig");
+    _ = @import("trie/serialization_test.zig");
+    _ = @import("trie/stress_tests.zig");
+    _ = @import("trie/trie.zig");
+
+    // frame, evm_config, instructions, preprocessor and the Evm-level test files.
+    _ = @import("frame/fork_gas.zig");
+    _ = @import("frame/frame_config.zig");
+    _ = @import("frame/call_params.zig");
+    _ = @import("frame/frame.zig");
+    _ = @import("frame/frame_handlers.zig");
+    _ = @import("evm_config.zig");
+    _ = @import("instructions/address_utils.zig");
+    _ = @import("instructions/dispatch_next.zig");
+    _ = @import("instructions/handlers_arithmetic.zig");
+    _ = @import("instructions/handlers_arithmetic_synthetic.zig");
+    _ = @import("instructions/handlers_bitwise.zig");
+    _ = @import("instructions/handlers_bitwise_synthetic.zig");
+    _ = @import("instructions/handlers_comparison.zig");
+    _ = @import("instructions/handlers_context.zig");
+    _ = @import("instructions/handlers_jump.zig");
+    _ = @import("instructions/handlers_jump_synthetic.zig");
+    _ = @import("instructions/handlers_keccak.zig");
+    _ = @import("instructions/handlers_log.zig");
+    _ = @import("instructions/handlers_memory.zig");
+    _ = @import("instructions/handlers_memory_synthetic.zig");
+    _ = @import("instructions/handlers_stack.zig");
+    _ = @import("instructions/handlers_storage.zig");
+    _ = @import("instructions/handlers_system.zig");
+    _ = @import("preprocessor/dispatch_allocated_memory.zig");
+    _ = @import("preprocessor/dispatch_metadata.zig");
+    _ = @import("preprocessor/dispatch_opcode_data.zig");
+    _ = @import("preprocessor/dispatch_pretty_print.zig");
+    _ = @import("preprocessor/dispatch_layout_test.zig");
+    _ = @import("preprocessor/dispatch_test.zig");
+    _ = @import("evm.zig");
+    _ = @import("evm_tests.zig");
+    _ = @import("tx_runner.zig");
 }

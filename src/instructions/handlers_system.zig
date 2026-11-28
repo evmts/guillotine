@@ -560,1159 +560,1242 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 const test_address_utils = @import("address_utils.zig");
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = @import("../storage/memory_database.zig").MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
-};
-
-const TestFrame = Frame(test_config);
-
-// Mock host for testing
-const MockEvm = struct {
-    allocator: std.mem.Allocator,
-    is_static: bool = false,
-    call_result: struct {
-        success: bool,
-        gas_left: u64,
-        output: []const u8,
-    },
-    create_result: struct {
-        success: bool,
-        gas_left: u64,
-        output: []const u8,
-        created_address: ?Address,
-    },
-
-    pub fn init(allocator: std.mem.Allocator) MockEvm {
-        return .{
-            .allocator = allocator,
-            .call_result = .{
-                .success = true,
-                .gas_left = 100_000,
-                .output = &.{},
-            },
-            .create_result = .{
-                .success = true,
-                .gas_left = 100_000,
-                .output = &.{},
-                .created_address = primitives.ZERO_ADDRESS,
-            },
-        };
-    }
-
-    pub fn get_is_static(self: *const MockEvm) bool {
-        return self.is_static;
-    }
-
-    pub fn inner_call(self: *MockEvm, params: call_params_mod.CallParams) !call_params_mod.CallResult {
-        _ = params;
-        return self.call_result;
-    }
-
-    pub fn mark_for_destruction(self: *MockEvm, _: Address, _: Address) !void {
-        _ = self;
-    }
-};
-
-fn createTestFrame(allocator: std.mem.Allocator, evm: ?*MockEvm) !TestFrame {
-    const database = @import("../storage/memory_database.zig").MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = if (evm) |e| @as(*anyopaque, @ptrCast(e)) else @as(*anyopaque, @ptrFromInt(0x1000)); // Use a dummy pointer for tests without EVM
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
+fn testAddress(tag: u8) Address {
+    return .{ .bytes = [_]u8{tag} ++ @as([19]u8, @splat(0)) };
 }
 
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
+fn wordAddress(value: u256) Address {
+    return test_address_utils.fromWord(u256, value);
+}
 
-    var cursor: [1]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
+fn hexAddress(hex: []const u8) !Address {
+    var bytes: [20]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bytes, hex);
+    return .{ .bytes = bytes };
+}
 
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
+const test_caller = testAddress(0x10);
+const test_contract = testAddress(0x20);
+const test_other = testAddress(0x30);
+const test_library = testAddress(0x50);
+const test_gas: u64 = 1_000_000;
+const max_u256 = std.math.maxInt(u256);
+/// Memory offsets of the call report appended by `TestProgram.report`.
+const report_flag = 0x200;
+const report_size = 0x220;
+const report_data = 0x240;
+
+/// Test-only bytecode builder. Pushes use the narrowest PUSHn (every PUSHn costs 3 gas).
+const TestProgram = struct {
+    code: [16384]u8 = undefined,
+    len: usize = 0,
+
+    const CallArgs = struct {
+        /// Null forwards all gas with the GAS opcode.
+        gas: ?u256 = null,
+        to: Address,
+        value: u256 = 0,
+        in_offset: u256 = 0,
+        in_size: u256 = 0,
+        out_offset: u256 = 0,
+        out_size: u256 = 0,
     };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    fn push(self: *TestProgram, value: u256) !void {
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        var first: usize = 0;
+        while (first < 31 and bytes[first] == 0) first += 1;
+        try self.byte(@backingInt(Opcode.PUSH1) + @as(u8, @intCast(31 - first)));
+        for (bytes[first..]) |b| try self.byte(b);
+    }
+
+    fn pushAddress(self: *TestProgram, address: Address) !void {
+        try self.push(test_address_utils.toWord(u256, address));
+    }
+
+    /// Writes `data` to memory at `dest` with MSTOREs of 32-byte chunks; the last chunk is
+    /// zero padded.
+    fn storeBytes(self: *TestProgram, dest: u256, data: []const u8) !void {
+        var start: usize = 0;
+        while (start < data.len) : (start += 32) {
+            var chunk: [32]u8 = @splat(0);
+            const end = @min(start + 32, data.len);
+            @memcpy(chunk[0 .. end - start], data[start..end]);
+            try self.push(std.mem.readInt(u256, &chunk, .big));
+            try self.push(dest + start);
+            try self.op(.MSTORE);
+        }
+    }
+
+    /// Ends execution with RETURN or REVERT of `data`.
+    fn finishWith(self: *TestProgram, opcode: Opcode, data: []const u8) !void {
+        try self.storeBytes(0, data);
+        try self.push(data.len);
+        try self.push(0);
+        try self.op(opcode);
+    }
+
+    /// CALL, CALLCODE, DELEGATECALL or STATICCALL; leaves the success flag on the stack.
+    fn callWith(self: *TestProgram, opcode: Opcode, args: CallArgs) !void {
+        try self.callOperands(opcode, args);
+        try self.op(opcode);
+    }
+
+    /// Pushes the operands of `opcode` for `args`, the gas operand on top.
+    fn callOperands(self: *TestProgram, opcode: Opcode, args: CallArgs) !void {
+        try self.push(args.out_size);
+        try self.push(args.out_offset);
+        try self.push(args.in_size);
+        try self.push(args.in_offset);
+        if (opcode == .CALL or opcode == .CALLCODE) try self.push(args.value);
+        try self.pushAddress(args.to);
+        if (args.gas) |gas| try self.push(gas) else try self.op(.GAS);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: u8) !void {
+        for (0..count) |index| {
+            try self.push(index * 32);
+            try self.op(.MSTORE);
+        }
+        try self.push(@as(u256, count) * 32);
+        try self.push(0);
+        try self.op(.RETURN);
+    }
+
+    /// Consumes the call flag on the stack and returns memory [0, report_flag), the flag at
+    /// `report_flag`, RETURNDATASIZE at `report_size` and the return data at `report_data`.
+    fn report(self: *TestProgram) !void {
+        try self.push(report_flag);
+        try self.op(.MSTORE);
+        try self.op(.RETURNDATASIZE);
+        try self.push(report_size);
+        try self.op(.MSTORE);
+        try self.op(.RETURNDATASIZE);
+        try self.push(0);
+        try self.push(report_data);
+        try self.op(.RETURNDATACOPY);
+        try self.op(.RETURNDATASIZE);
+        try self.push(report_data);
+        try self.op(.ADD);
+        try self.push(0);
+        try self.op(.RETURN);
+    }
+
+    fn slice(self: *const TestProgram) []const u8 {
+        return self.code[0..self.len];
+    }
+};
+
+const Outcome = struct {
+    result: TestEvm.CallResult,
+    /// Gas charged to the transaction, including the 21000 intrinsic gas.
+    gas_used: u64,
+
+    fn wordAt(self: *const Outcome, offset: usize) !u256 {
+        if (offset + 32 > self.result.output.len) return error.WordNotReturned;
+        return std.mem.readInt(u256, self.result.output[offset..][0..32], .big);
+    }
+
+    /// The `index`-th returned word; word 0 is the item that was on top of the stack.
+    fn word(self: *const Outcome, index: usize) !u256 {
+        return self.wordAt(index * 32);
+    }
+
+    fn bytes(self: *const Outcome, offset: usize, len: usize) ![]const u8 {
+        if (offset + len > self.result.output.len) return error.BytesNotReturned;
+        return self.result.output[offset..][0..len];
+    }
+
+    /// The return data copied by `TestProgram.report`.
+    fn returnData(self: *const Outcome) ![]const u8 {
+        if (self.result.output.len < report_data) return error.BytesNotReturned;
+        return self.result.output[report_data..];
+    }
+
+    /// An exceptional halt: neither success nor REVERT, and all gas consumed.
+    fn halted(self: *const Outcome) bool {
+        return !self.result.success and !self.result.reverted and self.result.gas_left == 0;
+    }
+
+    fn deinit(self: *Outcome) void {
+        self.result.deinit(testing.allocator);
+    }
+};
+
+/// Test-only state: a database with funded accounts and contracts, and transactions run
+/// against it from `test_caller`.
+const TestWorld = struct {
+    db: TestEvm.Db,
+
+    fn init() TestWorld {
+        return .{ .db = TestEvm.Db.init(testing.allocator) };
+    }
+
+    fn deinit(self: *TestWorld) void {
+        self.db.deinit();
+    }
+
+    /// A contract account with nonce 1 (EIP-161) holding `balance`.
+    fn deploy(self: *TestWorld, address: Address, code: []const u8, balance: u256) !void {
+        const code_hash = try self.db.set_code(code);
+        try self.db.set_account(address.bytes, .{
+            .balance = balance,
+            .nonce = 1,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+    }
+
+    fn fund(self: *TestWorld, address: Address, balance: u256) !void {
+        try self.db.set_account(address.bytes, .{
+            .balance = balance,
+            .nonce = 0,
+            .code_hash = @as([32]u8, @splat(0)),
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+    }
+
+    fn balanceOf(self: *TestWorld, address: Address) !u256 {
+        return self.db.get_balance(address.bytes);
+    }
+
+    fn nonceOf(self: *TestWorld, address: Address) !u64 {
+        const account = (try self.db.get_account(address.bytes)) orelse return error.AccountMissing;
+        return account.nonce;
+    }
+
+    fn run(self: *TestWorld, to: Address, value: u256, input: []const u8, gas: u64) !Outcome {
+        var evm = try TestEvm.init(testing.allocator, &self.db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, test_caller);
+        defer evm.deinit();
+        const result = evm.call(.{ .call = .{
+            .caller = test_caller,
+            .to = to,
+            .value = value,
+            .input = input,
+            .gas = gas,
+        } });
+        return .{ .result = result, .gas_used = gas - result.gas_left };
+    }
+
+    /// Deploys `program` at `test_contract` and calls it without value or calldata.
+    fn runProgram(self: *TestWorld, program: *const TestProgram) !Outcome {
+        try self.deploy(test_contract, program.slice(), 0);
+        return self.run(test_contract, 0, &.{}, test_gas);
+    }
+};
+
+/// Deploys `program` in a fresh world and expects its transaction to halt exceptionally.
+fn expectHalt(program: *const TestProgram) !void {
+    var world = TestWorld.init();
+    defer world.deinit();
+    var outcome = try world.runProgram(program);
+    defer outcome.deinit();
+    try testing.expect(outcome.halted());
+}
+
+/// Runs `inner` (deployed at `test_other` with `balance`) as the target of a STATICCALL
+/// from `test_contract` and returns the STATICCALL success flag.
+fn staticCallFlag(world: *TestWorld, inner: *const TestProgram, balance: u256) !u256 {
+    try world.deploy(test_other, inner.slice(), balance);
+    var outer = TestProgram{};
+    try outer.callWith(.STATICCALL, .{ .to = test_other });
+    try outer.returnTop(1);
+    var outcome = try world.runProgram(&outer);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    return outcome.word(0);
 }
 
 test "STOP opcode" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.stop(frame, dispatch);
-    try testing.expectEqual(TestFrame.Success.Stop, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.op(.STOP);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(usize, 0), outcome.result.output.len);
+    try testing.expectEqual(@as(u64, 21000), outcome.gas_used);
 }
 
 test "RETURN opcode - empty return" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: return with offset=0, size=0
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.@"return"(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Return, result);
-    try testing.expectEqual(@as(usize, 0), frame.output.len);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.push(0);
+    try program.push(0);
+    try program.op(.RETURN);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(usize, 0), outcome.result.output.len);
+    try testing.expectEqual(@as(u64, 21000 + 6), outcome.gas_used);
 }
 
 test "RETURN opcode - with data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Write some data to memory
-    const test_data = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
-    try frame.memory.set_data(frame.allocator, 0, &test_data);
-
-    // Test: return 4 bytes from offset 0
-    try frame.stack.push(0); // offset
-    try frame.stack.push(4); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.@"return"(&frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Return, result);
-    try testing.expectEqualSlices(u8, &test_data, frame.output);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.finishWith(.RETURN, &.{ 0xDE, 0xAD, 0xBE, 0xEF });
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqualSlices(u8, &.{ 0xDE, 0xAD, 0xBE, 0xEF }, outcome.result.output);
 }
 
 test "RETURN opcode - 32 bytes with 0x42" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Store 0x42 at offset 0 (as a u256)
-    const value: u256 = 0x42;
-    frame.memory.set_u256_evm(frame.allocator, 0, value) catch |err| {
-        return err;
-    };
-
-    // Read back the value to verify it was stored
-    _ = frame.memory.get_u256_evm(frame.allocator, 0) catch |err| {
-        return err;
-    };
-
-    // Test: return 32 bytes from offset 0
-    try frame.stack.push(0); // offset
-    try frame.stack.push(32); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.@"return"(&frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Return, result);
-    try testing.expectEqual(@as(usize, 32), frame.output.len);
-
-    // Expected: 32 bytes with 0x42 in the last position (big-endian)
-    var expected = @as([32]u8, @splat(0));
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.push(0x42);
+    try program.push(0);
+    try program.op(.MSTORE);
+    try program.push(32);
+    try program.push(0);
+    try program.op(.RETURN);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    var expected: [32]u8 = @splat(0);
     expected[31] = 0x42;
-    try testing.expectEqualSlices(u8, &expected, frame.output);
+    try testing.expectEqualSlices(u8, &expected, outcome.result.output);
 }
 
 test "REVERT opcode - empty revert" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: revert with offset=0, size=0
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.revert(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Revert, result);
-    try testing.expectEqual(@as(usize, 0), frame.output.len);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.push(0);
+    try program.push(0);
+    try program.op(.REVERT);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(!outcome.result.success);
+    try testing.expect(outcome.result.reverted);
+    try testing.expectEqual(@as(usize, 0), outcome.result.output.len);
+    // REVERT returns the unused gas.
+    try testing.expectEqual(@as(u64, 21000 + 6), outcome.gas_used);
 }
 
 test "REVERT opcode - with error data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Write error message to memory
-    const error_msg = "Error: Insufficient balance";
-    try frame.memory.set_data(frame.allocator, 0, error_msg);
-
-    // Test: revert with error message
-    try frame.stack.push(0); // offset
-    try frame.stack.push(error_msg.len); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.revert(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Revert, result);
-    try testing.expectEqualSlices(u8, error_msg, frame.output);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const message = "Error: Insufficient balance";
+    var program = TestProgram{};
+    try program.finishWith(.REVERT, message);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.reverted);
+    try testing.expectEqualSlices(u8, message, outcome.result.output);
 }
 
 test "SELFDESTRUCT opcode - normal execution" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test: selfdestruct sending balance to address 0x1234...
-    const recipient = @as(u256, 0x1234);
-    try frame.stack.push(recipient);
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.selfdestruct(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.SelfDestruct, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const recipient = wordAddress(0x1234);
+    var program = TestProgram{};
+    try program.pushAddress(recipient);
+    try program.op(.SELFDESTRUCT);
+    try world.deploy(test_contract, program.slice(), 1000);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1000), try world.balanceOf(recipient));
+    try testing.expectEqual(@as(u256, 0), try world.balanceOf(test_contract));
+    // EIP-6780: a contract not created in this transaction keeps its code.
+    try testing.expectEqualSlices(u8, program.slice(), try world.db.get_code_by_address(test_contract.bytes));
+    // 5000 + 2600 (cold beneficiary) + 25000 (value sent to an account that does not exist).
+    try testing.expectEqual(@as(u64, 21000 + 3 + 5000 + 2600 + 25000), outcome.gas_used);
 }
 
 test "SELFDESTRUCT opcode - static context error" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.is_static = true;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test: selfdestruct in static context should fail
-    const recipient = @as(u256, 0x1234);
-    try frame.stack.push(recipient);
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.SystemHandlers.selfdestruct(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.WriteProtection, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const recipient = wordAddress(0x1234);
+    var inner = TestProgram{};
+    try inner.pushAddress(recipient);
+    try inner.op(.SELFDESTRUCT);
+    try testing.expectEqual(@as(u256, 0), try staticCallFlag(&world, &inner, 1000));
+    try testing.expectEqual(@as(u256, 1000), try world.balanceOf(test_other));
+    try testing.expectEqual(@as(u256, 0), try world.balanceOf(recipient));
 }
 
-// Note: Full tests for CALL, DELEGATECALL, STATICCALL, CREATE, and CREATE2
-// would require more complete host mocking. The structure is provided
-// for basic validation.
-
 test "CALL opcode - basic structure" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Stack: [gas, address, value, input_offset, input_size, output_offset, output_size]
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop()); // success = 1
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.callWith(.CALL, .{ .gas = 100000, .to = wordAddress(0x1234) });
+    try program.report();
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+    try testing.expectEqual(@as(u256, 0), try outcome.wordAt(report_size));
 }
 
 test "CREATE opcode - static context error" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.is_static = true;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Stack: [value, offset, size]
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.SystemHandlers.create(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.WriteProtection, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var inner = TestProgram{};
+    try inner.push(0);
+    try inner.push(0);
+    try inner.push(0);
+    try inner.op(.CREATE);
+    try inner.op(.STOP);
+    try testing.expectEqual(@as(u256, 0), try staticCallFlag(&world, &inner, 0));
+    try testing.expectEqual(@as(u64, 1), try world.nonceOf(test_other));
 }
 
-// ====== COMPREHENSIVE TESTS ======
-
-// RETURN opcode tests
 test "RETURN opcode - large data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Write 1KB of data
-    const data_size = 1024;
-    const test_data = try testing.allocator.alloc(u8, data_size);
-    defer testing.allocator.free(test_data);
-    for (test_data, 0..) |*byte, i| {
-        byte.* = @truncate(i);
-    }
-    try frame.memory.set_data(frame.allocator, 0, test_data);
-
-    try frame.stack.push(0); // offset
-    try frame.stack.push(data_size); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.@"return"(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Return, result);
-    try testing.expectEqualSlices(u8, test_data, frame.output);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var data: [1024]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i);
+    var program = TestProgram{};
+    try program.finishWith(.RETURN, &data);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqualSlices(u8, &data, outcome.result.output);
 }
 
 test "RETURN opcode - offset at memory boundary" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Write data at different offsets
-    const test_data = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
-    const offset = 100;
-    try frame.memory.set_data(testing.allocator, @as(u32, @intCast(offset)), &test_data);
-
-    try frame.stack.push(offset); // offset
-    try frame.stack.push(test_data.len); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.@"return"(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Return, result);
-    try testing.expectEqualSlices(u8, &test_data, frame.output);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const data = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+    var program = TestProgram{};
+    try program.storeBytes(100, &data);
+    try program.push(data.len);
+    try program.push(100);
+    try program.op(.RETURN);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqualSlices(u8, &data, outcome.result.output);
 }
 
 test "RETURN opcode - out of bounds offset" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Try to return from way out of bounds
-    try frame.stack.push(std.math.maxInt(u256)); // huge offset
-    try frame.stack.push(32); // size
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.SystemHandlers.@"return"(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfBounds, result);
+    var program = TestProgram{};
+    try program.push(32);
+    try program.push(max_u256);
+    try program.op(.RETURN);
+    try expectHalt(&program);
 }
 
 test "RETURN opcode - out of bounds size" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(0); // offset
-    try frame.stack.push(std.math.maxInt(u256)); // huge size
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.SystemHandlers.@"return"(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.OutOfBounds, result);
+    var program = TestProgram{};
+    try program.push(max_u256);
+    try program.push(0);
+    try program.op(.RETURN);
+    try expectHalt(&program);
 }
 
 test "RETURN opcode - memory expansion" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Return from uninitialized memory (should expand and return zeros)
-    const offset = 10000;
-    const size = 32;
-
-    try frame.stack.push(offset); // offset
-    try frame.stack.push(size); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.@"return"(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Return, result);
-    try testing.expectEqual(@as(usize, size), frame.output.len);
-    // Should be all zeros
-    for (frame.output) |byte| {
-        try testing.expectEqual(@as(u8, 0), byte);
-    }
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.push(32);
+    try program.push(10000);
+    try program.op(.RETURN);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    const zeros: [32]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &zeros, outcome.result.output);
+    // 10032 bytes are 314 words: 3 * 314 + 314 * 314 / 512 = 1134.
+    try testing.expectEqual(@as(u64, 21000 + 6 + 1134), outcome.gas_used);
 }
 
-// REVERT opcode tests
 test "REVERT opcode - patterns" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test common error patterns
     const patterns = [_][]const u8{
         "Error",
         "Panic(uint256)",
         "InsufficientBalance()",
-        &[_]u8{ 0x08, 0xc3, 0x79, 0xa0 }, // Solidity error selector
+        &[_]u8{ 0x08, 0xc3, 0x79, 0xa0 },
     };
-
     for (patterns) |pattern| {
-        if (frame.output.len > 0) {
-            frame.allocator.free(frame.output);
-        }
-        frame.output = &[_]u8{};
-        try frame.memory.set_data(frame.allocator, 0, pattern);
-
-        try frame.stack.push(0); // offset
-        try frame.stack.push(pattern.len); // size
-
-        const dispatch = createMockDispatch();
-        const result = try TestFrame.SystemHandlers.revert(frame, dispatch);
-
-        try testing.expectEqual(TestFrame.Success.Revert, result);
-        try testing.expectEqualSlices(u8, pattern, frame.output);
+        var world = TestWorld.init();
+        defer world.deinit();
+        var program = TestProgram{};
+        try program.finishWith(.REVERT, pattern);
+        var outcome = try world.runProgram(&program);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.reverted);
+        try testing.expectEqualSlices(u8, pattern, outcome.result.output);
     }
 }
 
 test "REVERT opcode - max size revert data" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Create max reasonable revert data (e.g., 10KB)
-    const max_size = 10240;
-    const revert_data = try testing.allocator.alloc(u8, max_size);
-    defer testing.allocator.free(revert_data);
-    @memset(revert_data, 0xFF);
-
-    try frame.memory.set_data(frame.allocator, 0, revert_data);
-
-    try frame.stack.push(0); // offset
-    try frame.stack.push(max_size); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.revert(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.Revert, result);
-    try testing.expectEqualSlices(u8, revert_data, frame.output);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const data: [10240]u8 = @splat(0xFF);
+    var program = TestProgram{};
+    try program.finishWith(.REVERT, &data);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.reverted);
+    try testing.expectEqualSlices(u8, &data, outcome.result.output);
 }
 
-// SELFDESTRUCT opcode tests
 test "SELFDESTRUCT opcode - to self" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Self-destruct to self (edge case)
-    const self_addr = test_address_utils.toWord(u256, frame.contract_address);
-    try frame.stack.push(self_addr);
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.selfdestruct(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.SelfDestruct, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.op(.ADDRESS);
+    try program.op(.SELFDESTRUCT);
+    try world.deploy(test_contract, program.slice(), 1000);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // EIP-6780: an existing contract sending its balance to itself keeps balance and code.
+    try testing.expectEqual(@as(u256, 1000), try world.balanceOf(test_contract));
+    try testing.expectEqualSlices(u8, program.slice(), try world.db.get_code_by_address(test_contract.bytes));
 }
 
 test "SELFDESTRUCT opcode - to max address" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Self-destruct to max address
-    const max_addr = std.math.maxInt(u160); // Max valid address
-    try frame.stack.push(max_addr);
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.selfdestruct(frame, dispatch);
-
-    try testing.expectEqual(TestFrame.Success.SelfDestruct, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const recipient = Address{ .bytes = @splat(0xFF) };
+    var program = TestProgram{};
+    try program.push(std.math.maxInt(u160));
+    try program.op(.SELFDESTRUCT);
+    try world.deploy(test_contract, program.slice(), 1000);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1000), try world.balanceOf(recipient));
+    try testing.expectEqual(@as(u256, 0), try world.balanceOf(test_contract));
 }
 
-// Address conversion tests
+test "SELFDESTRUCT opcode - contract created in the same transaction is deleted" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    const recipient = wordAddress(0x1234);
+    // Init code: PUSH2 0x1234 SELFDESTRUCT.
+    const init_code = [_]u8{ 0x61, 0x12, 0x34, 0xFF };
+    var program = TestProgram{};
+    try program.storeBytes(0, &init_code);
+    try program.push(init_code.len);
+    try program.push(0);
+    try program.push(500);
+    try program.op(.CREATE);
+    try program.returnTop(1);
+    try world.deploy(test_contract, program.slice(), 1000);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // keccak256(rlp([test_contract, 1]))[12:]
+    const created = try hexAddress("65c5a75a9a2ee647a8775ef5e154105b4be25b6f");
+    try testing.expectEqual(test_address_utils.toWord(u256, created), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 500), try world.balanceOf(recipient));
+    try testing.expectEqual(@as(u256, 500), try world.balanceOf(test_contract));
+    try testing.expect((try world.db.get_account(created.bytes)) == null);
+}
+
 test "Address conversion - from_u256 edge cases" {
-    // Test zero
-    const zero = test_address_utils.fromWord(u256, 0);
-    try testing.expectEqual(primitives.ZERO_ADDRESS, zero);
-
-    // Test max u160 (max valid address)
-    const max_u160 = std.math.maxInt(u160);
-    const max_addr = test_address_utils.fromWord(u256, max_u160);
-    const expected_max = Address.fromBytes(@as([20]u8, @splat(0xFF))) catch unreachable;
-    try testing.expectEqual(expected_max, max_addr);
-
-    // Test truncation from u256
-    const large_value: u256 = std.math.shl(u256, 1, 200) | 0x1234567890ABCDEF1234567890ABCDEF12345678;
-    const truncated = test_address_utils.fromWord(u256, large_value);
-    // Should only keep lower 160 bits
-    const expected_bytes = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78 };
-    const expected = Address.fromBytes(expected_bytes) catch unreachable;
-    try testing.expectEqual(expected, truncated);
+    try testing.expectEqual(primitives.ZERO_ADDRESS, test_address_utils.fromWord(u256, 0));
+    const max_address = Address{ .bytes = @splat(0xFF) };
+    try testing.expectEqual(max_address, test_address_utils.fromWord(u256, std.math.maxInt(u160)));
+    // Only the low 160 bits are kept.
+    const large: u256 = (@as(u256, 1) << 200) | 0x1234567890ABCDEF1234567890ABCDEF12345678;
+    const expected = try hexAddress("1234567890abcdef1234567890abcdef12345678");
+    try testing.expectEqual(expected, test_address_utils.fromWord(u256, large));
 }
 
 test "Address conversion - to_u256 edge cases" {
-    // Test zero
-    const zero_addr = primitives.ZERO_ADDRESS;
-    const zero_u256 = test_address_utils.toWord(u256, zero_addr);
-    try testing.expectEqual(@as(u256, 0), zero_u256);
-
-    // Test max address
-    const max_bytes = @as([20]u8, @splat(0xFF));
-    const max_addr = Address.fromBytes(max_bytes) catch unreachable;
-    const max_u256 = test_address_utils.toWord(u256, max_addr);
-    try testing.expectEqual(@as(u256, std.math.maxInt(u160)), max_u256);
-
-    // Test specific pattern
-    const pattern_bytes = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78 };
-    const pattern_addr = Address.fromBytes(pattern_bytes) catch unreachable;
-    const pattern_u256 = test_address_utils.toWord(u256, pattern_addr);
+    try testing.expectEqual(@as(u256, 0), test_address_utils.toWord(u256, primitives.ZERO_ADDRESS));
+    const max_address = Address{ .bytes = @splat(0xFF) };
+    try testing.expectEqual(@as(u256, std.math.maxInt(u160)), test_address_utils.toWord(u256, max_address));
+    const pattern = try hexAddress("1234567890abcdef1234567890abcdef12345678");
     const expected: u256 = 0x1234567890ABCDEF1234567890ABCDEF12345678;
-    try testing.expectEqual(expected, pattern_u256);
+    try testing.expectEqual(expected, test_address_utils.toWord(u256, pattern));
 }
 
-// CALL opcode comprehensive tests
 test "CALL opcode - with value in static context" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.is_static = true;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Try CALL with value in static context (should fail)
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(1); // value > 0
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.WriteProtection, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const recipient = wordAddress(0x1234);
+    var inner = TestProgram{};
+    try inner.callWith(.CALL, .{ .gas = 100000, .to = recipient, .value = 1 });
+    try inner.op(.STOP);
+    try testing.expectEqual(@as(u256, 0), try staticCallFlag(&world, &inner, 10));
+    try testing.expectEqual(@as(u256, 10), try world.balanceOf(test_other));
+    try testing.expectEqual(@as(u256, 0), try world.balanceOf(recipient));
 }
 
 test "CALL opcode - zero value in static context" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.is_static = true;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // CALL with zero value in static context should work
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value = 0
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop()); // success
+    var world = TestWorld.init();
+    defer world.deinit();
+    var inner = TestProgram{};
+    try inner.callWith(.CALL, .{ .gas = 100000, .to = wordAddress(0x1234) });
+    try inner.returnTop(1);
+    try world.deploy(test_other, inner.slice(), 10);
+    var outer = TestProgram{};
+    try outer.callWith(.STATICCALL, .{ .to = test_other });
+    try outer.report();
+    var outcome = try world.runProgram(&outer);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_data));
 }
 
 test "CALL opcode - max gas" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test with max u64 gas
-    try frame.stack.push(std.math.maxInt(u64)); // max gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    // EIP-150 caps the forwarded gas at all but 1/64 of the remaining gas.
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.callWith(.CALL, .{ .gas = std.math.maxInt(u64), .to = wordAddress(0x1234) });
+    try program.report();
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
 }
 
 test "CALL opcode - gas overflow" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test with gas > max u64 (should fail gracefully)
-    const overflow_gas: u256 = std.math.maxInt(u64) + 1;
-    try frame.stack.push(overflow_gas); // gas > max u64
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop()); // failure
+    // A gas operand above 64 bits is capped like any other (execution-specs
+    // `max_message_call_gas`); the call proceeds.
+    for ([_]u256{ @as(u256, std.math.maxInt(u64)) + 1, max_u256 }) |gas| {
+        var world = TestWorld.init();
+        defer world.deinit();
+        var program = TestProgram{};
+        try program.callWith(.CALL, .{ .gas = gas, .to = wordAddress(0x1234) });
+        try program.report();
+        var outcome = try world.runProgram(&program);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.success);
+        try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+    }
 }
 
 test "CALL opcode - with input and output data" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.call_result.output = "Hello World!";
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Prepare input data
-    const input_data = "test input";
-    try frame.memory.set_data(frame.allocator, 0, input_data);
-
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(input_data.len); // input_size
-    try frame.stack.push(100); // output_offset
-    try frame.stack.push(32); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-    // Check return data was stored
-    try testing.expectEqualSlices(u8, "Hello World!", frame.output);
-
-    // Check output was written to memory
-    const output = frame.memory.get_slice(100, "Hello World!".len) catch unreachable;
-    try testing.expectEqualSlices(u8, "Hello World!", output);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const input = "test input";
+    const reply = "Hello World!";
+    var callee = TestProgram{};
+    try callee.push(0);
+    try callee.op(.CALLDATALOAD);
+    try callee.push(0);
+    try callee.op(.SSTORE);
+    try callee.op(.CALLDATASIZE);
+    try callee.push(1);
+    try callee.op(.SSTORE);
+    try callee.finishWith(.RETURN, reply);
+    try world.deploy(test_other, callee.slice(), 0);
+    var program = TestProgram{};
+    try program.storeBytes(0, input);
+    try program.callWith(.CALL, .{ .to = test_other, .in_size = input.len, .out_offset = 100, .out_size = 32 });
+    try program.report();
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+    try testing.expectEqual(@as(u256, reply.len), try outcome.wordAt(report_size));
+    try testing.expectEqualSlices(u8, reply, try outcome.returnData());
+    try testing.expectEqualSlices(u8, reply, try outcome.bytes(100, reply.len));
+    const zeros: [32 - reply.len]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &zeros, try outcome.bytes(100 + reply.len, zeros.len));
+    var input_word: [32]u8 = @splat(0);
+    @memcpy(input_word[0..input.len], input);
+    const expected_word = std.mem.readInt(u256, &input_word, .big);
+    try testing.expectEqual(expected_word, try world.db.get_storage(test_other.bytes, 0));
+    try testing.expectEqual(@as(u256, input.len), try world.db.get_storage(test_other.bytes, 1));
 }
 
 test "CALL opcode - output size limiting" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.call_result.output = "Very long output data that exceeds requested size";
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(10); // output_size (smaller than actual output)
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-    // Full return data should be stored
-    try testing.expectEqualSlices(u8, evm.call_result.output, frame.output);
-
-    // But only requested size written to memory
-    const output = frame.memory.get_slice(0, 10) catch unreachable;
-    try testing.expectEqualSlices(u8, "Very long ", output);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const reply = "Very long output data that exceeds requested size";
+    var callee = TestProgram{};
+    try callee.finishWith(.RETURN, reply);
+    try world.deploy(test_other, callee.slice(), 0);
+    var program = TestProgram{};
+    try program.push(max_u256);
+    try program.push(0);
+    try program.op(.MSTORE);
+    try program.callWith(.CALL, .{ .to = test_other, .out_size = 10 });
+    try program.report();
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+    // RETURNDATASIZE sees the whole output; memory receives only the requested 10 bytes.
+    try testing.expectEqual(@as(u256, reply.len), try outcome.wordAt(report_size));
+    try testing.expectEqualSlices(u8, reply, try outcome.returnData());
+    try testing.expectEqualSlices(u8, "Very long ", try outcome.bytes(0, 10));
+    const untouched: [22]u8 = @splat(0xFF);
+    try testing.expectEqualSlices(u8, &untouched, try outcome.bytes(10, 22));
 }
 
 test "CALL opcode - failed call" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.call_result.success = false;
-    evm.call_result.output = "Revert reason";
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(32); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop()); // failure
-
-    // Return data should still be stored
-    try testing.expectEqualSlices(u8, "Revert reason", frame.output);
+    var world = TestWorld.init();
+    defer world.deinit();
+    const reason = "Revert reason";
+    var callee = TestProgram{};
+    try callee.finishWith(.REVERT, reason);
+    try world.deploy(test_other, callee.slice(), 0);
+    var program = TestProgram{};
+    try program.callWith(.CALL, .{ .to = test_other, .out_size = 32 });
+    try program.report();
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.wordAt(report_flag));
+    try testing.expectEqualSlices(u8, reason, try outcome.returnData());
+    // The reverted output is still copied to the output area.
+    try testing.expectEqualSlices(u8, reason, try outcome.bytes(0, reason.len));
 }
 
-// DELEGATECALL tests
+test "CALL opcode - value transfer" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    const recipient = wordAddress(0x1234);
+    var program = TestProgram{};
+    try program.callWith(.CALL, .{ .gas = 0, .to = recipient, .value = 300 });
+    try program.returnTop(1);
+    try world.deploy(test_contract, program.slice(), 1000);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // The 2300 stipend lets a zero-gas value call succeed.
+    try testing.expectEqual(@as(u256, 1), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 700), try world.balanceOf(test_contract));
+    try testing.expectEqual(@as(u256, 300), try world.balanceOf(recipient));
+}
+
+test "CALL opcode - value above the balance fails without transfer" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    const recipient = wordAddress(0x1234);
+    var program = TestProgram{};
+    try program.callWith(.CALL, .{ .to = recipient, .value = 1001 });
+    try program.returnTop(1);
+    try world.deploy(test_contract, program.slice(), 1000);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 1000), try world.balanceOf(test_contract));
+    try testing.expectEqual(@as(u256, 0), try world.balanceOf(recipient));
+}
+
 test "DELEGATECALL opcode - basic" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x5678); // address
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.delegatecall(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.callWith(.DELEGATECALL, .{ .gas = 100000, .to = wordAddress(0x5678) });
+    try program.report();
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
 }
 
 test "DELEGATECALL opcode - preserves context" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.call_result.output = "delegated output";
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
+    var world = TestWorld.init();
+    defer world.deinit();
     const input = "delegate input";
-    try frame.memory.set_data(testing.allocator, 0, input);
-
-    try frame.stack.push(50000); // gas
-    try frame.stack.push(0xDEADBEEF); // address
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(input.len); // input_size
-    try frame.stack.push(100); // output_offset
-    try frame.stack.push(32); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.delegatecall(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-    // Verify output
-    const output = frame.memory.get_slice(100, "delegated output".len) catch unreachable;
-    try testing.expectEqualSlices(u8, "delegated output", output);
+    const reply = "delegated output";
+    var library = TestProgram{};
+    for ([_]Opcode{ .CALLER, .ADDRESS, .CALLVALUE }, 0..) |opcode, slot| {
+        try library.op(opcode);
+        try library.push(slot);
+        try library.op(.SSTORE);
+    }
+    try library.finishWith(.RETURN, reply);
+    try world.deploy(test_library, library.slice(), 0);
+    var program = TestProgram{};
+    try program.storeBytes(0, input);
+    // Three cold SSTOREs cost 66300, so the call forwards all gas.
+    try program.callWith(.DELEGATECALL, .{
+        .to = test_library,
+        .in_size = input.len,
+        .out_offset = 100,
+        .out_size = 32,
+    });
+    try program.report();
+    try world.deploy(test_contract, program.slice(), 0);
+    try world.fund(test_caller, 100);
+    var outcome = try world.run(test_contract, 7, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+    try testing.expectEqualSlices(u8, reply, try outcome.bytes(100, reply.len));
+    // The library code ran with the caller, address, value and storage of `test_contract`.
+    const caller_word = test_address_utils.toWord(u256, test_caller);
+    try testing.expectEqual(caller_word, try world.db.get_storage(test_contract.bytes, 0));
+    const contract_word = test_address_utils.toWord(u256, test_contract);
+    try testing.expectEqual(contract_word, try world.db.get_storage(test_contract.bytes, 1));
+    try testing.expectEqual(@as(u256, 7), try world.db.get_storage(test_contract.bytes, 2));
+    try testing.expectEqual(@as(u256, 0), try world.db.get_storage(test_library.bytes, 0));
+    try testing.expectEqual(@as(u256, 7), try world.balanceOf(test_contract));
 }
 
-// STATICCALL tests
+test "CALLCODE opcode - runs the callee code in the caller's storage" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    var library = TestProgram{};
+    for ([_]Opcode{ .CALLER, .ADDRESS, .CALLVALUE }, 0..) |opcode, slot| {
+        try library.op(opcode);
+        try library.push(slot);
+        try library.op(.SSTORE);
+    }
+    try library.op(.STOP);
+    try world.deploy(test_library, library.slice(), 0);
+    var program = TestProgram{};
+    try program.callWith(.CALLCODE, .{ .to = test_library, .value = 9 });
+    try program.returnTop(1);
+    try world.deploy(test_contract, program.slice(), 1000);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.word(0));
+    // Unlike DELEGATECALL, CALLER is the calling contract and CALLVALUE is the CALLCODE value.
+    const contract_word = test_address_utils.toWord(u256, test_contract);
+    try testing.expectEqual(contract_word, try world.db.get_storage(test_contract.bytes, 0));
+    try testing.expectEqual(contract_word, try world.db.get_storage(test_contract.bytes, 1));
+    try testing.expectEqual(@as(u256, 9), try world.db.get_storage(test_contract.bytes, 2));
+    try testing.expectEqual(@as(u256, 0), try world.db.get_storage(test_library.bytes, 0));
+    // The value goes from the contract to itself.
+    try testing.expectEqual(@as(u256, 1000), try world.balanceOf(test_contract));
+    try testing.expectEqual(@as(u256, 0), try world.balanceOf(test_library));
+}
+
 test "STATICCALL opcode - basic" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x9999); // address
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.staticcall(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.callWith(.STATICCALL, .{ .gas = 100000, .to = wordAddress(0x9999) });
+    try program.report();
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
 }
 
 test "STATICCALL opcode - enforces no value" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.call_result.output = "static result";
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(75000); // gas
-    try frame.stack.push(0xABCD); // address
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(50); // output_offset
-    try frame.stack.push(20); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.staticcall(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-    const output = frame.memory.get_slice(50, "static result".len) catch unreachable;
-    try testing.expectEqualSlices(u8, "static result", output);
+    // The outer frame receives value 5; the static callee sees CALLVALUE 0.
+    var world = TestWorld.init();
+    defer world.deinit();
+    const reply = "static result";
+    var callee = TestProgram{};
+    try callee.storeBytes(0, reply);
+    try callee.op(.CALLVALUE);
+    try callee.push(32);
+    try callee.op(.MSTORE);
+    try callee.push(64);
+    try callee.push(0);
+    try callee.op(.RETURN);
+    try world.deploy(test_other, callee.slice(), 0);
+    var program = TestProgram{};
+    try program.callWith(.STATICCALL, .{ .gas = 75000, .to = test_other, .out_offset = 50, .out_size = 20 });
+    try program.report();
+    try world.deploy(test_contract, program.slice(), 0);
+    try world.fund(test_caller, 5);
+    var outcome = try world.run(test_contract, 5, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+    try testing.expectEqualSlices(u8, reply, try outcome.bytes(50, reply.len));
+    try testing.expectEqual(@as(u256, 64), try outcome.wordAt(report_size));
+    try testing.expectEqual(@as(u256, 0), try outcome.wordAt(report_data + 32));
 }
 
-// CREATE tests
 test "CREATE opcode - empty init code" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.create_result.created_address = Address.fromBytes(@as([20]u8, @splat(0x42))) catch unreachable;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size (empty init code)
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.create(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    const created_addr = try frame.stack.pop();
-    try testing.expect(created_addr != 0); // Should have address
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.push(0);
+    try program.push(0);
+    try program.push(0);
+    try program.op(.CREATE);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // keccak256(rlp([test_contract, 1]))[12:]
+    const created = try hexAddress("65c5a75a9a2ee647a8775ef5e154105b4be25b6f");
+    try testing.expectEqual(test_address_utils.toWord(u256, created), try outcome.word(0));
+    try testing.expectEqual(@as(u64, 2), try world.nonceOf(test_contract));
+    try testing.expectEqual(@as(u64, 1), try world.nonceOf(created));
+    try testing.expectEqual(@as(usize, 0), (try world.db.get_code_by_address(created.bytes)).len);
 }
 
 test "CREATE opcode - with init code" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.create_result.created_address = Address.fromBytes(@as([20]u8, @splat(0x11))) catch unreachable;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+    var world = TestWorld.init();
+    defer world.deinit();
+    // PUSH1 0 PUSH1 0 RETURN
+    const init_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xF3 };
+    var program = TestProgram{};
+    try program.storeBytes(0, &init_code);
+    try program.push(init_code.len);
+    try program.push(0);
+    try program.push(1000);
+    try program.op(.CREATE);
+    try program.returnTop(1);
+    try world.deploy(test_contract, program.slice(), 5000);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    const created = try hexAddress("65c5a75a9a2ee647a8775ef5e154105b4be25b6f");
+    try testing.expectEqual(test_address_utils.toWord(u256, created), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 1000), try world.balanceOf(created));
+    try testing.expectEqual(@as(u256, 4000), try world.balanceOf(test_contract));
+}
 
-    // Simple init code
-    const init_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xF3 }; // PUSH1 0 PUSH1 0 RETURN
-    try frame.memory.set_data(frame.allocator, 0, &init_code);
-
-    try frame.stack.push(1000); // value
-    try frame.stack.push(0); // offset
-    try frame.stack.push(init_code.len); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.create(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    const created_addr = try frame.stack.pop();
-    try testing.expect(created_addr != 0);
+test "CREATE opcode - deploys the returned runtime code" {
+    var world = TestWorld.init();
+    defer world.deinit();
+    // PUSH1 0x2A PUSH1 0 MSTORE8 PUSH1 1 PUSH1 0 RETURN: deploys the single byte 0x2A.
+    const init_code = [_]u8{ 0x60, 0x2A, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xF3 };
+    var program = TestProgram{};
+    try program.storeBytes(0, &init_code);
+    try program.push(init_code.len);
+    try program.push(0);
+    try program.push(0);
+    try program.op(.CREATE);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    const created = try hexAddress("65c5a75a9a2ee647a8775ef5e154105b4be25b6f");
+    try testing.expectEqual(test_address_utils.toWord(u256, created), try outcome.word(0));
+    try testing.expectEqualSlices(u8, &.{0x2A}, try world.db.get_code_by_address(created.bytes));
 }
 
 test "CREATE opcode - failed creation" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.create_result.success = false;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.create(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop()); // failure
+    var world = TestWorld.init();
+    defer world.deinit();
+    // PUSH1 0 PUSH1 0 REVERT
+    const init_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xFD };
+    var program = TestProgram{};
+    try program.storeBytes(0, &init_code);
+    try program.push(init_code.len);
+    try program.push(0);
+    try program.push(0);
+    try program.op(.CREATE);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    try testing.expectEqual(@as(u256, 0), try outcome.word(0));
+    // The creator's nonce moves even though the creation reverted.
+    try testing.expectEqual(@as(u64, 2), try world.nonceOf(test_contract));
+    const created = try hexAddress("65c5a75a9a2ee647a8775ef5e154105b4be25b6f");
+    try testing.expect((try world.db.get_account(created.bytes)) == null);
 }
 
 test "CREATE opcode - out of bounds" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(0); // value
-    try frame.stack.push(std.math.maxInt(u256)); // huge offset
-    try frame.stack.push(32); // size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.create(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop()); // failure
+    // Expanding memory to the init code range runs the creating frame out of gas.
+    var program = TestProgram{};
+    try program.push(32);
+    try program.push(max_u256);
+    try program.push(0);
+    try program.op(.CREATE);
+    try program.op(.STOP);
+    try expectHalt(&program);
 }
 
-// CREATE2 tests
 test "CREATE2 opcode - deterministic address" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.create_result.created_address = Address.fromBytes(@as([20]u8, @splat(0x22))) catch unreachable;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-    try frame.stack.push(0xDEADBEEF); // salt
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.create2(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    const created_addr = try frame.stack.pop();
-    try testing.expect(created_addr != 0);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
+    try program.push(0xDEADBEEF);
+    try program.push(0);
+    try program.push(0);
+    try program.push(0);
+    try program.op(.CREATE2);
+    try program.returnTop(1);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    // keccak256(0xff ++ test_contract ++ salt ++ keccak256(""))[12:]
+    const created = try hexAddress("cb2f0b2b626c7d3cb920fca58bda3246726e07a5");
+    try testing.expectEqual(test_address_utils.toWord(u256, created), try outcome.word(0));
+    try testing.expectEqual(@as(u64, 1), try world.nonceOf(created));
 }
 
 test "CREATE2 opcode - different salts" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test with multiple different salts
-    const salts = [_]u256{ 0, 1, std.math.maxInt(u256), 0x123456789ABCDEF };
-
+    const salts = [_]u256{ 0, 1, max_u256, 0x123456789ABCDEF };
+    // keccak256(0xff ++ test_contract ++ salt ++ keccak256(""))[12:] for each salt.
+    const expected = [_][]const u8{
+        "a157a595e656fa529b053a7707c4dc3129804a04",
+        "e713b744ee3503bb09f7f05a6d7b53ab393f592f",
+        "be65d264612f82158e6196822ae6c3a3da228bb3",
+        "afa0726302d3c2f73e0b208743bc989c04694e2a",
+    };
+    var world = TestWorld.init();
+    defer world.deinit();
+    var program = TestProgram{};
     for (salts) |salt| {
-        evm.create_result.created_address = Address.fromBytes(@as([20]u8, @splat(@truncate(salt)))) catch unreachable;
-
-        try frame.stack.push(0); // value
-        try frame.stack.push(0); // offset
-        try frame.stack.push(0); // size
-        try frame.stack.push(salt); // salt
-
-        const dispatch = createMockDispatch();
-        const result = try TestFrame.SystemHandlers.create2(frame, dispatch);
-
-        try testing.expect(result == TestFrame.Success.stop);
-        _ = try frame.stack.pop(); // created address
+        try program.push(salt);
+        try program.push(0);
+        try program.push(0);
+        try program.push(0);
+        try program.op(.CREATE2);
     }
+    try program.returnTop(salts.len);
+    var outcome = try world.runProgram(&program);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    for (expected, 0..) |hex, i| {
+        const created = try hexAddress(hex);
+        try testing.expectEqual(test_address_utils.toWord(u256, created), try outcome.word(salts.len - 1 - i));
+    }
+    // CREATE2 increments the creator's nonce like CREATE.
+    try testing.expectEqual(@as(u64, 1 + salts.len), try world.nonceOf(test_contract));
 }
 
 test "CREATE2 opcode - static context" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.is_static = true;
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // offset
-    try frame.stack.push(0); // size
-    try frame.stack.push(0); // salt
-
-    const dispatch = createMockDispatch();
-    const result = TestFrame.SystemHandlers.create2(frame, dispatch);
-
-    try testing.expectError(TestFrame.Error.WriteProtection, result);
+    var world = TestWorld.init();
+    defer world.deinit();
+    var inner = TestProgram{};
+    try inner.push(0);
+    try inner.push(0);
+    try inner.push(0);
+    try inner.push(0);
+    try inner.op(.CREATE2);
+    try inner.op(.STOP);
+    try testing.expectEqual(@as(u256, 0), try staticCallFlag(&world, &inner, 0));
+    try testing.expectEqual(@as(u64, 1), try world.nonceOf(test_other));
 }
 
 test "DELEGATECALL - comprehensive tests" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test successful delegatecall
+    const input = "test input";
     {
-        evm.call_result.success = true;
-        evm.call_result.gas_left = 50000;
-        evm.call_result.output = "delegated result";
-
-        const input_data = "test input";
-        try frame.memory.set_data(frame.allocator, 0, input_data);
-
-        try frame.stack.push(75000); // gas
-        try frame.stack.push(0x5678); // address
-        try frame.stack.push(0); // input_offset
-        try frame.stack.push(input_data.len); // input_size
-        try frame.stack.push(100); // output_offset
-        try frame.stack.push(32); // output_size
-
-        const dispatch = createMockDispatch();
-        const result = try TestFrame.SystemHandlers.delegatecall(frame, dispatch);
-
-        try testing.expect(result == TestFrame.Success.stop);
-        try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-        // Check return data was stored
-        try testing.expectEqualSlices(u8, "delegated result", frame.output);
-
-        // Check gas was updated
-        try testing.expectEqual(@as(i64, 50000), frame.gas_remaining);
+        var world = TestWorld.init();
+        defer world.deinit();
+        const reply = "delegated result";
+        var library = TestProgram{};
+        try library.finishWith(.RETURN, reply);
+        try world.deploy(test_library, library.slice(), 0);
+        var program = TestProgram{};
+        try program.storeBytes(0, input);
+        try program.callWith(.DELEGATECALL, .{
+            .gas = 75000,
+            .to = test_library,
+            .in_size = input.len,
+            .out_offset = 100,
+            .out_size = 32,
+        });
+        try program.report();
+        var outcome = try world.runProgram(&program);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.success);
+        try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+        try testing.expectEqualSlices(u8, reply, try outcome.returnData());
+        try testing.expectEqualSlices(u8, reply, try outcome.bytes(100, reply.len));
     }
-
-    // Test failed delegatecall
     {
-        evm.call_result.success = false;
-        evm.call_result.gas_left = 0;
-        evm.call_result.output = "failure reason";
-
-        // Reset stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        try frame.stack.push(50000); // gas
-        try frame.stack.push(0xDEAD); // address
-        try frame.stack.push(0); // input_offset
-        try frame.stack.push(0); // input_size
-        try frame.stack.push(0); // output_offset
-        try frame.stack.push(0); // output_size
-
-        const dispatch = createMockDispatch();
-        const result = try TestFrame.SystemHandlers.delegatecall(frame, dispatch);
-
-        try testing.expect(result == TestFrame.Success.stop);
-        try testing.expectEqual(@as(u256, 0), try frame.stack.pop()); // failure
-
-        // Return data should still be stored even on failure
-        try testing.expectEqualSlices(u8, "failure reason", frame.output);
+        var world = TestWorld.init();
+        defer world.deinit();
+        const reason = "failure reason";
+        var library = TestProgram{};
+        try library.finishWith(.REVERT, reason);
+        try world.deploy(wordAddress(0xDEAD), library.slice(), 0);
+        var program = TestProgram{};
+        try program.callWith(.DELEGATECALL, .{ .gas = 50000, .to = wordAddress(0xDEAD) });
+        try program.report();
+        var outcome = try world.runProgram(&program);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.success);
+        try testing.expectEqual(@as(u256, 0), try outcome.wordAt(report_flag));
+        // Return data is kept when the delegated call reverts.
+        try testing.expectEqualSlices(u8, reason, try outcome.returnData());
     }
 }
 
 test "STATICCALL - comprehensive tests" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test successful staticcall
     {
-        evm.call_result.success = true;
-        evm.call_result.gas_left = 40000;
-        evm.call_result.output = "static result";
-
-        const input_data = "query data";
-        try frame.memory.set_data(frame.allocator, 0, input_data);
-
-        try frame.stack.push(60000); // gas
-        try frame.stack.push(0xABCD); // address
-        try frame.stack.push(0); // input_offset
-        try frame.stack.push(input_data.len); // input_size
-        try frame.stack.push(50); // output_offset
-        try frame.stack.push(20); // output_size
-
-        const dispatch = createMockDispatch();
-        const result = try TestFrame.SystemHandlers.staticcall(frame, dispatch);
-
-        try testing.expect(result == TestFrame.Success.stop);
-        try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-        // Check return data was stored
-        try testing.expectEqualSlices(u8, "static result", frame.output);
-
-        // Check gas was updated
-        try testing.expectEqual(@as(i64, 40000), frame.gas_remaining);
-
-        // Check output was written to memory (limited to output_size)
-        const mem_result = try frame.memory.get_slice(50, "static result".len);
-        try testing.expectEqualSlices(u8, "static result", mem_result);
+        var world = TestWorld.init();
+        defer world.deinit();
+        const input = "query data";
+        const reply = "static result";
+        var callee = TestProgram{};
+        try callee.finishWith(.RETURN, reply);
+        try world.deploy(test_other, callee.slice(), 0);
+        var program = TestProgram{};
+        try program.storeBytes(0, input);
+        try program.callWith(.STATICCALL, .{
+            .gas = 60000,
+            .to = test_other,
+            .in_size = input.len,
+            .out_offset = 50,
+            .out_size = 20,
+        });
+        try program.report();
+        var outcome = try world.runProgram(&program);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.success);
+        try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+        try testing.expectEqualSlices(u8, reply, try outcome.returnData());
+        try testing.expectEqualSlices(u8, reply, try outcome.bytes(50, reply.len));
     }
-
-    // Test staticcall with no input/output
     {
-        evm.call_result.success = true;
-        evm.call_result.gas_left = 30000;
-        evm.call_result.output = &.{};
-
-        // Reset stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        try frame.stack.push(50000); // gas
-        try frame.stack.push(0x1234); // address
-        try frame.stack.push(0); // input_offset
-        try frame.stack.push(0); // input_size (no input)
-        try frame.stack.push(0); // output_offset
-        try frame.stack.push(0); // output_size (no output)
-
-        const dispatch = createMockDispatch();
-        const result = try TestFrame.SystemHandlers.staticcall(frame, dispatch);
-
-        try testing.expect(result == TestFrame.Success.stop);
-        try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-        // Check empty return data
-        try testing.expectEqual(@as(usize, 0), frame.output.len);
+        var world = TestWorld.init();
+        defer world.deinit();
+        var program = TestProgram{};
+        try program.callWith(.STATICCALL, .{ .gas = 50000, .to = wordAddress(0x1234) });
+        try program.report();
+        var outcome = try world.runProgram(&program);
+        defer outcome.deinit();
+        try testing.expect(outcome.result.success);
+        try testing.expectEqual(@as(u256, 1), try outcome.wordAt(report_flag));
+        try testing.expectEqual(@as(u256, 0), try outcome.wordAt(report_size));
     }
 }
 
-// Edge case tests
 test "System opcodes - stack underflow" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
+    // Each opcode gets one operand fewer than it needs.
+    const Case = struct { opcode: Opcode, operands: u8 };
+    const cases = [_]Case{
+        .{ .opcode = .CALL, .operands = 6 },
+        .{ .opcode = .CALLCODE, .operands = 6 },
+        .{ .opcode = .DELEGATECALL, .operands = 5 },
+        .{ .opcode = .STATICCALL, .operands = 5 },
+        .{ .opcode = .CREATE, .operands = 2 },
+        .{ .opcode = .CREATE2, .operands = 3 },
+        .{ .opcode = .RETURN, .operands = 1 },
+        .{ .opcode = .REVERT, .operands = 1 },
+        .{ .opcode = .SELFDESTRUCT, .operands = 0 },
+    };
+    for (cases) |case| {
+        var program = TestProgram{};
+        for (0..case.operands) |_| try program.push(0);
+        try program.op(case.opcode);
+        try program.op(.STOP);
+        try expectHalt(&program);
+    }
+}
 
-    // Test each opcode with insufficient stack items
-    const dispatch = createMockDispatch();
-
-    // CALL needs 7 items
-    const call_result = TestFrame.SystemHandlers.call(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, call_result);
-
-    // DELEGATECALL needs 6 items
-    const delegatecall_result = TestFrame.SystemHandlers.delegatecall(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, delegatecall_result);
-
-    // CREATE needs 3 items
-    const create_result = TestFrame.SystemHandlers.create(frame, dispatch);
-    try testing.expectError(TestFrame.Error.WriteProtection, create_result); // Static context error comes first
-
-    // RETURN needs 2 items
-    const return_result = TestFrame.SystemHandlers.@"return"(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, return_result);
-
-    // SELFDESTRUCT needs 1 item
-    const selfdestruct_result = TestFrame.SystemHandlers.selfdestruct(frame, dispatch);
-    try testing.expectError(TestFrame.Error.StackUnderflow, selfdestruct_result);
+/// Gas used by a program that pushes the seven CALL operands for `args` and then either
+/// runs `calls` CALLs (popping each flag) or, with `calls` = 0, pops the operands.
+fn callGasUsed(args: TestProgram.CallArgs, calls: u8, balance: u256) !u64 {
+    var program = TestProgram{};
+    if (calls == 0) {
+        try program.callOperands(.CALL, args);
+        for (0..7) |_| try program.op(.POP);
+    }
+    for (0..calls) |_| {
+        try program.callWith(.CALL, args);
+        try program.op(.POP);
+    }
+    try program.op(.STOP);
+    var world = TestWorld.init();
+    defer world.deinit();
+    try world.deploy(test_contract, program.slice(), balance);
+    var outcome = try world.run(test_contract, 0, &.{}, test_gas);
+    defer outcome.deinit();
+    try testing.expect(outcome.result.success);
+    return outcome.gas_used;
 }
 
 test "System opcodes - gas consumption" {
-    var evm = MockEvm.init(testing.allocator);
-    evm.call_result.gas_left = 50000; // Simulate gas consumption
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    const initial_gas_value = frame.gas_remaining;
-
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(0); // input_offset
-    try frame.stack.push(0); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-    const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-    try testing.expect(result == TestFrame.Success.stop);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
-    // Gas should have been consumed
-    try testing.expect(frame.gas_remaining < initial_gas_value);
-    try testing.expectEqual(@as(i64, 50000), frame.gas_remaining);
+    const args = TestProgram.CallArgs{ .gas = 100000, .to = wordAddress(0x1234) };
+    const baseline = try callGasUsed(args, 0, 0);
+    const one = try callGasUsed(args, 1, 0);
+    const two = try callGasUsed(args, 2, 0);
+    // The CALL replaces 7 POPs (14) with one POP (2). EIP-2929: cold 2600, then warm 100.
+    try testing.expectEqual(@as(u64, 2600), one - baseline + 12);
+    // The second CALL adds 7 pushes (21), the CALL and a POP (2).
+    try testing.expectEqual(@as(u64, 100), two - one - 23);
+    // Value to an account that does not exist: 2600 + 9000 + 25000, less the 2300 stipend
+    // the empty callee hands back.
+    const value_args = TestProgram.CallArgs{ .gas = 100000, .to = wordAddress(0x1234), .value = 1 };
+    const value_baseline = try callGasUsed(value_args, 0, 10);
+    const value_call = try callGasUsed(value_args, 1, 10);
+    try testing.expectEqual(@as(u64, 2600 + 9000 + 25000 - 2300), value_call - value_baseline + 12);
 }
 
 test "System opcodes - memory boundary checks" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test memory operations at various boundaries
-    const test_cases = [_]struct { offset: u256, size: u256 }{
-        .{ .offset = 0, .size = 0 },
-        .{ .offset = 0, .size = 32 },
-        .{ .offset = 32, .size = 32 },
-        .{ .offset = 0x1000, .size = 0x100 },
-        .{ .offset = std.math.maxInt(u32), .size = 1 },
+    const Case = struct { offset: u256, size: u256, memory_cost: u64 };
+    const cases = [_]Case{
+        .{ .offset = 0, .size = 0, .memory_cost = 0 },
+        .{ .offset = 0, .size = 32, .memory_cost = 3 },
+        .{ .offset = 32, .size = 32, .memory_cost = 6 },
+        // 0x1100 bytes are 136 words: 3 * 136 + 136 * 136 / 512 = 444.
+        .{ .offset = 0x1000, .size = 0x100, .memory_cost = 444 },
     };
-
-    for (test_cases) |tc| {
-        // Clear stack
-        while (frame.stack.len() > 0) {
-            _ = try frame.stack.pop();
-        }
-
-        // Test with CALL
-        try frame.stack.push(100000); // gas
-        try frame.stack.push(0x1234); // address
-        try frame.stack.push(0); // value
-        try frame.stack.push(tc.offset); // input_offset
-        try frame.stack.push(tc.size); // input_size
-        try frame.stack.push(tc.offset); // output_offset
-        try frame.stack.push(tc.size); // output_size
-
-        const dispatch = createMockDispatch();
-        const result = try TestFrame.SystemHandlers.call(frame, dispatch);
-
-        try testing.expect(result == TestFrame.Success.stop);
-        _ = try frame.stack.pop();
+    const callee = wordAddress(0x1234);
+    var base_gas: u64 = 0;
+    for (cases, 0..) |case, i| {
+        const args = TestProgram.CallArgs{
+            .gas = 100000,
+            .to = callee,
+            .in_offset = case.offset,
+            .in_size = case.size,
+            .out_offset = case.offset,
+            .out_size = case.size,
+        };
+        const gas_used = try callGasUsed(args, 1, 0);
+        if (i == 0) base_gas = gas_used;
+        try testing.expectEqual(case.memory_cost, gas_used - base_gas);
     }
+    // A 4 GiB memory range costs far more than the transaction's gas.
+    var program = TestProgram{};
+    try program.callWith(.CALL, .{
+        .gas = 100000,
+        .to = callee,
+        .in_offset = std.math.maxInt(u32),
+        .in_size = 1,
+        .out_offset = std.math.maxInt(u32),
+        .out_size = 1,
+    });
+    try program.op(.STOP);
+    try expectHalt(&program);
 }
 
-test "CALLCODE handler - afterComplete on error paths" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test error path: memory overflow
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(std.math.maxInt(usize)); // input_offset
-    try frame.stack.push(std.math.maxInt(usize)); // input_size (causes overflow)
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-
-    // Should return OutOfGas error after calling afterComplete
-    const result = TestFrame.SystemHandlers.callcode(frame, dispatch);
-    try testing.expectError(TestFrame.Error.OutOfGas, result);
+test "CALLCODE opcode - overflowing input range halts" {
+    var program = TestProgram{};
+    try program.callWith(.CALLCODE, .{
+        .gas = 100000,
+        .to = wordAddress(0x1234),
+        .in_offset = std.math.maxInt(u64),
+        .in_size = std.math.maxInt(u64),
+    });
+    try program.op(.STOP);
+    try expectHalt(&program);
 }
 
-test "CALLCODE handler - afterComplete on memory expansion error" {
-    var evm = MockEvm.init(testing.allocator);
-    var frame = try createTestFrame(testing.allocator, &evm);
-    defer frame.deinit(testing.allocator);
-
-    // Test error path: exceeds the memory limit
-    try frame.stack.push(100000); // gas
-    try frame.stack.push(0x1234); // address
-    try frame.stack.push(0); // value
-    try frame.stack.push(TestFrame.Memory.MEMORY_LIMIT + 1); // input_offset (exceeds limit)
-    try frame.stack.push(1); // input_size
-    try frame.stack.push(0); // output_offset
-    try frame.stack.push(0); // output_size
-
-    const dispatch = createMockDispatch();
-
-    // Should return OutOfGas error after calling afterComplete
-    const result = TestFrame.SystemHandlers.callcode(frame, dispatch);
-    try testing.expectError(TestFrame.Error.OutOfGas, result);
+test "CALLCODE opcode - input past the memory limit halts" {
+    const memory_limit = (@import("../evm_config.zig").EvmConfig{}).memory_limit;
+    var program = TestProgram{};
+    try program.callWith(.CALLCODE, .{
+        .gas = 100000,
+        .to = wordAddress(0x1234),
+        .in_offset = memory_limit + 1,
+        .in_size = 1,
+    });
+    try program.op(.STOP);
+    try expectHalt(&program);
 }

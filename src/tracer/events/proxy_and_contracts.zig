@@ -129,6 +129,6 @@ pub const MultiSigType = enum {
 };
 
 test "MultiSigType covers common multisig wallet kinds" {
-    try std.testing.expect(@typeInfo(MultiSigType).@"enum".fields.len == 6);
+    try std.testing.expect(@typeInfo(MultiSigType).@"enum".field_names.len == 6);
     try std.testing.expect(MultiSigType.gnosis_safe != MultiSigType.unknown);
 }

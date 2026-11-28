@@ -327,13 +327,15 @@ pub fn main() !void {
 test "journal benchmark compilation" {
     const allocator = std.testing.allocator;
 
-    // Test that our benchmark functions compile and run without errors
-    var journal = FastJournal.init(allocator);
+    var journal = try FastJournal.init(allocator);
     defer journal.deinit();
 
-    const snapshot = journal.create_snapshot();
-    try journal.record_storage_change(snapshot, test_address, 42, 100);
+    const contract = Address{ .bytes = test_address };
+    const snapshot = try journal.create_snapshot();
+    try journal.record_storage_change(snapshot, contract, 42, 100);
+    try std.testing.expectEqual(@as(usize, 1), journal.entry_count());
+    try std.testing.expectEqual(@as(?u256, 100), journal.get_original_storage(contract, 42));
 
-    // Test revert
-    try journal.revert_to_snapshot(snapshot);
+    journal.revert_to_snapshot(snapshot);
+    try std.testing.expectEqual(@as(usize, 0), journal.entry_count());
 }

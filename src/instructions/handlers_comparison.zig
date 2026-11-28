@@ -151,630 +151,411 @@ pub fn Handlers(FrameType: type) type {
 // ====== TESTS ======
 
 const testing = std.testing;
-const Frame = @import("../frame/frame.zig").Frame;
-const dispatch_mod = @import("../preprocessor/dispatch.zig");
-const DefaultTracer = @import("../tracer/tracer.zig").DefaultTracer;
-const MemoryDatabase = @import("../storage/memory_database.zig").MemoryDatabase;
-const Address = @import("voltaire").Address;
+const primitives = @import("voltaire");
+const Opcode = @import("../opcodes/opcode.zig").Opcode;
+const TestEvm = @import("../evm.zig").Evm(.{ .enable_fusion = false });
 
-// Test configuration
-const test_config = FrameConfig{
-    .stack_size = 1024,
-    .WordType = u256,
-    .max_bytecode_size = 1024,
-    .block_gas_limit = 30_000_000,
-    .DatabaseType = MemoryDatabase,
-    .memory_initial_capacity = 4096,
-    .memory_limit = 0xFFFFFF,
+/// Test-only bytecode builder and runner. A test appends pushes and opcodes, asks for the
+/// top stack items to be returned, and runs the program as the callee of one call.
+const TestProgram = struct {
+    code: [4096]u8 = undefined,
+    len: usize = 0,
+
+    const max_words = 8;
+    const Outcome = struct {
+        success: bool,
+        /// Gas charged to the transaction, including the 21000 intrinsic gas.
+        gas_used: u64,
+        data: [max_words * 32]u8,
+        data_len: usize,
+
+        /// The `index`-th returned word; word 0 is the item that was on top of the stack.
+        fn word(self: *const Outcome, index: usize) !u256 {
+            if ((index + 1) * 32 > self.data_len) return error.WordNotReturned;
+            return std.mem.readInt(u256, self.data[index * 32 ..][0..32], .big);
+        }
+    };
+
+    fn byte(self: *TestProgram, value: u8) !void {
+        if (self.len == self.code.len) return error.ProgramTooLong;
+        self.code[self.len] = value;
+        self.len += 1;
+    }
+
+    fn op(self: *TestProgram, opcode: Opcode) !void {
+        try self.byte(@backingInt(opcode));
+    }
+
+    /// PUSH32 `value`.
+    fn push(self: *TestProgram, value: u256) !void {
+        try self.op(.PUSH32);
+        var bytes: [32]u8 = undefined;
+        std.mem.writeInt(u256, &bytes, value, .big);
+        for (bytes) |b| try self.byte(b);
+    }
+
+    /// Appends code that returns the top `count` stack items, the top item first.
+    fn returnTop(self: *TestProgram, count: u8) !void {
+        if (count > max_words) return error.TooManyWords;
+        for (0..count) |index| {
+            try self.op(.PUSH2);
+            try self.byte(@intCast((index * 32) >> 8));
+            try self.byte(@intCast((index * 32) & 0xff));
+            try self.op(.MSTORE);
+        }
+        try self.op(.PUSH2);
+        try self.byte(@intCast((@as(usize, count) * 32) >> 8));
+        try self.byte(@intCast((@as(usize, count) * 32) & 0xff));
+        try self.op(.PUSH1);
+        try self.byte(0);
+        try self.op(.RETURN);
+    }
+
+    fn run(self: *const TestProgram) !Outcome {
+        const allocator = testing.allocator;
+        var db = TestEvm.Db.init(allocator);
+        defer db.deinit();
+
+        const caller: primitives.Address = .{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+        const contract: primitives.Address = .{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+        const code_hash = try db.set_code(self.code[0..self.len]);
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+
+        const gas: u64 = 1_000_000;
+        var evm = try TestEvm.init(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .difficulty = 0,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 0,
+            .prev_randao = @as([32]u8, @splat(0)),
+        }, .{
+            .gas_limit = gas,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .chain_id = 1,
+            .allow_gas_price_below_base_fee = true,
+        }, 0, caller);
+        defer evm.deinit();
+
+        var result = evm.call(.{ .call = .{
+            .caller = caller,
+            .to = contract,
+            .value = 0,
+            .input = &.{},
+            .gas = gas,
+        } });
+        defer result.deinit(allocator);
+        var outcome = Outcome{
+            .success = result.success,
+            .gas_used = gas - result.gas_left,
+            .data = undefined,
+            .data_len = @min(result.output.len, max_words * 32),
+        };
+        @memcpy(outcome.data[0..outcome.data_len], result.output[0..outcome.data_len]);
+        return outcome;
+    }
+
+    /// Runs `opcode` on `operands` and returns the single word it leaves on the stack.
+    /// `operands[0]` is the top of the stack, as in the opcode's specification.
+    fn eval(opcode: Opcode, operands: []const u256) !u256 {
+        var program = TestProgram{};
+        var index = operands.len;
+        while (index > 0) : (index -= 1) try program.push(operands[index - 1]);
+        try program.op(opcode);
+        try program.returnTop(1);
+        const outcome = try program.run();
+        try testing.expect(outcome.success);
+        try testing.expectEqual(@as(usize, 32), outcome.data_len);
+        return outcome.word(0);
+    }
 };
 
-const TestFrame = Frame(test_config);
-
-fn createTestFrame(allocator: std.mem.Allocator) !TestFrame {
-    const database = MemoryDatabase.init(allocator);
-    const value = try allocator.create(u256);
-    value.* = 0;
-    const evm_ptr = @as(*anyopaque, @ptrFromInt(0x1000));
-    var frame = try TestFrame.init(allocator, 1_000_000, database, Address.ZERO_ADDRESS, value, &[_]u8{}, evm_ptr);
-    frame.code = &[_]u8{};
-    return frame;
-}
-
-// Mock dispatch that simulates successful execution flow
-fn createMockDispatch() TestFrame.Dispatch {
-    const mock_handler = struct {
-        fn handler(frame: TestFrame, dispatch: TestFrame.Dispatch) TestFrame.Error!TestFrame.Success {
-            _ = frame;
-            _ = dispatch;
-            return TestFrame.Success.stop;
-        }
-    }.handler;
-
-    var cursor: [1]dispatch_mod.ScheduleElement(TestFrame) = undefined;
-    cursor[0] = .{ .opcode_handler = &mock_handler };
-
-    return TestFrame.Dispatch{
-        .cursor = &cursor,
-        .bytecode_length = 0,
-    };
-}
+// Comparison tests pass operands in reading order: `eval(.LT, &.{ a, b })` puts `a` on top
+// of the stack and computes `a < b`, as the EVM specification defines LT.
 
 test "LT opcode - less than comparison" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 5 < 10 = 1 (true)
-    try frame.stack.push(5);
-    try frame.stack.push(10);
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.LT, &.{ 5, 10 }));
+}
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.lt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+test "LT opcode - consumes both operands" {
+    var program = TestProgram{};
+    try program.push(0xAA);
+    try program.push(10);
+    try program.push(5);
+    try program.op(.LT);
+    try program.returnTop(2);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0xAA), try outcome.word(1));
 }
 
 test "LT opcode - not less than" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 10 < 5 = 0 (false)
-    try frame.stack.push(10);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.lt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.LT, &.{ 10, 5 }));
 }
 
 test "LT opcode - equal values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 5 < 5 = 0 (false)
-    try frame.stack.push(5);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.lt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.LT, &.{ 5, 5 }));
 }
 
 test "GT opcode - greater than comparison" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 10 > 5 = 1 (true)
-    try frame.stack.push(10);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.gt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.GT, &.{ 10, 5 }));
 }
 
 test "GT opcode - not greater than" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 5 > 10 = 0 (false)
-    try frame.stack.push(5);
-    try frame.stack.push(10);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.gt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.GT, &.{ 5, 10 }));
 }
 
 test "SLT opcode - signed less than positive" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 5 < 10 = 1 (true)
-    try frame.stack.push(5);
-    try frame.stack.push(10);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.slt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SLT, &.{ 5, 10 }));
 }
 
 test "SLT opcode - signed less than negative" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -5 < 5 = 1 (true)
-    // -5 in two's complement
     const neg_5 = std.math.maxInt(u256) - 4;
-    try frame.stack.push(neg_5);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.slt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SLT, &.{ neg_5, 5 }));
 }
 
 test "SLT opcode - signed comparison with max values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MAX_SIGNED < MIN_SIGNED = 0 (false)
-    // MAX_SIGNED = 0x7FFF...FFF
-    // MIN_SIGNED = 0x8000...000
     const max_signed = std.math.shl(u256, @as(u256, 1), 255) - 1;
     const min_signed = std.math.shl(u256, @as(u256, 1), 255);
-
-    try frame.stack.push(max_signed);
-    try frame.stack.push(min_signed);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.slt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SLT, &.{ max_signed, min_signed }));
 }
 
 test "SGT opcode - signed greater than positive" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 10 > 5 = 1 (true)
-    try frame.stack.push(10);
-    try frame.stack.push(5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.sgt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SGT, &.{ 10, 5 }));
 }
 
 test "SGT opcode - signed greater than negative" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 5 > -5 = 1 (true)
     const neg_5 = std.math.maxInt(u256) - 4;
-    try frame.stack.push(5);
-    try frame.stack.push(neg_5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.sgt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SGT, &.{ 5, neg_5 }));
 }
 
 test "SGT opcode - two negative numbers" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -5 > -10 = 1 (true)
     const neg_5 = std.math.maxInt(u256) - 4;
     const neg_10 = std.math.maxInt(u256) - 9;
-
-    try frame.stack.push(neg_5);
-    try frame.stack.push(neg_10);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.sgt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SGT, &.{ neg_5, neg_10 }));
 }
 
 test "EQ opcode - equal values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 42 == 42 = 1 (true)
-    try frame.stack.push(42);
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.eq(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.EQ, &.{ 42, 42 }));
 }
 
 test "EQ opcode - not equal values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 42 == 43 = 0 (false)
-    try frame.stack.push(42);
-    try frame.stack.push(43);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.eq(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.EQ, &.{ 42, 43 }));
 }
 
 test "EQ opcode - max value comparison" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MAX == MAX = 1 (true)
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max);
-    try frame.stack.push(max);
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.EQ, &.{ max, max }));
+}
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.eq(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+test "EQ opcode - values differing only in the high limb" {
+    // Test: 2^192 + 7 == 7 = 0 (all 256 bits take part)
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.EQ, &.{ (@as(u256, 1) << 192) + 7, 7 }));
 }
 
 test "ISZERO opcode - zero value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: is 0 zero? = 1 (true)
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.iszero(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.ISZERO, &.{0}));
 }
 
 test "ISZERO opcode - non-zero value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: is 42 zero? = 0 (false)
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.iszero(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.ISZERO, &.{42}));
 }
 
 test "ISZERO opcode - max value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: is MAX_U256 zero? = 0 (false)
-    const max = std.math.maxInt(u256);
-    try frame.stack.push(max);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.iszero(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.ISZERO, &.{std.math.maxInt(u256)}));
 }
 
-// Edge case tests
 test "comparison opcodes - boundary values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test LT: 0 < 1 = 1
-    try frame.stack.push(0);
-    try frame.stack.push(1);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.lt(frame, dispatch);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.LT, &.{ 0, 1 }));
     // Test GT: MAX > MAX-1 = 1
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max);
-    try frame.stack.push(max - 1);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.gt(frame, dispatch);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.GT, &.{ max, max - 1 }));
 }
 
-// Additional comprehensive tests
-
 test "LT opcode - max values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MAX-1 < MAX = 1
     const max = std.math.maxInt(u256);
-    try frame.stack.push(max - 1);
-    try frame.stack.push(max);
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.LT, &.{ max - 1, max }));
+}
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.lt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+test "LT opcode - unsigned view of the sign bit" {
+    // Test: 1 < 2^255 = 1 (LT is unsigned; SLT gives 0 for the same operands)
+    const high_bit = @as(u256, 1) << 255;
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.LT, &.{ 1, high_bit }));
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SLT, &.{ 1, high_bit }));
 }
 
 test "GT opcode - zero comparison" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 1 > 0 = 1
-    try frame.stack.push(1);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.gt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.GT, &.{ 1, 0 }));
 }
 
 test "GT opcode - equal values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 42 > 42 = 0
-    try frame.stack.push(42);
-    try frame.stack.push(42);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.gt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.GT, &.{ 42, 42 }));
 }
 
 test "SLT opcode - mixed signs" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 5 < -5 = 0 (false, positive is greater than negative)
     const neg_5 = std.math.maxInt(u256) - 4;
-    try frame.stack.push(5);
-    try frame.stack.push(neg_5);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.slt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SLT, &.{ 5, neg_5 }));
 }
 
 test "SLT opcode - zero comparisons" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 0 < -1 = 0 (false, 0 is greater than -1)
     const neg_1 = std.math.maxInt(u256);
-    try frame.stack.push(0);
-    try frame.stack.push(neg_1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.slt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SLT, &.{ 0, neg_1 }));
 }
 
 test "SLT opcode - edge case MIN and MAX" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: MIN_SIGNED < MAX_SIGNED = 1 (true)
     const min_signed = std.math.shl(u256, @as(u256, 1), 255);
     const max_signed = std.math.shl(u256, @as(u256, 1), 255) - 1;
-
-    try frame.stack.push(min_signed);
-    try frame.stack.push(max_signed);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.slt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SLT, &.{ min_signed, max_signed }));
 }
 
 test "SGT opcode - zero comparison" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -1 > 0 = 0 (false)
     const neg_1 = std.math.maxInt(u256);
-    try frame.stack.push(neg_1);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.sgt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SGT, &.{ neg_1, 0 }));
 }
 
 test "SGT opcode - equal negative values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -42 > -42 = 0
     const neg_42 = std.math.maxInt(u256) - 41;
-    try frame.stack.push(neg_42);
-    try frame.stack.push(neg_42);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.sgt(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.SGT, &.{ neg_42, neg_42 }));
 }
 
 test "EQ opcode - zero comparison" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 0 == 0 = 1
-    try frame.stack.push(0);
-    try frame.stack.push(0);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.eq(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.EQ, &.{ 0, 0 }));
 }
 
 test "EQ opcode - one off comparison" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: 1000000 == 1000001 = 0
-    try frame.stack.push(1000000);
-    try frame.stack.push(1000001);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.eq(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.EQ, &.{ 1000000, 1000001 }));
 }
 
 test "ISZERO opcode - one value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: is 1 zero? = 0
-    try frame.stack.push(1);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.iszero(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.ISZERO, &.{1}));
 }
 
 test "ISZERO opcode - large value" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: is 2^200 zero? = 0
     const large = std.math.shl(u256, @as(u256, 1), 200);
-    try frame.stack.push(large);
-
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.iszero(frame, dispatch);
-
-    try testing.expectEqual(@as(u256, 0), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 0), try TestProgram.eval(.ISZERO, &.{large}));
 }
 
-// Cross-validation tests
+test "ISZERO opcode - keeps the stack below" {
+    var program = TestProgram{};
+    try program.push(0xAA);
+    try program.push(0);
+    try program.op(.ISZERO);
+    try program.returnTop(2);
+    const outcome = try program.run();
+    try testing.expect(outcome.success);
+    try testing.expectEqual(@as(u256, 1), try outcome.word(0));
+    try testing.expectEqual(@as(u256, 0xAA), try outcome.word(1));
+}
+
 test "comparison consistency - LT and GT" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // If a < b, then b > a
-    // Test: 5 < 10 = 1
-    try frame.stack.push(5);
-    try frame.stack.push(10);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.lt(frame, dispatch);
-    const lt_result = try frame.stack.pop();
-
-    // Test: 10 > 5 = 1
-    try frame.stack.push(10);
-    try frame.stack.push(5);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.gt(frame, dispatch);
-    const gt_result = try frame.stack.pop();
-
+    const lt_result = try TestProgram.eval(.LT, &.{ 5, 10 });
+    const gt_result = try TestProgram.eval(.GT, &.{ 10, 5 });
     try testing.expectEqual(lt_result, gt_result);
+    try testing.expectEqual(@as(u256, 1), lt_result);
 }
 
 test "comparison consistency - signed operations" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test SLT and SGT consistency
     const neg_10 = std.math.maxInt(u256) - 9;
     const neg_5 = std.math.maxInt(u256) - 4;
-
-    // Test: -10 < -5 = 1
-    try frame.stack.push(neg_10);
-    try frame.stack.push(neg_5);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.slt(frame, dispatch);
-    const slt_result = try frame.stack.pop();
-
-    // Test: -5 > -10 = 1
-    try frame.stack.push(neg_5);
-    try frame.stack.push(neg_10);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.sgt(frame, dispatch);
-    const sgt_result = try frame.stack.pop();
-
+    // Test: -10 < -5 = 1 and -5 > -10 = 1
+    const slt_result = try TestProgram.eval(.SLT, &.{ neg_10, neg_5 });
+    const sgt_result = try TestProgram.eval(.SGT, &.{ neg_5, neg_10 });
     try testing.expectEqual(slt_result, sgt_result);
     try testing.expectEqual(@as(u256, 1), slt_result);
 }
 
 test "EQ and ISZERO relationship" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
-    // Test: (x == 0) should be same as ISZERO(x)
-    try frame.stack.push(0);
-    try frame.stack.push(0);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.eq(frame, dispatch);
-    const eq_result = try frame.stack.pop();
-
-    try frame.stack.push(0);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.iszero(frame, dispatch);
-    const iszero_result = try frame.stack.pop();
-
-    try testing.expectEqual(eq_result, iszero_result);
-    try testing.expectEqual(@as(u256, 1), eq_result);
+    // Test: (x == 0) is ISZERO(x), for zero and non-zero x
+    for ([_]u256{ 0, 7 }) |value| {
+        const eq_result = try TestProgram.eval(.EQ, &.{ value, 0 });
+        const iszero_result = try TestProgram.eval(.ISZERO, &.{value});
+        try testing.expectEqual(eq_result, iszero_result);
+        try testing.expectEqual(@as(u256, @intFromBool(value == 0)), eq_result);
+    }
 }
 
 test "LT and GT with extreme values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     const max = std.math.maxInt(u256);
-
     // Test: 0 < MAX = 1
-    try frame.stack.push(0);
-    try frame.stack.push(max);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.lt(frame, dispatch);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.LT, &.{ 0, max }));
     // Test: MAX > 0 = 1
-    try frame.stack.push(max);
-    try frame.stack.push(0);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.gt(frame, dispatch);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.GT, &.{ max, 0 }));
 }
 
 test "signed comparisons - boundary edge cases" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     const min_signed = std.math.shl(u256, @as(u256, 1), 255);
     const max_signed = std.math.shl(u256, @as(u256, 1), 255) - 1;
-
     // Test: MIN_SIGNED < 0 = 1 (most negative is less than 0)
-    try frame.stack.push(min_signed);
-    try frame.stack.push(0);
-    var dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.slt(frame, dispatch);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SLT, &.{ min_signed, 0 }));
     // Test: 0 > MIN_SIGNED = 1
-    try frame.stack.push(0);
-    try frame.stack.push(min_signed);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.sgt(frame, dispatch);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
-
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SGT, &.{ 0, min_signed }));
     // Test: MAX_SIGNED > 0 = 1
-    try frame.stack.push(max_signed);
-    try frame.stack.push(0);
-    dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.sgt(frame, dispatch);
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.SGT, &.{ max_signed, 0 }));
 }
 
 test "EQ opcode - negative values" {
-    var frame = try createTestFrame(testing.allocator);
-    defer frame.deinit(testing.allocator);
-
     // Test: -1 == -1 = 1
     const neg_1 = std.math.maxInt(u256);
-    try frame.stack.push(neg_1);
-    try frame.stack.push(neg_1);
+    try testing.expectEqual(@as(u256, 1), try TestProgram.eval(.EQ, &.{ neg_1, neg_1 }));
+}
 
-    const dispatch = createMockDispatch();
-    _ = try TestFrame.ComparisonHandlers.eq(frame, dispatch);
+test "comparison opcodes - static gas" {
+    // LT, GT, SLT, SGT and EQ cost 3 gas (Yellow Paper W_verylow).
+    var base = TestProgram{};
+    try base.push(2);
+    try base.push(1);
+    try base.op(.POP);
+    try base.returnTop(1);
+    const base_outcome = try base.run();
+    try testing.expect(base_outcome.success);
 
-    try testing.expectEqual(@as(u256, 1), try frame.stack.pop());
+    for ([_]Opcode{ .LT, .GT, .SLT, .SGT, .EQ }) |opcode| {
+        var program = TestProgram{};
+        try program.push(2);
+        try program.push(1);
+        try program.op(opcode);
+        try program.returnTop(1);
+        const outcome = try program.run();
+        try testing.expect(outcome.success);
+        // POP costs 2 gas, the comparison 3.
+        try testing.expectEqual(base_outcome.gas_used + 1, outcome.gas_used);
+    }
 }
