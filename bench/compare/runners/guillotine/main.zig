@@ -360,10 +360,15 @@ fn executeWith(
     else
         opts.warmup;
 
+    // Storage of the cold machines. Every cold run initializes a new `Evm` in it
+    // (empty caches, pools and warm sets), the way a host that keeps one `Evm`
+    // slot per worker does. Mapping the storage anew for each run would time
+    // the kernel's page faults instead of the EVM.
+    const cold_m = try allocator.create(EvmType);
+    defer allocator.destroy(cold_m);
+
     for (0..budget_warmup) |_| {
         if (is_cold) {
-            const cold_m = try allocator.create(EvmType);
-            defer allocator.destroy(cold_m);
             try cold_m.initInPlace(allocator, database, block, tx_ctx, tx_gas_price, caller);
             defer cold_m.deinit();
             var res = cold_m.simulate(call_params);
@@ -395,8 +400,6 @@ fn executeWith(
 
         var sample_ns: u64 = 0;
         if (is_cold) {
-            const cold_m = try allocator.create(EvmType);
-            defer allocator.destroy(cold_m);
             const t0 = std.Io.Clock.awake.now(io);
             try cold_m.initInPlace(allocator, database, block, tx_ctx, tx_gas_price, caller);
             var res = cold_m.simulate(call_params);

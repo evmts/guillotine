@@ -170,9 +170,13 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
 
         /// Pre-warm addresses for transaction initialization
         /// This is used to warm the tx.origin, coinbase, and transaction target
+        ///
+        /// Room for all of them is reserved first: warming a fork's precompiles
+        /// into an empty list then allocates once instead of at every doubling.
         pub fn pre_warm_addresses(self: *Self, addresses: []const Address) !void {
+            try self.addresses.ensureUnusedCapacity(self.allocator, addresses.len);
             for (addresses) |address| {
-                const result = try self.addresses.getOrPut(self.allocator, address);
+                const result = self.addresses.getOrPutAssumeCapacity(address);
                 if (!result.found_existing) result.value_ptr.* = false;
             }
         }
@@ -287,6 +291,30 @@ test "AccessList - pre-warming addresses" {
     for (addresses) |address| {
         try testing.expect(access_list.is_address_warm(address));
         try testing.expectEqual(AccessList.WARM_ACCOUNT_ACCESS_COST, try access_list.access_address(address));
+    }
+}
+
+test "AccessList - pre-warming keeps earlier entries and their marks" {
+    var access_list = AccessList.init(testing.allocator);
+    defer access_list.deinit();
+
+    const first = Address{ .bytes = @as([20]u8, @splat(1)) };
+    const entry = try access_list.accessAddressEntry(first);
+    entry.recorded.* = true;
+
+    // 18 addresses, one of them warm already: the list grows past its first
+    // allocation, and the warm entry keeps its position and its mark.
+    var addresses: [18]Address = undefined;
+    for (&addresses, 0..) |*address, index| address.* = Address{ .bytes = @as([20]u8, @splat(@intCast(index + 1))) };
+    try access_list.pre_warm_addresses(&addresses);
+
+    try testing.expectEqual(@as(usize, 18), access_list.addresses.count());
+    try testing.expect(access_list.addresses.keys()[0].equals(first));
+    try testing.expect(access_list.addresses.values()[0]);
+    for (addresses[1..]) |address| {
+        const warm = try access_list.accessAddressEntry(address);
+        try testing.expectEqual(AccessList.WARM_ACCOUNT_ACCESS_COST, warm.cost);
+        try testing.expect(!warm.recorded.*);
     }
 }
 
