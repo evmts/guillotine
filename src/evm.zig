@@ -268,6 +268,14 @@ pub fn Evm(config: EvmConfig) type {
         /// trusted setup that the point evaluation precompile (0x0A) needs. The load
         /// runs once per process and is thread-safe; a failure is returned.
         pub fn init(allocator: std.mem.Allocator, database: ?*Db, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !Self {
+            var self: Self = undefined;
+            try self.initInPlace(allocator, database, block_info, context, gas_price, origin);
+            return self;
+        }
+
+        /// Initialize an EVM directly into caller-owned storage without copying
+        /// the ~72 KiB struct (most of which is the uninitialized `call_stack`).
+        pub fn initInPlace(self: *Self, allocator: std.mem.Allocator, database: ?*Db, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !void {
             const db = database orelse return error.DatabaseRequired;
             if (comptime kzg_required) try kzg_setup.init();
             const effective_gas_price = gas_price orelse config.eips.effective_gas_price(
@@ -279,11 +287,6 @@ pub fn Evm(config: EvmConfig) type {
             var access_list = AccessList.init(allocator);
             errdefer access_list.deinit();
 
-            // The arena starts small and grows on demand. `arena_capacity_limit` is the
-            // most it keeps from one call to the next, not a cap on one call: a call
-            // may grow past it (up to `GrowingArenaAllocator.MAX_ABSOLUTE_CAPACITY`)
-            // and the arena is trimmed to its initial size when that call ends.
-            // Reserving the whole limit here would cost every EVM instance 64 MiB.
             const initial_arena_capacity = @min(initial_call_arena_capacity, config.arena_capacity_limit);
             var arena = try GrowingArenaAllocator.initWithMaxCapacity(
                 allocator,
@@ -292,47 +295,61 @@ pub fn Evm(config: EvmConfig) type {
             );
             errdefer arena.deinit();
 
-            var journal = try Journal.init(allocator);
+            var journal = Journal.initEmpty(allocator);
             errdefer journal.deinit();
 
-            var self = Self{
-                .depth = 0,
-                .call_stack = @as([config.max_call_depth + 1]CallStackEntry, @splat(CallStackEntry{ .caller = primitives.Address.ZERO_ADDRESS, .value = 0, .is_static = false })),
-                .return_data = null,
-                .allocator = allocator,
-                .database = db,
-                .access_list = access_list,
-                .current_snapshot_id = 0,
-                .tx_sender_nonce_incremented = false,
-                .gas_refund_counter = 0,
-                .journal = journal,
-                .logs = std.ArrayList(@import("frame/call_result.zig").Log).empty,
-                .created_contracts = CreatedContracts.init(allocator),
-                .block_info = block_info,
-                .context = context,
-                .gas_price = effective_gas_price,
-                .origin = origin,
-                .call_arena = arena,
-                .frame_memory = FrameMemory.init(allocator),
-                .frame_stacks = FrameStackPool.init(allocator),
-                .self_destruct = SelfDestruct.init(allocator),
-                .dispatch_cache = DispatchCache.init(allocator),
-                .touched_addresses = std.AutoHashMap(primitives.Address, void).init(allocator),
-                .touched_storage = std.AutoHashMap(primitives.Address, TouchedSlots).init(allocator),
-                .tracer = @import("tracer/tracer.zig").Tracer.init(allocator, config.tracer_config),
-            };
+            self.depth = 0;
+            // Every read of `call_stack` is guarded by `depth > 0`, and
+            // `execute_frame` writes `call_stack[depth - 1]` right after
+            // incrementing `depth`. Leaving it undefined avoids a 65 KiB
+            // memset/copy on every cold `Evm` initialization.
+            self.return_data = null;
+            self.return_buffer = &.{};
+            self.suppress_dump = false;
+            self.simulation_return = null;
+            self.allocator = allocator;
+            self.database = db;
+            self.access_list = access_list;
+            self.current_snapshot_id = 0;
+            self.tx_sender_nonce_incremented = false;
+            self.gas_refund_counter = 0;
+            self.journal = journal;
+            self.logs = std.ArrayList(@import("frame/call_result.zig").Log).empty;
+            self.created_contracts = CreatedContracts.init(allocator);
+            self.block_info = block_info;
+            self.context = context;
+            self.gas_price = effective_gas_price;
+            self.origin = origin;
+            self.call_arena = arena;
+            self.frame_memory = FrameMemory.init(allocator);
+            self.frame_stacks = FrameStackPool.init(allocator);
+            self.host_failure = null;
+            self.native_stack_limit = 0;
+            self.large_stack_worker = null;
+            self.dispatch_cache = DispatchCache.init(allocator);
+            self.tier0_seen = @splat(0);
+            self.self_destruct = SelfDestruct.init(allocator);
+            self.touched_addresses = std.AutoHashMap(primitives.Address, void).init(allocator);
+            self.touched_storage = std.AutoHashMap(primitives.Address, TouchedSlots).init(allocator);
+            self.transaction_touched = .empty;
+            self.last_touched_address = null;
+            self.last_touched_storage = null;
+            self.consensus_touched = .empty;
+            self.tracer = @import("tracer/tracer.zig").Tracer.init(allocator, config.tracer_config);
+            self.runtime_precompile_overrides = &.{};
+            self.inspector = if (config.InspectorType == void) {} else null;
+            self.jit_bridge = if (config.enable_jit) .{} else {};
 
-            // `self` moves when it is returned, so the arena's tracer pointer is set at
+            // `self` moves when returned by `init`, so the arena's tracer pointer is set at
             // the start of each call (`callImpl`), when the address is final.
             self.tracer.onArenaInit(initial_arena_capacity, config.arena_capacity_limit);
             self.tracer.onEvmInit(effective_gas_price, origin, @tagName(config.eips.hardfork));
-            return self;
         }
 
         /// Arena capacity reserved by `init`. Calls that need more grow the arena; the
         /// grown capacity is kept for later calls while it is within
         /// `config.arena_capacity_limit`, and trimmed back to this size when it is not.
-        const initial_call_arena_capacity = 64 * 1024;
+        const initial_call_arena_capacity = 4 * 1024;
 
         /// True when this EVM has the point evaluation precompile (EIP-4844) and the
         /// target can load its trusted setup. The KZG library is not built for

@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/analysis.zig:284 (close)
+;; --- src/jit/analysis.zig:338 (close)
 ;;   |     fn close(self: Open, end_pc: usize, falls_through: bool) Block {
 ;;   |         const cap = root.stack_capacity + 1;
 ;;   |         return .{
@@ -27,7 +27,7 @@
 ;;   |             .falls_through = falls_through,
 ;;   |         };
 ;;   |     }
-;; --- src/jit/analysis.zig:276 (add)
+;; --- src/jit/analysis.zig:330 (add)
 ;;   |     fn add(self: *Open, shape: Shape) void {
 ;;   |         self.count += 1;
 ;;   |         self.height -= shape.pops;
@@ -35,26 +35,29 @@
 ;;   |         self.height += shape.pushes;
 ;;   |         self.highest = @max(self.highest, self.height);
 ;;   |     }
-;; --- src/jit/codegen.zig:270 (emitBlock)
+;; --- src/jit/codegen.zig:350 (emitBlock)
 ;;   |     fn emitBlock(self: *Codegen, index: usize) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const block = self.an.blocks.items[index];
 ;;   |         self.bind(blockLabel(index));
 ;;   | 
-;;   |         try self.subsConst(R.budget, block.count);
-;;   |         try self.bcond(.lo, exit_budget);
+;;   |         if (self.count_budget) {
+;;   |             try self.subsConst(R.budget, block.count);
+;;   |             try self.bcond(.lo, exit_budget);
+;;   |         }
 ;;   |         try self.chargeGas(self.segmentGas(block.start_pc, block.end_pc));
 ;;   |         if (block.min_stack > 0) {
-;;   |             try e.sub(9, R.base, R.sp);
-;;   |             try self.cmpConst(9, @as(u64, block.min_stack) * 32);
+;;   |             try e.sub(T.a, R.base, R.sp);
+;;   |             try self.cmpConst(T.a, @as(u64, block.min_stack) * 32);
 ;;   |             try self.bcond(.lo, exit_underflow);
 ;;   |         }
 ;;   |         if (block.max_growth > 0) {
-;;   |             try e.sub(9, R.sp, R.limit);
-;;   |             try self.cmpConst(9, @as(u64, block.max_growth) * 32);
+;;   |             try e.sub(T.a, R.sp, R.limit);
+;;   |             try self.cmpConst(T.a, @as(u64, block.max_growth) * 32);
 ;;   |             try self.bcond(.lo, exit_overflow);
 ;;   |         }
 ;;   | 
+;;   |         try self.vs.begin(block.min_stack);
 ;;   |         var pc: u32 = block.start_pc;
 ;;   |         var segment_ended = false;
 ;;   |         while (pc < block.end_pc) {
@@ -63,7 +66,10 @@
 ;;   |             segment_ended = instr.kind.endsSegment();
 ;;   |             pc = try self.emitInstr(instr, block.end_pc);
 ;;   |         }
-;;   |         if (block.falls_through and index + 1 == self.an.blocks.items.len) try self.exitWith(.stop);
+;;   |         if (block.falls_through) {
+;;   |             try self.vs.flush();
+;;   |             if (index + 1 == self.an.blocks.items.len) try self.exitWith(.stop);
+;;   |         }
 ;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

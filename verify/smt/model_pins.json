@@ -96,7 +96,7 @@
   "src/instructions/handlers_memory_synthetic.zig::push_memory_out_of_bounds": "f233d0b3e0e07d25",
   "src/jit/analysis.zig::add": "97b772de048a1f4e",
   "src/jit/analysis.zig::close": "43dd232b695b3371",
-  "src/jit/codegen.zig::emitBlock": "d9aa2ba724b4e16d",
+  "src/jit/codegen.zig::emitBlock": "edd0e9ea3133fd3c",
   "src/jit/jit_cache.zig::home": "7c9be1a4532fe0eb",
   "src/jit/jit_cache.zig::init": "938cc9824aea3ff8",
   "src/jit/jit_mem.zig::mappedLen": "10a7a60ad6febb1e",

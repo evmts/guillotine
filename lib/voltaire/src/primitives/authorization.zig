@@ -40,49 +40,36 @@ pub const Authorization = struct {
         return try crypto.unaudited_recoverAddress(h, signature);
     }
 
-    pub fn signingHash(self: *const Authorization) !Hash {
-        const allocator = std.heap.page_allocator;
-
-        // RLP encode [chain_id, address, nonce]
-        var list = std.array_list.AlignedManaged(u8, null).init(allocator);
-        defer list.deinit();
-
-        // Encode chain_id
-        const chain_id_encoded = try rlp.encode(allocator, self.chain_id);
-        defer allocator.free(chain_id_encoded);
-        try list.appendSlice(chain_id_encoded);
-
-        // Encode address
-        const address_encoded = try rlp.encodeBytes(allocator, &self.address.bytes);
-        defer allocator.free(address_encoded);
-        try list.appendSlice(address_encoded);
-
-        // Encode nonce
-        const nonce_encoded = try rlp.encode(allocator, self.nonce);
-        defer allocator.free(nonce_encoded);
-        try list.appendSlice(nonce_encoded);
-
-        // Wrap in RLP list
-        var rlp_list = std.array_list.AlignedManaged(u8, null).init(allocator);
-        defer rlp_list.deinit();
-
-        if (list.items.len <= 55) {
-            try rlp_list.append(@as(u8, @intCast(0xc0 + list.items.len)));
-        } else {
-            const len_bytes = try rlp.encodeLength(allocator, list.items.len);
-            defer allocator.free(len_bytes);
-            try rlp_list.append(@as(u8, @intCast(0xf7 + len_bytes.len)));
-            try rlp_list.appendSlice(len_bytes);
+    fn encodeRlpU64(out: []u8, value: u64) usize {
+        if (value == 0) {
+            out[0] = 0x80;
+            return 1;
         }
-        try rlp_list.appendSlice(list.items);
+        if (value < 0x80) {
+            out[0] = @intCast(value);
+            return 1;
+        }
+        const size: usize = 8 - @clz(value) / 8;
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, value, .big);
+        out[0] = @intCast(0x80 + size);
+        @memcpy(out[1..][0..size], bytes[8 - size ..]);
+        return 1 + size;
+    }
 
-        // EIP-7702 uses keccak256(MAGIC || rlp([chain_id, address, nonce]))
-        var data = try allocator.alloc(u8, rlp_list.items.len + 1);
-        defer allocator.free(data);
+    pub fn signingHash(self: *const Authorization) !Hash {
+        // EIP-7702: keccak256(0x05 || rlp([chain_id, address, nonce])).
+        // Payload is at most 9 + 21 + 9 = 39 bytes (<= 55), so total message <= 41 bytes.
+        var data: [41]u8 = undefined;
+        var len: usize = 2;
+        len += encodeRlpU64(data[len..], self.chain_id);
+        data[len] = 0x80 + 20;
+        @memcpy(data[len + 1 ..][0..20], &self.address.bytes);
+        len += 21;
+        len += encodeRlpU64(data[len..], self.nonce);
         data[0] = 0x05; // MAGIC byte for EIP-7702
-        @memcpy(data[1..], rlp_list.items);
-
-        return hash.keccak256(data);
+        data[1] = @intCast(0xc0 + len - 2);
+        return hash.keccak256(data[0..len]);
     }
 
     /// Checks the signature fields. EIP-7702 accepts `chain_id == 0` (valid on every

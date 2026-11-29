@@ -239,6 +239,7 @@ fn executeWith(
     const EvmType = evm.Evm(.{
         .eips = .{ .hardfork = hardfork },
         .enable_fusion = enable_fusion,
+        .track_state_dump = false,
         .loop_quota = instruction_limit,
         .tracer_config = .disabled,
         // Threshold 0: every contract compiles on its first call, so the
@@ -363,7 +364,7 @@ fn executeWith(
         if (is_cold) {
             const cold_m = try allocator.create(EvmType);
             defer allocator.destroy(cold_m);
-            cold_m.* = try EvmType.init(allocator, database, block, tx_ctx, tx_gas_price, caller);
+            try cold_m.initInPlace(allocator, database, block, tx_ctx, tx_gas_price, caller);
             defer cold_m.deinit();
             var res = cold_m.simulate(call_params);
             defer res.deinit(allocator);
@@ -397,7 +398,7 @@ fn executeWith(
             const cold_m = try allocator.create(EvmType);
             defer allocator.destroy(cold_m);
             const t0 = std.Io.Clock.awake.now(io);
-            cold_m.* = try EvmType.init(allocator, database, block, tx_ctx, tx_gas_price, caller);
+            try cold_m.initInPlace(allocator, database, block, tx_ctx, tx_gas_price, caller);
             var res = cold_m.simulate(call_params);
             sample_ns = @intCast(@max(0, t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
             defer cold_m.deinit();
