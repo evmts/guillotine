@@ -1,0 +1,281 @@
+mod replay;
+
+use alloy_consensus::{
+    TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxLegacy, transaction::Recovered,
+};
+use alloy_eips::{
+    eip2930::{AccessList, AccessListItem},
+    eip7702::{Authorization, SignedAuthorization},
+    eip7840::BlobParams,
+};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
+use evm2::{
+    BaseEvmTypes, Evm, ExecutedTx, Precompiles, SpecId,
+    bytecode::Bytecode,
+    env::BlockEnvExt,
+    ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
+    evm::{
+        AccountInfo, BEACON_ROOTS_ADDRESS, DynDatabase, HISTORY_STORAGE_ADDRESS, InMemoryDB,
+        SystemTx,
+    },
+};
+use replay::{Account, Block, Bundle, Replay, Result, Slot, Transaction};
+use std::rc::Rc;
+
+const SPEC: SpecId = SpecId::OSAKA;
+
+struct PreparedBlock {
+    env: BlockEnvExt,
+    transactions: Vec<RecoveredTxEnvelope>,
+}
+
+fn prepare_block(block: &Block) -> Result<PreparedBlock> {
+    let env = BlockEnvExt {
+        number: U256::from(block.number),
+        beneficiary: block.coinbase,
+        timestamp: U256::from(block.timestamp),
+        gas_limit: U256::from(block.gas_limit),
+        basefee: block.base_fee,
+        prevrandao: U256::from_be_bytes(block.prev_randao.0),
+        blob_basefee: U256::from(BlobParams::bpo2().calc_blob_fee(block.excess_blob_gas)),
+        ..Default::default()
+    };
+    let transactions = block
+        .transactions
+        .iter()
+        .map(prepare_tx)
+        .collect::<Result<_>>()?;
+    Ok(PreparedBlock { env, transactions })
+}
+
+fn prepare_tx(tx: &Transaction) -> Result<RecoveredTxEnvelope> {
+    let to = tx.to.map_or(TxKind::Create, TxKind::Call);
+    let access_list = || {
+        AccessList(
+            tx.access_list
+                .iter()
+                .map(|entry| AccessListItem {
+                    address: entry.address,
+                    storage_keys: entry.storage_keys.clone(),
+                })
+                .collect(),
+        )
+    };
+    let target = || tx.to.ok_or("blob or set-code transaction has no recipient");
+    let envelope = match tx.r#type {
+        0 => TxEnvelope::Legacy(TxLegacy {
+            chain_id: Some(1),
+            nonce: tx.nonce,
+            gas_price: tx.gas_price.try_into()?,
+            gas_limit: tx.gas,
+            to,
+            value: tx.value,
+            input: tx.input.clone(),
+        }),
+        1 => TxEnvelope::Eip2930(TxEip2930 {
+            chain_id: 1,
+            nonce: tx.nonce,
+            gas_price: tx.gas_price.try_into()?,
+            gas_limit: tx.gas,
+            to,
+            value: tx.value,
+            input: tx.input.clone(),
+            access_list: access_list(),
+        }),
+        2 => TxEnvelope::Eip1559(TxEip1559 {
+            chain_id: 1,
+            nonce: tx.nonce,
+            gas_limit: tx.gas,
+            max_fee_per_gas: tx.max_fee_per_gas.try_into()?,
+            max_priority_fee_per_gas: tx.max_priority_fee_per_gas.try_into()?,
+            to,
+            value: tx.value,
+            input: tx.input.clone(),
+            access_list: access_list(),
+        }),
+        3 => TxEnvelope::Eip4844(
+            TxEip4844 {
+                chain_id: 1,
+                nonce: tx.nonce,
+                gas_limit: tx.gas,
+                max_fee_per_gas: tx.max_fee_per_gas.try_into()?,
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas.try_into()?,
+                to: target()?,
+                value: tx.value,
+                input: tx.input.clone(),
+                access_list: access_list(),
+                blob_versioned_hashes: tx.blob_versioned_hashes.clone(),
+                max_fee_per_blob_gas: tx.max_fee_per_blob_gas.try_into()?,
+            }
+            .into(),
+        ),
+        4 => TxEip7702 {
+            chain_id: 1,
+            nonce: tx.nonce,
+            gas_limit: tx.gas,
+            max_fee_per_gas: tx.max_fee_per_gas.try_into()?,
+            max_priority_fee_per_gas: tx.max_priority_fee_per_gas.try_into()?,
+            to: target()?,
+            value: tx.value,
+            input: tx.input.clone(),
+            access_list: access_list(),
+            authorization_list: tx
+                .authorization_list
+                .iter()
+                .map(|auth| {
+                    SignedAuthorization::new_unchecked(
+                        Authorization {
+                            chain_id: auth.chain_id,
+                            address: auth.address,
+                            nonce: auth.nonce,
+                        },
+                        auth.y_parity,
+                        auth.r,
+                        auth.s,
+                    )
+                })
+                .collect(),
+        }
+        .into(),
+        kind => return Err(format!("unsupported transaction type {kind}").into()),
+    };
+    Ok(Recovered::new_unchecked(envelope, tx.from))
+}
+
+fn bytecodes(raw_codes: &[Bytes]) -> Rc<[(B256, Bytecode)]> {
+    raw_codes
+        .iter()
+        .map(|raw| {
+            let code = Bytecode::from_stored(raw.clone());
+            (code.hash_slow(), code)
+        })
+        .collect()
+}
+
+struct Engine {
+    evm: Evm<'static, BaseEvmTypes>,
+    blocks: Rc<[PreparedBlock]>,
+    codes: Rc<[(B256, Bytecode)]>,
+}
+
+impl Engine {
+    fn system_call(&mut self, target: Address, data: Bytes, checked: bool) -> Result<()> {
+        let outcome = self
+            .evm
+            .system_call(SystemTx::new(target, data))
+            .map(ExecutedTx::commit)
+            .map_err(|err| format!("system call {target}: {err:?}"))?;
+        if checked && !outcome.is_success() {
+            return Err(format!("system call {target} failed").into());
+        }
+        Ok(())
+    }
+}
+
+impl Replay for Engine {
+    fn seed_account(&mut self, account: &Account) -> Result<()> {
+        let (hash, code) = &self.codes[account.code_id];
+        let mut info = AccountInfo::default();
+        info.balance = account.balance;
+        info.nonce = account.nonce;
+        info.code_hash = *hash;
+        info.code = Some(code.clone());
+        self.evm
+            .overlay_db_mut()
+            .insert_account_info(&account.address, info);
+        Ok(())
+    }
+
+    fn seed_slot(&mut self, slot: Slot) -> Result<()> {
+        self.evm
+            .overlay_db_mut()
+            .insert_account_storage(&slot.address, &slot.key, &slot.value);
+        Ok(())
+    }
+
+    fn has_seen_account(&self, address: Address) -> bool {
+        self.evm.overlay_db().cache.accounts.contains_key(&address)
+    }
+
+    fn slot_value(&mut self, slot: Slot) -> Result<U256> {
+        Ok(self
+            .evm
+            .state_mut()
+            .read_committed_storage(&slot.address, &slot.key)?)
+    }
+
+    fn start_block(&mut self, index: usize, block: &Block) -> Result<()> {
+        self.evm
+            .overlay_db_mut()
+            .insert_block_hash(&U256::from(block.number - 1), &block.parent_hash);
+        self.evm.set_block(self.blocks[index].env);
+        self.system_call(
+            BEACON_ROOTS_ADDRESS,
+            Bytes::copy_from_slice(block.parent_beacon_block_root.as_slice()),
+            false,
+        )?;
+        self.system_call(
+            HISTORY_STORAGE_ADDRESS,
+            Bytes::copy_from_slice(block.parent_hash.as_slice()),
+            false,
+        )
+    }
+
+    fn transact(&mut self, block: usize, tx: usize) -> Result<(bool, u64)> {
+        let outcome = self
+            .evm
+            .transact(&self.blocks[block].transactions[tx])
+            .map(ExecutedTx::commit)
+            .map_err(|err| format!("{err:?}"))?;
+        Ok((outcome.is_success(), outcome.tx_gas_used()))
+    }
+
+    fn finish_block(&mut self, block: &Block) -> Result<()> {
+        let db = self.evm.overlay_db_mut();
+        for withdrawal in &block.withdrawals {
+            if withdrawal.amount_gwei != 0 {
+                let mut info = db.get_account(&withdrawal.address)?.unwrap_or_default();
+                info.balance += U256::from(withdrawal.amount_gwei) * U256::from(1_000_000_000u64);
+                db.insert_account_info(&withdrawal.address, info);
+            }
+        }
+        db.insert_block_hash(&U256::from(block.number), &block.hash);
+        self.system_call(replay::WITHDRAWAL_QUEUE, Bytes::new(), true)?;
+        self.system_call(replay::CONSOLIDATION_QUEUE, Bytes::new(), true)?;
+        Ok(())
+    }
+}
+
+fn prepare(bundle: &Bundle) -> Result<impl FnMut(bool) -> Engine + use<>> {
+    let blocks: Rc<[PreparedBlock]> = bundle
+        .blocks
+        .iter()
+        .map(prepare_block)
+        .collect::<Result<_>>()?;
+    let discovery_codes = bytecodes(&bundle.codes);
+    let timed_codes = bytecodes(&bundle.codes);
+    let mut db = InMemoryDB::default();
+    for (&number, hash) in &bundle.ancestor_hashes {
+        db.insert_block_hash(&U256::from(number), hash);
+    }
+    Ok(move |discovery| Engine {
+        evm: Evm::new(
+            SPEC,
+            blocks[0].env,
+            ethereum_tx_registry(SPEC),
+            db.clone(),
+            Precompiles::base(SPEC),
+        ),
+        blocks: Rc::clone(&blocks),
+        // Each measured pass gets fresh state while reusing the cold pass's code analysis.
+        codes: Rc::clone(if discovery {
+            &discovery_codes
+        } else {
+            &timed_codes
+        }),
+    })
+}
+
+fn main() -> Result<()> {
+    replay::run("evm2", prepare)
+}
