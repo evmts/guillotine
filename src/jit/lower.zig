@@ -1,281 +1,559 @@
-//! AArch64 lowering of the opcodes that need no control flow, gas or helper
-//! call: stack manipulation and 256-bit arithmetic on the in-memory EVM stack.
+//! AArch64 lowering of straight-line 256-bit arithmetic on register limbs.
 //!
-//! A stack slot is 32 bytes, least significant limb first; `R.sp` points at
-//! the top slot and the stack grows down. x0-x12 and v0-v3 are scratch.
+//! Every function here takes its operands as `Limbs` the caller owns, emits
+//! code, and returns result limbs the caller owns. A limb that is statically
+//! zero is `zr`: it costs no register and no instruction, so the same code
+//! lowers a 64-bit value in one or two instructions and a full word in a
+//! four-limb chain. Result limbs may share a register with an operand limb
+//! (retained) when the operation leaves that limb unchanged.
+//!
+//! Constants fold in `fold`; `codegen.zig` picks between folding, these
+//! lowerings and a runtime helper.
 
 const std = @import("std");
 const root = @import("root.zig");
 const a64 = @import("arm64_emitter.zig");
 const analysis = @import("analysis.zig");
+const vstack = @import("vstack.zig");
 
-const Emitter = a64.Emitter;
-const Instr = analysis.Instr;
 const Kind = analysis.Kind;
+const VStack = vstack.VStack;
+const Limbs = vstack.Limbs;
+const Reg = vstack.Reg;
+const zr = vstack.zr;
+const T = vstack.T;
 
-pub const Error = a64.Error || error{UnsupportedOpcode};
-
-/// Registers that hold run state inside a compiled function.
-pub const R = struct {
-    pub const ctx: a64.Reg = 19;
-    pub const sp: a64.Reg = 20;
-    pub const gas: a64.Reg = 21;
-    pub const base: a64.Reg = 22;
-    pub const limit: a64.Reg = 23;
-    pub const helpers: a64.Reg = 24;
-    pub const budget: a64.Reg = 25;
-    pub const call: a64.Reg = a64.ip0;
-};
+pub const R = vstack.R;
+pub const Error = vstack.Error || error{UnsupportedOpcode};
 
 pub fn ctxOffset(comptime name: []const u8) u32 {
     return @offsetOf(root.JitContext, name);
 }
 
-pub fn pushReg(e: *Emitter, reg: a64.Reg) Error!void {
-    try e.stp(reg, a64.xzr, R.sp, -32, .pre);
-    try e.stp(a64.xzr, a64.xzr, R.sp, 16, .offset);
-}
-
-pub fn pushConst(e: *Emitter, value: u256) Error!void {
-    var regs: [4]a64.Reg = undefined;
+/// a + b.
+pub fn add(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    var carry = false;
     for (0..4) |k| {
-        const limb: u64 = @truncate(value >> @intCast(k * 64));
-        if (limb == 0) {
-            regs[k] = a64.xzr;
+        const x = a[k];
+        const y = b[k];
+        if (!carry) {
+            if (x == zr or y == zr) {
+                // Adding zero without a carry in: the limb passes through.
+                out[k] = vs.retain(if (x == zr) y else x);
+                continue;
+            }
+            out[k] = try vs.alloc();
+            try vs.e.adds(out[k], x, y);
+            carry = true;
             continue;
         }
-        regs[k] = @intCast(k);
-        try e.movImm64(@intCast(k), limb);
-    }
-    try e.stp(regs[0], regs[1], R.sp, -32, .pre);
-    try e.stp(regs[2], regs[3], R.sp, 16, .offset);
-}
-
-/// x0..x3 = top, x4..x7 = second.
-pub fn loadTwo(e: *Emitter) Error!void {
-    try e.ldp(0, 1, R.sp, 0, .offset);
-    try e.ldp(2, 3, R.sp, 16, .offset);
-    try e.ldp(4, 5, R.sp, 32, .offset);
-    try e.ldp(6, 7, R.sp, 48, .offset);
-}
-
-/// Pops one slot and overwrites the new top with r0..r3.
-pub fn storeBinary(e: *Emitter, r0: a64.Reg, r1: a64.Reg, r2: a64.Reg, r3: a64.Reg) Error!void {
-    try e.stp(r0, r1, R.sp, 32, .pre);
-    try e.stp(r2, r3, R.sp, 16, .offset);
-}
-
-/// Leaves the flags of the 256-bit subtraction x - y, where `x` and `y`
-/// name the low registers of two register quads.
-pub fn compare(e: *Emitter, x: a64.Reg, y: a64.Reg) Error!void {
-    try e.cmp(x, y);
-    try e.sbcs(a64.xzr, x + 1, y + 1);
-    try e.sbcs(a64.xzr, x + 2, y + 2);
-    try e.sbcs(a64.xzr, x + 3, y + 3);
-}
-
-pub fn compareOp(e: *Emitter, x: a64.Reg, y: a64.Reg, cond: a64.Cond) Error!void {
-    try loadTwo(e);
-    try compare(e, x, y);
-    try e.cset(0, cond);
-    try storeBinary(e, 0, a64.xzr, a64.xzr, a64.xzr);
-}
-
-/// x0 = OR of x0..x3, x2 clobbered.
-pub fn orLimbs(e: *Emitter) Error!void {
-    try e.orr(0, 0, 1);
-    try e.orr(2, 2, 3);
-    try e.orr(0, 0, 2);
-}
-
-pub fn vectorOp(e: *Emitter, kind: Kind) Error!void {
-    try e.ldpQ(0, 1, R.sp, 0, .offset);
-    try e.ldpQ(2, 3, R.sp, 32, .offset);
-    switch (kind) {
-        .and_ => {
-            try e.and16b(0, 0, 2);
-            try e.and16b(1, 1, 3);
-        },
-        .or_ => {
-            try e.orr16b(0, 0, 2);
-            try e.orr16b(1, 1, 3);
-        },
-        .xor => {
-            try e.eor16b(0, 0, 2);
-            try e.eor16b(1, 1, 3);
-        },
-        else => return error.UnsupportedOpcode,
-    }
-    try e.stpQ(0, 1, R.sp, 32, .pre);
-}
-
-/// Low 256 bits of top * second. top = x0..x3, second = x4..x7.
-pub fn mul256(e: *Emitter) Error!void {
-    const zr = a64.xzr;
-    try loadTwo(e);
-    // column 0
-    try e.mul(8, 0, 4);
-    try e.umulh(9, 0, 4);
-    // column 1: x9 += lo(a1 b0) + lo(a0 b1); carries counted in x10
-    try e.mul(12, 1, 4);
-    try e.adds(9, 9, 12);
-    try e.adc(10, zr, zr);
-    try e.mul(12, 0, 5);
-    try e.adds(9, 9, 12);
-    try e.adc(10, 10, zr);
-    // column 2: x10 += hi(a1 b0) + hi(a0 b1) + lo(a2 b0) + lo(a1 b1) + lo(a0 b2)
-    const col2 = [_][3]a64.Reg{ .{ 1, 4, 1 }, .{ 0, 5, 1 }, .{ 2, 4, 0 }, .{ 1, 5, 0 }, .{ 0, 6, 0 } };
-    for (col2, 0..) |term, k| {
-        if (term[2] == 1) try e.umulh(12, term[0], term[1]) else try e.mul(12, term[0], term[1]);
-        try e.adds(10, 10, 12);
-        if (k == 0) try e.adc(11, zr, zr) else try e.adc(11, 11, zr);
-    }
-    // column 3 (mod 2^64): x11 += hi(a2 b0) + hi(a1 b1) + hi(a0 b2) + sum lo(ai bj), i+j=3
-    const hi3 = [_][2]a64.Reg{ .{ 2, 4 }, .{ 1, 5 }, .{ 0, 6 } };
-    for (hi3) |term| {
-        try e.umulh(12, term[0], term[1]);
-        try e.add(11, 11, 12);
-    }
-    const lo3 = [_][2]a64.Reg{ .{ 3, 4 }, .{ 2, 5 }, .{ 1, 6 }, .{ 0, 7 } };
-    for (lo3) |term| try e.madd(11, term[0], term[1], 11);
-    try storeBinary(e, 8, 9, 10, 11);
-}
-
-/// x0 = OR of the four limbs at the top of stack; pops it.
-pub fn popTruth(e: *Emitter) Error!void {
-    try e.ldp(0, 1, R.sp, 0, .offset);
-    try e.ldp(2, 3, R.sp, 16, .offset);
-    try e.addImm(R.sp, R.sp, 32);
-    try orLimbs(e);
-}
-
-pub fn stackOp(e: *Emitter, instr: Instr) Error!void {
-    switch (instr.kind) {
-        .pop => try e.addImm(R.sp, R.sp, 32),
-        .dup => {
-            const n: i32 = instr.op - 0x7F;
-            try e.ldpQ(0, 1, R.sp, (n - 1) * 32, .offset);
-            try e.stpQ(0, 1, R.sp, -32, .pre);
-        },
-        .swap => {
-            const n: i32 = instr.op - 0x8F;
-            try e.ldpQ(0, 1, R.sp, 0, .offset);
-            try e.ldpQ(2, 3, R.sp, n * 32, .offset);
-            try e.stpQ(2, 3, R.sp, 0, .offset);
-            try e.stpQ(0, 1, R.sp, n * 32, .offset);
-        },
-        .calldatasize => {
-            try e.ldr(0, R.ctx, ctxOffset("calldata_len"));
-            try pushReg(e, 0);
-        },
-        .msize => {
-            try e.ldr(0, R.ctx, ctxOffset("memory_len"));
-            try pushReg(e, 0);
-        },
-        .gas => try pushReg(e, R.gas),
-        .pc => try pushConst(e, instr.pc),
-        else => return error.UnsupportedOpcode,
-    }
-}
-
-pub fn arithmetic(e: *Emitter, kind: Kind) Error!void {
-    switch (kind) {
-        .add => {
-            try loadTwo(e);
-            try e.adds(0, 0, 4);
-            try e.adcs(1, 1, 5);
-            try e.adcs(2, 2, 6);
-            try e.adc(3, 3, 7);
-            try storeBinary(e, 0, 1, 2, 3);
-        },
-        .sub => {
-            try loadTwo(e);
-            try e.subs(0, 0, 4);
-            try e.sbcs(1, 1, 5);
-            try e.sbcs(2, 2, 6);
-            try e.sbc(3, 3, 7);
-            try storeBinary(e, 0, 1, 2, 3);
-        },
-        .mul => try mul256(e),
-        .and_, .or_, .xor => try vectorOp(e, kind),
-        .lt => try compareOp(e, 0, 4, .lo),
-        .gt => try compareOp(e, 4, 0, .lo),
-        .slt => try compareOp(e, 0, 4, .lt),
-        .sgt => try compareOp(e, 4, 0, .lt),
-        .eq => {
-            try loadTwo(e);
-            try e.eor(0, 0, 4);
-            try e.eor(1, 1, 5);
-            try e.eor(2, 2, 6);
-            try e.eor(3, 3, 7);
-            try orLimbs(e);
-            try e.cmpImm(0, 0);
-            try e.cset(0, .eq);
-            try storeBinary(e, 0, a64.xzr, a64.xzr, a64.xzr);
-        },
-        .iszero => {
-            try e.ldp(0, 1, R.sp, 0, .offset);
-            try e.ldp(2, 3, R.sp, 16, .offset);
-            try orLimbs(e);
-            try e.cmpImm(0, 0);
-            try e.cset(0, .eq);
-            try e.stp(0, a64.xzr, R.sp, 0, .offset);
-            try e.stp(a64.xzr, a64.xzr, R.sp, 16, .offset);
-        },
-        .not => {
-            try e.ldpQ(0, 1, R.sp, 0, .offset);
-            try e.mvn16b(0, 0);
-            try e.mvn16b(1, 1);
-            try e.stpQ(0, 1, R.sp, 0, .offset);
-        },
-        else => return error.UnsupportedOpcode,
-    }
-}
-
-test "ADD lowers to a four-limb carry chain over the two top slots" {
-    var e = Emitter.init(std.testing.allocator);
-    defer e.deinit();
-    try arithmetic(&e, .add);
-    // ldp x0,x1,[x20] ; ldp x2,x3,[x20,#16] ; ldp x4,x5,[x20,#32] ; ldp x6,x7,[x20,#48]
-    // adds x0,x0,x4 ; adcs x1,x1,x5 ; adcs x2,x2,x6 ; adc x3,x3,x7
-    // stp x0,x1,[x20,#32]! ; stp x2,x3,[x20,#16]
-    try std.testing.expectEqualSlices(u32, &.{
-        0xA9400680, 0xA9410E82, 0xA9421684, 0xA9431E86, 0xAB040000,
-        0xBA050021, 0xBA060042, 0x9A070063, 0xA9820680, 0xA9010E82,
-    }, e.words.items);
-}
-
-test "pushConst materializes only nonzero limbs" {
-    var e = Emitter.init(std.testing.allocator);
-    defer e.deinit();
-    try pushConst(&e, 0);
-    // stp xzr,xzr,[x20,#-32]! ; stp xzr,xzr,[x20,#16]
-    try std.testing.expectEqualSlices(u32, &.{ 0xA9BE7E9F, 0xA9017E9F }, e.words.items);
-    try pushConst(&e, std.math.maxInt(u256));
-    try std.testing.expectEqual(@as(usize, 2 + 4 + 2), e.words.items.len);
-    try pushConst(&e, @as(u256, 7) << 64);
-    try std.testing.expectEqual(@as(usize, 8 + 1 + 2), e.words.items.len);
-}
-
-test "stackOp and arithmetic reject kinds they do not lower" {
-    var e = Emitter.init(std.testing.allocator);
-    defer e.deinit();
-    for (std.enums.values(Kind)) |kind| {
-        const before = e.words.items.len;
-        const lowered = switch (kind) {
-            .add, .sub, .mul, .lt, .gt, .slt, .sgt, .eq, .iszero, .not, .and_, .or_, .xor => true,
-            else => false,
-        };
-        if (lowered) {
-            try arithmetic(&e, kind);
-            try std.testing.expect(e.words.items.len > before);
+        out[k] = try vs.alloc();
+        if (x == zr and y == zr) {
+            // 0 + 0 + carry cannot carry out.
+            try vs.e.adc(out[k], zr, zr);
+            carry = false;
             continue;
         }
-        try std.testing.expectError(error.UnsupportedOpcode, arithmetic(&e, kind));
-        try std.testing.expectEqual(before, e.words.items.len);
+        try vs.e.adcs(out[k], x, y);
     }
-    try std.testing.expectError(error.UnsupportedOpcode, stackOp(&e, .{ .pc = 0, .op = 0x01, .kind = .add }));
-    try stackOp(&e, .{ .pc = 0, .op = 0x50, .kind = .pop });
-    // add x20, x20, #32
-    try std.testing.expectEqual(@as(u32, 0x91008294), e.words.items[e.words.items.len - 1]);
+    return out;
+}
+
+/// a - b.
+pub fn sub(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    var borrow = false;
+    // Register holding 0 - 0 - borrow; every following 0 - 0 limb equals it.
+    var fill: Reg = zr;
+    for (0..4) |k| {
+        const x = a[k];
+        const y = b[k];
+        if (!borrow) {
+            if (y == zr) {
+                out[k] = vs.retain(x);
+                continue;
+            }
+            out[k] = try vs.alloc();
+            try vs.e.subs(out[k], x, y);
+            borrow = true;
+            continue;
+        }
+        if (x == zr and y == zr) {
+            if (fill == zr) {
+                fill = try vs.alloc();
+                try vs.e.sbcs(fill, zr, zr);
+                out[k] = fill;
+                continue;
+            }
+            out[k] = vs.retain(fill);
+            continue;
+        }
+        fill = zr;
+        out[k] = try vs.alloc();
+        try vs.e.sbcs(out[k], x, y);
+    }
+    return out;
+}
+
+/// Low 256 bits of a * b. Products with a zero limb are skipped, so two
+/// 64-bit operands cost one `mul` and one `umulh`.
+pub fn mul(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    const e = vs.e;
+    for (0..4) |column| {
+        // Terms of this column: the low halves of a[i] * b[column - i] and
+        // the high halves of the previous column's products.
+        for (0..2) |high| {
+            if (high == 1 and column == 0) continue;
+            const sum = column - high;
+            for (0..sum + 1) |i| {
+                const x = a[i];
+                const y = b[sum - i];
+                if (x == zr or y == zr) continue;
+                if (out[column] == zr) {
+                    out[column] = try vs.alloc();
+                    if (high == 1) try e.umulh(out[column], x, y) else try e.mul(out[column], x, y);
+                    continue;
+                }
+                if (column == 3) {
+                    // The top column wraps: no carry is kept.
+                    if (high == 0) {
+                        try e.madd(out[3], x, y, out[3]);
+                        continue;
+                    }
+                    try e.umulh(T.a, x, y);
+                    try e.add(out[3], out[3], T.a);
+                    continue;
+                }
+                if (high == 1) try e.umulh(T.a, x, y) else try e.mul(T.a, x, y);
+                try e.adds(out[column], out[column], T.a);
+                // Count the carry in the next column's accumulator.
+                if (out[column + 1] == zr) {
+                    out[column + 1] = try vs.alloc();
+                    try e.adc(out[column + 1], zr, zr);
+                    continue;
+                }
+                try e.adc(out[column + 1], out[column + 1], zr);
+            }
+        }
+    }
+    return out;
+}
+
+/// a AND b, a OR b or a XOR b.
+pub fn logic(vs: *VStack, kind: Kind, a: Limbs, b: Limbs) Error!Limbs {
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    for (0..4) |k| {
+        const x = a[k];
+        const y = b[k];
+        switch (kind) {
+            .and_ => {
+                if (x == zr or y == zr) continue;
+                if (x == y) {
+                    out[k] = vs.retain(x);
+                    continue;
+                }
+                out[k] = try vs.alloc();
+                try vs.e.andReg(out[k], x, y);
+            },
+            .or_, .xor => {
+                if (x == zr or y == zr) {
+                    out[k] = vs.retain(if (x == zr) y else x);
+                    continue;
+                }
+                if (x == y) {
+                    if (kind == .or_) out[k] = vs.retain(x);
+                    continue;
+                }
+                out[k] = try vs.alloc();
+                if (kind == .or_) try vs.e.orr(out[k], x, y) else try vs.e.eor(out[k], x, y);
+            },
+            else => return error.UnsupportedOpcode,
+        }
+    }
+    return out;
+}
+
+/// a AND constant. Limbs the mask keeps whole or clears cost nothing, so the
+/// address mask 2^160 - 1 is one `and` on limb 2.
+pub fn andConst(vs: *VStack, a: Limbs, mask: u256) Error!Limbs {
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    for (0..4) |k| {
+        const bits = vstack.limbOf(mask, k);
+        if (bits == 0 or a[k] == zr) continue;
+        if (bits == std.math.maxInt(u64)) {
+            out[k] = vs.retain(a[k]);
+            continue;
+        }
+        out[k] = try vs.alloc();
+        try vs.e.movImm64(T.a, bits);
+        try vs.e.andReg(out[k], a[k], T.a);
+    }
+    return out;
+}
+
+/// NOT a.
+pub fn not(vs: *VStack, a: Limbs) Error!Limbs {
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    for (0..4) |k| {
+        out[k] = try vs.alloc();
+        try vs.e.orn(out[k], zr, a[k]);
+    }
+    return out;
+}
+
+/// Sets the Z flag when `a` is zero. Clobbers `T.a`.
+pub fn testZero(vs: *VStack, a: Limbs) Error!void {
+    const e = vs.e;
+    var acc: Reg = zr;
+    for (a) |reg| {
+        if (reg == zr) continue;
+        if (acc == zr) {
+            acc = reg;
+            continue;
+        }
+        try e.orr(T.a, acc, reg);
+        acc = T.a;
+    }
+    // CMP with the zero register as the second operand: `acc` may be `zr`.
+    try e.cmp(acc, zr);
+}
+
+/// Emits the flags of a comparison and returns the condition under which it
+/// is true. `kind` is one of lt, gt, slt, sgt, eq with `a` the top operand.
+pub fn compare(vs: *VStack, kind: Kind, a: Limbs, b: Limbs) Error!a64.Cond {
+    return switch (kind) {
+        .lt => less(vs, a, b, false),
+        .gt => less(vs, b, a, false),
+        .slt => less(vs, a, b, true),
+        .sgt => less(vs, b, a, true),
+        .eq => equal(vs, a, b),
+        else => error.UnsupportedOpcode,
+    };
+}
+
+/// Flags of x - y. Limbs above the highest one either operand has are equal
+/// zeros and keep the borrow, so an unsigned chain stops there.
+fn less(vs: *VStack, x: Limbs, y: Limbs, signed: bool) Error!a64.Cond {
+    // With both top limbs zero the operands are non-negative.
+    const full = signed and (x[3] != zr or y[3] != zr);
+    var last: usize = 0;
+    for (0..4) |k| {
+        if (x[k] != zr or y[k] != zr) last = k;
+    }
+    if (full) last = 3;
+    try vs.e.cmp(x[0], y[0]);
+    for (1..last + 1) |k| try vs.e.sbcs(zr, x[k], y[k]);
+    return if (full) .lt else .lo;
+}
+
+fn equal(vs: *VStack, x: Limbs, y: Limbs) Error!a64.Cond {
+    var started = false;
+    for (0..4) |k| {
+        if (x[k] == y[k]) continue;
+        if (!started) {
+            try vs.e.cmp(x[k], y[k]);
+            started = true;
+            continue;
+        }
+        try vs.e.ccmp(x[k], y[k], 0, .eq);
+    }
+    if (!started) try vs.e.cmp(zr, zr);
+    return .eq;
+}
+
+/// The boolean of `cond` as a 64-bit value.
+pub fn boolean(vs: *VStack, cond: a64.Cond) Error!Limbs {
+    const reg = try vs.alloc();
+    try vs.e.cset(reg, cond);
+    return .{ reg, zr, zr, zr };
+}
+
+/// a >> shift for a constant shift below 256.
+pub fn shrConst(vs: *VStack, a: Limbs, shift: u8) Error!Limbs {
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    const words: usize = shift / 64;
+    const bits: u6 = @intCast(shift % 64);
+    for (0..4) |k| {
+        const low: Reg = if (k + words < 4) a[k + words] else zr;
+        const high: Reg = if (k + words + 1 < 4) a[k + words + 1] else zr;
+        if (bits == 0) {
+            out[k] = vs.retain(low);
+            continue;
+        }
+        if (low == zr and high == zr) continue;
+        out[k] = try vs.alloc();
+        if (high == zr) {
+            try vs.e.lsrImm(out[k], low, bits);
+        } else if (low == zr) {
+            try vs.e.lslImm(out[k], high, @intCast(64 - @as(u7, bits)));
+        } else {
+            try vs.e.extr(out[k], high, low, bits);
+        }
+    }
+    return out;
+}
+
+/// a << shift for a constant shift below 256.
+pub fn shlConst(vs: *VStack, a: Limbs, shift: u8) Error!Limbs {
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    const words: usize = shift / 64;
+    const bits: u6 = @intCast(shift % 64);
+    for (0..4) |k| {
+        const high: Reg = if (k >= words) a[k - words] else zr;
+        const low: Reg = if (k >= words + 1) a[k - words - 1] else zr;
+        if (bits == 0) {
+            out[k] = vs.retain(high);
+            continue;
+        }
+        if (low == zr and high == zr) continue;
+        out[k] = try vs.alloc();
+        if (low == zr) {
+            try vs.e.lslImm(out[k], high, bits);
+        } else if (high == zr) {
+            try vs.e.lsrImm(out[k], low, @intCast(64 - @as(u7, bits)));
+        } else {
+            try vs.e.extr(out[k], high, low, @intCast(64 - @as(u7, bits)));
+        }
+    }
+    return out;
+}
+
+/// CLZ a (EIP-7939): 256 for zero.
+pub fn clz(vs: *VStack, a: Limbs) Error!Limbs {
+    const e = vs.e;
+    const out = try vs.alloc();
+    // Start from the lowest limb, then let each higher non-zero limb win.
+    if (a[0] == zr) {
+        try e.movz(out, 256, 0);
+    } else {
+        try e.clz(out, a[0]);
+        try e.addImm(out, out, 192);
+    }
+    for (1..4) |k| {
+        if (a[k] == zr) continue;
+        try e.clz(T.a, a[k]);
+        if (k < 3) try e.addImm(T.a, T.a, @intCast(64 * (3 - k)));
+        try e.cmp(a[k], zr);
+        try e.csel(out, T.a, out, .ne);
+    }
+    return .{ out, zr, zr, zr };
+}
+
+/// `out = a / b` or `a % b` on 64-bit registers. `nonzero` states that `b`
+/// is known not to be zero. `out` must differ from `a` and `b`.
+pub fn divMod64Into(vs: *VStack, out: Reg, a: Reg, b: Reg, modulo: bool, nonzero: bool) Error!void {
+    const e = vs.e;
+    if (!modulo) {
+        // UDIV by zero is 0, as DIV requires.
+        return e.udiv(out, a, b);
+    }
+    try e.udiv(T.a, a, b);
+    try e.msub(out, T.a, b, a);
+    if (nonzero) return;
+    // a % 0 is 0; the multiply-subtract above left a.
+    try e.cmp(b, zr);
+    try e.csel(out, zr, out, .eq);
+}
+
+/// a / b or a % b for operands whose upper limbs are zero.
+pub fn divMod64(vs: *VStack, a: Reg, b: Reg, modulo: bool, nonzero: bool) Error!Limbs {
+    if (a == zr or b == zr) return vstack.zero_limbs;
+    const out = try vs.alloc();
+    try divMod64Into(vs, out, a, b, modulo, nonzero);
+    return .{ out, zr, zr, zr };
+}
+
+const max_u256: u256 = std.math.maxInt(u256);
+
+/// The value of a pure opcode on constant operands, `a` being the top of the
+/// stack. Null when the opcode is not folded.
+pub fn fold(op: u8, a: u256, b: u256) ?u256 {
+    const sa: i256 = @bitCast(a);
+    const sb: i256 = @bitCast(b);
+    return switch (op) {
+        0x01 => a +% b,
+        0x02 => a *% b,
+        0x03 => a -% b,
+        0x04 => if (b == 0) 0 else a / b,
+        0x06 => if (b == 0) 0 else a % b,
+        0x10 => @intFromBool(a < b),
+        0x11 => @intFromBool(a > b),
+        0x12 => @intFromBool(sa < sb),
+        0x13 => @intFromBool(sa > sb),
+        0x14 => @intFromBool(a == b),
+        0x15 => @intFromBool(a == 0),
+        0x16 => a & b,
+        0x17 => a | b,
+        0x18 => a ^ b,
+        0x19 => ~a,
+        0x1B => if (a >= 256) 0 else b << @intCast(a),
+        0x1C => if (a >= 256) 0 else b >> @intCast(a),
+        else => null,
+    };
+}
+
+const Emitter = a64.Emitter;
+const testing = std.testing;
+
+const Fixture = struct {
+    e: Emitter,
+    vs: VStack,
+
+    fn init(self: *Fixture) !void {
+        self.e = Emitter.init(testing.allocator);
+        self.vs = VStack.init(testing.allocator, &self.e);
+        try self.vs.begin(0);
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.vs.deinit();
+        self.e.deinit();
+    }
+
+    /// Takes fresh registers for the limbs marked true.
+    fn operand(self: *Fixture, used: [4]bool) !Limbs {
+        var limbs: Limbs = vstack.zero_limbs;
+        for (&limbs, used) |*reg, wanted| {
+            if (wanted) reg.* = try self.vs.alloc();
+        }
+        return limbs;
+    }
+};
+
+const narrow = [4]bool{ true, false, false, false };
+const wide = [4]bool{ true, true, true, true };
+
+test "64-bit ADD is adds plus one carry limb; a zero operand costs nothing" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(narrow);
+    const b = try f.operand(narrow);
+    const sum = try add(&f.vs, a, b);
+    // adds x2,x0,x1 ; adc x3,xzr,xzr: the carry becomes limb 1, never lost.
+    try testing.expectEqualSlices(u32, &.{ 0xAB010002, 0x9A1F03E3 }, f.e.words.items);
+    try testing.expectEqual(Limbs{ 2, 3, zr, zr }, sum);
+    const same = try add(&f.vs, a, vstack.zero_limbs);
+    try testing.expectEqual(a, same);
+    try testing.expectEqual(@as(usize, 2), f.e.words.items.len);
+}
+
+test "64-bit SUB propagates the borrow into three shared upper limbs" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(narrow);
+    const b = try f.operand(narrow);
+    const diff = try sub(&f.vs, a, b);
+    // subs x2,x0,x1 ; sbcs x3,xzr,xzr: limbs 1..3 are all ones exactly on a borrow.
+    try testing.expectEqualSlices(u32, &.{ 0xEB010002, 0xFA1F03E3 }, f.e.words.items);
+    try testing.expectEqual(Limbs{ 2, 3, 3, 3 }, diff);
+    try testing.expectEqual(@as(u32, 3), f.vs.refs[3]);
+}
+
+test "64-bit MUL is mul plus umulh; full MUL is the four-column schoolbook" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(narrow);
+    const b = try f.operand(narrow);
+    const product = try mul(&f.vs, a, b);
+    // mul x2,x0,x1 ; umulh x3,x0,x1
+    try testing.expectEqualSlices(u32, &.{ 0x9B017C02, 0x9BC17C03 }, f.e.words.items);
+    try testing.expectEqual(Limbs{ 2, 3, zr, zr }, product);
+
+    var g: Fixture = undefined;
+    try g.init();
+    defer g.deinit();
+    const x = try g.operand(wide);
+    const y = try g.operand(wide);
+    const full = try mul(&g.vs, x, y);
+    for (full) |reg| try testing.expect(reg != zr);
+    try testing.expectEqual(@as(usize, 33), g.e.words.items.len);
+}
+
+test "AND with the 160-bit address mask touches only limb 2" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(wide);
+    const masked = try andConst(&f.vs, a, (1 << 160) - 1);
+    // movz x16,#0xffff ; movk x16,#0xffff,lsl #16 ; and x4,x2,x16
+    try testing.expectEqual(@as(usize, 3), f.e.words.items.len);
+    try testing.expectEqual(Limbs{ a[0], a[1], 4, zr }, masked);
+}
+
+test "constant shifts move whole limbs for free and split limbs with extr" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(wide);
+    const by_words = try shrConst(&f.vs, a, 192);
+    try testing.expectEqual(@as(usize, 0), f.e.words.items.len);
+    try testing.expectEqual(Limbs{ a[3], zr, zr, zr }, by_words);
+    const left = try shlConst(&f.vs, a, 64);
+    try testing.expectEqual(Limbs{ zr, a[0], a[1], a[2] }, left);
+    try testing.expectEqual(@as(usize, 0), f.e.words.items.len);
+    const mixed = try shrConst(&f.vs, a, 4);
+    // Three extr and one lsr for the top limb.
+    try testing.expectEqual(@as(usize, 4), f.e.words.items.len);
+    for (mixed) |reg| try testing.expect(reg != zr);
+}
+
+test "64-bit DIV is one udiv; MOD by an unknown divisor guards zero" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(narrow);
+    const b = try f.operand(narrow);
+    _ = try divMod64(&f.vs, a[0], b[0], false, false);
+    // udiv x2,x0,x1
+    try testing.expectEqualSlices(u32, &.{0x9AC10802}, f.e.words.items);
+    _ = try divMod64(&f.vs, a[0], b[0], true, true);
+    try testing.expectEqual(@as(usize, 3), f.e.words.items.len);
+    _ = try divMod64(&f.vs, a[0], b[0], true, false);
+    try testing.expectEqual(@as(usize, 7), f.e.words.items.len);
+    try testing.expectEqual(vstack.zero_limbs, try divMod64(&f.vs, a[0], zr, true, false));
+}
+
+test "comparisons of 64-bit values are one cmp; EQ of words is a ccmp chain" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(narrow);
+    const b = try f.operand(narrow);
+    try testing.expectEqual(a64.Cond.lo, try compare(&f.vs, .lt, a, b));
+    try testing.expectEqual(a64.Cond.lo, try compare(&f.vs, .sgt, a, b));
+    try testing.expectEqual(a64.Cond.eq, try compare(&f.vs, .eq, a, b));
+    // cmp x0,x1 ; cmp x1,x0 ; cmp x0,x1
+    try testing.expectEqualSlices(u32, &.{ 0xEB01001F, 0xEB00003F, 0xEB01001F }, f.e.words.items);
+    const x = try f.operand(wide);
+    const y = try f.operand(wide);
+    try testing.expectEqual(a64.Cond.eq, try compare(&f.vs, .eq, x, y));
+    try testing.expectEqual(@as(usize, 7), f.e.words.items.len);
+    try testing.expectEqual(a64.Cond.lt, try compare(&f.vs, .slt, x, y));
+    try testing.expectEqual(@as(usize, 11), f.e.words.items.len);
+}
+
+test "fold matches u256 semantics at the edges" {
+    try testing.expectEqual(@as(?u256, 0), fold(0x01, max_u256, 1));
+    try testing.expectEqual(@as(?u256, max_u256), fold(0x03, 0, 1));
+    try testing.expectEqual(@as(?u256, 0), fold(0x04, 5, 0));
+    try testing.expectEqual(@as(?u256, 0), fold(0x06, 5, 0));
+    try testing.expectEqual(@as(?u256, 1), fold(0x12, max_u256, 0));
+    try testing.expectEqual(@as(?u256, 0), fold(0x10, max_u256, 0));
+    try testing.expectEqual(@as(?u256, 0), fold(0x1B, 256, 1));
+    try testing.expectEqual(@as(?u256, 1 << 255), fold(0x1B, 255, 1));
+    try testing.expectEqual(@as(?u256, 1), fold(0x1C, 255, 1 << 255));
+    try testing.expectEqual(@as(?u256, null), fold(0x05, 1, 1));
 }

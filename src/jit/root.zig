@@ -1,20 +1,25 @@
 //! Guillotine native JIT: compiles hot, side-effect-free EVM bytecode into
 //! AArch64 machine code.
 //!
-//! Scope: the supported opcode set is pure computation, memory, calldata
-//! reads, control flow, and RETURN/REVERT. No storage, logs, calls, or
-//! creates, so a run changes nothing but its own `JitContext` (stack, memory,
-//! gas, output).
+//! Scope: without `Options.stateful` the supported opcode set is pure
+//! computation, memory, calldata reads, control flow, and RETURN/REVERT, so a
+//! run changes nothing but its own `JitContext` (stack, memory, gas, output).
+//! With `Options.stateful` every opcode compiles: storage, environment, logs,
+//! calls and creates go through the host trampolines of
+//! `host_trampolines.zig`.
 //!
 //! A host that gets a `null` program interprets the code. A host that gets
-//! `ExitCode.fallback` re-executes the call in the interpreter; `RunGuard`
-//! in `compiler.zig` states exactly what the context holds at that point.
+//! `ExitCode.fallback` from a pure program re-executes the call in the
+//! interpreter; `RunGuard` in `compiler.zig` states exactly what the context
+//! holds at that point. A stateful program cannot be replayed after a side
+//! effect, so its host makes every trampoline complete or halt.
 //!
 //! Compiled code embeds its fork: the opcode set and the EXP byte gas come
 //! from `Options` (`Options.forFork`), and `JitCache` keys on them.
 //!
-//! This directory depends only on `std` and `builtin`. It is not wired into
-//! `Evm`; no `EvmConfig` field enables it.
+//! Everything here except `evm_bridge.zig` depends only on `std` and
+//! `builtin`. `evm_bridge.zig` wires the JIT into `Evm` when
+//! `EvmConfig.enable_jit` is set; it is compiled only as part of the EVM.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,10 +29,14 @@ pub const arm64 = @import("arm64_emitter.zig");
 pub const x86_64 = @import("x86_64_emitter.zig");
 pub const options = @import("options.zig");
 pub const analysis = @import("analysis.zig");
+pub const vstack = @import("vstack.zig");
 pub const lower = @import("lower.zig");
+pub const fast_paths = @import("fast_paths.zig");
+pub const ops = @import("ops.zig");
 pub const codegen = @import("codegen.zig");
 pub const compiler = @import("compiler.zig");
 pub const jit_cache = @import("jit_cache.zig");
+pub const host_trampolines = @import("host_trampolines.zig");
 
 pub const Program = compiler.Program;
 pub const Assembly = compiler.Assembly;
@@ -93,6 +102,12 @@ pub const JitContext = extern struct {
     memory_limit: usize = std.math.maxInt(usize),
     /// Safety counter budget per run. Native code decrements it at block entry.
     instruction_budget: u64 = instruction_limit,
+    /// ADDRESS, CALLER and CALLVALUE of the frame as 64-bit limbs, least
+    /// significant first. Stateful code reads them inline. The two addresses
+    /// are 160-bit values: limb 3 must be zero.
+    address: [4]u64 = @splat(0),
+    caller: [4]u64 = @splat(0),
+    callvalue: [4]u64 = @splat(0),
 };
 
 /// `out = op(a, b)` where `a` is the top of stack. `out` may alias `b`.
@@ -139,7 +154,12 @@ pub const RuntimeHelpers = extern struct {
     /// Optional host-owned resize, called for every expansion. Must update
     /// memory_ptr, memory_cap and memory_len, and zero the newly active bytes.
     memory_resize: ?GrowFn = null,
+    /// Trampolines of the stateful opcodes; see `host_trampolines.zig`. Each
+    /// has the signature of `CtxFn`.
+    host: host_trampolines.HostHelpers = .{},
 };
+
+pub const HostHelpers = host_trampolines.HostHelpers;
 
 pub const default_helpers = RuntimeHelpers{
     .div = &helpers.div,
@@ -229,9 +249,13 @@ test {
     _ = x86_64;
     _ = options;
     _ = analysis;
+    _ = vstack;
     _ = lower;
+    _ = fast_paths;
+    _ = ops;
     _ = codegen;
     _ = compiler;
     _ = jit_cache;
+    _ = host_trampolines;
     _ = helpers;
 }

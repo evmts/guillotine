@@ -60,7 +60,17 @@ pub const Emitter = struct {
         return @intCast(self.words.items.len * 4);
     }
 
-    pub fn emit(self: *Emitter, word: u32) Error!void {
+    pub inline fn emit(self: *Emitter, word: u32) Error!void {
+        // The code generator reserves capacity up front, so this is the path taken.
+        if (self.words.items.len < self.words.capacity) {
+            self.words.appendAssumeCapacity(word);
+            return;
+        }
+        try self.grow(word);
+    }
+
+    fn grow(self: *Emitter, word: u32) Error!void {
+        @branchHint(.cold);
         try self.words.append(self.allocator, word);
     }
 
@@ -207,6 +217,33 @@ pub const Emitter = struct {
         try self.rrr(0x9BC07C00, rd, rn, rm);
     }
 
+    /// UDIV Xd, Xn, Xm. A zero divisor gives 0, as EVM DIV does.
+    pub fn udiv(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
+        try self.rrr(0x9AC00800, rd, rn, rm);
+    }
+    /// SDIV Xd, Xn, Xm. A zero divisor gives 0; INT64_MIN / -1 wraps.
+    pub fn sdiv(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
+        try self.rrr(0x9AC00C00, rd, rn, rm);
+    }
+    /// MSUB Xd, Xn, Xm, Xa: Xd = Xa - Xn * Xm.
+    pub fn msub(self: *Emitter, rd: Reg, rn: Reg, rm: Reg, ra: Reg) Error!void {
+        try self.emit(0x9B008000 | @as(u32, rm) << 16 | @as(u32, ra) << 10 | @as(u32, rn) << 5 | rd);
+    }
+    /// REV Xd, Xn: byte-reverses the register.
+    pub fn rev(self: *Emitter, rd: Reg, rn: Reg) Error!void {
+        try self.emit(0xDAC00C00 | @as(u32, rn) << 5 | rd);
+    }
+    /// CLZ Xd, Xn: 64 for a zero register.
+    pub fn clz(self: *Emitter, rd: Reg, rn: Reg) Error!void {
+        try self.emit(0xDAC01000 | @as(u32, rn) << 5 | rd);
+    }
+    /// CCMP Xn, Xm, #nzcv, cond: compares when `cond` holds, else sets the
+    /// flags to `nzcv`.
+    pub fn ccmp(self: *Emitter, rn: Reg, rm: Reg, nzcv: u4, cond: Cond) Error!void {
+        const base: u32 = 0xFA400000 | @as(u32, rm) << 16 | @as(u32, @backingInt(cond)) << 12;
+        try self.emit(base | @as(u32, rn) << 5 | nzcv);
+    }
+
     // --------------------------------------------------------------- logical
 
     pub fn andReg(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
@@ -240,6 +277,14 @@ pub const Emitter = struct {
     pub fn lsrImm(self: *Emitter, rd: Reg, rn: Reg, shift: u6) Error!void {
         try self.emit(0xD3400000 | @as(u32, shift) << 16 | 63 << 10 | @as(u32, rn) << 5 | rd);
     }
+    /// ASR Xd, Xn, #shift (SBFM alias).
+    pub fn asrImm(self: *Emitter, rd: Reg, rn: Reg, shift: u6) Error!void {
+        try self.emit(0x93400000 | @as(u32, shift) << 16 | 63 << 10 | @as(u32, rn) << 5 | rd);
+    }
+    /// EXTR Xd, Xn, Xm, #lsb: the low 64 bits of (Xn:Xm) >> lsb.
+    pub fn extr(self: *Emitter, rd: Reg, rn: Reg, rm: Reg, lsb: u6) Error!void {
+        try self.emit(0x93C00000 | @as(u32, rm) << 16 | @as(u32, lsb) << 10 | @as(u32, rn) << 5 | rd);
+    }
     pub fn csel(self: *Emitter, rd: Reg, rn: Reg, rm: Reg, cond: Cond) Error!void {
         try self.emit(0x9A800000 | @as(u32, rm) << 16 | @as(u32, @backingInt(cond)) << 12 | @as(u32, rn) << 5 | rd);
     }
@@ -272,6 +317,10 @@ pub const Emitter = struct {
     pub fn ldrW(self: *Emitter, rt: Reg, rn: Reg, off: u32) Error!void {
         if (off % 4 != 0 or off / 4 >= 4096) return error.ImmediateOutOfRange;
         try self.emit(0xB9400000 | (off / 4) << 10 | @as(u32, rn) << 5 | rt);
+    }
+    /// STRB Wt, [Xn, Xm]
+    pub fn strbIndexed(self: *Emitter, rt: Reg, rn: Reg, rm: Reg) Error!void {
+        try self.emit(0x38206800 | @as(u32, rm) << 16 | @as(u32, rn) << 5 | rt);
     }
     /// LDRSW Xt, [Xn, Xm, LSL #2]
     pub fn ldrswIndexed(self: *Emitter, rt: Reg, rn: Reg, rm: Reg) Error!void {
@@ -474,6 +523,30 @@ test "arm64 encodings match clang" {
     try expected.append(allocator, .{ .word = 0xD345FC20, .text = "lsr x0, x1, #5" });
     try e.csel(0, 1, 2, .ne);
     try expected.append(allocator, .{ .word = 0x9A821020, .text = "csel x0, x1, x2, ne" });
+    try e.udiv(0, 1, 2);
+    try expected.append(allocator, .{ .word = 0x9AC20820, .text = "udiv x0, x1, x2" });
+    try e.sdiv(3, 4, 5);
+    try expected.append(allocator, .{ .word = 0x9AC50C83, .text = "sdiv x3, x4, x5" });
+    try e.msub(0, 1, 2, 3);
+    try expected.append(allocator, .{ .word = 0x9B028C20, .text = "msub x0, x1, x2, x3" });
+    try e.rev(0, 1);
+    try expected.append(allocator, .{ .word = 0xDAC00C20, .text = "rev x0, x1" });
+    try e.clz(5, 6);
+    try expected.append(allocator, .{ .word = 0xDAC010C5, .text = "clz x5, x6" });
+    try e.extr(0, 1, 2, 13);
+    try expected.append(allocator, .{ .word = 0x93C23420, .text = "extr x0, x1, x2, #13" });
+    try e.ccmp(1, 2, 0, .eq);
+    try expected.append(allocator, .{ .word = 0xFA420020, .text = "ccmp x1, x2, #0, eq" });
+    try e.ccmp(9, 10, 4, .ne);
+    try expected.append(allocator, .{ .word = 0xFA4A1124, .text = "ccmp x9, x10, #4, ne" });
+    try e.asrImm(16, 3, 63);
+    try expected.append(allocator, .{ .word = 0x937FFC70, .text = "asr x16, x3, #63" });
+    try e.strbIndexed(1, 17, 2);
+    try expected.append(allocator, .{ .word = 0x38226A21, .text = "strb w1, [x17, x2]" });
+    try e.lslImm(0, 1, 60);
+    try expected.append(allocator, .{ .word = 0xD3440C20, .text = "lsl x0, x1, #60" });
+    try e.lsrImm(0, 1, 60);
+    try expected.append(allocator, .{ .word = 0xD37CFC20, .text = "lsr x0, x1, #60" });
     try e.cset(0, .eq);
     try expected.append(allocator, .{ .word = 0x9A9F17E0, .text = "cset x0, eq" });
     try e.cset(0, .lo);

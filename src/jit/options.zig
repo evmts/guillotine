@@ -52,12 +52,22 @@ pub const Options = struct {
     keccak256: bool = true,
     /// Let the host reproduce interpreter-specific partial state on a fault.
     replay_exceptional_halts: bool = false,
+    /// Compile the stateful opcodes (storage, environment, logs, calls,
+    /// creates) as calls to the host trampolines, and every unassigned opcode
+    /// as an exceptional halt. When false, a live stateful or unassigned
+    /// opcode makes the code ineligible.
+    stateful: bool = false,
+    /// Count instructions against `JitContext.instruction_budget` at every
+    /// block entry and fall back when it runs out. A host whose runs are
+    /// bounded by gas alone (every block that can repeat starts with a
+    /// JUMPDEST, which costs gas) turns this off.
+    instruction_budget: bool = true,
     /// EXP gas per exponent byte: 10 before Spurious Dragon, 50 from it
     /// (EIP-160). The native code passes this constant to the EXP helper.
     exp_byte_gas: u8 = exp_byte_gas_eip160,
 
     /// The opcode set and gas schedule of `fork`. Host-dependent fields
-    /// (`keccak256`, `replay_exceptional_halts`) keep their defaults.
+    /// (`keccak256`, `replay_exceptional_halts`, `stateful`) keep their defaults.
     pub fn forFork(fork: Fork) Options {
         return .{
             .push0 = fork.isAtLeast(.shanghai),

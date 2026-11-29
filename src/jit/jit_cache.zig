@@ -15,10 +15,13 @@
 //! and forever for ineligible code, `lookup` returns null and the host
 //! interprets. A compiled entry is returned only when the presented bytes
 //! equal the bytes it was compiled from; a different code under the same key
-//! gets null and leaves the entry unchanged.
+//! gets null and leaves the entry unchanged. A host whose hashes are content
+//! addresses sets `content_addressed` and pays for a length check only.
 //!
 //! Eviction: inserting a new key at `capacity` first removes the least
-//! recently used entry, whatever its state, and frees its program.
+//! recently used entry that is not pinned, whatever its state, and frees its
+//! program. A host pins a program while it runs (`pin`, `unpin`). When every
+//! entry is pinned a new key is not inserted and its `lookup` returns null.
 
 const std = @import("std");
 const compiler = @import("compiler.zig");
@@ -32,6 +35,10 @@ pub const Config = struct {
     capacity: usize = 64,
     hot_threshold: u32 = 2,
     options: Options = .{},
+    /// The caller guarantees that the hash it presents is a collision-resistant
+    /// digest of the code (the EVM stores code under its keccak256). A compiled
+    /// hit then checks the length only instead of comparing every byte.
+    content_addressed: bool = false,
 };
 
 /// Largest supported `capacity`: entry numbers and slot counts stay in u32.
@@ -43,6 +50,9 @@ pub const NativeBackend = struct {
     pub const Error = compiler.CompileError;
     pub const available = compiler.native_supported;
     pub const compile = compiler.compile;
+    /// A program owns mapped memory only, so compilation may use the cache's
+    /// scratch arena for all of its temporary buffers.
+    pub const scratch_compiles = true;
 
     pub fn destroy(program: *compiler.Program, allocator: std.mem.Allocator) void {
         _ = allocator;
@@ -56,6 +66,8 @@ pub const AssemblyBackend = struct {
     pub const Error = compiler.AssembleError;
     pub const available = true;
     pub const compile = compiler.assemble;
+    /// The assembly owns its words, which must outlive the compilation.
+    pub const scratch_compiles = false;
 
     pub fn destroy(program: *compiler.Assembly, allocator: std.mem.Allocator) void {
         program.deinit(allocator);
@@ -85,6 +97,9 @@ pub fn Cache(comptime Backend: type) type {
         links: []Link,
         /// 64 minus log2 of the slot count.
         home_shift: u6,
+        /// Temporary buffers of one compilation. Reset, with its memory kept,
+        /// after each one, so later compilations allocate nothing.
+        scratch: std.heap.ArenaAllocator,
         count: u32 = 0,
         newest: u32 = none,
         oldest: u32 = none,
@@ -101,6 +116,9 @@ pub fn Cache(comptime Backend: type) type {
             program: Backend.Program,
             /// The bytes `program` was compiled from; owned.
             code: []const u8,
+            /// Runs of `program` in progress (`pin`). A pinned entry is never
+            /// evicted, so its code stays mapped while it executes.
+            pins: u32 = 0,
         };
 
         pub fn init(allocator: std.mem.Allocator, config: Config) error{ InvalidConfig, OutOfMemory }!Self {
@@ -123,12 +141,14 @@ pub fn Cache(comptime Backend: type) type {
                 .slots = slots,
                 .entries = entries,
                 .links = links,
+                .scratch = std.heap.ArenaAllocator.init(allocator),
                 .home_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, slot_count))),
             };
         }
 
         pub fn deinit(self: *Self) void {
             for (self.entries[0..self.count]) |*entry| self.release(entry);
+            self.scratch.deinit();
             self.allocator.free(self.tags);
             self.allocator.free(self.slots);
             self.allocator.free(self.entries);
@@ -211,17 +231,36 @@ pub fn Cache(comptime Backend: type) type {
             if (self.oldest == none) self.oldest = number;
         }
 
-        /// Removes the least recently used entry and returns its number.
-        fn evictOldest(self: *Self) u32 {
-            const number = self.oldest;
+        /// Removes the least recently used entry that is not pinned and
+        /// returns its number. Null when every entry is pinned.
+        fn evictOldest(self: *Self) ?u32 {
+            var number = self.oldest;
+            while (number != none and self.entries[number].pins != 0) number = self.links[number].newer;
+            if (number == none) return null;
             self.removeSlot(self.links[number].slot);
             self.unlink(number);
             self.release(&self.entries[number]);
             return number;
         }
 
-        /// Finds or creates the entry for a key and makes it the newest.
-        fn touch(self: *Self, hash: *const [32]u8, options_bits: u64) *Entry {
+        /// Keeps `program`, a result of `lookup`, alive across later lookups
+        /// until the matching `unpin`. A host pins a program for as long as it
+        /// runs: a nested call looks up other code, which may evict.
+        pub fn pin(self: *Self, program: *const Backend.Program) void {
+            _ = self;
+            const entry: *Entry = @fieldParentPtr("program", @constCast(program));
+            entry.pins += 1;
+        }
+
+        pub fn unpin(self: *Self, program: *const Backend.Program) void {
+            _ = self;
+            const entry: *Entry = @fieldParentPtr("program", @constCast(program));
+            entry.pins -|= 1;
+        }
+
+        /// Finds or creates the entry for a key and makes it the newest. Null
+        /// when the key is new and every entry is pinned.
+        fn touch(self: *Self, hash: *const [32]u8, options_bits: u64) ?*Entry {
             const tag = makeTag(hash, options_bits);
             if (self.findSlot(tag, hash, options_bits)) |slot| {
                 const number = self.slots[slot] - 1;
@@ -232,7 +271,11 @@ pub fn Cache(comptime Backend: type) type {
                 return &self.entries[number];
             }
             var number = self.count;
-            if (self.count == self.entries.len) number = self.evictOldest() else self.count += 1;
+            if (self.count == self.entries.len) {
+                number = self.evictOldest() orelse return null;
+            } else {
+                self.count += 1;
+            }
             self.entries[number] = .{
                 .hash = hash.*,
                 .options_bits = options_bits,
@@ -262,15 +305,15 @@ pub fn Cache(comptime Backend: type) type {
             options: Options,
         ) Backend.Error!?*const Backend.Program {
             if (comptime !Backend.available) return null;
-            const entry = self.touch(hash, options.bits());
+            const entry = self.touch(hash, options.bits()) orelse return null;
             entry.hits +|= 1;
             switch (entry.state) {
                 .ineligible => return null,
-                .compiled => return if (std.mem.eql(u8, entry.code, code)) &entry.program else null,
+                .compiled => return if (self.sameCode(entry.code, code)) &entry.program else null,
                 .counting => {},
             }
             if (entry.hits < self.config.hot_threshold) return null;
-            var program = (try Backend.compile(self.allocator, code, options)) orelse {
+            var program = (try self.compile(code, options)) orelse {
                 entry.state = .ineligible;
                 return null;
             };
@@ -280,6 +323,17 @@ pub fn Cache(comptime Backend: type) type {
             entry.state = .compiled;
             self.compiled_count += 1;
             return &entry.program;
+        }
+
+        fn compile(self: *Self, code: []const u8, options: Options) Backend.Error!?Backend.Program {
+            if (comptime !Backend.scratch_compiles) return Backend.compile(self.allocator, code, options);
+            defer _ = self.scratch.reset(.retain_capacity);
+            return Backend.compile(self.scratch.allocator(), code, options);
+        }
+
+        fn sameCode(self: *const Self, compiled: []const u8, presented: []const u8) bool {
+            if (self.config.content_addressed) return compiled.len == presented.len;
+            return std.mem.eql(u8, compiled, presented);
         }
 
         pub fn len(self: *const Self) usize {
@@ -349,6 +403,41 @@ test "cache compiles at the hot threshold and evicts the least recently used" {
     try testing.expectEqual(@as(usize, 1), cache.compiled_count);
     // h1 starts counting again from zero.
     try testing.expect((try cache.lookup(&h1, &stop)) == null);
+    try testing.expect(cache.isConsistent());
+}
+
+test "a pinned program survives eviction pressure and blocks insertion only when all are pinned" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{ .capacity = 2, .hot_threshold = 1 });
+    defer cache.deinit();
+    const stop = [_]u8{0x00};
+    const h1 = @as([32]u8, @splat(1));
+    const h2 = @as([32]u8, @splat(2));
+    const h3 = @as([32]u8, @splat(3));
+    const h4 = @as([32]u8, @splat(4));
+
+    const first = (try cache.lookup(&h1, &stop)).?;
+    cache.pin(first);
+    try testing.expect((try cache.lookup(&h2, &stop)) != null);
+    // h1 is the least recently used, but it is running: h2 goes instead.
+    const third = (try cache.lookup(&h3, &stop)).?;
+    try testing.expectEqual(@as(usize, 2), cache.len());
+    try testing.expectEqual(first, (try cache.lookup(&h1, &stop)).?);
+    try testing.expect(first.words.len > 0);
+
+    // With every entry pinned a new key is refused and nothing changes.
+    cache.pin(third);
+    try testing.expect((try cache.lookup(&h4, &stop)) == null);
+    try testing.expectEqual(@as(usize, 2), cache.compiled_count);
+    try testing.expect(cache.isConsistent());
+
+    // Pins nest; the last unpin makes the entry evictable again.
+    cache.pin(first);
+    cache.unpin(first);
+    cache.unpin(first);
+    cache.unpin(third);
+    try testing.expect((try cache.lookup(&h4, &stop)) != null);
+    try testing.expectEqual(@as(usize, 2), cache.len());
     try testing.expect(cache.isConsistent());
 }
 

@@ -82,7 +82,8 @@ pub const Shape = enum { straight, static_jump, dynamic_jump };
 /// A program of about `size` bytes (at most `size`) made of equal units.
 /// Every unit computes `PUSH1 a PUSH1 b ADD POP`; the shapes differ in how a
 /// unit reaches the next one: by falling through, by `PUSH2 next JUMP`, or by
-/// `PUSH2 next DUP1 POP JUMP` (a jump the compiler cannot resolve).
+/// `PUSH2 next MSIZE ADD JUMP` (a jump the compiler cannot resolve: the programs
+/// use no memory, so MSIZE adds 0 at run time, but only at run time).
 pub fn buildProgram(allocator: std.mem.Allocator, shape: Shape, size: usize) ![]u8 {
     var code: std.ArrayList(u8) = .empty;
     errdefer code.deinit(allocator);
@@ -98,7 +99,7 @@ pub fn buildProgram(allocator: std.mem.Allocator, shape: Shape, size: usize) ![]
         if (shape == .straight) continue;
         const next: u16 = @intCast(start + unit);
         try code.appendSlice(allocator, &.{ 0x61, @intCast(next >> 8), @truncate(next) });
-        if (shape == .dynamic_jump) try code.appendSlice(allocator, &.{ 0x80, 0x50 });
+        if (shape == .dynamic_jump) try code.appendSlice(allocator, &.{ 0x59, 0x01 });
         try code.append(allocator, 0x56);
     }
     // The last unit jumps here.

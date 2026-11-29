@@ -3,4 +3,5 @@
 test {
     _ = @import("differential_test.zig");
     _ = @import("differential_random_test.zig");
+    _ = @import("stateful_test.zig");
 }

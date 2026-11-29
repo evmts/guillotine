@@ -50,6 +50,12 @@ pub fn Evm(config: EvmConfig) type {
             .hardfork = config.eips.hardfork,
         });
 
+        /// Tier 2 native execution (`src/jit`); `void` unless `config.enable_jit`.
+        pub const JitBridge = if (config.enable_jit) @import("jit/evm_bridge.zig").JitBridge(Self, .{
+            .hot_threshold = config.jit_hot_threshold,
+            .cache_capacity = config.jit_cache_capacity,
+        }) else void;
+
         pub const CallResult = call_result_module.CallResult(config);
         pub const CallParams = call_params_module.CallParams(config);
 
@@ -234,6 +240,8 @@ pub fn Evm(config: EvmConfig) type {
         /// Optional zero-cost comptime execution inspector (0 bytes when `InspectorType == void`).
         inspector: if (config.InspectorType == void) void else ?*config.InspectorType =
             if (config.InspectorType == void) {} else null,
+        /// Compiled programs and counters of the native JIT (0 bytes unless `config.enable_jit`).
+        jit_bridge: JitBridge = if (config.enable_jit) .{} else {},
 
         /// Initialize a new EVM instance.
         ///
@@ -492,6 +500,7 @@ pub fn Evm(config: EvmConfig) type {
                 worker.destroy();
                 self.large_stack_worker = null;
             }
+            if (comptime config.enable_jit) self.jit_bridge.deinit();
             self.dispatch_cache.deinit();
             self.tracer.deinit();
             self.allocator.free(self.return_buffer);
@@ -3044,6 +3053,21 @@ pub fn Evm(config: EvmConfig) type {
             // they call, CREATE pre-warms the new address, and DELEGATECALL and
             // CALLCODE run in the address of the frame that is executing.
             if (self.depth == 1) try config.eips.warm_contract_for_execution(&self.access_list, address);
+
+            // Tier 2: hot code runs natively on this frame and ends with the same
+            // statuses as `Frame.interpret`.
+            if (comptime config.enable_jit) {
+                if (self.jit_bridge.tryExecute(self, &frame, code.bytes, code.hash)) |status| switch (status) {
+                    error.REVERT => return self.handleFrameRevert(&frame),
+                    error.Stop, error.SelfDestruct, error.Return => {
+                        const output: []const u8 = if (status == error.Return) frame.output_data else &.{};
+                        var native = CallResult.success_adopting(@intCast(@max(frame.gas_remaining, 0)), output);
+                        native.trace = try self.topLevelTrace();
+                        return native;
+                    },
+                    else => return self.handleFrameHalt(status, code.bytes.len, gas),
+                };
+            }
 
             // Analysis reports to the tracer only in builds that have one. Without it
             // the analysis passes compile their tracer hooks, and the work that only

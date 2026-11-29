@@ -1,6 +1,6 @@
 const std = @import("std");
 const jit = @import("jit");
-const support = @import("support.zig");
+const support = @import("support.zig").Support(jit);
 
 const testing = std.testing;
 const ExitCode = jit.ExitCode;

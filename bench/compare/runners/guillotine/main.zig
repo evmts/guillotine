@@ -102,6 +102,12 @@ fn parseArgs(init: std.process.Init, allocator: std.mem.Allocator) !CliOptions {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.max_samples = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--iterations")) {
+            // Exactly N timed samples.
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.min_samples = try std.fmt.parseInt(usize, args[i], 10);
+            opts.max_samples = opts.min_samples;
         } else if (std.mem.eql(u8, arg, "--target-ms")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -111,6 +117,14 @@ fn parseArgs(init: std.process.Init, allocator: std.mem.Allocator) !CliOptions {
         }
     }
     if (opts.workload_path.len == 0) return error.MissingWorkload;
+    if (opts.max_samples == 0) return error.InvalidSampleCount;
+    // A bare name selects the canonical workload file of that name.
+    const is_path = std.mem.indexOfScalar(u8, opts.workload_path, '/') != null or
+        std.mem.endsWith(u8, opts.workload_path, ".json");
+    if (!is_path) {
+        const name = opts.workload_path;
+        opts.workload_path = try std.fmt.allocPrint(allocator, "bench/compare/workloads/{s}.json", .{name});
+    }
     return opts;
 }
 
@@ -178,7 +192,8 @@ fn run(init: std.process.Init) !void {
     defer parsed.deinit();
     const w = parsed.value;
 
-    const is_jit = std.mem.eql(u8, opts.engine, "guillotine-jit");
+    // `--mode jit` and the `guillotine-jit` engine both run Tier 2 native code.
+    const is_jit = std.mem.eql(u8, opts.engine, "guillotine-jit") or std.mem.eql(u8, opts.mode, "jit");
     const is_nofusion = std.mem.eql(u8, opts.engine, "guillotine-nofusion");
     const is_default = std.mem.eql(u8, opts.engine, "guillotine");
     if (!is_jit and !is_nofusion and !is_default) return error.UnknownEngine;
@@ -226,6 +241,10 @@ fn executeWith(
         .enable_fusion = enable_fusion,
         .loop_quota = instruction_limit,
         .tracer_config = .disabled,
+        // Threshold 0: every contract compiles on its first call, so the
+        // preflight compiles and every later run is native from its first frame.
+        .enable_jit = enable_native_jit,
+        .jit_hot_threshold = 0,
     });
     const Address = evm.Primitives.Address;
 
@@ -299,7 +318,6 @@ fn executeWith(
     } };
 
     const is_cold = std.mem.eql(u8, opts.mode, "cold");
-    const is_jit_mode = std.mem.eql(u8, opts.mode, "jit");
 
     const machine = try allocator.create(EvmType);
     defer allocator.destroy(machine);
@@ -320,28 +338,18 @@ fn executeWith(
     const ref_output = try allocator.dupe(u8, preflight.output);
     defer allocator.free(ref_output);
 
-    var compile_ns_opt: ?u64 = null;
+    var compile_times: ?CompileTimes = null;
     var jit_compiled: bool = false;
+    var jit_frames: JitFrames = .{};
 
-    if (comptime enable_native_jit and @hasField(EvmType, "jit_bridge")) {
-        if (is_jit_mode) {
-            // Trigger hot_threshold=2 compilation and measure compile+run vs steady-state
-            const second_start = std.Io.Clock.awake.now(io);
-            var second = machine.simulate(call_params);
-            const second_ns: u64 = @intCast(@max(0, second_start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
-            defer second.deinit(allocator);
-            if (!second.success or (tx_gas_limit - second.gas_left) != ref_gas_used or !std.mem.eql(u8, second.output, ref_output)) {
-                try emitFailure(io, opts, w, second.gas_left, tx_gas_limit, second.output, "jit warmup mismatch");
-                return;
-            }
-            // Check whether JitCache actually compiled a native program
-            for (machine.jit_bridge.cache.entries.items) |entry| {
-                if (entry.program != null) {
-                    jit_compiled = true;
-                    compile_ns_opt = second_ns;
-                    break;
-                }
-            }
+    if (comptime enable_native_jit) {
+        const Bridge = EvmType.JitBridge;
+        // The preflight ran natively when every contract frame of the
+        // transaction was compiled: none fell back to the interpreter.
+        const stats = machine.jit_bridge.stats;
+        jit_compiled = stats.native_frames > 0 and stats.interpreted_frames == 0 and stats.compile_failures == 0;
+        if (jit_compiled and target_code_bytes.len > 0) {
+            compile_times = try measureCompile(io, allocator, Bridge, target_code_bytes);
         }
     }
 
@@ -412,16 +420,60 @@ fn executeWith(
         elapsed_ns += sample_ns;
     }
 
-    // Refine Guillotine JIT compile_ns estimate by subtracting steady-state median
-    if (compile_ns_opt) |cns| {
-        const sorted_tmp = try allocator.dupe(u64, samples.items);
-        defer allocator.free(sorted_tmp);
-        std.mem.sort(u64, sorted_tmp, {}, std.sort.asc(u64));
-        const med = sorted_tmp[sorted_tmp.len / 2];
-        compile_ns_opt = if (cns > med) cns - med else 0;
+    if (comptime enable_native_jit) {
+        // Still native after every timed run: no frame of deployed code was interpreted.
+        const stats = machine.jit_bridge.stats;
+        jit_compiled = jit_compiled and stats.interpreted_frames == 0 and stats.compile_failures == 0;
+        jit_frames = .{
+            .native = stats.native_frames,
+            .interpreted = stats.interpreted_frames,
+            .unhashed = stats.unhashed_frames,
+        };
     }
 
-    try emitSuccess(io, allocator, opts, w, ref_gas_used, ref_output, budget_warmup, samples.items, compile_ns_opt, jit_compiled);
+    try emitSuccess(io, allocator, opts, w, ref_gas_used, ref_output, budget_warmup, samples.items, compile_times, jit_compiled, jit_frames);
+}
+
+/// Frames the JIT bridge saw over the whole run of the warm machine.
+const JitFrames = struct {
+    /// Ran as native code.
+    native: u64 = 0,
+    /// Deployed code the interpreter ran instead (a fallback).
+    interpreted: u64 = 0,
+    /// Init code and delegation designators, which are never compiled.
+    unhashed: u64 = 0,
+};
+
+const CompileTimes = struct {
+    /// Median over the samples: a compilation in a cache that has compiled before.
+    median_ns: u64,
+    /// The first sample: the cache's scratch memory is not mapped yet.
+    cold_ns: u64,
+};
+
+/// Wall time of compiling the transaction target's bytecode to mapped native
+/// code through a `JitCache`, the way `Evm` compiles. Each sample presents the
+/// code under a new key, so each one compiles.
+fn measureCompile(io: std.Io, allocator: std.mem.Allocator, comptime Bridge: type, code: []const u8) !?CompileTimes {
+    const compile_samples = 9;
+    var cache = try Bridge.jit.JitCache.init(allocator, .{
+        .capacity = compile_samples,
+        .hot_threshold = 1,
+        .options = Bridge.options,
+    });
+    defer cache.deinit();
+    var times: [compile_samples]u64 = undefined;
+    for (&times, 0..) |*time, index| {
+        var key: [32]u8 = @splat(0);
+        key[0] = @intCast(index + 1);
+        const start = std.Io.Clock.awake.now(io);
+        const program = try cache.lookup(&key, code);
+        time.* = @intCast(@max(0, start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
+        if (program == null) return null;
+    }
+    const cold = times[0];
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
+    return .{ .median_ns = times[compile_samples / 2], .cold_ns = cold };
 }
 
 fn emitFailure(io: std.Io, opts: CliOptions, w: JsonWorkload, gas_left: u64, gas_limit: u64, output: []const u8, reason: []const u8) !void {
@@ -444,8 +496,9 @@ fn emitSuccess(
     output: []const u8,
     warmup_runs: usize,
     samples: []const u64,
-    compile_ns: ?u64,
+    compile_times: ?CompileTimes,
     jit_compiled: bool,
+    jit_frames: JitFrames,
 ) !void {
     const sorted = try allocator.dupe(u64, samples);
     defer allocator.free(sorted);
@@ -485,11 +538,15 @@ fn emitSuccess(
         "{{\"engine\":\"{s}\",\"workload\":\"{s}\",\"mode\":\"{s}\",\"status\":\"ok\",\"hardfork\":\"{s}\",\"success\":true,\"gas_used\":{d},\"output_hex\":\"{s}\",\"jit_compiled\":{},\"compile_ns\":",
         .{ opts.engine, w.name, opts.mode, w.hardfork, gas_used, out_hex, jit_compiled },
     );
-    if (compile_ns) |cns| {
-        try out.print("{d}", .{cns});
+    if (compile_times) |times| {
+        try out.print("{d},\"compile_cold_ns\":{d}", .{ times.median_ns, times.cold_ns });
     } else {
-        try out.writeAll("null");
+        try out.writeAll("null,\"compile_cold_ns\":null");
     }
+    try out.print(
+        ",\"jit_native_frames\":{d},\"jit_interpreted_frames\":{d},\"jit_unhashed_frames\":{d}",
+        .{ jit_frames.native, jit_frames.interpreted, jit_frames.unhashed },
+    );
     try out.print(
         ",\"warmup_runs\":{d},\"sample_count\":{d},\"median_ns\":{d:.2},\"mean_ns\":{d:.2},\"min_ns\":{d:.2},\"max_ns\":{d:.2},\"p25_ns\":{d:.2},\"p75_ns\":{d:.2},\"iqr_ns\":{d:.2},\"p95_ns\":{d:.2},\"mgas_per_sec\":{d:.2},\"samples_ns\":[",
         .{ warmup_runs, n, median_ns, mean_ns, min_ns, max_ns, p25_ns, p75_ns, iqr_ns, p95_ns, mgas_per_sec },

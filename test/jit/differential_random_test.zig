@@ -8,8 +8,8 @@
 //! their operands, and deliberately omits them now and then.
 
 const std = @import("std");
-const jit = @import("jit");
-const support = @import("support.zig");
+const jit = @import("jit_evm.zig").jit;
+const support = @import("support.zig").Support(jit);
 const engines = @import("engines.zig");
 
 const testing = std.testing;
@@ -163,10 +163,11 @@ const Generator = struct {
         switch (kind) {
             // Static: the PUSH directly precedes the jump.
             1, 2, 3 => try self.pushSegment(target),
-            // Dynamic: the destination passes through another opcode.
+            // Dynamic: the destination passes through memory, so the compiler
+            // cannot fold it (it folds constants through DUP, POP and ADD).
             4, 5, 6 => {
                 try self.pushSegment(target);
-                try self.code.appendSlice(self.allocator, &.{ 0x80, 0x50 });
+                try self.code.appendSlice(self.allocator, &through_memory);
             },
             // Dynamic, one past a JUMPDEST: valid only if that is one too.
             7 => {
@@ -177,7 +178,7 @@ const Generator = struct {
             8 => try self.push(if (random.boolean()) 0xFFFF else random.int(u256) | (1 << 200)),
             else => {
                 try self.push(@as(u256, 1) << random.intRangeAtMost(u8, 16, 255));
-                try self.code.appendSlice(self.allocator, &.{ 0x80, 0x50 });
+                try self.code.appendSlice(self.allocator, &through_memory);
             },
         }
         try self.byte(if (conditional) 0x57 else 0x56);
@@ -232,6 +233,9 @@ const Generator = struct {
         return self.code.items;
     }
 };
+
+/// `PUSH1 0 MSTORE PUSH1 0 MLOAD`: the top of the stack, read back from memory.
+const through_memory = [_]u8{ 0x60, 0x00, 0x52, 0x60, 0x00, 0x51 };
 
 const Coverage = struct {
     success: usize = 0,

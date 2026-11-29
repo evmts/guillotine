@@ -3,8 +3,8 @@
 //! `engines.forks`. See `engines.zig` for how each implementation is driven.
 
 const std = @import("std");
-const jit = @import("jit");
-const support = @import("support.zig");
+const jit = @import("jit_evm.zig").jit;
+const support = @import("support.zig").Support(jit);
 const engines = @import("engines.zig");
 
 const testing = std.testing;

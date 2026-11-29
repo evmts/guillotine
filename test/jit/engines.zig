@@ -12,8 +12,8 @@
 const std = @import("std");
 const evm = @import("evm");
 const primitives = @import("voltaire");
-const jit = @import("jit");
-const support = @import("support.zig");
+const jit = @import("jit_evm.zig").jit;
+const support = @import("support.zig").Support(jit);
 
 const testing = std.testing;
 

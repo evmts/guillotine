@@ -145,6 +145,18 @@ pub const EvmConfig = struct {
     /// When `void` (default), zero bytes and zero instructions are added to `Evm`.
     InspectorType: type = void,
 
+    /// Run hot contracts as native code (Tier 2, `src/jit`). Applies on AArch64
+    /// hosts with the default word and stack sizes and no tracer or inspector;
+    /// every other configuration interprets. When false, `Evm` carries no JIT
+    /// state and no JIT code.
+    enable_jit: bool = false,
+
+    /// Calls of one code hash before it is compiled. 0 compiles on first use.
+    jit_hot_threshold: u32 = 2,
+
+    /// Compiled programs kept per `Evm`; the least recently used is evicted.
+    jit_cache_capacity: usize = 64,
+
     /// Get the effective SIMD vector length for the current target
     /// Automatically detects optimal vector length for CPU if not explicitly set
     pub fn getVectorLength(self: EvmConfig) comptime_int {

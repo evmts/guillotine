@@ -186,6 +186,18 @@ fn step(m: *Machine, word: u32) Error!void {
         const product = @as(u128, m.reg(r5(word, 5))) * m.reg(r5(word, 16));
         return m.setReg(r5(word, 0), @truncate(product >> 64));
     }
+    if (word & 0xFFE08000 == 0x9B008000) {
+        return m.setReg(r5(word, 0), m.reg(r5(word, 10)) -% m.reg(r5(word, 5)) *% m.reg(r5(word, 16)));
+    }
+    if (word & 0xFFE0F800 == 0x9AC00800) return divide(m, word);
+    if (word & 0xFFFFFC00 == 0xDAC00C00) return m.setReg(r5(word, 0), @byteSwap(m.reg(r5(word, 5))));
+    if (word & 0xFFFFFC00 == 0xDAC01000) return m.setReg(r5(word, 0), @clz(m.reg(r5(word, 5))));
+    if (word & 0xFFE00C10 == 0xFA400000) return conditionalCompare(m, word);
+    if (word & 0x1F800000 == 0x13000000) return bitfield(m, word);
+    if (word & 0xFFE00000 == 0x93C00000) return extract(m, word);
+    if (word & 0xFFE0FC00 == 0x38206800) {
+        return store(u8, m.regSp(r5(word, 5)) +% m.reg(r5(word, 16)), @truncate(m.reg(r5(word, 0))));
+    }
     if (word & 0xFFE00800 == 0x9A800000) return conditionalSelect(m, word);
     if (word & 0x3A000000 == 0x28000000) return pair(m, word);
     if (word & 0x3B000000 == 0x39000000 or word & 0xFFE0FC00 == 0xB8A07800) return loadStore(m, word);
@@ -194,7 +206,9 @@ fn step(m: *Machine, word: u32) Error!void {
 
 /// Handles control flow. Returns false when `word` is not a branch.
 fn branch(m: *Machine, word: u32) Error!bool {
-    if (word & 0xFC000000 == 0x14000000) {
+    // B and BL; BL also sets the link register.
+    if (word & 0x7C000000 == 0x14000000) {
+        if (word >> 31 == 1) m.x[30] = m.pc + 4;
         m.pc = offsetPc(m.pc, signExtend(field(word, 0, 26), 26) * 4);
         return true;
     }
@@ -280,6 +294,57 @@ fn logical(m: *Machine, word: u32) Error!void {
     };
     if (opc == 3) m.flags = .{ .n = result >> 63 == 1, .z = result == 0 };
     m.setReg(r5(word, 0), result);
+}
+
+/// UDIV and SDIV on X registers. Division by zero gives 0 and
+/// INT64_MIN / -1 gives INT64_MIN, as on the CPU.
+fn divide(m: *Machine, word: u32) Error!void {
+    const n = m.reg(r5(word, 5));
+    const d = m.reg(r5(word, 16));
+    if (d == 0) return m.setReg(r5(word, 0), 0);
+    if (field(word, 10, 1) == 0) return m.setReg(r5(word, 0), n / d);
+    const sn: i64 = @bitCast(n);
+    const sd: i64 = @bitCast(d);
+    if (sn == std.math.minInt(i64) and sd == -1) return m.setReg(r5(word, 0), n);
+    m.setReg(r5(word, 0), @bitCast(@divTrunc(sn, sd)));
+}
+
+/// CCMP (register): compares when the condition holds, else loads NZCV.
+fn conditionalCompare(m: *Machine, word: u32) Error!void {
+    if (m.holds(@intCast(field(word, 12, 4)))) {
+        _ = m.addWithCarry(m.reg(r5(word, 5)), ~m.reg(r5(word, 16)), true, true);
+        return;
+    }
+    const nzcv = field(word, 0, 4);
+    m.flags = .{ .n = nzcv & 8 != 0, .z = nzcv & 4 != 0, .c = nzcv & 2 != 0, .v = nzcv & 1 != 0 };
+}
+
+/// The LSL, LSR (UBFM) and ASR (SBFM) immediate aliases on X registers.
+fn bitfield(m: *Machine, word: u32) Error!void {
+    if (word >> 31 == 0 or field(word, 22, 1) == 0) return error.UnsupportedInstruction;
+    const immr: u6 = @intCast(field(word, 16, 6));
+    const imms: u6 = @intCast(field(word, 10, 6));
+    const value = m.reg(r5(word, 5));
+    const rd = r5(word, 0);
+    switch (field(word, 29, 2)) {
+        2 => {
+            if (imms == 63) return m.setReg(rd, value >> immr);
+            if (imms +% 1 != immr) return error.UnsupportedInstruction;
+            return m.setReg(rd, value << (63 - imms));
+        },
+        0 => {
+            if (imms != 63) return error.UnsupportedInstruction;
+            return m.setReg(rd, @bitCast(@as(i64, @bitCast(value)) >> immr));
+        },
+        else => return error.UnsupportedInstruction,
+    }
+}
+
+/// EXTR Xd, Xn, Xm, #lsb.
+fn extract(m: *Machine, word: u32) Error!void {
+    const lsb: u7 = @intCast(field(word, 10, 6));
+    const wide = (@as(u128, m.reg(r5(word, 5))) << 64) | m.reg(r5(word, 16));
+    m.setReg(r5(word, 0), @truncate(wide >> lsb));
 }
 
 /// CSEL and CSINC.
@@ -399,6 +464,41 @@ test "simulator: carry chain, multiply and logical" {
     try testing.expectEqual(@as(u64, 0x1FF), try runWords(&.{ 0xD2801FE1, 0xCA010002, 0xAA010040, 0xD65F03C0 }, 0x1F0));
 }
 
+test "simulator: divide, multiply-subtract, byte reverse, count zeros and shifts" {
+    // movz x1, #7 ; udiv x2, x0, x1 ; msub x0, x2, x1, x0 ; ret   (x0 % 7)
+    const rem = [_]u32{ 0xD28000E1, 0x9AC10802, 0x9B018040, 0xD65F03C0 };
+    try testing.expectEqual(@as(u64, 1000 % 7), try runWords(&rem, 1000));
+    // udiv x0, x0, xzr ; ret
+    try testing.expectEqual(@as(u64, 0), try runWords(&.{ 0x9ADF0800, 0xD65F03C0 }, 99));
+    // movn x1, #0 ; sdiv x0, x0, x1 ; ret   (x0 / -1)
+    const neg = [_]u32{ 0x92800001, 0x9AC10C00, 0xD65F03C0 };
+    try testing.expectEqual(@as(u64, @bitCast(@as(i64, -5))), try runWords(&neg, 5));
+    try testing.expectEqual(@as(u64, 1) << 63, try runWords(&neg, 1 << 63));
+    // rev x0, x0 ; ret
+    try testing.expectEqual(@as(u64, 0xEFCDAB8967452301), try runWords(&.{ 0xDAC00C00, 0xD65F03C0 }, 0x0123456789ABCDEF));
+    // clz x0, x0 ; ret
+    try testing.expectEqual(@as(u64, 64), try runWords(&.{ 0xDAC01000, 0xD65F03C0 }, 0));
+    try testing.expectEqual(@as(u64, 47), try runWords(&.{ 0xDAC01000, 0xD65F03C0 }, 0x1FFFF));
+    // lsl x0, x0, #60 ; ret  and  lsr x0, x0, #60 ; ret  and  asr x0, x0, #63 ; ret
+    try testing.expectEqual(@as(u64, 0xF) << 60, try runWords(&.{ 0xD3440C00, 0xD65F03C0 }, 0xFF));
+    try testing.expectEqual(@as(u64, 0xA), try runWords(&.{ 0xD37CFC00, 0xD65F03C0 }, 0xA << 60));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), try runWords(&.{ 0x937FFC00, 0xD65F03C0 }, 1 << 63));
+    // movz x1, #0xAB ; extr x0, x1, x0, #8 ; ret   (x1:x0 >> 8)
+    try testing.expectEqual(@as(u64, 0xAB00_0000_0000_0012), try runWords(&.{ 0xD2801561, 0x93C02020, 0xD65F03C0 }, 0x1234));
+    // movz x1, #5 ; cmp x0, x1 ; ccmp x0, x1, #0, ne ; cset x0, eq ; ret   (ccmp skipped when equal: Z from nzcv 0)
+    const cc = [_]u32{ 0xD28000A1, 0xEB01001F, 0xFA411000, 0x9A9F17E0, 0xD65F03C0 };
+    try testing.expectEqual(@as(u64, 0), try runWords(&cc, 5));
+    try testing.expectEqual(@as(u64, 0), try runWords(&cc, 6));
+    // movz x1, #5 ; cmp x0, x0 ; ccmp x0, x1, #0, eq ; cset x0, eq ; ret
+    const chain = [_]u32{ 0xD28000A1, 0xEB00001F, 0xFA410000, 0x9A9F17E0, 0xD65F03C0 };
+    try testing.expectEqual(@as(u64, 1), try runWords(&chain, 5));
+    try testing.expectEqual(@as(u64, 0), try runWords(&chain, 6));
+    // movz x1, #0x1FF ; movz x2, #3 ; strb w1, [x0, x2] ; ret
+    var bytes = @as([8]u8, @splat(0));
+    _ = try runWords(&.{ 0xD2803FE1, 0xD2800062, 0x38226801, 0xD65F03C0 }, @intFromPtr(&bytes));
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0xFF, 0, 0, 0, 0 }, &bytes);
+}
+
 test "simulator: branches and compare-and-branch" {
     // cbz x0, +12 ; movz x0, #1 ; ret ; movz x0, #2 ; ret
     const code = [_]u32{ 0xB4000060, 0xD2800020, 0xD65F03C0, 0xD2800040, 0xD65F03C0 };
@@ -410,6 +510,9 @@ test "simulator: branches and compare-and-branch" {
     try testing.expectEqual(@as(u64, 2), try runWords(&narrow, 1));
     // b +8 ; (skipped) ; ret
     try testing.expectEqual(@as(u64, 4), try runWords(&.{ 0x14000002, 0xD2800020, 0xD65F03C0 }, 4));
+    // mov x9, x30 ; bl +12 ; mov x30, x9 ; ret ; add x0, x0, #1 ; ret   (a local call and return)
+    const local = [_]u32{ 0xAA1E03E9, 0x94000003, 0xAA0903FE, 0xD65F03C0, 0x91000400, 0xD65F03C0 };
+    try testing.expectEqual(@as(u64, 8), try runWords(&local, 7));
 }
 
 test "simulator: pairs, vectors and memory through host addresses" {

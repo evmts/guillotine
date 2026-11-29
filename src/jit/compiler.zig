@@ -176,7 +176,9 @@ fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) Assembl
     if (code.len == 0 or code.len > max_code_size) return null;
     if (!try analysis.analyze(cg.allocator, code, cg.kinds, an)) return null;
     const native_len = cg.generate() catch |err| switch (err) {
-        error.BranchOutOfRange => return null,
+        // Code whose native form outgrows a branch range, or a block that
+        // needs more registers than exist, is left to the interpreter.
+        error.BranchOutOfRange, error.OutOfRegisters => return null,
         error.ImmediateOutOfRange => return error.ImmediateOutOfRange,
         error.UnsupportedOpcode => return error.UnsupportedOpcode,
         error.UnboundLabel => return error.UnboundLabel,
@@ -187,13 +189,15 @@ fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) Assembl
 
 /// Compiles `code` to AArch64 machine code on any host. Returns null when
 /// the code is empty or larger than `max_code_size`, live code uses an
-/// unsupported opcode, or native code exceeds branch ranges.
+/// unsupported opcode, native code exceeds branch ranges, or a block runs
+/// out of registers.
 pub fn assemble(allocator: std.mem.Allocator, code: []const u8, options: Options) AssembleError!?Assembly {
     const kinds = analysis.kindTable(options);
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
     var cg = codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
+    cg.count_budget = options.instruction_budget;
     const built = (try build(code, &an, &cg)) orelse return null;
     return .{
         .words = try cg.e.words.toOwnedSlice(allocator),
@@ -212,6 +216,7 @@ pub fn compile(allocator: std.mem.Allocator, code: []const u8, options: Options)
     defer an.deinit(allocator);
     var cg = codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
+    cg.count_budget = options.instruction_budget;
     const built = (try build(code, &an, &cg)) orelse return null;
 
     var mem = try jit_mem.ExecMemory.create(cg.e.bytes());

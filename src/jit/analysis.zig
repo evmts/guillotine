@@ -9,6 +9,7 @@
 const std = @import("std");
 const root = @import("root.zig");
 const options_mod = @import("options.zig");
+const host_trampolines = @import("host_trampolines.zig");
 
 const Options = options_mod.Options;
 
@@ -52,6 +53,16 @@ pub const Kind = enum(u8) {
     swap,
     ret,
     revert,
+    /// A 160-bit frame constant read from the context: ADDRESS, CALLER.
+    env_address,
+    /// A 256-bit frame constant read from the context: CALLVALUE.
+    env_word,
+    /// CODESIZE: the length of the code being compiled.
+    codesize,
+    /// A stateful opcode that calls its host trampoline and continues.
+    host,
+    /// A stateful opcode whose success ends the frame (SELFDESTRUCT).
+    host_exit,
     /// An undefined opcode, or one the options disable: an exceptional halt.
     invalid,
     /// An opcode this compiler cannot lower; live use makes code ineligible.
@@ -59,7 +70,7 @@ pub const Kind = enum(u8) {
 
     pub fn terminates(self: Kind) bool {
         return switch (self) {
-            .stop, .jump, .ret, .revert, .invalid => true,
+            .stop, .jump, .ret, .revert, .invalid, .host_exit => true,
             else => false,
         };
     }
@@ -67,7 +78,7 @@ pub const Kind = enum(u8) {
     /// Ends a gas segment: the gas register must be exact at this opcode.
     pub fn endsSegment(self: Kind) bool {
         return switch (self) {
-            .gas, .exp, .keccak, .mload, .mstore, .mstore8, .mcopy, .ret, .revert => true,
+            .gas, .exp, .keccak, .mload, .mstore, .mstore8, .mcopy, .ret, .revert, .host, .host_exit => true,
             else => false,
         };
     }
@@ -93,8 +104,35 @@ fn helperShape(kind: Kind, pops: u8, pushes: u8, gas: u8, comptime name: []const
     return .{ .kind = kind, .pops = pops, .pushes = pushes, .gas = gas, .helper = helperOffset(name) };
 }
 
+/// The shape of a stateful opcode. Its gas is 0: the trampoline charges the
+/// static cost with the dynamic one, at the exact gas the opcode starts with.
+fn hostShape(comptime entry: host_trampolines.HostOp) Shape {
+    return .{
+        .kind = if (entry.exits) .host_exit else .host,
+        .pops = entry.pops,
+        .pushes = entry.pushes,
+        .gas = 0,
+        .helper = @offsetOf(root.RuntimeHelpers, "host") + entry.offset(),
+    };
+}
+
+/// A frame constant that stateful code reads from `JitContext.<field>`.
+fn envShape(kind: Kind, comptime field: []const u8) Shape {
+    return .{ .kind = kind, .pops = 0, .pushes = 1, .gas = 2, .helper = @offsetOf(root.JitContext, field) };
+}
+
 /// The shape of `op` with every fork-gated opcode enabled.
 fn shapeOf(comptime op: u8) Shape {
+    // Frame constants are inline; their trampolines stay available to hosts
+    // that drive the helpers table directly.
+    switch (op) {
+        0x30 => return envShape(.env_address, "address"),
+        0x33 => return envShape(.env_address, "caller"),
+        0x34 => return envShape(.env_word, "callvalue"),
+        0x38 => return .{ .kind = .codesize, .pops = 0, .pushes = 1, .gas = 2 },
+        else => {},
+    }
+    if (host_trampolines.find(op)) |entry| return hostShape(entry);
     return switch (op) {
         0x00 => .{ .kind = .stop, .pops = 0, .pushes = 0, .gas = 0 },
         0x01 => .{ .kind = .add, .pops = 2, .pushes = 1, .gas = 3 },
@@ -172,6 +210,15 @@ pub fn kindTable(options: Options) KindTable {
         if (gate.enabled) continue;
         for (table[gate.first .. @as(usize, gate.last) + 1]) |*kind| kind.* = .invalid;
     }
+    for (&table) |*kind| switch (kind.*) {
+        .unsupported => if (options.stateful) {
+            kind.* = .invalid;
+        },
+        .host, .host_exit, .env_address, .env_word, .codesize => if (!options.stateful) {
+            kind.* = .unsupported;
+        },
+        else => {},
+    };
     if (!options.keccak256) table[0x20] = .unsupported;
     return table;
 }
@@ -205,13 +252,20 @@ pub const Instr = extern struct {
 
     /// The PUSH immediate, zero-padded on the right when the code ends early.
     pub fn immediate(self: Instr, code: []const u8) u256 {
-        var value: u256 = 0;
-        const first = @as(usize, self.pc) + 1;
-        for (first..first + pushLen(self.op)) |at| {
-            const byte: u8 = if (at < code.len) code[at] else 0;
-            value = (value << 8) | byte;
+        const len: usize = pushLen(self.op);
+        const first = @min(@as(usize, self.pc) + 1, code.len);
+        const present = @min(len, code.len - first);
+        if (len <= 8 and present == len) {
+            // The common case: a short immediate that is all there.
+            var value: u64 = 0;
+            for (code[first..][0..len]) |byte| value = (value << 8) | byte;
+            return value;
         }
-        return value;
+        // Right-align the immediate in a 32-byte big-endian word; bytes past
+        // the end of the code stay zero.
+        var word: [32]u8 = @splat(0);
+        @memcpy(word[32 - len ..][0..present], code[first..][0..present]);
+        return std.mem.readInt(u256, &word, .big);
     }
 };
 
