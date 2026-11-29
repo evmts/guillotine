@@ -7,7 +7,6 @@
 
 const std = @import("std");
 const primitives = @import("voltaire");
-const precompiles = @import("precompiles");
 const Account = @import("storage/database_interface_account.zig").Account;
 const eips_mod = @import("eips_and_hardforks/eips.zig");
 const AuthorizationProcessorFor = @import("eips_and_hardforks/authorization_processor.zig").AuthorizationProcessorFor;
@@ -121,16 +120,8 @@ pub fn computeGasSchedule(eips: eips_mod.Eips, tx: Transaction) struct { intrins
 }
 
 fn prewarmTransaction(comptime EvmType: type, vm: *EvmType, eips: eips_mod.Eips, tx: Transaction) !void {
-    const hardfork = eips.hardfork;
+    try vm.warmPrecompiles();
     try eips.pre_warm_transaction_addresses(&vm.access_list, tx.from, tx.to, vm.block_info.coinbase);
-    const last_precompile = precompiles.lastContiguousPrecompile(hardfork);
-    var addr_id: u16 = 0x01;
-    while (addr_id <= last_precompile) : (addr_id += 1) {
-        try vm.access_list.pre_warm_addresses(&[_]Address{Address.fromU256(addr_id)});
-    }
-    if (hardfork.isAtLeast(.OSAKA)) {
-        try vm.access_list.pre_warm_addresses(&[_]Address{precompiles.P256VERIFY_ADDRESS});
-    }
     for (tx.access_list) |entry| {
         try vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
         for (entry.storage_keys) |slot| _ = try vm.access_list.access_storage_slot(entry.address, slot);
@@ -173,9 +164,11 @@ pub fn executeTx(
         return error.InitcodeTooLarge;
     }
 
-    const effective_price = try computeEffectiveGasPrice(tx, vm.block_info.base_fee);
+    const base_fee = if (eips.eip_1559_is_enabled()) vm.block_info.base_fee else 0;
+    if (tx.max_fee_per_gas == null and tx.gas_price < base_fee) return error.MaxFeeBelowBaseFee;
+    const effective_price = try computeEffectiveGasPrice(tx, base_fee);
     const schedule = computeGasSchedule(eips, tx);
-    if (tx.gas_limit < schedule.intrinsic) return error.GasBelowIntrinsic;
+    if (tx.gas_limit < @max(schedule.intrinsic, schedule.floor)) return error.GasBelowIntrinsic;
 
     vm.resetForTx();
     const db = vm.database;
@@ -209,17 +202,27 @@ pub fn executeTx(
         return error.InsufficientBalance;
     if (!tx.disable_balance_check and sender.balance < max_upfront) return error.InsufficientBalance;
 
+    const depth = db.snapshot_depth();
+    _ = db.create_snapshot() catch return error.HostFailure;
+    errdefer db.revert_to_depth(depth);
     if (!tx.disable_balance_check) sender.balance -= actual_upfront;
     sender.nonce = next_nonce;
     db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
 
     configureVmContext(EvmType, vm, tx, effective_price);
-    prewarmTransaction(EvmType, vm, eips, tx) catch return error.HostFailure;
-    const auth_refund = try processAuthorizations(EvmType, allocator, vm, eips, tx);
-    if (tx.to) |to| vm.warmDelegatedTarget(to) catch return error.HostFailure;
-
     const exec_gas = tx.gas_limit - schedule.intrinsic;
-    var call_res = runInnerMessage(EvmType, vm, tx, exec_gas);
+    var auth_refund: u64 = 0;
+    var call_res = message: {
+        if (tx.to) |to| {
+            if (tx.input.len == 0 and tx.access_list.len == 0 and tx.authorizations.len == 0) {
+                if (vm.plainTransfer(tx.from, to, tx.value, exec_gas) catch return error.HostFailure) |result| break :message result;
+            }
+        }
+        prewarmTransaction(EvmType, vm, eips, tx) catch return error.HostFailure;
+        auth_refund = try processAuthorizations(EvmType, allocator, vm, eips, tx);
+        if (tx.to) |to| vm.warmDelegatedTarget(to) catch return error.HostFailure;
+        break :message runInnerMessage(EvmType, vm, tx, exec_gas);
+    };
     errdefer if (call_res.trace) |*t| t.deinit();
     if (vm.host_failure != null) return error.HostFailure;
 
@@ -239,6 +242,7 @@ pub fn executeTx(
 
     const trace = call_res.trace;
     call_res.trace = null;
+    db.commit_to_depth(depth);
     return TxResult{
         .success = call_res.success,
         .gas_used = settled.gas_used,
@@ -322,20 +326,20 @@ fn settlePostExecution(
     const db = vm.database;
     const raw_used = tx.gas_limit -| gas_left;
     const raw_refund = auth_refund + if (success) vm.gas_refund_counter else 0;
-    const max_refund = raw_used / 5;
-    const applied_refund = @min(raw_refund, max_refund);
+    const eips = eips_mod.Eips{ .hardfork = EvmType.Frame.config.hardfork };
+    const applied_refund = eips.eip_3529_gas_refund_cap(raw_used, raw_refund);
     const gas_used = @max(raw_used - applied_refund, floor);
 
     if (!tx.disable_balance_check) {
         var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
-        sender.balance += @as(u256, tx.gas_limit - gas_used) * effective_price;
+        sender.balance = std.math.add(u256, sender.balance, @as(u256, tx.gas_limit - gas_used) * effective_price) catch return error.HostFailure;
         db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
 
-        const tip: u256 = effective_price -| @as(u256, vm.block_info.base_fee);
+        const tip: u256 = if (eips.eip_1559_is_enabled()) effective_price -| @as(u256, vm.block_info.base_fee) else effective_price;
         if (tip > 0 and gas_used > 0) {
             var cb = (db.get_account(vm.block_info.coinbase.bytes) catch return error.HostFailure) orelse
                 Account.zero();
-            cb.balance += @as(u256, gas_used) * tip;
+            cb.balance = std.math.add(u256, cb.balance, @as(u256, gas_used) * tip) catch return error.HostFailure;
             db.set_account(vm.block_info.coinbase.bytes, cb) catch return error.HostFailure;
             vm.touchAddress(vm.block_info.coinbase) catch return error.HostFailure;
         }
@@ -347,6 +351,8 @@ fn settlePostExecution(
             db.delete_account(entry.key_ptr.bytes) catch return error.HostFailure;
         }
     }
+    vm.touchForPruning(vm.block_info.coinbase) catch return error.HostFailure;
+    vm.pruneTouchedEmptyAccounts() catch return error.HostFailure;
     return .{ .gas_used = gas_used, .refund = applied_refund };
 }
 

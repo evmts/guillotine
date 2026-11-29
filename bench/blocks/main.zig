@@ -17,6 +17,7 @@ pub const std_options: std.Options = .{ .log_level = .err };
 const EvmConfig = evm.EvmConfig{
     .eips = .{ .hardfork = .OSAKA },
     .enable_fusion = true,
+    .track_state_dump = false,
     .dispatch_cache_entries = 8192,
     .dispatch_cache_bytes = 512 * 1024 * 1024,
     .loop_quota = 300_000_000,
@@ -498,28 +499,10 @@ const ReplayStats = struct {
     expected_gas_total: u64,
 };
 
-fn resetEvmTxState(vm: *EvmType) void {
-    vm.depth = 0;
-    vm.access_list.clear();
-    vm.journal.clear();
-    vm.gas_refund_counter = 0;
-    vm.logs.clearRetainingCapacity();
-    vm.created_contracts.clear();
-    vm.self_destruct.clear();
-    vm.database.clear_transient_storage();
-    vm.call_stack = @splat(.{ .caller = voltaire.ZERO_ADDRESS, .value = 0, .is_static = false });
-    vm.current_snapshot_id = 0;
-    vm.tx_sender_nonce_incremented = false;
-    vm.host_failure = null;
-    vm.frame_memory.trim();
-    vm.resetTouched();
-    vm.call_arena.resetRetainCapacity();
-}
-
 fn runSystemCall(vm: *EvmType, target: Address, input: []const u8) !void {
     const acc = (try vm.database.get_account(target.bytes)) orelse return;
     if (std.mem.allEqual(u8, &acc.code_hash, 0) or std.mem.eql(u8, &acc.code_hash, &voltaire.EMPTY_CODE_HASH)) return;
-    resetEvmTxState(vm);
+    vm.resetForTx();
     vm.origin = SYSTEM_ADDRESS;
     vm.gas_price = 0;
     vm.context.gas_limit = 30_000_000;
@@ -530,7 +513,7 @@ fn runSystemCall(vm: *EvmType, target: Address, input: []const u8) !void {
         .input = input,
         .gas = 30_000_000,
     } });
-    resetEvmTxState(vm);
+    vm.resetForTx();
 }
 
 fn executeOneTx(
@@ -542,8 +525,7 @@ fn executeOneTx(
     blk: *const Block,
     tx: *const Tx,
 ) !struct { success: bool, gas_used: u64 } {
-    const last_precompile = comptime evm.precompiles.lastContiguousPrecompile(.OSAKA);
-    resetEvmTxState(vm);
+    vm.resetForTx();
 
     const is_create = tx.to == null;
     const effective_price: u256 = if (tx.max_fee_per_gas) |max_fee| blk_p: {
@@ -578,57 +560,64 @@ fn executeOneTx(
     vm.context.max_fee_per_gas = tx.max_fee_per_gas;
     vm.context.max_priority_fee_per_gas = tx.max_priority_fee_per_gas;
 
-    try eips.pre_warm_transaction_addresses(&vm.access_list, tx.from, tx.to, blk.coinbase);
-    var precompile: u16 = 0x01;
-    while (precompile <= last_precompile) : (precompile += 1) {
-        try vm.access_list.pre_warm_addresses(&[_]Address{Address.fromU256(precompile)});
-    }
-    try vm.access_list.pre_warm_addresses(&[_]Address{evm.precompiles.P256VERIFY_ADDRESS});
-    for (tx.access_list) |entry| {
-        try vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
-        for (entry.keys) |k| _ = try vm.access_list.access_storage_slot(entry.address, k);
-    }
-
     var auth_refund: u64 = 0;
-    if (tx.authorizations.len > 0) {
-        var unmetered: i64 = std.math.maxInt(i64);
-        var proc = evm.AuthorizationProcessor{
-            .db = db,
-            .chain_id = chain_id,
-            .gas_remaining = &unmetered,
-            .eips = eips,
-        };
-        var applied = try proc.processAuthorizationListWithResults(allocator, tx.authorizations);
-        defer applied.deinit(allocator);
-        for (applied.results) |res| {
-            if (res.authority) |authority| try vm.access_list.pre_warm_addresses(&[_]Address{authority});
-        }
-        if (applied.refund > 0) auth_refund = @intCast(applied.refund);
-    }
-    if (tx.to) |to| try vm.warmDelegatedTarget(to);
-
     var success = false;
     var gas_left: u64 = 0;
-    if (tx.to) |to| {
-        const res = vm.inner_call(.{ .call = .{
-            .caller = tx.from,
-            .to = to,
-            .value = tx.value,
-            .input = tx.input,
-            .gas = execution_gas,
-        } });
-        success = res.success;
-        gas_left = res.gas_left;
-    } else {
-        vm.tx_sender_nonce_incremented = true;
-        const res = vm.inner_call(.{ .create = .{
-            .caller = tx.from,
-            .value = tx.value,
-            .init_code = tx.input,
-            .gas = execution_gas,
-        } });
-        success = res.success;
-        gas_left = res.gas_left;
+    message: {
+        if (tx.to) |to| {
+            if (tx.input.len == 0 and tx.access_list.len == 0 and tx.authorizations.len == 0) {
+                if (try vm.plainTransfer(tx.from, to, tx.value, execution_gas)) |result| {
+                    success = result.success;
+                    gas_left = result.gas_left;
+                    break :message;
+                }
+            }
+        }
+        try vm.warmPrecompiles();
+        try eips.pre_warm_transaction_addresses(&vm.access_list, tx.from, tx.to, blk.coinbase);
+        for (tx.access_list) |entry| {
+            try vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
+            for (entry.keys) |k| _ = try vm.access_list.access_storage_slot(entry.address, k);
+        }
+
+        if (tx.authorizations.len > 0) {
+            var unmetered: i64 = std.math.maxInt(i64);
+            var proc = evm.AuthorizationProcessor{
+                .db = db,
+                .chain_id = chain_id,
+                .gas_remaining = &unmetered,
+                .eips = eips,
+            };
+            var applied = try proc.processAuthorizationListWithResults(allocator, tx.authorizations);
+            defer applied.deinit(allocator);
+            for (applied.results) |res| {
+                if (res.authority) |authority| try vm.access_list.pre_warm_addresses(&[_]Address{authority});
+            }
+            if (applied.refund > 0) auth_refund = @intCast(applied.refund);
+        }
+        if (tx.to) |to| try vm.warmDelegatedTarget(to);
+
+        if (tx.to) |to| {
+            const res = vm.inner_call(.{ .call = .{
+                .caller = tx.from,
+                .to = to,
+                .value = tx.value,
+                .input = tx.input,
+                .gas = execution_gas,
+            } });
+            success = res.success;
+            gas_left = res.gas_left;
+        } else {
+            vm.tx_sender_nonce_incremented = true;
+            const res = vm.inner_call(.{ .create = .{
+                .caller = tx.from,
+                .value = tx.value,
+                .init_code = tx.input,
+                .gas = execution_gas,
+            } });
+            success = res.success;
+            gas_left = res.gas_left;
+        }
     }
     if (vm.host_failure) |err| return err;
 
@@ -656,6 +645,8 @@ fn executeOneTx(
         }
     }
 
+    try vm.touchForPruning(blk.coinbase);
+    try vm.pruneTouchedEmptyAccounts();
     return .{ .success = success, .gas_used = gas_used };
 }
 

@@ -92,7 +92,7 @@ pub fn CallResult(config: anytype) type {
             output: []const u8,
             logs: []const Log,
         ) !Self {
-            const output_copy = try allocator.dupe(u8, output);
+            const output_copy = if (output.len == 0) &.{} else try allocator.dupe(u8, output);
             errdefer allocator.free(output_copy);
             const logs_copy = try cloneLogs(allocator, logs);
             return Self{
@@ -162,19 +162,19 @@ pub fn CallResult(config: anytype) type {
         /// The caller owns the returned result and must call deinit() when done.
         /// On error nothing is left allocated: every copy made so far is freed.
         pub fn toOwnedResult(self: Self, allocator: std.mem.Allocator) !Self {
-            const output_copy = try allocator.dupe(u8, self.output);
+            const output_copy = if (self.output.len == 0) &.{} else try allocator.dupe(u8, self.output);
             errdefer allocator.free(output_copy);
 
             const logs_copy = try cloneLogs(allocator, self.logs);
             errdefer freeLogs(allocator, logs_copy);
 
-            const selfdestructs_copy = try allocator.dupe(SelfDestructRecord, self.selfdestructs);
+            const selfdestructs_copy = if (self.selfdestructs.len == 0) &.{} else try allocator.dupe(SelfDestructRecord, self.selfdestructs);
             errdefer allocator.free(selfdestructs_copy);
 
-            const accessed_addresses_copy = try allocator.dupe(Address, self.accessed_addresses);
+            const accessed_addresses_copy = if (self.accessed_addresses.len == 0) &.{} else try allocator.dupe(Address, self.accessed_addresses);
             errdefer allocator.free(accessed_addresses_copy);
 
-            const accessed_storage_copy = try allocator.dupe(StorageAccess, self.accessed_storage);
+            const accessed_storage_copy = if (self.accessed_storage.len == 0) &.{} else try allocator.dupe(StorageAccess, self.accessed_storage);
             errdefer allocator.free(accessed_storage_copy);
 
             const error_info_copy: ?[]const u8 = if (self.error_info) |info| try allocator.dupe(u8, info) else null;

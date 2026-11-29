@@ -126,12 +126,15 @@ pub fn Evm(config: EvmConfig) type {
         /// inclusive (execution-specs STACK_DEPTH_LIMIT), hence the extra slot.
         call_stack: [config.max_call_depth + 1]CallStackEntry,
         /// Current return data from last call (null if no return data available).
-        /// A view of the first bytes of `return_buffer`.
+        /// A view of the inline storage or the retained heap buffer.
         return_data: ?[]const u8, // 24 bytes (optional adds 8 bytes for tag)
         /// Storage behind `return_data`, owned by `allocator`. Its capacity is kept
         /// across calls and transactions (up to `max_retained_return_data`), so a
         /// call that returns data does not allocate once the buffer is large enough.
         return_buffer: []u8 = &.{},
+        suppress_dump: bool = false,
+        inline_return: [64]u8 = undefined,
+        simulation_return: ?*[64]u8 = null,
         /// Allocator for dynamic memory
         allocator: std.mem.Allocator, // 16 bytes (vtable ptr + context ptr)
 
@@ -572,6 +575,7 @@ pub fn Evm(config: EvmConfig) type {
             self.logs.clearRetainingCapacity();
             self.created_contracts.clear();
             self.self_destruct.clear();
+            self.consensus_touched.clearRetainingCapacity();
             self.database.clear_transient_storage();
             self.current_snapshot_id = 0;
             self.tx_sender_nonce_incremented = false;
@@ -581,7 +585,7 @@ pub fn Evm(config: EvmConfig) type {
             }
             self.frame_memory.trim();
             self.frame_stacks.trim();
-            self.resetTouched();
+            if (comptime state_dump_enabled) self.resetTouched();
             self.call_arena.resetRetainCapacity();
         }
 
@@ -597,6 +601,16 @@ pub fn Evm(config: EvmConfig) type {
         /// simulation started inside an open ephemeral view leaves that view's
         /// writes in place.
         pub fn simulate(self: *Self, params: CallParams) CallResult {
+            // The caller can supply its previous return data as calldata. Keep its
+            // bytes intact even while a nested frame publishes a different result.
+            var scratch: [64]u8 = undefined;
+            const previous_buffer = self.simulation_return;
+            self.simulation_return = &scratch;
+            defer self.simulation_return = previous_buffer;
+            const previous = self.suppress_dump;
+            if (config.InspectorType == void and self.runtime_precompile_overrides.len == 0 and config.precompile_overrides.len == 0)
+                self.suppress_dump = true;
+            defer self.suppress_dump = previous;
             var isolation = SimulationIsolation.begin(self) catch |err| {
                 @branchHint(.cold);
                 return self.hostFailureResult(err);
@@ -638,7 +652,7 @@ pub fn Evm(config: EvmConfig) type {
             fn begin(evm: *Self) !SimulationIsolation {
                 var counts: std.AutoHashMapUnmanaged(primitives.Address, usize) = .empty;
                 errdefer counts.deinit(evm.allocator);
-                if (comptime state_dump_enabled) {
+                if (state_dump_enabled and !evm.suppress_dump) {
                     try counts.ensureTotalCapacity(evm.allocator, evm.touched_storage.count());
                     var it = evm.touched_storage.iterator();
                     while (it.next()) |entry| counts.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.count());
@@ -658,7 +672,9 @@ pub fn Evm(config: EvmConfig) type {
                 evm.allocator.free(evm.return_buffer);
                 evm.return_buffer = self.return_buffer;
                 evm.return_data = self.return_data;
-                if (comptime state_dump_enabled) self.restoreTouched(evm);
+                if (comptime state_dump_enabled) {
+                    if (evm.suppress_dump) evm.access_list.clearRecorded() else self.restoreTouched(evm);
+                }
                 self.touched_slot_counts.deinit(evm.allocator);
             }
 
@@ -1136,15 +1152,13 @@ pub fn Evm(config: EvmConfig) type {
         fn keptWarmPrecompiles(self: *const Self) usize {
             const keys = self.access_list.addresses.keys();
             if (warm_precompiles.len == 0 or keys.len < warm_precompiles.len) return 0;
-            for (warm_precompiles, keys[0..warm_precompiles.len]) |expected, key| {
-                if (!expected.equals(key)) return 0;
-            }
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(warm_precompiles), std.mem.sliceAsBytes(keys[0..warm_precompiles.len]))) return 0;
             return warm_precompiles.len;
         }
 
         /// Warm `warm_precompiles`. A transaction that finds them kept from the one
         /// before (`AccessList.clearKeepingAddresses`) inserts nothing.
-        fn warmPrecompiles(self: *Self) !void {
+        pub fn warmPrecompiles(self: *Self) !void {
             if (self.keptWarmPrecompiles() == warm_precompiles.len) return;
             try self.access_list.pre_warm_addresses(warm_precompiles);
         }
@@ -1210,8 +1224,7 @@ pub fn Evm(config: EvmConfig) type {
             // 2,400 per access list address, 1,900 per storage key (EIP-2930) and
             // 25,000 per authorization tuple (EIP-7702). The sums saturate: a
             // saturated cost is above every gas limit.
-            const list_gas_cost = config.eips.access_list_gas_cost(access_list.len, access_list_keys) +|
-                config.eips.authorization_list_gas_cost(authorization_list.len);
+            const list_gas_cost: u64 = if (access_list.len == 0 and authorization_list.len == 0) 0 else config.eips.access_list_gas_cost(access_list.len, access_list_keys) +| config.eips.authorization_list_gas_cost(authorization_list.len);
             const initial_gas_cost = intrinsic_gas_cost +| calldata_gas_cost +| list_gas_cost;
 
             if (gas_limit < initial_gas_cost) {
@@ -1277,11 +1290,11 @@ pub fn Evm(config: EvmConfig) type {
             // EIP-4844: `blob_gas * max_fee_per_blob_gas` is what the sender must be
             // able to afford. A product that overflows 256 bits is unpayable, so the
             // transaction is invalid.
-            const max_blob_gas_cost = config.eips.max_blob_gas_cost(
+            const max_blob_gas_cost: u256 = if (blob_count == 0) 0 else config.eips.max_blob_gas_cost(
                 self.context.max_fee_per_blob_gas,
                 blob_count,
             ) orelse return .{ .early_exit = self.rejectTransaction("blob gas times max fee per blob gas overflows (EIP-4844)") };
-            const blob_gas_cost: u256 = config.eips.blob_gas_cost(
+            const blob_gas_cost: u256 = if (blob_count == 0) 0 else config.eips.blob_gas_cost(
                 self.block_info.blob_base_fee,
                 blob_count,
             ) orelse return .{ .early_exit = self.rejectTransaction("blob gas times blob base fee overflows (EIP-4844)") };
@@ -1605,7 +1618,20 @@ pub fn Evm(config: EvmConfig) type {
             var modified_params = params;
             modified_params.setGas(preflight.execution_gas_limit);
 
-            var arena_result = self.inner_call(modified_params);
+            var arena_result = message: {
+                if (modified_params == .call and self.context.authorization_list.len == 0 and self.context.access_list.len == 0) {
+                    const p = modified_params.call;
+                    if (p.input.len == 0) {
+                        if (self.plainTransfer(p.caller, p.to, p.value, p.gas) catch |err| {
+                            return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                        }) |result| {
+                            self.clear_return_data();
+                            break :message result;
+                        }
+                    }
+                }
+                break :message self.inner_call(modified_params);
+            };
             var trace = arena_result.trace;
             arena_result.trace = null;
             defer if (trace) |*unclaimed| unclaimed.deinit();
@@ -1680,6 +1706,14 @@ pub fn Evm(config: EvmConfig) type {
             }
             if (!params.isCreate() and self.depth > config.max_call_depth) return CallResult.failed(execution_gas);
 
+            const readonly = self.canSkipStaticSnapshot() and switch (params) {
+                .staticcall => true,
+                .call => |p| p.value == 0 and self.is_static_context(),
+                .callcode => |p| p.value == 0 and self.is_static_context(),
+                .delegatecall => self.is_static_context(),
+                else => false,
+            };
+            if (readonly) return self.innerReadonly(params);
             const refund_before = self.gas_refund_counter;
             const logs_before = self.logs.items.len;
             const access_mark = self.access_list.checkpoint();
@@ -1832,6 +1866,14 @@ pub fn Evm(config: EvmConfig) type {
         /// EIP-2935 block hashes) are ordinary accounts: their deployed bytecode runs
         /// from state like any other contract's.
         fn performCallPreflight(self: *Self, to: primitives.Address, input: []const u8, gas: u64, is_static: bool, snapshot_id: Journal.SnapshotIdType) !PreflightResult {
+            if (comptime Db == @import("storage/database.zig").Database) {
+                if (self.database.cachedCode(to.bytes)) |hit| {
+                    if (self.executePrecompileAt(to, false, input, gas, is_static, snapshot_id)) |result| {
+                        return .{ .precompile_result = result };
+                    }
+                    return .{ .execute_with_code = .{ .hash = hit.hash, .bytes = hit.bytes } };
+                }
+            }
             const account = try self.database.get_account(to.bytes);
 
             // Get the effective code address (handles delegation).
@@ -1854,7 +1896,50 @@ pub fn Evm(config: EvmConfig) type {
                 return PreflightResult{ .empty_account = gas };
             }
 
+            if (comptime Db == @import("storage/database.zig").Database) {
+                if (!delegated) {
+                    if (code.hash) |hash| self.database.rememberCode(to.bytes, hash, code.bytes);
+                }
+            }
             return PreflightResult{ .execute_with_code = code };
+        }
+
+        /// Execute the message portion of a plain transfer. The envelope runner
+        /// owns nonce, fee settlement, gas floors, and end-of-transaction pruning.
+        pub fn plainTransfer(self: *Self, from: primitives.Address, to: primitives.Address, value: u256, gas: u64) !?CallResult {
+            if (comptime !eip161_active or tracing_enabled or config.InspectorType != void) return null;
+            if (self.depth != 0 or self.runtime_precompile_overrides.len != 0) return null;
+            inline for (config.precompile_overrides) |override| if (to.equals(override.address)) return null;
+            if (comptime Db == @import("storage/database.zig").Database) {
+                if (self.database.cachedCode(to.bytes) != null) return null;
+            }
+            if (precompiles.isPrecompile(to, config.eips.hardfork)) return null;
+            var recipient = (try self.database.get_account(to.bytes)) orelse Account.zero();
+            if (recipient.has_code()) return null;
+            const touched = self.consensus_touched.items.len;
+            errdefer self.revertTouches(touched, false);
+            if (value != 0) {
+                var sender = (try self.database.get_account(from.bytes)) orelse Account.zero();
+                if (!config.disable_balance_checks and sender.balance < value) return CallResult.failed(gas);
+                if (!from.equals(to)) {
+                    recipient.balance = std.math.add(u256, recipient.balance, value) catch return CallResult.failed(0);
+                    sender.balance -|= value;
+                    try self.touchAddress(from);
+                    try self.touchAddress(to);
+                    try self.touchForPruning(from);
+                    try self.touchForPruning(to);
+                    // Either both writes reach the host or neither does.
+                    const depth = self.database.snapshot_depth();
+                    _ = try self.database.create_snapshot();
+                    errdefer self.database.revert_to_depth(depth);
+                    try self.database.set_account(from.bytes, sender);
+                    try self.database.set_account(to.bytes, recipient);
+                    self.database.commit_to_depth(depth);
+                    return CallResult.succeeded_empty(gas);
+                }
+            }
+            try self.touchForPruning(to);
+            return CallResult.succeeded_empty(gas);
         }
 
         /// Execute CALL operation (inlined from call_handler)
@@ -2086,63 +2171,64 @@ pub fn Evm(config: EvmConfig) type {
             }
         }
 
-        /// Execute STATICCALL operation (inlined)
+        fn canSkipStaticSnapshot(self: *const Self) bool {
+            return !tracing_enabled and eip161_active and config.InspectorType == void and config.precompile_overrides.len == 0 and
+                self.runtime_precompile_overrides.len == 0;
+        }
+
+        fn innerReadonly(self: *Self, params: CallParams) CallResult {
+            const access = self.access_list.checkpoint();
+            const touched = self.consensus_touched.items.len;
+            var result = self.readonlyMessage(params) catch |err| failure: {
+                self.noteHostFailure(err);
+                break :failure CallResult.failed(0);
+            };
+            if (comptime @hasField(Db, "failure")) {
+                if (self.database.failure) |err| self.failHost(err);
+            }
+            self.set_return_data(result.output) catch |err| {
+                self.failHost(err);
+                self.clear_return_data();
+            };
+            if (self.host_failure != null) result = CallResult.failed(0);
+            if (!result.success) {
+                self.revertTouches(touched, self.depth > 0);
+                self.access_list.revert(access);
+            }
+            return result;
+        }
+
+        fn readonlyMessage(self: *Self, params: CallParams) !CallResult {
+            const to = params.get_to() orelse return error.InvalidAddress;
+            const caller = params.getCaller();
+            const address = switch (params) {
+                .delegatecall => |p| p.context_address orelse caller,
+                .callcode => caller,
+                else => to,
+            };
+            if (params == .staticcall or params == .call) try self.touchForPruning(to);
+            const value = if (params == .delegatecall and self.depth > 0) self.call_stack[self.depth - 1].value else 0;
+            return self.runStaticCode(to, address, caller, value, params.getInput(), params.getGas(), self.current_snapshot_id);
+        }
+
+        fn runStaticCode(self: *Self, to: primitives.Address, address: primitives.Address, caller: primitives.Address, value: u256, input: []const u8, gas: u64, snapshot: Journal.SnapshotIdType) !CallResult {
+            return switch (try self.performCallPreflight(to, input, gas, true, snapshot)) {
+                .precompile_result => |result| result,
+                .empty_account => |remaining| CallResult.succeeded_empty(remaining),
+                .execute_with_code => |code| try self.execute_frame(code, input, gas, address, caller, value, true, snapshot),
+            };
+        }
+
         fn executeStaticcall(self: *Self, params: struct {
             caller: primitives.Address,
             to: primitives.Address,
             input: []const u8,
             gas: u64,
         }) !CallResult {
-            const snapshot_id = try self.journal.create_snapshot();
-            const db_snapshot_id = try self.database.create_snapshot();
+            const snapshot = try self.journal.create_snapshot();
+            _ = try self.database.create_snapshot();
             try self.touchForPruning(params.to);
-
-            const preflight = self.performCallPreflight(params.to, params.input, params.gas, true, snapshot_id) catch |err| {
-                @branchHint(.cold);
-                log.debug("Staticcall preflight failed: {}", .{err});
-                self.noteHostFailure(err);
-                self.journal.revert_to_snapshot(snapshot_id);
-                try self.database.revert_to_snapshot(db_snapshot_id);
-                return CallResult.failed(0);
-            };
-
-            switch (preflight) {
-                .precompile_result => |result| {
-                    // A failed precompile call is a failed call: its snapshots revert.
-                    if (!result.success) {
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
-                    }
-                    return result;
-                },
-                .empty_account => |gas| {
-                    return CallResult.succeeded_empty(gas);
-                },
-                .execute_with_code => |code| {
-                    const result = self.execute_frame(
-                        code,
-                        params.input,
-                        params.gas,
-                        params.to,
-                        params.caller,
-                        0,
-                        true,
-                        snapshot_id,
-                    ) catch |err| {
-                        @branchHint(.cold);
-                        self.noteHostFailure(err);
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
-                        return CallResult.failed(0);
-                    };
-
-                    if (!result.success) {
-                        self.journal.revert_to_snapshot(snapshot_id);
-                        try self.database.revert_to_snapshot(db_snapshot_id);
-                    }
-                    return result;
-                },
-            }
+            return self.runStaticCode(params.to, params.to, params.caller, 0, params.input, params.gas, snapshot);
         }
 
         /// True for the transaction's own creation, whose sender nonce `call()` already
@@ -2695,6 +2781,10 @@ pub fn Evm(config: EvmConfig) type {
                 spared_by: u64,
             };
 
+            /// Hints never own a pointer. Eviction clears the authoritative slot,
+            /// and slot reuse must match the full hash before a frame can pin it.
+            hints: [256]?usize = @splat(null),
+
             /// Cached entries by code hash. The key is a keccak256 digest, so its
             /// first eight bytes serve as the table hash (`CodeHashContext`).
             entries: std.HashMapUnmanaged([32]u8, *Entry, CodeHashContext, std.hash_map.default_max_load_percentage),
@@ -2961,7 +3051,20 @@ pub fn Evm(config: EvmConfig) type {
             const cached: ?*DispatchCache.Entry = cached: {
                 if (comptime tracing_enabled) break :cached null;
                 const hash = code.hash orelse break :cached null;
-                break :cached try self.dispatch_cache.acquire(hash, code.bytes, null);
+                const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
+                if (self.dispatch_cache.hints[index]) |slot| {
+                    if (self.dispatch_cache.slots[slot]) |entry| {
+                        if (std.mem.eql(u8, &entry.hash, &hash) and entry.code.len == code.bytes.len) {
+                            entry.pins += 1;
+                            entry.referenced = true;
+                            self.dispatch_cache.hits += 1;
+                            break :cached entry;
+                        }
+                    }
+                }
+                const entry = try self.dispatch_cache.acquire(hash, code.bytes, null);
+                if (entry) |hit| self.dispatch_cache.hints[index] = hit.slot;
+                break :cached entry;
             };
             defer if (cached) |entry| self.dispatch_cache.release(entry);
 
@@ -3196,7 +3299,7 @@ pub fn Evm(config: EvmConfig) type {
         /// Record `address` as touched by a call, for the state dump. Recording
         /// the address recorded last costs one comparison.
         pub fn touchAddress(self: *Self, address: primitives.Address) !void {
-            if (comptime !state_dump_enabled) return;
+            if (!state_dump_enabled or self.suppress_dump) return;
             if (self.last_touched_address) |last| {
                 if (last.equals(address)) return;
             }
@@ -3215,7 +3318,7 @@ pub fn Evm(config: EvmConfig) type {
         /// recorded last costs one comparison; another slot of the same address
         /// skips the per-address lookup.
         fn touchStorageSlot(self: *Self, address: primitives.Address, slot: u256) !void {
-            if (comptime !state_dump_enabled) return;
+            if (!state_dump_enabled or self.suppress_dump) return;
             if (self.last_touched_storage) |*last| {
                 if (last.address.equals(address)) {
                     if (last.slot == slot) return;
@@ -3288,6 +3391,9 @@ pub fn Evm(config: EvmConfig) type {
         pub fn warmDelegatedTarget(self: *Self, target: ?primitives.Address) !void {
             if (comptime !config.eips.is_eip_active(7702)) return;
             const address = target orelse return;
+            if (comptime Db == @import("storage/database.zig").Database) {
+                if (self.database.cachedCode(address.bytes) != null) return;
+            }
             const account = (try self.database.get_account(address.bytes)) orelse return;
             const delegate = account.get_effective_code_address() orelse return;
             try self.access_list.pre_warm_addresses(&[_]primitives.Address{delegate});
@@ -3496,6 +3602,12 @@ pub fn Evm(config: EvmConfig) type {
                 return;
             }
 
+            if (data.len <= self.inline_return.len) {
+                const buffer = self.simulation_return orelse &self.inline_return;
+                std.mem.copyForwards(u8, buffer[0..data.len], data);
+                self.return_data = buffer[0..data.len];
+                return;
+            }
             if (data.len <= self.return_buffer.len) {
                 // `data` may be a view of this buffer (the current return data), and
                 // then starts at or after its first byte: a forward move is safe.

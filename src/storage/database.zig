@@ -115,6 +115,11 @@ fn delegationTarget(code: []const u8) ?[20]u8 {
 
 /// High-performance in-memory database for EVM state
 pub const Database = struct {
+    /// Only base-layer code enters these slots. An overlay write invalidates its
+    /// address too, so discarding an overlay never exposes an overlay-owned slice.
+    pub const CachedCode = struct { address: [20]u8, hash: [32]u8, bytes: []const u8 };
+    hot_code: [256]?CachedCode = @splat(null),
+
     accounts: std.HashMap([20]u8, Account, ArrayHashContext, std.hash_map.default_max_load_percentage),
     /// Persistent storage with its per-address index. Write it through `set_storage`.
     storage: SlotStore,
@@ -244,6 +249,21 @@ pub const Database = struct {
     const StorageKeyContext = slot_store.SlotKeyContext;
 
     /// Initialize a new database
+    fn codeIndex(address: [20]u8) u8 {
+        return address[0] ^ address[9] ^ address[19];
+    }
+
+    pub fn cachedCode(self: *const Database, address: [20]u8) ?CachedCode {
+        const entry = self.hot_code[codeIndex(address)] orelse return null;
+        return if (std.mem.eql(u8, &entry.address, &address)) entry else null;
+    }
+
+    pub fn rememberCode(self: *Database, address: [20]u8, hash: [32]u8, bytes: []const u8) void {
+        if (self.overlay_active and ((self.overlay_dirty.accounts and self.overlay_accounts.contains(address)) or
+            (self.overlay_dirty.code and self.overlay_code.contains(hash)))) return;
+        self.hot_code[codeIndex(address)] = .{ .address = address, .hash = hash, .bytes = bytes };
+    }
+
     pub fn init(allocator: std.mem.Allocator) Database {
         const load = std.hash_map.default_max_load_percentage;
         return Database{
@@ -486,6 +506,13 @@ pub const Database = struct {
     /// Undo one recorded write. Never allocates and cannot fail.
     fn applyUndo(self: *Database, record: undo.Record) void {
         switch (record) {
+            .account => |change| self.hot_code[codeIndex(change.address)] = null,
+            .code => |change| if (change.layer == .base) {
+                self.hot_code = @splat(null);
+            },
+            else => {},
+        }
+        switch (record) {
             .account => |e| switch (e.layer) {
                 .base => switch (e.previous) {
                     .absent, .deleted => _ = self.accounts.remove(e.address),
@@ -546,6 +573,7 @@ pub const Database = struct {
     /// normalized EIP-7702 form (see `normalizeDelegation`).
     pub fn set_account(self: *Database, address: [20]u8, value: Account) Error!void {
         errdefer self.noteAllocationFailure();
+        self.hot_code[codeIndex(address)] = null;
         const account = self.normalizeDelegation(value);
         if (self.overlay_active) {
             return self.writeLayeredAccount(&self.overlay_accounts, .overlay, address, account);
@@ -563,6 +591,7 @@ pub const Database = struct {
     /// open snapshot, an allocation failure can leave part of the storage cleared.
     pub fn delete_account(self: *Database, address: [20]u8) Error!void {
         errdefer self.noteAllocationFailure();
+        self.hot_code[codeIndex(address)] = null;
         try self.clear_account_storage(address);
         if (self.overlay_active) {
             // A tombstone hides the base account for the lifetime of the view.
@@ -3509,4 +3538,32 @@ test "W3-4: a nested view that cannot be opened leaves the outer view intact and
         if (opened) |_| break else |_| {}
     }
     try testing.expect(failures >= 2);
+}
+
+test "account code cache invalidates on deletion, code rollback and overlay writes" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const address: [20]u8 = @splat(0xa1);
+    var account = Account.zero();
+    const start = db.snapshot_depth();
+    _ = try db.create_snapshot();
+    account.code_hash = try db.set_code(&.{0x5b});
+    try db.set_account(address, account);
+    db.rememberCode(address, account.code_hash, try db.get_code(account.code_hash));
+    try testing.expect(db.cachedCode(address) != null);
+
+    try db.begin_ephemeral_view();
+    try db.delete_account(address);
+    try testing.expect(db.cachedCode(address) == null);
+    var overlay = Account.zero();
+    overlay.code_hash = try db.set_code(&.{0x00});
+    try db.set_account(address, overlay);
+    db.rememberCode(address, overlay.code_hash, try db.get_code(overlay.code_hash));
+    try testing.expect(db.cachedCode(address) == null);
+    db.discard_ephemeral_view();
+
+    db.rememberCode(address, account.code_hash, try db.get_code(account.code_hash));
+    db.revert_to_depth(start);
+    try testing.expect(db.cachedCode(address) == null);
+    try testing.expectError(error.CodeNotFound, db.get_code(account.code_hash));
 }
