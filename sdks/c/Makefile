@@ -9,11 +9,28 @@ LDLIBS += -lguillotine_ffi
 TESTDIR = sdks/c/tests
 BUILDDIR = sdks/c/build
 
-.PHONY: all test basic simple safety v2 clean build-core help
+# Zig 0.17.1 compiler. Override when another version is first on PATH:
+#   make -f sdks/c/Makefile test ZIG=$$HOME/.zvm/0.17.1/zig
+ZIG ?= zig
+
+.PHONY: all test basic simple safety v2 v4 clean build-core libs test-abi fmt-check help
 all: test
 
 build-core:
-	zig build shared
+	$(ZIG) build shared
+
+# Every native artifact a C host can link: libguillotine_ffi (shared and static),
+# libguillotine_evmc (EVMC v12) and the Node-API addon.
+libs:
+	$(ZIG) build shared static evmc napi
+
+# Zig-side tests of the ABI sources: inline tests of src/evm_c_api.zig and the
+# EVMC v12 unit and integration tests.
+test-abi:
+	$(ZIG) build test-unit test-evmc
+
+fmt-check:
+	$(ZIG) fmt --check src/evm_c_api.zig src/evm_c_api_block.zig src/evmc_c_api.zig
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
@@ -30,6 +47,9 @@ $(BUILDDIR)/safety_test: $(TESTDIR)/safety_test.c sdks/c/include/guillotine.h bu
 $(BUILDDIR)/v2_test: $(TESTDIR)/v2_test.c sdks/c/include/guillotine.h build-core | $(BUILDDIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDLIBS)
 
+$(BUILDDIR)/v4_test: $(TESTDIR)/v4_test.c sdks/c/include/guillotine.h build-core | $(BUILDDIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDLIBS)
+
 basic: $(BUILDDIR)/basic_test
 	./$(BUILDDIR)/basic_test
 
@@ -42,7 +62,10 @@ safety: $(BUILDDIR)/safety_test
 v2: $(BUILDDIR)/v2_test
 	./$(BUILDDIR)/v2_test
 
-test: simple basic safety v2
+v4: $(BUILDDIR)/v4_test
+	./$(BUILDDIR)/v4_test
+
+test: simple basic v2 v4 safety
 
 clean:
 	rm -rf $(BUILDDIR)

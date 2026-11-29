@@ -374,6 +374,118 @@ bool guillotine_reset_touched(EvmHandle * handle);
  * false on a handle that is not a tracing handle. */
 bool guillotine_set_trace_limits(EvmHandle * handle, uint64_t max_steps, uint64_t max_bytes);
 
+/* C ABI v4 additions (backwards-compatible): execution tiers and deterministic
+ * parallel block execution. */
+
+/* Execution tiers of a handle. Tiers change how fast code runs, never what it
+ * computes: every combination returns the same results, gas and state.
+ *   Tier 0  baseline interpreter for code that misses the dispatch cache
+ *   Tier 1  preprocessed dispatch schedule, with or without opcode fusion
+ *   Tier 2  native code for hot contracts (JIT; AArch64 and x86_64 hosts) */
+typedef struct GuillotineExecutionOptions {
+    /* sizeof(GuillotineExecutionOptions). A later library may append fields. */
+    uint32_t struct_size;
+    bool enable_cold_tier0;
+    bool enable_jit;
+    bool enable_fusion;
+    /* Calls of one code hash before it compiles; 0 and 1 compile on first use. */
+    uint32_t jit_hot_threshold;
+    /* Static gas a Tier 0 frame executes before a backward jump promotes it to
+     * Tier 1. A constant of the library build: with enable_cold_tier0 it must be
+     * GUILLOTINE_COLD_TIER0_OSR_GAS_DEFAULT, any other value fails creation. It
+     * is ignored when enable_cold_tier0 is false. */
+    uint64_t cold_tier0_osr_gas;
+} GuillotineExecutionOptions;
+#define GUILLOTINE_COLD_TIER0_OSR_GAS_DEFAULT 50000
+#define GUILLOTINE_JIT_HOT_THRESHOLD_DEFAULT 2
+
+/* JIT counters of one handle. */
+typedef struct GuillotineJitStats {
+    uint64_t native_frames;      /* frames that ran as native code */
+    uint64_t interpreted_frames; /* deployed code the interpreter ran instead */
+    uint64_t unhashed_frames;    /* init code and EIP-7702 designators */
+    uint64_t compile_failures;   /* compilations that failed with an error */
+} GuillotineJitStats;
+
+/* One transaction of a block: TxParamsFFI and the lists it carries. A list on a
+ * transaction type that cannot carry it rejects the block. */
+typedef struct GuillotineBlockTx {
+    TxParamsFFI params;
+    const AccessListEntryFFI *access_list; /* EIP-2930; tx_type >= 1 */
+    size_t access_list_len;
+    const uint8_t (*blob_hashes)[32];      /* EIP-4844; tx_type 3 */
+    size_t blob_hashes_len;
+    const uint8_t *max_fee_per_blob_gas;   /* 32 bytes big-endian or NULL; tx_type 3 */
+    const AuthorizationFFI *authorizations; /* EIP-7702; tx_type 4 */
+    size_t authorizations_len;
+} GuillotineBlockTx;
+
+/* Outcome of one transaction, at its index in the block. */
+typedef struct GuillotineBlockTxResult {
+    bool success;
+    uint64_t gas_used;      /* after refunds and the EIP-7623 floor */
+    uint64_t gas_left;      /* gas_limit - gas_used */
+    const uint8_t *output;  /* return data, or revert data */
+    size_t output_len;
+    const LogEntry *logs;   /* logs of a successful transaction */
+    size_t logs_len;
+    uint8_t created_address[20];
+    bool has_created_address;
+} GuillotineBlockTxResult;
+
+typedef struct GuillotineBlockResult {
+    const GuillotineBlockTxResult *results;
+    size_t results_len;
+    uint64_t gas_used; /* sum over the block */
+    uint32_t threads;  /* workers that ran: min(threads, tx_count) */
+    /* Scheduling statistics. They vary from run to run; the results never do. */
+    uint64_t executions;
+    uint64_t reexecutions;
+    uint64_t validations;
+} GuillotineBlockResult;
+#define GUILLOTINE_MAX_BLOCK_THREADS 256
+
+/* Fill options with the tiers of guillotine_evm_create: Tier 0 and fusion on,
+ * JIT off, the default thresholds. */
+void guillotine_execution_options_default(GuillotineExecutionOptions * options);
+/* True when the library can run native code on this host. When false,
+ * enable_jit is accepted and the handle interprets. */
+bool guillotine_jit_supported(void);
+/* Create an Osaka EVM with the given tiers. NULL options selects the defaults.
+ * Returns NULL for a struct_size below sizeof(GuillotineExecutionOptions) and
+ * for an unsupported cold_tier0_osr_gas. */
+EvmHandle * guillotine_evm_create_with_options(const BlockInfoFFI * block_info_ptr, const GuillotineExecutionOptions * options);
+/* The tiers a handle runs with. They are the effective ones: tracing and call
+ * tracer handles report enable_cold_tier0 false, and a host without native
+ * code support reports enable_jit false. */
+bool guillotine_get_execution_options(EvmHandle * handle, GuillotineExecutionOptions * options);
+/* JIT counters; false on a handle that has no JIT. */
+bool guillotine_get_jit_stats(EvmHandle * handle, GuillotineJitStats * stats);
+
+/* Opt-in deterministic parallel block execution (Block-STM). Executes txs in
+ * block order on `threads` workers (1 to GUILLOTINE_MAX_BLOCK_THREADS) and
+ * commits the post-state to the handle's database. For every thread count the
+ * per-transaction results and the post-state are those of executing the block
+ * serially with guillotine_execute_tx.
+ *
+ * The handle must be an Osaka handle with in-memory state: guillotine_evm_create,
+ * _create_mainnet, _create_tracing, _create_call_tracer, _create_with_options,
+ * or _create_with_fork(GUILLOTINE_FORK_OSAKA). Other handles return NULL.
+ * Workers run the default tiers whatever the handle's options are and produce
+ * no trace. The block extensions of the handle (blob base fee, ancestor block
+ * hashes) apply. Its transaction extensions (access list, blob hashes, blob fee
+ * cap, authorization list) do not: each GuillotineBlockTx carries its own.
+ * Accounts the block changes are not added
+ * to guillotine_dump_state; read them with the getters.
+ *
+ * A transaction that fails admission (nonce, balance, intrinsic gas, fee caps,
+ * EIP-7825 gas cap) makes the block invalid: the function returns NULL, the
+ * error names the transaction index, and the database is unchanged. The library
+ * reads the caller's buffers only during the call. */
+GuillotineBlockResult * guillotine_execute_block_parallel(EvmHandle * handle, const GuillotineBlockTx * txs, size_t tx_count, uint32_t threads);
+/* Free a block result. NULL is a no-op. Safe from any thread. */
+void guillotine_free_block_result(GuillotineBlockResult * result);
+
 #ifdef __cplusplus
 }
 #endif

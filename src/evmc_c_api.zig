@@ -31,6 +31,15 @@ pub const EvmcResult = types.EvmcResult;
 pub const EvmcHostInterface = types.EvmcHostInterface;
 pub const EvmcVm = types.EvmcVm;
 
+/// Execution tiers of `execute`. It builds a fresh EVM for every message, so the
+/// dispatch cache is always cold: code starts in the Tier 0 baseline interpreter and
+/// a hot loop promotes its frame to the Tier 1 schedule (fused or not, the `fusion`
+/// option). Tier 0 is always on: building a schedule for every message is the cost
+/// it exists to avoid, and an off switch would compile every revision twice more.
+/// Native code (Tier 2) needs an EVM that outlives one message and is not offered.
+const cold_tier0 = true;
+const jit = false;
+
 const GuillotineEvmcInstance = struct {
     vm: EvmcVm,
     enable_fusion: bool = true,
@@ -180,6 +189,7 @@ fn executeForFork(
     const EvmType = evm.Evm(.{
         .eips = .{ .hardfork = hardfork },
         .enable_fusion = enable_fusion,
+        .enable_cold_tier0 = cold_tier0,
         .DatabaseType = EvmcHostDb,
         .enable_beacon_roots = false,
         .enable_historical_block_hashes = false,
@@ -284,17 +294,26 @@ fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: [*:0]const u8)
     const name = std.mem.span(name_z);
     const value = std.mem.span(value_z);
     if (std.mem.eql(u8, name, "fusion")) {
-        if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) {
-            inst.enable_fusion = true;
-            return .success;
-        }
-        if (std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "false")) {
-            inst.enable_fusion = false;
-            return .success;
-        }
-        return .invalid_value;
+        inst.enable_fusion = parseSwitch(value) orelse return .invalid_value;
+        return .success;
     }
+    // The fixed tiers accept the value they have, so a host can assert its setup.
+    if (std.mem.eql(u8, name, "cold_tier0")) return fixedSwitch(value, cold_tier0);
+    if (std.mem.eql(u8, name, "jit")) return fixedSwitch(value, jit);
     return .invalid_name;
+}
+
+/// Result of setting an option whose value is `fixed` in this library.
+fn fixedSwitch(value: []const u8, fixed: bool) EvmcSetOptionResult {
+    const wanted = parseSwitch(value) orelse return .invalid_value;
+    return if (wanted == fixed) .success else .invalid_value;
+}
+
+/// "1" or "true" is on, "0" or "false" is off, anything else is invalid.
+fn parseSwitch(value: []const u8) ?bool {
+    if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true")) return true;
+    if (std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "false")) return false;
+    return null;
 }
 
 fn evmcExecute(
@@ -329,6 +348,72 @@ pub export fn evmc_create_guillotine() callconv(.c) ?*EvmcVm {
         .enable_fusion = true,
     };
     return &inst.vm;
+}
+
+test "EVMC set_option switches fusion and reports the fixed Tier 0 and JIT settings" {
+    const vm = evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    const set = vm.set_option orelse return error.MissingSetOption;
+    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
+
+    try std.testing.expect(inst.enable_fusion);
+    try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "fusion", "false"));
+    try std.testing.expect(!inst.enable_fusion);
+    try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "fusion", "1"));
+    try std.testing.expect(inst.enable_fusion);
+    // Tier 0 is always on and the JIT always off: only those values are accepted.
+    try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "cold_tier0", "1"));
+    try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "cold_tier0", "true"));
+    try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "cold_tier0", "0"));
+    try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "cold_tier0", "2"));
+    try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "jit", "0"));
+    try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "jit", "1"));
+    try std.testing.expectEqual(EvmcSetOptionResult.invalid_value, set(vm, "jit", "on"));
+    try std.testing.expectEqual(EvmcSetOptionResult.invalid_name, set(vm, "tier9", "1"));
+}
+
+test "EVMC execute promotes a hot Tier 0 loop and charges exact gas with and without fusion" {
+    const vm = evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    const set = vm.set_option orelse return error.MissingSetOption;
+
+    // Counts 4096 down to 0, which is 106496 static gas and so crosses the Tier 0
+    // promotion threshold of 50000, then returns the word 7:
+    // PUSH2 0x1000, JUMPDEST, PUSH1 1, SWAP1, SUB, DUP1, PUSH1 3, JUMPI,
+    // PUSH1 7, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN.
+    const code = [_]u8{
+        0x61, 0x10, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x03, 0x57,
+        0x60, 0x07, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+    };
+    var recipient: EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xc0;
+    const msg = EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 500_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    for ([_][*:0]const u8{ "1", "0" }) |fusion| {
+        try std.testing.expectEqual(EvmcSetOptionResult.success, set(vm, "fusion", fusion));
+        const res = vm.execute(vm, null, null, .osaka, &msg, &code, code.len);
+        defer if (res.release) |release| release(&res);
+        try std.testing.expectEqual(EvmcStatusCode.success, res.status_code);
+        try std.testing.expectEqual(@as(usize, 32), res.output_size);
+        try std.testing.expectEqual(@as(u8, 7), res.output_data.?[31]);
+        // PUSH2 (3), 4096 loop passes of 26, four PUSH1 (12), MSTORE (3) and its
+        // first memory word (3).
+        try std.testing.expectEqual(@as(i64, 500_000 - 3 - 4096 * 26 - 12 - 6), res.gas_left);
+    }
 }
 
 test "evmc_c_api bytes32 u256 roundtrip" {

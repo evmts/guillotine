@@ -35,6 +35,32 @@ export interface RawExecutionResult {
 	readonly traceJson: string | null
 }
 
+/** Outcome of one transaction of a block, at the transaction's index. */
+export interface RawBlockTxResult {
+	readonly success: boolean
+	readonly gasUsed: bigint
+	readonly gasLeft: bigint
+	readonly output: Uint8Array
+	readonly logs: readonly RawLogEntry[]
+	readonly createdAddress: Uint8Array | null
+}
+
+export interface RawBlockResult {
+	readonly results: readonly RawBlockTxResult[]
+	readonly gasUsed: bigint
+	readonly threads: number
+	readonly executions: bigint
+	readonly reexecutions: bigint
+	readonly validations: bigint
+}
+
+/** Byte size of `GuillotineExecutionOptions` (LP64 little-endian layout of `guillotine.h`). */
+export const EXECUTION_OPTIONS_SIZE = 24
+/** Byte size of `GuillotineJitStats`. */
+export const JIT_STATS_SIZE = 32
+/** Byte size of one `GuillotineBlockTx` record. */
+export const BLOCK_TX_SIZE = 288
+
 export interface NativeBackend {
 	readonly runtime: 'napi' | 'bun-ffi'
 	readonly path: string
@@ -84,4 +110,25 @@ export interface NativeBackend {
 		input: Uint8Array,
 		disableBalanceCheck: boolean,
 	): RawExecutionResult | null
+	/** `GuillotineExecutionOptions` of `guillotine_evm_create`, as its native bytes. */
+	defaultExecutionOptions(): Uint8Array
+	/** True when the native library can run JIT-compiled code on this host. */
+	jitSupported(): boolean
+	/** Create an Osaka EVM from a native `GuillotineExecutionOptions` buffer. */
+	createEvmWithOptions(blockInfoBuf: Uint8Array, optionsBuf: Uint8Array): HandleToken | null
+	/** The effective `GuillotineExecutionOptions` of a handle, as its native bytes. */
+	getExecutionOptions(handle: HandleToken): Uint8Array | null
+	/** `GuillotineJitStats` bytes, or null for a handle without the JIT. */
+	getJitStats(handle: HandleToken): Uint8Array | null
+	/**
+	 * Execute one block on `threads` Block-STM workers. `records` holds one
+	 * `GuillotineBlockTx` per transaction with its pointer fields zero; `inputs[i]`
+	 * is the calldata or init code of transaction `i`.
+	 */
+	executeBlockParallel(
+		handle: HandleToken,
+		records: Uint8Array,
+		inputs: readonly Uint8Array[],
+		threads: number,
+	): RawBlockResult | null
 }

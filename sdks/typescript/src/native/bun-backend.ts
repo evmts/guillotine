@@ -1,18 +1,24 @@
 import type { Pointer } from 'bun:ffi'
 import { GuillotineError } from '../errors.js'
 import { decodeUtf8 } from '../evm/execution-result.js'
-import type {
-	HandleToken,
-	NativeBackend,
-	RawExecutionResult,
-	RawLogEntry,
-	RawSelfDestructRecord,
-	RawStorageAccessRecord,
+import {
+	BLOCK_TX_SIZE,
+	EXECUTION_OPTIONS_SIZE,
+	type HandleToken,
+	JIT_STATS_SIZE,
+	type NativeBackend,
+	type RawBlockResult,
+	type RawBlockTxResult,
+	type RawExecutionResult,
+	type RawLogEntry,
+	type RawSelfDestructRecord,
+	type RawStorageAccessRecord,
 } from './backend.js'
 
 const CALL_PARAMS_SIZE = 136
 const TX_PARAMS_SIZE = 224
 const LOG_ENTRY_SIZE = 56
+const BLOCK_TX_RESULT_SIZE = 80
 const SELFDESTRUCT_SIZE = 40
 const STORAGE_ACCESS_SIZE = 52
 const SENTINEL = new Uint8Array(1)
@@ -59,6 +65,16 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		guillotine_simulate: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
 		guillotine_execute_tx: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
 		guillotine_free_result: { args: [FFIType.ptr], returns: FFIType.void },
+		guillotine_execution_options_default: { args: [FFIType.ptr], returns: FFIType.void },
+		guillotine_jit_supported: { args: [], returns: FFIType.bool },
+		guillotine_evm_create_with_options: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
+		guillotine_get_execution_options: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
+		guillotine_get_jit_stats: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
+		guillotine_execute_block_parallel: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.u64, FFIType.u32],
+			returns: FFIType.ptr,
+		},
+		guillotine_free_block_result: { args: [FFIType.ptr], returns: FFIType.void },
 	} as const
 
 	let lib: ReturnType<typeof dlopen<typeof symbols>>
@@ -94,17 +110,9 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 		return decodeUtf8(copyNative(address, 0, len), what)
 	}
 
-	function readResult(result: Pointer): RawExecutionResult {
-		const success = read.u8(result, 0) !== 0
-		const gasLeft = read.u64(result, 8)
-		const output = copyNative(read.ptr(result, 16) as Pointer, 0, readSize(result, 24))
-		const errorPtr = read.ptr(result, 32) as Pointer
-		const nativeError = errorPtr === 0 ? '' : readCString(errorPtr, 'Native error message')
-		const errorMessage = success || nativeError === '' ? null : nativeError
-
+	/** Copy an array of `logsLen` native `LogEntry` records. */
+	function readLogs(logsPtr: Pointer, logsLen: number): RawLogEntry[] {
 		const logs: RawLogEntry[] = []
-		const logsPtr = read.ptr(result, 40) as Pointer
-		const logsLen = readSize(result, 48)
 		for (let i = 0; i < logsLen; i++) {
 			const entry = copyNative(logsPtr, i * LOG_ENTRY_SIZE, LOG_ENTRY_SIZE)
 			const fields = new DataView(entry.buffer)
@@ -122,6 +130,49 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 				data: copyNative(dataPtr, 0, dataLen),
 			})
 		}
+		return logs
+	}
+
+	/** Copy a native `GuillotineBlockResult` (LP64 layout of `guillotine.h`). */
+	function readBlockResult(result: Pointer): RawBlockResult {
+		const resultsPtr = read.ptr(result, 0) as Pointer
+		const count = readSize(result, 8)
+		const results: RawBlockTxResult[] = []
+		for (let i = 0; i < count; i++) {
+			// 0: success, 8: gas_used, 16: gas_left, 24: output, 32: output_len,
+			// 40: logs, 48: logs_len, 56: created_address (20), 76: has_created_address.
+			const base = i * BLOCK_TX_RESULT_SIZE
+			const fields = new DataView(copyNative(resultsPtr, base, BLOCK_TX_RESULT_SIZE).buffer)
+			const outputLen = Number(fields.getBigUint64(32, true))
+			const logsLen = Number(fields.getBigUint64(48, true))
+			results.push({
+				success: fields.getUint8(0) !== 0,
+				gasUsed: fields.getBigUint64(8, true),
+				gasLeft: fields.getBigUint64(16, true),
+				output: copyNative(Number(fields.getBigUint64(24, true)) as Pointer, 0, outputLen),
+				logs: readLogs(Number(fields.getBigUint64(40, true)) as Pointer, logsLen),
+				createdAddress: fields.getUint8(76) !== 0 ? copyNative(resultsPtr, base + 56, 20) : null,
+			})
+		}
+		return {
+			results,
+			gasUsed: read.u64(result, 16),
+			threads: read.u32(result, 24),
+			executions: read.u64(result, 32),
+			reexecutions: read.u64(result, 40),
+			validations: read.u64(result, 48),
+		}
+	}
+
+	function readResult(result: Pointer): RawExecutionResult {
+		const success = read.u8(result, 0) !== 0
+		const gasLeft = read.u64(result, 8)
+		const output = copyNative(read.ptr(result, 16) as Pointer, 0, readSize(result, 24))
+		const errorPtr = read.ptr(result, 32) as Pointer
+		const nativeError = errorPtr === 0 ? '' : readCString(errorPtr, 'Native error message')
+		const errorMessage = success || nativeError === '' ? null : nativeError
+
+		const logs = readLogs(read.ptr(result, 40) as Pointer, readSize(result, 48))
 
 		const selfdestructs: RawSelfDestructRecord[] = []
 		const sdBytes = copyNative(read.ptr(result, 56) as Pointer, 0, readSize(result, 64) * SELFDESTRUCT_SIZE)
@@ -328,6 +379,56 @@ export async function loadBunBackend(path: string): Promise<NativeBackend> {
 				return readResult(resultPtr)
 			} finally {
 				sym.guillotine_free_result(resultPtr)
+			}
+		},
+		defaultExecutionOptions(): Uint8Array {
+			const out = new Uint8Array(EXECUTION_OPTIONS_SIZE)
+			sym.guillotine_execution_options_default(out)
+			return out
+		},
+		jitSupported(): boolean {
+			return sym.guillotine_jit_supported()
+		},
+		createEvmWithOptions(blockInfoBuf, optionsBuf): HandleToken | null {
+			return toPointer(sym.guillotine_evm_create_with_options(blockInfoBuf, optionsBuf))
+		},
+		getExecutionOptions(handle): Uint8Array | null {
+			const out = new Uint8Array(EXECUTION_OPTIONS_SIZE)
+			return sym.guillotine_get_execution_options(asPointer(handle), out) ? out : null
+		},
+		getJitStats(handle): Uint8Array | null {
+			const out = new Uint8Array(JIT_STATS_SIZE)
+			return sym.guillotine_get_jit_stats(asPointer(handle), out) ? out : null
+		},
+		executeBlockParallel(handle, records, inputs, threads): RawBlockResult | null {
+			if (records.length !== inputs.length * BLOCK_TX_SIZE) {
+				throw GuillotineError.invalidValue(
+					`Block records hold ${records.length} bytes, expected ${inputs.length * BLOCK_TX_SIZE}`,
+				)
+			}
+			// Each record gets the address of its input: TxParamsFFI.input at 208 and
+			// input_len at 216. `inputs` keeps the buffers alive across the call.
+			const txs = records.slice()
+			const view = new DataView(txs.buffer)
+			inputs.forEach((input, index) => {
+				const base = index * BLOCK_TX_SIZE
+				view.setBigUint64(base + 208, input.length === 0 ? 0n : BigInt(ptr(input)), true)
+				view.setBigUint64(base + 216, BigInt(input.length), true)
+			})
+			const resultPtr = toPointer(
+				sym.guillotine_execute_block_parallel(
+					asPointer(handle),
+					inputs.length === 0 ? null : txs,
+					inputs.length,
+					threads,
+				),
+			)
+			void inputs
+			if (resultPtr === null) return null
+			try {
+				return readBlockResult(resultPtr)
+			} finally {
+				sym.guillotine_free_block_result(resultPtr)
 			}
 		},
 	}

@@ -1,5 +1,14 @@
 import { GuillotineError } from '../errors.js'
-import type { HandleToken, NativeBackend, RawExecutionResult } from '../native/backend.js'
+import {
+	BLOCK_TX_SIZE,
+	EXECUTION_OPTIONS_SIZE,
+	type HandleToken,
+	JIT_STATS_SIZE,
+	type NativeBackend,
+	type RawBlockResult,
+	type RawExecutionResult,
+	type RawLogEntry,
+} from '../native/backend.js'
 import { loadNativeBackend } from '../native/library.js'
 import { Address } from '../primitives/address.js'
 import { Bytes } from '../primitives/bytes.js'
@@ -81,7 +90,84 @@ export interface TransactionParams {
 	disableBalanceCheck?: boolean
 }
 
-export interface CreateOptions {
+/**
+ * Execution tiers of an EVM. Tiers change how fast code runs, never what it computes:
+ * every combination returns the same results, gas and state.
+ *
+ * - Tier 0: baseline interpreter for code that misses the dispatch cache.
+ * - Tier 1: preprocessed dispatch schedule, with or without opcode fusion.
+ * - Tier 2: native code for hot contracts (JIT; AArch64 and x86_64 hosts).
+ */
+export interface ExecutionOptions {
+	/** Run code that misses the dispatch cache in the Tier 0 interpreter. Defaults to true. */
+	enableColdTier0?: boolean
+	/**
+	 * Static gas a Tier 0 frame executes before a backward jump promotes it to Tier 1.
+	 * A constant of the native library build: only its default (50000) is accepted.
+	 */
+	coldTier0OsrGas?: bigint
+	/** Compile hot contracts to native code. Defaults to false. */
+	enableJit?: boolean
+	/** Calls of one code hash before it compiles; 0 and 1 compile on first use. Defaults to 2. */
+	jitHotThreshold?: number
+	/** Fuse common opcode sequences into one dispatch step. Defaults to true. */
+	enableFusion?: boolean
+}
+
+/** The tiers an EVM runs with, as the native library reports them. */
+export interface ResolvedExecutionOptions {
+	enableColdTier0: boolean
+	coldTier0OsrGas: bigint
+	/** False on a host without native code support, whatever was requested. */
+	enableJit: boolean
+	jitHotThreshold: number
+	enableFusion: boolean
+}
+
+/** Counters of the native JIT of one EVM. */
+export interface JitStats {
+	/** Frames that ran as native code. */
+	nativeFrames: bigint
+	/** Frames of deployed code the interpreter ran instead (not hot yet, or not compilable). */
+	interpretedFrames: bigint
+	/** Frames of code without a hash to cache under (init code, EIP-7702 designators). */
+	unhashedFrames: bigint
+	/** Compilations that failed with an error. */
+	compileFailures: bigint
+}
+
+/** Outcome of one transaction of `executeBlockParallel`, at the transaction's index. */
+export interface BlockTransactionResult {
+	success: boolean
+	/** Gas the sender paid for, after refunds and the EIP-7623 floor. */
+	gasUsed: bigint
+	/** `gasLimit - gasUsed`. */
+	gasLeft: bigint
+	/** Return data, or the revert data of a reverted transaction. */
+	output: Bytes
+	/** Logs of a successful transaction. */
+	logs: LogEntry[]
+	createdAddress: Address | null
+}
+
+export interface BlockExecutionResult {
+	results: BlockTransactionResult[]
+	/** Sum of `gasUsed` over the block. */
+	gasUsed: bigint
+	/** Worker threads that ran: `min(threads, transactions)`. */
+	threads: number
+	/** Scheduling statistics. They vary from run to run; the results never do. */
+	executions: bigint
+	reexecutions: bigint
+	validations: bigint
+}
+
+export interface BlockExecutionOptions {
+	/** Block-STM worker threads, 1 to 256. Defaults to 4. */
+	threads?: number
+}
+
+export interface CreateOptions extends ExecutionOptions {
 	/** Enable full per-opcode `structLogs` trace JSON on calls. */
 	tracing?: boolean
 	/** Enable structured Geth `callTracer` JSON without per-opcode `structLogs` overhead. */
@@ -93,6 +179,9 @@ export interface CreateOptions {
 }
 
 const U64_MAX = (1n << 64n) - 1n
+const U32_MAX = 0xffff_ffff
+const MAX_BLOCK_THREADS = 256
+const DEFAULT_BLOCK_THREADS = 4
 const BLOCK_INFO_SIZE = 104
 const CONFIG_MAINNET = 0
 const CONFIG_TRACER = 1
@@ -139,12 +228,150 @@ function encodeBlockInfo(blockInfo: BlockInfo): Uint8Array {
 	return block
 }
 
-function toExecutionResult(raw: RawExecutionResult): ExecutionResult {
-	const logs: LogEntry[] = raw.logs.map((entry) => ({
+const EXECUTION_OPTION_KEYS = [
+	'enableColdTier0',
+	'coldTier0OsrGas',
+	'enableJit',
+	'jitHotThreshold',
+	'enableFusion',
+] as const satisfies readonly (keyof ExecutionOptions)[]
+
+function hasExecutionOptions(options: ExecutionOptions): boolean {
+	return EXECUTION_OPTION_KEYS.some((key) => options[key] !== undefined)
+}
+
+// LP64 layout of GuillotineExecutionOptions in sdks/c/include/guillotine.h:
+// 0: struct_size (u32), 4: enable_cold_tier0, 5: enable_jit, 6: enable_fusion,
+// 8: jit_hot_threshold (u32), 16: cold_tier0_osr_gas (u64).
+function decodeExecutionOptions(buf: Uint8Array): ResolvedExecutionOptions {
+	if (buf.length < EXECUTION_OPTIONS_SIZE) {
+		throw GuillotineError.memoryError(`Native execution options hold ${buf.length} bytes`)
+	}
+	const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+	return {
+		enableColdTier0: view.getUint8(4) !== 0,
+		enableJit: view.getUint8(5) !== 0,
+		enableFusion: view.getUint8(6) !== 0,
+		jitHotThreshold: view.getUint32(8, true),
+		coldTier0OsrGas: view.getBigUint64(16, true),
+	}
+}
+
+/** Overlay the caller's choices on the native defaults (`defaults` is not modified). */
+function encodeExecutionOptions(defaults: Uint8Array, options: ExecutionOptions): Uint8Array {
+	const buf = defaults.slice(0, EXECUTION_OPTIONS_SIZE)
+	const view = new DataView(buf.buffer)
+	view.setUint32(0, EXECUTION_OPTIONS_SIZE, true)
+	if (options.enableColdTier0 !== undefined) view.setUint8(4, options.enableColdTier0 ? 1 : 0)
+	if (options.enableJit !== undefined) view.setUint8(5, options.enableJit ? 1 : 0)
+	if (options.enableFusion !== undefined) view.setUint8(6, options.enableFusion ? 1 : 0)
+	if (options.jitHotThreshold !== undefined) {
+		const threshold = options.jitHotThreshold
+		if (!Number.isInteger(threshold) || threshold < 0 || threshold > U32_MAX) {
+			throw GuillotineError.invalidValue(
+				`jitHotThreshold must be an integer between 0 and ${U32_MAX}, got ${threshold}`,
+			)
+		}
+		view.setUint32(8, threshold, true)
+	}
+	if (options.coldTier0OsrGas !== undefined) {
+		view.setBigUint64(16, u64('coldTier0OsrGas', options.coldTier0OsrGas), true)
+	}
+	return buf
+}
+
+interface NativeTransaction {
+	txType: number
+	from: Uint8Array
+	to: Uint8Array | null
+	nonce: bigint | null
+	gasLimit: bigint
+	value: Uint8Array
+	gasPrice: Uint8Array
+	maxFeePerGas: Uint8Array | null
+	maxPriorityFeePerGas: Uint8Array
+	input: Uint8Array
+	disableBalanceCheck: boolean
+}
+
+function toNativeTransaction(params: TransactionParams): NativeTransaction {
+	return {
+		txType: params.txType ?? (params.maxFeePerGas !== undefined ? 2 : 0),
+		from: params.from.toBytes(),
+		to: params.to !== undefined && params.to !== null ? params.to.toBytes() : null,
+		nonce: params.nonce !== undefined ? u64('nonce', params.nonce) : null,
+		gasLimit: u64('gasLimit', params.gasLimit),
+		value: (params.value ?? U256.zero()).toBytes(),
+		gasPrice: (params.gasPrice ?? U256.zero()).toBytes(),
+		maxFeePerGas: params.maxFeePerGas !== undefined ? params.maxFeePerGas.toBytes() : null,
+		maxPriorityFeePerGas: (params.maxPriorityFeePerGas ?? U256.zero()).toBytes(),
+		input: (params.input ?? Bytes.empty()).toBytes(),
+		disableBalanceCheck: params.disableBalanceCheck ?? false,
+	}
+}
+
+// One GuillotineBlockTx record: TxParamsFFI (LP64) followed by the list fields, which
+// this binding leaves zero. The backend fills the input pointer (208) and length (216).
+// 0: tx_type, 1: from (20), 21: to (20), 41: has_to, 48: nonce, 56: has_nonce,
+// 64: gas_limit, 72: value (32), 104: gas_price (32), 136: max_fee_per_gas (32),
+// 168: has_max_fee, 169: max_priority_fee_per_gas (32), 224: disable_balance_check.
+function encodeBlockTx(records: Uint8Array, index: number, tx: NativeTransaction): void {
+	if (tx.txType < 0 || tx.txType > 2 || !Number.isInteger(tx.txType)) {
+		throw GuillotineError.unsupportedOperation(
+			`executeBlockParallel supports transaction types 0, 1 and 2 without lists; transaction ${index} has type ${tx.txType}`,
+		)
+	}
+	const base = index * BLOCK_TX_SIZE
+	const view = new DataView(records.buffer, records.byteOffset, records.byteLength)
+	records[base] = tx.txType
+	records.set(tx.from, base + 1)
+	if (tx.to !== null) {
+		records.set(tx.to, base + 21)
+		records[base + 41] = 1
+	}
+	if (tx.nonce !== null) {
+		view.setBigUint64(base + 48, tx.nonce, true)
+		records[base + 56] = 1
+	}
+	view.setBigUint64(base + 64, tx.gasLimit, true)
+	records.set(tx.value, base + 72)
+	records.set(tx.gasPrice, base + 104)
+	if (tx.maxFeePerGas !== null) {
+		records.set(tx.maxFeePerGas, base + 136)
+		records[base + 168] = 1
+	}
+	records.set(tx.maxPriorityFeePerGas, base + 169)
+	records[base + 224] = tx.disableBalanceCheck ? 1 : 0
+}
+
+function toLogEntries(raw: readonly RawLogEntry[]): LogEntry[] {
+	return raw.map((entry) => ({
 		address: Address.fromBytes(entry.address),
 		topics: entry.topics.map((t) => U256.fromBytes(t)),
 		data: Bytes.fromBytes(entry.data),
 	}))
+}
+
+function toBlockResult(raw: RawBlockResult): BlockExecutionResult {
+	return {
+		results: raw.results.map((tx) => ({
+			success: tx.success,
+			gasUsed: tx.gasUsed,
+			gasLeft: tx.gasLeft,
+			output: Bytes.fromBytes(tx.output),
+			logs: toLogEntries(tx.logs),
+			createdAddress: tx.createdAddress !== null ? Address.fromBytes(tx.createdAddress) : null,
+		})),
+		gasUsed: raw.gasUsed,
+		threads: raw.threads,
+		executions: raw.executions,
+		reexecutions: raw.reexecutions,
+		validations: raw.validations,
+	}
+}
+
+function toExecutionResult(raw: RawExecutionResult): ExecutionResult {
+	const logs = toLogEntries(raw.logs)
 	const selfdestructs: SelfDestructRecord[] = raw.selfdestructs.map((sd) => ({
 		contract: Address.fromBytes(sd.contract),
 		beneficiary: Address.fromBytes(sd.beneficiary),
@@ -248,9 +475,18 @@ export class GuillotineEvm implements Disposable {
 			throw GuillotineError.invalidValue(`Unknown hardfork: ${String(options.hardfork)}`)
 		}
 
+		const tiers = hasExecutionOptions(options)
+		if (tiers && (tracing || callTracer || options.hardfork !== undefined)) {
+			throw GuillotineError.unsupportedOperation(
+				'Execution options (enableColdTier0, coldTier0OsrGas, enableJit, jitHotThreshold, enableFusion) cannot be combined with tracing, callTracer or hardfork',
+			)
+		}
+
 		const backend = await loadNativeBackend(options.libraryPath)
 		const configByte = tracing ? CONFIG_TRACER : callTracer ? CONFIG_CALL_TRACER : CONFIG_MAINNET
-		const handle = backend.createEvm(block, configByte, forkId)
+		const handle = tiers
+			? backend.createEvmWithOptions(block, encodeExecutionOptions(backend.defaultExecutionOptions(), options))
+			: backend.createEvm(block, configByte, forkId)
 		if (handle === null) {
 			throw GuillotineError.vmCreationFailed(`Failed to create EVM: ${backend.getLastError()}`)
 		}
@@ -295,31 +531,22 @@ export class GuillotineEvm implements Disposable {
 	 */
 	async executeTx(params: TransactionParams): Promise<ExecutionResult> {
 		const handle = this.open()
-		const txType = params.txType ?? (params.maxFeePerGas !== undefined ? 2 : 0)
-		const gasLimit = u64('gasLimit', params.gasLimit)
-		const nonce = params.nonce !== undefined ? u64('nonce', params.nonce) : null
-		const toBytes = params.to !== undefined && params.to !== null ? params.to.toBytes() : null
-		const valueBytes = (params.value ?? U256.zero()).toBytes()
-		const gasPriceBytes = (params.gasPrice ?? U256.zero()).toBytes()
-		const maxFeeBytes = params.maxFeePerGas !== undefined ? params.maxFeePerGas.toBytes() : null
-		const maxPriorityBytes = (params.maxPriorityFeePerGas ?? U256.zero()).toBytes()
-		const inputBytes = (params.input ?? Bytes.empty()).toBytes()
-
+		const tx = toNativeTransaction(params)
 		let raw: RawExecutionResult | null
 		try {
 			raw = this.backend.executeTx(
 				handle,
-				txType,
-				params.from.toBytes(),
-				toBytes,
-				nonce,
-				gasLimit,
-				valueBytes,
-				gasPriceBytes,
-				maxFeeBytes,
-				maxPriorityBytes,
-				inputBytes,
-				params.disableBalanceCheck ?? false,
+				tx.txType,
+				tx.from,
+				tx.to,
+				tx.nonce,
+				tx.gasLimit,
+				tx.value,
+				tx.gasPrice,
+				tx.maxFeePerGas,
+				tx.maxPriorityFeePerGas,
+				tx.input,
+				tx.disableBalanceCheck,
 			)
 		} catch (error) {
 			throw GuillotineError.executionFailed('Native executeTx threw', cause(error))
@@ -328,6 +555,78 @@ export class GuillotineEvm implements Disposable {
 			throw GuillotineError.executionFailed(`Transaction execution failed: ${this.backend.getLastError()}`)
 		}
 		return toExecutionResult(raw)
+	}
+
+	/**
+	 * Execute the transactions of one block, in order, on Block-STM worker threads and
+	 * commit the post-state. For every thread count the per-transaction results and the
+	 * post-state are those of calling `executeTx` for each transaction in turn.
+	 *
+	 * Opt-in: the EVM must run Osaka (the default) and the transactions must be of
+	 * type 0, 1 or 2. A transaction that fails admission (nonce, balance, intrinsic
+	 * gas, fee caps) makes the block invalid: the call throws `ExecutionFailed` naming
+	 * the transaction index and the state is unchanged.
+	 */
+	async executeBlockParallel(
+		transactions: readonly TransactionParams[],
+		options: BlockExecutionOptions = {},
+	): Promise<BlockExecutionResult> {
+		const handle = this.open()
+		const threads = options.threads ?? DEFAULT_BLOCK_THREADS
+		if (!Number.isInteger(threads) || threads < 1 || threads > MAX_BLOCK_THREADS) {
+			throw GuillotineError.invalidValue(
+				`threads must be an integer between 1 and ${MAX_BLOCK_THREADS}, got ${threads}`,
+			)
+		}
+		const records = new Uint8Array(transactions.length * BLOCK_TX_SIZE)
+		const inputs = transactions.map((params, index) => {
+			const tx = toNativeTransaction(params)
+			encodeBlockTx(records, index, tx)
+			return tx.input
+		})
+		let raw: RawBlockResult | null
+		try {
+			raw = this.backend.executeBlockParallel(handle, records, inputs, threads)
+		} catch (error) {
+			throw GuillotineError.executionFailed('Native executeBlockParallel threw', cause(error))
+		}
+		if (raw === null) {
+			throw GuillotineError.executionFailed(`Block execution failed: ${this.backend.getLastError()}`)
+		}
+		return toBlockResult(raw)
+	}
+
+	/** The execution tiers this EVM runs with, as the native library reports them. */
+	async getExecutionOptions(): Promise<ResolvedExecutionOptions> {
+		const handle = this.open()
+		const out = this.backend.getExecutionOptions(handle)
+		if (out === null) {
+			throw GuillotineError.stateError(`Failed to get execution options: ${this.backend.getLastError()}`)
+		}
+		return decodeExecutionOptions(out)
+	}
+
+	/** JIT counters, or null when this EVM runs without the JIT. */
+	async getJitStats(): Promise<JitStats | null> {
+		const handle = this.open()
+		const out = this.backend.getJitStats(handle)
+		if (out === null) return null
+		if (out.length < JIT_STATS_SIZE) {
+			throw GuillotineError.memoryError(`Native JIT stats hold ${out.length} bytes`)
+		}
+		const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
+		return {
+			nativeFrames: view.getBigUint64(0, true),
+			interpretedFrames: view.getBigUint64(8, true),
+			unhashedFrames: view.getBigUint64(16, true),
+			compileFailures: view.getBigUint64(24, true),
+		}
+	}
+
+	/** True when the native library can run JIT-compiled code on this host. */
+	static async jitSupported(libraryPath?: string): Promise<boolean> {
+		const backend = await loadNativeBackend(libraryPath)
+		return backend.jitSupported()
 	}
 
 	async setBalance(address: Address, balance: U256): Promise<void> {

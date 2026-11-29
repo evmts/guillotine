@@ -1,5 +1,17 @@
 export { GuillotineError, type GuillotineErrorType } from './errors.js'
-export type { BlockInfo, CreateOptions, ExecutionParams, Hardfork, TransactionParams } from './evm/evm.js'
+export type {
+	BlockExecutionOptions,
+	BlockExecutionResult,
+	BlockInfo,
+	BlockTransactionResult,
+	CreateOptions,
+	ExecutionOptions,
+	ExecutionParams,
+	Hardfork,
+	JitStats,
+	ResolvedExecutionOptions,
+	TransactionParams,
+} from './evm/evm.js'
 export { CallType, GuillotineEvm } from './evm/evm.js'
 export type { LogEntry, SelfDestructRecord, StorageAccessRecord } from './evm/execution-result.js'
 export { ExecutionResult } from './evm/execution-result.js'
