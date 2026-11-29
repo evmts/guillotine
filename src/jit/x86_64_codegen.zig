@@ -1,0 +1,575 @@
+//! x86-64 (System V AMD64) code generation for analyzed EVM bytecode.
+//!
+//! The backend shares `analysis.zig`, `Options`, `JitContext`,
+//! `RuntimeHelpers` and `ExitCode` with the AArch64 backend, and follows the
+//! same contract: gas is charged per segment (see `codegen.zig`), stack
+//! bounds are checked once per block, and every exceptional exit consumes all
+//! gas.
+//!
+//! Stack: the EVM stack lives in memory and `x86_64_lower.Stack` models it at
+//! compile time, so constants stay immediates until something needs them in
+//! a slot. Each block starts and ends with every item in memory and r13 on
+//! the top item.
+//!
+//! Jumps: a JUMP or JUMPI whose destination is a known constant is a direct
+//! `jmp`/`jcc rel32` to the target block, and a comparison that feeds such a
+//! JUMPI branches on its flags. Any other jump indexes a table of 32-bit
+//! block offsets that follows the native code and is addressed RIP-relative,
+//! so the code is position independent.
+//!
+//! Register map inside a compiled function (all pinned ones callee-saved):
+//!   r12 ctx  r13 EVM stack top  r14 gas  r15 helpers table
+//!   rbp instruction budget  rbx scratch (saved)
+//!   rax rcx rdx rsi rdi r8-r11 scratch; rdi rsi rdx rcx carry helper arguments.
+//! The prologue pushes six registers and 8 bytes of padding, so rsp is
+//! 16-byte aligned at every helper call.
+
+const std = @import("std");
+const root = @import("root.zig");
+const x86 = @import("x86_64_emitter.zig");
+const analysis = @import("analysis.zig");
+const lower = @import("x86_64_lower.zig");
+
+const ExitCode = root.ExitCode;
+const Emitter = x86.Emitter;
+const Analysis = analysis.Analysis;
+const Instr = analysis.Instr;
+const Kind = analysis.Kind;
+const R = lower.R;
+const ctxOffset = lower.ctxOffset;
+
+pub const Error = lower.Error;
+
+pub const Label = u32;
+const unbound = std.math.maxInt(u32);
+
+/// A rel32 field at byte `at` that must reach `label`.
+const Fixup = struct { at: u32, label: Label };
+
+fn helperOffset(comptime name: []const u8) u16 {
+    return @offsetOf(root.RuntimeHelpers, name);
+}
+
+pub const Codegen = struct {
+    allocator: std.mem.Allocator,
+    e: Emitter,
+    code: []const u8,
+    kinds: *const analysis.KindTable,
+    an: *const Analysis,
+    exp_byte_gas: u8,
+    /// Charge every block against the instruction budget.
+    count_budget: bool = true,
+    /// Byte offset of each label, or `unbound`. Block `i` owns label
+    /// `fixed_labels + i`; labels after the blocks are local.
+    labels: std.ArrayList(u32) = .empty,
+    fixups: std.ArrayList(Fixup) = .empty,
+    /// Set by the first dynamic jump that needs the table.
+    uses_jump_table: bool = false,
+    /// The stack model of the block being emitted. Its emitter pointer is
+    /// set by `generate`, after which the Codegen must not move.
+    st: lower.Stack,
+
+    // Fixed labels, allocated first in this order.
+    pub const epilogue: Label = 0;
+    pub const exit_oog: Label = 1;
+    pub const exit_underflow: Label = 2;
+    pub const exit_overflow: Label = 3;
+    pub const exit_invalid_jump: Label = 4;
+    pub const exit_invalid_opcode: Label = 5;
+    pub const exit_helper_err: Label = 6;
+    pub const jump_table: Label = 7;
+    pub const exit_budget: Label = 8;
+    const fixed_labels = 9;
+
+    /// `an` may still be empty; it must be analyzed before `generate`.
+    pub fn init(
+        allocator: std.mem.Allocator,
+        code: []const u8,
+        kinds: *const analysis.KindTable,
+        an: *const Analysis,
+        exp_byte_gas: u8,
+    ) Codegen {
+        return .{
+            .allocator = allocator,
+            .e = Emitter.init(allocator),
+            .code = code,
+            .kinds = kinds,
+            .an = an,
+            .exp_byte_gas = exp_byte_gas,
+            .st = .{ .e = undefined, .allocator = allocator },
+        };
+    }
+
+    pub fn deinit(self: *Codegen) void {
+        self.e.deinit();
+        self.labels.deinit(self.allocator);
+        self.fixups.deinit(self.allocator);
+        self.st.deinit();
+    }
+
+    fn blockLabel(index: usize) Label {
+        return @intCast(fixed_labels + index);
+    }
+
+    pub fn newLabel(self: *Codegen) error{OutOfMemory}!Label {
+        try self.labels.append(self.allocator, unbound);
+        return @intCast(self.labels.items.len - 1);
+    }
+
+    pub fn bind(self: *Codegen, label: Label) void {
+        self.labels.items[label] = self.e.offset();
+    }
+
+    pub fn jmp(self: *Codegen, label: Label) Error!void {
+        const at = try self.e.jmpPlaceholder();
+        try self.fixups.append(self.allocator, .{ .at = at, .label = label });
+    }
+
+    pub fn jcc(self: *Codegen, cond: x86.Cond, label: Label) Error!void {
+        const at = try self.e.jccPlaceholder(cond);
+        try self.fixups.append(self.allocator, .{ .at = at, .label = label });
+    }
+
+    /// `reg op= amount` for an unsigned amount. Clobbers `R.tmp` when the
+    /// amount does not fit a sign-extended 32-bit immediate.
+    fn aluConst(self: *Codegen, op: x86.Alu, reg: x86.Reg, amount: u64) Error!void {
+        if (std.math.cast(i32, amount)) |imm| return self.e.aluRI(op, reg, imm);
+        try self.e.movImm(R.tmp, amount);
+        try self.e.aluRR(op, reg, R.tmp);
+    }
+
+    /// Gas is never negative here and `amount` is far below 2^63, so the
+    /// subtraction cannot overflow: a negative result is exactly "less".
+    fn chargeGas(self: *Codegen, amount: u64) Error!void {
+        if (amount == 0) return;
+        try self.aluConst(.sub, R.gas, amount);
+        try self.jcc(.l, exit_oog);
+    }
+
+    const saved = [_]x86.Reg{ .rbp, .rbx, .r12, .r13, .r14, .r15 };
+
+    fn prologue(self: *Codegen) Error!void {
+        const e = &self.e;
+        for (saved) |reg| try e.push(reg);
+        // Return address + six pushes = 56 bytes; 8 more align rsp to 16.
+        try e.aluRI(.sub, .rsp, 8);
+        try e.movRR(R.ctx, .rdi);
+        try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
+        try e.load(R.helpers, R.ctx, ctxOffset("helpers"));
+        try e.load(R.budget, R.ctx, ctxOffset("instruction_budget"));
+    }
+
+    fn exits(self: *Codegen) Error!void {
+        const e = &self.e;
+        const stubs = [_]struct { label: Label, code: ExitCode }{
+            .{ .label = exit_oog, .code = .out_of_gas },
+            .{ .label = exit_underflow, .code = .stack_underflow },
+            .{ .label = exit_overflow, .code = .stack_overflow },
+            .{ .label = exit_invalid_jump, .code = .invalid_jump },
+            .{ .label = exit_invalid_opcode, .code = .invalid_opcode },
+            .{ .label = exit_budget, .code = .fallback },
+        };
+        for (stubs) |stub| {
+            self.bind(stub.label);
+            try e.movImm(.rax, @backingInt(stub.code));
+            try self.jmp(exit_helper_err);
+        }
+        // Helper failures keep the helper's code in eax; all are exceptional.
+        self.bind(exit_helper_err);
+        try e.movImm(R.gas, 0);
+
+        self.bind(epilogue);
+        try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
+        try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
+        try e.store32(R.ctx, ctxOffset("exit_code"), .rax);
+        try e.aluRI(.add, .rsp, 8);
+        var index = saved.len;
+        while (index > 0) : (index -= 1) try e.pop(saved[index - 1]);
+        try e.ret();
+    }
+
+    fn exitWith(self: *Codegen, code: ExitCode) Error!void {
+        try self.e.movImm(.rax, @backingInt(code));
+        try self.jmp(epilogue);
+    }
+
+    /// Stores stack pointer and gas, calls `helper(ctx[, arg])`, reloads
+    /// both, and exits on a nonzero return code. The stack must be flushed
+    /// and synced; the caller records the helper's stack effect.
+    pub fn ctxCallBody(self: *Codegen, offset: u16, arg: ?u32) Error!void {
+        const e = &self.e;
+        try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
+        try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
+        try e.movRR(.rdi, R.ctx);
+        if (arg) |value| try e.movImm(.rsi, value);
+        try e.callMem(R.helpers, offset);
+        try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
+        try e.testRR32(.rax, .rax);
+        try self.jcc(.ne, exit_helper_err);
+    }
+
+    fn ctxCall(self: *Codegen, offset: u16, arg: ?u32, pops: usize, pushes: usize) Error!void {
+        try self.st.flush();
+        try self.st.sync();
+        try self.ctxCallBody(offset, arg);
+        try self.st.afterCall(pops, pushes);
+    }
+
+    /// Calls the opcode's host trampoline on the flushed stack. A null
+    /// trampoline ends the run with a fallback before the call.
+    fn emitHost(self: *Codegen, instr: Instr) Error!void {
+        const e = &self.e;
+        const shape = instr.shape();
+        try self.st.flush();
+        try self.st.sync();
+        try e.load(.rax, R.helpers, shape.helper);
+        try e.testRR(.rax, .rax);
+        try self.jcc(.e, exit_budget);
+        try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
+        try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
+        try e.movRR(.rdi, R.ctx);
+        try e.callReg(.rax);
+        try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
+        try e.testRR32(.rax, .rax);
+        try self.jcc(.ne, exit_helper_err);
+        try self.st.afterCall(shape.pops, shape.pushes);
+        if (instr.kind == .host_exit) try self.exitWith(.stop);
+    }
+
+    /// Jumps to the destination stored at `[r13 + at]` through the jump
+    /// table. Without any JUMPDEST every destination is invalid and no table
+    /// exists.
+    fn dynamicJump(self: *Codegen, at: i32) Error!void {
+        const e = &self.e;
+        if (self.an.table_len == 0) return self.jmp(exit_invalid_jump);
+        self.uses_jump_table = true;
+        try e.load(.rax, R.sp, at + 8);
+        try e.aluRM(.@"or", .rax, R.sp, at + 16);
+        try e.aluRM(.@"or", .rax, R.sp, at + 24);
+        try self.jcc(.ne, exit_invalid_jump);
+        try e.load(.rax, R.sp, at);
+        try self.aluConst(.cmp, .rax, self.an.table_len);
+        try self.jcc(.ae, exit_invalid_jump);
+        const rel = try e.leaRipPlaceholder(.rcx);
+        try self.fixups.append(self.allocator, .{ .at = rel, .label = jump_table });
+        try e.movsxdIndexed(.rdx, .rcx, .rax);
+        try e.testRR(.rdx, .rdx);
+        try self.jcc(.e, exit_invalid_jump);
+        try e.aluRR(.add, .rcx, .rdx);
+        try e.jmpReg(.rcx);
+    }
+
+    fn staticTarget(self: *Codegen, target: u256) Label {
+        const index = self.an.destBlock(target) orelse return exit_invalid_jump;
+        return blockLabel(index);
+    }
+
+    /// Static gas of the segment that starts at `start`, within one block.
+    fn segmentGas(self: *const Codegen, start: u32, end_pc: u32) u64 {
+        var total: u64 = 0;
+        var pc = start;
+        while (pc < end_pc) {
+            const instr = Instr.decode(self.code, self.kinds, pc);
+            total += instr.shape().gas;
+            if (instr.kind.endsSegment()) break;
+            pc = instr.next();
+        }
+        return total;
+    }
+
+    fn emitBlock(self: *Codegen, index: usize) Error!void {
+        const e = &self.e;
+        const block = self.an.blocks.items[index];
+        self.bind(blockLabel(index));
+
+        if (self.count_budget) {
+            try self.aluConst(.sub, R.budget, block.count);
+            try self.jcc(.b, exit_budget);
+        }
+        try self.chargeGas(self.segmentGas(block.start_pc, block.end_pc));
+        if (block.min_stack > 0) {
+            try e.load(.rax, R.ctx, ctxOffset("stack_base"));
+            try e.aluRR(.sub, .rax, R.sp);
+            try self.aluConst(.cmp, .rax, @as(u64, block.min_stack) * 32);
+            try self.jcc(.b, exit_underflow);
+        }
+        if (block.max_growth > 0) {
+            try e.movRR(.rax, R.sp);
+            try e.aluRM(.sub, .rax, R.ctx, ctxOffset("stack_limit"));
+            try self.aluConst(.cmp, .rax, @as(u64, block.max_growth) * 32);
+            try self.jcc(.b, exit_overflow);
+        }
+
+        try self.st.begin(block.min_stack);
+        var pc: u32 = block.start_pc;
+        var segment_ended = false;
+        while (pc < block.end_pc) {
+            if (segment_ended) try self.chargeGas(self.segmentGas(pc, block.end_pc));
+            const instr = Instr.decode(self.code, self.kinds, pc);
+            segment_ended = instr.kind.endsSegment();
+            pc = try self.emitInstr(instr, block.end_pc);
+        }
+        if (block.falls_through) {
+            try self.st.flush();
+            try self.st.sync();
+            if (index + 1 == self.an.blocks.items.len) try self.exitWith(.stop);
+        }
+    }
+
+    /// Emits one instruction and returns the pc of the next one to emit. A
+    /// comparison consumes the ISZEROs that follow it, and a JUMPI with a
+    /// constant destination after those.
+    fn emitInstr(self: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
+        const st = &self.st;
+        const helper = instr.shape().helper;
+        switch (instr.kind) {
+            .push => try st.pushConst(instr.immediate(self.code)),
+            .pc => try st.pushConst(instr.pc),
+            .pop => try st.drop(1),
+            .dup => try lower.dup(st, instr.op - 0x7F),
+            .swap => try lower.swap(st, instr.op - 0x8F),
+            .calldatasize => try self.pushField(ctxOffset("calldata_len")),
+            .codesize => try st.pushConst(self.code.len),
+            .env_address, .env_word => try self.pushEnv(instr),
+            .msize => try self.pushField(ctxOffset("memory_len")),
+            .gas => try lower.pushReg(st, R.gas),
+            .add, .sub, .and_, .or_, .xor => try lower.binary(st, instr.op),
+            .mul => try lower.mul(st),
+            .lt, .gt, .slt, .sgt, .eq, .iszero => return self.emitCompare(instr, end_pc),
+            .not => try lower.not(st),
+            .binary_helper => switch (instr.op) {
+                0x04, 0x06 => try lower.divMod(self, instr),
+                else => try lower.pureHelper(self, instr),
+            },
+            .unary_helper => try lower.clz(self),
+            .ternary_helper => try lower.pureHelper(self, instr),
+            .calldataload => try lower.loadWord(self, .calldataload, helper),
+            .mload => try lower.loadWord(self, .mload, helper),
+            .mstore => try lower.storeWord(self, .mstore, helper),
+            .mstore8 => try lower.storeWord(self, .mstore8, helper),
+            .exp => try self.ctxCall(helper, self.exp_byte_gas, 2, 1),
+            .keccak => try self.ctxCall(helper, null, 2, 1),
+            .mcopy => try self.ctxCall(helper, null, 3, 0),
+            .host, .host_exit => try self.emitHost(instr),
+            .stop, .invalid, .jumpdest, .ret, .revert, .jump, .jumpi => try self.emitControl(instr.kind),
+            .unsupported => return error.UnsupportedOpcode,
+        }
+        return instr.next();
+    }
+
+    /// Pushes the 64-bit context field at `field`.
+    fn pushField(self: *Codegen, field: i32) Error!void {
+        try self.e.load(.rax, R.ctx, field);
+        try lower.pushReg(&self.st, .rax);
+    }
+
+    /// Pushes ADDRESS, CALLER (three limbs; the fourth is zero by contract)
+    /// or CALLVALUE from the context.
+    fn pushEnv(self: *Codegen, instr: Instr) Error!void {
+        const e = &self.e;
+        const field: i32 = instr.shape().helper;
+        const count: i32 = if (instr.kind == .env_address) 3 else 4;
+        try self.st.pushMem();
+        const dest = self.st.disp(0);
+        var limb: i32 = 0;
+        while (limb < count) : (limb += 1) {
+            try e.load(.rax, R.ctx, field + 8 * limb);
+            try e.store(R.sp, dest + 8 * limb, .rax);
+        }
+        if (count == 3) try e.storeImm32(R.sp, dest + 24, 0);
+    }
+
+    /// The flush and sync between a comparison and its branch are MOVs and
+    /// one LEA, none of which changes a flag.
+    fn emitCompare(self: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
+        const st = &self.st;
+        var cond = (try lower.compare(st, instr.op)) orelse return instr.next();
+        var pc = instr.next();
+        while (pc < end_pc) {
+            const following = Instr.decode(self.code, self.kinds, pc);
+            if (following.kind != .iszero) break;
+            cond = cond.invert();
+            pc = following.next();
+        }
+        if (pc < end_pc) {
+            const push = Instr.decode(self.code, self.kinds, pc);
+            if (push.kind == .push and push.next() < end_pc) {
+                const jump = Instr.decode(self.code, self.kinds, push.next());
+                if (jump.kind == .jumpi) {
+                    try st.flush();
+                    try st.sync();
+                    try self.jcc(cond, self.staticTarget(push.immediate(self.code)));
+                    return jump.next();
+                }
+            }
+        }
+        try lower.pushBool(st, cond);
+        return pc;
+    }
+
+    fn emitControl(self: *Codegen, kind: Kind) Error!void {
+        const st = &self.st;
+        switch (kind) {
+            .stop => {
+                try st.flush();
+                try st.sync();
+                try self.exitWith(.stop);
+            },
+            .invalid => try self.jmp(exit_invalid_opcode),
+            .jumpdest => {},
+            .ret, .revert => {
+                const revert = kind == .revert;
+                try self.ctxCall(helperOffset("ret"), @intFromBool(revert), 2, 0);
+                try self.exitWith(if (revert) .revert else .return_ok);
+            },
+            .jump => {
+                // An unknown destination is always in its slot.
+                const dest = try st.known(0);
+                try st.drop(1);
+                try st.flush();
+                try st.sync();
+                try self.jumpTo(dest, -32);
+            },
+            .jumpi => try self.emitJumpi(),
+            else => return error.UnsupportedOpcode,
+        }
+    }
+
+    /// Jumps to a known destination directly, else to the one in the slot at
+    /// `[r13 + at]`.
+    fn jumpTo(self: *Codegen, dest: ?u256, at: i32) Error!void {
+        const target = dest orelse return self.dynamicJump(at);
+        try self.jmp(self.staticTarget(target));
+    }
+
+    /// JUMPI. An unknown operand is always in its slot. Once both operands
+    /// are popped and the stack is synced, the destination's slot is at
+    /// `[r13 - 64]` and the condition's at `[r13 - 32]`.
+    fn emitJumpi(self: *Codegen) Error!void {
+        const st = &self.st;
+        const e = &self.e;
+        const dest = try st.known(0);
+        const condition = try st.known(1);
+        try st.drop(2);
+        try st.flush();
+        try st.sync();
+        if (condition) |value| {
+            if (value != 0) try self.jumpTo(dest, -64);
+            return;
+        }
+        try e.load(.rax, R.sp, -32);
+        try e.aluRM(.@"or", .rax, R.sp, -24);
+        try e.aluRM(.@"or", .rax, R.sp, -16);
+        try e.aluRM(.@"or", .rax, R.sp, -8);
+        if (dest) |target| return self.jcc(.ne, self.staticTarget(target));
+        const skip = try self.newLabel();
+        try self.jcc(.e, skip);
+        try self.dynamicJump(-64);
+        self.bind(skip);
+    }
+
+    /// Emits all code and the jump table (when a dynamic jump needs it), then
+    /// patches branches. Returns the size of the native code in bytes; the
+    /// table, if any, follows it.
+    pub fn generate(self: *Codegen) Error!usize {
+        self.st.e = &self.e;
+        const blocks = self.an.blocks.items;
+        try self.e.buf.ensureTotalCapacity(self.allocator, self.code.len * 24 + 256);
+        try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 2 + 64);
+        try self.fixups.ensureTotalCapacity(self.allocator, blocks.len * 8 + 64);
+        try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + blocks.len);
+        try self.prologue();
+        for (0..blocks.len) |index| try self.emitBlock(index);
+        try self.exits();
+        const native_len = self.e.offset();
+        if (self.uses_jump_table) try self.emitJumpTable();
+        for (self.fixups.items) |f| {
+            const target = self.labels.items[f.label];
+            if (target == unbound) return error.UnboundLabel;
+            try self.e.patchRel32(f.at, target);
+        }
+        return native_len;
+    }
+
+    /// Dense table indexed by pc: block offset minus table offset as a
+    /// little-endian i32, or 0 when the pc is not a JUMPDEST. Blocks precede
+    /// the table, so no valid entry is 0.
+    fn emitJumpTable(self: *Codegen) Error!void {
+        self.bind(jump_table);
+        const table_offset: i64 = self.e.offset();
+        const table_start = self.e.buf.items.len;
+        try self.e.buf.appendNTimes(self.allocator, 0, @as(usize, self.an.table_len) * 4);
+        for (self.an.blocks.items, 0..) |block, index| {
+            if (!block.is_dest) continue;
+            const target: i64 = self.labels.items[blockLabel(index)];
+            const rel = std.math.cast(i32, target - table_offset) orelse return error.BranchOutOfRange;
+            const entry = self.e.buf.items[table_start + @as(usize, block.start_pc) * 4 ..][0..4];
+            std.mem.writeInt(i32, entry, rel, .little);
+        }
+    }
+};
+
+const testing = std.testing;
+
+fn generateFor(code: []const u8, options: root.Options, out: *std.ArrayList(u8)) !usize {
+    const allocator = testing.allocator;
+    const kinds = analysis.kindTable(options);
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try testing.expect(try analysis.analyze(allocator, code, &kinds, &an));
+    var cg = Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
+    defer cg.deinit();
+    cg.count_budget = options.instruction_budget;
+    const native_len = try cg.generate();
+    try out.appendSlice(allocator, cg.e.bytes());
+    return native_len;
+}
+
+test "prologue saves the callee-saved registers and aligns the stack" {
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(testing.allocator);
+    const native_len = try generateFor(&.{0x00}, .{}, &bytes);
+    try testing.expectEqual(bytes.items.len, native_len);
+    // push rbp, rbx, r12, r13, r14, r15; sub rsp, 8; mov r12, rdi
+    try testing.expectEqualSlices(u8, &.{
+        0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+        0x48, 0x83, 0xEC, 0x08, 0x49, 0x89, 0xFC,
+    }, bytes.items[0..17]);
+    // add rsp, 8; pop r15, r14, r13, r12, rbx, rbp; ret
+    try testing.expectEqualSlices(u8, &.{
+        0x48, 0x83, 0xC4, 0x08, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0x5D, 0xC3,
+    }, bytes.items[bytes.items.len - 15 ..]);
+}
+
+test "a jump table follows the code only when a jump is dynamic" {
+    var static_jump: std.ArrayList(u8) = .empty;
+    defer static_jump.deinit(testing.allocator);
+    // PUSH1 3 JUMP JUMPDEST STOP
+    const static_len = try generateFor(&.{ 0x60, 0x03, 0x56, 0x5B, 0x00 }, .{}, &static_jump);
+    try testing.expectEqual(static_jump.items.len, static_len);
+
+    var dynamic_jump: std.ArrayList(u8) = .empty;
+    defer dynamic_jump.deinit(testing.allocator);
+    // CALLDATASIZE JUMP JUMPDEST STOP: the table covers pcs 0..2.
+    const dynamic_len = try generateFor(&.{ 0x36, 0x56, 0x5B, 0x00 }, .{}, &dynamic_jump);
+    try testing.expectEqual(dynamic_len + 3 * 4, dynamic_jump.items.len);
+    const table = dynamic_jump.items[dynamic_len..];
+    try testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, table[0..4], .little));
+    try testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, table[4..8], .little));
+    try testing.expect(std.mem.readInt(i32, table[8..12], .little) < 0);
+}
+
+test "constant operands fold away: the code is as long as one PUSH" {
+    var folded: std.ArrayList(u8) = .empty;
+    defer folded.deinit(testing.allocator);
+    // PUSH1 2 PUSH1 3 ADD PUSH1 4 MUL STOP
+    _ = try generateFor(&.{ 0x60, 0x02, 0x60, 0x03, 0x01, 0x60, 0x04, 0x02, 0x00 }, .{}, &folded);
+    var single: std.ArrayList(u8) = .empty;
+    defer single.deinit(testing.allocator);
+    // PUSH1 20 STOP
+    _ = try generateFor(&.{ 0x60, 0x14, 0x00 }, .{}, &single);
+    try testing.expectEqual(single.items.len, folded.items.len);
+}

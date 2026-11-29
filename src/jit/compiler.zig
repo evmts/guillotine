@@ -1,11 +1,15 @@
-//! EVM bytecode to AArch64 compiler.
+//! EVM bytecode to native code compiler, with an AArch64 and an x86-64
+//! backend.
 //!
 //! Pipeline: split live code into basic blocks with stack bounds
 //! (`analysis.zig`) -> emit native code, gas segments and the optional jump
-//! table, patch branches (`codegen.zig`) -> map into executable memory.
+//! table, patch branches (`codegen.zig` for AArch64, `x86_64_codegen.zig` for
+//! x86-64) -> map into executable memory.
 //!
-//! `assemble` runs the pipeline up to the machine code on any host. `compile`
-//! also maps the code and exists only where it can run (`native_supported`).
+//! `assemble` (AArch64) and `assembleX86_64` run the pipeline up to the
+//! machine code on any host, so both backends are compiled and tested
+//! everywhere. `compile` uses the backend of the target CPU, also maps the
+//! code, and exists only where it can run (`native_supported`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,6 +17,7 @@ const root = @import("root.zig");
 const jit_mem = @import("jit_mem.zig");
 const analysis = @import("analysis.zig");
 const codegen = @import("codegen.zig");
+const x86_64_codegen = @import("x86_64_codegen.zig");
 const options_mod = @import("options.zig");
 
 const JitContext = root.JitContext;
@@ -23,7 +28,10 @@ pub const Options = options_mod.Options;
 pub const Fork = options_mod.Fork;
 
 /// True when `compile` can produce native code on this target.
-pub const native_supported = builtin.cpu.arch == .aarch64 and jit_mem.supported;
+pub const native_supported = switch (builtin.cpu.arch) {
+    .aarch64, .x86_64 => jit_mem.supported,
+    else => false,
+};
 
 pub const EntryFn = *const fn (ctx: *JitContext) callconv(.c) u32;
 
@@ -41,6 +49,10 @@ pub const RunError = error{ InvalidContext, InvalidExitCode };
 /// overwritten those items and the first `memory_len` bytes; such a host must
 /// snapshot them itself. `memory_ptr` and `memory_cap` may have grown; bytes
 /// past `memory_len` are zeroed again by the next expansion.
+///
+/// Exceptional halt contract: when `run` returns an exceptional code,
+/// `gas_remaining` is 0 and `stack_ptr` holds its value from entry. The
+/// stack items below it and the memory contents are unspecified.
 pub const RunGuard = struct {
     uses_keccak: bool,
     replay_exceptional_halts: bool,
@@ -100,6 +112,10 @@ pub const RunGuard = struct {
         const exit = std.enums.fromInt(ExitCode, rc) orelse return error.InvalidExitCode;
         if (exit == .fallback) return fallback(ctx, entry);
         if (self.replay_exceptional_halts and exit.isExceptional()) return fallback(ctx, entry);
+        // An exceptional halt discards the stack. Where native code stopped
+        // inside a block depends on the backend, so the entry value is
+        // restored: both backends then leave the same context.
+        if (exit.isExceptional()) ctx.stack_ptr = entry.stack_ptr;
         return exit;
     }
 };
@@ -136,7 +152,7 @@ pub const Program = struct {
     }
 };
 
-/// Position-independent machine code that is not mapped. Its first word is
+/// Position-independent AArch64 machine code that is not mapped. Its first word is
 /// the entry point of a `EntryFn`; it must be loaded at a 4 KiB boundary.
 pub const Assembly = struct {
     /// Native code followed by the jump table, if any.
@@ -207,19 +223,73 @@ pub fn assemble(allocator: std.mem.Allocator, code: []const u8, options: Options
     };
 }
 
-/// Compiles `code` and maps it for execution. Returns null when the target
-/// has no native backend or `assemble` would return null.
-pub fn compile(allocator: std.mem.Allocator, code: []const u8, options: Options) CompileError!?Program {
-    if (comptime !native_supported) return null;
+/// Position-independent x86-64 (System V) machine code that is not mapped.
+/// Its first byte is the entry point of a `EntryFn`.
+pub const X86_64Assembly = struct {
+    /// Native code followed by the jump table, if any.
+    code: []u8,
+    /// Bytes of native code, excluding the jump table.
+    native_len: usize,
+    uses_keccak: bool,
+    replay_exceptional_halts: bool,
+
+    pub fn deinit(self: *X86_64Assembly, allocator: std.mem.Allocator) void {
+        allocator.free(self.code);
+        self.code = &.{};
+    }
+
+    pub fn bytes(self: *const X86_64Assembly) []const u8 {
+        return self.code;
+    }
+
+    /// Bytes of the jump table: 0 unless the program has a dynamic jump.
+    pub fn tableLen(self: *const X86_64Assembly) usize {
+        return self.code.len - self.native_len;
+    }
+
+    pub fn guard(self: *const X86_64Assembly) RunGuard {
+        return .{ .uses_keccak = self.uses_keccak, .replay_exceptional_halts = self.replay_exceptional_halts };
+    }
+};
+
+/// Analyzes `code` and fills `cg` with x86-64 machine code. Returns null
+/// when the code is ineligible.
+fn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Codegen) AssembleError!?Built {
+    if (code.len == 0 or code.len > max_code_size) return null;
+    if (!try analysis.analyze(cg.allocator, code, cg.kinds, an)) return null;
+    const native_len = cg.generate() catch |err| switch (err) {
+        // Code whose native form outgrows a rel32 branch is left to the
+        // interpreter.
+        error.BranchOutOfRange => return null,
+        error.UnsupportedOpcode => return error.UnsupportedOpcode,
+        error.UnboundLabel => return error.UnboundLabel,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return .{ .native_len = native_len, .uses_keccak = an.uses_keccak };
+}
+
+/// Compiles `code` to x86-64 machine code on any host. Returns null when
+/// the code is empty or larger than `max_code_size`, or live code uses an
+/// unsupported opcode.
+pub fn assembleX86_64(allocator: std.mem.Allocator, code: []const u8, options: Options) AssembleError!?X86_64Assembly {
     const kinds = analysis.kindTable(options);
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
-    var cg = codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
+    var cg = x86_64_codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
-    const built = (try build(code, &an, &cg)) orelse return null;
+    const built = (try buildX86_64(code, &an, &cg)) orelse return null;
+    return .{
+        .code = try cg.e.buf.toOwnedSlice(allocator),
+        .native_len = built.native_len,
+        .uses_keccak = built.uses_keccak,
+        .replay_exceptional_halts = options.replay_exceptional_halts,
+    };
+}
 
-    var mem = try jit_mem.ExecMemory.create(cg.e.bytes());
+/// Maps finished machine code and wraps it as a `Program`.
+fn mapProgram(machine_code: []const u8, built: Built, options: Options) CompileError!Program {
+    var mem = try jit_mem.ExecMemory.create(machine_code);
     errdefer mem.deinit();
     return .{
         .mem = mem,
@@ -227,5 +297,39 @@ pub fn compile(allocator: std.mem.Allocator, code: []const u8, options: Options)
         .uses_keccak = built.uses_keccak,
         .native_len = built.native_len,
         .replay_exceptional_halts = options.replay_exceptional_halts,
+    };
+}
+
+fn compileAarch64(allocator: std.mem.Allocator, code: []const u8, options: Options) CompileError!?Program {
+    const kinds = analysis.kindTable(options);
+    var an: analysis.Analysis = .{};
+    defer an.deinit(allocator);
+    var cg = codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
+    defer cg.deinit();
+    cg.count_budget = options.instruction_budget;
+    const built = (try build(code, &an, &cg)) orelse return null;
+    return try mapProgram(cg.e.bytes(), built, options);
+}
+
+fn compileX86_64(allocator: std.mem.Allocator, code: []const u8, options: Options) CompileError!?Program {
+    const kinds = analysis.kindTable(options);
+    var an: analysis.Analysis = .{};
+    defer an.deinit(allocator);
+    var cg = x86_64_codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
+    defer cg.deinit();
+    cg.count_budget = options.instruction_budget;
+    const built = (try buildX86_64(code, &an, &cg)) orelse return null;
+    return try mapProgram(cg.e.bytes(), built, options);
+}
+
+/// Compiles `code` with the target CPU's backend and maps it for execution.
+/// Returns null when the target has no native backend or the backend's
+/// assembler would return null.
+pub fn compile(allocator: std.mem.Allocator, code: []const u8, options: Options) CompileError!?Program {
+    if (comptime !native_supported) return null;
+    return switch (comptime builtin.cpu.arch) {
+        .aarch64 => compileAarch64(allocator, code, options),
+        .x86_64 => compileX86_64(allocator, code, options),
+        else => null,
     };
 }

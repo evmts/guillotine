@@ -1,5 +1,5 @@
-//! Guillotine native JIT: compiles hot, side-effect-free EVM bytecode into
-//! AArch64 machine code.
+//! Guillotine native JIT: compiles hot EVM bytecode into AArch64 or x86-64
+//! (System V) machine code.
 //!
 //! Scope: without `Options.stateful` the supported opcode set is pure
 //! computation, memory, calldata reads, control flow, and RETURN/REVERT, so a
@@ -34,17 +34,21 @@ pub const lower = @import("lower.zig");
 pub const fast_paths = @import("fast_paths.zig");
 pub const ops = @import("ops.zig");
 pub const codegen = @import("codegen.zig");
+pub const x86_64_lower = @import("x86_64_lower.zig");
+pub const x86_64_codegen = @import("x86_64_codegen.zig");
 pub const compiler = @import("compiler.zig");
 pub const jit_cache = @import("jit_cache.zig");
 pub const host_trampolines = @import("host_trampolines.zig");
 
 pub const Program = compiler.Program;
 pub const Assembly = compiler.Assembly;
+pub const X86_64Assembly = compiler.X86_64Assembly;
 pub const RunGuard = compiler.RunGuard;
 pub const Options = options.Options;
 pub const Fork = options.Fork;
 pub const compile = compiler.compile;
 pub const assemble = compiler.assemble;
+pub const assembleX86_64 = compiler.assembleX86_64;
 pub const JitCache = jit_cache.JitCache;
 
 pub const stack_capacity = 1024;
@@ -254,6 +258,8 @@ test {
     _ = fast_paths;
     _ = ops;
     _ = codegen;
+    _ = x86_64_lower;
+    _ = x86_64_codegen;
     _ = compiler;
     _ = jit_cache;
     _ = host_trampolines;

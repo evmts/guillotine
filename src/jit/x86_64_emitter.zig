@@ -2,9 +2,9 @@
 //!
 //! Covers the instruction subset a 256-bit limb backend needs: 64-bit moves,
 //! loads and stores with base+disp32 addressing, add/adc/sub/sbb/and/or/xor/
-//! cmp, mul, setcc, push/pop, jumps, calls, and 128-bit SSE loads/stores.
-//! The compiler does not yet generate x86-64 code: `compiler.compile`
-//! returns null on x86-64 so the host falls back to the interpreter.
+//! cmp (register, memory and immediate forms), mul, div, bsr, bswap, setcc,
+//! push/pop, jumps, calls, RIP-relative lea, and 128-bit SSE loads/stores.
+//! `x86_64_codegen.zig` builds the System V backend on it.
 //! Encodings are checked against clang's assembler in the tests below.
 
 const std = @import("std");
@@ -39,6 +39,7 @@ pub const Reg = enum(u4) {
 /// XMM registers 0-15.
 pub const Xmm = u4;
 
+/// Condition codes. Each pair differs in bit 0, so `invert` flips that bit.
 pub const Cond = enum(u4) {
     o = 0,
     no = 1,
@@ -54,6 +55,25 @@ pub const Cond = enum(u4) {
     ge = 13,
     le = 14,
     g = 15,
+
+    pub fn invert(self: Cond) Cond {
+        return switch (self) {
+            .o => .no,
+            .no => .o,
+            .b => .ae,
+            .ae => .b,
+            .e => .ne,
+            .ne => .e,
+            .be => .a,
+            .a => .be,
+            .s => .ns,
+            .ns => .s,
+            .l => .ge,
+            .ge => .l,
+            .le => .g,
+            .g => .le,
+        };
+    }
 };
 
 /// Two-operand ALU operations: the /digit for the 0x81 group and the opcode
@@ -205,6 +225,105 @@ pub const Emitter = struct {
         try self.byte(0x81);
         try self.modrmReg(@backingInt(op), dst.low());
         try self.imm32(value);
+    }
+
+    /// op [base + disp], src.
+    pub fn aluMR(self: *Emitter, op: Alu, base: Reg, disp: i32, src: Reg) Error!void {
+        try self.rex(true, src.ext(), 0, base.ext());
+        try self.byte(op.rmFromReg());
+        try self.modrmMem(src.low(), base, disp);
+    }
+
+    /// MOV qword [base + disp], simm32 (sign-extended to 64 bits).
+    pub fn storeImm32(self: *Emitter, base: Reg, disp: i32, value: i32) Error!void {
+        try self.rex(true, 0, 0, base.ext());
+        try self.byte(0xC7);
+        try self.modrmMem(0, base, disp);
+        try self.imm32(value);
+    }
+
+    /// MOV dword [base + disp], src32.
+    pub fn store32(self: *Emitter, base: Reg, disp: i32, src: Reg) Error!void {
+        if (src.ext() != 0 or base.ext() != 0) try self.rex(false, src.ext(), 0, base.ext());
+        try self.byte(0x89);
+        try self.modrmMem(src.low(), base, disp);
+    }
+
+    /// MOV byte [base + disp], src8. REX makes sil/dil/r8b.. addressable.
+    pub fn store8(self: *Emitter, base: Reg, disp: i32, src: Reg) Error!void {
+        if (@backingInt(src) >= 4 or base.ext() != 0) try self.rex(false, src.ext(), 0, base.ext());
+        try self.byte(0x88);
+        try self.modrmMem(src.low(), base, disp);
+    }
+
+    /// TEST a, b (64-bit).
+    pub fn testRR(self: *Emitter, a: Reg, b: Reg) Error!void {
+        try self.rex(true, b.ext(), 0, a.ext());
+        try self.byte(0x85);
+        try self.modrmReg(b.low(), a.low());
+    }
+
+    /// TEST a32, b32.
+    pub fn testRR32(self: *Emitter, a: Reg, b: Reg) Error!void {
+        if (a.ext() != 0 or b.ext() != 0) try self.rex(false, b.ext(), 0, a.ext());
+        try self.byte(0x85);
+        try self.modrmReg(b.low(), a.low());
+    }
+
+    /// DIV src: rax = rdx:rax / src, rdx = remainder (unsigned).
+    pub fn div(self: *Emitter, src: Reg) Error!void {
+        try self.rex(true, 0, 0, src.ext());
+        try self.byte(0xF7);
+        try self.modrmReg(6, src.low());
+    }
+
+    /// BSR dst, src: index of the highest set bit; undefined for src == 0.
+    pub fn bsr(self: *Emitter, dst: Reg, src: Reg) Error!void {
+        try self.rex(true, dst.ext(), 0, src.ext());
+        try self.byte(0x0F);
+        try self.byte(0xBD);
+        try self.modrmReg(dst.low(), src.low());
+    }
+
+    /// BSWAP reg (64-bit).
+    pub fn bswap(self: *Emitter, reg: Reg) Error!void {
+        try self.rex(true, 0, 0, reg.ext());
+        try self.byte(0x0F);
+        try self.byte(0xC8 + reg.low());
+    }
+
+    /// NOT qword [base + disp].
+    pub fn notMem(self: *Emitter, base: Reg, disp: i32) Error!void {
+        try self.rex(true, 0, 0, base.ext());
+        try self.byte(0xF7);
+        try self.modrmMem(2, base, disp);
+    }
+
+    /// LEA dst, [rip + rel32] placeholder; returns the offset of the rel32
+    /// field, which `patchRel32` points at a byte offset.
+    pub fn leaRipPlaceholder(self: *Emitter, dst: Reg) Error!u32 {
+        try self.rex(true, dst.ext(), 0, 0);
+        try self.byte(0x8D);
+        try self.byte(0x05 | dst.low() << 3);
+        const at = self.offset();
+        try self.imm32(0);
+        return at;
+    }
+
+    /// MOVSXD dst, dword [base + index * 4]. `base` must not be rbp or r13
+    /// and `index` must not be rsp: those encodings mean something else.
+    pub fn movsxdIndexed(self: *Emitter, dst: Reg, base: Reg, index: Reg) Error!void {
+        try self.rex(true, dst.ext(), index.ext(), base.ext());
+        try self.byte(0x63);
+        try self.byte(0x04 | dst.low() << 3);
+        try self.byte(0x80 | index.low() << 3 | base.low());
+    }
+
+    /// CALL reg.
+    pub fn callReg(self: *Emitter, reg: Reg) Error!void {
+        if (reg.ext() != 0) try self.rex(false, 0, 0, 1);
+        try self.byte(0xFF);
+        try self.modrmReg(2, reg.low());
     }
 
     /// MUL src: rdx:rax = rax * src (unsigned).
@@ -457,6 +576,165 @@ test "x86_64 encodings match clang" {
             return error.TestUnexpectedResult;
         }
         start = end;
+    }
+}
+
+// Expected bytes from `clang -c -target x86_64-apple-macos`, as above.
+test "x86_64 codegen encodings match clang" {
+    const Case = struct { text: []const u8, want: []const u8, emit: *const fn (*Emitter) Error!void };
+    const E = Emitter;
+    const cases = [_]Case{
+        .{ .text = "movq $0, 8(%r13)", .want = &.{ 0x49, 0xC7, 0x45, 0x08, 0, 0, 0, 0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.storeImm32(.r13, 8, 0);
+            }
+        }.f },
+        .{ .text = "movq $-1, 256(%r13)", .want = &.{ 0x49, 0xC7, 0x85, 0x00, 0x01, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.storeImm32(.r13, 256, -1);
+            }
+        }.f },
+        .{ .text = "movq $0x7fffffff, -32(%r13)", .want = &.{ 0x49, 0xC7, 0x45, 0xE0, 0xFF, 0xFF, 0xFF, 0x7F }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.storeImm32(.r13, -32, 0x7FFF_FFFF);
+            }
+        }.f },
+        .{ .text = "movq $5, (%r12)", .want = &.{ 0x49, 0xC7, 0x04, 0x24, 0x05, 0, 0, 0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.storeImm32(.r12, 0, 5);
+            }
+        }.f },
+        .{ .text = "movl %eax, 96(%r12)", .want = &.{ 0x41, 0x89, 0x44, 0x24, 0x60 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.store32(.r12, 96, .rax);
+            }
+        }.f },
+        .{ .text = "movb %cl, (%rax)", .want = &.{ 0x88, 0x08 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.store8(.rax, 0, .rcx);
+            }
+        }.f },
+        .{ .text = "movb %sil, 3(%r9)", .want = &.{ 0x41, 0x88, 0x71, 0x03 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.store8(.r9, 3, .rsi);
+            }
+        }.f },
+        .{ .text = "movb %al, 31(%rbx)", .want = &.{ 0x88, 0x43, 0x1F }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.store8(.rbx, 31, .rax);
+            }
+        }.f },
+        .{ .text = "testq %rcx, %rcx", .want = &.{ 0x48, 0x85, 0xC9 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.testRR(.rcx, .rcx);
+            }
+        }.f },
+        .{ .text = "testq %r10, %rdx", .want = &.{ 0x4C, 0x85, 0xD2 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.testRR(.rdx, .r10);
+            }
+        }.f },
+        .{ .text = "testl %eax, %eax", .want = &.{ 0x85, 0xC0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.testRR32(.rax, .rax);
+            }
+        }.f },
+        .{ .text = "divq %rcx", .want = &.{ 0x48, 0xF7, 0xF1 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.div(.rcx);
+            }
+        }.f },
+        .{ .text = "divq %r9", .want = &.{ 0x49, 0xF7, 0xF1 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.div(.r9);
+            }
+        }.f },
+        .{ .text = "bsrq %rax, %rax", .want = &.{ 0x48, 0x0F, 0xBD, 0xC0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.bsr(.rax, .rax);
+            }
+        }.f },
+        .{ .text = "bsrq %r8, %rdx", .want = &.{ 0x49, 0x0F, 0xBD, 0xD0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.bsr(.rdx, .r8);
+            }
+        }.f },
+        .{ .text = "bswapq %rcx", .want = &.{ 0x48, 0x0F, 0xC9 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.bswap(.rcx);
+            }
+        }.f },
+        .{ .text = "bswapq %r9", .want = &.{ 0x49, 0x0F, 0xC9 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.bswap(.r9);
+            }
+        }.f },
+        .{ .text = "leaq (%rip), %rcx", .want = &.{ 0x48, 0x8D, 0x0D, 0, 0, 0, 0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                _ = try e.leaRipPlaceholder(.rcx);
+            }
+        }.f },
+        .{ .text = "movslq (%rcx,%rax,4), %rdx", .want = &.{ 0x48, 0x63, 0x14, 0x81 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.movsxdIndexed(.rdx, .rcx, .rax);
+            }
+        }.f },
+        .{ .text = "callq *%rax", .want = &.{ 0xFF, 0xD0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.callReg(.rax);
+            }
+        }.f },
+        .{ .text = "callq *%r11", .want = &.{ 0x41, 0xFF, 0xD3 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.callReg(.r11);
+            }
+        }.f },
+        .{ .text = "addq %rax, 8(%r13)", .want = &.{ 0x49, 0x01, 0x45, 0x08 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.aluMR(.add, .r13, 8, .rax);
+            }
+        }.f },
+        .{ .text = "adcq %rax, -24(%r13)", .want = &.{ 0x49, 0x11, 0x45, 0xE8 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.aluMR(.adc, .r13, -24, .rax);
+            }
+        }.f },
+        .{ .text = "xorq %r9, 512(%r12)", .want = &.{ 0x4D, 0x31, 0x8C, 0x24, 0x00, 0x02, 0, 0 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.aluMR(.xor, .r12, 512, .r9);
+            }
+        }.f },
+        .{ .text = "notq 16(%r13)", .want = &.{ 0x49, 0xF7, 0x55, 0x10 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.notMem(.r13, 16);
+            }
+        }.f },
+        .{ .text = "notq (%r13)", .want = &.{ 0x49, 0xF7, 0x55, 0x00 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.notMem(.r13, 0);
+            }
+        }.f },
+        .{ .text = "adcq $0, %r11", .want = &.{ 0x49, 0x83, 0xD3, 0x00 }, .emit = struct {
+            fn f(e: *E) Error!void {
+                try e.aluRI(.adc, .r11, 0);
+            }
+        }.f },
+    };
+    for (cases) |case| {
+        var e = Emitter.init(std.testing.allocator);
+        defer e.deinit();
+        try case.emit(&e);
+        if (!std.mem.eql(u8, case.want, e.bytes())) {
+            std.log.err("{s}: want {x} got {x}", .{ case.text, case.want, e.bytes() });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "x86_64 condition inversion flips the encoding's low bit" {
+    for (std.enums.values(Cond)) |cond| {
+        try std.testing.expectEqual(@backingInt(cond) ^ 1, @backingInt(cond.invert()));
+        try std.testing.expectEqual(cond, cond.invert().invert());
     }
 }
 
