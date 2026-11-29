@@ -1,39 +1,25 @@
-//! Execution and validation tasks may finish out of order. A validated row joins
-//! the final prefix once its validation began after every lower publication.
+//! Block-STM entry points. A persistent `WorkerPool` runs signature recovery and
+//! speculative execution; the validated incarnations are then installed serially.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Database = @import("../storage/database.zig").Database;
 const SpeculativeDb = @import("speculative_db.zig").SpeculativeDb;
-const MVMemory = @import("mv_memory.zig").MVMemory;
+const scheduler = @import("scheduler.zig");
 const Address = primitives.Address.Address;
 const Authorization = primitives.Authorization.Authorization;
 const Eips = @import("../eips_and_hardforks/eips.zig").Eips;
 const AuthorizationProcessorFor = @import("../eips_and_hardforks/authorization_processor.zig").AuthorizationProcessorFor;
-const call = @import("../frame/call_result.zig");
+const crypto = @import("crypto").Crypto;
 const Atomic = std.atomic.Value;
 
 pub const ParallelExecutor = struct {
-    pub const Receipt = struct {
-        success: bool,
-        gas_used: u64,
-        logs: []const call.Log = &.{},
+    pub const Receipt = scheduler.Receipt;
+    pub const Stats = scheduler.Stats;
+    pub const WorkerPool = @import("worker_pool.zig").WorkerPool;
 
-        /// Copy logs before resetting a worker VM. Use the executor allocator.
-        pub fn withLogs(allocator: std.mem.Allocator, success: bool, gas_used: u64, logs: []const call.Log) !Receipt {
-            return .{ .success = success, .gas_used = gas_used, .logs = try call.cloneLogs(allocator, logs) };
-        }
-
-        pub fn deinit(self: *Receipt, allocator: std.mem.Allocator) void {
-            call.freeLogs(allocator, self.logs);
-            self.logs = &.{};
-        }
-    };
-    pub const Stats = struct { executions: u64 = 0, reexecutions: u64 = 0 };
-
-    /// `allocator` must support concurrent allocations. Each worker gets its own
-    /// stable adapter address. The context may retain VM pools between blocks.
-    /// On success, ownership of final receipt logs transfers to the caller.
-    /// On error, the caller's output slots retain their original contents.
+    /// Execute one block on a temporary pool. Replaying many blocks should
+    /// create one `WorkerPool` and call `runWithPool`.
+    /// `allocator` must support concurrent allocations.
     pub fn run(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -45,52 +31,82 @@ pub const ParallelExecutor = struct {
     ) !Stats {
         if (threads == 0) return error.InvalidThreadCount;
         if (results.len == 0) return .{};
+        const pool = try WorkerPool.init(allocator, io, @min(threads, results.len));
+        defer pool.deinit();
+        return runWithPool(pool, base, coinbase, results, ctx);
+    }
+
+    /// Each worker gets its own stable database adapter address. The context
+    /// may retain VM pools between blocks. Receipt logs use the pool allocator.
+    /// A context may declare `hint(index) ?u32`: a lower transaction that the
+    /// indexed one probably reads from, which then executes first.
+    /// On success, ownership of final receipt logs transfers to the caller.
+    /// On error, the caller's output slots retain their original contents.
+    pub fn runWithPool(pool: *WorkerPool, base: *Database, coinbase: [20]u8, results: []Receipt, ctx: anytype) !Stats {
+        if (results.len == 0) return .{};
         const count = std.math.cast(u32, results.len) orelse return error.TooManyTransactions;
-        var memory = MVMemory.init(allocator);
-        defer memory.deinit();
-        const rows = try allocator.alloc(Row, count);
-        defer allocator.free(rows);
-        @memset(rows, .{});
-        defer for (rows) |*row| {
-            if (row.db) |*db| db.deinit();
-            row.result.deinit(allocator);
-        };
-        var scheduler: Scheduler(@TypeOf(ctx)) = .{
+        const allocator = pool.allocator;
+        const workers = @min(pool.size(), results.len);
+        const state = &pool.state;
+        try state.begin(base, coinbase, count, workers);
+        const rows = state.rows.items[0..count];
+        defer for (rows) |*row| row.result.deinit(allocator);
+        var plan: scheduler.Scheduler(@TypeOf(ctx)) = .{
             .allocator = allocator,
-            .io = io,
+            .io = pool.io,
             .base = base,
-            .memory = &memory,
+            .memory = &state.memory,
             .coinbase = coinbase,
             .rows = rows,
+            .scratch = state.scratch.items[0..workers],
+            .dirty = @ptrCast(state.bits.items[0..state.memory.stride]),
+            .alarms = @ptrCast(state.bits.items[state.memory.stride..][0..state.memory.stride]),
+            .masks = state.bits.items[2 * state.memory.stride ..],
             .ctx = ctx,
         };
-        try spawn(allocator, @min(threads, rows.len), &scheduler);
-        if (scheduler.failure) |err| return err;
+        plan.seed();
+        const started = now(pool.io);
+        pool.dispatch(workers, &plan, @TypeOf(plan).entry);
+        const speculated = now(pool.io);
+        if (plan.failure) |err| return err;
+        for (rows) |*row| {
+            if (!row.published) return error.MissingExecution;
+            if (row.failure) |err| return err;
+        }
+        try install(allocator, base, rows);
+        for (rows, results) |*row, *result| {
+            result.* = row.result;
+            row.result = .{};
+        }
+        const executions = plan.executions.load(.monotonic);
+        return .{
+            .executions = executions,
+            .reexecutions = executions - count,
+            .validations = plan.validations.load(.monotonic),
+            .speculate_ns = speculated -| started,
+            .install_ns = now(pool.io) -| speculated,
+        };
+    }
+
+    fn now(io: std.Io) u64 {
+        return @intCast(@max(std.Io.Timestamp.now(io, .awake).nanoseconds, 0));
+    }
+
+    fn install(allocator: std.mem.Allocator, base: *Database, rows: []scheduler.Row) !void {
         // Database snapshots journal bytecode but leave the designator index
         // populated. Roll back newly indexed hashes if serial commit fails.
         var targets: std.ArrayList([32]u8) = .empty;
         defer targets.deinit(allocator);
-        for (rows) |*row| {
-            if (row.db) |*db| try db.collectNewTargets(allocator, base, &targets);
-        }
+        for (rows) |*row| try row.db.collectNewTargets(allocator, base, &targets);
         errdefer for (targets.items) |hash| {
             _ = base.delegation_targets.remove(hash);
         };
         const depth = base.snapshot_depth();
         _ = try base.create_snapshot();
         errdefer base.revert_to_depth(depth);
-        for (rows) |*row| {
-            const db = if (row.db) |*db| db else return error.MissingExecution;
-            try db.commit(base);
-        }
-        const last = &rows[rows.len - 1];
-        if (last.db) |*db| try db.commitTransient(base) else return error.MissingExecution;
+        for (rows) |*row| try row.db.apply(base);
+        try rows[rows.len - 1].db.commitTransient(base);
         base.commit_to_depth(depth);
-        for (rows, results) |*row, *result| {
-            result.* = row.result;
-            row.result.logs = &.{};
-        }
-        return scheduler.stats;
     }
 
     /// Apply the matching output of recover() against the current transaction view.
@@ -137,15 +153,29 @@ pub const ParallelExecutor = struct {
         try spawn(allocator, @min(threads, tuples.len), &recovery);
         if (recovery.oom.load(.acquire)) return error.OutOfMemory;
     }
+
+    /// `recover` on the pool's threads. A short list is recovered by the caller.
+    pub fn recoverWithPool(
+        pool: *WorkerPool,
+        chain_id: u64,
+        tuples: []const Authorization,
+        authorities: []?Address,
+    ) !void {
+        if (tuples.len != authorities.len) return error.InvalidResultLength;
+        if (tuples.len == 0) return;
+        var recovery: Recovery = .{ .chain_id = chain_id, .tuples = tuples, .authorities = authorities };
+        if (tuples.len < 8) Recovery.entry(&recovery, 0) else pool.dispatch(tuples.len, &recovery, Recovery.entry);
+        if (recovery.oom.load(.acquire)) return error.OutOfMemory;
+    }
 };
 
-fn spawn(allocator: std.mem.Allocator, count: usize, job: anytype) !void {
+fn spawn(allocator: std.mem.Allocator, count: usize, job: *Recovery) !void {
     const threads = try allocator.alloc(std.Thread, count);
     defer allocator.free(threads);
     var started: usize = 0;
     defer for (threads[0..started]) |thread| thread.join();
     for (threads, 0..) |*thread, index| {
-        thread.* = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, @TypeOf(job.*).entry, .{ job, index });
+        thread.* = try std.Thread.spawn(.{}, Recovery.entry, .{ @as(*anyopaque, job), index });
         started += 1;
     }
 }
@@ -157,6 +187,43 @@ const Recovery = struct {
     cursor: Atomic(usize) = .init(0),
     oom: Atomic(bool) = .init(false),
 
+    /// RLP of an integer: the byte itself below 0x80, else a length prefix
+    /// and the minimal big-endian bytes.
+    fn integer(out: []u8, value: u64) usize {
+        if (value == 0) {
+            out[0] = 0x80;
+            return 1;
+        }
+        if (value < 0x80) {
+            out[0] = @intCast(value);
+            return 1;
+        }
+        const size: usize = 8 - @clz(value) / 8;
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, value, .big);
+        out[0] = @intCast(0x80 + size);
+        @memcpy(out[1..][0..size], bytes[8 - size ..]);
+        return 1 + size;
+    }
+
+    /// EIP-7702 signing hash keccak256(0x05 || rlp([chain_id, address, nonce])).
+    /// The message is at most 41 bytes, so it is built without allocating:
+    /// `Authorization.signingHash` maps pages for every field.
+    fn signingHash(auth: Authorization) [32]u8 {
+        var message: [41]u8 = undefined;
+        var len: usize = 2;
+        len += integer(message[len..], auth.chain_id);
+        message[len] = 0x80 + 20;
+        @memcpy(message[len + 1 ..][0..20], &auth.address.bytes);
+        len += 21;
+        len += integer(message[len..], auth.nonce);
+        message[0] = 0x05;
+        message[1] = @intCast(0xc0 + len - 2);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(message[0..len], &digest, .{});
+        return digest;
+    }
+
     fn signer(chain_id: u64, auth: Authorization) error{OutOfMemory}!?Address {
         const order: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
         if (auth.chain_id != 0 and auth.chain_id != chain_id) return null;
@@ -164,13 +231,16 @@ const Recovery = struct {
         const r = std.mem.readInt(u256, &auth.r, .big);
         const s = std.mem.readInt(u256, &auth.s, .big);
         if (r == 0 or r >= order or s == 0 or s > order / 2) return null;
-        return auth.authority() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null, // Unrecoverable signatures are skipped by EIP-7702.
+        const signature: crypto.Signature = .{ .v = @intCast(auth.v), .r = r, .s = s };
+        return crypto.unaudited_recoverAddress(signingHash(auth), signature) catch |err| {
+            const cause: anyerror = err;
+            // Unrecoverable signatures are skipped by EIP-7702.
+            return if (cause == error.OutOfMemory) error.OutOfMemory else null;
         };
     }
 
-    fn entry(self: *Recovery, _: usize) void {
+    fn entry(context: *anyopaque, _: usize) void {
+        const self: *Recovery = @ptrCast(@alignCast(context));
         while (true) {
             const index = self.cursor.fetchAdd(1, .monotonic);
             if (index >= self.tuples.len) return;
@@ -181,220 +251,6 @@ const Recovery = struct {
         }
     }
 };
-
-const Row = struct {
-    status: enum { pending, executing, executed, validating, validated, waiting, final } = .pending,
-    incarnation: u32 = 0,
-    dependents: ?u32 = null,
-    next_waiter: ?u32 = null,
-    published: u64 = 0,
-    checked: u64 = 0,
-    result: ParallelExecutor.Receipt = .{ .success = false, .gas_used = 0 },
-    db: ?SpeculativeDb = null,
-};
-
-const Task = struct { index: u32, validate: bool = false, canonical: bool = false, clock: u64 = 0 };
-
-fn Scheduler(comptime Context: type) type {
-    return struct {
-        const Self = @This();
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        base: *Database,
-        memory: *MVMemory,
-        coinbase: [20]u8,
-        rows: []Row,
-        ctx: Context,
-        mutex: std.Io.Mutex = .init,
-        change: std.Io.Condition = .init,
-        execution_idx: Atomic(u32) = .init(0),
-        validation_idx: Atomic(u32) = .init(0),
-        prefix: u32 = 0,
-        prefix_stamp: u64 = 0,
-        clock: u64 = 0,
-        stats: ParallelExecutor.Stats = .{},
-        failure: ?anyerror = null,
-
-        fn entry(self: *Self, worker_index: usize) void {
-            self.work(worker_index) catch |err| {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                if (self.failure == null) self.failure = err;
-                self.change.broadcast(self.io);
-            };
-        }
-
-        fn work(self: *Self, worker_index: usize) !void {
-            var db = SpeculativeDb.start(self.allocator, self.memory, self.base, 0, self.coinbase);
-            defer db.deinit();
-            var worker = try self.ctx.initWorker(self.allocator, &db, worker_index);
-            defer worker.deinit();
-            while (self.next()) |task| {
-                if (task.validate) {
-                    try self.validate(task);
-                    continue;
-                }
-                db.deinit();
-                db = SpeculativeDb.start(self.allocator, self.memory, self.base, task.index, self.coinbase);
-                try self.execute(&db, &worker, task);
-            }
-        }
-
-        fn claim(self: *Self, idx: u32, canonical: bool) Task {
-            const row = &self.rows[idx];
-            if (row.incarnation > 0) self.stats.reexecutions += 1;
-            self.stats.executions += 1;
-            row.status = .executing;
-            return .{ .index = idx, .canonical = canonical, .clock = self.clock };
-        }
-
-        /// All stamp comparisons and status transitions are under the task lock.
-        /// A lower publisher still in flight has to finish before it can enter
-        /// the prefix, at which point its stamp invalidates any premature check.
-        fn retire(self: *Self) void {
-            while (self.prefix < self.rows.len) {
-                const row = &self.rows[self.prefix];
-                if (row.status != .validated) return;
-                if (row.checked < self.prefix_stamp) {
-                    row.status = .executed;
-                    _ = self.validation_idx.fetchMin(self.prefix, .monotonic);
-                    return;
-                }
-                row.status = .final;
-                self.prefix_stamp = @max(self.prefix_stamp, row.published);
-                self.prefix += 1;
-            }
-        }
-
-        fn candidate(self: *Self, cursor: *Atomic(u32), status: @FieldType(Row, "status")) u32 {
-            var index = @max(self.prefix, cursor.load(.monotonic));
-            while (index < self.rows.len and self.rows[index].status != status) index += 1;
-            cursor.store(index, .monotonic);
-            return index;
-        }
-
-        fn next(self: *Self) ?Task {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            while (self.failure == null) {
-                self.retire();
-                if (self.prefix == self.rows.len) {
-                    self.change.broadcast(self.io);
-                    return null;
-                }
-                if (self.rows[self.prefix].status == .waiting) return self.claim(self.prefix, true);
-                const validate_idx = self.candidate(&self.validation_idx, .executed);
-                const exec_idx = self.candidate(&self.execution_idx, .pending);
-                if (validate_idx < self.rows.len and validate_idx < exec_idx) {
-                    self.rows[validate_idx].status = .validating;
-                    self.validation_idx.store(validate_idx + 1, .monotonic);
-                    return .{ .index = validate_idx, .validate = true, .clock = self.clock };
-                }
-                if (exec_idx < self.rows.len) {
-                    self.execution_idx.store(exec_idx + 1, .monotonic);
-                    return self.claim(exec_idx, self.prefix == exec_idx);
-                }
-                self.change.waitUncancelable(self.io, &self.mutex);
-            }
-            return null;
-        }
-
-        fn finish(self: *Self, index: u32, status: @FieldType(Row, "status"), checked: u64) void {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            const row = &self.rows[index];
-            row.status = status;
-            switch (status) {
-                .executed => {
-                    // One publication per execution; at most 2^32 incarnations
-                    // per row and fewer than 2^32+1 rows.
-                    self.clock += 1;
-                    row.published = self.clock;
-                    self.wakeDependents(row);
-                    _ = self.validation_idx.fetchMin(index, .monotonic);
-                },
-                .pending => {
-                    _ = self.execution_idx.fetchMin(index, .monotonic);
-                    _ = self.validation_idx.fetchMin(index + 1, .monotonic);
-                },
-                .validated => row.checked = checked,
-                else => {},
-            }
-            self.change.broadcast(self.io);
-        }
-
-        fn wakeDependents(self: *Self, writer: *Row) void {
-            var link = writer.dependents;
-            writer.dependents = null;
-            while (link) |index| {
-                const reader = &self.rows[index];
-                link = reader.next_waiter;
-                reader.next_waiter = null;
-                reader.status = .pending;
-                _ = self.execution_idx.fetchMin(index, .monotonic);
-            }
-        }
-
-        fn park(self: *Self, task: Task, dependency: ?u32) !void {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            const row = &self.rows[task.index];
-            row.status = .waiting;
-            if (dependency) |index| {
-                if (index >= task.index) return error.InvalidDependency;
-                const writer = &self.rows[index];
-                if (writer.published > task.clock or writer.status == .final) {
-                    // The writer already republished between our read and registration.
-                    row.status = .pending;
-                    _ = self.execution_idx.fetchMin(task.index, .monotonic);
-                } else {
-                    row.next_waiter = writer.dependents;
-                    writer.dependents = task.index;
-                }
-            }
-            self.change.broadcast(self.io);
-        }
-
-        fn validate(self: *Self, task: Task) !void {
-            const row = &self.rows[task.index];
-            const db = if (row.db) |*db| db else return error.MissingExecution;
-            if (try db.validate()) {
-                self.finish(task.index, .validated, task.clock);
-                return;
-            }
-            db.markEstimate();
-            row.incarnation = try std.math.add(u32, row.incarnation, 1);
-            self.finish(task.index, .pending, 0);
-        }
-
-        fn receipt(self: *Self, db: *SpeculativeDb, worker: anytype, index: u32) !ParallelExecutor.Receipt {
-            var result = self.ctx.execute(worker, db, index) catch |err| return db.failure orelse err;
-            errdefer result.deinit(self.allocator);
-            if (db.failure) |err| return err;
-            return result;
-        }
-
-        fn execute(self: *Self, db: *SpeculativeDb, worker: anytype, task: Task) !void {
-            const row = &self.rows[task.index];
-            var result = self.receipt(db, worker, task.index) catch |err| {
-                // Recheck host errors at a stable prefix: an inconsistent speculative
-                // state can take a call path canonical execution never visits.
-                if (task.canonical or err == error.OutOfMemory or err == error.AllocationError) return err;
-                row.incarnation = try std.math.add(u32, row.incarnation, 1);
-                try self.park(task, db.dependency);
-                return;
-            };
-            errdefer result.deinit(self.allocator);
-            try db.publish(task.index, row.incarnation, if (row.db) |*previous| previous else null);
-            if (row.db) |*previous| previous.deinit();
-            row.result.deinit(self.allocator);
-            row.result = result;
-            row.db = db.*;
-            db.* = SpeculativeDb.start(self.allocator, self.memory, self.base, task.index, self.coinbase);
-            self.finish(task.index, .executed, 0);
-        }
-    };
-}
 
 test "Block-STM transfers, contended writes and inner revert match serial state at every worker count" {
     const Context = struct {
@@ -477,7 +333,6 @@ test "Block-STM transfers, contended writes and inner revert match serial state 
 
 test "Block-STM parallel authorization recovery applies the EIP-7702 scalar, nonce and chain checks" {
     const allocator = std.testing.allocator;
-    const crypto = @import("crypto").Crypto;
     const key: crypto.PrivateKey = @splat(0x42);
     const signer = (try crypto.unaudited_getPublicKey(key)).toAddress();
     var valid = try primitives.Authorization.createAuthorization(allocator, 0, Address.ZERO, 1, key);
@@ -492,4 +347,93 @@ test "Block-STM parallel authorization recovery applies the EIP-7702 scalar, non
     try ParallelExecutor.recover(allocator, 4, 1, &tuples, &results);
     try std.testing.expectEqual(signer, results[0]);
     for (results[1..]) |result| try std.testing.expectEqual(null, result);
+
+    const pool = try ParallelExecutor.WorkerPool.init(allocator, std.testing.io, 3);
+    defer pool.deinit();
+    var many: [32]Authorization = @splat(valid);
+    var pooled: [32]?Address = @splat(null);
+    try ParallelExecutor.recoverWithPool(pool, 1, &many, &pooled);
+    for (pooled) |result| try std.testing.expectEqual(signer, result);
+    try ParallelExecutor.recoverWithPool(pool, 1, tuples[0..3], pooled[0..3]);
+    try std.testing.expectEqualSlices(?Address, &.{ signer, null, null }, pooled[0..3]);
+}
+
+test "Block-STM allocation-free EIP-7702 signing hash equals the library encoding at every RLP length" {
+    const target: Address = .{ .bytes = @splat(0xa7) };
+    var auth: Authorization = .{ .chain_id = 0, .address = target, .nonce = 0, .v = 0, .r = @splat(1), .s = @splat(1) };
+    const top = std.math.maxInt(u64);
+    const edges = [_]u64{ 0, 1, 0x7f, 0x80, 0xff, 0x100, 0xffff, 0x1_0000, 0xff_ffff, 1 << 32, 1 << 40, 1 << 48, 1 << 56, top };
+    for (edges) |chain_id| {
+        for (edges) |nonce| {
+            auth.chain_id = chain_id;
+            auth.nonce = nonce;
+            try std.testing.expectEqual(try auth.signingHash(), Recovery.signingHash(auth));
+        }
+    }
+}
+
+test "Block-STM pool replays many blocks with dependency hints and matches serial state every block" {
+    const Context = struct {
+        block: u32 = 0,
+        const Worker = struct {
+            pub fn deinit(_: *@This()) void {}
+        };
+
+        pub fn initWorker(_: *@This(), _: std.mem.Allocator, _: *SpeculativeDb, _: usize) !Worker {
+            return .{};
+        }
+
+        /// Right for the sender chain, wrong for every fifth row.
+        pub fn hint(_: *const @This(), idx: u32) ?u32 {
+            if (idx % 5 == 0) return idx / 2;
+            return if (idx >= 4) idx - 4 else null;
+        }
+
+        pub fn execute(self: *@This(), _: *Worker, db: anytype, idx: u32) !ParallelExecutor.Receipt {
+            // Four senders pay a shared pool and bump a counter slot of their own
+            // and one shared slot: nonce chains plus a hot key.
+            const sender: [20]u8 = @splat(@intCast(idx % 4));
+            const pool: [20]u8 = @splat(0x70);
+            const nonce = try db.get_nonce(sender);
+            try db.set_nonce(sender, nonce + 1);
+            const amount = (try db.get_balance(sender)) / (7 + self.block % 3);
+            try db.set_balance(sender, try db.get_balance(sender) - amount);
+            try db.set_balance(pool, try db.get_balance(pool) + amount);
+            const own = try db.get_storage(pool, idx % 4);
+            try db.set_storage(pool, idx % 4, own + nonce);
+            if (idx % 3 == 0) try db.set_storage(pool, 9, (try db.get_storage(pool, 9)) + 1);
+            // A lock that returns to its old value never blocks the next reader.
+            const lock = try db.get_storage(pool, 8);
+            try db.set_storage(pool, 8, lock + 1);
+            try db.set_storage(pool, 8, lock);
+            return .{ .success = nonce % 2 == 0, .gas_used = @intCast((amount + own) % 1_000_000) };
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    for ([_]usize{ 1, 3, 8 }) |threads| {
+        const pool = try ParallelExecutor.WorkerPool.init(allocator, std.testing.io, threads);
+        defer pool.deinit();
+        var serial = Database.init(allocator);
+        defer serial.deinit();
+        var db = Database.init(allocator);
+        defer db.deinit();
+        for (0..4) |n| {
+            try serial.set_balance(@splat(@intCast(n)), 1_000_000 + n);
+            try db.set_balance(@splat(@intCast(n)), 1_000_000 + n);
+        }
+        var ctx: Context = .{};
+        var worker: Context.Worker = .{};
+        var expected: [37]ParallelExecutor.Receipt = undefined;
+        var receipts: [37]ParallelExecutor.Receipt = undefined;
+        while (ctx.block < 40) : (ctx.block += 1) {
+            // Block sizes vary so retained rows shrink and grow.
+            const count = 1 + (ctx.block * 11) % expected.len;
+            for (expected[0..count], 0..) |*receipt, idx| receipt.* = try ctx.execute(&worker, &serial, @intCast(idx));
+            const stats = try ParallelExecutor.runWithPool(pool, &db, @splat(0xc0), receipts[0..count], &ctx);
+            try std.testing.expectEqual(count + stats.reexecutions, stats.executions);
+            try std.testing.expectEqualSlices(ParallelExecutor.Receipt, expected[0..count], receipts[0..count]);
+            try std.testing.expectEqual(try serial.get_state_root(), try db.get_state_root());
+        }
+    }
 }

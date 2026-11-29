@@ -1,11 +1,17 @@
 pub const MVMemory = @import("mv_memory.zig").MVMemory;
 pub const SpeculativeDb = @import("speculative_db.zig").SpeculativeDb;
 pub const ParallelExecutor = @import("parallel_executor.zig").ParallelExecutor;
+pub const WorkerPool = @import("worker_pool.zig").WorkerPool;
 
 test {
     _ = @import("mv_memory.zig");
     _ = @import("speculative_db.zig");
     _ = @import("parallel_executor.zig");
+    _ = @import("worker_pool.zig");
+    _ = @import("scheduler.zig");
+    _ = @import("read_set.zig");
+    _ = @import("settle.zig");
+    _ = @import("publication.zig");
 }
 
 test "Block-STM EVM block matches serial receipts and post-state for 1, 2, 4 and 8 workers" {
@@ -275,15 +281,15 @@ test "Block-STM detects range phantoms and commits a clear followed by a rewrite
     defer writer.deinit();
     try writer.set_storage(addr, 1, 10);
     try writer.set_storage(addr, 2, 11);
-    try writer.publish(0, 0, null);
-    try std.testing.expect(!try reader.validate());
+    try writer.publish(0, 0, null, &.{});
+    try std.testing.expectEqual(.invalid, try reader.validate());
     var wipe = SpeculativeDb.start(a, &memory, &base, 1, cb);
     defer wipe.deinit();
     try std.testing.expect(try wipe.has_storage(addr));
     try wipe.set_storage(addr, 3, 7);
     try wipe.clear_account_storage(addr);
     try wipe.set_storage(addr, 1, 99);
-    try wipe.publish(1, 0, null);
+    try wipe.publish(1, 0, null, &.{});
     var final = SpeculativeDb.start(a, &memory, &base, 2, cb);
     defer final.deinit();
     try std.testing.expectEqual(0, try final.get_storage(addr, 2));
@@ -311,14 +317,14 @@ test "Block-STM explicit coinbase reads validate earlier tips and a direct write
     defer stale.deinit();
     try std.testing.expectEqual(0, try stale.get_balance(cb));
     try first.deferReward(5);
-    try first.publish(0, 0, null);
-    try std.testing.expect(!try stale.validate());
+    try first.publish(0, 0, null, &.{});
+    try std.testing.expectEqual(.invalid, try stale.validate());
     var second = SpeculativeDb.start(a, &memory, &base, 1, cb);
     defer second.deinit();
     try std.testing.expectEqual(5, try second.get_balance(cb));
     try second.set_balance(cb, 4);
     try second.deferReward(3);
-    try second.publish(1, 0, null);
+    try second.publish(1, 0, null, &.{});
     var final = SpeculativeDb.start(a, &memory, &base, 2, cb);
     defer final.deinit();
     try std.testing.expectEqual(7, try final.get_balance(cb));
@@ -346,7 +352,7 @@ test "Block-STM reverted designator metadata resolves subsequent account writes 
     const hash = try deploy.set_code(&code);
     try deploy.revert_to_snapshot(snap);
     try std.testing.expectError(error.CodeNotFound, deploy.get_code(hash));
-    try deploy.publish(0, 0, null);
+    try deploy.publish(0, 0, null, &.{});
     var install = SpeculativeDb.start(a, &memory, &base, 1, @splat(0));
     defer install.deinit();
     var acc = @import("../storage/database.zig").Account.zero();

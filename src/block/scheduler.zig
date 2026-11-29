@@ -1,0 +1,452 @@
+//! Lock-free Block-STM scheduler after Gelashvili et al. 2022 (algorithms 4, 5).
+//! An atomic cursor hands out executions in index order. A bit set holds the
+//! rows awaiting validation: a publication queues itself and every higher row
+//! that read one of its keys, found through the reader index of `MVMemory`.
+//! The block is done when the cursor passed the end, no row awaits validation
+//! and no task is in flight: every transaction was then validated after every
+//! lower publication that could change what it read.
+const std = @import("std");
+const Database = @import("../storage/database.zig").Database;
+const SpeculativeDb = @import("speculative_db.zig").SpeculativeDb;
+const MVMemory = @import("mv_memory.zig").MVMemory;
+const call = @import("../frame/call_result.zig");
+const Atomic = std.atomic.Value;
+
+pub const Receipt = struct {
+    success: bool = false,
+    gas_used: u64 = 0,
+    logs: []const call.Log = &.{},
+
+    /// Copy logs before resetting a worker VM. Use the executor allocator.
+    pub fn withLogs(allocator: std.mem.Allocator, success: bool, gas_used: u64, logs: []const call.Log) !Receipt {
+        return .{ .success = success, .gas_used = gas_used, .logs = try call.cloneLogs(allocator, logs) };
+    }
+
+    pub fn deinit(self: *Receipt, allocator: std.mem.Allocator) void {
+        call.freeLogs(allocator, self.logs);
+        self.logs = &.{};
+    }
+};
+
+pub const Stats = struct {
+    executions: u64 = 0,
+    reexecutions: u64 = 0,
+    validations: u64 = 0,
+    /// Wall time of speculative execution and validation on the workers.
+    speculate_ns: u64 = 0,
+    /// Wall time of the serial installation into the base database.
+    install_ns: u64 = 0,
+};
+
+fn acquire(mutex: *std.atomic.Mutex) void {
+    while (!mutex.tryLock()) std.atomic.spinLoopHint();
+}
+
+const Status = enum(u8) { ready, executing, executed, aborting };
+
+pub const Row = struct {
+    /// Guards `status`, `incarnation` and the list of rows waiting on this one.
+    lock: std.atomic.Mutex = .unlocked,
+    status: Atomic(Status) = .init(.ready),
+    incarnation: u32 = 0,
+    dependents: ?u32 = null,
+    /// Link in the list of the row this one waits on, under that row's lock.
+    next_waiter: ?u32 = null,
+    /// Guards `db`, `result` and `failure` between publication and validation.
+    guard: std.atomic.Mutex = .unlocked,
+    published: bool = false,
+    /// Host error of the last incarnation. It is the block's error when the
+    /// incarnation validates, because serial execution then fails the same way.
+    failure: ?anyerror = null,
+    result: Receipt = .{},
+    db: SpeculativeDb,
+};
+
+/// Tables that keep their capacity from one block to the next.
+pub const Retained = struct {
+    allocator: std.mem.Allocator,
+    memory: MVMemory,
+    rows: std.ArrayList(Row) = .empty,
+    scratch: std.ArrayList(SpeculativeDb) = .empty,
+    /// Bit sets of rows awaiting validation and of alarmed rows, then one row
+    /// mask per worker.
+    bits: std.ArrayList(u64) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) Retained {
+        return .{ .allocator = allocator, .memory = .init(allocator) };
+    }
+
+    pub fn deinit(self: *Retained) void {
+        for (self.rows.items) |*row| {
+            row.result.deinit(self.allocator);
+            row.db.deinit();
+        }
+        self.rows.deinit(self.allocator);
+        for (self.scratch.items) |*db| db.deinit();
+        self.scratch.deinit(self.allocator);
+        self.bits.deinit(self.allocator);
+        self.memory.deinit();
+    }
+
+    /// Prepare `count` rows and one scratch database per worker for a new block.
+    pub fn begin(self: *Retained, base: *const Database, coinbase: [20]u8, count: usize, workers: usize) !void {
+        try self.memory.reset(count);
+        try self.bits.resize(self.allocator, self.memory.stride * (workers + 2));
+        @memset(self.bits.items, 0);
+        try self.rows.ensureTotalCapacity(self.allocator, count);
+        while (self.rows.items.len < count) {
+            const db = SpeculativeDb.start(self.allocator, &self.memory, base, 0, coinbase);
+            self.rows.appendAssumeCapacity(.{ .db = db });
+        }
+        try self.scratch.ensureTotalCapacity(self.allocator, workers);
+        while (self.scratch.items.len < workers) {
+            self.scratch.appendAssumeCapacity(SpeculativeDb.start(self.allocator, &self.memory, base, 0, coinbase));
+        }
+        for (self.rows.items[0..count]) |*row| {
+            row.result.deinit(self.allocator);
+            const db = row.db;
+            row.* = .{ .db = db };
+        }
+    }
+};
+
+pub fn Scheduler(comptime Context: type) type {
+    return struct {
+        const Self = @This();
+        const Task = struct { index: u32, incarnation: u32, kind: enum { execute, validate } };
+        /// Fruitless polls before an idle worker parks in the kernel.
+        const spin_limit = 4096;
+
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        base: *Database,
+        memory: *MVMemory,
+        coinbase: [20]u8,
+        rows: []Row,
+        scratch: []SpeculativeDb,
+        ctx: Context,
+        /// Rows awaiting validation. A set bit is a pending validation task.
+        dirty: []Atomic(u64),
+        /// Rows whose read set a lower publication may have replaced. An
+        /// executing row polls its bit and stops early.
+        alarms: []Atomic(u64),
+        /// One row mask per worker for the readers a publication affects.
+        masks: []u64,
+        execution_idx: Atomic(u32) align(std.atomic.cache_line) = .init(0),
+        decreases: Atomic(u32) align(std.atomic.cache_line) = .init(0),
+        active: Atomic(u32) = .init(0),
+        done: Atomic(bool) = .init(false),
+        epoch: Atomic(u32) = .init(0),
+        sleepers: Atomic(u32) = .init(0),
+        executions: Atomic(u64) = .init(0),
+        validations: Atomic(u64) = .init(0),
+        failure_lock: std.atomic.Mutex = .unlocked,
+        failure: ?anyerror = null,
+
+        pub fn entry(context: *anyopaque, worker_index: usize) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            self.work(worker_index) catch |err| {
+                acquire(&self.failure_lock);
+                if (self.failure == null) self.failure = err;
+                self.failure_lock.unlock();
+                self.finish();
+            };
+        }
+
+        fn total(self: *const Self) u32 {
+            return @intCast(self.rows.len);
+        }
+
+        fn finish(self: *Self) void {
+            self.done.store(true, .seq_cst);
+            _ = self.epoch.fetchAdd(1, .seq_cst);
+            self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+        }
+
+        /// Park every row whose context names a lower row it expects to read
+        /// from, for example the previous transaction of the same sender. The
+        /// row first executes once that row has published. A wrong hint costs
+        /// time, never correctness. Call before the workers start.
+        pub fn seed(self: *Self) void {
+            const Hinted = if (@typeInfo(Context) == .pointer) std.meta.Child(Context) else Context;
+            if (comptime !@hasDecl(Hinted, "hint")) return;
+            for (self.rows, 0..) |*row, index| {
+                const blocking = self.ctx.hint(@intCast(index)) orelse continue;
+                if (blocking >= index) continue;
+                const writer = &self.rows[blocking];
+                row.status.store(.aborting, .seq_cst);
+                row.next_waiter = writer.dependents;
+                writer.dependents = @intCast(index);
+            }
+        }
+
+        fn work(self: *Self, worker_index: usize) !void {
+            const db = &self.scratch[worker_index];
+            const stride = self.dirty.len;
+            const mask = self.masks[worker_index * stride ..][0..stride];
+            db.reset(self.memory, self.base, 0, self.coinbase);
+            var worker = try self.ctx.initWorker(self.allocator, db, worker_index);
+            defer worker.deinit();
+            var executions: u64 = 0;
+            defer _ = self.executions.fetchAdd(executions, .monotonic);
+            var validations: u64 = 0;
+            defer _ = self.validations.fetchAdd(validations, .monotonic);
+            var task: ?Task = null;
+            var idle: u32 = 0;
+            while (!self.done.load(.seq_cst)) {
+                const current = task orelse self.nextTask() orelse {
+                    self.rest(&idle);
+                    continue;
+                };
+                idle = 0;
+                task = switch (current.kind) {
+                    .execute => try self.execute(db, mask, &worker, current, &executions),
+                    .validate => validated: {
+                        validations += 1;
+                        break :validated try self.validate(current);
+                    },
+                };
+            }
+        }
+
+        /// Spin while tasks may still appear, then park until a cursor moves back.
+        fn rest(self: *Self, idle: *u32) void {
+            idle.* += 1;
+            if (idle.* < spin_limit) return std.atomic.spinLoopHint();
+            idle.* = 0;
+            const epoch = self.epoch.load(.seq_cst);
+            _ = self.sleepers.fetchAdd(1, .seq_cst);
+            defer _ = self.sleepers.fetchSub(1, .seq_cst);
+            if (self.done.load(.seq_cst)) return;
+            if (self.execution_idx.load(.seq_cst) < self.total() or self.lowestDirty() != null) return;
+            self.io.futexWaitUncancelable(u32, &self.epoch.raw, epoch);
+        }
+
+        fn notify(self: *Self) void {
+            if (self.sleepers.load(.seq_cst) == 0) return;
+            _ = self.epoch.fetchAdd(1, .seq_cst);
+            self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
+        }
+
+        fn lowerExecution(self: *Self, index: u32) void {
+            _ = self.execution_idx.fetchMin(index, .seq_cst);
+            _ = self.decreases.fetchAdd(1, .seq_cst);
+            self.notify();
+        }
+
+        fn lowestDirty(self: *const Self) ?u32 {
+            for (self.dirty, 0..) |*word, index| {
+                const bits = word.load(.seq_cst);
+                if (bits != 0) return @intCast(index * 64 + @ctz(bits));
+            }
+            return null;
+        }
+
+        /// Queue the validation of `index` and of every row above it in `mask`.
+        fn markDirty(self: *Self, index: u32, mask: []const u64) void {
+            const first = index / 64;
+            const own = @as(u64, 1) << @intCast(index % 64);
+            for (self.dirty[first..], self.alarms[first..], mask[first..], first..) |*word, *alarm, readers, at| {
+                // Rows below `index` never read what it publishes.
+                const above = if (at == first) readers & ~(own | (own - 1)) else readers;
+                if (above != 0) _ = alarm.fetchOr(above, .seq_cst);
+                const bits = if (at == first) above | own else above;
+                if (bits != 0) _ = word.fetchOr(bits, .seq_cst);
+            }
+            _ = self.decreases.fetchAdd(1, .seq_cst);
+            self.notify();
+        }
+
+        fn checkDone(self: *Self) void {
+            const observed = self.decreases.load(.seq_cst);
+            if (self.execution_idx.load(.seq_cst) < self.total() or self.lowestDirty() != null) return;
+            if (self.active.load(.seq_cst) != 0) return;
+            if (observed == self.decreases.load(.seq_cst)) self.finish();
+        }
+
+        /// Validation of the lowest dirty row comes before any execution above it.
+        fn nextTask(self: *Self) ?Task {
+            const count = self.total();
+            const next = self.execution_idx.load(.seq_cst);
+            if (self.lowestDirty()) |index| {
+                if (index < next or next >= count) return self.claim(index);
+            }
+            if (next >= count) return self.drained();
+            _ = self.active.fetchAdd(1, .seq_cst);
+            return self.incarnate(self.execution_idx.fetchAdd(1, .seq_cst));
+        }
+
+        /// Take the validation task of a dirty row. A row that is not executed
+        /// drops the task: it queues a new one when it publishes.
+        fn claim(self: *Self, index: u32) ?Task {
+            _ = self.active.fetchAdd(1, .seq_cst);
+            const bit = @as(u64, 1) << @intCast(index % 64);
+            if (self.dirty[index / 64].fetchAnd(~bit, .seq_cst) & bit != 0) {
+                const row = &self.rows[index];
+                acquire(&row.lock);
+                defer row.lock.unlock();
+                if (row.status.load(.seq_cst) == .executed) {
+                    return .{ .index = index, .incarnation = row.incarnation, .kind = .validate };
+                }
+            }
+            _ = self.active.fetchSub(1, .seq_cst);
+            return null;
+        }
+
+        fn drained(self: *Self) ?Task {
+            self.checkDone();
+            return null;
+        }
+
+        /// Claim a ready row. The caller already counts as an active task.
+        fn incarnate(self: *Self, index: u32) ?Task {
+            if (index < self.total()) {
+                const row = &self.rows[index];
+                acquire(&row.lock);
+                defer row.lock.unlock();
+                if (row.status.load(.seq_cst) == .ready) {
+                    row.status.store(.executing, .seq_cst);
+                    return .{ .index = index, .incarnation = row.incarnation, .kind = .execute };
+                }
+            }
+            _ = self.active.fetchSub(1, .seq_cst);
+            return null;
+        }
+
+        fn ready(row: *Row) void {
+            acquire(&row.lock);
+            defer row.lock.unlock();
+            row.status.store(.ready, .seq_cst);
+            row.incarnation +|= 1;
+        }
+
+        /// Park `index` until `blocking` publishes. False when it already did.
+        fn wait(self: *Self, index: u32, blocking: u32) !bool {
+            if (blocking >= index) return error.InvalidDependency;
+            const writer = &self.rows[blocking];
+            acquire(&writer.lock);
+            defer writer.lock.unlock();
+            if (writer.status.load(.seq_cst) == .executed) return false;
+            const row = &self.rows[index];
+            acquire(&row.lock);
+            row.status.store(.aborting, .seq_cst);
+            row.lock.unlock();
+            row.next_waiter = writer.dependents;
+            writer.dependents = index;
+            _ = self.active.fetchSub(1, .seq_cst);
+            return true;
+        }
+
+        fn execute(
+            self: *Self,
+            db: *SpeculativeDb,
+            mask: []u64,
+            worker: anytype,
+            task: Task,
+            executions: *u64,
+        ) !?Task {
+            while (true) {
+                executions.* += 1;
+                // Publications from here on raise the alarm; earlier ones are visible.
+                const alarm = &self.alarms[task.index / 64];
+                _ = alarm.fetchAnd(~(@as(u64, 1) << @intCast(task.index % 64)), .seq_cst);
+                db.reset(self.memory, self.base, task.index, self.coinbase);
+                db.alarm = alarm;
+                var failure: ?anyerror = null;
+                var result: Receipt = .{};
+                if (self.ctx.execute(worker, db, task.index)) |receipt| {
+                    result = receipt;
+                    failure = db.failure;
+                } else |err| failure = db.failure orelse err;
+                if (failure) |err| {
+                    result.deinit(self.allocator);
+                    switch (err) {
+                        error.OutOfMemory, error.AllocationError => return err,
+                        error.Dependency => {
+                            const blocking = db.dependency orelse return error.InvalidDependency;
+                            if (try self.wait(task.index, blocking)) return null;
+                            continue;
+                        },
+                        error.Stale => continue,
+                        // An inconsistent speculative view can take a path serial
+                        // execution never visits. Validation decides which it was.
+                        else => db.abandon(),
+                    }
+                }
+                db.alarm = null;
+                return self.publish(db, mask, task, result, failure);
+            }
+        }
+
+        fn publish(
+            self: *Self,
+            db: *SpeculativeDb,
+            mask: []u64,
+            task: Task,
+            result: Receipt,
+            failure: ?anyerror,
+        ) !?Task {
+            const row = &self.rows[task.index];
+            @memset(mask, 0);
+            {
+                var receipt = result;
+                errdefer receipt.deinit(self.allocator);
+                acquire(&row.guard);
+                defer row.guard.unlock();
+                try db.publish(task.index, task.incarnation, if (row.published) &row.db else null, mask);
+                std.mem.swap(SpeculativeDb, db, &row.db);
+                row.result.deinit(self.allocator);
+                row.result = receipt;
+                row.failure = failure;
+                row.published = true;
+            }
+            acquire(&row.lock);
+            row.status.store(.executed, .seq_cst);
+            var link = row.dependents;
+            row.dependents = null;
+            row.lock.unlock();
+            var lowest: ?u32 = null;
+            while (link) |index| {
+                const reader = &self.rows[index];
+                link = reader.next_waiter;
+                reader.next_waiter = null;
+                ready(reader);
+                lowest = @min(lowest orelse index, index);
+            }
+            if (lowest) |index| self.lowerExecution(index);
+            // Validate this incarnation, and again every higher row that read an
+            // estimate or a value this incarnation replaced.
+            self.markDirty(task.index, mask);
+            _ = self.active.fetchSub(1, .seq_cst);
+            return null;
+        }
+
+        fn validate(self: *Self, task: Task) !?Task {
+            const row = &self.rows[task.index];
+            if (!try invalidated(row, task)) {
+                _ = self.active.fetchSub(1, .seq_cst);
+                return null;
+            }
+            // Higher rows meet the estimates of this row and wait for it.
+            ready(row);
+            if (self.execution_idx.load(.seq_cst) > task.index) return self.incarnate(task.index);
+            _ = self.active.fetchSub(1, .seq_cst);
+            return null;
+        }
+
+        /// True when this task aborted the incarnation it was asked to validate.
+        fn invalidated(row: *Row, task: Task) !bool {
+            acquire(&row.guard);
+            defer row.guard.unlock();
+            if (try row.db.validate() != .invalid) return false;
+            {
+                acquire(&row.lock);
+                defer row.lock.unlock();
+                if (row.status.load(.seq_cst) != .executed or row.incarnation != task.incarnation) return false;
+                row.status.store(.aborting, .seq_cst);
+            }
+            row.db.markEstimate();
+            return true;
+        }
+    };
+}

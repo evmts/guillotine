@@ -11,6 +11,54 @@ This module does not implement blockchain consensus or block validation. It prov
 - `block_info.zig` — Compile-time configurable BlockInfo type exposed to the EVM.
 - `transaction_context.zig` — Per-transaction context (gas limit, coinbase, chain id, blob fields).
 - `../frame/block_info_config.zig` — Configuration types for BlockInfo field types and validation.
+- `parallel_executor.zig` — Block-STM entry points: `run`, `runWithPool`, `recover`, `recoverWithPool`.
+- `worker_pool.zig` — Persistent worker threads that park on a futex between jobs and keep the Block-STM tables.
+- `scheduler.zig` — Lock-free scheduler: execution cursor, validation bit set, dependency lists, early abort.
+- `mv_memory.zig` — Multi-version memory, the per-transaction `WriteSet`, and the reader index.
+- `speculative_db.zig` — Database adapter of one incarnation: read set, write overlay, deferred beneficiary tips.
+- `read_set.zig` — Read-set validation by value, quiet-write detection.
+- `publication.zig` — Publication of an incarnation and withdrawal of the previous one.
+- `settle.zig` — Serial installation of validated incarnations into the base `Database`.
+
+## Parallel execution (Block-STM)
+
+`ParallelExecutor.runWithPool` executes the transactions of one block speculatively on a `WorkerPool` and
+installs the result only when every transaction read exactly what serial execution reads. Receipts and
+post-state equal serial execution bit for bit; the scheduler changes how fast a block runs, never its result.
+
+```
+WorkerPool.init(allocator, io, threads)        once per replay
+  for each block:
+    recoverWithPool(pool, chain, tuples, out)  EIP-7702 signers, no allocation
+    runWithPool(pool, base, coinbase, receipts, ctx)
+        seed        park rows whose ctx.hint(i) names a lower row
+        dispatch    workers: execute -> publish -> validate, until done
+        install     last write per key, in log order, under one snapshot
+pool.deinit()
+```
+
+- **Pool.** Threads start once. Between jobs they spin briefly, then park on a futex. Rows, scratch
+  databases and the multi-version memory keep their capacity across blocks.
+- **Scheduler.** An atomic cursor hands out executions in index order. A publication sets a validation bit
+  for itself and for every higher row that read one of its keys; the reader index in `MVMemory` finds those
+  rows without scanning. The block is done when the cursor passed the end, no bit is set and no task is in flight.
+- **Validation by value.** A read stays valid when the value now visible equals the value read, even after
+  the writer published again. Slot reads below a storage wipe and the beneficiary account compare by version.
+- **Quiet writes.** A write that stores the value its transaction read (a reentrancy lock, for example) is
+  installed but not published, so it invalidates no reader.
+- **Estimates.** An aborted incarnation leaves estimates. An execution that reads one parks on the writer;
+  a validation that reads one waits for the writer's next publication.
+- **Early abort.** A publication raises an alarm bit for in-flight readers of its keys. A flagged execution
+  rechecks its read set on its next read and restarts or parks at once.
+- **Hints.** A context may declare `hint(index) ?u32`, a lower transaction the indexed one probably reads
+  from (the previous transaction of the same sender, for example). Such a row first executes after that one
+  published. A wrong hint costs time only.
+- **Host errors.** An incarnation that ends in a host error publishes no writes and keeps its reads. If it
+  validates, serial execution fails the same way and `runWithPool` returns that error with the base untouched.
+
+Use an allocator that does not map and unmap pages for large blocks (`std.heap.c_allocator`, not
+`std.heap.smp_allocator`) for the pool and the worker VMs: every `munmap` interrupts all threads of the
+process, which made 8 threads slower than one on the 100-block mainnet replay (`bench/blocks/main.zig`).
 
 ## BlockInfo
 
