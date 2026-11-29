@@ -28,7 +28,7 @@ pub fn execute(
 
     const output = try allocator.alloc(u8, 128);
     errdefer allocator.free(output);
-    crypto.Crypto.bls12_381.g1Msm(input, output) catch |err| {
+    crypto.Crypto.bls12_381.g1Msm(allocator, input, output) catch |err| {
         return backend_error.precompileError(err, error.InvalidPoint);
     };
 

@@ -35,6 +35,7 @@ pub fn toAffine(self: *const G1) !G1 {
     if (self.isInfinity()) {
         return INFINITY;
     }
+    if (self.z.equal(&FpMont.ONE)) return self.*;
     // z should not be zero since we checked isInfinity above
     // If inv() fails, return error instead of panicking
     const z_inv = try self.z.inv();
@@ -510,7 +511,6 @@ test "G1.glsEndomorphism" {
         try std.testing.expect(point_times_lambda.equal(&endo));
     }
 }
-
 
 test "G1 GLV constants: beta, lambda, lattice basis, phi(G) == [lambda]G" {
     const p_mod = curve_parameters.FP_MOD;

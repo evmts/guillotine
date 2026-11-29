@@ -52,10 +52,15 @@ pub fn redc(T: u256) u256 {
 }
 
 pub fn add(self: *const FpMont, other: *const FpMont) FpMont {
-    const sum = self.value + other.value;
+    const sum = self.value +% other.value;
+    const reduced = @subWithOverflow(sum, FP_MOD);
     return FpMont{
-        .value = if (sum >= curve_parameters.FP_MOD) sum - curve_parameters.FP_MOD else sum,
+        .value = if (reduced[1] == 0) reduced[0] else sum,
     };
+}
+
+pub fn double(self: *const FpMont) FpMont {
+    return self.add(self);
 }
 
 pub fn addAssign(self: *FpMont, other: *const FpMont) void {
@@ -63,9 +68,7 @@ pub fn addAssign(self: *FpMont, other: *const FpMont) void {
 }
 
 pub fn neg(self: *const FpMont) FpMont {
-    return FpMont{
-        .value = if (self.value == 0) 0 else curve_parameters.FP_MOD - self.value,
-    };
+    return ZERO.sub(self);
 }
 
 pub fn negAssign(self: *FpMont) void {
@@ -73,27 +76,62 @@ pub fn negAssign(self: *FpMont) void {
 }
 
 pub fn sub(self: *const FpMont, other: *const FpMont) FpMont {
-    return self.add(&other.neg());
+    const difference = @subWithOverflow(self.value, other.value);
+    const mask: u256 = @bitCast(-@as(i256, difference[1]));
+    return FpMont{
+        .value = difference[0] +% (FP_MOD & mask),
+    };
 }
 
 pub fn subAssign(self: *FpMont, other: *const FpMont) void {
     self.* = self.sub(other);
 }
 
-/// Montgomery REDC multiplication: (a*R) * (b*R) * R^-1 mod p = (a*b*R) mod p
-/// Reference: https://en.wikipedia.org/wiki/Montgomery_modular_multiplication
-pub fn mul(self: *const FpMont, other: *const FpMont) FpMont {
-    // a = self.value, b = other.value (both in Montgomery form)
-    const ab: u512 = @as(u512, self.value) * @as(u512, other.value);
-    const ab_lo: u256 = @truncate(ab); // Lower 256 bits
+const Limbs = [4]u64;
 
-    const k = ab_lo *% curve_parameters.MONTGOMERY_MINUS_P_INV_MOD_R; // Montgomery factor
+fn toLimbs(value: u256) Limbs {
+    return .{ @truncate(value), @truncate(value >> 64), @truncate(value >> 128), @truncate(value >> 192) };
+}
 
-    const t = ab + (@as(u512, k) * @as(u512, FP_MOD));
-    const c: u256 = @truncate(t >> 256); // Upper 256 bits = result candidate
+fn fromLimbs(limbs: Limbs) u256 {
+    return @as(u256, limbs[0]) | @as(u256, limbs[1]) << 64 | @as(u256, limbs[2]) << 128 | @as(u256, limbs[3]) << 192;
+}
 
+const FP_MOD_LIMBS: Limbs = toLimbs(FP_MOD);
+
+/// `-p^-1 mod 2^64`, the per-limb Montgomery factor.
+const MINUS_P_INV_MOD_LIMB: u64 = @truncate(curve_parameters.MONTGOMERY_MINUS_P_INV_MOD_R);
+
+/// Montgomery multiplication: (a*R) * (b*R) * R^-1 mod p = (a*b*R) mod p.
+///
+/// Both operands must be below p. This is the coarsely integrated operand
+/// scanning (CIOS) form on four 64-bit limbs. It multiplies by one limb of
+/// `other` and reduces by one limb per round. Because p is below 2^254, each
+/// round's two carries sum without overflowing a limb, so no fifth limb is kept.
+/// Reference: https://eprint.iacr.org/2022/1400 (section 2.3.2).
+pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
+    const a = toLimbs(self.value);
+    const b = toLimbs(other.value);
+    var t: Limbs = @splat(0);
+    inline for (0..4) |i| {
+        var product: u128 = @as(u128, a[0]) * b[i] + t[0];
+        var high: u64 = @truncate(product >> 64);
+        const factor: u64 = @as(u64, @truncate(product)) *% MINUS_P_INV_MOD_LIMB;
+        var reduced: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + @as(u64, @truncate(product));
+        var carry: u64 = @truncate(reduced >> 64);
+        inline for (1..4) |j| {
+            product = @as(u128, a[j]) * b[i] + t[j] + high;
+            high = @truncate(product >> 64);
+            reduced = @as(u128, factor) * FP_MOD_LIMBS[j] + @as(u64, @truncate(product)) + carry;
+            carry = @truncate(reduced >> 64);
+            t[j - 1] = @truncate(reduced);
+        }
+        t[3] = high + carry;
+    }
+    const c = fromLimbs(t);
+    const reduced = @subWithOverflow(c, FP_MOD);
     return FpMont{
-        .value = if (c >= curve_parameters.FP_MOD) c - curve_parameters.FP_MOD else c,
+        .value = if (reduced[1] == 0) reduced[0] else c,
     };
 }
 
@@ -603,5 +641,51 @@ test "FpMont.toStandardRepresentation round trip" {
         const mont = FpMont.init(val);
         const back_to_std = mont.toStandardRepresentation();
         try std.testing.expect(back_to_std == val);
+    }
+}
+
+test "FpMont.mul matches the wide-integer Montgomery definition" {
+    var prng = std.Random.DefaultPrng.init(0xb254);
+    const random = prng.random();
+    for (0..20000) |round| {
+        var a = random.int(u256) % FP_MOD;
+        var b = random.int(u256) % FP_MOD;
+        // The extremes of the operand range.
+        if (round < 9) {
+            const edges = [_]u256{ 0, 1, FP_MOD - 1 };
+            a = edges[round / 3];
+            b = edges[round % 3];
+        }
+        if (round == 9) a = fromLimbs(.{ std.math.maxInt(u64), 0, std.math.maxInt(u64), FP_MOD_LIMBS[3] - 1 });
+
+        const ab: u512 = @as(u512, a) * @as(u512, b);
+        const k = @as(u256, @truncate(ab)) *% curve_parameters.MONTGOMERY_MINUS_P_INV_MOD_R;
+        const c: u256 = @truncate((ab + @as(u512, k) * @as(u512, FP_MOD)) >> 256);
+        const expected = if (c >= FP_MOD) c - FP_MOD else c;
+
+        const actual = (FpMont{ .value = a }).mul(&FpMont{ .value = b });
+        try std.testing.expectEqual(expected, actual.value);
+    }
+}
+
+test "FpMont add, sub and neg match wide-integer modular arithmetic" {
+    var prng = std.Random.DefaultPrng.init(0xb255);
+    const random = prng.random();
+    for (0..5000) |round| {
+        var a = FpMont{ .value = random.int(u256) % FP_MOD };
+        var b = FpMont{ .value = random.int(u256) % FP_MOD };
+        if (round == 0) a.value = 0;
+        if (round == 1) b.value = 0;
+        if (round == 2) b.value = a.value;
+        if (round == 3) a.value = FP_MOD - 1;
+        if (round == 4) b.value = FP_MOD - 1;
+        if (round == 5) b.value = FP_MOD - a.value;
+
+        const wide_a: u512 = a.value;
+        const wide_b: u512 = b.value;
+        try std.testing.expectEqual(@as(u256, @intCast((wide_a + wide_b) % FP_MOD)), a.add(&b).value);
+        try std.testing.expectEqual(@as(u256, @intCast((wide_a + FP_MOD - wide_b) % FP_MOD)), a.sub(&b).value);
+        try std.testing.expectEqual(@as(u256, @intCast((FP_MOD - wide_a) % FP_MOD)), a.neg().value);
+        try std.testing.expectEqual(@as(u256, @intCast((wide_a * 2) % FP_MOD)), a.double().value);
     }
 }

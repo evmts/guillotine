@@ -40,6 +40,7 @@ pub fn toAffine(self: *const G2) G2 {
     if (self.isInfinity()) {
         return INFINITY;
     }
+    if (self.z.equal(&Fp2Mont.ONE)) return self.*;
     // z cannot be zero here since we checked isInfinity above
     // If inv() fails, it means z is zero which violates the invariant
     const z_inv = self.z.inv() catch |err| {
@@ -55,37 +56,43 @@ pub fn toAffine(self: *const G2) G2 {
     };
 }
 
+/// The twist curve constant b' = 3/ξ of Y² = X³ + b'.
+pub const TWIST_B: Fp2Mont = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const xi_inv = curve_parameters.XI.inv() catch |err| @compileError(@errorName(err));
+    break :blk Fp2Mont.initFromInt(3, 0).mul(&xi_inv);
+};
+
 pub fn isOnCurve(self: *const G2) bool {
     if (self.isInfinity()) return true;
-    const xi = curve_parameters.XI;
-    // xi is a curve constant and should never be zero
-    const xi_inv = xi.inv() catch |err| {
-        std.debug.panic("G2.isOnCurve: xi inversion failed (xi is a constant and should not be zero): {}", .{err});
-    };
-    const z_factor = Fp2Mont.initFromInt(3, 0).mul(&xi_inv);
 
     // BN254 Jacobian equation: Y² = X³ + (3/xi)Z⁶
-    const y_squared = self.y.mul(&self.y);
-    const x_cubed = self.x.mul(&self.x).mul(&self.x);
-    const z_squared = self.z.mul(&self.z);
-    const z_sixth = z_squared.mul(&z_squared).mul(&z_squared);
-    const rhs = x_cubed.add(&z_sixth.mul(&z_factor));
+    const y_squared = self.y.square();
+    const x_cubed = self.x.square().mul(&self.x);
+    if (self.z.equal(&Fp2Mont.ONE)) return y_squared.equal(&x_cubed.add(&TWIST_B));
+    const z_squared = self.z.square();
+    const z_sixth = z_squared.square().mul(&z_squared);
+    const rhs = x_cubed.add(&z_sixth.mul(&TWIST_B));
 
     return y_squared.equal(&rhs);
 }
 
+/// Multiplies by the curve parameter t, scanning its signed digits from the
+/// most significant. Every addition has `self` as an operand, so an affine
+/// `self` takes the mixed-addition path of `add`.
 pub fn mulByCurveParamT(self: *const G2) G2 {
-    var result = INFINITY;
-    var base = self.*;
-    //var exp: u64 = curve_parameters.CURVE_PARAM_T;
     const exp = curve_parameters.CURVE_PARAM_T_NAF;
-    for (exp) |bit| {
-        if (bit == 1) {
-            result.addAssign(&base);
-        } else if (bit == -1) {
-            result.addAssign(&base.neg());
+    const negated = self.neg();
+    var result = INFINITY;
+    var index: usize = exp.len;
+    while (index > 0) {
+        index -= 1;
+        result.doubleAssign();
+        if (exp[index] == 1) {
+            result.addAssign(self);
+        } else if (exp[index] == -1) {
+            result.addAssign(&negated);
         }
-        base.doubleAssign();
     }
     return result;
 }
@@ -158,28 +165,28 @@ pub fn equal(self: *const G2, other: *const G2) bool {
 
 pub fn double(self: *const G2) G2 {
     // Compute intermediate values
-    const X_squared = self.x.mul(&self.x); // X²
-    const Y_squared = self.y.mul(&self.y); // Y²
-    const Y_fourth = Y_squared.mul(&Y_squared); // Y⁴
+    const X_squared = self.x.square(); // X²
+    const Y_squared = self.y.square(); // Y²
+    const Y_fourth = Y_squared.square(); // Y⁴
 
     // S = 4XY²
-    const S = self.x.mul(&Y_squared).mulBySmallInt(4);
+    const S = self.x.mul(&Y_squared).double().double();
 
     // M = 3X²
-    const M = X_squared.mulBySmallInt(3);
+    const M = X_squared.double().add(&X_squared);
 
     // X' = M² - 2S
-    const M_squared = M.mul(&M);
-    const two_S = S.mulBySmallInt(2);
+    const M_squared = M.square();
+    const two_S = S.double();
     const x_result = M_squared.sub(&two_S);
 
     // Y' = M(S - X') - 8Y⁴
     const S_minus_X = S.sub(&x_result);
-    const eight_Y_fourth = Y_fourth.mulBySmallInt(8);
+    const eight_Y_fourth = Y_fourth.double().double().double();
     const y_result = M.mul(&S_minus_X).sub(&eight_Y_fourth);
 
     // Z' = 2YZ
-    const z_result = self.y.mul(&self.z).mulBySmallInt(2);
+    const z_result = self.y.mul(&self.z).double();
 
     return G2{ .x = x_result, .y = y_result, .z = z_result };
 }
@@ -196,16 +203,18 @@ pub fn add(self: *const G2, other: *const G2) G2 {
         return self.*;
     }
 
+    // An affine `other` (Z2 = 1) needs none of the Z2 products.
+    const mixed = other.z.equal(&Fp2Mont.ONE);
+
     // Compute U1 = X1 * Z2² and U2 = X2 * Z1²
-    const Z1_sq = self.z.mul(&self.z);
-    const Z2_sq = other.z.mul(&other.z);
-    const U1 = self.x.mul(&Z2_sq);
+    const Z1_sq = self.z.square();
+    const Z2_sq = if (mixed) Fp2Mont.ONE else other.z.square();
+    const U1 = if (mixed) self.x else self.x.mul(&Z2_sq);
     const U2 = other.x.mul(&Z1_sq);
 
     // Compute S1 = Y1 * Z2³ and S2 = Y2 * Z1³
     const Z1_cubed = Z1_sq.mul(&self.z);
-    const Z2_cubed = Z2_sq.mul(&other.z);
-    const S1 = self.y.mul(&Z2_cubed);
+    const S1 = if (mixed) self.y else self.y.mul(&Z2_sq.mul(&other.z));
     const S2 = other.y.mul(&Z1_cubed);
 
     // Check if points are equal or negatives
@@ -221,20 +230,20 @@ pub fn add(self: *const G2, other: *const G2) G2 {
     const R = S2.sub(&S1);
 
     // Compute H², H³, and intermediate values
-    const H_sq = H.mul(&H);
+    const H_sq = H.square();
     const H_cubed = H_sq.mul(&H);
     const U1_H_sq = U1.mul(&H_sq);
 
     // X3 = R² - H³ - 2*U1*H²
-    const R_sq = R.mul(&R);
-    const two_U1_H_sq = U1_H_sq.mulBySmallInt(2);
+    const R_sq = R.square();
+    const two_U1_H_sq = U1_H_sq.double();
     const result_x = R_sq.sub(&H_cubed).sub(&two_U1_H_sq);
 
     // Y3 = R*(U1*H² - X3) - S1*H³
     const result_y = R.mul(&U1_H_sq.sub(&result_x)).sub(&S1.mul(&H_cubed));
 
     // Z3 = Z1 * Z2 * H
-    const result_z = self.z.mul(&other.z).mul(&H);
+    const result_z = if (mixed) self.z.mul(&H) else self.z.mul(&other.z).mul(&H);
 
     return G2{ .x = result_x, .y = result_y, .z = result_z };
 }
@@ -688,4 +697,43 @@ test "G2.init rejects points not on curve" {
     // Now verify init() rejects it
     const result = G2.init(&x, &y, &z);
     try std.testing.expectError(error.InvalidPoint, result);
+}
+
+test "G2.TWIST_B is 3/xi" {
+    // b' = 3/(9 + u), the EIP-197 twist constant.
+    const expected = Fp2Mont.initFromInt(
+        19485874751759354771024239261021720505790618469301721065564631296452457478373,
+        266929791119991161246907387137283842545076965332900288569378510910307636690,
+    );
+    try std.testing.expect(TWIST_B.equal(&expected));
+    try std.testing.expect(TWIST_B.mul(&curve_parameters.XI).equal(&Fp2Mont.initFromInt(3, 0)));
+}
+
+test "G2 mixed addition and mulByCurveParamT match the projective results" {
+    const lambda = Fp2Mont.initFromInt(5, 7);
+    const lambda_squared = lambda.square();
+    var point = G2.GENERATOR;
+    for (0..20) |round| {
+        const affine = point.toAffine();
+        try std.testing.expect(affine.z.equal(&Fp2Mont.ONE));
+        // The same point with Z = lambda, so `add` takes the general path.
+        const projective = G2{
+            .x = affine.x.mul(&lambda_squared),
+            .y = affine.y.mul(&lambda_squared.mul(&lambda)),
+            .z = lambda,
+        };
+        try std.testing.expect(affine.equal(&projective));
+
+        const other = affine.double().add(&G2.GENERATOR);
+        try std.testing.expect(other.add(&affine).equal(&other.add(&projective)));
+        try std.testing.expect(affine.add(&affine).equal(&affine.double()));
+        try std.testing.expect(affine.neg().add(&affine).isInfinity());
+
+        const expected = affine.mulByInt(curve_parameters.CURVE_PARAM_T);
+        try std.testing.expect(affine.mulByCurveParamT().equal(&expected));
+        try std.testing.expect(projective.mulByCurveParamT().equal(&expected));
+        try std.testing.expect(affine.isOnCurve() and projective.isOnCurve());
+        try std.testing.expect(affine.isInSubgroup() and projective.isInSubgroup());
+        point = point.mulByInt(0x9e3779b97f4a7c15 + round);
+    }
 }

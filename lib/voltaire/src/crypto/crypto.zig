@@ -231,225 +231,29 @@ pub const SECP256K1_B: u256 = secp256k1.SECP256K1_B;
 pub const SECP256K1_GX: u256 = secp256k1.SECP256K1_GX;
 pub const SECP256K1_GY: u256 = secp256k1.SECP256K1_GY;
 
-// BLS12-381 FFI bindings
+/// EIP-2537 BLS12-381 operations.
+///
+/// The operations run on `blst`, which every build already links for KZG.
 pub const bls12_381 = struct {
-    // FFI function declarations for G1
-    extern fn bls12_381_g1_add(input: [*]const u8, input_len: u32, output: [*]u8, output_len: u32) c_int;
-    extern fn bls12_381_g1_mul(input: [*]const u8, input_len: u32, output: [*]u8, output_len: u32) c_int;
-    extern fn bls12_381_g1_multiexp(input: [*]const u8, input_len: u32, output: [*]u8, output_len: u32) c_int;
-    extern fn bls12_381_g1_output_size() u32;
+    const backend = @import("bls12_381_blst.zig");
 
-    // FFI function declarations for G2
-    extern fn bls12_381_g2_add(input: [*]const u8, input_len: u32, output: [*]u8, output_len: u32) c_int;
-    extern fn bls12_381_g2_mul(input: [*]const u8, input_len: u32, output: [*]u8, output_len: u32) c_int;
-    extern fn bls12_381_g2_multiexp(input: [*]const u8, input_len: u32, output: [*]u8, output_len: u32) c_int;
-    extern fn bls12_381_g2_output_size() u32;
+    pub const Error = backend.Error;
 
-    // FFI function declarations for pairing
-    extern fn bls12_381_pairing(input: [*]const u8, input_len: u32, output: [*]u8, output_len: u32) c_int;
-    extern fn bls12_381_pairing_output_size() u32;
+    pub const g1Add = backend.g1Add;
+    pub const g1Msm = backend.g1Msm;
+    pub const g2Add = backend.g2Add;
+    pub const g2Msm = backend.g2Msm;
+    pub const pairingCheck = backend.pairingCheck;
+    pub const mapFpToG1 = backend.mapFpToG1;
+    pub const mapFp2ToG2 = backend.mapFp2ToG2;
 
-    pub const Error = error{
-        InvalidInput,
-        InvalidPoint,
-        InvalidScalar,
-        ComputationFailed,
-    };
-
-    /// Perform BLS12-381 G1 addition
-    pub fn g1_add(input: []const u8, output: []u8) Error!void {
-        const result = bls12_381_g1_add(input.ptr, @intCast(input.len), output.ptr, @intCast(output.len));
-        switch (result) {
-            0 => return,
-            1 => return Error.InvalidInput,
-            2 => return Error.InvalidPoint,
-            3 => return Error.InvalidScalar,
-            4 => return Error.ComputationFailed,
-            else => return Error.ComputationFailed,
-        }
-    }
-
-    /// Perform BLS12-381 G1 scalar multiplication
-    pub fn g1_mul(input: []const u8, output: []u8) Error!void {
-        const result = bls12_381_g1_mul(input.ptr, @intCast(input.len), output.ptr, @intCast(output.len));
-        switch (result) {
-            0 => return,
-            1 => return Error.InvalidInput,
-            2 => return Error.InvalidPoint,
-            3 => return Error.InvalidScalar,
-            4 => return Error.ComputationFailed,
-            else => return Error.ComputationFailed,
-        }
-    }
-
-    /// Perform BLS12-381 G1 multi-scalar multiplication
-    pub fn g1_multiexp(input: []const u8, output: []u8) Error!void {
-        const result = bls12_381_g1_multiexp(input.ptr, @intCast(input.len), output.ptr, @intCast(output.len));
-        switch (result) {
-            0 => return,
-            1 => return Error.InvalidInput,
-            2 => return Error.InvalidPoint,
-            3 => return Error.InvalidScalar,
-            4 => return Error.ComputationFailed,
-            else => return Error.ComputationFailed,
-        }
-    }
-
-    /// Perform BLS12-381 G2 addition
-    pub fn g2Add(input: []const u8, output: []u8) Error!void {
-        const result = bls12_381_g2_add(input.ptr, @intCast(input.len), output.ptr, @intCast(output.len));
-        switch (result) {
-            0 => return,
-            1 => return Error.InvalidInput,
-            2 => return Error.InvalidPoint,
-            3 => return Error.InvalidScalar,
-            4 => return Error.ComputationFailed,
-            else => return Error.ComputationFailed,
-        }
-    }
-
-    /// Perform BLS12-381 G2 scalar multiplication
-    pub fn g2Mul(input: []const u8, output: []u8) Error!void {
-        const result = bls12_381_g2_mul(input.ptr, @intCast(input.len), output.ptr, @intCast(output.len));
-        switch (result) {
-            0 => return,
-            1 => return Error.InvalidInput,
-            2 => return Error.InvalidPoint,
-            3 => return Error.InvalidScalar,
-            4 => return Error.ComputationFailed,
-            else => return Error.ComputationFailed,
-        }
-    }
-
-    /// Perform BLS12-381 G2 multi-scalar multiplication
-    pub fn g2Msm(input: []const u8, output: []u8) Error!void {
-        const result = bls12_381_g2_multiexp(input.ptr, @intCast(input.len), output.ptr, @intCast(output.len));
-        switch (result) {
-            0 => return,
-            1 => return Error.InvalidInput,
-            2 => return Error.InvalidPoint,
-            3 => return Error.InvalidScalar,
-            4 => return Error.ComputationFailed,
-            else => return Error.ComputationFailed,
-        }
-    }
-
-    /// Perform BLS12-381 pairing check
+    /// Writes the 32-byte PAIRING_CHECK result word for `input` to `output`.
     pub fn pairing(input: []const u8, output: []u8) Error!void {
-        const result = bls12_381_pairing(input.ptr, @intCast(input.len), output.ptr, @intCast(output.len));
-        switch (result) {
-            0 => return,
-            1 => return Error.InvalidInput,
-            2 => return Error.InvalidPoint,
-            3 => return Error.InvalidScalar,
-            4 => return Error.ComputationFailed,
-            else => return Error.ComputationFailed,
-        }
+        if (output.len < 32) return Error.InvalidInput;
+        const success = try pairingCheck(input);
+        @memset(output[0..32], 0);
+        output[31] = @intFromBool(success);
     }
-
-    /// Get the output size for G1 operations
-    pub fn g1_output_size() u32 {
-        return bls12_381_g1_output_size();
-    }
-
-    /// Get the output size for G2 operations
-    pub fn g2_output_size() u32 {
-        return bls12_381_g2_output_size();
-    }
-
-    /// Get the output size for pairing operations
-    pub fn pairingOutputSize() u32 {
-        return bls12_381_pairing_output_size();
-    }
-
-    fn validateFp(bytes: *const [64]u8) Error!void {
-        const modulus: u512 = 0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
-        if (std.mem.readInt(u512, bytes, .big) >= modulus) return Error.InvalidPoint;
-    }
-
-    /// Map field element to G1 curve point
-    /// Implements draft-irtf-cfrg-hash-to-curve for BLS12-381 G1
-    /// Input: 64 bytes (Fp field element, big-endian, padded)
-    /// Output: 128 bytes (G1 point in uncompressed form: x || y)
-    pub fn mapFpToG1(input: []const u8, output: []u8) Error!void {
-        if (input.len != 64) return Error.InvalidInput;
-        if (output.len != 128) return Error.InvalidInput;
-
-        // Import blst types from c_kzg module
-        const c_kzg = @import("c_kzg");
-        const blst = c_kzg.blst;
-
-        try validateFp(input[0..64]);
-        @memset(output, 0);
-
-        // Parse input as Fp field element (big-endian, padded to 64 bytes)
-        var fp: blst.blst_fp = undefined;
-        blst.blst_fp_from_bendian(&fp, input.ptr + 16);
-
-        // Map Fp to G1 point (Jacobian coordinates)
-        var p1: blst.blst_p1 = undefined;
-        blst.blst_map_to_g1(&p1, &fp, null);
-
-        // Convert to affine coordinates for output
-        var p1_affine: blst.blst_p1_affine = undefined;
-        blst.blst_p1_to_affine(&p1_affine, &p1);
-
-        // Serialize affine point to output (x || y, big-endian, 64 bytes each)
-        blst.blst_bendian_from_fp(output.ptr + 16, &p1_affine.x);
-        blst.blst_bendian_from_fp(output.ptr + 80, &p1_affine.y);
-    }
-
-    /// Map field extension element to G2 curve point
-    /// Implements draft-irtf-cfrg-hash-to-curve for BLS12-381 G2
-    /// Input: 128 bytes (Fp2 element: c0 || c1, each 64 bytes big-endian)
-    /// Output: 256 bytes (G2 point in uncompressed form: x0 || x1 || y0 || y1)
-    pub fn mapFp2ToG2(input: []const u8, output: []u8) Error!void {
-        if (input.len != 128) return Error.InvalidInput;
-        if (output.len != 256) return Error.InvalidInput;
-
-        // Import blst types from c_kzg module
-        const c_kzg = @import("c_kzg");
-        const blst = c_kzg.blst;
-
-        try validateFp(input[0..64]);
-        try validateFp(input[64..128]);
-        @memset(output, 0);
-
-        // Parse input as Fp2 element (c0 || c1, each 64 bytes big-endian)
-        var fp2: blst.blst_fp2 = undefined;
-        blst.blst_fp_from_bendian(&fp2.fp[0], input.ptr + 16); // c0
-        blst.blst_fp_from_bendian(&fp2.fp[1], input.ptr + 80); // c1
-
-        // Map Fp2 to G2 point (Jacobian coordinates)
-        var p2: blst.blst_p2 = undefined;
-        blst.blst_map_to_g2(&p2, &fp2, null);
-
-        // Convert to affine coordinates for output
-        var p2_affine: blst.blst_p2_affine = undefined;
-        blst.blst_p2_to_affine(&p2_affine, &p2);
-
-        // Serialize affine point to output (x.c0 || x.c1 || y.c0 || y.c1)
-        blst.blst_bendian_from_fp(output.ptr + 16, &p2_affine.x.fp[0]);
-        blst.blst_bendian_from_fp(output.ptr + 80, &p2_affine.x.fp[1]);
-        blst.blst_bendian_from_fp(output.ptr + 144, &p2_affine.y.fp[0]);
-        blst.blst_bendian_from_fp(output.ptr + 208, &p2_affine.y.fp[1]);
-    }
-
-    /// Perform BLS12-381 pairing check (returns bool)
-    /// This verifies that the pairing product equals 1
-    /// Input: concatenated pairs of (G1 point || G2 point), each pair is 384 bytes
-    ///        G1 point: 128 bytes (x || y, each 64 bytes)
-    ///        G2 point: 256 bytes (x0 || x1 || y0 || y1, each 64 bytes)
-    pub fn pairingCheck(input: []const u8) Error!bool {
-        var output: [32]u8 = undefined;
-        try pairing(input, &output);
-        return output[31] == 1;
-    }
-
-    // CamelCase aliases for consistency with G2 naming and precompile expectations
-    pub const g1Add = g1_add;
-    pub const g1Mul = g1_mul;
-    pub const g1Msm = g1_multiexp;
 };
 
 /// Generate a random private key

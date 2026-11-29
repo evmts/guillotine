@@ -89,16 +89,16 @@ fn multiMillerLoopChunk(pairs: []const Pair) !Fp12Mont {
         for (0..n) |k| {
             const double_point_line = pointDoubleLineEvaluation(&p_affine[k], &t[k]);
             t[k] = double_point_line.point;
-            f.mulAssign(&double_point_line.line);
+            f = mulByLine(&f, &double_point_line.line);
 
             if (signed_bit == 1) {
                 const add_point_line = pointAddLineEvaluation(&p_affine[k], &q_affine[k], &t[k]);
                 t[k] = add_point_line.point;
-                f.mulAssign(&add_point_line.line);
+                f = mulByLine(&f, &add_point_line.line);
             } else if (signed_bit == -1) {
                 const add_point_line = pointAddLineEvaluation(&p_affine[k], &q_negated[k], &t[k]);
                 t[k] = add_point_line.point;
-                f.mulAssign(&add_point_line.line);
+                f = mulByLine(&f, &add_point_line.line);
             }
         }
     }
@@ -107,13 +107,19 @@ fn multiMillerLoopChunk(pairs: []const Pair) !Fp12Mont {
         const q1 = q_affine[k].frobenius();
         const q1_point_line = pointAddLineEvaluation(&p_affine[k], &q1, &t[k]);
         t[k] = q1_point_line.point;
-        f.mulAssign(&q1_point_line.line);
+        f = mulByLine(&f, &q1_point_line.line);
 
         const q2 = q1.frobenius().neg();
         const q2_point_line = pointAddLineEvaluation(&p_affine[k], &q2, &t[k]);
-        f.mulAssign(&q2_point_line.line);
+        f = mulByLine(&f, &q2_point_line.line);
     }
     return f;
+}
+
+/// Multiplies `f` by a line function from `pointDoubleLineEvaluation` or
+/// `pointAddLineEvaluation`, using the three coefficients those set.
+fn mulByLine(f: *const Fp12Mont, line: *const Fp12Mont) Fp12Mont {
+    return f.mulByLine(&line.w0.v0, &line.w1.v0, &line.w1.v1);
 }
 
 pub fn millerLoop(p: *const G1, q: *const G2) !Fp12Mont {
@@ -164,10 +170,8 @@ pub fn finalExponentiation(f: *const Fp12Mont) !Fp12Mont {
 }
 
 pub fn finalExponentiationEasyPart(f: *const Fp12Mont) !Fp12Mont {
-    var result = f.*;
-    for (0..6) |_| {
-        result.frobeniusMapAssign();
-    }
+    // f^(p^6) is the conjugate of f over Fp6.
+    var result = f.unaryInverse();
     // f should not be zero in a valid pairing computation
     // If inv() fails, return error instead of panicking
     const f_inv = try f.inv();
@@ -223,36 +227,36 @@ pub fn finalExponentiationHardPart(f: *const Fp12Mont) Fp12Mont {
 
 // p needs to be in affine form
 pub fn pointDoubleLineEvaluation(p: *const G1, q: *const G2) MontgomeryPointLine {
-    var t0 = q.x.mul(&q.x);
-    const t1 = q.y.mul(&q.y);
-    const t2 = t1.mul(&t1);
-    var t3 = t1.add(&q.x);
-    t3.mulAssign(&t3);
+    const z_squared = q.z.square();
+    var t0 = q.x.square();
+    const t1 = q.y.square();
+    const t2 = t1.square();
+    var t3 = t1.add(&q.x).square();
     t3.subAssign(&t0.add(&t2));
     t3.addAssign(&t3);
 
-    const t4 = t0.mulBySmallInt(3);
+    const t4 = t0.double().add(&t0);
     var t6 = q.x.add(&t4);
-    const t5 = t4.mul(&t4);
+    const t5 = t4.square();
 
-    const result_x = t5.sub(&t3.mulBySmallInt(2));
+    const result_x = t5.sub(&t3.double());
     const result_y = t3.sub(&result_x)
         .mul(&t4)
-        .sub(&t2.mulBySmallInt(8));
+        .sub(&t2.double().double().double());
 
     const result_z = q.y.add(&q.z).square()
         .sub(&t1)
-        .sub(&q.z.square());
+        .sub(&z_squared);
 
-    t3 = t4.mul(&q.z.square()).mulBySmallInt(2).neg();
+    t3 = t4.mul(&z_squared).double().neg();
 
     t3.scalarMulAssign(&p.x);
     t6 = t6.square()
         .sub(&t0)
         .sub(&t5)
-        .sub(&t1.mulBySmallInt(4));
+        .sub(&t1.double().double());
 
-    t0 = result_z.mul(&q.z.square()).mulBySmallInt(2);
+    t0 = result_z.mul(&z_squared).double();
     t0.scalarMulAssign(&p.y);
 
     const a0 = Fp6Mont{
@@ -285,39 +289,41 @@ pub fn pointAddLineEvaluation(p: *const G1, q: *const G2, r: *const G2) Montgome
     // Miller-loop callers pass affine Q; skip the Fp2 inversion in that case.
     const q_affine = if (q.z.equal(&Fp2Mont.ONE)) q.* else q.toAffine();
 
-    var t0 = q_affine.x.mul(&r.z.square());
+    const z_squared = r.z.square();
+    const y_squared = q_affine.y.square();
+    var t0 = q_affine.x.mul(&z_squared);
     var t1 = q_affine.y.add(&r.z).square();
-    t1.subAssign(&q_affine.y.square());
-    t1.subAssign(&r.z.square());
-    t1.mulAssign(&r.z.square());
+    t1.subAssign(&y_squared);
+    t1.subAssign(&z_squared);
+    t1.mulAssign(&z_squared);
 
     const t2 = t0.sub(&r.x);
     const t3 = t2.square();
-    const t4 = t3.mulBySmallInt(4);
+    const t4 = t3.double().double();
     const t5 = t4.mul(&t2);
-    var t6 = t1.sub(&r.y.mulBySmallInt(2));
+    var t6 = t1.sub(&r.y.double());
     var t9 = t6.mul(&q_affine.x);
     const t7 = r.x.mul(&t4);
 
-    const result_x = t6.square().sub(&t5).sub(&t7.mulBySmallInt(2));
+    const result_x = t6.square().sub(&t5).sub(&t7.double());
     const result_z = r.z.add(&t2).square()
-        .sub(&r.z.square())
+        .sub(&z_squared)
         .sub(&t3);
 
     var t10 = q.y.add(&result_z);
     const t8 = t7.sub(&result_x).mul(&t6);
-    t0 = r.y.mul(&t5).mulBySmallInt(2);
+    t0 = r.y.mul(&t5).double();
     const result_y = t8.sub(&t0);
 
     t10 = t10.square()
-        .sub(&q_affine.y.square())
+        .sub(&y_squared)
         .sub(&result_z.square());
 
-    t9 = t9.mulBySmallInt(2).sub(&t10);
+    t9 = t9.double().sub(&t10);
 
-    t10 = result_z.scalarMul(&p.y.mulBySmallInt(2));
+    t10 = result_z.scalarMul(&p.y.double());
     t6.negAssign();
-    t1 = t6.scalarMul(&p.x.mulBySmallInt(2));
+    t1 = t6.scalarMul(&p.x.double());
 
     const a0 = Fp6Mont{
         .v0 = t10,
@@ -484,4 +490,17 @@ test "multiPairing crosses the chunk boundary" {
 
     pairs[MULTI_MILLER_CHUNK] = .{ .g1 = G1.GENERATOR, .g2 = q };
     try std.testing.expect(!(try multiPairing(&pairs)));
+}
+
+test "the sixth Frobenius power is conjugation over Fp6" {
+    const values = [_]Fp12Mont{
+        Fp12Mont.initFromInt(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+        Fp12Mont.initFromInt(123, 456, 789, 1011, 1213, 1415, 1617, 1819, 2021, 2223, 2425, 2627),
+        Fp12Mont.ONE,
+    };
+    for (values) |value| {
+        var frobenius = value;
+        for (0..6) |_| frobenius.frobeniusMapAssign();
+        try std.testing.expect(frobenius.equal(&value.unaryInverse()));
+    }
 }

@@ -64,7 +64,7 @@ pub fn subAssign(self: *Fp2Mont, other: *const Fp2Mont) void {
 /// Karatsuba multiplication (u^2 = -1):
 /// v0 = a0*b0, v1 = a1*b1, v2 = (a0+a1)*(b0+b1)
 /// (a0 + a1*u)(b0 + b1*u) = (v0 - v1) + (v2 - v0 - v1)*u
-pub fn mul(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
+pub inline fn mul(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
     // a = a0 + a1*u, b = b0 + b1*u
     const a0_b0 = self.u0.mul(&other.u0);
     const a1_b1 = self.u1.mul(&other.u1);
@@ -94,6 +94,24 @@ pub fn divAssign(self: *Fp2Mont, other: *const Fp2Mont) !void {
     self.* = try self.div(other);
 }
 
+pub fn double(self: *const Fp2Mont) Fp2Mont {
+    return Fp2Mont{
+        .u0 = self.u0.double(),
+        .u1 = self.u1.double(),
+    };
+}
+
+/// Multiplies by ξ = 9 + u using additions only:
+/// (a0 + a1*u)(9 + u) = (9*a0 - a1) + (9*a1 + a0)*u.
+pub fn mulByXi(self: *const Fp2Mont) Fp2Mont {
+    const a0_times_8 = self.u0.double().double().double();
+    const a1_times_8 = self.u1.double().double().double();
+    return Fp2Mont{
+        .u0 = a0_times_8.add(&self.u0).sub(&self.u1),
+        .u1 = a1_times_8.add(&self.u1).add(&self.u0),
+    };
+}
+
 //we use double and add to multiply by a small integer
 pub fn mulBySmallInt(self: *const Fp2Mont, other: u8) Fp2Mont {
     var result = ZERO;
@@ -114,13 +132,13 @@ pub fn mulBySmallIntAssign(self: *Fp2Mont, other: u8) void {
 
 /// Complex squaring: (a0 + a1*u)² = (a0 + a1)(a0 - a1) + 2*a0*a1*u
 /// Optimized for β = -1
-pub fn square(self: *const Fp2Mont) Fp2Mont {
+pub inline fn square(self: *const Fp2Mont) Fp2Mont {
     // a = a0 + a1*u
     const a0_plus_a1 = self.u0.add(&self.u1);
     const a0_minus_a1 = self.u0.sub(&self.u1);
 
     const c0 = a0_plus_a1.mul(&a0_minus_a1); // Real part: (a0+a1)(a0-a1) = a0² - a1²
-    const c1 = self.u0.mul(&self.u1).mulBySmallInt(2); // Imag part: 2*a0*a1
+    const c1 = self.u0.mul(&self.u1).double(); // Imag part: 2*a0*a1
 
     return Fp2Mont{
         .u0 = c0,
@@ -691,5 +709,17 @@ test "Fp2Mont.representation consistency" {
         const mont = fp2mont(val[0], val[1]);
         const expected = Fp2Mont.initFromInt(val[0], val[1]);
         try expectFp2MontEqual(expected, mont);
+    }
+}
+
+test "Fp2Mont.mulByXi and double match the generic multiplications" {
+    var prng = std.Random.DefaultPrng.init(0xb256);
+    const random = prng.random();
+    for (0..500) |round| {
+        var a = Fp2Mont.initFromInt(random.int(u256), random.int(u256));
+        if (round == 0) a = ZERO;
+        if (round == 1) a = Fp2Mont.initFromInt(curve_parameters.FP_MOD - 1, curve_parameters.FP_MOD - 1);
+        try std.testing.expect(a.mul(&curve_parameters.XI).equal(&a.mulByXi()));
+        try std.testing.expect(a.mulBySmallInt(2).equal(&a.double()));
     }
 }

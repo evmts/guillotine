@@ -69,9 +69,8 @@ pub fn subAssign(self: *Fp6Mont, other: *const Fp6Mont) void {
 }
 
 pub fn mulByV(self: *const Fp6Mont) Fp6Mont {
-    const xi = curve_parameters.XI;
     return Fp6Mont{
-        .v0 = self.v2.mul(&xi),
+        .v0 = self.v2.mulByXi(),
         .v1 = self.v0,
         .v2 = self.v1,
     };
@@ -81,7 +80,6 @@ pub fn mulByV(self: *const Fp6Mont) Fp6Mont {
 /// Reference: https://en.wikipedia.org/wiki/Karatsuba_algorithm
 pub fn mul(self: *const Fp6Mont, other: *const Fp6Mont) Fp6Mont {
     // a = a0 + a1*v + a2*v², b = b0 + b1*v + b2*v², ξ = 9 + u ∈ F_p2
-    const xi = curve_parameters.XI;
 
     // Direct products: a_i * b_i
     const a0_b0 = self.v0.mul(&other.v0);
@@ -99,8 +97,8 @@ pub fn mul(self: *const Fp6Mont, other: *const Fp6Mont) Fp6Mont {
     const a0_b2_plus_a2_b0 = t2.sub(&a0_b0).sub(&a2_b2); // a0*b2 + a2*b0
 
     // Final result with ξ = 9 + u reduction: v³ ≡ ξ
-    const c0 = a0_b0.add(&xi.mul(&a1_b2_plus_a2_b1)); // a0*b0 + ξ*(a1*b2 + a2*b1)
-    const c1 = a0_b1_plus_a1_b0.add(&xi.mul(&a2_b2)); // (a0*b1 + a1*b0) + ξ*a2*b2
+    const c0 = a0_b0.add(&a1_b2_plus_a2_b1.mulByXi()); // a0*b0 + ξ*(a1*b2 + a2*b1)
+    const c1 = a0_b1_plus_a1_b0.add(&a2_b2.mulByXi()); // (a0*b1 + a1*b0) + ξ*a2*b2
     const c2 = a0_b2_plus_a2_b0.add(&a1_b1); // (a0*b2 + a2*b0) + a1*b1
 
     return Fp6Mont{
@@ -121,6 +119,27 @@ pub fn div(self: *const Fp6Mont, other: *const Fp6Mont) !Fp6Mont {
 
 pub fn divAssign(self: *Fp6Mont, other: *const Fp6Mont) !void {
     self.* = try self.div(other);
+}
+
+pub fn double(self: *const Fp6Mont) Fp6Mont {
+    return Fp6Mont{
+        .v0 = self.v0.double(),
+        .v1 = self.v1.double(),
+        .v2 = self.v2.double(),
+    };
+}
+
+/// Multiplies by the sparse element b0 + b1*v, which has no v² term.
+/// Five Fp2 multiplications instead of the six of a full `mul`.
+pub fn mulBySparse01(self: *const Fp6Mont, b0: *const Fp2Mont, b1: *const Fp2Mont) Fp6Mont {
+    const a0_b0 = self.v0.mul(b0);
+    const a1_b1 = self.v1.mul(b1);
+    const a0_b1_plus_a1_b0 = self.v0.add(&self.v1).mul(&b0.add(b1)).sub(&a0_b0).sub(&a1_b1);
+    return Fp6Mont{
+        .v0 = a0_b0.add(&self.v2.mul(b1).mulByXi()), // a0*b0 + ξ*a2*b1
+        .v1 = a0_b1_plus_a1_b0, // a0*b1 + a1*b0
+        .v2 = self.v2.mul(b0).add(&a1_b1), // a2*b0 + a1*b1
+    };
 }
 
 //we use double and add to multiply by a small integer
@@ -146,18 +165,17 @@ pub fn mulBySmallIntAssign(self: *Fp6Mont, other: u8) void {
 /// Saves 3 multiplications compared to naive squaring (5 muls vs 8 muls)
 pub fn square(self: *const Fp6Mont) Fp6Mont {
     // a = a0 + a1*v + a2*v², ξ = 9 + u ∈ F_p2
-    const xi = curve_parameters.XI;
 
     // CH-SQR2 intermediate products
     const s0 = self.v0.square(); // a0²
-    const s1 = self.v0.mul(&self.v1).mulBySmallInt(2); // 2*a0*a1
+    const s1 = self.v0.mul(&self.v1).double(); // 2*a0*a1
     const s2 = self.v0.sub(&self.v1).add(&self.v2).square(); // (a0 - a1 + a2)²
-    const s3 = self.v1.mul(&self.v2).mulBySmallInt(2); // 2*a1*a2
+    const s3 = self.v1.mul(&self.v2).double(); // 2*a1*a2
     const s4 = self.v2.square(); // a2²
 
     // Final coefficients using CH-SQR2 formula
-    const c0 = s0.add(&xi.mul(&s3)); // a0² + ξ*2*a1*a2
-    const c1 = s1.add(&xi.mul(&s4)); // 2*a0*a1 + ξ*a2²
+    const c0 = s0.add(&s3.mulByXi()); // a0² + ξ*2*a1*a2
+    const c1 = s1.add(&s4.mulByXi()); // 2*a0*a1 + ξ*a2²
     const c2 = s1.add(&s2).add(&s3).sub(&s4).sub(&s0); // 2*a0*a2 + a1²
 
     return Fp6Mont{
@@ -706,5 +724,25 @@ test "Fp6Mont.representation consistency" {
         const mont = fp6mont(val[0], val[1], val[2], val[3], val[4], val[5]);
         const expected = Fp6Mont.initFromInt(val[0], val[1], val[2], val[3], val[4], val[5]);
         try expectFp6MontEqual(expected, mont);
+    }
+}
+
+test "Fp6Mont.mulBySparse01 and double match the generic multiplications" {
+    var prng = std.Random.DefaultPrng.init(0xb257);
+    const random = prng.random();
+    for (0..200) |round| {
+        var a = Fp6Mont{
+            .v0 = Fp2Mont.initFromInt(random.int(u256), random.int(u256)),
+            .v1 = Fp2Mont.initFromInt(random.int(u256), random.int(u256)),
+            .v2 = Fp2Mont.initFromInt(random.int(u256), random.int(u256)),
+        };
+        var b0 = Fp2Mont.initFromInt(random.int(u256), random.int(u256));
+        const b1 = Fp2Mont.initFromInt(random.int(u256), random.int(u256));
+        if (round == 0) a = ZERO;
+        if (round == 1) b0 = Fp2Mont.ZERO;
+        const dense = Fp6Mont{ .v0 = b0, .v1 = b1, .v2 = Fp2Mont.ZERO };
+        try std.testing.expect(a.mul(&dense).equal(&a.mulBySparse01(&b0, &b1)));
+        try std.testing.expect(a.mulBySmallInt(2).equal(&a.double()));
+        try std.testing.expect(a.mul(&a).equal(&a.square()));
     }
 }

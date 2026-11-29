@@ -171,6 +171,12 @@ pub fn bls12381PairingOutputSize() u32 {
     return c.bls12_381_pairing_output_size();
 }
 
+// The blst BLS12-381 backend is tested against this file's Rust implementation.
+// The crypto test root collects this file, so the reference lives here.
+test {
+    _ = @import("bls12_381_blst.zig");
+}
+
 test "constants are correct" {
     try std.testing.expect(ecmulOutputSize() == 64);
     try std.testing.expect(ecpairingOutputSize() == 32);

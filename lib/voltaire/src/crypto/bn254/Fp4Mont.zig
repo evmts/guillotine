@@ -63,10 +63,16 @@ pub fn subAssign(self: *Fp4Mont, other: *const Fp4Mont) void {
 }
 
 pub fn mulByY(self: *const Fp4Mont) Fp4Mont {
-    const xi = curve_parameters.XI;
     return Fp4Mont{
-        .y0 = self.y1.mul(&xi),
+        .y0 = self.y1.mulByXi(),
         .y1 = self.y0,
+    };
+}
+
+pub fn double(self: *const Fp4Mont) Fp4Mont {
+    return Fp4Mont{
+        .y0 = self.y0.double(),
+        .y1 = self.y1.double(),
     };
 }
 
@@ -88,17 +94,14 @@ pub fn mulBySmallIntAssign(self: *Fp4Mont, other: u8) void {
     self.* = self.mulBySmallInt(other);
 }
 
-/// Complex squaring: (a0 + a1*y)² = (a0 + a1)(a0 + ξ*a1) - a0*a1 - ξ*a0*a1 + 2*a0*a1*y
+/// Squaring with three Fp2 squarings, where y² = ξ:
+/// (a0 + a1*y)² = (a0² + ξ*a1²) + ((a0 + a1)² - a0² - a1²)*y
 pub fn square(self: *const Fp4Mont) Fp4Mont {
-    const xi = curve_parameters.XI;
+    const a0_sq = self.y0.square();
+    const a1_sq = self.y1.square();
 
-    // a = a0 + a1*y, where y² = ξ
-    const a0_a1 = self.y0.mul(&self.y1);
-    const a0_plus_a1 = self.y0.add(&self.y1);
-    const a0_plus_y_a1 = self.y0.add(&self.y1.mul(&xi));
-
-    const c0 = a0_plus_a1.mul(&a0_plus_y_a1).sub(&a0_a1).sub(&a0_a1.mul(&xi)); // (a0+a1)(a0+ξ*a1) - a0*a1 - ξ*a0*a1
-    const c1 = a0_a1.mulBySmallInt(2); // 2*a0*a1
+    const c0 = a0_sq.add(&a1_sq.mulByXi()); // a0² + ξ*a1²
+    const c1 = self.y0.add(&self.y1).square().sub(&a0_sq).sub(&a1_sq); // 2*a0*a1
 
     return Fp4Mont{
         .y0 = c0,

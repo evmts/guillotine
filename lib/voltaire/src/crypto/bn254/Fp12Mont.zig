@@ -81,6 +81,19 @@ pub fn mul(self: *const Fp12Mont, other: *const Fp12Mont) Fp12Mont {
     };
 }
 
+/// Multiplies by a Miller-loop line function, whose only nonzero Fp2
+/// coefficients are `w0.v0`, `w1.v0` and `w1.v1`. Equals `mul` by that element
+/// at thirteen Fp2 multiplications instead of eighteen.
+pub fn mulByLine(self: *const Fp12Mont, w0_v0: *const Fp2Mont, w1_v0: *const Fp2Mont, w1_v1: *const Fp2Mont) Fp12Mont {
+    const a0_b0 = self.w0.mulByFp2(w0_v0);
+    const a1_b1 = self.w1.mulBySparse01(w1_v0, w1_v1);
+    const cross = self.w0.add(&self.w1).mulBySparse01(&w0_v0.add(w1_v0), w1_v1);
+    return Fp12Mont{
+        .w0 = a0_b0.add(&a1_b1.mulByV()),
+        .w1 = cross.sub(&a0_b0).sub(&a1_b1),
+    };
+}
+
 pub fn mulAssign(self: *Fp12Mont, other: *const Fp12Mont) void {
     self.* = self.mul(other);
 }
@@ -120,7 +133,7 @@ pub fn square(self: *const Fp12Mont) Fp12Mont {
     const a0_plus_v_a1 = self.w0.add(&self.w1.mulByV());
 
     const c0 = a0_plus_a1.mul(&a0_plus_v_a1).sub(&a0_a1).sub(&a0_a1.mulByV()); // (a0+a1)(a0+v*a1) - a0*a1 - v*a0*a1
-    const c1 = a0_a1.mulBySmallInt(2); // 2*a0*a1
+    const c1 = a0_a1.double(); // 2*a0*a1
 
     return Fp12Mont{
         .w0 = c0,
@@ -150,11 +163,9 @@ pub fn powAssign(self: *Fp12Mont, exponent: u256) void {
 }
 
 pub fn inv(self: *const Fp12Mont) !Fp12Mont {
-    const v = curve_parameters.V;
-
-    const w0_squared = self.w0.mul(&self.w0);
-    const w1_squared = self.w1.mul(&self.w1);
-    const norm = w0_squared.sub(&v.mul(&w1_squared));
+    const w0_squared = self.w0.square();
+    const w1_squared = self.w1.square();
+    const norm = w0_squared.sub(&w1_squared.mulByV());
     const norm_inv = try norm.inv();
 
     return Fp12Mont{
@@ -229,9 +240,13 @@ pub fn squareCyclotomic(self: *const Fp12Mont) Fp12Mont {
         .y1 = self.w1.v2,
     };
 
-    const A = a.square().mulBySmallInt(3).sub(&a.conj().mulBySmallInt(2));
-    const B = c.square().mulByY().mulBySmallInt(3).add(&b.conj().mulBySmallInt(2));
-    const C = b.square().mulBySmallInt(3).sub(&c.conj().mulBySmallInt(2));
+    // 3*x ∓ 2*y is computed as 2*(x ∓ y) + x.
+    const a_sq = a.square();
+    const b_sq = b.square();
+    const c_sq_y = c.square().mulByY();
+    const A = a_sq.sub(&a.conj()).double().add(&a_sq);
+    const B = c_sq_y.add(&b.conj()).double().add(&c_sq_y);
+    const C = b_sq.sub(&c.conj()).double().add(&b_sq);
 
     const result1 = Fp6Mont{
         .v0 = A.y0,
@@ -562,4 +577,40 @@ test "Fp12Mont.mul associative property" {
     const left = a.mul(&b).mul(&c);
     const right = a.mul(&b.mul(&c));
     try expectFp12MontEqual(left, right);
+}
+
+test "Fp12Mont.mulByLine matches mul by the same sparse element" {
+    var prng = std.Random.DefaultPrng.init(0xb258);
+    const random = prng.random();
+    for (0..200) |round| {
+        var a = ONE;
+        const coefficients: [6]*Fp2Mont = .{ &a.w0.v0, &a.w0.v1, &a.w0.v2, &a.w1.v0, &a.w1.v1, &a.w1.v2 };
+        for (coefficients) |coefficient| {
+            coefficient.* = Fp2Mont.initFromInt(random.int(u256), random.int(u256));
+        }
+        var line = Fp12Mont{ .w0 = Fp6Mont.ZERO, .w1 = Fp6Mont.ZERO };
+        line.w0.v0 = Fp2Mont.initFromInt(random.int(u256), random.int(u256));
+        line.w1.v0 = Fp2Mont.initFromInt(random.int(u256), random.int(u256));
+        line.w1.v1 = Fp2Mont.initFromInt(random.int(u256), random.int(u256));
+        if (round == 0) a = ONE;
+        if (round == 1) line.w0.v0 = Fp2Mont.ZERO;
+        if (round == 2) line.w1.v1 = Fp2Mont.ZERO;
+        try std.testing.expect(a.mul(&line).equal(&a.mulByLine(&line.w0.v0, &line.w1.v0, &line.w1.v1)));
+    }
+}
+
+test "Fp12Mont.squareCyclotomic matches square on cyclotomic elements" {
+    var prng = std.Random.DefaultPrng.init(0xb259);
+    const random = prng.random();
+    for (0..20) |_| {
+        var a = ONE;
+        const coefficients: [6]*Fp2Mont = .{ &a.w0.v0, &a.w0.v1, &a.w0.v2, &a.w1.v0, &a.w1.v1, &a.w1.v2 };
+        for (coefficients) |coefficient| {
+            coefficient.* = Fp2Mont.initFromInt(random.int(u256), random.int(u256));
+        }
+        // a^((p^6 - 1)(p^2 + 1)) lies in the cyclotomic subgroup.
+        var cyclotomic = a.unaryInverse().mul(&try a.inv());
+        cyclotomic = cyclotomic.frobeniusMap().frobeniusMap().mul(&cyclotomic);
+        try std.testing.expect(cyclotomic.square().equal(&cyclotomic.squareCyclotomic()));
+    }
 }
