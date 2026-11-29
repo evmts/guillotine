@@ -41,10 +41,9 @@ pub fn toAffine(self: *const G2) G2 {
         return INFINITY;
     }
     if (self.z.equal(&Fp2Mont.ONE)) return self.*;
-    // z cannot be zero here since we checked isInfinity above
-    // If inv() fails, it means z is zero which violates the invariant
-    const z_inv = self.z.inv() catch |err| {
-        std.debug.panic("G2.toAffine: z inversion failed (z should not be zero): {}", .{err});
+    // Inversion fails only for z = 0, which is the point at infinity.
+    const z_inv = self.z.inv() catch |err| switch (err) {
+        error.DivisionByZero => return INFINITY,
     };
     const z_inv_sq = z_inv.mul(&z_inv);
     const z_inv_cubed = z_inv_sq.mul(&z_inv);
