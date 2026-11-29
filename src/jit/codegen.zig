@@ -84,6 +84,10 @@ const HeaderEntry = struct { index: u32, body: Label };
 /// when the window is longer than this, which bounds the copy an edge takes.
 const max_continued_window = 64;
 
+/// Keep branch stubs small. Larger windows are materialized once before
+/// the conditional branch so both successors share that writeback.
+const max_edge_window = 8;
+
 /// Bytes of the native frame, and where the register save area starts in it.
 pub const frame_size = 224;
 pub const save_base = 80;
@@ -394,6 +398,10 @@ pub const Codegen = struct {
         const vs = &self.vs;
         // An invalid jump is an exceptional halt, which discards the stack.
         const index = self.an.destBlock(target) orelse return self.bcond(cond, exit_invalid_jump);
+        if (vs.len() > max_edge_window) {
+            try vs.flush(); // Keeps the condition flags for b.cond intact.
+            return self.bcond(cond, blockLabel(index));
+        }
         const carry = self.carryTo(index);
         if (carry == 0 and vs.isFlushed()) return self.bcond(cond, blockLabel(index));
         const entry = try self.newLabel();

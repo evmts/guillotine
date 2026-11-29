@@ -297,7 +297,7 @@ pub const Block = extern struct {
 };
 
 /// Most stack items a loop header receives in registers. Each takes four of
-/// the fourteen allocatable AArch64 registers, so two leave six to work with.
+/// the seventeen allocatable AArch64 registers, so three leave five for lowering.
 pub const max_carry = 3;
 
 fn carryOf(min_stack: u16) u8 {
