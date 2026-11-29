@@ -1,6 +1,5 @@
 const std = @import("std");
-const crypto = @import("crypto");
-const SHA256 = crypto.SHA256_Accel.SHA256_Accel(1);
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const PrecompileError = @import("common.zig").PrecompileError;
 const PrecompileResult = @import("common.zig").PrecompileResult;
 
@@ -14,17 +13,19 @@ pub fn execute(
     input: []const u8,
     gas_limit: u64,
 ) PrecompileError!PrecompileResult {
-    const num_words = (input.len + 31) / 32;
+    // input.len / 32 cannot overflow, unlike (input.len + 31) / 32. The word
+    // count is below 2^59, so the gas cost fits in u64 without saturation.
+    const num_words: u64 = @as(u64, input.len / 32) + @intFromBool(input.len % 32 != 0);
     const gas_cost = BASE_GAS + PER_WORD_GAS * num_words;
 
     if (gas_limit < gas_cost) {
         return error.OutOfGas;
     }
 
+    // std's Sha256 selects ARMv8 SHA2 or x86 SHA-NI at compile time when the
+    // target CPU has it, and hashes straight into the result buffer.
     const output = try allocator.alloc(u8, 32);
-    var hash_output: [32]u8 = undefined;
-    SHA256.hash(input, &hash_output);
-    @memcpy(output, &hash_output);
+    Sha256.hash(input, output[0..32], .{});
 
     return PrecompileResult{
         .output = output,

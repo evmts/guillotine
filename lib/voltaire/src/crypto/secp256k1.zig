@@ -1,6 +1,8 @@
 const std = @import("std");
 const crypto = std.crypto;
 const primitives = @import("voltaire");
+const secp_field = @import("secp256k1_field.zig");
+const secp_scalar = @import("secp256k1_scalar.zig");
 // Direct use: primitives.Address.Address
 
 /// ⚠️ UNAUDITED CUSTOM CRYPTO IMPLEMENTATION - NOT SECURITY AUDITED ⚠️
@@ -26,78 +28,18 @@ pub const SECP256K1_B: u256 = 7;
 pub const SECP256K1_GX: u256 = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798;
 pub const SECP256K1_GY: u256 = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8;
 
-const field_fold: u64 = 0x1000003D1;
+const feAdd = secp_field.feAdd;
+const feSub = secp_field.feSub;
+const feNeg = secp_field.feNeg;
+const feHalf = secp_field.feHalf;
+const feMul = secp_field.feMul;
+const feSqr = secp_field.feSqr;
+const feInv = secp_field.feInv;
+const feSqrt = secp_field.feSqrt;
 
-// Add and subtract canonical field elements.
-inline fn feAdd(a: u256, b: u256) u256 {
-    const sum = @addWithOverflow(a, b);
-    if (sum[1] != 0) return sum[0] +% field_fold;
-    return if (sum[0] >= SECP256K1_P) sum[0] -% SECP256K1_P else sum[0];
-}
-
-inline fn feSub(a: u256, b: u256) u256 {
-    const diff = @subWithOverflow(a, b);
-    return if (diff[1] != 0) diff[0] +% SECP256K1_P else diff[0];
-}
-
-fn feMul(a: u256, b: u256) u256 {
-    const product = @as(u512, a) *% @as(u512, b);
-
-    // Each high word represents a factor of 2^256, congruent to field_fold.
-    // After the first fold, at most 33 bits remain above bit 255.
-    const low: u256 = @truncate(product);
-    const high: u256 = @truncate(product >> 256);
-    const folded = @as(u320, high) *% field_fold +% low;
-    const carry: u64 = @truncate(folded >> 256);
-    const sum = @addWithOverflow(@as(u256, @truncate(folded)), @as(u128, carry) *% field_fold);
-
-    // A carry here leaves at most 66 low bits, so the final fold fits.
-    const reduced = if (sum[1] != 0) sum[0] +% field_fold else sum[0];
-    return if (reduced >= SECP256K1_P) reduced -% SECP256K1_P else reduced;
-}
-
-inline fn feSqr(a: u256) u256 {
-    return feMul(a, a);
-}
-
-fn feSqrN(a: u256, n: usize) u256 {
-    var result = a;
-    for (0..n) |_| result = feSqr(result);
-    return result;
-}
-
-// Build powers a^(2^k-1) and the common 246-bit exponent prefix of
-// p-2 and (p+1)/4 (223 one bits, a zero bit, then 22 one bits).
-fn fePowerPrefix(a: u256, x2: u256) u256 {
-    const x3 = feMul(feSqr(x2), a);
-    const x6 = feMul(feSqrN(x3, 3), x3);
-    const x9 = feMul(feSqrN(x6, 3), x3);
-    const x11 = feMul(feSqrN(x9, 2), x2);
-    const x22 = feMul(feSqrN(x11, 11), x11);
-    const x44 = feMul(feSqrN(x22, 22), x22);
-    const x88 = feMul(feSqrN(x44, 44), x44);
-    const x176 = feMul(feSqrN(x88, 88), x88);
-    const x220 = feMul(feSqrN(x176, 44), x44);
-    const x223 = feMul(feSqrN(x220, 3), x3);
-    return feMul(feSqrN(x223, 23), x22);
-}
-
-fn feInv(a: u256) u256 {
-    // a is nonzero. Fermat's theorem gives a^(p-2). Append 0000101101
-    // to the common prefix for 255 squarings and 15 multiplications.
-    const x2 = feMul(feSqr(a), a);
-    const prefix = fePowerPrefix(a, x2);
-    const t = feMul(feSqrN(prefix, 5), a);
-    const u = feMul(feSqrN(t, 3), x2);
-    return feMul(feSqrN(u, 2), a);
-}
-
-fn feSqrt(a: u256) ?u256 {
-    // p ≡ 3 mod 4. Append 00001100 for a^((p+1)/4).
-    const x2 = feMul(feSqr(a), a);
-    const prefix = fePowerPrefix(a, x2);
-    const root = feSqrN(feMul(feSqrN(prefix, 6), x2), 2);
-    return if (feSqr(root) == a) root else null;
+comptime {
+    if (secp_field.P != SECP256K1_P) @compileError("field modulus mismatch");
+    if (secp_scalar.N != SECP256K1_N) @compileError("group order mismatch");
 }
 
 fn curveY2(x: u256) u256 {
@@ -216,33 +158,55 @@ const JacobianPoint = struct {
     fn double(self: JacobianPoint) JacobianPoint {
         if (self.z == 0 or self.y == 0) return infinity;
 
-        // For a=0, the scaled slope is 3X² and Z' = 2YZ (3M + 4S).
+        // For a=0, with L = (3/2)X² and T = XY², the double is
+        // (L² - 2T, L(T - X') - Y⁴, YZ): the textbook (X', Y', Z') scaled by
+        // (1/4, 1/8, 1/2), which names the same point (3M + 4S).
         const xx = feSqr(self.x);
         const yy = feSqr(self.y);
-        const yyyy = feSqr(yy);
-        const xyy = feMul(self.x, yy);
-        const twice_xyy = feAdd(xyy, xyy);
-        const s = feAdd(twice_xyy, twice_xyy);
-        const m = feAdd(feAdd(xx, xx), xx);
-        const x = feSub(feSqr(m), feAdd(s, s));
-        const twice_yyyy = feAdd(yyyy, yyyy);
-        const four_yyyy = feAdd(twice_yyyy, twice_yyyy);
-        const eight_yyyy = feAdd(four_yyyy, four_yyyy);
+        const l = feAdd(xx, feHalf(xx));
+        const t = feMul(self.x, yy);
+        const x = feSub(feSub(feSqr(l), t), t);
         return .{
             .x = x,
-            .y = feSub(feMul(m, feSub(s, x)), eight_yyyy),
-            .z = feMul(feAdd(self.y, self.y), self.z),
+            .y = feSub(feMul(l, feSub(t, x)), feSqr(yy)),
+            .z = feMul(self.y, self.z),
         };
     }
 
     fn addAffine(self: JacobianPoint, rhs: AffinePoint) JacobianPoint {
         if (rhs.infinity) return self;
-        if (self.z == 0) return fromAffine(rhs);
+        return self.addXY(rhs.x, rhs.y);
+    }
+
+    // Mixed addition of the finite affine point (x, y) (8M + 3S).
+    fn addXY(self: JacobianPoint, x: u256, y: u256) JacobianPoint {
+        if (self.z == 0) return .{ .x = x, .y = y, .z = 1 };
+
+        // y*Z does not wait for Z², which shortens the dependency chain.
+        const zz = feSqr(self.z);
+        const x2 = feMul(x, zz);
+        const s2 = feMul(feMul(y, self.z), zz);
+        return self.addScaled(self.x, self.y, x2, s2, self.z);
+    }
+
+    // Addition of a Jacobian point whose Z² and Z³ are cached (11M + 3S).
+    // `negate` adds the inverse of `rhs` instead.
+    fn addCached(self: JacobianPoint, rhs: CachedPoint, negate: bool) JacobianPoint {
+        if (rhs.z == 0) return self;
+        const y = if (negate) feNeg(rhs.y) else rhs.y;
+        if (self.z == 0) return .{ .x = rhs.x, .y = y, .z = rhs.z };
 
         const zz = feSqr(self.z);
+        const x1 = feMul(self.x, rhs.zz);
         const x2 = feMul(rhs.x, zz);
-        const s2 = feMul(feMul(rhs.y, zz), self.z);
-        return self.addScaled(self.x, self.y, x2, s2, self.z);
+        const s1 = feMul(self.y, rhs.zzz);
+        const s2 = feMul(feMul(y, self.z), zz);
+        return self.addScaled(x1, s1, x2, s2, feMul(self.z, rhs.z));
+    }
+
+    fn cached(self: JacobianPoint) CachedPoint {
+        const zz = feSqr(self.z);
+        return .{ .x = self.x, .y = self.y, .z = self.z, .zz = zz, .zzz = feMul(zz, self.z) };
     }
 
     fn add(self: JacobianPoint, rhs: JacobianPoint) JacobianPoint {
@@ -286,6 +250,151 @@ const JacobianPoint = struct {
         };
     }
 };
+
+// A Jacobian point with Z² and Z³ kept for repeated additions.
+const CachedPoint = struct {
+    x: u256,
+    y: u256,
+    z: u256,
+    zz: u256,
+    zzz: u256,
+};
+
+// A finite affine point in a precomputed table.
+const TablePoint = struct {
+    x: u256,
+    y: u256,
+};
+
+// wNAF widths. A width-w recoding uses the odd multiples 1, 3, ..., 2^(w-1)-1,
+// so its table holds 2^(w-2) points.
+const generator_window = 8;
+const generator_table_len = 1 << (generator_window - 2);
+const point_window = 5;
+const point_table_len = 1 << (point_window - 2);
+
+// Inverse modulo p for table generation at compile time.
+fn comptimeInverse(comptime value: comptime_int) comptime_int {
+    const p: comptime_int = SECP256K1_P;
+    var r0: comptime_int = p;
+    var r1: comptime_int = @mod(value, p);
+    var t0: comptime_int = 0;
+    var t1: comptime_int = 1;
+    while (r1 != 0) {
+        const q = @divFloor(r0, r1);
+        const r2 = r0 - q * r1;
+        r0 = r1;
+        r1 = r2;
+        const t2 = t0 - q * t1;
+        t0 = t1;
+        t1 = t2;
+    }
+    return @mod(t0, p);
+}
+
+// Odd multiples (2i+1)·G in affine coordinates, computed at compile time
+// with arbitrary-precision integers, independently of the runtime field code.
+fn buildGeneratorTable() [generator_table_len]TablePoint {
+    @setEvalBranchQuota(1_000_000);
+    const p: comptime_int = SECP256K1_P;
+    const gx: comptime_int = SECP256K1_GX;
+    const gy: comptime_int = SECP256K1_GY;
+
+    // 2G by the affine tangent rule.
+    const tangent = @mod(3 * gx * gx * comptimeInverse(2 * gy), p);
+    const dx = @mod(tangent * tangent - 2 * gx, p);
+    const dy = @mod(tangent * (gx - dx) - gy, p);
+
+    var table: [generator_table_len]TablePoint = undefined;
+    var x = gx;
+    var y = gy;
+    for (&table) |*entry| {
+        entry.* = .{ .x = x, .y = y };
+        // Odd multiples below n never share an x coordinate with 2G.
+        const slope = @mod((dy - y) * comptimeInverse(dx - x), p);
+        const next = @mod(slope * slope - x - dx, p);
+        y = @mod(slope * (x - next) - y, p);
+        x = next;
+    }
+    return table;
+}
+
+// The endomorphism image of each generator multiple: lambda·(x, y) = (beta·x, y).
+fn buildEndomorphismTable(comptime table: [generator_table_len]TablePoint) [generator_table_len]TablePoint {
+    @setEvalBranchQuota(100_000);
+    const p: comptime_int = SECP256K1_P;
+    const beta: comptime_int = secp_field.beta;
+    var images: [generator_table_len]TablePoint = undefined;
+    for (&images, table) |*image, entry| {
+        const x: comptime_int = entry.x;
+        image.* = .{ .x = @mod(x * beta, p), .y = entry.y };
+    }
+    return images;
+}
+
+const generator_table = buildGeneratorTable();
+const generator_endo_table = buildEndomorphismTable(generator_table);
+
+// Computes scalar_g·G + scalar_p·P for scalars below n and a finite point P
+// of the curve with canonical coordinates.
+//
+// Both scalars are split with the GLV endomorphism into halves of at most
+// 129 bits, so the sum becomes k1·G + k2·λG + k3·P + k4·λP. The four halves
+// are recoded in wNAF and consumed by one shared doubling chain of about 129
+// steps. Every group operation is complete (it handles infinity, doubling
+// and inverse operands), so the result does not depend on the digits avoiding
+// special cases.
+fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) JacobianPoint {
+    const generator = AffinePoint.generator();
+    if (point.infinity) return mulDoubleBase(scalar_g, generator, 0, point);
+
+    const split_g = secp_scalar.splitLambda(scalar_g);
+    const split_p = secp_scalar.splitLambda(scalar_p);
+    var digits: [4][secp_scalar.wnaf_len]i8 = undefined;
+    const lens = [4]?usize{
+        secp_scalar.wnaf(&digits[0], split_g.k1.magnitude, split_g.k1.negative, generator_window),
+        secp_scalar.wnaf(&digits[1], split_g.k2.magnitude, split_g.k2.negative, generator_window),
+        secp_scalar.wnaf(&digits[2], split_p.k1.magnitude, split_p.k1.negative, point_window),
+        secp_scalar.wnaf(&digits[3], split_p.k2.magnitude, split_p.k2.negative, point_window),
+    };
+    var len: usize = 0;
+    for (lens) |half_len| {
+        // A half that does not fit is still a correct split, so the plain
+        // joint multiplication gives the same result.
+        len = @max(len, half_len orelse return mulDoubleBase(scalar_g, generator, scalar_p, point));
+    }
+
+    // Odd multiples (2i+1)·P and their endomorphism images (beta·X, Y, Z).
+    var table: [point_table_len]CachedPoint = undefined;
+    var endo_table: [point_table_len]CachedPoint = undefined;
+    var current = JacobianPoint.fromAffine(point);
+    const twice = current.double().cached();
+    for (&table, &endo_table, 0..) |*entry, *image, i| {
+        if (i != 0) current = current.addCached(twice, false);
+        entry.* = current.cached();
+        image.* = entry.*;
+        image.x = feMul(entry.x, secp_field.beta);
+    }
+
+    var result = JacobianPoint.infinity;
+    var i = len;
+    while (i != 0) {
+        i -= 1;
+        result = result.double();
+        inline for (.{ generator_table, generator_endo_table }, 0..) |fixed, half| {
+            const digit = digits[half][i];
+            if (digit != 0) {
+                const entry = fixed[@abs(digit) >> 1];
+                result = result.addXY(entry.x, if (digit < 0) feNeg(entry.y) else entry.y);
+            }
+        }
+        inline for (.{ &table, &endo_table }, 2..) |multiples, half| {
+            const digit = digits[half][i];
+            if (digit != 0) result = result.addCached(multiples[@abs(digit) >> 1], digit < 0);
+        }
+    }
+    return result;
+}
 
 fn mulDoubleBase(scalar1: u256, p1: AffinePoint, scalar2: u256, p2: AffinePoint) JacobianPoint {
     // Precompute the mixed-add table for Shamir's trick. A joint digit
@@ -373,9 +482,13 @@ pub fn recoverPubkeyPrecompile(hash: *const [32]u8, r: u256, s: u256, recovery_i
     return recoverFromScalars(hash, r, s, recovery_id);
 }
 
-/// Public key recovery for scalars already range-checked by the caller (r, s in [1, n-1]).
-/// Computes Q = r⁻¹(sR - eG) as one joint multiplication (Shamir's trick) in
-/// Jacobian coordinates over the specialized secp256k1 field.
+/// Public key recovery for scalars r and s in [1, n-1].
+/// Computes Q = r⁻¹(sR - eG) as one joint multiplication over the GLV
+/// endomorphism in Jacobian coordinates.
+///
+/// No verification pass follows. R is on the curve, whose group has prime
+/// order n, so s⁻¹(eG + rQ) = s⁻¹(eG + sR - eG) = R holds identically, and
+/// x(R) = r by construction.
 fn recoverFromScalars(hash: *const [32]u8, r: u256, s: u256, recovery_id: u1) error{InvalidSignature}![64]u8 {
     if (r == 0 or r >= SECP256K1_N or s == 0 or s >= SECP256K1_N) return error.InvalidSignature;
 
@@ -385,35 +498,24 @@ fn recoverFromScalars(hash: *const [32]u8, r: u256, s: u256, recovery_id: u1) er
     const parity: u1 = @truncate(y);
     const point = AffinePoint{
         .x = r,
-        .y = if (parity == recovery_id) y else feSub(0, y),
+        .y = if (parity == recovery_id) y else feNeg(y),
         .infinity = false,
     };
     if (!point.isOnCurve()) return error.InvalidSignature;
 
-    const e = reduceScalar(std.mem.readInt(u256, hash, .big));
-    const r_inv = unauditedInvmod(r, SECP256K1_N) orelse return error.InvalidSignature;
+    const e = secp_scalar.reduce(std.mem.readInt(u256, hash, .big));
+    const r_inv = secp_scalar.inv(r) orelse return error.InvalidSignature;
 
     // Distribute r⁻¹ over sR - eG. Both points have order n.
-    const neg_e = if (e == 0) 0 else SECP256K1_N - e;
-    const scalar_g = scalarMulmod(neg_e, r_inv);
-    const scalar_r = scalarMulmod(s, r_inv);
-    const key = mulDoubleBase(scalar_g, AffinePoint.generator(), scalar_r, point).toAffine();
+    const scalar_g = secp_scalar.mul(secp_scalar.neg(e), r_inv);
+    const scalar_r = secp_scalar.mul(s, r_inv);
+    const key = mulGeneratorAndPoint(scalar_g, scalar_r, point).toAffine();
     if (key.infinity or !key.isOnCurve()) return error.InvalidSignature;
-    if (!verifySignature(hash.*, r, s, key)) return error.InvalidSignature;
 
     var pubkey: [64]u8 = undefined;
     std.mem.writeInt(u256, pubkey[0..32], key.x, .big);
     std.mem.writeInt(u256, pubkey[32..64], key.y, .big);
     return pubkey;
-}
-
-fn reduceScalar(value: u256) u256 {
-    // 2^256 < 2n, so one subtraction suffices for a 256-bit input.
-    return if (value >= SECP256K1_N) value - SECP256K1_N else value;
-}
-
-fn scalarMulmod(a: u256, b: u256) u256 {
-    return @intCast((@as(u512, a) *% @as(u512, b)) % SECP256K1_N);
 }
 
 /// ⚠️ UNAUDITED - NOT SECURITY AUDITED ⚠️
@@ -442,22 +544,6 @@ pub fn unauditedRecoverAddress(
     @memcpy(&address.bytes, hash_out[12..32]);
 
     return address;
-}
-
-/// Verify signature with public key (used internally for validation)
-fn verifySignature(
-    hash: [32]u8,
-    r: u256,
-    s: u256,
-    pub_key: AffinePoint,
-) bool {
-    const e = std.mem.readInt(u256, &hash, .big);
-    const s_inv = unauditedInvmod(s, SECP256K1_N) orelse return false;
-
-    const scalar_g = scalarMulmod(e, s_inv);
-    const scalar_key = scalarMulmod(r, s_inv);
-    const point = mulDoubleBase(scalar_g, AffinePoint.generator(), scalar_key, pub_key).toAffine();
-    return !point.infinity and reduceScalar(point.x) == r;
 }
 
 // Field arithmetic helpers
@@ -644,6 +730,209 @@ test "Jacobian operations and joint multiplication agree with affine arithmetic"
     try std.testing.expectEqual(AffinePoint.zero(), raw.scalarMul(2));
 }
 
+test "generator tables hold the odd multiples of G and their endomorphism images" {
+    const g = AffinePoint.generator();
+    try std.testing.expectEqual(@as(usize, 64), generator_table.len);
+    try std.testing.expectEqual(@as(usize, 8), point_table_len);
+    for (generator_table, generator_endo_table, 0..) |entry, image, i| {
+        const multiple: u256 = 2 * i + 1;
+        const expected = mulDoubleBase(multiple, g, 0, AffinePoint.zero()).toAffine();
+        try std.testing.expectEqual(expected.x, entry.x);
+        try std.testing.expectEqual(expected.y, entry.y);
+        try std.testing.expect((AffinePoint{ .x = entry.x, .y = entry.y, .infinity = false }).isOnCurve());
+
+        const scaled = unauditedMulmod(multiple, secp_scalar.lambda, SECP256K1_N);
+        const endo = mulDoubleBase(scaled, g, 0, AffinePoint.zero()).toAffine();
+        try std.testing.expectEqual(endo.x, image.x);
+        try std.testing.expectEqual(endo.y, image.y);
+    }
+
+    // The first entries also match the affine group law built on generic
+    // modular arithmetic.
+    try std.testing.expectEqual(g.x, generator_table[0].x);
+    const three = g.double().add(g);
+    try std.testing.expectEqual(three.x, generator_table[1].x);
+    try std.testing.expectEqual(three.y, generator_table[1].y);
+    const five = three.add(g.double());
+    try std.testing.expectEqual(five.x, generator_table[2].x);
+    try std.testing.expectEqual(five.y, generator_table[2].y);
+}
+
+test "GLV joint multiplication matches plain joint multiplication" {
+    const n = SECP256K1_N;
+    const g = AffinePoint.generator();
+    const lambda = secp_scalar.lambda;
+    const scalars = [_]u256{
+        0,              1,        2,                                  3,                                  15,         16,             17,
+        127,            128,      129,                                n - 1,                              n - 2,      n - 3,          n >> 1,
+        (n >> 1) + 1,   lambda,   n - lambda,                         lambda + 1,                         lambda - 1, (1 << 128) - 1, 1 << 128,
+        (1 << 128) + 1, 1 << 255, 0x3086D221A7D46BCDE86C90E49284EB15, 0xE4437ED6010E88286F547FA90ABFE4C3,
+    };
+    // Points related to G make the accumulator meet ±(table entry) and
+    // infinity: G itself, -G, 2G, λG, -λG and an unrelated point.
+    const lambda_g = mulDoubleBase(lambda, g, 0, AffinePoint.zero()).toAffine();
+    const points = [_]AffinePoint{
+        g,
+        g.negate(),
+        g.double(),
+        lambda_g,
+        lambda_g.negate(),
+        mulDoubleBase(0xDEADBEEFCAFEBABE0123456789ABCDEF, g, 0, AffinePoint.zero()).toAffine(),
+    };
+    for (points) |point| {
+        for (scalars) |scalar_g| {
+            for (scalars) |scalar_p| {
+                const expected = mulDoubleBase(scalar_g, g, scalar_p, point).toAffine();
+                const actual = mulGeneratorAndPoint(scalar_g, scalar_p, point).toAffine();
+                try std.testing.expectEqual(expected, actual);
+            }
+        }
+    }
+    try std.testing.expectEqual(
+        mulDoubleBase(5, g, 0, AffinePoint.zero()).toAffine(),
+        mulGeneratorAndPoint(5, 7, AffinePoint.zero()).toAffine(),
+    );
+
+    var prng = std.Random.DefaultPrng.init(0x676c766d756c);
+    const random = prng.random();
+    for (0..300) |i| {
+        var scalar_g = random.int(u256) % n;
+        var scalar_p = random.int(u256) % n;
+        if (i % 5 == 1) scalar_g >>= @intCast(random.uintLessThan(u16, 256));
+        if (i % 5 == 2) scalar_p >>= @intCast(random.uintLessThan(u16, 256));
+        if (i % 5 == 3) scalar_g = n - 1 - (scalar_g >> 200);
+        const point = mulDoubleBase(random.int(u256) % (n - 1) + 1, g, 0, AffinePoint.zero()).toAffine();
+        const expected = mulDoubleBase(scalar_g, g, scalar_p, point).toAffine();
+        const actual = mulGeneratorAndPoint(scalar_g, scalar_p, point).toAffine();
+        try std.testing.expectEqual(expected, actual);
+    }
+}
+
+test "fast recovery matches a reference implementation with a verification pass" {
+    const n = SECP256K1_N;
+    const p = SECP256K1_P;
+    const g = AffinePoint.generator();
+
+    // Recovery by the textbook formulas on generic modular arithmetic and the
+    // plain joint multiplication, followed by full ECDSA verification.
+    const Reference = struct {
+        fn recover(hash: *const [32]u8, r: u256, s: u256, recovery_id: u1) error{InvalidSignature}![64]u8 {
+            if (r == 0 or r >= n or s == 0 or s >= n) return error.InvalidSignature;
+            if (r >= p) return error.InvalidSignature;
+            const y2 = unauditedAddmod(unauditedMulmod(unauditedMulmod(r, r, p), r, p), 7, p);
+            const y = unauditedPowmod(y2, (p + 1) / 4, p);
+            if (unauditedMulmod(y, y, p) != y2) return error.InvalidSignature;
+            const point = AffinePoint{
+                .x = r,
+                .y = if (@as(u1, @truncate(y)) == recovery_id) y else unauditedSubmod(0, y, p),
+                .infinity = false,
+            };
+
+            const e = std.mem.readInt(u256, hash, .big) % n;
+            const r_inv = unauditedInvmod(r, n) orelse return error.InvalidSignature;
+            const scalar_g = unauditedMulmod(unauditedSubmod(0, e, n), r_inv, n);
+            const scalar_r = unauditedMulmod(s, r_inv, n);
+            const key = mulDoubleBase(scalar_g, AffinePoint.generator(), scalar_r, point).toAffine();
+            if (key.infinity or !key.isOnCurve()) return error.InvalidSignature;
+
+            const s_inv = unauditedInvmod(s, n) orelse return error.InvalidSignature;
+            const check = mulDoubleBase(
+                unauditedMulmod(e, s_inv, n),
+                AffinePoint.generator(),
+                unauditedMulmod(r, s_inv, n),
+                key,
+            ).toAffine();
+            if (check.infinity or check.x % n != r) return error.InvalidSignature;
+
+            var pubkey: [64]u8 = undefined;
+            std.mem.writeInt(u256, pubkey[0..32], key.x, .big);
+            std.mem.writeInt(u256, pubkey[32..64], key.y, .big);
+            return pubkey;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x7265636f766572);
+    const random = prng.random();
+
+    // Valid signatures made from a known private key and nonce.
+    var signed: usize = 0;
+    while (signed < 520) {
+        const private = random.int(u256) % (n - 1) + 1;
+        const nonce = random.int(u256) % (n - 1) + 1;
+        var hash: [32]u8 = undefined;
+        random.bytes(&hash);
+        if (signed % 7 == 3) @memset(hash[0..16], 0xff);
+        if (signed % 7 == 5) @memset(&hash, 0);
+
+        const public = mulDoubleBase(private, g, 0, AffinePoint.zero()).toAffine();
+        const commitment = mulDoubleBase(nonce, g, 0, AffinePoint.zero()).toAffine();
+        if (commitment.x >= n) continue;
+        const r = commitment.x;
+        const e = std.mem.readInt(u256, &hash, .big) % n;
+        const nonce_inv = unauditedInvmod(nonce, n) orelse return error.TestUnexpectedResult;
+        const s = unauditedMulmod(nonce_inv, unauditedAddmod(e, unauditedMulmod(r, private, n), n), n);
+        if (s == 0) continue;
+        const recovery_id: u1 = @truncate(commitment.y);
+
+        var expected: [64]u8 = undefined;
+        std.mem.writeInt(u256, expected[0..32], public.x, .big);
+        std.mem.writeInt(u256, expected[32..64], public.y, .big);
+
+        try std.testing.expectEqual(expected, try recoverFromScalars(&hash, r, s, recovery_id));
+        // The high-s twin with flipped parity recovers the same key.
+        try std.testing.expectEqual(expected, try recoverPubkeyPrecompile(&hash, r, n - s, ~recovery_id));
+        // The wrong parity recovers a different key; the reference agrees.
+        try std.testing.expectEqual(
+            Reference.recover(&hash, r, s, ~recovery_id),
+            recoverFromScalars(&hash, r, s, ~recovery_id),
+        );
+        if (signed % 8 == 0) {
+            try std.testing.expectEqual(expected, try Reference.recover(&hash, r, s, recovery_id));
+        }
+        signed += 1;
+    }
+
+    // Arbitrary inputs: about half of all r values are not x coordinates.
+    for (0..300) |i| {
+        var hash: [32]u8 = undefined;
+        random.bytes(&hash);
+        var r = random.int(u256);
+        var s = random.int(u256);
+        if (i % 6 == 1) r >>= @intCast(random.uintLessThan(u16, 256));
+        if (i % 6 == 2) s >>= @intCast(random.uintLessThan(u16, 256));
+        if (i % 6 == 3) r = n - 1 - (r >> 240);
+        if (i % 6 == 4) s = n - 1 - (s >> 240);
+        const recovery_id: u1 = @truncate(i);
+        try std.testing.expectEqual(
+            Reference.recover(&hash, r, s, recovery_id),
+            recoverFromScalars(&hash, r, s, recovery_id),
+        );
+    }
+
+    // Boundary values of every input.
+    const r_values = [_]u256{
+        0,            1,            2,     3,                  4,                     7,
+        n - 1,        n,            n + 1, p - 1,              p,                     n >> 1,
+        (n >> 1) + 1, SECP256K1_GX, p - n, secp_scalar.lambda, std.math.maxInt(u256), 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81799,
+    };
+    const s_values = [_]u256{ 0, 1, 2, n >> 1, (n >> 1) + 1, n - 2, n - 1, n, SECP256K1_GX, std.math.maxInt(u256) };
+    const hash_values = [_]u256{ 0, 1, n - 1, n, n + 1, SECP256K1_GX, n - SECP256K1_GX, std.math.maxInt(u256) };
+    for (r_values) |r| {
+        for (s_values) |s| {
+            for (hash_values) |value| {
+                var hash: [32]u8 = undefined;
+                std.mem.writeInt(u256, &hash, value, .big);
+                inline for (.{ 0, 1 }) |recovery_id| {
+                    try std.testing.expectEqual(
+                        Reference.recover(&hash, r, s, recovery_id),
+                        recoverFromScalars(&hash, r, s, recovery_id),
+                    );
+                }
+            }
+        }
+    }
+}
+
 test "recover address from signature" {
     // Test vector from Ethereum
     const message = "Hello, Ethereum!";
@@ -670,7 +959,7 @@ test "recover address from signature" {
 
     // The recovered address should be valid
     const zero_address = @as([20]u8, @splat(0));
-    try std.testing.expect(!std.mem.eql(u8, &recovered_address, &zero_address));
+    try std.testing.expect(!std.mem.eql(u8, &recovered_address.bytes, &zero_address));
 }
 
 test "recovery matches Ethereum transaction and precompile vectors" {
@@ -913,7 +1202,7 @@ test "Bitcoin Core test vectors - valid signatures" {
 
         // Verify we got a valid address (non-zero)
         const zero_address = @as([20]u8, @splat(0));
-        try std.testing.expect(!std.mem.eql(u8, &result, &zero_address));
+        try std.testing.expect(!std.mem.eql(u8, &result.bytes, &zero_address));
 
         // Verify the signature was properly validated
         try std.testing.expect(unauditedValidateSignature(tv.r, tv.s));
@@ -937,11 +1226,11 @@ test "Ethereum test vectors - signature recovery" {
             .r = 0x6c7ab2f961fd97b6064dfc604c8f291df6b0dcf24d062c724bac10f60ba394f3,
             .s = 0x26afe8922bb25e8a87cd0fca0f21e9e08b6fb8e4c50a7c7c069e69f6e2b5c5a2,
             .v = 27,
-            .expected_address = [_]u8{
+            .expected_address = .{ .bytes = [_]u8{
                 0xc4, 0xd8, 0x97, 0x15, 0xed, 0x6f, 0x65, 0xaa,
                 0x7b, 0x9b, 0x42, 0x4e, 0x71, 0x47, 0x48, 0xac,
                 0x60, 0x40, 0x16, 0x62,
-            },
+            } },
         },
     };
 
@@ -967,7 +1256,7 @@ test "Ethereum test vectors - signature recovery" {
 
         // For now, just verify we got a non-zero address
         const zero_address = @as([20]u8, @splat(0));
-        try std.testing.expect(!std.mem.eql(u8, &recovered, &zero_address));
+        try std.testing.expect(!std.mem.eql(u8, &recovered.bytes, &zero_address));
     }
 }
 
@@ -1116,7 +1405,7 @@ test "Bitcoin signature test vectors - comprehensive" {
             };
             // Verify we got a valid address
             const zero_address = @as([20]u8, @splat(0));
-            try std.testing.expect(!std.mem.eql(u8, &addr, &zero_address));
+            try std.testing.expect(!std.mem.eql(u8, &addr.bytes, &zero_address));
         }
     }
 }
@@ -1144,8 +1433,8 @@ test "Public key recovery consistency" {
     const addr3 = try unauditedRecoverAddress(&hash, 0, r, s);
 
     // All recovered addresses should be identical
-    try std.testing.expectEqualSlices(u8, &addr1, &addr2);
-    try std.testing.expectEqualSlices(u8, &addr1, &addr3);
+    try std.testing.expectEqualSlices(u8, &addr1.bytes, &addr2.bytes);
+    try std.testing.expectEqualSlices(u8, &addr1.bytes, &addr3.bytes);
 }
 
 test "Field arithmetic edge cases" {
@@ -1562,7 +1851,7 @@ test "Signature verification - valid test vectors with known keys" {
         // If recovery succeeds, the address should be non-zero
         const recovered = try unauditedRecoverAddress(&hash, recoveryId, r, s);
         const zero_address = @as([20]u8, @splat(0));
-        try std.testing.expect(!std.mem.eql(u8, &recovered, &zero_address));
+        try std.testing.expect(!std.mem.eql(u8, &recovered.bytes, &zero_address));
     }
 }
 
@@ -1782,9 +2071,9 @@ test "Signature recovery determinism" {
     const addr4 = try unauditedRecoverAddress(&hash, 0, r, s);
 
     // All should be identical
-    try std.testing.expectEqualSlices(u8, &addr1, &addr2);
-    try std.testing.expectEqualSlices(u8, &addr1, &addr3);
-    try std.testing.expectEqualSlices(u8, &addr1, &addr4);
+    try std.testing.expectEqualSlices(u8, &addr1.bytes, &addr2.bytes);
+    try std.testing.expectEqualSlices(u8, &addr1.bytes, &addr3.bytes);
+    try std.testing.expectEqualSlices(u8, &addr1.bytes, &addr4.bytes);
 }
 
 test "Point addition with same x coordinate but different y" {
@@ -2234,7 +2523,7 @@ test "Bitcoin Core signature test vectors - comprehensive suite" {
             // If recovery succeeds, verify non-zero address
             const recovered = try unauditedRecoverAddress(&tv.msg_hash, tv.recoveryId, tv.r, tv.s);
             const zero_address = @as([20]u8, @splat(0));
-            try std.testing.expect(!std.mem.eql(u8, &recovered, &zero_address));
+            try std.testing.expect(!std.mem.eql(u8, &recovered.bytes, &zero_address));
         } else {
             // Should fail
             try std.testing.expectError(error.InvalidSignature, result);
@@ -2298,7 +2587,7 @@ test "Ethereum JSON-RPC test suite vectors" {
         // Verify non-zero address
         const recovered = try unauditedRecoverAddress(&message_hash, @intCast(recoveryId), tv.r, tv.s);
         const zero_address = @as([20]u8, @splat(0));
-        try std.testing.expect(!std.mem.eql(u8, &recovered, &zero_address));
+        try std.testing.expect(!std.mem.eql(u8, &recovered.bytes, &zero_address));
     }
 }
 
@@ -2546,11 +2835,11 @@ test "Public key recovery with known message/signature pairs" {
             };
 
             const addr = try unauditedRecoverAddress(&tv.msg_hash, tv.recoveryId, tv.r, tv.s);
-            try std.testing.expectEqual(@as(usize, 20), addr.len);
+            try std.testing.expectEqual(@as(usize, 20), addr.bytes.len);
 
             // Verify address is non-zero
             const zero_addr = @as([20]u8, @splat(0));
-            try std.testing.expect(!std.mem.eql(u8, &addr, &zero_addr));
+            try std.testing.expect(!std.mem.eql(u8, &addr.bytes, &zero_addr));
         }
     }
 }
@@ -2659,7 +2948,7 @@ test "Cross-validation - signature recovery determinism" {
         // All subsequent recoveries must match exactly
         for (0..9) |_| {
             const addr = try unauditedRecoverAddress(&tc.hash, tc.recoveryId, tc.r, tc.s);
-            try std.testing.expectEqualSlices(u8, &addr1, &addr);
+            try std.testing.expectEqualSlices(u8, &addr1.bytes, &addr.bytes);
         }
 
         // Recover public key 10 times

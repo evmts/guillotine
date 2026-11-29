@@ -12,8 +12,9 @@
 //! computing (base^exponent) mod modulus efficiently for large numbers.
 //!
 //! ## Algorithm
-//! Odd moduli use Montgomery multiplication with binary or 4-bit sliding
-//! windows. Even moduli use truncated powering for the power-of-two factor
+//! Odd moduli use Montgomery multiplication, a dedicated Montgomery squaring
+//! and binary or 4- to 6-bit sliding windows chosen by exponent length.
+//! Even moduli use truncated powering for the power-of-two factor
 //! and the Chinese remainder theorem when there is also an odd factor.
 //! Arithmetic scratch is proportional to the number of significant modulus limbs.
 //!
@@ -120,8 +121,10 @@ pub fn unauditedModexp(allocator: std.mem.Allocator, base_bytes: []const u8, exp
     writeWords(output, result);
 }
 
-const window_powers = 8;
-const workspace_limbs = 2 + 2 + window_powers;
+// Odd powers kept for the widest (6-bit) sliding window.
+const window_powers = 32;
+// Modulus and result, a double-width product, one temporary, and the powers.
+const workspace_limbs = 2 + 2 + 1 + window_powers;
 
 fn trimBytes(bytes: []const u8) []const u8 {
     for (bytes, 0..) |byte, i| {
@@ -337,48 +340,167 @@ inline fn montMul4(lhs: [4]u64, rhs: [4]u64, modulus: [4]u64, inv: u64) [4]u64 {
     return montMulFixed(4, lhs, rhs, modulus, inv);
 }
 
-fn montMulN(out: []u64, lhs: []const u64, rhs: []const u64, modulus: []const u64, inv: u64, acc: []u64) void {
+inline fn pack4(words: [4]u64) u256 {
+    return @as(u256, words[0]) | (@as(u256, words[1]) << 64) | (@as(u256, words[2]) << 128) | (@as(u256, words[3]) << 192);
+}
+
+// acc += a * b + carry over four limbs; returns the carry limb.
+//
+// The four low and four high product halves form two 256-bit rows, so the
+// additions are two carry chains instead of one carry per limb product.
+inline fn mulAddChunk(acc: *[4]u64, a: *const [4]u64, b: u64, carry: u64) u64 {
+    var low: [4]u64 = undefined;
+    var high: [4]u64 = undefined;
+    inline for (0..4) |k| {
+        const wide = @as(u128, a[k]) * b;
+        low[k] = @truncate(wide);
+        high[k] = @truncate(wide >> 64);
+    }
+    const first = @addWithOverflow(pack4(acc.*), pack4(low));
+    const second = @addWithOverflow(first[0], pack4(.{ carry, high[0], high[1], high[2] }));
+    inline for (0..4) |k| acc[k] = @truncate(second[0] >> (64 * k));
+    // a * b + acc + carry is below 2^320, so its fifth limb, which is this
+    // sum, fits in 64 bits.
+    return high[3] + first[1] + second[1];
+}
+
+// acc[0..a.len] += a * b; returns the carry limb. acc must not alias a.
+fn mulAddRow(acc: []u64, a: []const u64, b: u64) u64 {
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i + 4 <= a.len) : (i += 4) {
+        carry = mulAddChunk(acc[i..][0..4], a[i..][0..4], b, carry);
+    }
+    while (i < a.len) : (i += 1) acc[i] = mac(a[i], b, acc[i], &carry);
+    return carry;
+}
+
+// mulAddRow for a compile-time width that is a multiple of four limbs,
+// unrolled into straight-line code.
+inline fn mulAddRowFixed(comptime n: usize, acc: *[n]u64, a: *const [n]u64, b: u64) u64 {
+    comptime {
+        if (n == 0 or n % 4 != 0) @compileError("fixed row width must be a positive multiple of 4");
+    }
+    var carry: u64 = 0;
+    comptime var i = 0;
+    inline while (i < n) : (i += 4) {
+        carry = mulAddChunk(acc[i..][0..4], a[i..][0..4], b, carry);
+    }
+    return carry;
+}
+
+// Modulus widths (in limbs) with unrolled rows: 512, 1024 and 2048 bits.
+const fixed_widths = [_]usize{ 8, 16, 32 };
+
+// wide[0..n] += a * b for n-limb a; returns the carry limb. A nonzero
+// `fixed` is the compile-time value of n.
+inline fn mulAddWidth(comptime fixed: usize, acc: []u64, a: []const u64, b: u64) u64 {
+    if (fixed == 0) return mulAddRow(acc, a, b);
+    return mulAddRowFixed(fixed, acc[0..fixed], a[0..fixed], b);
+}
+
+// wide (2n limbs) = lhs * rhs for n-limb operands.
+fn mulWide(comptime fixed: usize, wide: []u64, lhs: []const u64, rhs: []const u64) void {
+    const n = lhs.len;
+    @memset(wide[0..n], 0);
+    for (rhs, 0..) |digit, i| wide[i + n] = mulAddWidth(fixed, wide[i..][0..n], lhs, digit);
+}
+
+// wide (2n limbs) = value^2. Each cross product value[i] * value[j], i < j,
+// is computed once and doubled, about half the limb products of mulWide.
+fn sqrWide(wide: []u64, value: []const u64) void {
+    const n = value.len;
+    @memset(wide, 0);
+    // Row i adds value[i] * value[i+1..] at limb 2i+1 and carries into
+    // limb i+n, which no earlier row has written.
+    for (value[0 .. n - 1], 0..) |digit, i| {
+        const row = value[i + 1 ..];
+        wide[i + n] = mulAddRow(wide[2 * i + 1 ..][0..row.len], row, digit);
+    }
+
+    // Double the cross products and add the squares value[i]^2 at limb 2i.
+    // The total is value^2, below 2^(128n), so the final carry is zero.
+    var shifted: u64 = 0;
+    var carry: u64 = 0;
+    for (value, 0..) |digit, i| {
+        const square = @as(u128, digit) * digit;
+        const low_word = wide[2 * i];
+        const high_word = wide[2 * i + 1];
+        const low = @as(u128, (low_word << 1) | shifted) + @as(u64, @truncate(square)) + carry;
+        const high = @as(u128, (high_word << 1) | (low_word >> 63)) + @as(u64, @truncate(square >> 64)) + (low >> 64);
+        wide[2 * i] = @truncate(low);
+        wide[2 * i + 1] = @truncate(high);
+        shifted = high_word >> 63;
+        carry = @truncate(high >> 64);
+    }
+}
+
+// out = wide / 2^(64n) mod modulus, for a 2n-limb wide below
+// modulus * 2^(64n). Destroys wide. out may alias anything but wide.
+fn montReduce(comptime fixed: usize, out: []u64, wide: []u64, modulus: []const u64, inv: u64) void {
     const n = modulus.len;
-    @memset(acc, 0);
     var top: u64 = 0;
-    for (rhs) |digit| {
-        var mul_carry: u64 = 0;
-        var red_carry: u64 = 0;
-        const low = mac(lhs[0], digit, acc[0], &mul_carry);
-        const factor = low *% inv;
-        // The factor cancels the low word. Store the remaining words one
-        // position lower and fold the two carry chains and prior top bit.
-        _ = mac(modulus[0], factor, low, &red_carry);
-        for (1..n) |j| {
-            const product = mac(lhs[j], digit, acc[j], &mul_carry);
-            acc[j - 1] = mac(modulus[j], factor, product, &red_carry);
-        }
-        const folded = @as(u128, mul_carry) + red_carry + top;
-        acc[n - 1] = @truncate(folded);
+    for (0..n) |i| {
+        // Adding factor * modulus clears limb i. Its carry joins limb i+n
+        // together with the carry bit of the previous round.
+        const factor = wide[i] *% inv;
+        const carry = mulAddWidth(fixed, wide[i..][0..n], modulus, factor);
+        const folded = @as(u128, wide[i + n]) + carry + top;
+        wide[i + n] = @truncate(folded);
         top = @truncate(folded >> 64);
     }
 
-    // Reduced inputs bound the n+1-word result to less than twice the modulus.
-    if (top != 0 or !lessThan(acc, modulus)) {
-        subtract(out, acc, modulus);
+    // The n+1-word quotient is below twice the modulus.
+    const high = wide[n..][0..n];
+    if (top != 0 or !lessThan(high, modulus)) {
+        subtract(out, high, modulus);
     } else {
-        @memcpy(out, acc);
+        @memcpy(out, high);
     }
 }
 
 const Montgomery = struct {
     modulus: []const u64,
     inv: u64,
-    scratch: []u64,
+    // Double-width product for the general case (2n limbs).
+    wide: []u64,
 
-    // Output may alias either input. The accumulator lives in registers for
-    // fixed sizes, and in a separate scratch slice for the general case.
+    // Output may alias either input. One- and four-limb moduli keep the
+    // accumulator in registers. Other widths multiply into `wide`, then
+    // reduce, with unrolled rows for the widths in `fixed_widths`.
     fn mul(self: Montgomery, out: []u64, lhs: []const u64, rhs: []const u64) void {
-        switch (self.modulus.len) {
-            1 => out[0..1].* = montMulFixed(1, lhs[0..1].*, rhs[0..1].*, self.modulus[0..1].*, self.inv),
-            4 => out[0..4].* = montMul4(lhs[0..4].*, rhs[0..4].*, self.modulus[0..4].*, self.inv),
-            else => montMulN(out, lhs, rhs, self.modulus, self.inv, self.scratch),
+        const n = self.modulus.len;
+        if (n == 1) {
+            out[0..1].* = montMulFixed(1, lhs[0..1].*, rhs[0..1].*, self.modulus[0..1].*, self.inv);
+            return;
         }
+        if (n == 4) {
+            out[0..4].* = montMul4(lhs[0..4].*, rhs[0..4].*, self.modulus[0..4].*, self.inv);
+            return;
+        }
+        inline for (fixed_widths) |width| {
+            if (n == width) {
+                mulWide(width, self.wide, lhs, rhs);
+                montReduce(width, out, self.wide, self.modulus, self.inv);
+                return;
+            }
+        }
+        mulWide(0, self.wide, lhs, rhs);
+        montReduce(0, out, self.wide, self.modulus, self.inv);
+    }
+
+    // Output may alias the input.
+    fn sqr(self: Montgomery, out: []u64, value: []const u64) void {
+        const n = self.modulus.len;
+        if (n == 1 or n == 4) return self.mul(out, value, value);
+        sqrWide(self.wide, value);
+        inline for (fixed_widths) |width| {
+            if (n == width) {
+                montReduce(width, out, self.wide, self.modulus, self.inv);
+                return;
+            }
+        }
+        montReduce(0, out, self.wide, self.modulus, self.inv);
     }
 };
 
@@ -404,9 +526,9 @@ fn oddWindow(exponent: []const u8, end: usize, width: usize) struct { index: usi
 
 fn powerOdd(out: []u64, base: []const u8, exponent: []const u8, exp_bits: usize, modulus: []const u64, work: []u64) void {
     const n = modulus.len;
-    const mont: Montgomery = .{ .modulus = modulus, .inv = montInverse(modulus[0]), .scratch = work[0..n] };
-    const temp = work[n..][0..n];
-    const powers = work[2 * n ..];
+    const mont: Montgomery = .{ .modulus = modulus, .inv = montInverse(modulus[0]), .wide = work[0 .. 2 * n] };
+    const temp = work[2 * n ..][0..n];
+    const powers = work[3 * n ..];
     const base_mont = powers[0..n];
 
     const shift = normalizeModulus(temp, modulus);
@@ -414,10 +536,20 @@ fn powerOdd(out: []u64, base: []const u8, exponent: []const u8, exp_bits: usize,
     radixSquared(base_mont, modulus, temp, shift);
     mont.mul(base_mont, out, base_mont);
 
-    const width: usize = if (exp_bits >= 16) 4 else 1;
-    if (width == 4) {
-        mont.mul(temp, base_mont, base_mont);
-        for (1..window_powers) |i| {
+    // A width-w window needs the 2^(w-1) odd powers below 2^w and then
+    // about exp_bits / (w + 1) multiplications. Each wider window pays for
+    // its larger table once the exponent passes these lengths.
+    const width: usize = if (exp_bits >= 768)
+        6
+    else if (exp_bits >= 256)
+        5
+    else if (exp_bits >= 16)
+        4
+    else
+        1;
+    if (width != 1) {
+        mont.sqr(temp, base_mont);
+        for (1..@as(usize, 1) << @intCast(width - 1)) |i| {
             mont.mul(powers[i * n ..][0..n], powers[(i - 1) * n ..][0..n], temp);
         }
     }
@@ -427,12 +559,12 @@ fn powerOdd(out: []u64, base: []const u8, exponent: []const u8, exp_bits: usize,
     var remaining = exp_bits - first.len;
     while (remaining != 0) {
         if (!bitAt(exponent, remaining - 1)) {
-            mont.mul(out, out, out);
+            mont.sqr(out, out);
             remaining -= 1;
             continue;
         }
         const window = oddWindow(exponent, remaining, width);
-        for (0..window.len) |_| mont.mul(out, out, out);
+        for (0..window.len) |_| mont.sqr(out, out);
         mont.mul(out, out, powers[window.index * n ..][0..n]);
         remaining -= window.len;
     }
@@ -1549,6 +1681,177 @@ test "modexp: deterministic randomized cross-check against std.math.big" {
         try unauditedModexp(std.testing.allocator, base[0..base_len], exponent[0..exp_len], mod, output[0..mod_len]);
         try std.testing.expectEqualSlices(u8, expected[0..mod_len], output[0..mod_len]);
     }
+}
+
+test "modexp: row kernels match limb-by-limb multiply-accumulate" {
+    var prng = std.Random.DefaultPrng.init(0x726f77);
+    const random = prng.random();
+    const max = std.math.maxInt(u64);
+    var a: [40]u64 = undefined;
+    var acc: [40]u64 = undefined;
+    var expected: [40]u64 = undefined;
+    var fixed: [40]u64 = undefined;
+
+    for (0..600) |round| {
+        const len = round % (a.len + 1);
+        random.bytes(std.mem.sliceAsBytes(&a));
+        random.bytes(std.mem.sliceAsBytes(&acc));
+        var b = random.int(u64);
+        // Saturated operands exercise every carry out of a four-limb step.
+        switch (round % 5) {
+            1 => @memset(&a, max),
+            2 => @memset(&acc, max),
+            3 => {
+                @memset(&a, max);
+                @memset(&acc, max);
+                b = max;
+            },
+            4 => b = if (round % 2 == 0) 0 else 1,
+            else => {},
+        }
+
+        expected = acc;
+        var carry: u64 = 0;
+        for (expected[0..len], a[0..len]) |*word, digit| word.* = mac(digit, b, word.*, &carry);
+
+        var actual = acc;
+        try std.testing.expectEqual(carry, mulAddRow(actual[0..len], a[0..len], b));
+        try std.testing.expectEqualSlices(u64, &expected, &actual);
+
+        inline for (fixed_widths ++ [_]usize{ 4, 12 }) |width| {
+            if (len == width) {
+                fixed = acc;
+                try std.testing.expectEqual(carry, mulAddRowFixed(width, fixed[0..width], a[0..width], b));
+                try std.testing.expectEqualSlices(u64, &expected, &fixed);
+            }
+        }
+    }
+}
+
+test "modexp: wide squaring matches wide multiplication" {
+    var prng = std.Random.DefaultPrng.init(0x737172);
+    const random = prng.random();
+    const max = std.math.maxInt(u64);
+    var value: [36]u64 = undefined;
+    var squared: [72]u64 = undefined;
+    var product: [72]u64 = undefined;
+    var unrolled: [72]u64 = undefined;
+
+    for (0..400) |round| {
+        const len = 1 + round % value.len;
+        random.bytes(std.mem.sliceAsBytes(&value));
+        switch (round % 6) {
+            1 => @memset(&value, max),
+            2 => @memset(&value, 0),
+            3 => @memset(&value, 1 << 63),
+            4 => {
+                @memset(&value, 0);
+                value[len - 1] = max;
+                value[0] = max;
+            },
+            else => {},
+        }
+        // Stale scratch must not leak into either result.
+        random.bytes(std.mem.sliceAsBytes(&squared));
+        random.bytes(std.mem.sliceAsBytes(&product));
+        sqrWide(squared[0 .. 2 * len], value[0..len]);
+        mulWide(0, product[0 .. 2 * len], value[0..len], value[0..len]);
+        try std.testing.expectEqualSlices(u64, product[0 .. 2 * len], squared[0 .. 2 * len]);
+
+        inline for (fixed_widths) |width| {
+            if (len == width) {
+                random.bytes(std.mem.sliceAsBytes(&unrolled));
+                mulWide(width, unrolled[0 .. 2 * len], value[0..len], value[0..len]);
+                try std.testing.expectEqualSlices(u64, product[0 .. 2 * len], unrolled[0 .. 2 * len]);
+            }
+        }
+    }
+}
+
+test "modexp: Montgomery squaring and every window width match std.math.big" {
+    var prng = std.Random.DefaultPrng.init(0x77696e646f77);
+    const random = prng.random();
+    var base: [280]u8 = undefined;
+    var exponent: [130]u8 = undefined;
+    var modulus: [272]u8 = undefined;
+    var output: [272]u8 = undefined;
+    var expected: [272]u8 = undefined;
+
+    // Limb counts around each fixed width and the general path. Exponent
+    // lengths select the binary, 4-, 5- and 6-bit windows on both sides of
+    // their thresholds.
+    const mod_lens = [_]usize{ 9, 16, 24, 33, 40, 56, 63, 64, 65, 72, 120, 128, 136, 248, 256, 264 };
+    const exp_lens = [_]usize{ 1, 2, 31, 32, 33, 95, 96, 97, 128 };
+    var round: usize = 0;
+    for (mod_lens) |mod_len| {
+        for (exp_lens) |exp_len| {
+            // The reference is slow for the widest operands. Keep every
+            // width and every window, and thin out the largest products.
+            if (mod_len >= 120 and exp_len > 33 and (round % 3 != 0)) {
+                round += 1;
+                continue;
+            }
+            const mod = modulus[0..mod_len];
+            const exp = exponent[0..exp_len];
+            const base_len = if (round % 4 == 0) mod_len + 8 else mod_len;
+            random.bytes(base[0..base_len]);
+            random.bytes(exp);
+            random.bytes(mod);
+            switch (round % 5) {
+                // Saturated moduli and bases drive the carry-out and the
+                // final conditional subtraction of every reduction.
+                1 => @memset(mod, 0xff),
+                2 => {
+                    @memset(mod, 0xff);
+                    @memset(base[0..base_len], 0xff);
+                    base[base_len - 1] = 0xfe;
+                },
+                3 => @memset(exp, 0xff),
+                // An even modulus sends the odd factor through the same path.
+                4 => mod[mod_len - 1] &= 0xf0,
+                else => {},
+            }
+            if (round % 5 != 4) mod[mod_len - 1] |= 1;
+            mod[0] |= 0x80;
+            exp[0] |= 0x80;
+
+            try referenceModexp(base[0..base_len], exp, mod, expected[0..mod_len]);
+            try unauditedModexp(std.testing.allocator, base[0..base_len], exp, mod, output[0..mod_len]);
+            try std.testing.expectEqualSlices(u8, expected[0..mod_len], output[0..mod_len]);
+            round += 1;
+        }
+    }
+}
+
+test "modexp: 2048-bit modulus with a 1024-bit exponent needs no heap" {
+    // RSA-2048 shaped operands: Fermat's little theorem cannot be used on a
+    // composite, so check a^(e1+e2) = a^e1 * a^e2 through the exponent 1 path.
+    var prng = std.Random.DefaultPrng.init(0x727361);
+    const random = prng.random();
+    var base: [256]u8 = undefined;
+    var modulus: [256]u8 = undefined;
+    random.bytes(&base);
+    random.bytes(&modulus);
+    modulus[0] |= 0x80;
+    modulus[255] |= 1;
+    base[0] &= 0x7f;
+
+    const exponent = @as([128]u8, @splat(0xff));
+    var expected: [256]u8 = undefined;
+    var output: [256]u8 = undefined;
+    try referenceModexp(&base, &exponent, &modulus, &expected);
+    try unauditedModexp(std.testing.failing_allocator, &base, &exponent, &modulus, &output);
+    try std.testing.expectEqualSlices(u8, &expected, &output);
+
+    // 512 bytes is the widest modulus that stays on the stack.
+    var wide_modulus: [512]u8 = undefined;
+    var wide_output: [512]u8 = undefined;
+    var wide_expected: [512]u8 = undefined;
+    random.bytes(&wide_modulus);
+    wide_modulus[511] |= 1;
+    try referenceModexp(&base, &.{ 0x01, 0x00, 0x01 }, &wide_modulus, &wide_expected);
+    try unauditedModexp(std.testing.failing_allocator, &base, &.{ 0x01, 0x00, 0x01 }, &wide_modulus, &wide_output);
+    try std.testing.expectEqualSlices(u8, &wide_expected, &wide_output);
 }
 
 test "modexp: padded trivial operands retain the modulus width" {
