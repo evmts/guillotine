@@ -7,11 +7,12 @@ tags: [sdks, ffi, zevm, voltaire]
 
 Guillotine is designed to be embedded cleanly from Zig, C, TypeScript, and any language with a C FFI, while dogfooding Smithers Cloud across the Tevm ecosystem.
 
-## Three Supported Surfaces
+## Four Supported Surfaces
 
-1. **Zig package (`build.zig`, `build.zig.zon`)**: Exports `evm`, `voltaire`, and `layer2` via `b.addModule`. Consumers install with `zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.0.tar.gz`.
+1. **Zig package (`build.zig`, `build.zig.zon`)**: Exports `evm`, `voltaire`, and `layer2` via `b.addModule`. Consumers install with `zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz`.
 2. **C ABI (`src/evm_c_api.zig`, `sdks/c/include/guillotine.h`)**: Builds `libguillotine_ffi.dylib` (macOS arm64) and `libguillotine_ffi.so` (Linux x86_64, `glibc >= 2.28`). Runs in embedded mode (`guillotine_embedded = true`), guaranteeing monotonic handles and zero host aborts.
-3. **TypeScript Bun FFI SDK (`@tevm/guillotine`, `sdks/typescript/`)**: Ships both native prebuilds with zero-overhead Bun FFI bindings, strict TypeScript types, and `340 / 340` passing E2E and fuzz tests.
+3. **EVMC ABI v12 (`src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h`)**: Standard drop-in EVMC v12 shared library (`zig build evmc`).
+4. **TypeScript SDK (`@tevm/guillotine`, `sdks/typescript/`)**: Ships zero-`node-gyp` Node-API (`guillotine.node`, Node.js ≥ 20) and Bun FFI (`libguillotine_ffi`, Bun ≥ 1.1) prebuilds with strict TypeScript types and `341 / 341` passing E2E and fuzz tests on both backends.
 
 For Python, Go, Rust, Swift, or Kotlin bindings, use the Custom SDK Builder skill (`.agents/skills/guillotine-sdk-builder/SKILL.md` and `docs/building-custom-sdks.md`).
 

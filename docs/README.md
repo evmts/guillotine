@@ -75,6 +75,10 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Check hardfork/opcode support | [dev/HARDFORKS.md](./dev/HARDFORKS.md) |
 | Build a custom language SDK | [building-custom-sdks.md](./building-custom-sdks.md) |
 | Contribute code | [dev/CONTRIBUTING.md](./dev/CONTRIBUTING.md) |
+| Deep dive into three-tier adaptive execution | [performance/THREE-TIER-EXECUTION.md](./performance/THREE-TIER-EXECUTION.md) · [src/pages/concepts/three-tier-execution.mdx](./src/pages/concepts/three-tier-execution.mdx) |
+| Deep dive into precompiles, state & hot-paths | [performance/PRECOMPILES-AND-STATE.md](./performance/PRECOMPILES-AND-STATE.md) |
+| Deep dive into native JIT architecture (ARM64 + x86_64) | [performance/JIT-ARCHITECTURE.md](./performance/JIT-ARCHITECTURE.md) |
+| Deep dive into opt-in parallel block execution (Block-STM) | [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
 | Deep dive into dispatch | [performance/DISPATCH.md](./performance/DISPATCH.md) |
 | Understand opcode fusion | [performance/SYNTHETIC-OPCODES.md](./performance/SYNTHETIC-OPCODES.md) |
 | Read the standalone reference EVM | [evmts/guillotine-mini](https://github.com/evmts/guillotine-mini) (separate repository) |
@@ -147,7 +151,7 @@ An optimized implementation using dispatch-based execution with preprocessing.
 
 ## Hardfork Support
 
-Both implementations support Frontier through Prague:
+Both implementations support Frontier through Osaka (14 mainnet hardforks, `66,652 / 66,652` EEST passing):
 
 | Hardfork | Key Features | Status |
 |----------|--------------|--------|
@@ -160,7 +164,8 @@ Both implementations support Frontier through Prague:
 | London | BASEFEE, EIP-3529 (reduced refunds) | Complete |
 | Shanghai | PUSH0, EIP-3651 (warm coinbase) | Complete |
 | Cancun | TLOAD/TSTORE, MCOPY, BLOBHASH | Complete |
-| Prague | EIP-7702 (set code), BLS12-381 | Complete |
+| Prague | EIP-7702 (set code), EIP-2537 BLS12-381, EIP-2935, EIP-7623 | Complete |
+| Osaka (Default) | CLZ (EIP-7939), P256VERIFY (EIP-7951), EIP-7823/7825/7883 | Complete |
 
 ## Documentation Structure
 
@@ -176,13 +181,18 @@ docs/
 │   ├── GAS-METERING.md    Gas calculation with decision trees
 │   ├── TESTING.md         Test organization and debugging
 │   ├── HARDFORKS.md       Complete opcode reference
+│   ├── TIGERSTYLE.md      Safety guarantees & ReleaseSafe
 │   └── CONTRIBUTING.md    Development workflow
 │
-└── performance/           ← Performance EVM specifics
-    ├── README.md          Performance overview
-    ├── DISPATCH.md        Dispatch execution model
-    ├── SYNTHETIC-OPCODES.md   Opcode fusion patterns
-    └── TRACER.md          Execution synchronization
+└── performance/           ← Performance EVM & architecture specifications
+    ├── README.md                     Performance overview
+    ├── THREE-TIER-EXECUTION.md       Tier 0 baseline + Tier 1 dispatch + Tier 2 JIT spec
+    ├── PRECOMPILES-AND-STATE.md      Precompiles, hot-paths & account→schedule cache spec
+    ├── JIT-ARCHITECTURE.md           Native ARM64 & x86_64 JIT compiler architecture spec
+    ├── PARALLEL-BLOCK-EXECUTION.md   Opt-in Block-STM parallel block replay spec
+    ├── DISPATCH.md                   Dispatch execution model
+    ├── SYNTHETIC-OPCODES.md          Opcode fusion patterns
+    └── TRACER.md                     Execution synchronization
 ```
 
 ## Build Commands

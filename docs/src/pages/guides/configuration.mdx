@@ -46,6 +46,9 @@ Verified against `src/evm_config.zig`.
 | --- | --- | --- |
 | `enable_fusion` | `true` | Opcode fusion. See [Synthetic opcodes](/concepts/synthetic-opcodes). |
 | `enable_precompiles` | `true` | When `false`, calls to precompile addresses skip the precompile path. |
+| `track_state_dump` | `true` | Records touched addresses and storage slots for `Evm.dumpState`. Set to `false` in production nodes and block runners that never dump state (`dumpState` then returns `error.StateDumpDisabled`). |
+| `dispatch_cache_entries` | `256` | Maximum cached analyzed bytecode schedules in `DispatchCache`. |
+| `dispatch_cache_bytes` | `32 * 1024 * 1024` | Maximum total bytes retained by `DispatchCache` (`32 MiB`). |
 | `vector_length` | `0` | SIMD width; `0` auto-detects for the target. |
 | `stack_size` | `1024` | Stack slots. Smaller stacks shrink the frame. |
 | `memory_initial_capacity` | `4096` | Bytes pre-allocated per frame's memory. |
@@ -53,6 +56,10 @@ Verified against `src/evm_config.zig`.
 | `arena_capacity_limit` | `64 * 1024 * 1024` | Most scratch-arena capacity kept between calls. One call may use more; the arena is trimmed afterwards. |
 | `loop_quota` | `1_000_000` in Debug/ReleaseSafe, `null` otherwise | Analysis-loop safety bound. |
 | `WordType` | `u256` | EVM word type. |
+
+See [Three-tier adaptive execution](/concepts/three-tier-execution) for the
+adaptive tier configuration roadmap (`enable_cold_tier0`, `enable_jit`,
+`jit_hot_threshold`).
 
 ### Testing escape hatches
 
@@ -74,6 +81,7 @@ bug. Never ship them.
 | `DatabaseType` | `Database` (`src/storage/database.zig`) | State backend type. |
 | `precompile_overrides` | `&.{}` | Extra or replacement precompiles: `{ address, execute }` pairs, checked before the fork's standard set (`executePrecompileOverride` in `src/evm.zig`). Ignored when `enable_precompiles` is `false`. |
 | `tracer_config` | `TracerConfig.disabled` | See [Tracing](/guides/tracing). |
+| `InspectorType` | `void` | Zero-cost comptime execution inspector (e.g. `CallTracer`, `PrestateTracer`). When `void`, zero bytes and zero instructions are added to `Evm`. |
 
 ## Recipes
 

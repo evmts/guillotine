@@ -50,7 +50,9 @@ fn (
 
 ## Synthetic Opcode Fusion and Differential Sync
 
-Common sequences (`PUSH+ADD`, `PUSH+SUB`, `PUSH+MUL`, `PUSH+MSTORE`, `ISZERO+PUSH+JUMPI`, `DUP+MSTORE`, inline multi-limb `PUSH9` through `PUSH32`) collapse into single handlers in `src/instructions/handlers_*_synthetic.zig`.
+Common sequences (`PUSH+ADD`, `PUSH+SUB`, `PUSH+MUL`, `PUSH+DIV`, `PUSH+AND/OR/XOR`, `AND_MASK160`, `PUSH_SHL/SHR_INLINE`, `PUSH+MLOAD/MSTORE/MSTORE8`, `ISZERO/EQ/LT/GT+PUSH+JUMPI`, `PUSH+ADD+DUP1`, and inline multi-limb `PUSH_*_LIMBS2..4`) collapse into single handlers in `src/instructions/handlers_*_synthetic.zig` with zero heap indirection.
+
+For how Guillotine resolves the cold-vs-warm tradeoff by pairing this Tier 1 dispatch engine with a zero-allocation Tier 0 baseline interpreter (+ backward-jump OSR) and a Tier 2 native JIT, see `docs/performance/THREE-TIER-EXECUTION.md` and `https://guillotine.tevm.sh/concepts/three-tier-execution`.
 
 When the debug tracer is active, every handler calls `beforeInstruction(opcode, cursor)`. `src/tracer/minimal_evm_sync.zig` steps the sequential `MinimalEvm` oracle by the exact number of primitive opcodes represented by a synthetic handler (e.g., 2 steps for `PUSH_MSTORE_INLINE`, 3 steps for `ISZERO_PUSH_JUMPI`) and verifies identical stack, memory, and gas state.
 

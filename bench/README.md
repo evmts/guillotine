@@ -1,58 +1,47 @@
 # Guillotine benchmarks
 
-Native, self-contained benchmark runner for the public `src/root.zig` EVM.
-No `evmts/evm-benchmarks` checkout, runtime compiler, zbench, or RPC is needed.
+Guillotine ships **three complementary benchmark suites** under `bench/`:
+
+1. **In-repo ReleaseFast runner (`zig build bench`, this directory)** — native, self-contained micro- and contract-benchmark runner for the public `src/root.zig` EVM.
+2. **Cross-EVM apples-to-apples suite (`bench/compare/README.md`)** — in-process differentially verified comparison against `evm2`, `revm`, `evmone`, `ethrex`, `gevm`, `geth`, and Tier 2 JITs (`node bench/compare/run.mjs`).
+3. **100-block Ethereum mainnet replay (`bench/blocks/README.md`)** — offline replay of 100 contiguous Osaka mainnet blocks (`26,498,000`–`26,498,099`, `29,560` txs, `2.973B` gas, `zig build bench-blocks`).
+
+No external `evmts/evm-benchmarks` checkout, runtime compiler, zbench, or RPC is needed for `zig build bench`.
 Run all commands from the repository root with Zig 0.17.1:
 
 ```sh
-zig build --build-file bench/build.zig test-bench
-zig build --build-file bench/build.zig bench -- --filter opcode/ADD --iterations 1000 --warmup 100
-zig build --build-file bench/build.zig bench -- --json bench/results/latest.json
-zig build --build-file bench/build.zig bench -- --compare --filter opcode
+zig build test-bench
+zig build bench -- --filter opcode/ADD --iterations 1000 --warmup 100
+zig build bench -- --json bench/results/latest.json
+zig build --build-file bench/build.zig bench -Dbench-hardfork=PRAGUE -- --filter contract/
 ```
 
-`bench-build` installs `bench/zig-out/bin/guillotine-bench`. The standalone
-build defaults to ReleaseFast, including the EVM and its Zig dependencies.
-The runner refuses timing runs in other optimization modes. `--help` is
-available in any mode. Runtime errors go to stderr; stdout is a Markdown table. Routine core warnings
-are disabled during timing (`std_options.log_level = .err`).
+`zig build bench-build` installs `zig-out/bin/guillotine-bench`. The runner defaults to
+ReleaseFast (including the EVM and its Zig dependencies) and refuses timing runs in
+other optimization modes. `--help` is available in any mode. Runtime errors go to stderr;
+stdout is a Markdown table. Routine core warnings are disabled during timing
+(`std_options.log_level = .err`).
 
 `--filter` is a case-insensitive substring. Iterations must be 1–1,000,000;
 warmup may be 0–1,000,000. Unknown flags, missing values, invalid counts, and
 filters matching nothing produce a nonzero exit code.
 
-The baseline checkout recognizes precompiles through Prague but not Osaka.
-Use `-Dbench-hardfork=PRAGUE` to explicitly benchmark supported precompiles;
-the chosen fork is recorded in JSON. `-Dbench-gas-limit=<N>` overrides the
-execution budget; Osaka+ budgets above 16,777,216 are rejected. Historical
-fixture runs use a large off-chain execution budget, not a block replay. There is no automatic fork substitution.
-CLZ/P256 require Osaka and remain unavailable on Prague.
+The suite defaults to **Osaka** (`Hardfork.OSAKA`), including `CLZ` (`0x1E`) and
+`P256VERIFY` (`0x100`), with EIP-7825's 16,777,216 transaction gas cap. Large
+off-chain contract fixtures (such as `snailtracer`, ~235M gas) require
+`-Dbench-hardfork=PRAGUE` (1B off-chain budget) via `bench/build.zig`. The chosen
+fork is recorded in JSON; there is no automatic fork substitution.
 
 ## Root build integration
 
-After the other lane's build changes merge, these three lines inside `build`
-register `bench`, `bench-build`, and `test-bench`:
+The root `build.zig` already wires `bench`, `bench-build`, `test-bench`,
+`bench-compare-build`, and `bench-blocks`. `bench/bench_step.zig` copies the EVM
+import graph into ReleaseFast modules without changing modules shared with tests
+or bindings and reuses the root build's generated Voltaire crypto archive.
 
-```zig
-const benches = @import("bench/bench_step.zig");
-const bench_steps = benches.addBenchSteps(b, .{ .target = target, .evm = modules.evm_mod });
-_ = bench_steps;
-```
-
-The helper copies the EVM import graph into ReleaseFast modules without changing
-modules shared with tests or bindings. It retains existing native library link
-objects. It also owns the native crypto archive producer and replaces Voltaire's
-unproduced archive in its private graph, so these three lines work independently
-of the root build's missing-archive issue. A caller may pass `.native_archive`
-to reuse an already-produced, target-specific archive.
-
-For a verified loop-dispatch build, also pass `.loop_evm = loop_modules.evm_mod`,
-where that module's `build_options.disable_tailcall_dispatch` is `true` and its
-implementation honors the option. `--compare` then runs three configurations:
-tailcall+fusions, tailcall-no-fusions, and loop without fusions. Otherwise loop
-rows explicitly say `unavailable`, contain no timing values, and cause a
-nonzero exit code. The current base revision unconditionally uses tail calls;
-setting its unused build option cannot produce a real loop comparison.
+`--compare` compares tailcall+fusions vs tailcall-no-fusions; the loop-dispatch
+row reports `unavailable` because Guillotine's dispatch engine unconditionally
+uses register-passing tailcalls.
 
 ## Workloads and validation
 
@@ -125,36 +114,8 @@ thermal state, and native dependency optimization also affect measurements.
 
 ## Standalone native dependencies
 
-The existing root Cargo workspace omits `lib/voltaire`, and the vendored Zig
-modules expose a crypto archive path without a producer dependency. The
-standalone runner uses `bench/native/Cargo.toml` plus its lockfile to compile
-**the existing vendored Rust source** into the Zig build cache, then substitutes
-that generated archive in its private import graph. It does not edit the root
-manifest, copy implementations, or modify any core source. Cargo, a native C
-toolchain, and the usual vendored submodules are needed at build time. Normal
-first-time Cargo dependency fetching still applies. Source and lockfile inputs
-participate in the build cache key. Cross compilation is explicitly rejected
-by the standalone entry point.
-
-The former `evm_benchmarks*.zig` and `evm_fixture_benchmarks.zig` entry points
-forward to the new runner. The dead external-repository build paths are removed.
-
-## Known limitations of the base revision
-
-The runner reports these conditions explicitly rather than producing misleading
-performance numbers:
-
-- `src/preprocessor/dispatch.zig` ignores `disable_tailcall_dispatch`; supply a
-  verified loop module after that core work lands.
-- CLZ and P256VERIFY are absent. Osaka precompile recognition is also absent;
-  an explicit Prague build exercises the implemented precompiles.
-- Fused CREATE setup fails on the checked-in contract fixtures. The suite's
-  constructor phase always uses the unfused EVM, separately from measured
-  execution, so this does not silently alter a measured dispatch mode.
-- The vendored BN254 pairing parser reads Fp2 coordinates as real then
-  imaginary. EIP-197 input encodes imaginary then real. The non-infinity
-  generator vector therefore fails in this revision; its row remains failed.
-- Root `zig build` / `zig build test-opcodes` reference a missing
-  `lib/voltaire/target/release/libcrypto_wrappers.a`. The bench-owned build
-  provides its own generated archive, but cannot repair the root steps from
-  this lane.
+The root `zig build` automatically compiles `lib/voltaire`'s Rust crypto archive
+into the Zig build cache; the standalone `bench/build.zig` entry point also uses
+`bench/native/Cargo.toml` + lockfile when invoked directly. Cargo, a native C
+toolchain, and the vendored submodules are needed at build time. Cross compilation
+is explicitly rejected by the standalone benchmark entry point.

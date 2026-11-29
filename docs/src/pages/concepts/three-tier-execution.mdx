@@ -1,0 +1,83 @@
+---
+title: Three-tier adaptive execution
+description: How Guillotine breaks the EVM false tradeoff between cold-start interpreters and slow-compiling LLVM JITs.
+---
+
+# Three-tier adaptive execution
+
+Every EVM implementation today forces a painful tradeoff between **cold-start latency** and **peak execution speed**:
+
+| Architecture | Examples | Cold first-run | Warm steady-state | Real-world limitation |
+| --- | --- | --- | --- | --- |
+| **Bytecode interpreters** | `revm`, `evm2`, `evmone`, `gevm`, `geth` | Fast (`2–25 µs` JUMPDEST scan) | Capped (~`1–1.8 GGas/s`) | Leaves `2–6×` throughput on the table on compute and hot DeFi loops |
+| **LLVM AOT / JIT compilers** | `evm2-jit` (LLVM 23), `revmc` (LLVM 22) | **Slow (`20 ms – 8.5 s` per contract)** | Fast (`3–8×` over interpreters) | `seaport` takes `2.4–8.5 s` to compile — unusable on unseen live contracts without offline pre-compilation |
+| **Guillotine 3-tier engine** | Tier 0 → Tier 1 → Tier 2 | **Fast (`~5 µs` zero-alloc baseline)** | **Fastest (`preserve_none` tailcalls + sub-ms native JIT)** | Adapts automatically to cold 1-shot txs, warm DeFi routers, and hot loops |
+
+Real Ethereum mainnet blocks are a mixture of all three regimes: across 100 contiguous Osaka mainnet blocks (`26,498,000`–`26,498,099`, `29,560` transactions), **28.2%** of transactions are plain 21k-gas ETH transfers, **64.1%** use ≤ 50k gas, **4,906 unique contracts** (`43.9 MiB` of bytecode) are touched, and a handful of hot contracts consume the bulk of execution gas.
+
+Guillotine breaks the false tradeoff by promoting each contract automatically across **three execution tiers** — with **opt-in Block-STM parallel block execution** on multi-core hosts:
+
+```text
+                       Contract Call (code, code_hash, gas)
+                                        │
+                ┌───────────────────────┴───────────────────────┐
+                │ Hot in JitCache?                              │
+                ▼                                               ▼
+      [ Tier 2: Native JIT ]                          [ Cold (Call #1) ]
+      Direct AArch64 & x86_64 emitter                           │
+      • 30–200 µs compile (no LLVM)                             ▼
+      • Stateful host trampolines                     [ Tier 0: Baseline ]
+      • Register stack window                         • Zero schedule allocation
+      • 64-bit narrow-word fast paths                 • Lazy SIMD JUMPDEST bitmap
+                ▲                                     • Backward-jump OSR
+                │ promote (hits ≥ jit_hot_threshold)            │
+                │                                               │ promote (Call #2 / OSR)
+      [ Tier 1: Fused Tailcall Dispatch ]  ◄────────────────────┘
+      • Single-pass schedule compiler (no intermediate bitmap copy)
+      • 8-byte untagged Dispatch.Item + basic-block gas/stack batching
+      • Stock Zig 0.17.1 `preserve_none` tailcalls + 4-limb TOS registers
+```
+
+## Tier 0 — Cold baseline interpreter
+
+When a contract is seen for the first time and is not yet in `DispatchCache`, eagerly compiling a full fused dispatch schedule wastes hundreds of microseconds on contracts that only run a few dozen opcodes (like a proxy dispatch or an ERC-20 `transfer`).
+
+- **Zero schedule allocation:** Executes raw bytecode directly on Guillotine's pooled stack and memory buffers.
+- **Lazy SIMD JUMPDEST bitmap:** Only scans for valid `JUMPDEST`s if the contract executes a `JUMP` or `JUMPI`, using a compact 1-bit-per-byte stack bitmap (`3 KiB` for a 24 KiB contract).
+- **Backward-jump OSR:** If a cold contract turns out to be a long compute loop on its very first call (such as cold `snailtracer` or `burntpix`), hitting the backward-jump threshold promotes execution mid-call into Tier 1/Tier 2 at the next `JUMPDEST` with zero double gas charging.
+
+## Tier 1 — Single-pass fused `preserve_none` tailcall engine
+
+Once a contract is called again (or promoted via OSR), Guillotine compiles it in a **single linear pass** into an 8-byte `Dispatch.Item` schedule cached in `DispatchCache`:
+
+- **Single-pass compilation with backpatched block headers:** Computes static basic-block `(gas, min_stack, max_stack)` on the fly and writes them back when the block ends — no second scan, no intermediate per-byte bitmap allocation, and no full-buffer `toOwnedSlice` copy.
+- **Register-passing tailcalls:** Every handler uses stock Zig `0.17.1` `preserve_none` with `@call(.always_tail, ...)`, keeping `frame`, `cursor`, `sp`, `gas`, and the top-of-stack `u256` (`t0..t3`) pinned in registers.
+- **Inline superinstructions:** `PUSH` + arithmetic/bitwise/memory ops store 1–4 inline 64-bit limbs directly in the schedule (`PUSH_*_INLINE`, `PUSH_*_LIMBS2..4`, `AND_MASK160`, `PUSH_SHL/SHR_INLINE`, `EQ/LT/GT/ISZERO_JUMPI`, `PUSH_ADD_DUP1`), with zero pointer indirection.
+
+See [Dispatch](/concepts/dispatch) and [Synthetic opcodes](/concepts/synthetic-opcodes) for the full schedule layout.
+
+## Tier 2 — Sub-millisecond stateful native JIT
+
+Instead of pulling in LLVM (which costs seconds per contract to compile), Guillotine ships a **zero-dependency direct machine-code emitter** (`src/jit/`) targeting both **AArch64** and **x86_64**:
+
+- **Sub-millisecond compile time (`30–200 µs`):** `1,000×–50,000×` faster compilation than LLVM, making JIT viable for live blocks and RPC nodes without offline pre-compilation.
+- **Stateful EVM support:** Host trampolines let real DeFi contracts (`SLOAD`/`SSTORE`, `TLOAD`/`TSTORE`, `CALL`/`STATICCALL`/`DELEGATECALL`, `LOG*`, `CREATE*`, context/environment opcodes) execute natively.
+- **Intra-block register stack & 64-bit narrow-word fast paths:** Virtual stack tracking eliminates `DUP`/`SWAP`/constant memory traffic, and values known to fit in 64 bits (loop counters, memory offsets, shifts, selectors, gas) lower to single native 64-bit instructions (`adds`, `mul`, `udiv`, `cmp`) with overflow bailouts to full 256-bit arithmetic.
+- **Inline memory & calldata fast paths:** Bounds-checked `MLOAD`/`MSTORE`/`CALLDATALOAD` execute inline without C helper calls whenever memory does not need to grow.
+
+## Optional multi-core scaling: Block-STM parallel replay
+
+For full-block execution (`src/block/parallel_executor.zig`, `zig build bench-blocks -- --threads N`), Guillotine adds an opt-in **optimistic parallel executor (Block-STM)**:
+
+- Speculatively executes transactions across a pool of per-core `Evm` instances backed by a multi-version state store (`MVMemory`).
+- Pre-recovers EIP-7702 authorizations in parallel and defers non-conflicting coinbase priority-fee credits to serial commit so independent transactions never falsely contend on `coinbase`.
+- Validates read-sets deterministically and re-executes only conflicting transactions, guaranteeing **100.00% bit-exact consensus parity** with single-threaded execution.
+
+Single-threaded and multi-threaded numbers are always benchmarked and reported strictly separately.
+
+## Internal engineering specifications
+
+- [Three-Tier Adaptive Execution](https://github.com/evmts/guillotine/blob/main/docs/performance/THREE-TIER-EXECUTION.md)
+- [Native Direct JIT Architecture](https://github.com/evmts/guillotine/blob/main/docs/performance/JIT-ARCHITECTURE.md)
+- [Precompiles, Crypto, and Hot-Path State](https://github.com/evmts/guillotine/blob/main/docs/performance/PRECOMPILES-AND-STATE.md)
+- [Optimistic Parallel Block Execution (Block-STM)](https://github.com/evmts/guillotine/blob/main/docs/performance/PARALLEL-BLOCK-EXECUTION.md)

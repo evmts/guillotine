@@ -6,7 +6,7 @@
 
 An Ethereum Virtual Machine written in Zig, built around a register-passing tailcall dispatch engine.
 
-**Status**: `v0.1.0` (Beta). Passes 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `55` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (24 real Zig kernels), and `32 / 32` SMT proofs.
+**Status**: `v0.1.1` (Beta). Passes 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `55` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (24 real Zig kernels), `78 / 78` SMT proofs, and `19 / 19` LLVM IR proofs.
 
 ## How does it work?
 
@@ -20,8 +20,8 @@ Each opcode handler is a `preserve_none` tailcall (`@call(.always_tail, ...)`, n
 - **Base & OP Stack L2 execution**: Bedrock through Jovian (`src/layer2/`) running on fork-configured Guillotine `Evm` instances, including EIP-2930 access lists, EIP-7702 authorization lists on Isthmus/Jovian, L1 data fees, operator fees, and deposit transactions.
 - **Fast native precompiles**: Pure-Zig secp256k1 `ECRECOVER` (`0.171 ms`), adaptive Montgomery `MODEXP`, BN254 GLV/multi-Miller loop, BLS12-381 via `blst`, KZG 4844 via `c-kzg-4844`, and SIMD calldata token counting.
 - **Dual Lean `4.35.0` formal verification (Zean + Lean 4) + SMT + LLVM IR**: Direct Zig `0.17.1` AIR → Lean 4 proofs via **Zean** (`verify/zean/`, `verify/lean/GuillotineZean/`, 24 real functions / 55 `#audit_proof`-audited theorems), hand-authored Lean 4 models & executable spec (`verify/lean/GuillotineVerify/`, `GuillotineSpec/`), 116,384-vector Zig↔Lean differential fuzzer, 78 fail-closed SMT theorems (`verify/smt/`), and `ReleaseFast` LLVM IR equivalence & poison/UB checking (`verify/llvm/`).
-- **Three supported surfaces**: Native Zig package (`dep.module("evm")`), C ABI (`libguillotine_ffi` + `sdks/c/include/guillotine.h`), and TypeScript Bun FFI SDK (`@tevm/guillotine`).
-- **(Experimental) ARM64 direct JIT library**: Standalone zero-dependency compiler from pure EVM bytecode to AArch64 (`src/jit/`). It is not wired into `Evm` and no `EvmConfig` field enables it; `zig build test-jit` checks it against `Frame` and `MinimalEvm`.
+- **Four supported surfaces**: Native Zig package (`dep.module("evm")`), C ABI (`libguillotine_ffi` + `sdks/c/include/guillotine.h`), EVMC v12 (`zig build evmc`), and TypeScript SDK (`@tevm/guillotine`, Node.js ≥ 20 Node-API + Bun ≥ 1.1 FFI, `341 / 341` tests).
+- **Three-Tier Adaptive Execution roadmap**: Moving beyond the cold-vs-warm EVM false tradeoff with Tier 0 cold baseline + OSR, Tier 1 single-pass `preserve_none` fused dispatch, and Tier 2 native ARM64/x86_64 JIT (`docs/performance/THREE-TIER-EXECUTION.md`, `docs/performance/JIT-ARCHITECTURE.md`).
 
 ## Benchmarks
 
@@ -93,7 +93,7 @@ $ ./bench/blocks/runners/revm/target/release/blocks-revm --iterations 5 --warmup
 | Core Zig suites (unit, opcodes, fusions, precompiles, L2, fuzz, JIT) | 100% passing (L2 `154 / 154`) | `zig build test` |
 | Multi-threaded havoc fuzz campaign | 0 open crashes (`.fuzz-crashes/`) | `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` |
 | C SDK & Rust workspace E2E | 100% passing | `make -f sdks/c/Makefile -o build-core test && cargo test --locked` |
-| TypeScript SDK (`@tevm/guillotine`) E2E & fuzzer | `340 / 340` (`30,290` assertions) | `cd sdks/typescript && bun test && bun run test:fuzz` |
+| TypeScript SDK (`@tevm/guillotine`, Node-API & Bun FFI) | `341 / 341` tests on both backends | `cd sdks/typescript && bun test && bun run test:fuzz` |
 
 16,907 Amsterdam EEST cases are skipped because Amsterdam is not yet finalized/implemented. Fetch the pinned fixtures first with `./scripts/fetch-eest-fixtures.sh`. Full methodology and CI coverage are documented in [Testing and verification](docs/src/pages/guides/testing-and-verification.mdx) and [Benchmarks and native JIT](docs/src/pages/guides/benchmarks-and-jit.mdx).
 
@@ -104,7 +104,7 @@ $ ./bench/blocks/runners/revm/target/release/blocks-revm --iterations 5 --warmup
 Add Guillotine to your `build.zig.zon`:
 
 ```console
-$ zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.0.tar.gz
+$ zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz
 ```
 
 Wire the `evm` module in your `build.zig`:

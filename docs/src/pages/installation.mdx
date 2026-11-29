@@ -61,7 +61,7 @@ Fetch the tagged source archive. The `=guillotine` suffix sets the dependency
 key; without it, `zig fetch` uses the package name `Guillotine`.
 
 ```bash
-zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.0.tar.gz
+zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz
 ```
 
 `zig fetch --save` writes the entry, including the content hash, into your
@@ -70,7 +70,7 @@ zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tag
 ```zig
 .dependencies = .{
     .guillotine = .{
-        .url = "https://github.com/evmts/guillotine/archive/refs/tags/v0.1.0.tar.gz",
+        .url = "https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz",
         .hash = "...", // filled in by zig fetch --save
     },
 },

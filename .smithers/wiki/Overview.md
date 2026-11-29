@@ -5,7 +5,7 @@ tags: [overview, architecture]
 
 # Guillotine Engineering Wiki
 
-Guillotine is a formally verified, register-passing Ethereum Virtual Machine written in stock Zig `0.17.1` with a C ABI (`libguillotine_ffi`) and a Bun FFI TypeScript SDK (`@tevm/guillotine`). It runs in public as a Smithers Cloud coding factory at `https://smithers.sh/evmts/guillotine`.
+Guillotine is a formally verified, register-passing Ethereum Virtual Machine written in stock Zig `0.17.1` with a C ABI (`libguillotine_ffi`), EVMC v12 (`libguillotine_evmc`), and a Node-API / Bun FFI TypeScript SDK (`@tevm/guillotine`). It runs in public as a Smithers Cloud coding factory at `https://smithers.sh/evmts/guillotine`.
 
 ## System Architecture
 
@@ -38,7 +38,7 @@ Guillotine is a formally verified, register-passing Ethereum Virtual Machine wri
 |  - O(1) undo-log snapshots      |  |  - 66,652/66,652 EEST (100%)     |
 |  - Pooled stack/memory buffers  |  |  - 55 Zean Lean 4.35 proofs      |
 |  - Voltaire native precompiles  |  |  - 116,384 Zig-Lean diff vectors |
-|  - Opt-in ARM64 JIT (src/jit/)  |  |  - 32 SMT + 19 LLVM IR proofs    |
+|  - Opt-in ARM64 JIT (src/jit/)  |  |  - 78 SMT + 19 LLVM IR proofs    |
 +---------------------------------+  +----------------------------------+
 ```
 

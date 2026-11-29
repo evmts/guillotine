@@ -431,13 +431,17 @@ Detailed documentation is available in `docs/`:
   - [HARDFORKS.md](docs/dev/HARDFORKS.md) - EIP support matrix
   - [TIGERSTYLE.md](docs/dev/TIGERSTYLE.md) - Safety guarantees, `ReleaseSafe`, EVM pooling, recursion & dependencies
   - [CONTRIBUTING.md](docs/dev/CONTRIBUTING.md) - Development workflow
-- **[docs/performance/](docs/performance/)** - Performance EVM specifics
+- **[docs/performance/](docs/performance/)** - Performance EVM & adaptive architecture specs:
+  - [THREE-TIER-EXECUTION.md](docs/performance/THREE-TIER-EXECUTION.md) - Tier 0 cold baseline + Tier 1 fused dispatch + Tier 2 native JIT
+  - [PRECOMPILES-AND-STATE.md](docs/performance/PRECOMPILES-AND-STATE.md) - Fast native precompiles, `STATICCALL`, 21k transfers & account→schedule cache
+  - [JIT-ARCHITECTURE.md](docs/performance/JIT-ARCHITECTURE.md) - Register-allocated AArch64 + x86_64 JIT compiler & `Evm` integration
+  - [PARALLEL-BLOCK-EXECUTION.md](docs/performance/PARALLEL-BLOCK-EXECUTION.md) - Opt-in deterministic Block-STM parallel block replay
 - **[evmts/guillotine-mini](https://github.com/evmts/guillotine-mini)** - Standalone reference EVM (the in-repo differential oracle lives in [src/tracer/minimal_evm.zig](src/tracer/minimal_evm.zig))
 
 ## References
 
 - Zig docs: https://ziglang.org/documentation/0.17.1/ (CI uses Zig 0.17.1; `build.zig.zon` requires at least 0.17.1)
-- `mini/`: guillotine-mini, the reference interpreter used for differential tests
+- `src/tracer/minimal_evm.zig`: MinimalEvm, the in-repo reference interpreter used for differential tests (standalone repo: `evmts/guillotine-mini`)
 - Yellow Paper: Ethereum spec
 - EIPs: Ethereum Improvement Proposals
 

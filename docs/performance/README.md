@@ -43,23 +43,31 @@ The Performance EVM transforms bytecode into an optimized dispatch schedule befo
 
 ## Execution Model
 
-Unlike traditional interpreters, the Performance EVM uses dispatch-based execution:
+Unlike traditional interpreters, the Performance EVM uses register-passing tail-call dispatch (`src/preprocessor/handler_abi.zig`):
 
 ```zig
-// src/frame/frame.zig:62
-pub const OpcodeHandler = *const fn (frame: *Self, cursor: [*]const Dispatch.Item) Error!noreturn;
+// src/frame/frame.zig
+pub const OpcodeHandler = *const fn (
+    frame: *Self,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode;
 
-// Handler pattern: tail-call to next instruction
-pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
-    // Pre-validated: use unsafe operations
-    self.stack.binary_op_unsafe(struct {
+// Handler pattern: top stack word stays in t0..t3, tail-calls next instruction
+pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item, sp: [*]WordType, gas: FrameType.GasType, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    N.before(self, .ADD, cursor, s, gas);
+    s.binary_op_unsafe(struct {
         fn op(top: WordType, second: WordType) WordType {
             return top +% second;
         }
     }.op);
-
-    // Tail-call next handler (no return)
-    return @call(.always_tail, next_handler, .{self, next_cursor});
+    return N.next(self, .ADD, cursor, s, gas);
 }
 ```
 
@@ -197,8 +205,12 @@ zig build --release=fast
 zig build bench
 ```
 
-## Detailed Documentation
+## Detailed Documentation & Engineering Specifications
 
+- [Three-Tier Adaptive Execution](./THREE-TIER-EXECUTION.md) - Tier 0 cold baseline + OSR, Tier 1 single-pass fused dispatch, Tier 2 native JIT
+- [Precompiles & State Hot-Paths](./PRECOMPILES-AND-STATE.md) - Fast native crypto backends, `STATICCALL`, 21k transfers, account→schedule caching
+- [Native JIT Architecture](./JIT-ARCHITECTURE.md) - Register-allocated AArch64 + x86_64 codegen, stateful host trampolines, `Evm` integration
+- [Parallel Block Execution (Block-STM)](./PARALLEL-BLOCK-EXECUTION.md) - Opt-in multi-threaded deterministic block replay
 - [Dispatch System](./DISPATCH.md) - Deep dive into dispatch execution
 - [Synthetic Opcodes](./SYNTHETIC-OPCODES.md) - Opcode fusion patterns
 - [Tracer System](./TRACER.md) - Synchronization with reference implementation

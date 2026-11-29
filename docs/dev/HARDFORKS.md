@@ -15,10 +15,10 @@ This document covers hardfork handling, EIP support, opcode reference, and featu
 │   ──▶ CONSTANTINOPLE ──▶ ISTANBUL ──▶ BERLIN ──▶ LONDON ──▶ MERGE          │
 │       (7.28M)            (9.07M)      (12.24M)   (12.96M)   (15.54M)        │
 │                                                                             │
-│   ──▶ SHANGHAI ──▶ CANCUN ──▶ PRAGUE (upcoming)                            │
-│       (17.03M)     (19.43M)                                                 │
+│   ──▶ SHANGHAI ──▶ CANCUN ──▶ PRAGUE ──▶ OSAKA (DEFAULT) ──▶ AMSTERDAM      │
+│       (17.03M)     (19.43M)   (May 2025) (Dec 2025)          (future)       │
 │                                                                             │
-│   DEFAULT: CANCUN                                                           │
+│   DEFAULT: OSAKA                                                            │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -26,23 +26,30 @@ This document covers hardfork handling, EIP support, opcode reference, and featu
 ## Supported Hardforks
 
 ```zig
-// From primitives/Hardfork
+// From lib/voltaire/src/primitives/hardfork.zig (re-exported as evm.Hardfork)
 pub const Hardfork = enum(u8) {
-    FRONTIER,       // Genesis
-    HOMESTEAD,      // Block 1,150,000
-    TANGERINE,      // Block 2,463,000 (EIP-150)
-    SPURIOUS,       // Block 2,675,000 (EIP-155, 158, 160, 161)
-    BYZANTIUM,      // Block 4,370,000
-    CONSTANTINOPLE, // Block 7,280,000
-    ISTANBUL,       // Block 9,069,000
-    BERLIN,         // Block 12,244,000
-    LONDON,         // Block 12,965,000
-    MERGE,          // Block 15,537,394 (Paris)
-    SHANGHAI,       // Block 17,034,870
-    CANCUN,         // Block 19,426,587
-    PRAGUE,         // Upcoming
+    FRONTIER,          // Genesis
+    HOMESTEAD,         // Block 1,150,000
+    DAO,
+    TANGERINE_WHISTLE, // Block 2,463,000 (EIP-150)
+    SPURIOUS_DRAGON,   // Block 2,675,000 (EIP-155, 158, 160, 161)
+    BYZANTIUM,         // Block 4,370,000
+    CONSTANTINOPLE,    // Block 7,280,000
+    PETERSBURG,        // Block 7,280,000
+    ISTANBUL,          // Block 9,069,000
+    MUIR_GLACIER,
+    BERLIN,            // Block 12,244,000
+    LONDON,            // Block 12,965,000
+    ARROW_GLACIER,
+    GRAY_GLACIER,
+    MERGE,             // Block 15,537,394 (Paris)
+    SHANGHAI,          // Block 17,034,870
+    CANCUN,            // Block 19,426,587
+    PRAGUE,            // May 2025 (Pectra)
+    OSAKA,             // Dec 2025 (Fusaka)
+    AMSTERDAM,         // Future (keeps Osaka set)
 
-    pub const DEFAULT = Hardfork.CANCUN;
+    pub const DEFAULT = Hardfork.OSAKA;
 };
 ```
 
@@ -83,6 +90,7 @@ pub const Hardfork = enum(u8) {
 | 0x1B | SHL | 2→1 | 3 | Constantinople | Shift left |
 | 0x1C | SHR | 2→1 | 3 | Constantinople | Shift right |
 | 0x1D | SAR | 2→1 | 3 | Constantinople | Arithmetic shift right |
+| 0x1E | CLZ | 1→1 | 5 | Osaka | Count leading zeros (EIP-7939) |
 
 ### Keccak (0x20)
 
@@ -325,29 +333,27 @@ pub const Hardfork = enum(u8) {
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Prague (Upcoming)
+### Prague (May 2025) & Osaka (Dec 2025)
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                          PRAGUE CHANGES                                     │
+│                       PRAGUE (PECTRA) & OSAKA (FUSAKA)                      │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                             │
-│   EIP-7702: Set Code Transactions                                           │
-│   ─────────────────────────────────                                         │
-│   Allows EOAs to temporarily have code                                      │
-│   New transaction type 0x04 with authorization                              │
+│   Prague (Pectra):                                                          │
+│   • EIP-7702: Set Code Transactions (type 0x04 EOA delegation)              │
+│   • EIP-2537: BLS12-381 Precompiles (addresses 0x0B–0x11):                  │
+│     G1ADD (0x0B), G1MSM (0x0C), G2ADD (0x0D), G2MSM (0x0E),                 │
+│     PAIRING_CHECK (0x0F), MAP_FP_TO_G1 (0x10), MAP_FP2_TO_G2 (0x11)         │
+│   • EIP-2935 (history storage), EIP-6110 (deposits), EIP-7002 (withdrawals) │
+│   • EIP-7623 (calldata floor gas), EIP-7685, EIP-7691                       │
 │                                                                             │
-│   EIP-2537: BLS12-381 Precompiles                                          │
-│   ─────────────────────────────────                                         │
-│   Addresses 0x0B-0x12:                                                      │
-│   • BLS12_G1ADD (0x0B)                                                      │
-│   • BLS12_G1MUL (0x0C)                                                      │
-│   • BLS12_G1MULTIEXP (0x0D)                                                │
-│   • BLS12_G2ADD (0x0E)                                                      │
-│   • BLS12_G2MUL (0x0F)                                                      │
-│   • BLS12_G2MULTIEXP (0x10)                                                │
-│   • BLS12_PAIRING (0x11)                                                   │
-│   • BLS12_MAP_FP_TO_G1 (0x12)                                              │
+│   Osaka (Fusaka — DEFAULT):                                                 │
+│   • EIP-7939: CLZ opcode (0x1E, 5 gas)                                      │
+│   • EIP-7951: P256VERIFY precompile (0x100, secp256r1)                      │
+│   • EIP-7823 / EIP-7883: ModExp input caps & gas repricing                  │
+│   • EIP-7825: 16,777,216 transaction gas limit cap                          │
+│   • EIP-7594, EIP-7892, EIP-7918, EIP-7934                                  │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```

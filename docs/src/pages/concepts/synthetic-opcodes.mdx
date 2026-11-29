@@ -20,39 +20,37 @@ have charged, and the basic-block gas header already accounts for them together.
 ## The set
 
 Defined in `src/opcodes/opcode_synthetic.zig` as an `enum(u8)` occupying the
-`0xA5`–`0xCF` range (unused by real EVM opcodes). Verified against the source:
+`0xA5`–`0xEF` range (unused by any real EVM opcode). Verified against live
+source:
 
 ### PUSH + arithmetic
 
-| Synthetic | Value | Fuses |
+| Synthetic | Value(s) | Fuses |
 | --- | --- | --- |
-| `PUSH_ADD_INLINE` | `0xA5` | `PUSH` (value fits in 64 bits) + `ADD` |
-| `PUSH_ADD_POINTER` | `0xA6` | `PUSH` (value wider than 64 bits) + `ADD` |
-| `PUSH_MUL_INLINE` | `0xA7` | `PUSH` + `MUL` |
-| `PUSH_MUL_POINTER` | `0xA8` | `PUSH` + `MUL` |
-| `PUSH_DIV_INLINE` | `0xA9` | `PUSH` + `DIV` |
-| `PUSH_DIV_POINTER` | `0xAA` | `PUSH` + `DIV` |
-| `PUSH_SUB_INLINE` | `0xAF` | `PUSH` + `SUB` |
-| `PUSH_SUB_POINTER` | `0xB0` | `PUSH` + `SUB` |
+| `PUSH_ADD_INLINE` / `PUSH_ADD_LIMBS2..4` | `0xA5`, `0xD0`–`0xD2` | `PUSH` (1–4 inline 64-bit limbs) + `ADD` |
+| `PUSH_MUL_INLINE` / `PUSH_MUL_LIMBS2..4` | `0xA7`, `0xD3`–`0xD5` | `PUSH` (1–4 inline limbs) + `MUL` |
+| `PUSH_DIV_INLINE` / `PUSH_DIV_LIMBS2..4` | `0xA9`, `0xD6`–`0xD8` | `PUSH` (1–4 inline limbs) + `DIV` |
+| `PUSH_SUB_INLINE` / `PUSH_SUB_LIMBS2..4` | `0xAF`, `0xD9`–`0xDB` | `PUSH` (1–4 inline limbs) + `SUB` |
 
 ### PUSH + memory
 
 | Synthetic | Value | Fuses |
 | --- | --- | --- |
-| `PUSH_MLOAD_INLINE` | `0xB1` | `PUSH` offset + `MLOAD` |
-| `PUSH_MLOAD_POINTER` | `0xB2` | `PUSH` offset + `MLOAD` |
-| `PUSH_MSTORE_INLINE` | `0xB3` | `PUSH` offset + `MSTORE` |
-| `PUSH_MSTORE_POINTER` | `0xB4` | `PUSH` offset + `MSTORE` |
-| `PUSH_MSTORE8_INLINE` | `0xBB` | `PUSH` offset + `MSTORE8` |
-| `PUSH_MSTORE8_POINTER` | `0xBC` | `PUSH` offset + `MSTORE8` |
+| `PUSH_MLOAD_INLINE` | `0xB1` | `PUSH` (`≤ 64`-bit offset) + `MLOAD` |
+| `PUSH_MSTORE_INLINE` | `0xB3` | `PUSH` (`≤ 64`-bit offset) + `MSTORE` |
+| `PUSH_MSTORE8_INLINE` | `0xBB` | `PUSH` (`≤ 64`-bit offset) + `MSTORE8` |
+| `PUSH_MEMORY_OUT_OF_BOUNDS` | `0xC7` | `PUSH` (`> 64`-bit offset) + `MLOAD`/`MSTORE`/`MSTORE8` (always OOG) |
 
-### PUSH + bitwise
+### PUSH + bitwise & shifts
 
-| Synthetic | Value | Fuses |
+| Synthetic | Value(s) | Fuses |
 | --- | --- | --- |
-| `PUSH_AND_INLINE` / `PUSH_AND_POINTER` | `0xB5` / `0xB6` | `PUSH` + `AND` |
-| `PUSH_OR_INLINE` / `PUSH_OR_POINTER` | `0xB7` / `0xB8` | `PUSH` + `OR` |
-| `PUSH_XOR_INLINE` / `PUSH_XOR_POINTER` | `0xB9` / `0xBA` | `PUSH` + `XOR` |
+| `PUSH_AND_INLINE` / `PUSH_AND_LIMBS2..4` | `0xB5`, `0xDC`–`0xDE` | `PUSH` (1–4 inline limbs) + `AND` |
+| `PUSH_OR_INLINE` / `PUSH_OR_LIMBS2..4` | `0xB7`, `0xDF`–`0xE1` | `PUSH` (1–4 inline limbs) + `OR` |
+| `PUSH_XOR_INLINE` / `PUSH_XOR_LIMBS2..4` | `0xB9`, `0xE2`–`0xE4` | `PUSH` (1–4 inline limbs) + `XOR` |
+| `AND_MASK160` | `0xC0` | `PUSH (2^160 - 1)` + `AND` (Solidity address mask, zero metadata) |
+| `PUSH_SHL_INLINE` | `0xC1` | `PUSH0`/`PUSH1` shift + `SHL` (shift stored inline) |
+| `PUSH_SHR_INLINE` | `0xC2` | `PUSH0`/`PUSH1` shift + `SHR` (shift stored inline) |
 
 ### Jumps
 
@@ -63,11 +61,13 @@ Defined in `src/opcodes/opcode_synthetic.zig` as an `enum(u8)` occupying the
 
 ### Three-opcode patterns
 
-| Synthetic | Value | Fuses |
+| Synthetic | Value(s) | Fuses |
 | --- | --- | --- |
 | `ISZERO_JUMPI` | `0xC3` | `ISZERO` + `PUSH` + `JUMPI` |
-| `PUSH_ADD_DUP1_INLINE` | `0xCB` | `PUSH` + `ADD` + `DUP1`, push value fits in 64 bits |
-| `PUSH_ADD_DUP1_POINTER` | `0xCC` | `PUSH` + `ADD` + `DUP1`, push value wider than 64 bits |
+| `EQ_JUMPI` | `0xC4` | `EQ` + `PUSH` + `JUMPI` |
+| `LT_JUMPI` | `0xC5` | `LT` + `PUSH` + `JUMPI` |
+| `GT_JUMPI` | `0xC6` | `GT` + `PUSH` + `JUMPI` |
+| `PUSH_ADD_DUP1_INLINE` / `PUSH_ADD_DUP1_LIMBS2..4` | `0xCB`, `0xE5`–`0xE7` | `PUSH` (1–4 inline limbs) + `ADD` + `DUP1` |
 
 ### Block markers
 
@@ -76,24 +76,25 @@ Defined in `src/opcodes/opcode_synthetic.zig` as an `enum(u8)` occupying the
 | `BLOCK_BEGIN` | `0xCE` | Basic block entered by falling through a non-taken `JUMPI`; charges the block's gas |
 | `INVALID_JUMP_TARGET` | `0xCF` | Target of a static jump whose destination is not a `JUMPDEST` |
 
-The analyzer marks a fusion candidate only at `PUSH` followed by `ADD`, `MUL`,
-`SUB`, `DIV`, `AND`, `OR`, `XOR`, `MLOAD`, `MSTORE`, `MSTORE8`, `JUMP` or
-`JUMPI`, and at `ISZERO` + `PUSH` + `JUMPI`. Thirteen older synthetic opcodes
-that no candidate could reach (`MULTI_PUSH_2/3`, `MULTI_POP_2/3`,
-`DUP2_MSTORE_PUSH`, `DUP3_ADD_MSTORE`, `SWAP1_DUP2_ADD`, `PUSH_DUP3_ADD`,
-`FUNCTION_DISPATCH`, `CALLVALUE_CHECK`, `PUSH0_REVERT`, `MLOAD_SWAP1_DUP2`,
-`BACKWARD_LOOP_JUMPI`) were deleted, so their values are unused.
+All fusion patterns are active for `PUSH0` through `PUSH32` (so Solidity's
+`PUSH0` offsets and shifts fuse identically to `PUSH1 0x00`).
 
-## Inline vs pointer
+## Inline multi-limb operands (zero heap pointers)
 
-A fused handler's operand is one schedule item. When the pushed value fits in a
-`u64`, the item is `push_inline` and holds the value. A wider value lives in the
-schedule arena and the item is `push_pointer` (`handleFusionOperation` in
-`src/preprocessor/dispatch.zig`). Two variants exist so the common path never
-pays for an indirection.
+Every fused operand lives directly inside the schedule array as 1 to 4 inline
+64-bit `push_inline` limbs, least significant first — identical to plain
+`PUSH1`–`PUSH32` handlers:
 
-A plain `PUSH1`–`PUSH32` never uses a pointer: the schedule stores its value as
-one to four inline 64-bit limbs, least significant first (`processPushOpcode`).
+- Values fitting in `u64` emit `*_INLINE` + 1 inline limb.
+- Values of 9–16, 17–24, or 25–32 bytes emit `*_LIMBS2`, `*_LIMBS3`, or
+  `*_LIMBS4` + 2, 3, or 4 inline limbs.
+- `AND_MASK160` embeds the constant in the handler itself with zero metadata
+  items.
+
+There is no secondary `push_pointer` arena indirection in the schedule: every
+read is sequential and L1-cache friendly. See
+[Three-tier adaptive execution](/concepts/three-tier-execution) for how these
+same patterns lower into native registers in Tier 2 JIT.
 
 ## Turning fusion off
 

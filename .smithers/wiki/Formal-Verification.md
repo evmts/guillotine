@@ -14,7 +14,7 @@ Guillotine pairs exhaustive Ethereum spec testing with four complementary formal
 | Official EEST (`tests@v21.0.3`) | All 14 mainnet forks, Frontier through Osaka, fusions ON and OFF | `66,652 / 66,652` (100%) | `zig build state-tests -Doptimize=ReleaseSafe` |
 | Zean Direct Zig AIR -> Lean 4.35.0 | 24 real Zig `0.17.1` kernels in `src/core/verified_ops.zig` | `55` `#audit_proof` theorems, 0 `sorry` | `zig build verify-zean` |
 | Hand-Authored Lean 4 Spec | Executable EVM + Layer 2 semantics + differential fuzzer | `116,384 / 116,384` vectors, 0 mismatches | `zig build verify-lean` and `zig build test-lean-diff` |
-| Bitwuzla + Z3 SMT-LIB2 | Arithmetic, memory bounds, jump bounds, fusion equivalences | `32 / 32` theorems proved (`unsat`) | `zig build verify-smt` |
+| Bitwuzla + Z3 SMT-LIB2 | Arithmetic, memory bounds, jump bounds, fusion equivalences | `78 / 78` theorems proved (`unsat`) | `zig build verify-smt` |
 | LLVM IR Equivalence | `-OReleaseFast` LLVM IR `Fast` vs `Ref` pairs + poison/UB | `19 / 19` pairs proved | `zig build verify-ir` |
 
 ## Dual Zean and Lean 4 Stack

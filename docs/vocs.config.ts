@@ -60,6 +60,7 @@ export default defineConfig({
       text: 'Concepts',
       items: [
         { text: 'Architecture', link: '/concepts/architecture' },
+        { text: 'Three-tier adaptive execution', link: '/concepts/three-tier-execution' },
         { text: 'Dispatch', link: '/concepts/dispatch' },
         { text: 'Synthetic opcodes', link: '/concepts/synthetic-opcodes' },
       ],

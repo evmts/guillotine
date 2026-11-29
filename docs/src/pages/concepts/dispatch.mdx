@@ -90,7 +90,6 @@ pub const Item = if (item_tagged) union(enum) {
     opcode_handler: OpcodeHandler,
     jump_dest: Metadata.JumpDestMetadata,
     push_inline: Metadata.PushInlineMetadata,
-    push_pointer: Metadata.PushPointerMetadata,
     pc: Metadata.PcMetadata,
     jump_static: Metadata.JumpStaticMetadata,
     first_block_gas: Metadata.FirstBlockMetadata,
@@ -136,9 +135,13 @@ after the handler, least significant first: one for `PUSH1`–`PUSH8`, two for
 The push handler rebuilds the word from the schedule and never reads the
 original bytecode.
 
-Fused handlers take one operand item instead. A value that fits in a `u64` is a
-`push_inline` item; a wider value lives in the schedule arena and is reached
-through a `push_pointer` item. See [Synthetic opcodes](/concepts/synthetic-opcodes).
+Fused handlers use the exact same inline representation: values that fit in a
+`u64` emit a `*_INLINE` handler followed by one `push_inline` item, while wider
+9–32 byte constants emit `*_LIMBS2`, `*_LIMBS3`, or `*_LIMBS4` followed by 2–4
+inline 64-bit limbs — zero heap pointers and zero secondary indirections. See
+[Synthetic opcodes](/concepts/synthetic-opcodes) and
+[Three-tier adaptive execution](/concepts/three-tier-execution) for how Tier 0
+eliminates cold schedule-build overhead on single-call contracts.
 
 ## Cursor ≠ PC
 

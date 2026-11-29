@@ -81,7 +81,7 @@ By contrast, the Merkle Patricia Trie (`src/trie/`) is **fully iterative** with 
 
 ## 70-Line Functions Without Performance Loss
 
-Guillotine adopts TigerStyle's **≤70-line function** and **≤100-column line** targets without hurting throughput:
+Guillotine adopts TigerStyle's **≤70-line function** and **≤120-column line** targets without hurting throughput:
 
 - Mark extracted hot-path helpers `inline`.
 - Outline cold validation and error paths with `@branchHint(.cold)` / `@branchHint(.unlikely)` to improve L1 instruction-cache locality.
@@ -93,10 +93,9 @@ Guillotine intentionally uses audited consensus cryptography rather than re-impl
 
 | Dependency | Location | Purpose |
 | --- | --- | --- |
-| **Zig stdlib (`0.17.1`)** | Toolchain | Core runtime, allocators, hashing, build system |
-| **`voltaire` (vendored)** | `lib/voltaire` | EVM primitives (`Address`, `U256`, RLP) and Rust crypto wrappers (`keccak-asm`, `secp256k1`) |
-| **`ark` (`ark-bn254`, `ark-bls12-381`)** | `lib/ark`, `Cargo.toml` | Audited pairing & curve precompiles (`0x06–0x08`, `0x0B–0x11`) |
-| **`blst` & `c-kzg`** | `lib/blst.zig`, `lib/c-kzg.zig` | EIP-4844 KZG point evaluation (`0x0A`) and BLS12-381 |
+| **Zig stdlib (`0.17.1`)** | Toolchain | Core runtime, allocators, HW-accelerated SHA-256, build system |
+| **`voltaire` (vendored)** | `lib/voltaire` | EVM primitives (`Address`, `U256`, RLP), pure-Zig `secp256k1` (`ECRECOVER`), `MODEXP`, `BLAKE2F`, `P256VERIFY`, plus Rust `libcrypto_wrappers` (`keccak-asm`, `ark-bn254`, `ark-bls12-381`) |
+| **`blst` & `c-kzg`** | `lib/voltaire/lib/blst.zig`, `lib/voltaire/lib/c-kzg.zig` | EIP-4844 KZG point evaluation (`0x0A`) and BLS12-381 (`0x0B–0x11`) |
 | **`foundry-compilers`** | `lib/foundry-compilers` | Solidity compilation for tests/benchmarks only (not linked into production EVM builds) |
 | **`zbench`, `clap`** | `build.zig.zon` (`.lazy = true`) | Optional CLI/benchmark tooling, never fetched by library consumers |
 

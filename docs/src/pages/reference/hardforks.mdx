@@ -40,7 +40,7 @@ Declared in `lib/voltaire/src/primitives/hardfork.zig` and re-exported as
 | `MERGE` | Sep 2022 | EIP-4399 `PREVRANDAO` replaces `DIFFICULTY` |
 | `SHANGHAI` | Apr 2023 | `PUSH0` (EIP-3855), EIP-3860 initcode cap, EIP-4895 withdrawals |
 | `CANCUN` | Mar 2024 | `TLOAD`/`TSTORE` (EIP-1153), `MCOPY` (EIP-5656), EIP-4844 blobs, EIP-6780, EIP-4788, EIP-7516 |
-| `PRAGUE` | — | EIP-7702 delegation, EIP-2537 BLS12-381, EIP-2935, EIP-6110, EIP-7002 |
+| `PRAGUE` | May 2025 | EIP-7702 delegation, EIP-2537 BLS12-381, EIP-2935, EIP-6110, EIP-7002 |
 | `OSAKA` | Dec 2025 | `CLZ` (EIP-7939), `P256VERIFY` (EIP-7951), EIP-7594, EIP-7823, EIP-7825, EIP-7883, EIP-7892, EIP-7918, EIP-7934 |
 | `AMSTERDAM` | — | No scheduled EIPs yet; keeps Osaka's set |
 
@@ -126,10 +126,13 @@ Addresses are defined in `lib/voltaire/src/precompiles/root.zig`:
 | `0x11` | `BLS12_MAP_FP2_TO_G2` | Prague (EIP-2537) |
 | `0x100` | `P256VERIFY` | Osaka (EIP-7951) |
 
-The BN254 and BLS12-381 implementations come from the vendored arkworks Rust
-crate in `lib/voltaire`; KZG comes from `c-kzg-4844` and `blst`. That is why a
-build needs Cargo and a C compiler. `EvmConfig.enable_precompiles = false`
-turns the precompile path off.
+`ECRECOVER` (`0x01`), `RIPEMD160` (`0x03`), `MODEXP` (`0x05`), `BLAKE2F` (`0x09`),
+and `P256VERIFY` (`0x100`) are implemented in pure Zig inside `lib/voltaire`;
+`SHA256` (`0x02`) uses Zig's hardware-accelerated SHA-256; BN254 (`0x06`–`0x08`)
+uses pure-Zig curve arithmetic and the vendored `ark-bn254` wrapper; BLS12-381
+(`0x0B`–`0x11`) and KZG (`0x0A`) use `blst` and `c-kzg-4844` (with `ark-bls12-381`
+as the Rust FFI fallback). That is why a build needs Cargo and a C compiler.
+`EvmConfig.enable_precompiles = false` turns the precompile path off.
 
 :::info[Conformance]
 Guillotine passes 66,652 of 66,652 official EEST state-test cases
