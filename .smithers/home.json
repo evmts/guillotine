@@ -171,8 +171,8 @@
               "label": "Official EEST (Frontier to Osaka)"
             },
             {
-              "value": "1.37x vs revm",
-              "label": "Cross-EVM warm geomean (1.65x non-precompile, M3 Max)"
+              "value": "1.78x vs revm",
+              "label": "Cross-EVM warm geomean (#1 on 21/25, 1.24s 100-block 1T)"
             },
             {
               "value": "55 Zean + 78 SMT",

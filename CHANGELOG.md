@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Performance
+### Performance & Architecture (Three-Tier Adaptive Execution)
+
+Measured on Apple M3 Max (`ReleaseFast`, 100% differential + `66,652 / 66,652` EEST + `29,560 / 29,560` 100-block receipt parity):
+- **Cross-EVM warm interpreter geomean:** **`1.78×` vs `revm` / `1.61×` vs `evm2`** (`#1` on 21/25 workloads; `2.18×` Classic, `1.92×` Mainnet DeFi, `1.66×` Hot-Loops, `1.24×` Precompiles).
+- **100-block Ethereum mainnet replay (`26,498,000`–`26,498,099`):** **`1,242.49 ms` warm (`2,393 MGas/s`, `#1` single-threaded ahead of `evm2` `1,331 ms`, `revm` `1,658 ms`, `gevm` `1,842 ms`, `ethrex` `1,974 ms`, `geth` `2,366 ms`)**, `1,806 ms` cold (down from `3,933 ms`), and **`664.82 ms` (`4,472 MGas/s`, `44.5k tx/s`)** with opt-in 8-thread deterministic Block-STM.
+- **Tier 0 cold baseline + static-gas OSR (`src/frame/baseline_interpreter.zig`) & single-pass Tier 1 schedule compiler (`Dispatch.initFromCode`):** Slashed cold first-run latency on large contracts by `35×–125×` (`seaport` `800 µs → 8.31 µs`, `fiat_token` `1,070 µs → 8.56 µs`, `uniswap_v3_pool` `938 µs → 26.42 µs`) while keeping `#1` cold speed on `snailtracer` (`32.53 ms`) and `burntpix` (`19.15 ms`).
+- **Tier 2 zero-LLVM native JIT (`src/jit/`, AArch64 & x86_64) wired into `EvmConfig.enable_jit`:** Intra-block virtual register stack, 64-bit narrow-word fast paths, inline `MLOAD`/`MSTORE`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ`, and full stateful host trampolines (`SLOAD`/`SSTORE`/`CALL*`/`LOG*`/`CREATE*`). Compiles in `6–903 µs` (`1,000×–17,000×` faster than LLVM 22/23) and beats both `evm2-jit` and `revmc` on real Mainnet DeFi contracts (`uniswap_v3_pool` `4.29 µs`, `curve_stableswap` `23.13 µs`, `weth` `1.88 µs`, `seaport` `1.13 µs`, `burntpix` `8.39 ms`).
+- **Fast native precompiles & EIP-7702:** Pure-Zig GLV + Safegcd `ECRECOVER` (`28.9 µs` in-repo / `31.1 µs` cross-EVM), `blst` EIP-2537 `BLS12-381` (`4.04 µs`, `#1`), pure-Zig `BN254` pairing (`675 µs`), HW `SHA256` (`1.25 µs`), CIOS-squaring `MODEXP`, and allocation-free 41-byte stack-buffer EIP-7702 `Authorization.signingHash`.
+- **EVM hot-paths:** `Evm.initInPlace` with uninitialized `call_stack` & lazy `Journal.initEmpty`, read-only `STATICCALL` snapshot bypass (`innerReadonly`), plain 21k EOA transfer fast path (`plainTransfer`), direct-mapped `Database.cachedCode` + `DispatchCache.hints`, and inline 64-byte return buffer.
+- **Opt-in deterministic Block-STM (`src/block/`) & multi-EVM 100-block runners (`bench/blocks/runners/{evm2,ethrex,geth}/`, `bench/blocks/run-all.mjs`):** Persistent worker pool, lock-free scheduler with envelope hints, value validation, and bit-exact post-state parity verified across `1–16` threads.
+
+### Wave 2–4 Baseline Performance
 
 Measured with the ReleaseFast benchmark runner against Wave 1 `main` (`40683f91`, pinned x86_64 Linux,
 6 symmetric runs): ~1.4x geometric mean over 41 workloads (~1.5x EVM-only), up to 2.8x on warm SSTORE

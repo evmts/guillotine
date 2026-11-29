@@ -49,6 +49,11 @@ Verified against `src/evm_config.zig`.
 | `track_state_dump` | `true` | Records touched addresses and storage slots for `Evm.dumpState`. Set to `false` in production nodes and block runners that never dump state (`dumpState` then returns `error.StateDumpDisabled`). |
 | `dispatch_cache_entries` | `256` | Maximum cached analyzed bytecode schedules in `DispatchCache`. |
 | `dispatch_cache_bytes` | `32 * 1024 * 1024` | Maximum total bytes retained by `DispatchCache` (`32 MiB`). |
+| `enable_cold_tier0` | `true` | Runs first-call dispatch-cache misses in the zero-allocation Tier 0 baseline interpreter (`src/frame/baseline_interpreter.zig`) before promoting to Tier 1 on call #2 or backward-jump OSR. |
+| `cold_tier0_osr_gas` | `50_000` | Static instruction gas a Tier 0 frame executes before a backward jump promotes mid-call into Tier 1 (OSR). |
+| `enable_jit` | `false` | Enables the zero-dependency Tier 2 native JIT (`src/jit/`, AArch64 and x86_64) for hot deployed contracts. Zero bytes and zero instructions when `false`. |
+| `jit_hot_threshold` | `2` | Invocations of a code hash before Tier 2 compiles it (`0` compiles on first use). |
+| `jit_cache_capacity` | `64` | Maximum compiled native JIT programs retained per `Evm` (pinned LRU eviction). |
 | `vector_length` | `0` | SIMD width; `0` auto-detects for the target. |
 | `stack_size` | `1024` | Stack slots. Smaller stacks shrink the frame. |
 | `memory_initial_capacity` | `4096` | Bytes pre-allocated per frame's memory. |
@@ -57,9 +62,8 @@ Verified against `src/evm_config.zig`.
 | `loop_quota` | `1_000_000` in Debug/ReleaseSafe, `null` otherwise | Analysis-loop safety bound. |
 | `WordType` | `u256` | EVM word type. |
 
-See [Three-tier adaptive execution](/concepts/three-tier-execution) for the
-adaptive tier configuration roadmap (`enable_cold_tier0`, `enable_jit`,
-`jit_hot_threshold`).
+See [Three-tier adaptive execution](/concepts/three-tier-execution) for how
+Tier 0, Tier 1, and Tier 2 work together.
 
 ### Testing escape hatches
 

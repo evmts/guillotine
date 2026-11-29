@@ -88,21 +88,25 @@ In-process, differentially verified comparison across 25 canonical workloads
 Zig `0.17.1`, Rust `1.100.0`, Apple Clang `17.0.0`, Go `1.26.0`, gas on,
 tracing off, **100% exact gas + output match across all engine configs**):
 
-| Warm interpreter metric (`main` `50ea8e23`) | Guillotine | `evm2` | `revm` | `evmone` (Baseline) | `ethrex` | `gevm` | `geth` |
+| Warm interpreter metric (`main`) | Guillotine | `evm2` | `revm` | `evmone` (Baseline) | `ethrex` | `gevm` | `geth` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Overall geomean (25 workloads) vs `revm`** | **1.37×** | 1.12× | 1.00× | 0.76× | 0.77× | 0.99× | 0.31× |
-| **Non-precompile geomean (20) vs `revm`** | **1.65×** | 1.06× | 1.00× | 0.70× | 0.74× | 0.96× | 0.25× |
-| **Classic compute geomean (7) vs `revm`** | **2.00×** | 1.10× | 1.00× | 0.94× | 0.84× | 0.98× | 0.41× |
-| **Precompile geomean (5) vs `revm`** | 0.64× | **1.33×** | 1.00× | 1.11× | 0.89× | 1.14× | 0.68× |
+| **Overall geomean (25 workloads) vs `revm`** | **1.78×** | 1.11× | 1.00× | 0.77× | 0.76× | 0.98× | 0.33× |
+| **Classic compute geomean (7) vs `revm`** | **2.18×** | 1.08× | 1.00× | 0.95× | 0.80× | 0.94× | 0.39× |
+| **Mainnet DeFi geomean (9) vs `revm`** | **1.92×** | 1.00× | 1.00× | 0.45× | 0.69× | 1.02× | 0.17× |
+| **Hot-Loops geomean (4) vs `revm`** | **1.66×** | 1.19× | 1.00× | 1.13× | 0.80× | 0.81× | 0.42× |
+| **Precompiles geomean (5) vs `revm`** | 1.24× | **1.33×** | 1.00× | 1.10× | 0.80× | 1.14× | 0.72× |
 
 ### 100-block Ethereum mainnet replay (`bench/blocks/`)
 
-Offline single-threaded replay of blocks `26,498,000`–`26,498,099` (Osaka, `29,560` txs, `2.973B` gas, `29,560 / 29,560` exact receipt parity) on Apple M3 Max (`main` `50ea8e23`):
+Offline replay of blocks `26,498,000`–`26,498,099` (Osaka, `29,560` txs, `2.973B` gas, `29,560 / 29,560` exact receipt parity across all 6 EVMs) on Apple M3 Max:
 
-- **`revm`**: Cold `1.66 s` (`1,794 MGas/s`), Warm median `1.66 s` (`16.58 ms/block`, `17,833 tx/s`)
-- **Guillotine (`50ea8e23`)**: Cold `3.93 s` (`756 MGas/s`), Warm median `2.32 s` (`23.21 ms/block`, `1,281 MGas/s`, `12,735 tx/s`)
+- **Guillotine (1T, #1 single-threaded):** Warm median **`1,242.49 ms`** (`12.42 ms/block`, **`2,392.81 MGas/s`**, `23,791 tx/s`, **`1.33×` vs `revm`**); Cold `1,806.16 ms`
+- **`evm2` (1T):** Warm `1,331.19 ms` (`2,233 MGas/s`), Cold `1,330.30 ms`
+- **`revm` (1T):** Warm `1,657.64 ms` (`1,794 MGas/s`), Cold `1,677.20 ms`
+- **`gevm` / `ethrex` / `geth` (1T):** Warm `1,842 ms` / `1,974 ms` / `2,366 ms`
+- **Guillotine opt-in Block-STM (`--threads 8`, bit-exact post-state):** Warm median **`664.82 ms`** (`6.65 ms/block`, **`4,471.94 MGas/s`**, `44,463 tx/s`, **`2.49×` vs `revm`**); Cold `931.46 ms`
 
-Precompiles (`ECRECOVER`, `BLS12-381`, `BN254_PAIRING`), cold first-run schedule construction, and Tier 2 JIT wiring are the active engineering priorities described in [Three-tier adaptive execution](/concepts/three-tier-execution). Full warm, cold, 100-block, and Tier 2 JIT tables live in [Benchmarks and native JIT](/guides/benchmarks-and-jit) and `bench/compare/RESULTS.md`.
+See [Three-tier adaptive execution](/concepts/three-tier-execution), [Benchmarks and native JIT](/guides/benchmarks-and-jit), and `bench/compare/RESULTS.md` for full warm, cold, 100-block, and Tier 2 JIT tables.
 
 ### In-repo ReleaseFast runner (`zig build bench`, x86_64 Linux)
 

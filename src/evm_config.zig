@@ -157,7 +157,7 @@ pub const EvmConfig = struct {
     InspectorType: type = void,
 
     /// Run hot contracts as native code (Tier 2, `src/jit`). Applies on AArch64
-    /// hosts with the default word and stack sizes and no tracer or inspector;
+    /// and x86_64 hosts with the default word and stack sizes and no tracer or inspector;
     /// every other configuration interprets. When false, `Evm` carries no JIT
     /// state and no JIT code.
     enable_jit: bool = false,

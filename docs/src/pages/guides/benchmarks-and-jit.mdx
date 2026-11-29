@@ -11,19 +11,23 @@ Guillotine ships **three benchmark suites** directly inside `bench/`:
    pre-state-cached replay of **100 contiguous real Ethereum mainnet blocks**
    (`26,498,000`–`26,498,099`, Osaka / BPO2, `29,560` transactions, `2.973B`
    gas, `5,030` unique contracts), verified **100.00% (`29,560 / 29,560`, 0 gas
-   diff)** against mainnet receipts and compared head-to-head against **`revm`**.
+   diff)** against mainnet receipts across **6 EVMs** (`Guillotine`, `evm2`,
+   `revm`, `gevm`, `ethrex`, `geth`) plus Guillotine's opt-in deterministic
+   Block-STM parallel executor (`--threads 4/8`).
 2. **Cross-EVM apples-to-apples suite (`bench/compare/`)**: in-process,
    differentially verified comparison against **`alloy-rs/evm2`**,
    **`bluealloy/revm`**, **`ipsilon/evmone`** (Advanced & Baseline),
    **`lambdaclass/ethrex`** (LEVM), **`Giulio2002/gevm`**,
    **`ethereum/go-ethereum`** (`geth`), and Tier 2 native JIT compilers
-   (**`evm2-jit`** LLVM 23, **`revmc`** LLVM 22, **`guillotine-jit`**).
+   (**`guillotine-jit`** AArch64/x86_64 zero-LLVM, **`evm2-jit`** LLVM 23,
+   **`revmc`** LLVM 22).
 3. **In-repo ReleaseFast runner (`zig build bench`)**: self-contained micro- and
    contract-benchmark suite for tracking opcode, precompile, and contract
    regressions without external checkouts.
 
-The repository also contains a zero-dependency ARM64 JIT library under
-`src/jit/`.
+Guillotine also ships a zero-dependency native JIT compiler targeting both
+**AArch64** and **x86_64** under `src/jit/`, wired directly into `Evm` via
+`EvmConfig.enable_jit`.
 
 ---
 
@@ -61,37 +65,38 @@ contiguous real mainnet blocks completely offline**.
   achieve **`29,560 / 29,560` (`100.00%`)** exact status + gas parity (`0` gas
   difference across `2,973,053,521` total gas).
 
-### Head-to-head results (Guillotine vs `revm`)
+### Head-to-head 6-EVM results (`bench/blocks/run-all.mjs`)
 
-Measured single-threaded on **Apple M3 Max** (16 cores, 64 GB RAM, macOS arm64),
-**Zig `0.17.1`** (`ReleaseFast`, 8,192-entry / 512 MiB `DispatchCache`,
-`preserve_none` + fusions) vs **`revm`** (`61eb0f231227`, Rust `opt-level=3`,
-`lto=thin`, `codegen-units=1`, `panic=abort`, `-C target-cpu=native`), 1 cold
-warmup + 5 timed warm iterations:
+Measured sequentially on **Apple M3 Max** (16 cores, 64 GB RAM, macOS arm64),
+**Zig `0.17.1`** (`ReleaseFast`, Three-Tier Adaptive Execution: Tier 0 baseline +
+OSR + Tier 1 single-pass `preserve_none` fused dispatch) vs **`evm2`**, **`revm`**,
+**`gevm`**, **`ethrex`**, and **`geth`** (1 cold warmup + 5 timed warm iterations,
+**100.00% `29,560 / 29,560` exact receipt parity on every engine**):
 
-| Engine | Mode | Total (100 blocks) | Per block | Throughput | Tx rate | vs `revm` | Receipt parity |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`revm`** | Warm bytecode cache (median, 5 runs) | **1.69 s** | **16.89 ms** | **1,760.8 MGas/s** | **17,506 tx/s** | 1.00× | `29,560 / 29,560` (`100.00%`) |
-| **`revm`** | Cold bytecode cache | **1.69 s** | **16.90 ms** | **1,759.4 MGas/s** | **17,493 tx/s** | 1.00× | `29,560 / 29,560` (`100.00%`) |
-| **Guillotine** | Warm bytecode cache (median, 5 runs) | `3.38 s` | `33.83 ms` | `878.8 MGas/s` | `8,737 tx/s` | `0.50×` | `29,560 / 29,560` (`100.00%`) |
-| **Guillotine** | Cold bytecode cache | `6.47 s` | `64.65 ms` | `459.9 MGas/s` | `4,572 tx/s` | `0.26×` | `29,560 / 29,560` (`100.00%`) |
+#### Single-threaded leaderboard (apples-to-apples 1T)
 
-### What the 100-block replay reveals
+| Engine | Cold (100 blocks) | Warm median (100 blocks) | Per block | Warm MGas/s | Warm tx/s | vs `revm` | Receipt parity |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Guillotine** | `1,806.16 ms` | **`1,242.49 ms`** | **`12.42 ms`** | **`2,392.81`** | **`23,791`** | **`1.33×`** | `29,560 / 29,560` (`100.00%`) |
+| **`evm2`** | **`1,330.30 ms`** | `1,331.19 ms` | `13.31 ms` | `2,233.38` | `22,206` | `1.25×` | `29,560 / 29,560` (`100.00%`) |
+| **`revm`** | `1,677.20 ms` | `1,657.64 ms` | `16.58 ms` | `1,793.55` | `17,833` | `1.00×` | `29,560 / 29,560` (`100.00%`) |
+| **`gevm`** | `1,847.92 ms` | `1,842.00 ms` | `18.42 ms` | `1,614.04` | `16,048` | `0.90×` | `29,560 / 29,560` (`100.00%`) |
+| **`ethrex`** | `1,993.08 ms` | `1,974.24 ms` | `19.74 ms` | `1,505.92` | `14,973` | `0.84×` | `29,560 / 29,560` (`100.00%`) |
+| **`geth`** | `2,446.92 ms` | `2,365.67 ms` | `23.66 ms` | `1,256.75` | `12,495` | `0.70×` | `29,560 / 29,560` (`100.00%`) |
 
-Unlike compute-heavy single-tx benchmarks where Guillotine beats `revm` by
-`1.47×–3.37×`, full mainnet block replay exposes where real-world execution time
-actually goes today:
+#### Opt-in multi-threaded Block-STM (`src/block/parallel_executor.zig`, reported strictly separately)
 
-- **Cold dispatch-schedule construction (`+3.08 s`):** Analyzing `4,906`
-  executed contracts into `421.8 MiB` of fused dispatch schedules takes `3.08 s`
-  on the first pass (`6.47 s` cold → `3.38 s` warm), whereas `revm`'s linear
-  jumpdest bitmap scan takes only a few milliseconds total.
-- **Warm steady-state gap (`2.00×` vs `revm`):** With the dispatch cache warm
-  (`1,280,084` hits, `0` evictions), Guillotine runs `100` real mainnet blocks in
-  `3.38 s` (`878.8 MGas/s`, `8,737 tx/s`) vs `revm`'s `1.69 s` (`1,760.8 MGas/s`,
-  `17,506 tx/s`). The remaining gap is driven by non-interpreter costs across
-  `29,560` short transactions: pure-Zig `ECRECOVER`, in-memory `Database` /
-  journal / `AccessList` lookups, and per-tx / nested-call frame setup.
+| Mode | Cold (100 blocks) | Warm median (100 blocks) | Per block | Warm MGas/s | Warm tx/s | Parity |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Guillotine (`--threads 4`)** | `966.64 ms` | **`728.50 ms`** | `7.29 ms` | **`4,081.06`** | `40,577` | `29,560 / 29,560` + bit-exact post-state vs 1T |
+| **Guillotine (`--threads 8`)** | `931.46 ms` | **`664.82 ms`** | `6.65 ms` | **`4,471.94`** | `44,463` | `29,560 / 29,560` + bit-exact post-state vs 1T |
+
+### What drove the 100-block turnaround (`6.47 s / 3.38 s` → `1.81 s / 1.24 s` 1T, `665 ms` 8T)
+
+- **Three-Tier cold execution & single-pass dispatch (`6.47 s → 1.81 s` cold):** Tier 0 executes single-use contracts with zero schedule allocation and local provable-boundary `JUMPDEST` validation, while the single-pass schedule compiler (`Dispatch.initFromCode`) cuts Tier 1 build cost by >`3×`.
+- **Fast native precompiles & EIP-7702:** Pure-Zig GLV secp256k1 `ECRECOVER` (`31.1 µs`), `blst` BLS12-381 (`4.04 µs`), pure-Zig `BN254` pairing (`675 µs`), HW `SHA256` (`1.25 µs`), and allocation-free EIP-7702 `signingHash`.
+- **Hot-path state & call savings:** 21k plain EOA transfer shortcut (`28.2%` of mainnet txs), read-only `STATICCALL` fast path, persistent precompile prefix reuse, direct-mapped address→schedule cache, and zero-alloc small returns.
+- **Deterministic Block-STM (`665 ms` at 8T, `4.47 GGas/s`):** Persistent worker pool, lock-free scheduler with envelope dependency hints, value-based read-set validation, and deferred coinbase tips.
 
 ### Reproducing the 100-block mainnet replay
 
@@ -99,12 +104,12 @@ actually goes today:
 # 1. Fetch & cache the pinned 100-block pre-state bundle once (requires archive RPC)
 ETHEREUM_RPC_URL=https://... node bench/blocks/fetch.mjs --start 26498000 --count 100
 
-# 2. Run Guillotine offline in ReleaseFast (1 cold warmup + 5 warm runs)
-zig build bench-blocks -- --iterations 5 --warmup 1
+# 2. Build all 6 runners and run the unified single-threaded leaderboard
+zig build bench-blocks-build
+node bench/blocks/run-all.mjs --iterations 5 --warmup 1
 
-# 3. Build & run the matching revm comparison runner on the exact same cached bundle
-RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --manifest-path bench/blocks/runners/revm/Cargo.toml
-./bench/blocks/runners/revm/target/release/blocks-revm --iterations 5 --warmup 1
+# 3. Run Guillotine's opt-in deterministic Block-STM parallel replay
+./zig-out/bin/guillotine-bench-blocks --threads 8 --iterations 5 --warmup 1
 ```
 
 See `bench/blocks/README.md` and `bench/blocks/manifest.json` for the pinned
@@ -163,15 +168,15 @@ Higher is faster (`> 1.00×` beats the baseline):
 
 | Engine | Lang | Overall vs `revm` | Overall vs `evm2` | Classic (7) vs `revm` | Mainnet DeFi (9) vs `revm` | Precompiles (5) vs `revm` | Hot-Loops (4) vs `revm` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **evm2** | Rust | **1.12×** | 1.00× | 1.10× | 1.01× | 1.33× | 1.15× |
-| **Guillotine** | Zig | **1.00×** | 0.90× | **1.43×** | 0.98× | 0.61× | 1.04× |
-| **revm** | Rust | **1.00×** | 0.89× | 1.00× | 1.00× | 1.00× | 1.00× |
-| **gevm** | Go | **0.99×** | 0.89× | 0.98× | 1.02× | 1.14× | 0.79× |
-| **Guillotine (no fusion)** | Zig | **0.89×** | 0.79× | 1.21× | 0.81× | 0.61× | 1.00× |
-| **ethrex (LEVM)** | Rust | **0.77×** | 0.69× | 0.84× | 0.67× | 0.89× | 0.76× |
-| **evmone (Baseline)** | C++ | **0.76×** | 0.68× | 0.94× | 0.44× | 1.11× | 1.09× |
-| **evmone (Advanced)** | C++ | **0.51×** | 0.46× | 0.82× | 0.18× | 1.11× | 0.84× |
-| **geth** | Go | **0.31×** | 0.28× | 0.41× | 0.15× | 0.68× | 0.41× |
+| **Guillotine** | Zig | **1.78×** | **1.61×** | **2.18×** | **1.92×** | 1.24× | **1.66×** |
+| **Guillotine (no fusion)** | Zig | **1.64×** | 1.47× | 1.89× | 1.70× | 1.25× | 1.62× |
+| **evm2** | Rust | **1.11×** | 1.00× | 1.08× | 1.00× | **1.33×** | 1.19× |
+| **revm** | Rust | **1.00×** | 0.90× | 1.00× | 1.00× | 1.00× | 1.00× |
+| **gevm** | Go | **0.98×** | 0.88× | 0.94× | 1.02× | 1.14× | 0.81× |
+| **evmone (Baseline)** | C++ | **0.77×** | 0.69× | 0.95× | 0.45× | 1.10× | 1.13× |
+| **ethrex (LEVM)** | Rust | **0.76×** | 0.68× | 0.80× | 0.69× | 0.80× | 0.80× |
+| **evmone (Advanced)** | C++ | **0.50×** | 0.45× | 0.79× | 0.18× | 1.10× | 0.87× |
+| **geth** | Go | **0.33×** | 0.30× | 0.39× | 0.17× | 0.72× | 0.42× |
 
 ### Selected warm workload latencies (median per tx)
 
@@ -180,48 +185,29 @@ tables live in `bench/compare/RESULTS.md` and `bench/compare/report.html`.
 
 | Workload | Cat | Guillotine | `evm2` | `revm` | `evmone` (Baseline) | `ethrex` | `gevm` | `geth` | Guillotine vs `revm` | Guillotine vs `evm2` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | classic | **55.53 ms** | 64.75 ms | 81.67 ms | 70.53 ms | 80.80 ms | 92.29 ms | 137.01 ms | 1.47× | 1.17× |
-| `burntpix` | mainnet | **35.42 ms** | 53.65 ms | 65.83 ms | 63.54 ms | 68.33 ms | 77.51 ms | 121.02 ms | 1.86× | 1.51× |
-| `hash_10k` | classic | **2.91 ms** | 3.86 ms | 4.40 ms | 3.40 ms | 3.73 ms | 3.94 ms | 7.54 ms | 1.51× | 1.33× |
-| `fibonacci` | classic | **17.71 µs** | 51.04 µs | 58.71 µs | 55.67 µs | 58.58 µs | 60.38 µs | 89.88 µs | 3.32× | 2.88× |
-| `factorial` | classic | **17.79 µs** | 49.29 µs | 60.02 µs | 55.69 µs | 61.42 µs | 63.35 µs | 90.13 µs | 3.37× | 2.77× |
-| `uniswap_v3_pool` | mainnet | **11.40 µs** | 16.71 µs | 19.38 µs | 33.46 µs | 21.73 µs | 22.83 µs | 69.63 µs | 1.70× | 1.47× |
-| `curve_stableswap` | mainnet | **83.83 µs** | 84.50 µs | 97.33 µs | 108.17 µs | 143.90 µs | 108.50 µs | 288.60 µs | 1.16× | 1.01× |
-| `loop_memory` | opcode | **67.38 µs** | 109.04 µs | 120.42 µs | 124.50 µs | 135.58 µs | 156.46 µs | 264.17 µs | 1.79× | 1.62× |
-| `erc20_transfer` | classic | 6.51 ms | **5.24 ms** | 5.80 ms | 9.43 ms | 7.27 ms | 6.91 ms | 15.46 ms | 0.89× | 0.81× |
-| `seaport` | mainnet | 2.08 µs | 1.75 µs | 1.69 µs | 15.63 µs | 2.38 µs | **1.50 µs** | 24.29 µs | 0.81× | 0.84× |
-| `precompile_modexp` | precompile | 1.81 ms | **1.05 ms** | 2.42 ms | 1.57 ms | 1.56 ms | 1.61 ms | 1.76 ms | 1.33× | 0.58× |
-| `precompile_ecrecover` | precompile | 177.48 µs | 30.38 µs | 30.54 µs | 30.10 µs | 31.21 µs | 30.17 µs | 36.17 µs | 0.17× | 0.17× |
+| `snailtracer` | classic | **31.53 ms** | 64.03 ms | 81.23 ms | 69.98 ms | 81.05 ms | 91.31 ms | 137.53 ms | 2.58× | 2.03× |
+| `burntpix` | mainnet | **17.53 ms** | 53.09 ms | 67.21 ms | 63.18 ms | 67.62 ms | 76.29 ms | 119.38 ms | 3.83× | 3.03× |
+| `erc20_transfer` | classic | **4.75 ms** | 5.51 ms | 5.71 ms | 9.36 ms | 7.21 ms | 6.85 ms | 15.18 ms | 1.20× | 1.16× |
+| `hash_10k` | classic | **2.47 ms** | 3.03 ms | 3.28 ms | 3.35 ms | 3.67 ms | 3.91 ms | 7.25 ms | 1.33× | 1.23× |
+| `fibonacci` | classic | **12.21 µs** | 51.00 µs | 56.83 µs | 55.46 µs | 61.42 µs | 60.17 µs | 86.31 µs | 4.66× | 4.18× |
+| `factorial` | classic | **11.96 µs** | 49.25 µs | 60.17 µs | 56.67 µs | 60.50 µs | 62.88 µs | 91.33 µs | 5.03× | 4.12× |
+| `counter` | classic | **792 ns** | 1.42 µs | 1.17 µs | 1.21 µs | 2.33 µs | 959 ns | 7.71 µs | 1.47× | 1.79× |
+| `fiat_token` | mainnet | **750 ns** | 1.54 µs | 1.29 µs | 12.38 µs | 2.17 µs | 1.08 µs | 20.96 µs | 1.72× | 2.06× |
+| `seaport` | mainnet | **1.08 µs** | 1.71 µs | 1.58 µs | 15.63 µs | 2.46 µs | 1.50 µs | 24.67 µs | 1.46× | 1.58× |
+| `uniswap_v3_pool` | mainnet | **8.17 µs** | 16.67 µs | 19.77 µs | 33.46 µs | 21.79 µs | 23.27 µs | 69.58 µs | 2.42× | 2.04× |
+| `curve_stableswap` | mainnet | **34.04 µs** | 83.85 µs | 94.19 µs | 93.35 µs | 101.67 µs | 108.13 µs | 173.00 µs | 2.77× | 2.46× |
+| `loop_memory` | opcode | **54.90 µs** | 106.63 µs | 129.85 µs | 124.67 µs | 122.42 µs | 155.83 µs | 266.29 µs | 2.37× | 1.94× |
+| `loop_storage` | opcode | **39.88 µs** | 71.63 µs | 76.23 µs | 69.40 µs | 98.67 µs | 77.69 µs | 358.02 µs | 1.91× | 1.80× |
+| `precompile_bls12_381` | precompile | **4.04 µs** | 4.75 µs | 4.96 µs | 4.71 µs | 5.79 µs | 4.25 µs | 9.31 µs | 1.23× | 1.18× |
+| `precompile_sha256` | precompile | **1.25 µs** | **1.25 µs** | 1.71 µs | 1.42 µs | 5.21 µs | 1.54 µs | 6.33 µs | 1.37× | 1.00× |
+| `precompile_ecrecover` | precompile | 31.08 µs | 30.35 µs | 30.50 µs | **30.04 µs** | 31.25 µs | 30.17 µs | 35.83 µs | 0.98× | 0.98× |
 
-### Tradeoffs, cold analysis, and Tier 2 JITs
+### Cold first-run & Tier 2 native JIT highlights
 
-The full report intentionally exposes where Guillotine excels and where it still
-trails:
-
-- **Compute & opcode fusion wins:** Guillotine is the **fastest interpreter** in
-  Classic compute (`1.43×` vs `revm`, `1.30×` vs `evm2`) and on heavy Mainnet
-  compute (`burntpix` `1.86×` vs `revm`, `uniswap_v3_pool` `1.70×` vs `revm`,
-  `curve_stableswap` `1.16×` vs `revm`). Turning fusion off drops overall
-  geomean from `1.00×` to `0.89×` (`burntpix` slows `2.01×`, `snailtracer`
-  slows `1.66×`).
-- **Precompile gap (`0.61×` vs `revm`):** Pure-Zig `ECRECOVER` (`177.48 µs` vs
-  ~`30 µs` `libsecp256k1` in `evm2`/`revm`/`evmone`/`gevm`) and
-  `BN254_PAIRING` (`1.22 ms` vs `628 µs` in `evm2`) are the main drag on
-  overall geomean. `MODEXP` (`1.81 ms`) beats `revm` (`2.42 ms`) by `1.33×`.
-- **Storage & call loops:** `loop_storage` (`113.73 µs` vs `70.58 µs` `evm2`)
-  and `loop_staticcall` (`84.04 µs` vs `56.19 µs` `evm2`) show headroom in
-  journal/state lookup and nested frame setup.
-- **Cold first-run (`0.27×` vs `revm`):** Building a full dispatch schedule with
-  fusion passes takes `300–800 µs` on large uncached Mainnet contracts
-  (`seaport` `800.67 µs` cold → `2.08 µs` warm; `uniswap_v3_pool` `792.63 µs`
-  cold → `11.40 µs` warm), whereas simple jumpdest-bitmap interpreters analyze
-  in `1–25 µs`. On compute-heavy workloads like `snailtracer` (`56.94 ms` cold)
-  and `burntpix` (`38.83 ms` cold), Guillotine still finishes #1 even cold.
-- **Tier 2 LLVM JITs (`evm2-jit` LLVM 23 & `revmc` LLVM 22):** Paying a
-  one-time compile cost (`10 ms–8.5 s` depending on contract size) brings
-  `snailtracer` down to `19.31–20.31 ms` and `burntpix` down to `7.60–8.80 ms`.
-  In `v0.1.0`, Guillotine's `src/jit/` is not yet wired into `Evm`, so
-  `guillotine-jit` transparently executes on the interpreter (`interp fallback`).
+- **Cold first-run (`0.27× → 0.85×` vs `revm`):** Tier 0 baseline + `Evm.initInPlace` slashed large-contract cold startup by **35×–125×** (`seaport` `800 µs → 8.31 µs`, `fiat_token` `1,070 µs → 8.56 µs`, `uniswap_v3_pool` `938 µs → 26.42 µs`), while static-gas OSR keeps Guillotine **#1 even cold** on `snailtracer` (`32.53 ms`), `burntpix` (`19.15 ms`), `erc20_transfer` (`5.02 ms`), `hash_10k` (`2.58 ms`), `loop_memory` (`101.50 µs`), and `loop_storage` (`65.75 µs`).
+- **Tier 2 Native JIT (zero LLVM, AArch64 + x86_64):** Every contract workload compiles in **6–903 µs** (**`1,000×–17,000×` faster compile than LLVM 22/23**) and executes natively with zero interpreter fallback:
+  - **Mainnet DeFi contracts beat BOTH `evm2-jit` (LLVM 23) and `revmc` (LLVM 22):** `uniswap_v3_pool` **`4.29 µs`** (`848 µs` compile) vs `5.75 µs` / `3.09 s` (`evm2-jit`) & `5.63 µs` / `1.43 s` (`revmc`); `curve_stableswap` **`23.13 µs`** (`103 µs` compile) vs `23.96 µs` / `333 ms` & `23.79 µs` / `329 ms`; `weth` **`1.88 µs`**, `seaport` **`1.13 µs`**, `fiat_token` **`792 ns`**, `uniswap_v2_pair` **`834 ns`**.
+  - **Heavy compute:** `burntpix` **`8.39 ms`** (`886 µs` compile, beating `revmc`'s `8.61 ms` / `3.61 s`), `snailtracer` **`20.43 ms`** (`348 µs` compile, within 2.5% of `evm2-jit`'s `19.94 ms` / `1.81 s`).
 
 ### Reproducing the cross-EVM suite
 
@@ -314,47 +300,37 @@ Osaka and are reported as unavailable on Prague.
 
 ---
 
-## Native ARM64 JIT library
+## Native AArch64 & x86_64 JIT (`src/jit/`)
 
-`src/jit/` compiles side-effect-free EVM bytecode directly to AArch64 machine
-code. It depends only on Zig `std` and `builtin`: no LLVM and no external
-assembler at runtime.
-
-:::warning[Not wired into `Evm`]
-In v0.1.0 the JIT is a library with its own tests. `Evm` and `EvmConfig` do not
-call it, so contracts always run on the dispatch-schedule interpreter. Run its
-tests with `zig build test-jit`. The emitted AArch64 code is executed by an
-instruction-level simulator on every host and natively as well on `aarch64`,
-and is compared with `Frame` and `MinimalEvm`.
-:::
+`src/jit/` compiles hot EVM bytecode directly to **AArch64** or **x86_64**
+machine code with zero LLVM dependency and zero external assembler at runtime.
+Enable it at comptime via `EvmConfig.enable_jit = true` (with configurable
+`jit_hot_threshold` and `jit_cache_capacity`).
 
 | File | Role |
 | --- | --- |
 | `src/jit/root.zig` | Public types (`JitContext`, `ExitCode`, `RuntimeHelpers`, `Frame`) and the unit-test root |
 | `src/jit/options.zig` | `Options` and `Options.forFork` (fork-gated opcodes, EXP byte gas) |
 | `src/jit/analysis.zig` | Opcode shapes, on-demand decoding, basic blocks |
-| `src/jit/codegen.zig`, `src/jit/lower.zig` | AArch64 code generation |
-| `src/jit/compiler.zig` | `assemble` (any host), `compile` (returns `null` unless `builtin.cpu.arch == .aarch64`), `Program`, `RunGuard` |
-| `src/jit/runtime_helpers.zig` | Helpers called by native code |
-| `src/jit/arm64_emitter.zig` | AArch64 instruction encoder |
-| `src/jit/x86_64_emitter.zig` | x86_64 instruction encoder (no compiler uses it yet) |
-| `src/jit/jit_mem.zig` | Executable page mapping (`MAP_JIT` with per-thread `pthread_jit_write_protect_np` toggling on macOS) |
-| `src/jit/jit_cache.zig` | Bounded LRU cache with a hash index (`capacity = 64`, `hot_threshold = 2`), keyed by code hash and options |
+| `src/jit/vstack.zig`, `src/jit/ops.zig`, `src/jit/fast_paths.zig` | Intra-block virtual register stack, constant folding, 64-bit narrow-word fast paths, inline `MLOAD`/`MSTORE`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ` |
+| `src/jit/codegen.zig`, `src/jit/lower.zig`, `src/jit/arm64_emitter.zig` | Native AArch64 register-allocated code generator & encoder |
+| `src/jit/x86_64_codegen.zig`, `src/jit/x86_64_lower.zig`, `src/jit/x86_64_emitter.zig` | Native x86_64 System V ABI code generator & encoder |
+| `src/jit/host_trampolines.zig`, `src/jit/evm_bridge.zig` | Full stateful host trampolines (`SLOAD`/`SSTORE`/`TLOAD`/`TSTORE`/`CALL*`/`LOG*`/`CREATE*`/env) & `Evm` integration bridge |
+| `src/jit/compiler.zig` | `assemble`, `assembleX86_64`, per-arch `compile` (`.aarch64` & `.x86_64`), `Program`, `RunGuard` |
+| `src/jit/jit_mem.zig` | W^X executable page mapping (`MAP_JIT` + per-thread `pthread_jit_write_protect_np` on macOS, `mmap`/`mprotect` on Linux) |
+| `src/jit/jit_cache.zig` | Bounded pinned-LRU cache (`capacity = 64`, `hot_threshold = 2`) keyed by code hash and fork options; running frames pin their program against nested eviction |
 
-### Eligibility and fallback
+### Eligibility and safety
 
-- **Supported:** arithmetic, bitwise, comparison and stack operations, memory
-  (`MLOAD`, `MSTORE`, `MSTORE8`, `MSIZE`, `MCOPY`), calldata reads, control flow
-  (`JUMP`, `JUMPI`, `JUMPDEST`, `PC`, `GAS`), `KECCAK256`, `STOP`, `RETURN` and
-  `REVERT`.
-- **Ineligible:** storage, logs, calls and `CREATE`/`CREATE2`. `compile`
-  returns `null` for such code.
-- **Forks:** compiled code embeds its fork through `Options.forFork`: the
-  opcode set and the EXP byte gas (10 before Spurious Dragon, 50 from it).
-- **Fallback:** a JIT run changes only its `JitContext`. When it returns
-  `ExitCode.fallback`, gas, stack pointer, memory length and memory cost hold
-  their entry values, so a call entered with an empty stack and no memory is
-  re-executed by the interpreter with identical results. `src/jit/README.md`
-  states the full contract.
-- **Safety:** compiled code checks stack bounds against a 1,024-word stack, and
-  `JitContext.instruction_budget` defaults to 300,000,000.
+- **Full stateful & compute coverage:** All pure arithmetic, bitwise, shift,
+  comparison, stack, memory, calldata, control-flow, `KECCAK256`, `RETURN`/`REVERT`
+  opcodes **plus** stateful host trampolines (`SLOAD`/`SSTORE`, `TLOAD`/`TSTORE`,
+  `LOG0`–`LOG4`, `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`, `CREATE`/`CREATE2`,
+  `SELFDESTRUCT`, and all env/block opcodes) sharing the interpreter's exact consensus
+  handlers.
+- **Zero double-execution:** Once a frame begins executing natively via `EvmBridge`,
+  it completes natively without re-executing side effects.
+- **Verification (`zig build test-jit`, 177/177 tests):** Both AArch64 and x86_64
+  instruction simulators verify emitted code on every host, native code runs on
+  host CPUs (including Rosetta 2 x86_64 verification on Apple Silicon), and
+  differential suites check bit-exact equivalence against `Frame` and `MinimalEvm`.
