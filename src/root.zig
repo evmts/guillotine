@@ -332,6 +332,7 @@ test {
     _ = @import("frame/frame_config.zig");
     _ = @import("frame/call_params.zig");
     _ = @import("frame/frame.zig");
+    _ = @import("frame/baseline_interpreter.zig");
     _ = @import("frame/frame_handlers.zig");
     _ = @import("evm_config.zig");
     _ = @import("instructions/address_utils.zig");

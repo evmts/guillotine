@@ -259,13 +259,18 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             /// nothing and consumes all gas when reached).
             /// `initial_gas` seeds the total, e.g. 1 for a JUMPDEST that heads the block.
             pub fn calculateBlockInfo(bytecode: *const Self, start_pc: PcType, initial_gas: u32) BlockInfo {
-                const opcode_info = @import("../opcodes/opcode_data.zig").OPCODE_INFO;
+                return blockInfoIn(bytecode.runtime_code, start_pc, initial_gas);
+            }
+
+            /// `calculateBlockInfo` on raw code: the single-pass schedule builder
+            /// uses it for the first block, before any validation pass has run.
+            pub fn blockInfoIn(code: []const u8, start_pc: usize, initial_gas: u32) BlockInfo {
                 var acc = verified_ops.BlockAccumulator{ .gas = initial_gas };
                 var pc: usize = start_pc;
 
-                // `pc` strictly increases, so the loop ends after at most `len()` steps.
-                while (pc < bytecode.len()) {
-                    const opcode = bytecode.get_unsafe(@intCast(pc));
+                // `pc` strictly increases, so the loop ends after at most `code.len` steps.
+                while (pc < code.len) {
+                    const opcode = code[pc];
 
                     if (opcode == 0x5B) break; // Next JUMPDEST starts a new block.
                     // An undefined, fork-disabled or withdrawn opcode halts the frame and
@@ -273,39 +278,56 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                     // ends the block and contributes no gas or stack requirement.
                     if (halts_as_invalid[opcode]) break;
 
-                    // The table holds the Berlin+ schedule; earlier forks price the
-                    // state-access opcodes differently.
-                    const cost: u64 = fork_gas.staticGas(cfg.hardfork, opcode, opcode_info[opcode].gas_cost);
-                    switch (opcode) {
-                        0x60...0x7F => { // PUSH1-PUSH32
-                            pc += 1 + @as(usize, opcode - 0x5F);
-                            acc.stepPush(cost);
-                            continue;
-                        },
-                        0x80...0x8F => { // DUP1-DUP16 need N items and push one
-                            acc.stepDup(opcode - 0x80 + 1, cost);
-                        },
-                        0x90...0x9F => { // SWAP1-SWAP16 need N+1 items, size unchanged
-                            acc.stepSwap(opcode - 0x90 + 1, cost);
-                        },
-                        else => {
-                            acc.stepRegular(opcode_info[opcode].stack_inputs, opcode_info[opcode].stack_outputs, cost);
-                        },
-                    }
-                    pc += 1;
-
-                    if (endsBlockWithFallthrough(opcode)) break;
-                    switch (opcode) {
-                        0x00, // STOP
-                        0x56, // JUMP
-                        0xF3, // RETURN
-                        0xFD, // REVERT
-                        0xFF, // SELFDESTRUCT
-                        => break,
-                        else => {},
-                    }
+                    accumulate(&acc, opcode);
+                    pc += instructionLen(opcode);
+                    if (endsBlockWithFallthrough(opcode) or endsBlockWithoutFallthrough(opcode)) break;
                 }
 
+                return blockInfoOf(acc);
+            }
+
+            /// Static gas of every opcode byte on the configured fork. The opcode
+            /// table holds the Berlin+ schedule; earlier forks price the state-access
+            /// opcodes differently (`fork_gas.staticGas`).
+            pub const static_gas: [256]u32 = blk: {
+                @setEvalBranchQuota(200_000);
+                const opcode_info = @import("../opcodes/opcode_data.zig").OPCODE_INFO;
+                var table: [256]u32 = undefined;
+                for (&table, 0..) |*cost, byte| {
+                    cost.* = @intCast(fork_gas.staticGas(cfg.hardfork, @intCast(byte), opcode_info[byte].gas_cost));
+                }
+                break :blk table;
+            };
+
+            /// Bytes the instruction `opcode` occupies: PUSH1-PUSH32 carry immediates.
+            pub inline fn instructionLen(opcode: u8) usize {
+                return if (opcode >= 0x60 and opcode <= 0x7F) @as(usize, opcode - 0x5F) + 1 else 1;
+            }
+
+            /// True for the instructions that end a basic block and never continue
+            /// at the next instruction: STOP, JUMP, RETURN, REVERT and SELFDESTRUCT.
+            pub inline fn endsBlockWithoutFallthrough(opcode: u8) bool {
+                return switch (opcode) {
+                    0x00, 0x56, 0xF3, 0xFD, 0xFF => true,
+                    else => false,
+                };
+            }
+
+            /// Add the static gas and stack effect of `opcode` to a block's totals.
+            /// The one accounting rule both schedule builders share.
+            pub inline fn accumulate(acc: *verified_ops.BlockAccumulator, opcode: u8) void {
+                const opcode_info = @import("../opcodes/opcode_data.zig").OPCODE_INFO;
+                const cost: u64 = static_gas[opcode];
+                switch (opcode) {
+                    0x60...0x7F => acc.stepPush(cost), // PUSH1-PUSH32
+                    0x80...0x8F => acc.stepDup(opcode - 0x80 + 1, cost), // DUPn needs n items, pushes one
+                    0x90...0x9F => acc.stepSwap(opcode - 0x90 + 1, cost), // SWAPn needs n+1 items
+                    else => acc.stepRegular(opcode_info[opcode].stack_inputs, opcode_info[opcode].stack_outputs, cost),
+                }
+            }
+
+            /// A finished block's totals in the form schedule metadata stores.
+            pub inline fn blockInfoOf(acc: verified_ops.BlockAccumulator) BlockInfo {
                 return .{
                     .gas = acc.clampedGasU32(),
                     .min_stack = acc.requiredMinStackI16(),
@@ -476,31 +498,30 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// The `PUSH target; JUMPI` that directly follows the one-byte instruction at
         /// `pc`: the pushed target and the PC after the JUMPI. Null when the code
         /// does not continue that way.
-        fn staticJumpiAfter(self: *const Self, pc: usize) ?struct { target: u256, end_pc: usize } {
-            const code = self.runtime_code;
+        fn staticJumpiAfter(code: []const u8, pc: usize) ?struct { target: u256, end_pc: usize } {
             const push_pc = pc + 1;
             if (push_pc >= code.len) return null;
             const push_size = fusablePushSize(code[push_pc]) orelse return null;
             const jumpi_pc = push_pc + 1 + @as(usize, push_size);
             if (jumpi_pc >= code.len or code[jumpi_pc] != 0x57) return null;
-            return .{ .target = self.pushValuePadded(push_pc, push_size), .end_pc = jumpi_pc + 1 };
+            return .{ .target = pushValueIn(code, push_pc, push_size), .end_pc = jumpi_pc + 1 };
         }
 
         // Three-opcode fusion pattern detection
 
-        fn checkIszeroJumpiPattern(self: *const Self, pc: PcType) ?OpcodeData {
-            if (self.get_unsafe(pc) != 0x15) return null;
-            const jumpi = self.staticJumpiAfter(pc) orelse return null;
+        fn checkIszeroJumpiPattern(code: []const u8, pc: usize) ?OpcodeData {
+            if (code[pc] != 0x15) return null;
+            const jumpi = staticJumpiAfter(code, pc) orelse return null;
             return OpcodeData{ .iszero_jumpi = .{
                 .target = jumpi.target,
                 .original_length = @intCast(jumpi.end_pc - pc),
             } };
         }
 
-        fn checkCompareJumpiPattern(self: *const Self, pc: PcType) ?OpcodeData {
-            const compare = self.get_unsafe(pc);
+        fn checkCompareJumpiPattern(code: []const u8, pc: usize) ?OpcodeData {
+            const compare = code[pc];
             if (!isBranchCompare(compare)) return null;
-            const jumpi = self.staticJumpiAfter(pc) orelse return null;
+            const jumpi = staticJumpiAfter(code, pc) orelse return null;
             return OpcodeData{ .compare_jumpi = .{
                 .compare = compare,
                 .target = jumpi.target,
@@ -508,15 +529,14 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             } };
         }
 
-        fn checkPushAddDup1Pattern(self: *const Self, pc: PcType) ?OpcodeData {
-            const code = self.runtime_code;
+        fn checkPushAddDup1Pattern(code: []const u8, pc: usize) ?OpcodeData {
             const push_size = fusablePushSize(code[pc]) orelse return null;
-            const add_pc = @as(usize, pc) + 1 + push_size;
+            const add_pc = pc + 1 + push_size;
             if (add_pc + 2 > code.len) return null;
             if (code[add_pc] != 0x01) return null; // ADD
             if (code[add_pc + 1] != 0x80) return null; // DUP1
             return OpcodeData{ .push_add_dup1 = .{
-                .value = self.pushValuePadded(pc, push_size),
+                .value = pushValueIn(code, pc, push_size),
                 .original_length = @intCast(1 + @as(usize, push_size) + 2),
             } };
         }
@@ -573,21 +593,36 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             if (pc >= self.len()) {
                 return OpcodeData{ .regular = .{ .opcode = 0x00 } }; // STOP fallback
             }
+            return fusionDataIn(self.runtime_code, pc);
+        }
 
+        /// The fused instruction that starts at `pc` of raw `code`, or null when the
+        /// instruction there runs unfused. Decides exactly what the validation
+        /// pass's candidate bit followed by `getFusionData` decides, without a
+        /// bitmap: the single-pass schedule builder calls it once per instruction.
+        pub fn fusionAt(code: []const u8, pc: usize) ?OpcodeData {
+            if (comptime !fusions_enabled) return null;
+            if (!startsFusionIn(code, pc, code.len)) return null;
+            return fusionDataIn(code, pc);
+        }
+
+        /// `getFusionData` on raw code. `pc` is inside `code`.
+        /// The three-opcode patterns are checked before the two-opcode ones.
+        pub fn fusionDataIn(code: []const u8, pc: usize) OpcodeData {
             // Three-opcode patterns take priority over the two-opcode PUSH + op fusions.
-            if (self.checkIszeroJumpiPattern(pc)) |fusion| return fusion;
-            if (self.checkCompareJumpiPattern(pc)) |fusion| return fusion;
-            if (self.checkPushAddDup1Pattern(pc)) |fusion| return fusion;
+            if (checkIszeroJumpiPattern(code, pc)) |fusion| return fusion;
+            if (checkCompareJumpiPattern(code, pc)) |fusion| return fusion;
+            if (checkPushAddDup1Pattern(code, pc)) |fusion| return fusion;
 
-            const first_op = self.get_unsafe(pc);
+            const first_op = code[pc];
             const push_size = fusablePushSize(first_op) orelse {
                 return OpcodeData{ .regular = .{ .opcode = first_op } };
             };
-            const value = self.pushValuePadded(pc, push_size);
+            const value = pushValueIn(code, pc, push_size);
 
             // The second opcode comes AFTER the push data
-            const second_op_pc = @as(usize, pc) + 1 + push_size;
-            const second_op: u8 = if (second_op_pc < self.runtime_code.len) self.runtime_code[second_op_pc] else 0x00;
+            const second_op_pc = pc + 1 + push_size;
+            const second_op: u8 = if (second_op_pc < code.len) code[second_op_pc] else 0x00;
             if (fusesAfterPush(push_size, second_op)) {
                 switch (second_op) {
                     0x01 => return OpcodeData{ .push_add_fusion = .{ .value = value } },
@@ -647,14 +682,28 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// PUSH truncated by the end of the code is right-padded with zeros (Yellow
         /// Paper, PUSH: "the bytes default to zero if they extend past the limits").
         pub fn pushValuePadded(self: Self, push_pc: usize, size: usize) u256 {
-            var value: u256 = 0;
-            var i: usize = 0;
-            while (i < size) : (i += 1) {
-                const index = push_pc + 1 + i;
-                const byte: u8 = if (index < self.runtime_code.len) self.runtime_code[index] else 0;
-                value = (value << 8) | byte;
+            return pushValueIn(self.runtime_code, push_pc, size);
+        }
+
+        /// `pushValuePadded` on raw code. A PUSH carries at most 32 immediate
+        /// bytes; they are copied into a zeroed word and read at once.
+        pub fn pushValueIn(code: []const u8, push_pc: usize, size: usize) u256 {
+            if (size > 32) {
+                // Not a PUSH width. Kept exact for any caller that asks anyway.
+                var value: u256 = 0;
+                var i: usize = 0;
+                while (i < size) : (i += 1) {
+                    const index = push_pc + 1 + i;
+                    const byte: u8 = if (index < code.len) code[index] else 0;
+                    value = (value << 8) | byte;
+                }
+                return value;
             }
-            return value;
+            var bytes: [32]u8 = @splat(0);
+            const first = push_pc + 1;
+            const available = if (first >= code.len) 0 else @min(size, code.len - first);
+            if (available > 0) @memcpy(bytes[32 - size ..][0..available], code[first..][0..available]);
+            return std.mem.readInt(u256, &bytes, .big);
         }
 
         /// Get opcode at position (doesn't check if it's actually an opcode start)
@@ -954,7 +1003,11 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// `PUSH target; JUMPI`, or a PUSH followed by an opcode `fusesAfterPush`
         /// accepts. PUSH0, SHL and SHR qualify only on forks that define them.
         fn startsFusion(self: *const Self, pc: usize, limit: usize) bool {
-            const code = self.runtime_code;
+            return startsFusionIn(self.runtime_code, pc, limit);
+        }
+
+        /// `startsFusion` on raw code.
+        pub fn startsFusionIn(code: []const u8, pc: usize, limit: usize) bool {
             const op = code[pc];
             if (op == 0x15 or isBranchCompare(op)) {
                 const push_pc = pc + 1;

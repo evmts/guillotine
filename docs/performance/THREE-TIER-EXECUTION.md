@@ -55,10 +55,10 @@ No single execution tier is optimal for all three regimes. Guillotine therefore 
 
 #### Design & Invariants
 1. **Zero schedule allocation:** Executes raw `code: []const u8` directly on the pooled `FrameStackPool` stack and `FrameMemoryPool` memory.
-2. **Lazy SIMD JUMPDEST bitmap:** Only scans for JUMPDESTs if/when the contract actually executes a `JUMP` or `JUMPI` (many short proxy/fallback/view calls never even jump dynamically, or execute <30 opcodes). When needed, builds a compact 1-bit-per-byte (`code.len / 8 + 1` bytes, stack-allocated for `≤ 24 KiB` = `3 KiB` stack buffer!) JUMPDEST bitmap in a single linear pass over `PUSH1..PUSH32` (`>1.5 GB/s`).
+2. **Lazy JUMPDEST bitmap:** Nothing is scanned until the contract executes a `JUMP` or `JUMPI`. The first jump zeroes a 1-bit-per-byte bitmap (`code.len / 8 + 1` bytes, on the interpreter's stack for code up to 24,576 bytes, from the call arena for longer code). Each lookup then decodes only from the last scanned instruction boundary to the jump target (`JumpDests.scanThrough`), so code above the highest target is never read. The scan is scalar and branch-free per instruction.
 3. **Exact consensus parity:** Uses the exact same fork gas tables (`fork_gas.zig`), `Eips`, `Memory`, `Stack`, `Database`, `Journal`, `AccessList`, and `Evm` host callbacks as Tier 1 (`Frame`).
-4. **Backward-jump promotion / OSR guard:** Tracks a lightweight `backward_jumps: u32` counter (or gas spent in Tier 0). When a cold contract is short (e.g. `seaport`, `fiat_token`, `counter`, `uniswap_v2_pair`), it finishes in **3–10 µs** without ever allocating a dispatch schedule. When a cold contract runs a long compute loop on its very first call (e.g. cold `snailtracer` or `burntpix`), hitting the OSR threshold (`tier0_osr_jumps = 32` backward jumps or `>50,000` gas executed) compiles Tier 1 (and Tier 2 if eligible) and **transfers live `(pc, stack, memory, gas)` seamlessly at the next `JUMPDEST`** with zero state loss and zero double gas charging!
-5. **Cold-hit counter in `DispatchCache`:** `DispatchCache` tracks a compact 1-byte hit count per `code_hash` (in an open-addressed table). Call #1 runs Tier 0 and records `hits = 1`. Call #2 sees `hits >= tier1_threshold` (default `2`) and builds the Tier 1 schedule once.
+4. **Backward-jump promotion / OSR guard:** Tier 0 sums the static gas of the instructions it interprets in the frame. A backward `JUMP` or taken `JUMPI` after that sum reaches `cold_tier0_osr_gas` (default `50,000`) ends Tier 0 with `Outcome.promote`: `Evm.execute_frame` builds the Tier 1 schedule and `Baseline.resumeAt` continues at the target `JUMPDEST` on the same frame (stack, memory and gas unchanged). The `JUMPDEST` is not charged in Tier 0, so its Tier 1 handler charges its block once. Dynamic gas (`SSTORE`, cold access, memory) and callee gas do not count: a call that spends 80k gas on storage is not hot code, and every Solidity function return is a backward jump.
+5. **Seen-once table on `Evm`:** `tier0_seen` is a direct-mapped `[1024]u32` table keyed by code hash (no allocation). Call #1 of a hash runs Tier 0 and records it. Call #2 finds it recorded and builds the Tier 1 schedule in `DispatchCache`. A collision moves a promotion one call earlier or later and never changes a result. Init code and EIP-7702 delegated code have no stored hash: they always start in Tier 0 and reach Tier 1 only through OSR.
 6. **Tracer / Debug compatibility:** When `TracerConfig.enabled` is true (lockstep `MinimalEvm` validation or step capture), `Evm` bypasses Tier 0/Tier 2 and executes directly on Tier 1 so existing differential tracer invariants remain 100% unchanged.
 
 ---
@@ -101,13 +101,10 @@ pub const EvmConfig = struct {
 
     /// Enable Tier 0 cold baseline execution for uncached contracts (default: true).
     /// Call #1 runs zero-alloc baseline; Call #2 (or OSR on hot loops) compiles Tier 1.
-    enable_tier0_cold: bool = true,
+    enable_cold_tier0: bool = true,
 
-    /// Number of cold calls before promoting a contract from Tier 0 to Tier 1 schedule.
-    tier1_promote_threshold: u16 = 2,
-
-    /// Backward-jump count in Tier 0 before triggering OSR promotion to Tier 1/2.
-    tier0_osr_threshold: u32 = 32,
+    /// Static gas a Tier 0 frame executes before a backward jump promotes it to Tier 1.
+    cold_tier0_osr_gas: u64 = 50_000,
 
     /// Enable Tier 2 direct native JIT (ARM64 / x86_64) for hot contracts (default: false;
     /// opt-in until full ReleaseSafe EEST + fuzz parity is proven, then default true on supported arches).

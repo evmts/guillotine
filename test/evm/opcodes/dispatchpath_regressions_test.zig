@@ -17,6 +17,9 @@ const evm = @import("evm");
 const primitives = @import("voltaire");
 
 const FusedVm = evm.Evm(.{});
+/// The EVM for tests of the dispatch cache itself: with Tier 0 off, the first call
+/// of a contract analyzes and caches it instead of running in the baseline interpreter.
+const CacheVm = evm.Evm(.{ .enable_cold_tier0 = false });
 const PlainVm = evm.Evm(.{ .enable_fusion = false });
 const TracedVm = evm.MainnetEvmWithTracer;
 const Address = primitives.Address;
@@ -494,7 +497,7 @@ test "dispatch cache: filling past its capacity evicts through the free-slot bit
 
     const origin = Address{ .bytes = @as([20]u8, @splat(0xA8)) };
     const contracts = 300;
-    try std.testing.expect(contracts > FusedVm.DispatchCache.max_entries);
+    try std.testing.expect(contracts > CacheVm.DispatchCache.max_entries);
 
     // Contract i returns i: PUSH2 i; PUSH0; MSTORE; RETURN(0, 32). Distinct code, distinct hash.
     for (0..contracts) |index| {
@@ -506,10 +509,10 @@ test "dispatch cache: filling past its capacity evicts through the free-slot bit
         try db.set_account(address, account);
     }
 
-    var vm = try FusedVm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 16_000_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
+    var vm = try CacheVm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 16_000_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
     defer vm.deinit();
 
-    const max_entries = FusedVm.DispatchCache.max_entries;
+    const max_entries = CacheVm.DispatchCache.max_entries;
     for (0..3) |pass| {
         for (0..contracts) |index| {
             var address = @as([20]u8, @splat(0xC8));
@@ -547,12 +550,12 @@ test "dispatch cache: filling past its capacity evicts through the free-slot bit
         bytes += entry.bytes;
     }
     try std.testing.expectEqual(bytes, cache.bytes);
-    try std.testing.expect(cache.bytes <= FusedVm.DispatchCache.max_bytes);
+    try std.testing.expect(cache.bytes <= CacheVm.DispatchCache.max_bytes);
 }
 
 test "dispatch cache: an entry a running frame uses is never evicted" {
     const allocator = std.testing.allocator;
-    const SmallCacheVm = evm.Evm(.{ .dispatch_cache_entries = 8 });
+    const SmallCacheVm = evm.Evm(.{ .dispatch_cache_entries = 8, .enable_cold_tier0 = false });
     var db = evm.Database.init(allocator);
     defer db.deinit();
 

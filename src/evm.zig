@@ -22,6 +22,7 @@ const GrowingArenaAllocator = @import("evm_arena_allocator.zig").GrowingArenaAll
 const native_stack = @import("native_stack.zig");
 const call_result_module = @import("frame/call_result.zig");
 const call_params_module = @import("frame/call_params.zig");
+const handler_abi = @import("preprocessor/handler_abi.zig");
 
 /// Creates a configured EVM instance type.
 pub fn Evm(config: EvmConfig) type {
@@ -43,6 +44,12 @@ pub fn Evm(config: EvmConfig) type {
         pub const FrameMemory = @import("memory/frame_memory_pool.zig").FrameMemoryPool(config.memory_limit);
 
         pub const Frame = @import("frame/frame.zig").Frame(config.frame_config(), Self);
+        /// Tier 0: runs code that misses the dispatch cache without building a schedule.
+        pub const Baseline = @import("frame/baseline_interpreter.zig").BaselineInterpreter(Frame);
+        /// True when a dispatch cache miss runs in Tier 0. The tracer and inspectors
+        /// follow Tier 1 schedules, so builds with either stay on Tier 1.
+        pub const cold_tier0_enabled = config.enable_cold_tier0 and !tracing_enabled and
+            config.InspectorType == void and Baseline.supported;
         pub const Bytecode = @import("bytecode/bytecode.zig").Bytecode(.{
             .max_bytecode_size = config.max_bytecode_size,
             .max_initcode_size = config.max_initcode_size,
@@ -200,6 +207,11 @@ pub fn Evm(config: EvmConfig) type {
         large_stack_worker: ?*native_stack.Worker = null,
         /// Analyzed deployed code by code hash. See `DispatchCache`.
         dispatch_cache: DispatchCache,
+        /// Code hashes that ran once in Tier 0, by four bytes of the hash: a
+        /// direct-mapped table without allocation. A second call of a recorded hash
+        /// builds the Tier 1 schedule. A collision only moves that promotion one
+        /// call earlier or later; it never changes a result.
+        tier0_seen: [tier0_seen_entries]u32 = @splat(0),
         /// Contracts marked for self-destruction (cold - only used in old hardforks)
         self_destruct: SelfDestruct,
 
@@ -2647,6 +2659,23 @@ pub fn Evm(config: EvmConfig) type {
             /// it is freed before this returns: an analysis holds the schedule and
             /// its jump table, nothing per code byte.
             fn init(allocator: std.mem.Allocator, code: []const u8, tracer: anytype) AnalysisError!Analysis {
+                // Without a tracer to report to, the schedule is built from the raw
+                // code in one pass: no validation pass and no per-byte bitmap.
+                if (comptime @TypeOf(tracer) == @TypeOf(null)) {
+                    const schedule = Frame.Dispatch.initFromCode(Bytecode, allocator, code, &Frame.opcode_handlers) catch |err| {
+                        return switch (err) {
+                            // Code too long for the configured program counter fails
+                            // its call; it is not a failure of the host.
+                            error.CodeTooLarge => error.CodeTooLarge,
+                            error.OutOfMemory => error.AllocationError,
+                            else => invariant: {
+                                log.warn("Dispatch.initFromCode failed: {s} (code_len={}, fusion={})", .{ @errorName(err), code.len, config.enable_fusion });
+                                break :invariant error.AnalysisInvariant;
+                            },
+                        };
+                    };
+                    return .{ .schedule = schedule };
+                }
                 var bytecode = Bytecode.initWithTracer(allocator, code, tracer) catch |e| {
                     return switch (e) {
                         error.InvalidOpcode => error.InvalidOpcode,
@@ -3012,7 +3041,30 @@ pub fn Evm(config: EvmConfig) type {
             return failure;
         }
 
-        /// Execute a frame by delegating to Frame.interpret (dispatch-based execution).
+        /// Entries of `tier0_seen`; a power of two.
+        const tier0_seen_entries = 1024;
+
+        /// Record that code with `hash` ran in Tier 0. Returns true when the table
+        /// already held it: this is its second call and Tier 1 should take over.
+        fn tier0SeenBefore(self: *Self, hash: [32]u8) bool {
+            // Zero marks an unused entry, so a prefix of zero is stored as one.
+            const prefix = @max(std.mem.readInt(u32, hash[0..4], .little), 1);
+            const index = std.mem.readInt(u16, hash[4..6], .little) & (tier0_seen_entries - 1);
+            const entry = &self.tier0_seen[index];
+            if (entry.* == prefix) return true;
+            entry.* = prefix;
+            return false;
+        }
+
+        /// Run `frame` on `schedule` from its start. Null when the handler chain
+        /// returned without an exit value, which no schedule does.
+        fn runSchedule(frame: *Frame, schedule: *const Frame.Dispatch.DispatchSchedule, code: []const u8) ?Frame.Error {
+            frame.interpret(schedule, &schedule.jump_table, code) catch |err| return err;
+            return null;
+        }
+
+        /// Execute a frame: Tier 1 (`Frame.interpret`) on its cached schedule, or
+        /// Tier 0 (`Baseline.execute`) for code the dispatch cache does not hold.
         fn execute_frame(
             self: *Self,
             code: Code,
@@ -3086,25 +3138,49 @@ pub fn Evm(config: EvmConfig) type {
                         }
                     }
                 }
+                // First call of this code: Tier 0 runs it without a schedule.
+                if (comptime cold_tier0_enabled) {
+                    if (!self.dispatch_cache.contains(hash) and !self.tier0SeenBefore(hash)) break :cached null;
+                }
                 const entry = try self.dispatch_cache.acquire(hash, code.bytes, null);
                 if (entry) |hit| self.dispatch_cache.hints[index] = hit.slot;
                 break :cached entry;
             };
+            var promoted: ?*DispatchCache.Entry = null;
+            defer if (promoted) |entry| self.dispatch_cache.release(entry);
             defer if (cached) |entry| self.dispatch_cache.release(entry);
 
             var frame_analysis: ?Analysis = null;
             defer if (frame_analysis) |*owned| owned.deinit();
-            const analysis: *const Analysis = if (cached) |entry| &entry.analysis else uncached: {
+
+            var termination_reason: ?FrameTermination = null;
+            const status: ?Frame.Error = if (cached) |entry|
+                runSchedule(&frame, &entry.analysis.schedule, entry.code)
+            else if (comptime cold_tier0_enabled) tier0: {
+                switch (Baseline.execute(&frame, code.bytes, config.cold_tier0_osr_gas, arena_allocator)) {
+                    .exit => |exit| break :tier0 handler_abi.errorFromExit(Frame.Error, exit),
+                    // A hot loop: build the schedule now and continue in Tier 1 at
+                    // the loop head. Cached when the code has a hash and the cache
+                    // has room, otherwise built for this frame alone.
+                    .promote => |target_pc| {
+                        if (code.hash) |hash| promoted = try self.dispatch_cache.acquire(hash, code.bytes, null);
+                        const schedule = if (promoted) |entry| &entry.analysis.schedule else owned: {
+                            frame_analysis = try Analysis.init(arena_allocator, code.bytes, null);
+                            break :owned &frame_analysis.?.schedule;
+                        };
+                        break :tier0 Baseline.resumeAt(&frame, schedule, target_pc);
+                    },
+                }
+            } else uncached: {
                 frame_analysis = if (comptime tracing_enabled)
                     try Analysis.init(arena_allocator, code.bytes, @as(?@TypeOf(&self.tracer), &self.tracer))
                 else
                     try Analysis.init(arena_allocator, code.bytes, null);
-                break :uncached &frame_analysis.?;
+                break :uncached runSchedule(&frame, &frame_analysis.?.schedule, code.bytes);
             };
-            const code_bytes: []const u8 = if (cached) |entry| entry.code else code.bytes;
+            const code_bytes: []const u8 = code.bytes;
 
-            var termination_reason: ?FrameTermination = null;
-            frame.interpret(&analysis.schedule, &analysis.schedule.jump_table, code_bytes) catch |err| switch (err) {
+            if (status) |err| switch (err) {
                 error.Stop => termination_reason = error.Stop,
                 error.Return => termination_reason = error.Return,
                 error.SelfDestruct => termination_reason = error.SelfDestruct,

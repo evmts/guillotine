@@ -10,6 +10,9 @@ const evm = @import("evm");
 const primitives = @import("voltaire");
 
 const Vm = evm.Evm(.{});
+/// The EVM for tests of the dispatch cache itself: with Tier 0 off, the first call
+/// of a contract analyzes and caches it instead of running in the baseline interpreter.
+const CacheVm = evm.Evm(.{ .enable_cold_tier0 = false });
 const Address = primitives.Address;
 
 // C-01: journal snapshot IDs are u64. A transaction that makes more than 65,535
@@ -559,7 +562,7 @@ test "R1A H-01: the dispatch cache serves repeated calls by code hash" {
     // A second contract with the same code shares the cache entry.
     try db.set_account(second.bytes, account);
 
-    var vm = try Vm.init(
+    var vm = try CacheVm.init(
         allocator,
         &db,
         evm.BlockInfo.init(),
@@ -569,7 +572,7 @@ test "R1A H-01: the dispatch cache serves repeated calls by code hash" {
     );
     defer vm.deinit();
 
-    try std.testing.expect(!Vm.tracing_enabled);
+    try std.testing.expect(!CacheVm.tracing_enabled);
 
     for ([_]Address{ first, first, second, first }) |to| {
         var result = vm.call(.{ .call = .{ .caller = origin, .to = to, .value = 0, .input = &.{}, .gas = 100_000 } });
@@ -597,7 +600,7 @@ test "R1A H-01: the dispatch cache stays bounded and survives reverted deploymen
 
     const origin = Address{ .bytes = @as([20]u8, @splat(0xAD)) };
 
-    var vm = try Vm.init(
+    var vm = try CacheVm.init(
         allocator,
         &db,
         evm.BlockInfo.init(),
@@ -608,7 +611,7 @@ test "R1A H-01: the dispatch cache stays bounded and survives reverted deploymen
     defer vm.deinit();
 
     // More distinct contracts than the cache holds: PUSH2 <n>, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN.
-    const contracts = Vm.DispatchCache.max_entries + 44;
+    const contracts = CacheVm.DispatchCache.max_entries + 44;
     var index: u16 = 0;
     while (index < contracts) : (index += 1) {
         const code = [_]u8{ 0x61, @intCast(index >> 8), @intCast(index & 0xFF), 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
@@ -622,7 +625,7 @@ test "R1A H-01: the dispatch cache stays bounded and survives reverted deploymen
         defer result.deinit(allocator);
         try std.testing.expect(result.success);
         try std.testing.expectEqual(@as(u256, index), std.mem.readInt(u256, result.output[0..32], .big));
-        try std.testing.expect(vm.dispatch_cache.count() <= Vm.DispatchCache.max_entries);
+        try std.testing.expect(vm.dispatch_cache.count() <= CacheVm.DispatchCache.max_entries);
     }
     try std.testing.expectEqual(@as(u64, contracts), vm.dispatch_cache.misses);
 
@@ -1357,7 +1360,7 @@ test "R3A P1-2: a full dispatch cache evicts one entry and keeps code that is ca
     hot_account.code_hash = try db.set_code(&hot_code);
     try db.set_account(hot.bytes, hot_account);
 
-    var vm = try Vm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 100_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
+    var vm = try CacheVm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 100_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
     defer vm.deinit();
 
     {
@@ -1390,7 +1393,7 @@ test "R3A P1-2: a full dispatch cache evicts one entry and keeps code that is ca
         try std.testing.expect(vm.dispatch_cache.contains(hot_account.code_hash));
     }
 
-    const max_entries = Vm.DispatchCache.max_entries;
+    const max_entries = CacheVm.DispatchCache.max_entries;
     // The hot contract was analyzed once and served from the cache ever after.
     try std.testing.expectEqual(@as(u64, cold_contracts), vm.dispatch_cache.hits);
     try std.testing.expectEqual(@as(u64, cold_contracts + 1), vm.dispatch_cache.misses);
@@ -1418,7 +1421,7 @@ test "R3A P1-2: contracts called in a cycle longer than the dispatch cache mostl
         try db.set_account(address.bytes, account);
     }
 
-    var vm = try Vm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 100_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
+    var vm = try CacheVm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 100_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
     defer vm.deinit();
 
     const rounds = 4;
@@ -1433,7 +1436,7 @@ test "R3A P1-2: contracts called in a cycle longer than the dispatch cache mostl
             defer result.deinit(allocator);
             try std.testing.expect(result.success);
             try std.testing.expectEqual(@as(u256, index), std.mem.readInt(u256, result.output[0..32], .big));
-            try std.testing.expect(vm.dispatch_cache.count() <= Vm.DispatchCache.max_entries);
+            try std.testing.expect(vm.dispatch_cache.count() <= CacheVm.DispatchCache.max_entries);
         }
         if (round == 0) misses_after_first_round = vm.dispatch_cache.misses;
     }
@@ -1454,7 +1457,7 @@ test "R3A P1-2: the dispatch cache stays within its byte budget" {
     defer db.deinit();
 
     const origin = Address{ .bytes = @as([20]u8, @splat(0xA5)) };
-    var vm = try Vm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 1_000_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
+    var vm = try CacheVm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 1_000_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
     defer vm.deinit();
 
     // PUSH2 <n>; POP; JUMPDEST x 24571; STOP: the largest deployable code, with
@@ -1479,14 +1482,14 @@ test "R3A P1-2: the dispatch cache stays within its byte budget" {
         var result = vm.call(.{ .call = .{ .caller = origin, .to = address, .value = 0, .input = &.{}, .gas = 1_000_000 } });
         defer result.deinit(allocator);
         try std.testing.expect(result.success);
-        try std.testing.expect(vm.dispatch_cache.bytes <= Vm.DispatchCache.max_bytes);
+        try std.testing.expect(vm.dispatch_cache.bytes <= CacheVm.DispatchCache.max_bytes);
     }
 
     // The budget, not the entry limit, forced evictions.
     try std.testing.expect(vm.dispatch_cache.evictions > 0);
     try std.testing.expect(vm.dispatch_cache.count() < contracts);
-    try std.testing.expect(vm.dispatch_cache.count() < Vm.DispatchCache.max_entries);
-    try std.testing.expect(vm.dispatch_cache.bytes > Vm.DispatchCache.max_bytes / 2);
+    try std.testing.expect(vm.dispatch_cache.count() < CacheVm.DispatchCache.max_entries);
+    try std.testing.expect(vm.dispatch_cache.bytes > CacheVm.DispatchCache.max_bytes / 2);
 }
 
 // R3 P1-3: crediting an account that holds 2^256 - 1 used to overflow: a panic in

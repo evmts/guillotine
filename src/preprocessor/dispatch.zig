@@ -10,6 +10,7 @@ const dispatch_jump_table = @import("dispatch_jump_table.zig");
 const dispatch_opcode_data = @import("dispatch_opcode_data.zig");
 const dispatch_pretty_print = @import("dispatch_pretty_print.zig");
 const handler_abi = @import("handler_abi.zig");
+const verified_ops = @import("../core/verified_ops.zig");
 
 pub fn Preprocessor(FrameType: type) type {
     return struct {
@@ -615,89 +616,13 @@ pub fn Preprocessor(FrameType: type) type {
                             .jump_dest = .init(data.gas_cost, data.min_stack, data.max_stack),
                         });
                     },
-                    .push_add_fusion => |data| {
-                        if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_add", 2);
-                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_add);
-                    },
-                    .push_mul_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_mul);
-                    },
-                    .push_sub_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_sub);
-                    },
-                    .push_div_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_div);
-                    },
-                    .push_and_fusion => |data| {
-                        if (data.value == address_mask) {
-                            try Self.appendSynthetic(&schedule_items, allocator, .AND_MASK160);
-                        } else {
-                            try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_and);
-                        }
-                    },
-                    .push_or_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_or);
-                    },
-                    .push_xor_fusion => |data| {
-                        try Self.handleFusionOperation(&schedule_items, allocator, data.value, .push_xor);
-                    },
-                    .push_shl_fusion => |data| {
-                        try Self.handleShiftFusion(&schedule_items, allocator, data.value, .PUSH_SHL_INLINE);
-                    },
-                    .push_shr_fusion => |data| {
-                        try Self.handleShiftFusion(&schedule_items, allocator, data.value, .PUSH_SHR_INLINE);
-                    },
-                    .push_jump_fusion => |data| {
-                        if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_jump", 2);
-                        try Self.handleStaticJumpFusion(&schedule_items, &unresolved_jumps, allocator, data.value, .JUMP_TO_STATIC_LOCATION, tracer, @intCast(instr_pc));
-                    },
-                    .push_jumpi_fusion => |data| {
-                        if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_jumpi", 3);
-                        try Self.handleStaticJumpFusion(&schedule_items, &unresolved_jumps, allocator, data.value, .JUMPI_TO_STATIC_LOCATION, tracer, @intCast(instr_pc));
-                    },
-                    .push_mload_fusion => |data| {
-                        try Self.handleMemoryFusion(&schedule_items, allocator, data.value, .push_mload);
-                    },
-                    .push_mstore_fusion => |data| {
-                        try Self.handleMemoryFusion(&schedule_items, allocator, data.value, .push_mstore);
-                    },
-                    .push_mstore8_fusion => |data| {
-                        try Self.handleMemoryFusion(&schedule_items, allocator, data.value, .push_mstore8);
-                    },
                     .stop => {
                         try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
                     },
                     .invalid => {
                         try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.INVALID)] });
                     },
-                    .iszero_jumpi => |ij| {
-                        // The target is a constant, so it resolves at build time exactly
-                        // like PUSH+JUMPI.
-                        try Self.handleStaticJumpFusion(&schedule_items, &unresolved_jumps, allocator, ij.target, .ISZERO_JUMPI, tracer, @intCast(instr_pc));
-                    },
-                    .compare_jumpi => |cj| {
-                        // Same build-time target resolution as ISZERO_JUMPI.
-                        if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "compare_jumpi", 3);
-                        const static_opcode: OpcodeSynthetic = switch (cj.compare) {
-                            0x10 => .LT_JUMPI,
-                            0x11 => .GT_JUMPI,
-                            0x14 => .EQ_JUMPI,
-                            else => return error.UnknownCompareFusion,
-                        };
-                        try Self.handleStaticJumpFusion(
-                            &schedule_items,
-                            &unresolved_jumps,
-                            allocator,
-                            cj.target,
-                            static_opcode,
-                            tracer,
-                            @intCast(instr_pc),
-                        );
-                    },
-                    .push_add_dup1 => |pad| {
-                        if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_add_dup1", 3);
-                        try Self.handleFusionOperation(&schedule_items, allocator, pad.value, .push_add_dup1);
-                    },
+                    else => try Self.emitFused(&schedule_items, &unresolved_jumps, allocator, op_data, instr_pc, tracer),
                 }
 
                 // A non-taken JUMPI, or a gas-observing instruction (GAS, CALL*, CREATE*,
@@ -729,6 +654,294 @@ pub fn Preprocessor(FrameType: type) type {
                 }
             }
 
+            return finishSchedule(allocator, &schedule_items, jumpdest_entries.items, unresolved_jumps.items, has_first_block, opcode_handlers, tracer);
+        }
+
+        /// Append the schedule items of one fused instruction. `op_data` is a fusion
+        /// variant of the bytecode's `OpcodeData`; `instr_pc` is the PC of its first
+        /// opcode. Both schedule builders emit fusions through here.
+        fn emitFused(
+            schedule_items: anytype,
+            unresolved_jumps: *ArrayList(UnresolvedJump, null),
+            allocator: std.mem.Allocator,
+            op_data: anytype,
+            instr_pc: usize,
+            tracer: anytype,
+        ) !void {
+            switch (op_data) {
+                .push_add_fusion => |data| {
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_add", 2);
+                    try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_add);
+                },
+                .push_mul_fusion => |data| {
+                    try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_mul);
+                },
+                .push_sub_fusion => |data| {
+                    try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_sub);
+                },
+                .push_div_fusion => |data| {
+                    try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_div);
+                },
+                .push_and_fusion => |data| {
+                    if (data.value == address_mask) {
+                        try Self.appendSynthetic(schedule_items, allocator, .AND_MASK160);
+                    } else {
+                        try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_and);
+                    }
+                },
+                .push_or_fusion => |data| {
+                    try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_or);
+                },
+                .push_xor_fusion => |data| {
+                    try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_xor);
+                },
+                .push_shl_fusion => |data| {
+                    try Self.handleShiftFusion(schedule_items, allocator, data.value, .PUSH_SHL_INLINE);
+                },
+                .push_shr_fusion => |data| {
+                    try Self.handleShiftFusion(schedule_items, allocator, data.value, .PUSH_SHR_INLINE);
+                },
+                .push_jump_fusion => |data| {
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_jump", 2);
+                    try Self.handleStaticJumpFusion(schedule_items, unresolved_jumps, allocator, data.value, .JUMP_TO_STATIC_LOCATION, tracer, @intCast(instr_pc));
+                },
+                .push_jumpi_fusion => |data| {
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_jumpi", 3);
+                    try Self.handleStaticJumpFusion(schedule_items, unresolved_jumps, allocator, data.value, .JUMPI_TO_STATIC_LOCATION, tracer, @intCast(instr_pc));
+                },
+                .push_mload_fusion => |data| {
+                    try Self.handleMemoryFusion(schedule_items, allocator, data.value, .push_mload);
+                },
+                .push_mstore_fusion => |data| {
+                    try Self.handleMemoryFusion(schedule_items, allocator, data.value, .push_mstore);
+                },
+                .push_mstore8_fusion => |data| {
+                    try Self.handleMemoryFusion(schedule_items, allocator, data.value, .push_mstore8);
+                },
+                .iszero_jumpi => |ij| {
+                    // The target is a constant, so it resolves at build time exactly
+                    // like PUSH+JUMPI.
+                    try Self.handleStaticJumpFusion(schedule_items, unresolved_jumps, allocator, ij.target, .ISZERO_JUMPI, tracer, @intCast(instr_pc));
+                },
+                .compare_jumpi => |cj| {
+                    // Same build-time target resolution as ISZERO_JUMPI.
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "compare_jumpi", 3);
+                    const static_opcode: OpcodeSynthetic = switch (cj.compare) {
+                        0x10 => .LT_JUMPI,
+                        0x11 => .GT_JUMPI,
+                        0x14 => .EQ_JUMPI,
+                        else => return error.UnknownCompareFusion,
+                    };
+                    try Self.handleStaticJumpFusion(
+                        schedule_items,
+                        unresolved_jumps,
+                        allocator,
+                        cj.target,
+                        static_opcode,
+                        tracer,
+                        @intCast(instr_pc),
+                    );
+                },
+                .push_add_dup1 => |pad| {
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_add_dup1", 3);
+                    try Self.handleFusionOperation(schedule_items, allocator, pad.value, .push_add_dup1);
+                },
+                else => return error.NotAFusion,
+            }
+        }
+
+        /// Upper bound on the schedule items the code can need beyond its handlers'
+        /// usual one or two: first-block metadata, the implicit STOP, the invalid
+        /// jump item and the two closing STOPs.
+        const schedule_trailer_items = 8;
+
+        /// Build the schedule of raw `code` in one forward pass.
+        ///
+        /// Produces the schedule and jump table `init` produces for
+        /// `BytecodeType.init(code)`, item for item, without that validation pass or
+        /// its per-byte bitmap:
+        ///
+        /// - Fusions are recognized from the code itself (`BytecodeType.fusionAt`).
+        /// - A basic block's gas and stack bounds accumulate while its instructions
+        ///   are emitted. When the block ends, the totals are written into the
+        ///   metadata item that heads it (`BlockBuilder.close`); no block is scanned
+        ///   a second time. Only the first block is scanned ahead, because whether
+        ///   the schedule starts with its metadata must be known before item 0.
+        ///
+        /// `BytecodeType` is the `Bytecode` specialization of the EVM (fork, fusion
+        /// setting, PC type). Builds with a tracer use `init`, which reports each
+        /// analysis step to it.
+        pub fn initFromCode(
+            comptime BytecodeType: type,
+            allocator: std.mem.Allocator,
+            code: []const u8,
+            opcode_handlers: *const [256]OpcodeHandler,
+        ) !DispatchSchedule {
+            const Iterator = BytecodeType.Iterator;
+            if (!verified_ops.codeFitsPc(code.len, std.math.maxInt(BytecodeType.PcType))) return error.CodeTooLarge;
+
+            const ScheduleList = ArrayList(Self.Item, null);
+            var schedule_items = ScheduleList.empty;
+            errdefer schedule_items.deinit(allocator);
+            // Solidity output needs a little over one item per code byte. Denser
+            // code grows the list; nothing depends on this estimate.
+            try schedule_items.ensureTotalCapacityPrecise(allocator, code.len + code.len / 2 + schedule_trailer_items);
+
+            // Every JUMPDEST is a 0x5B byte, so the byte count bounds their number.
+            var jumpdest_entries = ArrayList(JumpDestEntry, null).empty;
+            defer jumpdest_entries.deinit(allocator);
+            try jumpdest_entries.ensureTotalCapacityPrecise(allocator, std.mem.count(u8, code, &.{0x5B}));
+
+            var unresolved_jumps = ArrayList(UnresolvedJump, null).empty;
+            defer unresolved_jumps.deinit(allocator);
+
+            const first = Iterator.blockInfoIn(code, 0, 0);
+            const has_first_block = first.gas > 0 or first.min_stack > 0 or first.max_stack > 0;
+            if (has_first_block) {
+                schedule_items.appendAssumeCapacity(.{ .first_block_gas = .{ .gas = first.gas, .min_stack = first.min_stack, .max_stack = first.max_stack } });
+            }
+
+            // The first block is open from PC 0 and its metadata is already final.
+            var block = BlockBuilder(Iterator){ .open = true, .header = null };
+            const frame_handlers = @import("../frame/frame_handlers.zig");
+
+            // Every iteration consumes at least one byte of code.
+            var pc: usize = 0;
+            while (pc < code.len) {
+                const instr_pc = pc;
+                const opcode = code[pc];
+                var block_end: BlockEnd = .none;
+
+                if (BytecodeType.fusionAt(code, pc)) |fused| {
+                    try Self.emitFused(&schedule_items, &unresolved_jumps, allocator, fused, instr_pc, null);
+                    pc += switch (fused) {
+                        .iszero_jumpi => |data| data.original_length,
+                        .compare_jumpi => |data| data.original_length,
+                        .push_add_dup1 => |data| data.original_length,
+                        // PUSH + op. PUSH0 has no immediate: `opcode - 0x5F` is then 0.
+                        else => @as(usize, opcode - 0x5F) + 2,
+                    };
+                    block_end = blockEndOf(Iterator, fused);
+                    // A fusion holds neither a JUMPDEST nor an undefined opcode, and
+                    // only its last instruction can end the block.
+                    var part = instr_pc;
+                    while (part < pc) : (part += Iterator.instructionLen(code[part])) {
+                        block.step(schedule_items.items, code[part]);
+                    }
+                } else {
+                    switch (opcode) {
+                        0x60...0x7F => { // PUSH1-PUSH32
+                            const push_size = opcode - 0x5F;
+                            try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                            try appendLimbs(&schedule_items, allocator, BytecodeType.pushValueIn(code, pc, push_size), pushLimbCount(push_size));
+                            pc = @min(pc + 1 + push_size, code.len);
+                        },
+                        0x5B => { // JUMPDEST
+                            // The pass walks forward, so JUMPDESTs arrive in increasing PC order.
+                            jumpdest_entries.appendAssumeCapacity(.{ .pc = @intCast(pc), .schedule_index = schedule_items.items.len });
+                            try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                            try schedule_items.append(allocator, .{ .jump_dest = zero_block });
+                            pc += 1;
+                        },
+                        0x58 => { // PC
+                            try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                            try schedule_items.append(allocator, .{ .pc = .{ .value = @intCast(pc) } });
+                            pc += 1;
+                        },
+                        else => {
+                            try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                            pc += 1;
+                            if (Iterator.endsBlockWithFallthrough(opcode)) block_end = .fallthrough;
+                        },
+                    }
+                    if (opcode == 0x5B) {
+                        block.enterJumpdest(schedule_items.items, schedule_items.items.len - 1);
+                    } else {
+                        block.step(schedule_items.items, opcode);
+                    }
+                }
+
+                // The instruction ends its block by falling through: the next block
+                // has no JUMPDEST to charge it, unless one follows directly or the
+                // code ends. Its metadata item is appended empty and filled in when
+                // that block ends.
+                if (block_end == .none) continue;
+                const headless = pc < code.len and code[pc] != @backingInt(Opcode.JUMPDEST);
+                switch (block_end) {
+                    .none => {},
+                    .folded => try schedule_items.append(allocator, .{ .jump_dest = zero_block }),
+                    .fallthrough => if (headless) {
+                        try schedule_items.append(allocator, .{ .opcode_handler = frame_handlers.getSyntheticHandler(FrameType, .BLOCK_BEGIN) });
+                        try schedule_items.append(allocator, .{ .jump_dest = zero_block });
+                    },
+                }
+                if (headless) block.begin(schedule_items.items.len - 1);
+            }
+            // Code that ends inside a block ends the block.
+            block.close(schedule_items.items);
+
+            return finishSchedule(allocator, &schedule_items, jumpdest_entries.items, unresolved_jumps.items, has_first_block, opcode_handlers, null);
+        }
+
+        /// Running totals of the basic block the single pass is inside, and the
+        /// schedule index of the metadata item that will receive them.
+        fn BlockBuilder(comptime Iterator: type) type {
+            return struct {
+                /// False in code no block covers: after a block-ending instruction,
+                /// up to the next JUMPDEST or fall-through block.
+                open: bool,
+                /// The open block's `jump_dest` item. Null for the first block, whose
+                /// metadata is written before the pass starts.
+                header: ?usize,
+                acc: verified_ops.BlockAccumulator = .{},
+
+                /// Start a block whose metadata is the item at `header`.
+                fn begin(self: *@This(), header: usize) void {
+                    self.* = .{ .open = true, .header = header };
+                }
+
+                /// Write the open block's totals into its metadata item.
+                fn close(self: *@This(), items: []Item) void {
+                    if (!self.open) return;
+                    self.open = false;
+                    const header = self.header orelse return;
+                    const info = Iterator.blockInfoOf(self.acc);
+                    items[header] = .{ .jump_dest = .init(info.gas, info.min_stack, info.max_stack) };
+                }
+
+                /// A JUMPDEST ends the block before it and heads its own, which
+                /// includes the JUMPDEST's own gas. `header` is its metadata item.
+                fn enterJumpdest(self: *@This(), items: []Item, header: usize) void {
+                    self.close(items);
+                    self.begin(header);
+                    self.acc.gas = 1;
+                }
+
+                /// Account one instruction that is not a JUMPDEST, exactly as
+                /// `Iterator.blockInfoIn` walks a block: an opcode that halts as
+                /// invalid ends the block without joining it, and a block-ending
+                /// instruction is the last one its block charges.
+                fn step(self: *@This(), items: []Item, opcode: u8) void {
+                    if (!self.open) return;
+                    if (Iterator.halts_as_invalid[opcode]) return self.close(items);
+                    Iterator.accumulate(&self.acc, opcode);
+                    if (Iterator.endsBlockWithFallthrough(opcode) or Iterator.endsBlockWithoutFallthrough(opcode)) self.close(items);
+                }
+            };
+        }
+
+        /// Close a schedule: the implicit STOP, the invalid-jump item, the two final
+        /// STOPs, the jump table and static jump resolution. Takes ownership of
+        /// `schedule_items`.
+        fn finishSchedule(
+            allocator: std.mem.Allocator,
+            schedule_items: anytype,
+            jumpdest_entries: []const JumpDestEntry,
+            unresolved_jumps: []const UnresolvedJump,
+            has_first_block: bool,
+            opcode_handlers: *const [256]OpcodeHandler,
+            tracer: anytype,
+        ) !DispatchSchedule {
             // Code that runs off its end executes an implicit STOP.
             try schedule_items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
 
@@ -751,11 +964,11 @@ pub fn Preprocessor(FrameType: type) type {
 
             // The one record of the code's JUMPDESTs: dynamic jumps look targets up in
             // it at run time, and static jumps are resolved from it here.
-            var jump_table = try JumpTable.create(allocator, jumpdest_entries.items.len, final_schedule.ptr);
+            var jump_table = try JumpTable.create(allocator, jumpdest_entries.len, final_schedule.ptr);
             errdefer jump_table.deinit(allocator);
-            for (jumpdest_entries.items) |entry| try jump_table.insert(entry.pc, entry.schedule_index);
+            for (jumpdest_entries) |entry| try jump_table.insert(entry.pc, entry.schedule_index);
 
-            resolveStaticJumps(final_schedule, unresolved_jumps.items, jump_table, invalid_jump_index, tracer);
+            resolveStaticJumps(final_schedule, unresolved_jumps, jump_table, invalid_jump_index, tracer);
 
             if (tracer) |t| {
                 t.onScheduleBuildComplete(final_schedule.len, 0); // No longer tracking u256 count
@@ -1047,4 +1260,141 @@ pub const Dispatch = Preprocessor;
 pub fn ScheduleElement(comptime FrameType: type) type {
     const DispatchType = Preprocessor(FrameType);
     return DispatchType.Item;
+}
+
+// ====== TESTS ======
+
+const testing = std.testing;
+const SinglePassHardfork = @import("../eips_and_hardforks/eips.zig").Hardfork;
+/// The default fork, and one that leaves PUSH0, CLZ, CREATE2 and the shifts undefined
+/// and has no init code limit (a wider PC type).
+const single_pass_evms = .{
+    @import("../evm.zig").Evm(.{}),
+    @import("../evm.zig").Evm(.{ .eips = .{ .hardfork = SinglePassHardfork.BYZANTIUM } }),
+};
+
+/// Build `code` with the validating two-pass builder and with the single-pass
+/// builder and require the same schedule, item for item, and the same jump table.
+fn expectSameSchedule(comptime FrameType: type, comptime fusions_enabled: bool, code: []const u8) !void {
+    const allocator = testing.allocator;
+    const DispatchType = FrameType.Dispatch;
+    const handlers = &FrameType.opcode_handlers;
+    const BytecodeType = bytecode_mod.Bytecode(.{
+        .max_bytecode_size = FrameType.config.max_bytecode_size,
+        .max_initcode_size = FrameType.config.max_initcode_size,
+        .fusions_enabled = fusions_enabled,
+        .hardfork = FrameType.config.hardfork,
+    });
+
+    var bytecode = try BytecodeType.init(allocator, code);
+    defer bytecode.deinit();
+    var expected = try DispatchType.DispatchSchedule.init(allocator, &bytecode, handlers, null);
+    defer expected.deinit();
+    var actual = try DispatchType.initFromCode(BytecodeType, allocator, code, handlers);
+    defer actual.deinit();
+
+    try testing.expectEqual(expected.has_first_block, actual.has_first_block);
+    try testing.expectEqual(expected.items.len, actual.items.len);
+    try testing.expect(actual.validate());
+    comptime if (!DispatchType.item_tagged) @compileError("this test compares item tags and needs a tagged build");
+    for (expected.items, actual.items) |want, got| {
+        try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+        switch (want) {
+            .opcode_handler => |handler| try testing.expectEqual(handler, got.opcode_handler),
+            .jump_dest => |meta| try testing.expectEqual(@as(u64, @bitCast(meta)), @as(u64, @bitCast(got.jump_dest))),
+            .push_inline => |meta| try testing.expectEqual(meta.value, got.push_inline.value),
+            .pc => |meta| try testing.expectEqual(meta.value, got.pc.value),
+            .first_block_gas => |meta| try testing.expectEqual(@as(u64, @bitCast(meta)), @as(u64, @bitCast(got.first_block_gas))),
+            // A static jump points into its own schedule: compare the item index.
+            .jump_static => |meta| try testing.expectEqual(
+                @intFromPtr(meta.dispatch) - @intFromPtr(expected.items.ptr),
+                @intFromPtr(got.jump_static.dispatch) - @intFromPtr(actual.items.ptr),
+            ),
+        }
+    }
+
+    try testing.expectEqual(expected.jump_table.count(), actual.jump_table.count());
+    var pc: usize = 0;
+    while (pc <= code.len) : (pc += 1) {
+        try testing.expectEqual(expected.jump_table.findOffset(@intCast(pc)), actual.jump_table.findOffset(@intCast(pc)));
+    }
+}
+
+fn expectSameScheduleEverywhere(code: []const u8) !void {
+    inline for (single_pass_evms) |EvmType| {
+        inline for (.{ true, false }) |fusions_enabled| {
+            try expectSameSchedule(EvmType.Frame, fusions_enabled, code);
+        }
+    }
+}
+
+test "initFromCode: same schedule as the two-pass builder on block and fusion edge cases" {
+    const cases = [_][]const u8{
+        &.{},
+        &.{0x00},
+        &.{0x5B},
+        &.{0xFE},
+        &.{0x0C},
+        &.{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 },
+        // Truncated PUSH at the end of the code, alone and after a JUMPDEST.
+        &.{0x60},
+        &.{ 0x5B, 0x7F, 0x01, 0x02 },
+        &.{ 0x61, 0x5B },
+        // PUSH data that looks like JUMPDEST and like a fusion.
+        &.{ 0x62, 0x5B, 0x60, 0x01, 0x5B, 0x00 },
+        // Static jumps: valid, invalid, out of PcType range, backward.
+        &.{ 0x60, 0x03, 0x56, 0x5B, 0x00 },
+        &.{ 0x60, 0x02, 0x56, 0x5B, 0x00 },
+        &.{ 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x56 },
+        &.{ 0x5B, 0x60, 0x01, 0x60, 0x00, 0x57, 0x00 },
+        // Conditional jumps: dynamic, PUSH + JUMPI, ISZERO/EQ/LT/GT + PUSH + JUMPI,
+        // followed by a JUMPDEST, by headless code, by an invalid opcode, by nothing.
+        &.{ 0x57, 0x01, 0x00 },
+        &.{ 0x57, 0x5B, 0x00 },
+        &.{0x57},
+        &.{ 0x60, 0x06, 0x57, 0x60, 0x01, 0x00, 0x5B, 0x00 },
+        &.{ 0x60, 0x04, 0x57, 0x0C, 0x5B, 0x00 },
+        &.{ 0x60, 0x03, 0x57 },
+        &.{ 0x15, 0x60, 0x06, 0x57, 0x01, 0x00, 0x5B, 0x00 },
+        &.{ 0x14, 0x60, 0x05, 0x57, 0x5B, 0x5B, 0x00 },
+        &.{ 0x10, 0x5F, 0x57, 0x11, 0x61, 0x00, 0x00, 0x57 },
+        // Gas-observing instructions end their block, also in unreachable code and
+        // on forks where they are undefined (CREATE2, STATICCALL, DELEGATECALL).
+        &.{ 0x5A, 0x5A, 0x5A },
+        &.{ 0x00, 0x5A, 0x01, 0x55, 0x5B, 0x55 },
+        &.{ 0xF5, 0x01, 0xFA, 0x02, 0xF4, 0x03, 0xF1, 0xF0, 0xF2 },
+        // PUSH + op fusions, wide operands, PUSH0, shifts, the address mask, memory.
+        &.{ 0x60, 0x01, 0x01, 0x60, 0x02, 0x02, 0x60, 0x03, 0x03, 0x60, 0x04, 0x04 },
+        &.{ 0x60, 0x01, 0x01, 0x80, 0x5F, 0x01, 0x80, 0x5F, 0x1B, 0x60, 0x08, 0x1C, 0x61, 0x01, 0x00, 0x1B },
+        &.{ 0x73, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x16 },
+        &.{ 0x69, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x17, 0x71, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 0x18 },
+        &.{ 0x60, 0x40, 0x51, 0x60, 0x40, 0x52, 0x60, 0x40, 0x53, 0x68, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x51 },
+        // PC, terminators mid-code, DUP and SWAP depth, a PUSH + ADD at the very end.
+        &.{ 0x58, 0x58, 0x56, 0x58, 0x5B, 0x58 },
+        &.{ 0x8F, 0x9F, 0x80, 0x90, 0xF3, 0x01, 0xFD, 0x01, 0xFF, 0x01, 0x5B, 0x01 },
+        &.{ 0x60, 0x01, 0x01 },
+        &.{ 0x60, 0x01 },
+    };
+    for (cases) |code| try expectSameScheduleEverywhere(code);
+}
+
+test "initFromCode: same schedule as the two-pass builder on generated code" {
+    // Bytes drawn so that blocks, jumps, PUSHes and fusions are all frequent.
+    const common = [_]u8{
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x10, 0x11, 0x14, 0x15, 0x16, 0x17, 0x18, 0x1B, 0x1C,
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x5A, 0x5B, 0x5B, 0x5B, 0x5F,
+        0x60, 0x60, 0x60, 0x61, 0x62, 0x67, 0x68, 0x6F, 0x73, 0x7F, 0x80, 0x81, 0x90, 0x91,
+        0xF1, 0xF3, 0xF5, 0xFA, 0xFD, 0xFE, 0xFF, 0x0C,
+    };
+    var prng = std.Random.DefaultPrng.init(0x51D6_1E9A);
+    const random = prng.random();
+    var code: [512]u8 = undefined;
+    var round: usize = 0;
+    while (round < 300) : (round += 1) {
+        const len = random.uintLessThan(usize, code.len + 1);
+        for (code[0..len]) |*byte| {
+            byte.* = if (random.uintLessThan(u8, 8) == 0) random.int(u8) else common[random.uintLessThan(usize, common.len)];
+        }
+        try expectSameScheduleEverywhere(code[0..len]);
+    }
 }
