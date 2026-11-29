@@ -30,12 +30,12 @@ Base, OP Stack and Arbitrum Layer 2 execution rules running on fork-configured G
 Limits of the Arbitrum host:
 
 - **Nested state-changing precompile calls fail.** `RuntimePrecompileOverride.execute` receives `(context, allocator, input, gas_limit)` and `Evm` pushes no `call_stack` entry for a precompile call, so a precompile called by a contract cannot learn its caller, the call value, or whether the call is static. `sendTxToL1`, `withdrawEth`, `register`, `redeem`, `keepalive` and `cancel` therefore work only when the transaction calls the precompile directly; from a contract they fail and change nothing. View methods work at every depth. Lifting this needs `Evm` to pass the frame to runtime overrides.
-- **The L1 poster fee is not byte-exact.** `gas_model.estimateBrotli0Size` is an LZ77 estimate; Nitro prices the Brotli level 0 length of the transaction.
+- **L1 poster fees are estimates.** Guillotine applies an LZ77 size heuristic to the supplied transaction envelope. Pinned [Nitro pricing](https://github.com/OffchainLabs/nitro/blob/ccc5c828d9ea22f161efc784bac4d4a6559b7e59/arbos/l1pricing/l1pricing.go#L517-L552) compresses the serialized transaction with Brotli at the supplied level. The estimation path in Nitro also pads units when the message lacks a transaction. Guillotine omits that padding and adds a configurable per-unit reward (zero by default). The estimation error has not been measured.
 - **Precompile gas costs are this module's own constants,** not Nitro's storage-access burn.
 - **Not modeled:** batch-posting reports and L1 pricer updates, the infra fee account, retryable reaping on timeout, Stylus, and internal transactions other than `startBlock`.
 
 ## Invariants
 
-- Every fee and state-transition formula matches `op-revm` (OP Stack) and `base/base` (Base). Arbitrum follows Nitro except where "Limits of the Arbitrum host" says otherwise.
+- Every fee and state-transition formula matches `op-revm` (OP Stack) and `base/base` (Base). For the configured chain IDs and ArbOS versions, the `arbChainID()` and `arbOSVersion()` methods follow the [pinned Nitro implementation](https://github.com/OffchainLabs/nitro/blob/ccc5c828d9ea22f161efc784bac4d4a6559b7e59/precompiles/ArbSys.go#L61-L69). Broader compatibility with Nitro fixtures remains unverified.
 - Unmodeled future Base upgrades (`Azul`, `Beryl`, `Cobalt`, `Denim`) return `error.UnmodeledBaseUpgrade` instead of silently falling back to Jovian.
 - `evm_host.zig` stays its own test artifact (never imported from `mod.zig` or `test_root.zig`). Run `zig build test-layer2` from repository root.

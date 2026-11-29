@@ -1,8 +1,8 @@
 //! Arbitrum Nitro 2D gas accounting (L1 poster data gas + L2 execution gas).
 //!
 //! Arbitrum prices every user transaction across two dimensions:
-//! 1. L1 Data / Poster Cost: proportional to the Brotli-0 compressed byte length of the
-//!    transaction envelope times `l1_base_fee_estimate`.
+//! 1. L1 Data / Poster Cost: estimated units from the supplied transaction envelope, priced at
+//!    `l1_base_fee_estimate + l1_reward_rate` per unit.
 //!    Expressed in L2 gas units as `poster_gas = l1_data_fee_wei / l2_base_fee`.
 //! 2. L2 Execution Cost: standard EVM gas (intrinsic + execution - EIP-3529 refund) priced at
 //!    `effective_gas_price >= max(l2_base_fee, min_l2_base_fee)`.
@@ -47,15 +47,13 @@ pub const GasSettlement = struct {
     caller_refund: u256,
 };
 
-/// Deterministic fast LZ77/Brotli-0-style compressed size estimator for Arbitrum L1 poster pricing.
+/// Estimate the size of a transaction envelope for Arbitrum L1 poster pricing.
 ///
-/// Captures zero-byte runs and repeated byte sequences with a 4 KiB sliding window (matching the
-/// compression profile of Nitro's level-0 Brotli fast compressor without requiring an external C
-/// Brotli dependency). Output is always strictly positive for non-empty input and bounded by
-/// `data.len + 16`.
+/// This LZ77 heuristic uses a 4 KiB window. Its error relative to Nitro's Brotli
+/// compressor is unmeasured. Non-empty input yields between 1 and `data.len + 16`.
 pub fn estimateBrotli0Size(data: []const u8) u64 {
     if (data.len == 0) return 0;
-    var compressed: u64 = 2; // Brotli stream header/trailer framing
+    var compressed: u64 = 2; // Fixed framing allowance used by this heuristic
     var pos: usize = 0;
     while (pos < data.len) {
         const match_len = findWindowMatch(data, pos);
@@ -91,7 +89,7 @@ fn findWindowMatch(data: []const u8, pos: usize) usize {
 }
 
 /// Arbitrum L1 poster data units for a transaction envelope: `compressed_bytes * 16`
-/// (Nitro `PosterDataCost`). Empty envelopes (L1-originated transactions) incur none.
+/// (compare Nitro's `getPosterUnitsWithoutCache`). An empty envelope incurs none.
 pub fn estimatePosterDataUnits(envelope: []const u8) u64 {
     if (envelope.len == 0) return 0;
     return estimateBrotli0Size(envelope) *| L1_GAS_PER_POSTER_BYTE;
