@@ -24,6 +24,13 @@ const EvmConfig = evm.EvmConfig{
     .tracer_config = .disabled,
 };
 const EvmType = evm.Evm(EvmConfig);
+const Executor = evm.block.ParallelExecutor;
+const SpeculativeDb = evm.block.SpeculativeDb;
+const WorkerEvm = evm.Evm(blk: {
+    var config = EvmConfig;
+    config.DatabaseType = SpeculativeDb;
+    break :blk config;
+});
 const Address = voltaire.Address.Address;
 const Account = evm.Account;
 const Authorization = voltaire.Authorization.Authorization;
@@ -201,6 +208,7 @@ const Bundle = struct {
 const CliOpts = struct {
     bundle_path: []const u8 = ".cache/mainnet-blocks/26498000-26498099.json",
     iterations: usize = 3,
+    threads: usize = 1,
     warmup: usize = 1,
     blob_update_fraction: u64 = 11684671,
     json_out: ?[]const u8 = null,
@@ -291,6 +299,11 @@ fn parseCli(args: []const []const u8) !CliOpts {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.bundle_path = args[i];
+        } else if (std.mem.eql(u8, a, "--threads")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            const threads = try std.fmt.parseInt(usize, args[i], 10);
+            opts.threads = if (threads == 0) try std.Thread.getCpuCount() else threads;
         } else if (std.mem.eql(u8, a, "--iterations")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -315,6 +328,7 @@ fn parseCli(args: []const []const u8) !CliOpts {
             return error.UnknownArgument;
         }
     }
+    if (opts.iterations == 0) return error.NoIterations;
     return opts;
 }
 
@@ -491,6 +505,7 @@ fn populateFromTruePrestate(db: *evm.Database, bundle: *const Bundle, pre: *cons
 
 const ReplayStats = struct {
     elapsed_ns: u64,
+    reexecutions: u64,
     tx_count: usize,
     status_matches: usize,
     gas_matches: usize,
@@ -518,13 +533,14 @@ fn runSystemCall(vm: *EvmType, target: Address, input: []const u8) !void {
 
 fn executeOneTx(
     allocator: std.mem.Allocator,
-    db: *evm.Database,
-    vm: *EvmType,
+    db: anytype,
+    vm: anytype,
     eips: evm.Eips,
     chain_id: u64,
     blk: *const Block,
     tx: *const Tx,
-) !struct { success: bool, gas_used: u64 } {
+    recovered: []const ?Address,
+) !Executor.Receipt {
     vm.resetForTx();
 
     const is_create = tx.to == null;
@@ -581,19 +597,23 @@ fn executeOneTx(
         }
 
         if (tx.authorizations.len > 0) {
-            var unmetered: i64 = std.math.maxInt(i64);
-            var proc = evm.AuthorizationProcessor{
-                .db = db,
-                .chain_id = chain_id,
-                .gas_remaining = &unmetered,
-                .eips = eips,
-            };
-            var applied = try proc.processAuthorizationListWithResults(allocator, tx.authorizations);
-            defer applied.deinit(allocator);
-            for (applied.results) |res| {
-                if (res.authority) |authority| try vm.access_list.pre_warm_addresses(&[_]Address{authority});
+            if (comptime @TypeOf(db) == *SpeculativeDb) {
+                auth_refund = try Executor.applyAuthorizations(vm, db, eips, chain_id, tx.authorizations, recovered);
+            } else {
+                var unmetered: i64 = std.math.maxInt(i64);
+                var proc = evm.AuthorizationProcessor{
+                    .db = db,
+                    .chain_id = chain_id,
+                    .gas_remaining = &unmetered,
+                    .eips = eips,
+                };
+                var applied = try proc.processAuthorizationListWithResults(allocator, tx.authorizations);
+                defer applied.deinit(allocator);
+                for (applied.results) |res| {
+                    if (res.authority) |authority| try vm.access_list.pre_warm_addresses(&[_]Address{authority});
+                }
+                if (applied.refund > 0) auth_refund = @intCast(applied.refund);
             }
-            if (applied.refund > 0) auth_refund = @intCast(applied.refund);
         }
         if (tx.to) |to| try vm.warmDelegatedTarget(to);
 
@@ -633,9 +653,13 @@ fn executeOneTx(
 
     const tip: u256 = effective_price -| @as(u256, blk.base_fee);
     if (tip > 0 and gas_used > 0) {
-        var cb = (try db.get_account(blk.coinbase.bytes)) orelse Account.zero();
-        cb.balance += @as(u256, gas_used) * tip;
-        try db.set_account(blk.coinbase.bytes, cb);
+        if (comptime @TypeOf(db) == *SpeculativeDb) {
+            try db.deferReward(@as(u256, gas_used) * tip);
+        } else {
+            var cb = (try db.get_account(blk.coinbase.bytes)) orelse Account.zero();
+            cb.balance += @as(u256, gas_used) * tip;
+            try db.set_account(blk.coinbase.bytes, cb);
+        }
     }
 
     if (success and vm.self_destruct.count() > 0) {
@@ -645,7 +669,7 @@ fn executeOneTx(
         }
     }
 
-    try vm.touchForPruning(blk.coinbase);
+    if (@TypeOf(db) != *SpeculativeDb or tip == 0 or gas_used == 0) try vm.touchForPruning(blk.coinbase);
     try vm.pruneTouchedEmptyAccounts();
     return .{ .success = success, .gas_used = gas_used };
 }
@@ -766,7 +790,7 @@ fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle, vm:
                     }
                 }
             }
-            _ = try executeOneTx(allocator, &db, vm, eips, bundle.chain_id, &blk, &tx);
+            _ = try executeOneTx(allocator, &db, vm, eips, bundle.chain_id, &blk, &tx, &.{});
         }
 
         try runSystemCall(vm, WITHDRAWAL_REQUEST_ADDRESS, &.{});
@@ -787,12 +811,98 @@ fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle, vm:
     };
 }
 
+const ParallelContext = struct {
+    workers: []?*WorkerEvm,
+    block: *const Block,
+    info: evm.BlockInfo,
+    context: evm.TransactionContext,
+    authorities: []const ?Address,
+    offsets: []const usize,
+
+    pub const Worker = struct {
+        vm: *WorkerEvm,
+        pub fn deinit(_: *Worker) void {}
+    };
+
+    pub fn initWorker(self: *@This(), allocator: std.mem.Allocator, db: *SpeculativeDb, idx: usize) !Worker {
+        if (self.workers[idx] == null) {
+            const vm = try allocator.create(WorkerEvm);
+            errdefer allocator.destroy(vm);
+            vm.* = try WorkerEvm.init(allocator, db, self.info, self.context, 0, voltaire.ZERO_ADDRESS);
+            self.workers[idx] = vm;
+        }
+        const vm = self.workers[idx].?;
+        vm.database = db;
+        vm.block_info = self.info;
+        vm.context = self.context;
+        return .{ .vm = vm };
+    }
+
+    pub fn execute(self: *@This(), worker: *Worker, db: *SpeculativeDb, idx: u32) !Executor.Receipt {
+        worker.vm.database = db;
+        const tx = &self.block.txs[idx];
+        const offset = self.offsets[idx];
+        return executeOneTx(worker.vm.allocator, db, worker.vm, EvmConfig.eips, self.info.chain_id, self.block, tx, self.authorities[offset..][0..tx.authorizations.len]);
+    }
+};
+
+fn executeParallel(io: std.Io, allocator: std.mem.Allocator, workers: []?*WorkerEvm, db: *evm.Database, vm: *EvmType, blk: *const Block, results: []Executor.Receipt) !u64 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const offsets = try scratch.alloc(usize, blk.txs.len);
+    var tuples: std.ArrayList(Authorization) = .empty;
+    for (blk.txs, offsets) |tx, *offset| {
+        offset.* = tuples.items.len;
+        try tuples.appendSlice(scratch, tx.authorizations);
+    }
+    const authorities = try scratch.alloc(?Address, tuples.items.len);
+    try Executor.recover(allocator, workers.len, vm.block_info.chain_id, tuples.items, authorities);
+    var ctx = ParallelContext{ .workers = workers, .block = blk, .info = vm.block_info, .context = vm.context, .authorities = authorities, .offsets = offsets };
+    const stats = try Executor.run(allocator, io, workers.len, db, blk.coinbase.bytes, results, &ctx);
+    return stats.reexecutions;
+}
+
+fn verifyState(expected: *const evm.Database, actual: *const evm.Database) !void {
+    if (actual.accounts.count() != expected.accounts.count() or
+        actual.storage.count() != expected.storage.count() or
+        actual.code_storage.count() != expected.code_storage.count() or
+        actual.delegation_targets.count() != expected.delegation_targets.count() or
+        actual.transient_storage.count() != expected.transient_storage.count()) return error.PostStateMismatch;
+    var delegations = expected.delegation_targets.iterator();
+    while (delegations.next()) |entry| {
+        const target = actual.delegation_targets.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
+        if (!std.mem.eql(u8, &target, entry.value_ptr)) return error.PostStateMismatch;
+    }
+    var transient = expected.transient_storage.iterator();
+    while (transient.next()) |entry| {
+        const value = actual.transient_storage.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
+        if (value != entry.value_ptr.*) return error.PostStateMismatch;
+    }
+    var accounts = expected.accounts.iterator();
+    while (accounts.next()) |entry| {
+        const account = actual.accounts.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
+        if (!std.meta.eql(account, entry.value_ptr.*)) return error.PostStateMismatch;
+    }
+    var slots = expected.storage.iterator();
+    while (slots.next()) |entry| {
+        const value = actual.storage.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
+        if (value != entry.value_ptr.*) return error.PostStateMismatch;
+    }
+    var codes = expected.code_storage.iterator();
+    while (codes.next()) |entry| {
+        const code = actual.code_storage.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
+        if (!std.mem.eql(u8, code, entry.value_ptr.*)) return error.PostStateMismatch;
+    }
+}
+
 fn replayAllBlocks(
     io: std.Io,
     allocator: std.mem.Allocator,
     db: *evm.Database,
     vm: *EvmType,
     bundle: *const Bundle,
+    workers: []?*WorkerEvm,
     log_mismatches: usize,
 ) !ReplayStats {
     const eips = evm.Eips{ .hardfork = .OSAKA };
@@ -805,6 +915,7 @@ fn replayAllBlocks(
     var actual_gas_total: u64 = 0;
     var expected_gas_total: u64 = 0;
     var logged: usize = 0;
+    var retries: u64 = 0;
 
     var err_buf: [4096]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(io, &err_buf);
@@ -843,8 +954,11 @@ fn replayAllBlocks(
         if (blk.beacon_root) |root| try runSystemCall(vm, BEACON_ROOTS_ADDRESS, &root);
         try runSystemCall(vm, HISTORY_STORAGE_ADDRESS, &blk.parent_hash);
 
+        const receipts = if (workers.len > 1) try allocator.alloc(Executor.Receipt, blk.txs.len) else null;
+        defer if (receipts) |rs| allocator.free(rs);
+        if (receipts) |rs| retries += try executeParallel(io, allocator, workers, db, vm, &blk, rs);
         for (blk.txs, 0..) |tx, ti| {
-            const r = try executeOneTx(allocator, db, vm, eips, bundle.chain_id, &blk, &tx);
+            const r = if (receipts) |rs| rs[ti] else try executeOneTx(allocator, db, vm, eips, bundle.chain_id, &blk, &tx, &.{});
 
             tx_count += 1;
             actual_gas_total += r.gas_used;
@@ -879,6 +993,7 @@ fn replayAllBlocks(
     const elapsed_ns = nowNs(io) -| t0;
     return .{
         .elapsed_ns = elapsed_ns,
+        .reexecutions = retries,
         .tx_count = tx_count,
         .status_matches = status_matches,
         .gas_matches = gas_matches,
@@ -969,6 +1084,27 @@ fn runBenchOnLargeStack(io: std.Io, opts: CliOpts, bundle: *const Bundle) !void 
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
     const out = &stdout.interface;
 
+    var max_txs: usize = 0;
+    for (bundle.blocks) |blk| max_txs = @max(max_txs, blk.txs.len);
+    const count = if (opts.threads > 1) @min(opts.threads, @max(2, max_txs)) else 0;
+    const workers = try allocator.alloc(?*WorkerEvm, count);
+    defer allocator.free(workers);
+    @memset(workers, null);
+    defer for (workers) |slot| {
+        if (slot) |worker| {
+            worker.deinit();
+            allocator.destroy(worker);
+        }
+    };
+    var oracle = evm.Database.init(allocator);
+    defer oracle.deinit();
+    if (workers.len > 1) {
+        try populateFromTruePrestate(&oracle, bundle, &true_pre);
+        disc_vm.database = &oracle;
+        const reference = try replayAllBlocks(io, allocator, &oracle, disc_vm, bundle, &.{}, opts.verbose_mismatches);
+        if (reference.exact_matches != bundle.total_txs) return error.SerialOracleMismatch;
+    }
+
     var cold_stats: ReplayStats = undefined;
     var have_cold = false;
 
@@ -977,7 +1113,9 @@ fn runBenchOnLargeStack(io: std.Io, opts: CliOpts, bundle: *const Bundle) !void 
         defer db.deinit();
         try populateFromTruePrestate(&db, bundle, &true_pre);
         vm.database = &db;
-        const st = try replayAllBlocks(io, allocator, &db, vm, bundle, if (w == 0) opts.verbose_mismatches else 0);
+        const st = try replayAllBlocks(io, allocator, &db, vm, bundle, workers, if (w == 0) opts.verbose_mismatches else 0);
+        if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
+        if (workers.len > 1) try verifyState(&oracle, &db);
         if (w == 0) {
             cold_stats = st;
             have_cold = true;
@@ -994,7 +1132,9 @@ fn runBenchOnLargeStack(io: std.Io, opts: CliOpts, bundle: *const Bundle) !void 
         defer db.deinit();
         try populateFromTruePrestate(&db, bundle, &true_pre);
         vm.database = &db;
-        const st = try replayAllBlocks(io, allocator, &db, vm, bundle, if (!have_cold and iter == 0) opts.verbose_mismatches else 0);
+        const st = try replayAllBlocks(io, allocator, &db, vm, bundle, workers, if (!have_cold and iter == 0) opts.verbose_mismatches else 0);
+        if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
+        if (workers.len > 1) try verifyState(&oracle, &db);
         times_ns[iter] = st.elapsed_ns;
         last_stats = st;
         vm.database = &dummy_db;
@@ -1013,12 +1153,21 @@ fn runBenchOnLargeStack(io: std.Io, opts: CliOpts, bundle: *const Bundle) !void 
     const mgas_per_sec: f64 = (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(median_ns));
     const txs_per_sec: f64 = (@as(f64, @floatFromInt(last_stats.tx_count)) * 1_000_000_000.0) / @as(f64, @floatFromInt(median_ns));
 
-    try out.print("DispatchCache: hits={d} misses={d} evictions={d} bytes={d}\n", .{
-        vm.dispatch_cache.hits,
-        vm.dispatch_cache.misses,
-        vm.dispatch_cache.evictions,
-        vm.dispatch_cache.bytes,
-    });
+    try out.print("Threads: {d}   Re-executions: {d} ({d:.2}% of transactions)\n", .{ opts.threads, last_stats.reexecutions, 100.0 * @as(f64, @floatFromInt(last_stats.reexecutions)) / @as(f64, @floatFromInt(last_stats.tx_count)) });
+    if (workers.len > 1) try out.writeAll("Post-state matches serial replay (accounts, storage and code).\n");
+    var hits = vm.dispatch_cache.hits;
+    var misses = vm.dispatch_cache.misses;
+    var evictions = vm.dispatch_cache.evictions;
+    var bytes = vm.dispatch_cache.bytes;
+    for (workers) |slot| {
+        if (slot) |worker| {
+            hits += worker.dispatch_cache.hits;
+            misses += worker.dispatch_cache.misses;
+            evictions += worker.dispatch_cache.evictions;
+            bytes += worker.dispatch_cache.bytes;
+        }
+    }
+    try out.print("DispatchCache: hits={d} misses={d} evictions={d} bytes={d}\n", .{ hits, misses, evictions, bytes });
     try out.print(
         \\=== Guillotine 100-Block Ethereum Mainnet Replay ===
         \\Range:        {d}..{d} ({d} blocks, Osaka)
@@ -1062,8 +1211,10 @@ fn runBenchOnLargeStack(io: std.Io, opts: CliOpts, bundle: *const Bundle) !void 
     if (opts.json_out) |path| {
         const json_data = try std.fmt.allocPrint(
             allocator,
-            "{{\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1}}}\n",
+            "{{\"threads\":{d},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1}}}\n",
             .{
+                opts.threads,
+                last_stats.reexecutions,
                 bundle.start_block,
                 bundle.end_block,
                 bundle.blocks.len,

@@ -30,6 +30,7 @@ pub const EvmConfig = @import("evm_config.zig").EvmConfig;
 pub const PrecompileOverride = @import("evm_config.zig").PrecompileOverride;
 pub const RuntimePrecompileOverride = @import("evm_config.zig").RuntimePrecompileOverride;
 pub const PrecompileOutput = @import("evm_config.zig").PrecompileOutput;
+pub const block = @import("block/root.zig");
 pub const tx_runner = @import("tx_runner.zig");
 pub const inspectors = @import("tracer/inspectors.zig");
 pub const CallTracer = inspectors.CallTracer;
@@ -358,5 +359,6 @@ test {
     _ = @import("preprocessor/dispatch_test.zig");
     _ = @import("evm.zig");
     _ = @import("evm_tests.zig");
+    _ = block;
     _ = @import("tx_runner.zig");
 }
