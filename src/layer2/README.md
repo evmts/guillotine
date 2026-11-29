@@ -1,19 +1,41 @@
 # `src/layer2`
 
-Base and OP Stack Layer 2 execution rules running on fork-configured Guillotine `Evm` instances (Bedrock through Jovian).
+Base, OP Stack and Arbitrum Layer 2 execution rules running on fork-configured Guillotine `Evm` instances (Bedrock through Jovian).
 
 ## Modules
 
-- **`layer2_config.zig`** — Comptime `Layer2Config` (`none | optimism | base`) so L1-only builds compile out all L2 code at zero cost.
+- **`layer2_config.zig`** — Comptime `Layer2Config` (`none | optimism | base | arbitrum`) so L1-only builds compile out all L2 code at zero cost.
 - **`mod.zig`** — Public module exports re-exported from `src/root.zig` as `layer2`.
 - **`executor.zig`** — Transaction boundary handling deposits, L1 data fees, operator fees, nonces, and host contracts.
 - **`evm_host.zig`** — Real EVM host driving `Evm.inner_call` across Bedrock through Jovian, including EIP-2930 access lists, EIP-7702 authorization lists on Isthmus/Jovian, fee-vault settlement, and EIP-7623 floors.
 - **`optimism/`** — OP Stack hardfork schedule, DA footprint, L1 cost, and system rules.
 - **`base/`** — Base Mainnet (`8453`) and Sepolia (`84532`) activation timestamps, fee settlement, and precompile overrides.
+- **`arbitrum/`** — Arbitrum One (`42161`), Sepolia (`421614`) and Nova (`42170`): ArbOS versions, L1→L2 address aliasing, the ArbOS state model, the eight ArbOS precompiles, the 2D gas model, the six Arbitrum transaction types, and a real-EVM host (`arbitrum/host.zig`, reached as `evm_host.arbitrum_host`).
 - **`test_root.zig`** — Aggregator for `zig build test-layer2`.
+
+## Arbitrum
+
+| File | Contents |
+| --- | --- |
+| `chain_config.zig` | `ArbitrumChain`, `ArbOsVersion` (11, 20 Atlas, 31/32 Bianca, 40 Callisto), precompile addresses, `applyL1ToL2Alias`, `retryableEscrowAddress` |
+| `arbos_state.zig`, `arbos_types.zig` | `ArbOsState` with a snapshot/rollback journal: pricing, block numbers and hashes, address table, retryable tickets, scheduled redeems, L2→L1 sends, statistics |
+| `gas_model.zig` | Poster units and poster gas, fee settlement, Nitro's exponential backlog base fee (`updatePricingModel`) |
+| `precompiles.zig` | Router for `0x64`–`0x6f` and the `RuntimePrecompileOverride` adapter; P256VERIFY from ArbOS 31 |
+| `precompiles_sys.zig` | ArbSys `0x64`, ArbInfo `0x65`, ArbosTest `0x69`, ArbStatistics `0x6f` |
+| `precompiles_table.zig` | ArbAddressTable `0x66` |
+| `precompiles_ops.zig` | ArbGasInfo `0x6c`, ArbAggregator `0x6d`, ArbRetryableTx `0x6e` |
+| `transactions.zig` | Type bytes `0x64`, `0x65`, `0x66`, `0x68`, `0x69`, `0x6a` and their aliasing, poster-fee and nonce rules |
+| `host.zig`, `host_frame.zig`, `host_test.zig` | `Host.execute`: user transactions and the six Arbitrum types over Guillotine's `Evm`, with end-to-end tests |
+
+Limits of the Arbitrum host:
+
+- **Nested state-changing precompile calls fail.** `RuntimePrecompileOverride.execute` receives `(context, allocator, input, gas_limit)` and `Evm` pushes no `call_stack` entry for a precompile call, so a precompile called by a contract cannot learn its caller, the call value, or whether the call is static. `sendTxToL1`, `withdrawEth`, `register`, `redeem`, `keepalive` and `cancel` therefore work only when the transaction calls the precompile directly; from a contract they fail and change nothing. View methods work at every depth. Lifting this needs `Evm` to pass the frame to runtime overrides.
+- **The L1 poster fee is not byte-exact.** `gas_model.estimateBrotli0Size` is an LZ77 estimate; Nitro prices the Brotli level 0 length of the transaction.
+- **Precompile gas costs are this module's own constants,** not Nitro's storage-access burn.
+- **Not modeled:** batch-posting reports and L1 pricer updates, the infra fee account, retryable reaping on timeout, Stylus, and internal transactions other than `startBlock`.
 
 ## Invariants
 
-- Every fee and state-transition formula matches `op-revm` (OP Stack) and `base/base` (Base).
+- Every fee and state-transition formula matches `op-revm` (OP Stack) and `base/base` (Base). Arbitrum follows Nitro except where "Limits of the Arbitrum host" says otherwise.
 - Unmodeled future Base upgrades (`Azul`, `Beryl`, `Cobalt`, `Denim`) return `error.UnmodeledBaseUpgrade` instead of silently falling back to Jovian.
 - `evm_host.zig` stays its own test artifact (never imported from `mod.zig` or `test_root.zig`). Run `zig build test-layer2` from repository root.
