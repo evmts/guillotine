@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { GuillotineError } from '../errors.js'
-import type { HandleToken, NativeBackend, RawExecutionResult } from './backend.js'
+import type { HandleToken, NativeBackend, RawBlockResult, RawExecutionResult } from './backend.js'
 
 interface NapiAddon {
 	init(): void
@@ -51,6 +51,17 @@ interface NapiAddon {
 		input: Uint8Array,
 		disableBalanceCheck: boolean,
 	): RawExecutionResult | null
+	defaultExecutionOptions(): Uint8Array
+	jitSupported(): boolean
+	createEvmWithOptions(blockInfoBuf: Uint8Array, optionsBuf: Uint8Array): bigint | null
+	getExecutionOptions(handle: bigint): Uint8Array | null
+	getJitStats(handle: bigint): Uint8Array | null
+	executeBlockParallel(
+		handle: bigint,
+		records: Uint8Array,
+		inputs: readonly Uint8Array[],
+		threads: number,
+	): RawBlockResult | null
 }
 
 function asBigInt(handle: HandleToken): bigint {
@@ -118,5 +129,18 @@ export function loadNapiBackend(path: string): NativeBackend {
 				input,
 				disableBalanceCheck,
 			),
+		defaultExecutionOptions: () => new Uint8Array(addon.defaultExecutionOptions()),
+		jitSupported: () => addon.jitSupported(),
+		createEvmWithOptions: (blockInfoBuf, optionsBuf) => addon.createEvmWithOptions(blockInfoBuf, optionsBuf),
+		getExecutionOptions: (handle) => {
+			const out = addon.getExecutionOptions(asBigInt(handle))
+			return out === null ? null : new Uint8Array(out)
+		},
+		getJitStats: (handle) => {
+			const out = addon.getJitStats(asBigInt(handle))
+			return out === null ? null : new Uint8Array(out)
+		},
+		executeBlockParallel: (handle, records, inputs, threads) =>
+			addon.executeBlockParallel(asBigInt(handle), records, inputs, threads),
 	}
 }

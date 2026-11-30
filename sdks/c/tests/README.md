@@ -6,8 +6,13 @@ Run from the repository root:
 make -f sdks/c/Makefile simple
 make -f sdks/c/Makefile basic
 make -f sdks/c/Makefile safety
-make -f sdks/c/Makefile test    # simple, basic, and safety
+make -f sdks/c/Makefile v2
+make -f sdks/c/Makefile v4
+make -f sdks/c/Makefile test    # simple, basic, v2, v4, and safety
 ```
+
+The Makefile calls `zig`, which must be Zig 0.17.1. When another version is
+first on `PATH`, pass the compiler: `make -f sdks/c/Makefile test ZIG=/path/to/zig`.
 
 `simple_test.c` compiles the public header and checks inline array widths,
 byte-sized enum representations, and 64-bit struct sizes and offsets. It does
@@ -38,7 +43,23 @@ than 32 bits; that `evm_bytecode_analyze` zeroes its output before failing;
 that `guillotine_get_code` returns the code stored under a delegated account;
 and that the KZG point evaluation precompile verifies a proof.
 
-`basic` and `safety` run `zig build shared` first. Native crypto
+`v4_test.c` covers the C ABI v4. Execution tiers: the defaults of
+`guillotine_execution_options_default`, rejection of an unreadable struct and
+of an unsupported `cold_tier0_osr_gas`, and all 8 combinations of fusion,
+Tier 0 and JIT returning the output and `gas_left` of the default handle on
+six calls of a loop contract that crosses the Tier 0 promotion threshold; JIT
+handles must report native frames exactly from the hot threshold on; and a
+self-recursive contract reaching the 1024 depth limit with the same `gas_left`
+in every combination. Parallel
+block execution: a 28-transaction block (nonce chains, a contended storage
+slot, transfers, a log, a revert, a CREATE) must give identical
+per-transaction results and post-state through serial
+`guillotine_execute_tx`, `guillotine_execute_block_parallel` with 1 worker and
+with 4 workers; an invalid block must name its transaction and leave the
+state unchanged; and a JIT + Tier 0 handle must execute the block and continue
+from its post-state.
+
+`basic`, `safety`, `v2` and `v4` run `zig build shared` first. Native crypto
 dependencies must be available for the selected target.
 
 For other architectures, compare all struct sizes, alignment, and field
