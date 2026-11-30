@@ -23,6 +23,12 @@
 //!   (an EVM is single-threaded); calls on different handles run in parallel.
 //! - `guillotine_call` commits its state changes only together with its result: when
 //!   the result cannot be allocated it returns NULL and the call is rolled back.
+//! - Execution tiers (Tier 0 baseline, Tier 1 fusion, Tier 2 JIT) are comptime
+//!   configuration of `Evm`. `guillotine_evm_create_with_options` picks the handle
+//!   variant compiled for the requested combination; tiers never change results.
+//! - `guillotine_execute_block_parallel` runs one block on Block-STM workers
+//!   (`evm_c_api_block.zig`) and installs its post-state in the handle's database, or
+//!   leaves the database untouched when the block is invalid.
 //!
 //! Errors: functions return NULL/false and record a message readable with
 //! `guillotine_get_last_error()` (thread-local, valid until the next failing call on
@@ -35,11 +41,26 @@ const evm = @import("evm");
 pub const std_options: std.Options = .{
     // Suppress debug logs.
     .log_level = .warn,
+    .logFn = logFn,
     // No per-thread alternate signal stack. The default reserves 262 KiB of
     // thread-local storage in every thread of the host process, which no longer fits
     // in a 256 KiB pthread stack.
     .signal_stack_size = null,
 };
+
+/// Drops the warnings of a Block-STM worker. A speculative incarnation that reads a
+/// write no lower transaction has published yet fails as a host error by design and
+/// is executed again; the EVM logs each such failure. A failure that stands fails
+/// the block, and `guillotine_execute_block_parallel` reports it.
+fn logFn(
+    comptime level: std.log.Level,
+    comptime scope: @EnumLiteral(),
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    if (level == .warn and block_api.speculating) return;
+    std.log.defaultLog(level, scope, format, args);
+}
 
 /// Read by src/tracer/tracer.zig: this library runs inside a host process, so a failed
 /// tracer check is logged and counted, never a process abort, and no MinimalEvm sidecar
@@ -47,6 +68,7 @@ pub const std_options: std.Options = .{
 pub const guillotine_embedded = true;
 const primitives = @import("voltaire");
 pub const bytecode_c = @import("bytecode/bytecode_c.zig");
+pub const block_api = @import("evm_c_api_block.zig");
 const log = std.log.scoped(.c_api);
 
 const MainnetEvm = evm.MainnetEvm;
@@ -57,6 +79,13 @@ const HostCallbackEvm = evm.Evm(.{ .DatabaseType = evm.CallbackHostDb });
 const ShanghaiEvm = evm.Evm(.{ .eips = .{ .hardfork = .SHANGHAI } });
 const CancunEvm = evm.Evm(.{ .eips = .{ .hardfork = .CANCUN } });
 const PragueEvm = evm.Evm(.{ .eips = .{ .hardfork = .PRAGUE } });
+
+/// Osaka EVM for one choice of execution tiers (`guillotine_evm_create_with_options`).
+/// The tiers are comptime configuration of `Evm`, so every choice is its own type.
+fn TierEvm(comptime fusion: bool, comptime cold_tier0: bool, comptime jit: bool) type {
+    return evm.Evm(.{ .enable_fusion = fusion, .enable_cold_tier0 = cold_tier0, .enable_jit = jit });
+}
+const default_config: evm.EvmConfig = .{};
 const Database = evm.Database;
 const CallbackHostDb = evm.CallbackHostDb;
 const GuillotineHostVTable = evm.GuillotineHostVTable;
@@ -191,6 +220,48 @@ pub const AuthorizationFFI = extern struct {
     s: [32]u8,
 };
 
+/// Execution tiers of a handle (`guillotine_evm_create_with_options`). Tiers change
+/// how fast code runs, never what it computes: every combination returns the same
+/// results, gas and state.
+pub const ExecutionOptionsFFI = extern struct {
+    /// `sizeof(GuillotineExecutionOptions)` in the caller's header. Later library
+    /// versions may append fields; a larger size is accepted and its tail ignored.
+    struct_size: u32,
+    /// Tier 0: run code that misses the dispatch cache in the baseline interpreter
+    /// instead of building its schedule first.
+    enable_cold_tier0: bool,
+    /// Tier 2: compile hot contracts to native code (AArch64 and x86_64 hosts).
+    enable_jit: bool,
+    /// Tier 1 fusion: fuse common opcode sequences into one dispatch step.
+    enable_fusion: bool,
+    /// Calls of one code hash before it compiles; 0 and 1 compile on first use.
+    jit_hot_threshold: u32,
+    /// Static gas a Tier 0 frame executes before a backward jump promotes it to
+    /// Tier 1. A constant of this library build: see `cold_tier0_osr_gas_default`.
+    cold_tier0_osr_gas: u64,
+};
+
+/// The Tier 0 promotion threshold this library is compiled with. It is comptime
+/// configuration of the interpreter, so a handle cannot be created with another one.
+pub const cold_tier0_osr_gas_default: u64 = default_config.cold_tier0_osr_gas;
+
+/// Counters of the native JIT of one handle (`guillotine_get_jit_stats`).
+pub const JitStatsFFI = extern struct {
+    /// Frames that ran as native code.
+    native_frames: u64,
+    /// Frames of deployed code the interpreter ran: code below the hot threshold,
+    /// code the compiler does not accept, or a full cache.
+    interpreted_frames: u64,
+    /// Frames of code without a hash to cache under (init code, EIP-7702 designators).
+    unhashed_frames: u64,
+    /// Compilations that failed with an error.
+    compile_failures: u64,
+};
+
+pub const BlockTxFFI = block_api.BlockTxFFI;
+pub const BlockTxResultFFI = block_api.BlockTxResultFFI;
+pub const BlockResultFFI = block_api.BlockResultFFI;
+
 /// `guillotine_set_trace_limits` value that removes a bound.
 pub const trace_unlimited: u64 = std.math.maxInt(u64);
 
@@ -209,6 +280,8 @@ comptime {
             .{ EvmResult, 144, "trace_json_len", 136 },
             .{ AccessListEntryFFI, 40, "storage_keys_len", 32 },
             .{ AuthorizationFFI, 112, "s", 73 },
+            .{ ExecutionOptionsFFI, 24, "cold_tier0_osr_gas", 16 },
+            .{ JitStatsFFI, 32, "compile_failures", 24 },
         };
         for (pins) |pin| {
             if (@sizeOf(pin[0]) != pin[1] or @offsetOf(pin[0], pin[2]) != pin[3]) {
@@ -316,6 +389,14 @@ const HandleBox = struct {
         shanghai: *ShanghaiEvm,
         cancun: *CancunEvm,
         prague: *PragueEvm,
+        // Tier choices other than the default one (`mainnet`): fusion, Tier 0, JIT.
+        fused_warm: *TierEvm(true, false, false),
+        plain_cold: *TierEvm(false, true, false),
+        plain_warm: *TierEvm(false, false, false),
+        fused_cold_jit: *TierEvm(true, true, true),
+        fused_warm_jit: *TierEvm(true, false, true),
+        plain_cold_jit: *TierEvm(false, true, true),
+        plain_warm_jit: *TierEvm(false, false, true),
     };
     const VariantTag = std.meta.Tag(Variant);
 };
@@ -745,6 +826,168 @@ export fn guillotine_evm_create_with_host(
     };
     const box = createHostBoxOnLargeStack(info, vt.*, user_ctx) catch |err| return reportCreateError(info, err);
     return registerBox(box);
+}
+
+// ============================================================================
+// EXECUTION TIERS
+// ============================================================================
+
+const default_options: ExecutionOptionsFFI = .{
+    .struct_size = @sizeOf(ExecutionOptionsFFI),
+    .enable_cold_tier0 = default_config.enable_cold_tier0,
+    .enable_jit = default_config.enable_jit,
+    .enable_fusion = default_config.enable_fusion,
+    .jit_hot_threshold = default_config.jit_hot_threshold,
+    .cold_tier0_osr_gas = cold_tier0_osr_gas_default,
+};
+
+/// Fill `options` with the tiers of `guillotine_evm_create`: Tier 0 and fusion on,
+/// JIT off. NULL is a no-op.
+export fn guillotine_execution_options_default(options: ?*ExecutionOptionsFFI) void {
+    const out = options orelse return;
+    out.* = default_options;
+}
+
+/// True when this library can run native code on this host. When false,
+/// `enable_jit` is accepted and the handle interprets.
+export fn guillotine_jit_supported() bool {
+    return TierEvm(true, true, true).JitBridge.supported;
+}
+
+/// Validate caller options; NULL selects the defaults. Sets an error and returns
+/// null for a struct this library cannot read or a threshold it is not built with.
+fn readOptions(options: ?*const ExecutionOptionsFFI) ?ExecutionOptionsFFI {
+    const o = options orelse return default_options;
+    if (o.struct_size < @sizeOf(ExecutionOptionsFFI)) {
+        setError(
+            "options.struct_size is {d}, expected at least {d}",
+            .{ o.struct_size, @sizeOf(ExecutionOptionsFFI) },
+        );
+        return null;
+    }
+    if (o.enable_cold_tier0 and o.cold_tier0_osr_gas != cold_tier0_osr_gas_default) {
+        setError(
+            "cold_tier0_osr_gas {d} is not supported: this library is built with {d}",
+            .{ o.cold_tier0_osr_gas, cold_tier0_osr_gas_default },
+        );
+        return null;
+    }
+    return o.*;
+}
+
+/// Give a JIT handle its cache now, with the caller's hot threshold. The bridge
+/// would otherwise create it on first use with the comptime default.
+fn setJitThreshold(instance: anytype, threshold: u32) !void {
+    const Bridge = @TypeOf(instance.*).JitBridge;
+    if (comptime Bridge == void) return;
+    if (comptime !Bridge.supported) return;
+    instance.jit_bridge.cache = try Bridge.jit.JitCache.init(instance.allocator, .{
+        .capacity = default_config.jit_cache_capacity,
+        .hot_threshold = @max(threshold, 1),
+        .options = Bridge.options,
+        // The database stores code under its keccak256.
+        .content_addressed = true,
+    });
+}
+
+fn createTierBox(info: *const BlockInfoFFI, options: ExecutionOptionsFFI) !*HandleBox {
+    const key = @as(u3, @intFromBool(options.enable_fusion)) |
+        @as(u3, @intFromBool(options.enable_cold_tier0)) << 1 |
+        @as(u3, @intFromBool(options.enable_jit)) << 2;
+    const box = try switch (key) {
+        0b011 => createBoxOnLargeStack(.mainnet, info),
+        0b001 => createBoxOnLargeStack(.fused_warm, info),
+        0b010 => createBoxOnLargeStack(.plain_cold, info),
+        0b000 => createBoxOnLargeStack(.plain_warm, info),
+        0b111 => createBoxOnLargeStack(.fused_cold_jit, info),
+        0b101 => createBoxOnLargeStack(.fused_warm_jit, info),
+        0b110 => createBoxOnLargeStack(.plain_cold_jit, info),
+        0b100 => createBoxOnLargeStack(.plain_warm_jit, info),
+    };
+    errdefer destroyBox(box);
+    switch (box.variant) {
+        inline else => |instance| try setJitThreshold(instance, options.jit_hot_threshold),
+    }
+    return box;
+}
+
+/// Create an Osaka EVM with the given execution tiers. NULL `options` selects the
+/// defaults of `guillotine_evm_create`.
+export fn guillotine_evm_create_with_options(
+    block_info: ?*const BlockInfoFFI,
+    options: ?*const ExecutionOptionsFFI,
+) ?*EvmHandle {
+    const info = block_info orelse {
+        setError("block_info is NULL", .{});
+        return null;
+    };
+    const chosen = readOptions(options) orelse return null;
+    const box = createTierBox(info, chosen) catch |err| return reportCreateError(info, err);
+    return registerBox(box);
+}
+
+/// The tiers `instance` runs with, read from its type and its JIT cache.
+fn effectiveOptions(instance: anytype) ExecutionOptionsFFI {
+    const E = @TypeOf(instance.*);
+    const jit = comptime (E.JitBridge != void and E.JitBridge.supported);
+    var threshold: u32 = default_config.jit_hot_threshold;
+    if (comptime jit) {
+        if (instance.jit_bridge.cache) |*cache| threshold = cache.config.hot_threshold;
+    }
+    return .{
+        .struct_size = @sizeOf(ExecutionOptionsFFI),
+        .enable_cold_tier0 = E.cold_tier0_enabled,
+        .enable_jit = jit,
+        .enable_fusion = !E.Frame.config.disable_fusion,
+        .jit_hot_threshold = threshold,
+        .cold_tier0_osr_gas = cold_tier0_osr_gas_default,
+    };
+}
+
+/// Report the tiers a handle runs with. They are the effective ones: a tracing or
+/// call tracer handle reports Tier 0 off, and a host without native code support
+/// reports the JIT off.
+export fn guillotine_get_execution_options(handle: ?*EvmHandle, options: ?*ExecutionOptionsFFI) bool {
+    const box = acquireHandle(handle) orelse return false;
+    defer releaseHandle(box);
+    const out = options orelse {
+        setError("options is NULL", .{});
+        return false;
+    };
+    out.* = switch (box.variant) {
+        inline else => |instance| effectiveOptions(instance),
+    };
+    return true;
+}
+
+fn jitStats(instance: anytype) ?JitStatsFFI {
+    const E = @TypeOf(instance.*);
+    if (comptime (E.JitBridge == void or !E.JitBridge.supported)) return null;
+    const stats = instance.jit_bridge.stats;
+    return .{
+        .native_frames = stats.native_frames,
+        .interpreted_frames = stats.interpreted_frames,
+        .unhashed_frames = stats.unhashed_frames,
+        .compile_failures = stats.compile_failures,
+    };
+}
+
+/// Read the JIT counters of a handle created with `enable_jit`. Fails on a handle
+/// that has no JIT.
+export fn guillotine_get_jit_stats(handle: ?*EvmHandle, stats: ?*JitStatsFFI) bool {
+    const box = acquireHandle(handle) orelse return false;
+    defer releaseHandle(box);
+    const out = stats orelse {
+        setError("stats is NULL", .{});
+        return false;
+    };
+    out.* = switch (box.variant) {
+        inline else => |instance| jitStats(instance),
+    } orelse {
+        setError("guillotine_get_jit_stats needs a handle created with enable_jit", .{});
+        return false;
+    };
+    return true;
 }
 
 /// Update block context on an existing handle without recreating it or dropping `DispatchCache`.
@@ -1585,6 +1828,66 @@ export fn guillotine_execute_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI
     };
 }
 
+fn executeBlock(instance: anytype, txs: []const BlockTxFFI, threads: u32) ?*BlockResultFFI {
+    const E = @TypeOf(instance.*);
+    if (comptime (E.Db != Database or E.Frame.config.hardfork != block_api.hardfork)) {
+        setError("guillotine_execute_block_parallel needs an Osaka handle with in-memory state", .{});
+        return null;
+    } else {
+        var failed: ?usize = null;
+        const database: *Database = instance.database;
+        return block_api.execute(database, instance.block_info, instance.context, txs, threads, &failed) catch |err| {
+            if (failed) |index| {
+                setError("Block rejected at transaction {d}: {s}", .{ index, @errorName(err) });
+            } else {
+                setError("Block execution failed: {s}", .{@errorName(err)});
+            }
+            return null;
+        };
+    }
+}
+
+/// Execute the transactions of one block, in order, on `threads` Block-STM workers
+/// (1 to 256) and commit the post-state to the handle's database. The receipts and
+/// the post-state are those of executing the block serially, for every `threads`.
+///
+/// Opt-in: the handle must be an Osaka handle with in-memory state
+/// (`guillotine_evm_create`, `_create_mainnet`, `_create_tracing`,
+/// `_create_call_tracer`, `_create_with_options`, or `_create_with_fork` with Osaka).
+/// Workers run the default interpreter tiers whatever the handle's options are, and
+/// produce no trace.
+///
+/// A transaction that fails admission (nonce, balance, intrinsic gas, EIP-7825 gas cap, fee caps)
+/// makes the block invalid: the function returns NULL, the error names the
+/// transaction, and the database is unchanged. Free the result with
+/// `guillotine_free_block_result`.
+export fn guillotine_execute_block_parallel(
+    handle: ?*EvmHandle,
+    txs: ?[*]const BlockTxFFI,
+    tx_count: usize,
+    threads: u32,
+) ?*BlockResultFFI {
+    const box = acquireHandle(handle) orelse return null;
+    defer releaseHandle(box);
+    const list: []const BlockTxFFI = if (tx_count == 0) &.{} else (txs orelse {
+        setError("txs is NULL but tx_count is {d}", .{tx_count});
+        return null;
+    })[0..tx_count];
+    if (threads == 0 or threads > block_api.max_threads) {
+        setError("threads is {d}, expected 1 to {d}", .{ threads, block_api.max_threads });
+        return null;
+    }
+    return switch (box.variant) {
+        inline else => |instance| executeBlock(instance, list, threads),
+    };
+}
+
+/// Free a result of `guillotine_execute_block_parallel`. NULL is a no-op. Safe to
+/// call from any thread.
+export fn guillotine_free_block_result(result: ?*BlockResultFFI) void {
+    block_api.free(result orelse return);
+}
+
 fn emptyResult() EvmResult {
     return .{
         .success = false,
@@ -2086,6 +2389,10 @@ export fn evm_dispatch_pretty_print(data: ?[*]const u8, data_len: usize, buffer:
     };
     defer ffi_allocator.free(output);
     return copyText(output, buffer, buffer_len);
+}
+
+test {
+    _ = block_api;
 }
 
 test "evm_dispatch_pretty_print rejects empty bytecode gracefully" {

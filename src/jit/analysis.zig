@@ -272,7 +272,7 @@ pub const Instr = extern struct {
 comptime {
     if (@sizeOf(Instr) != 4) @compileError("Instr must stay a 4-byte record");
     if (max_code_size > std.math.maxInt(u16)) @compileError("Instr.pc and Block fields are 16-bit");
-    if (@sizeOf(Block) != 12) @compileError("Block must stay a 12-byte record");
+    if (@sizeOf(Block) != 14) @compileError("Block must stay a 14-byte record");
 }
 
 /// A run of consecutive live instructions with one entry at `start_pc`.
@@ -289,7 +289,20 @@ pub const Block = extern struct {
     is_dest: bool,
     /// Control may continue to the instruction after the block.
     falls_through: bool,
+    /// Top entry items a static jump may pass in registers instead of the
+    /// in-memory stack: `min(min_stack, max_carry)` for a loop header (the
+    /// JUMPDEST of a backward `PUSH target JUMP|JUMPI`), else 0. A hint: any
+    /// value up to `min_stack` is correct for a JUMPDEST block.
+    carry: u8 = 0,
 };
+
+/// Most stack items a loop header receives in registers. Each takes four of
+/// the seventeen allocatable AArch64 registers, so three leave five for lowering.
+pub const max_carry = 3;
+
+fn carryOf(min_stack: u16) u8 {
+    return @intCast(@min(min_stack, max_carry));
+}
 
 pub const Analysis = struct {
     /// Sorted by `start_pc`.
@@ -326,6 +339,8 @@ const Open = struct {
     height: i32 = 0,
     lowest: i32 = 0,
     highest: i32 = 0,
+    /// A backward static jump inside the block targets its own JUMPDEST.
+    loop: bool = false,
 
     fn add(self: *Open, shape: Shape) void {
         self.count += 1;
@@ -337,17 +352,31 @@ const Open = struct {
 
     fn close(self: Open, end_pc: usize, falls_through: bool) Block {
         const cap = root.stack_capacity + 1;
+        const min_stack: u16 = @intCast(@min(-self.lowest, cap));
         return .{
             .start_pc = self.start_pc,
             .end_pc = @intCast(end_pc),
             .count = self.count,
-            .min_stack = @intCast(@min(-self.lowest, cap)),
+            .min_stack = min_stack,
             .max_growth = @intCast(@min(self.highest, cap)),
             .is_dest = self.is_dest,
             .falls_through = falls_through,
+            .carry = if (self.loop) carryOf(min_stack) else 0,
         };
     }
 };
+
+/// Marks the JUMPDEST block at `target` as a loop header. `open` is the block
+/// that holds the jump; every earlier block is already in `out`.
+fn markLoop(out: *Analysis, open: *Open, target: u256) void {
+    if (open.is_dest and open.start_pc == target) {
+        open.loop = true;
+        return;
+    }
+    const index = out.destBlock(target) orelse return;
+    const header = &out.blocks.items[index];
+    header.carry = carryOf(header.min_stack);
+}
 
 /// Splits `code` (at most `max_code_size` bytes) into blocks. Returns false
 /// when live code contains an unsupported opcode.
@@ -359,11 +388,15 @@ pub fn analyze(
 ) error{OutOfMemory}!bool {
     var live = true;
     var open: ?Open = null;
+    // The PUSH right before the current instruction, in the same block.
+    var pushed: ?Instr = null;
     var pc: usize = 0;
     while (pc < code.len) {
         const instr = Instr.decode(code, kinds, @intCast(pc));
         pc = instr.next();
         const end_pc = @min(pc, code.len);
+        const before = pushed;
+        pushed = if (instr.kind == .push) instr else null;
 
         if (instr.kind == .jumpdest) {
             if (open) |block| try out.blocks.append(allocator, block.close(instr.pc, true));
@@ -376,6 +409,12 @@ pub fn analyze(
         if (instr.kind == .keccak) out.uses_keccak = true;
         var block = open orelse Open{ .start_pc = instr.pc, .is_dest = instr.kind == .jumpdest };
         block.add(instr.shape());
+        if (instr.kind == .jump or instr.kind == .jumpi) {
+            if (before) |push| {
+                const target = push.immediate(code);
+                if (target <= instr.pc) markLoop(out, &block, target);
+            }
+        }
         if (instr.kind.terminates()) {
             try out.blocks.append(allocator, block.close(end_pc, false));
             open = null;
@@ -487,4 +526,40 @@ test "options turn fork-gated opcodes into invalid and KECCAK256 into unsupporte
     try std.testing.expectEqual(Kind.unsupported, none[0x20]);
     try std.testing.expectEqual(Kind.unsupported, all[0x54]);
     try std.testing.expectEqual(Kind.invalid, all[0xFE]);
+}
+
+test "a backward static jump marks its JUMPDEST as a loop header" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(.{});
+    // The fibonacci loop: the header at pc 5 reads three items and is the
+    // target of `PUSH1 5 JUMP`; the exit at pc 26 is only jumped to forward.
+    const fibonacci = [_]u8{
+        0x5F, 0x35, 0x5F, 0x60, 0x01, 0x5B, 0x82, 0x15, 0x60, 0x1A, 0x57, 0x81, 0x81,
+        0x01, 0x91, 0x50, 0x90, 0x91, 0x60, 0x01, 0x90, 0x03, 0x91, 0x60, 0x05, 0x56,
+        0x5B, 0x91, 0x50, 0x50, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3,
+    };
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &fibonacci, &kinds, &an));
+    try std.testing.expectEqual(@as(usize, 4), an.blocks.items.len);
+    try std.testing.expectEqual(@as(u8, 0), an.blocks.items[0].carry);
+    try std.testing.expectEqual(@as(u16, 3), an.blocks.items[1].min_stack);
+    try std.testing.expectEqual(@as(u8, max_carry), an.blocks.items[1].carry);
+    try std.testing.expectEqual(@as(u8, 0), an.blocks.items[2].carry);
+    try std.testing.expectEqual(@as(u8, 0), an.blocks.items[3].carry);
+
+    // A block that jumps back to its own JUMPDEST: JUMPDEST DUP1 PUSH0 JUMPI STOP.
+    const self_loop = [_]u8{ 0x5B, 0x80, 0x5F, 0x57, 0x00 };
+    var own: Analysis = .{};
+    defer own.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &self_loop, &kinds, &own));
+    try std.testing.expectEqual(@as(u8, 1), own.blocks.items[0].carry);
+
+    // A header that reads nothing carries nothing; a PUSH in another block
+    // or a jump to a non-JUMPDEST marks nothing.
+    const plain = [_]u8{ 0x5B, 0x5F, 0x56, 0x5B, 0x60, 0x01, 0x5B, 0x56, 0x00 };
+    var none: Analysis = .{};
+    defer none.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &plain, &kinds, &none));
+    for (none.blocks.items) |block| try std.testing.expectEqual(@as(u8, 0), block.carry);
 }

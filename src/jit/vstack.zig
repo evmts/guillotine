@@ -14,18 +14,32 @@
 //! only ever sits in its own home, so a flush never reads a slot that another
 //! store of the same flush overwrites.
 //!
-//! Registers. x0..x13 are allocatable and reference counted, so DUP shares
-//! registers instead of copying them. A limb known to be zero is the zero
+//! Registers. x0..x13 and x26..x28 are allocatable and reference counted, so
+//! DUP shares registers instead of copying them. An operation whose operand
+//! register has no other reference computes its result in that register
+//! (`allocOver`), so `i = i - 1` needs no register beyond the ones `i` holds. A limb known to be zero is the zero
 //! register and needs none. When every register is taken, the deepest entry
 //! that holds registers is stored to its home and released. Values popped by
 //! an instruction are not in the window, so they are never spilled while that
 //! instruction uses them. Spill and flush code changes no condition flag.
+//!
+//! Across blocks. A block normally starts with its whole window in memory
+//! (`begin`). Two cases keep registers alive instead:
+//! - A JUMPI can keep a short window for fallthrough while its taken edge
+//!   uses `emitEdge` on a snapshot. Larger windows are materialized before
+//!   the branch, so both edges continue from memory.
+//! - A loop header takes its top `carry` items in fixed registers
+//!   (`carryRegs`, `beginCarried`). An edge that passes them (`transfer`)
+//!   stores every other value, moves those items to their registers and
+//!   leaves their home slots stale. Every other way into the header loads
+//!   them from memory first.
 //!
 //! x14..x17 are scratch for instruction selection (`T`); x19..x25 hold run
 //! state (`R`).
 
 const std = @import("std");
 const a64 = @import("arm64_emitter.zig");
+const analysis = @import("analysis.zig");
 
 const Emitter = a64.Emitter;
 
@@ -55,8 +69,15 @@ pub const T = struct {
     pub const d: Reg = 14;
 };
 
-/// Number of allocatable registers: x0..x13.
-pub const alloc_count = 14;
+/// Allocatable registers a C call does not preserve: x0..x13. A slow-path
+/// routine parks them in the native frame around its helper call.
+pub const parked_count = 14;
+/// Allocatable registers a C call preserves; the prologue saves them.
+pub const preserved = [_]Reg{ 26, 27, 28 };
+/// Number of allocatable registers.
+pub const alloc_count = parked_count + preserved.len;
+/// Bit `r` is set when register `r` is allocatable.
+pub const alloc_mask: u32 = (1 << parked_count) - 1 | 1 << 26 | 1 << 27 | 1 << 28;
 
 /// The four 64-bit limbs of a value, least significant first. `zr` is a limb
 /// known to be zero.
@@ -102,6 +123,19 @@ pub fn limbOf(value: u256, index: usize) u64 {
     return @truncate(value >> @intCast(index * 64));
 }
 
+/// Most items an edge passes in registers.
+pub const max_carry = analysis.max_carry;
+
+/// The registers of carried item `position`, counted from the top (0).
+pub fn carryRegs(position: usize) Limbs {
+    const first: Reg = @intCast(4 * position);
+    return .{ first, first + 1, first + 2, first + 3 };
+}
+
+comptime {
+    if (4 * max_carry > alloc_count) @compileError("carried items must fit the allocatable registers");
+}
+
 pub const VStack = struct {
     e: *Emitter,
     allocator: std.mem.Allocator,
@@ -110,9 +144,9 @@ pub const VStack = struct {
     depth: i32 = 0,
     /// Values that share each register. DUP and limb sharing can pile many
     /// references on one register, so the count is wide.
-    refs: [alloc_count]u32 = @splat(0),
+    refs: [32]u32 = @splat(0),
     /// Bit `r` is set when register `r` holds no value (`refs[r] == 0`).
-    free: u16 = all_free,
+    free: u32 = alloc_mask,
     /// Where the search for a free register starts, to spread reuse.
     next: u8 = 0,
     /// No entry below this index holds a register, so a spill starts its
@@ -131,10 +165,51 @@ pub const VStack = struct {
     pub fn begin(self: *VStack, min_stack: u16) Error!void {
         self.items.clearRetainingCapacity();
         self.refs = @splat(0);
-        self.free = all_free;
+        self.free = alloc_mask;
         try self.items.ensureTotalCapacity(self.allocator, min_stack);
         self.items.items.len = min_stack;
         self.rebase();
+    }
+
+    /// Starts a loop header entered with its top `carry` items in their
+    /// `carryRegs`; their home slots are stale.
+    pub fn beginCarried(self: *VStack, min_stack: u16, carry: u8) Error!void {
+        try self.begin(min_stack);
+        for (0..carry) |position| {
+            const limbs = carryRegs(position);
+            for (limbs) |reg| {
+                self.refs[reg] = 1;
+                self.free &= ~(@as(u32, 1) << @intCast(reg));
+            }
+            self.items.items[min_stack - 1 - position] = .{ .val = .{ .reg256 = limbs }, .synced = false };
+        }
+        self.first_reg = min_stack - carry;
+    }
+
+    /// Grows the window by `extra` in-memory items below its deepest entry.
+    /// The entries above keep their homes.
+    pub fn extend(self: *VStack, extra: usize) Error!void {
+        if (extra == 0) return;
+        const old = self.items.items.len;
+        try self.items.ensureUnusedCapacity(self.allocator, extra);
+        self.items.items.len = old + extra;
+        const items = self.items.items;
+        @memmove(items[extra..], items[0..old]);
+        self.depth += @intCast(extra);
+        for (items[0..extra], 0..) |*entry, index| {
+            entry.* = .{ .val = .{ .mem_slot = self.home(index) }, .synced = true };
+        }
+        self.first_reg += extra;
+    }
+
+    /// True when memory holds every entry and `R.sp` is on the top item, so
+    /// leaving the block needs no code.
+    pub fn isFlushed(self: *const VStack) bool {
+        if (self.depth != self.items.items.len) return false;
+        for (self.items.items) |entry| {
+            if (!entry.synced) return false;
+        }
+        return true;
     }
 
     /// Makes every entry a synced `.mem_slot` of the current height.
@@ -157,17 +232,26 @@ pub const VStack = struct {
 
     // ------------------------------------------------------------ registers
 
-    const all_free: u16 = (1 << alloc_count) - 1;
-
     pub fn alloc(self: *VStack) Error!Reg {
         while (self.free == 0) try self.spillDeepest();
         // The lowest free register at or after `next`, wrapping around.
-        const from_next = self.free & ~((@as(u16, 1) << @intCast(self.next)) - 1);
+        const from_next = self.free & ~((@as(u32, 1) << @intCast(self.next)) - 1);
         const reg: u8 = @ctz(if (from_next != 0) from_next else self.free);
-        self.free &= ~(@as(u16, 1) << @intCast(reg));
+        self.free &= ~(@as(u32, 1) << @intCast(reg));
         self.refs[reg] = 1;
-        self.next = (reg + 1) % alloc_count;
+        self.next = (reg + 1) % 32;
         return @intCast(reg);
+    }
+
+    /// A register for a result that one instruction computes from `x` and
+    /// `y`: one of them when the caller holds its only reference, else a
+    /// fresh one. The caller still releases its operands afterwards, which
+    /// leaves the result as the only owner of a reused register.
+    pub fn allocOver(self: *VStack, x: Reg, y: Reg) Error!Reg {
+        for ([_]Reg{ x, y }) |reg| {
+            if (reg != zr and self.refs[reg] == 1) return self.retain(reg);
+        }
+        return self.alloc();
     }
 
     pub fn retain(self: *VStack, reg: Reg) Reg {
@@ -178,7 +262,7 @@ pub const VStack = struct {
     pub fn releaseReg(self: *VStack, reg: Reg) void {
         if (reg == zr) return;
         self.refs[reg] -= 1;
-        if (self.refs[reg] == 0) self.free |= @as(u16, 1) << @intCast(reg);
+        if (self.refs[reg] == 0) self.free |= @as(u32, 1) << @intCast(reg);
     }
 
     pub fn release(self: *VStack, limbs: Limbs) void {
@@ -194,8 +278,8 @@ pub const VStack = struct {
     }
 
     /// Bit `r` is set when register `r` holds a value.
-    pub fn liveMask(self: *const VStack) u16 {
-        return ~self.free & all_free;
+    pub fn liveMask(self: *const VStack) u32 {
+        return ~self.free & alloc_mask;
     }
 
     fn holdsRegister(val: VVal) bool {
@@ -422,13 +506,96 @@ pub const VStack = struct {
     /// Writes every value to its home slot, moves `R.sp` to the top item and
     /// forgets all registers. Leaves the condition flags unchanged.
     pub fn flush(self: *VStack) Error!void {
-        for (self.items.items, 0..) |entry, index| {
-            if (!entry.synced) try self.store(entry.val, self.home(index));
-            self.releaseVal(entry.val);
-        }
-        const delta = 32 * (@as(i64, self.depth) - @as(i64, @intCast(self.items.items.len)));
-        try self.addOffset(R.sp, R.sp, delta);
+        return self.transfer(0);
+    }
+
+    /// `flush`, except that the top `carry` items go to their `carryRegs`
+    /// instead of their home slots. The code that follows must be a loop
+    /// header's register entry; the window itself is left as after a flush.
+    pub fn transfer(self: *VStack, carry: usize) Error!void {
+        try self.emitEdge(self.items.items, self.depth, carry);
+        for (self.items.items) |entry| self.releaseVal(entry.val);
         self.rebase();
+    }
+
+    /// Emits the code that leaves a block whose window is `items` over
+    /// `depth` entry slots: stores every unsynced value below the top `carry`
+    /// items, moves those items into their `carryRegs` and puts `R.sp` on the
+    /// top item. Changes neither the virtual stack nor the condition flags,
+    /// so it also serves a copy of the window taken at a conditional branch.
+    pub fn emitEdge(self: *VStack, items: []const Entry, depth: i32, carry: usize) Error!void {
+        const stored = items.len - carry;
+        for (items[0..stored], 0..) |entry, index| {
+            if (!entry.synced) try self.store(entry.val, edgeHome(depth, index));
+        }
+        try self.moveCarried(items, carry);
+        // Constants and memory read no register, so they go last.
+        for (0..carry) |position| {
+            const index = items.len - 1 - position;
+            const dest = carryRegs(position);
+            switch (items[index].val) {
+                .const_u256 => |value| for (dest, 0..) |reg, k| try self.e.movImm64(reg, limbOf(value, k)),
+                .reg64 => for (dest[1..]) |reg| try self.e.movz(reg, 0, 0),
+                .reg256 => |limbs| for (dest, limbs) |reg, source| {
+                    if (source == zr) try self.e.movz(reg, 0, 0);
+                },
+                .mem_slot => |offset| try self.loadInto(dest, offset),
+            }
+        }
+        try self.addOffset(R.sp, R.sp, 32 * (@as(i64, depth) - @as(i64, @intCast(items.len))));
+    }
+
+    fn edgeHome(depth: i32, index: usize) i32 {
+        return 32 * (depth - 1 - @as(i32, @intCast(index)));
+    }
+
+    /// The register-to-register part of an edge: a parallel move of the limbs
+    /// that carried items hold in registers to their `carryRegs`. A cycle is
+    /// broken through `T.a`.
+    fn moveCarried(self: *VStack, items: []const Entry, carry: usize) Error!void {
+        const count = 4 * max_carry;
+        // `source[d]` is the register whose value register `d` must receive.
+        var source: [count]Reg = @splat(zr);
+        var pending: usize = 0;
+        for (0..carry) |position| {
+            const limbs: Limbs = switch (items[items.len - 1 - position].val) {
+                .reg64 => |reg| .{ reg, zr, zr, zr },
+                .reg256 => |limbs| limbs,
+                .const_u256, .mem_slot => continue,
+            };
+            for (carryRegs(position), limbs) |dest, reg| {
+                if (reg == zr or reg == dest) continue;
+                source[dest] = reg;
+                pending += 1;
+            }
+        }
+        while (pending > 0) {
+            var moved = false;
+            for (0..count) |dest| {
+                if (source[dest] == zr or isSource(&source, @intCast(dest))) continue;
+                try self.e.mov(@intCast(dest), source[dest]);
+                source[dest] = zr;
+                pending -= 1;
+                moved = true;
+            }
+            if (moved) continue;
+            // Every pending destination is still read by another move: save
+            // one and let its readers take the copy.
+            const saved: Reg = for (0..count) |dest| {
+                if (source[dest] != zr) break @intCast(dest);
+            } else return;
+            try self.e.mov(T.a, saved);
+            for (&source) |*reg| {
+                if (reg.* == saved) reg.* = T.a;
+            }
+        }
+    }
+
+    fn isSource(source: []const Reg, reg: Reg) bool {
+        for (source) |other| {
+            if (other == reg) return true;
+        }
+        return false;
     }
 
     /// Records that code which ran on the flushed in-memory stack removed
@@ -485,7 +652,7 @@ test "flush writes only unsynced values and moves the stack pointer once" {
     try testing.expectEqualSlices(u32, &.{ 0xA93E7E9F, 0xA93F7E9F, 0xD1008294 }, e.words.items);
     try testing.expectEqual(@as(usize, 3), vs.len());
     try testing.expectEqual(@as(i32, 0), vs.home(2));
-    try testing.expectEqual(@as(u16, 0), vs.liveMask());
+    try testing.expectEqual(@as(u32, 0), vs.liveMask());
 }
 
 test "a full register file spills the deepest register value to its home" {
@@ -521,6 +688,80 @@ test "SWAP and DUP load memory entries, and a loaded entry stays synced" {
     try vs.flush();
     // Only the copy is stored: two stp and the stack pointer move.
     try testing.expectEqual(@as(usize, 5), e.words.items.len);
+}
+
+test "a loop header starts with its carried items in their registers" {
+    var e = Emitter.init(testing.allocator);
+    defer e.deinit();
+    var vs = VStack.init(testing.allocator, &e);
+    defer vs.deinit();
+    try vs.beginCarried(4, 2);
+    // The top item is in x0-x3, the one below in x4-x7; deeper ones in memory.
+    try testing.expectEqual(VVal{ .reg256 = .{ 0, 1, 2, 3 } }, vs.peek(0).?);
+    try testing.expectEqual(VVal{ .reg256 = .{ 4, 5, 6, 7 } }, vs.peek(1).?);
+    try testing.expectEqual(VVal{ .mem_slot = 64 }, vs.peek(2).?);
+    try testing.expectEqual(@as(u32, 0xFF), vs.liveMask());
+    try testing.expect(!vs.isFlushed());
+    // Their home slots are stale, so a flush stores both: four stp.
+    try vs.flush();
+    try testing.expectEqual(@as(usize, 4), e.words.items.len);
+    try testing.expect(vs.isFlushed());
+}
+
+test "an edge swaps carried items with a parallel move through the scratch register" {
+    var e = Emitter.init(testing.allocator);
+    defer e.deinit();
+    var vs = VStack.init(testing.allocator, &e);
+    defer vs.deinit();
+    try vs.beginCarried(2, 2);
+    try testing.expect(try vs.swap(1));
+    try vs.transfer(2);
+    // Four two-register cycles, three moves each, and nothing else: no
+    // store, no load, no stack pointer move.
+    try testing.expectEqual(@as(usize, 12), e.words.items.len);
+    // mov x16,x0 ; mov x0,x4 ; mov x4,x16
+    try testing.expectEqualSlices(u32, &.{ 0xAA0003F0, 0xAA0403E0, 0xAA1003E4 }, e.words.items[0..3]);
+    try testing.expectEqual(@as(u32, 0), vs.liveMask());
+}
+
+test "an edge stores what it does not carry and fills carried items from constants and memory" {
+    var e = Emitter.init(testing.allocator);
+    defer e.deinit();
+    var vs = VStack.init(testing.allocator, &e);
+    defer vs.deinit();
+    try vs.begin(2);
+    const reg = try vs.alloc();
+    try vs.push(.{ .reg64 = reg });
+    try vs.pushConst(5);
+    // Carry two of [memory, memory, register, 5]: the constant goes to
+    // x0-x3 and the register value to x4-x7. Neither memory item is touched.
+    try vs.transfer(2);
+    // mov x4,x0 ; four moves of the constant's limbs ; three zero limbs ;
+    // sub x20,x20,#64
+    try testing.expectEqual(@as(usize, 9), e.words.items.len);
+    try testing.expectEqual(@as(u32, 0xAA0003E4), e.words.items[0]);
+    try testing.expectEqual(@as(u32, 0xD1010294), e.words.items[8]);
+    // Carrying three reaches a memory item, which is loaded: two ldp.
+    e.words.clearRetainingCapacity();
+    try vs.transfer(3);
+    try testing.expectEqual(@as(usize, 6), e.words.items.len);
+}
+
+test "extend adds in-memory items below the window and keeps every home" {
+    var e = Emitter.init(testing.allocator);
+    defer e.deinit();
+    var vs = VStack.init(testing.allocator, &e);
+    defer vs.deinit();
+    try vs.begin(1);
+    try vs.pushConst(9);
+    try vs.extend(2);
+    try testing.expectEqual(@as(usize, 4), vs.len());
+    try testing.expectEqual(VVal{ .const_u256 = 9 }, vs.peek(0).?);
+    try testing.expectEqual(VVal{ .mem_slot = 0 }, vs.peek(1).?);
+    try testing.expectEqual(VVal{ .mem_slot = 32 }, vs.peek(2).?);
+    try testing.expectEqual(VVal{ .mem_slot = 64 }, vs.peek(3).?);
+    try testing.expectEqual(@as(i32, -32), vs.home(3));
+    try testing.expectEqual(@as(usize, 0), e.words.items.len);
 }
 
 test "addOffset splits large displacements and rejects those past 24 bits" {

@@ -5,7 +5,9 @@
 //! zero is `zr`: it costs no register and no instruction, so the same code
 //! lowers a 64-bit value in one or two instructions and a full word in a
 //! four-limb chain. Result limbs may share a register with an operand limb
-//! (retained) when the operation leaves that limb unchanged.
+//! (retained) when the operation leaves that limb unchanged, and ADD, SUB
+//! and the bitwise operations write a result limb over an operand limb that
+//! nothing else references (`VStack.allocOver`).
 //!
 //! Constants fold in `fold`; `codegen.zig` picks between folding, these
 //! lowerings and a runtime helper.
@@ -32,24 +34,48 @@ pub fn ctxOffset(comptime name: []const u8) u32 {
 
 /// a + b.
 pub fn add(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
+    return addWith(vs, a, b, 0);
+}
+
+/// Largest constant `addSmall` and `subSmall` take: one 12-bit immediate.
+pub const max_small = 4095;
+
+/// a + small, with the constant as an immediate. `a[0]` is a register.
+pub fn addSmall(vs: *VStack, a: Limbs, small: u32) Error!Limbs {
+    return addWith(vs, a, vstack.zero_limbs, small);
+}
+
+/// a - small, with the constant as an immediate. `a[0]` is a register.
+pub fn subSmall(vs: *VStack, a: Limbs, small: u32) Error!Limbs {
+    return subWith(vs, a, vstack.zero_limbs, small);
+}
+
+/// a + b + small. A nonzero `small` needs `a[0]` in a register and `b` zero.
+fn addWith(vs: *VStack, a: Limbs, b: Limbs, small: u32) Error!Limbs {
     var out: Limbs = vstack.zero_limbs;
     errdefer vs.release(out);
     var carry = false;
     for (0..4) |k| {
         const x = a[k];
         const y = b[k];
+        if (k == 0 and small != 0) {
+            out[0] = try vs.allocOver(x, zr);
+            try vs.e.addsImm(out[0], x, small);
+            carry = true;
+            continue;
+        }
         if (!carry) {
             if (x == zr or y == zr) {
                 // Adding zero without a carry in: the limb passes through.
                 out[k] = vs.retain(if (x == zr) y else x);
                 continue;
             }
-            out[k] = try vs.alloc();
+            out[k] = try vs.allocOver(x, y);
             try vs.e.adds(out[k], x, y);
             carry = true;
             continue;
         }
-        out[k] = try vs.alloc();
+        out[k] = try vs.allocOver(x, y);
         if (x == zr and y == zr) {
             // 0 + 0 + carry cannot carry out.
             try vs.e.adc(out[k], zr, zr);
@@ -63,6 +89,11 @@ pub fn add(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
 
 /// a - b.
 pub fn sub(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
+    return subWith(vs, a, b, 0);
+}
+
+/// a - b - small. A nonzero `small` needs `a[0]` in a register and `b` zero.
+fn subWith(vs: *VStack, a: Limbs, b: Limbs, small: u32) Error!Limbs {
     var out: Limbs = vstack.zero_limbs;
     errdefer vs.release(out);
     var borrow = false;
@@ -71,12 +102,18 @@ pub fn sub(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
     for (0..4) |k| {
         const x = a[k];
         const y = b[k];
+        if (k == 0 and small != 0) {
+            out[0] = try vs.allocOver(x, zr);
+            try vs.e.subsImm(out[0], x, small);
+            borrow = true;
+            continue;
+        }
         if (!borrow) {
             if (y == zr) {
                 out[k] = vs.retain(x);
                 continue;
             }
-            out[k] = try vs.alloc();
+            out[k] = try vs.allocOver(x, y);
             try vs.e.subs(out[k], x, y);
             borrow = true;
             continue;
@@ -92,7 +129,7 @@ pub fn sub(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
             continue;
         }
         fill = zr;
-        out[k] = try vs.alloc();
+        out[k] = try vs.allocOver(x, y);
         try vs.e.sbcs(out[k], x, y);
     }
     return out;
@@ -158,7 +195,7 @@ pub fn logic(vs: *VStack, kind: Kind, a: Limbs, b: Limbs) Error!Limbs {
                     out[k] = vs.retain(x);
                     continue;
                 }
-                out[k] = try vs.alloc();
+                out[k] = try vs.allocOver(x, y);
                 try vs.e.andReg(out[k], x, y);
             },
             .or_, .xor => {
@@ -170,7 +207,7 @@ pub fn logic(vs: *VStack, kind: Kind, a: Limbs, b: Limbs) Error!Limbs {
                     if (kind == .or_) out[k] = vs.retain(x);
                     continue;
                 }
-                out[k] = try vs.alloc();
+                out[k] = try vs.allocOver(x, y);
                 if (kind == .or_) try vs.e.orr(out[k], x, y) else try vs.e.eor(out[k], x, y);
             },
             else => return error.UnsupportedOpcode,
@@ -191,7 +228,7 @@ pub fn andConst(vs: *VStack, a: Limbs, mask: u256) Error!Limbs {
             out[k] = vs.retain(a[k]);
             continue;
         }
-        out[k] = try vs.alloc();
+        out[k] = try vs.allocOver(a[k], zr);
         try vs.e.movImm64(T.a, bits);
         try vs.e.andReg(out[k], a[k], T.a);
     }
@@ -203,7 +240,7 @@ pub fn not(vs: *VStack, a: Limbs) Error!Limbs {
     var out: Limbs = vstack.zero_limbs;
     errdefer vs.release(out);
     for (0..4) |k| {
-        out[k] = try vs.alloc();
+        out[k] = try vs.allocOver(a[k], zr);
         try vs.e.orn(out[k], zr, a[k]);
     }
     return out;
@@ -440,9 +477,10 @@ test "64-bit ADD is adds plus one carry limb; a zero operand costs nothing" {
     const a = try f.operand(narrow);
     const b = try f.operand(narrow);
     const sum = try add(&f.vs, a, b);
-    // adds x2,x0,x1 ; adc x3,xzr,xzr: the carry becomes limb 1, never lost.
-    try testing.expectEqualSlices(u32, &.{ 0xAB010002, 0x9A1F03E3 }, f.e.words.items);
-    try testing.expectEqual(Limbs{ 2, 3, zr, zr }, sum);
+    // adds x0,x0,x1 ; adc x2,xzr,xzr: the sum replaces the operand nothing
+    // else holds, and the carry becomes limb 1, never lost.
+    try testing.expectEqualSlices(u32, &.{ 0xAB010000, 0x9A1F03E2 }, f.e.words.items);
+    try testing.expectEqual(Limbs{ 0, 2, zr, zr }, sum);
     const same = try add(&f.vs, a, vstack.zero_limbs);
     try testing.expectEqual(a, same);
     try testing.expectEqual(@as(usize, 2), f.e.words.items.len);
@@ -455,10 +493,10 @@ test "64-bit SUB propagates the borrow into three shared upper limbs" {
     const a = try f.operand(narrow);
     const b = try f.operand(narrow);
     const diff = try sub(&f.vs, a, b);
-    // subs x2,x0,x1 ; sbcs x3,xzr,xzr: limbs 1..3 are all ones exactly on a borrow.
-    try testing.expectEqualSlices(u32, &.{ 0xEB010002, 0xFA1F03E3 }, f.e.words.items);
-    try testing.expectEqual(Limbs{ 2, 3, 3, 3 }, diff);
-    try testing.expectEqual(@as(u32, 3), f.vs.refs[3]);
+    // subs x0,x0,x1 ; sbcs x2,xzr,xzr: limbs 1..3 are all ones exactly on a borrow.
+    try testing.expectEqualSlices(u32, &.{ 0xEB010000, 0xFA1F03E2 }, f.e.words.items);
+    try testing.expectEqual(Limbs{ 0, 2, 2, 2 }, diff);
+    try testing.expectEqual(@as(u32, 3), f.vs.refs[2]);
 }
 
 test "64-bit MUL is mul plus umulh; full MUL is the four-column schoolbook" {
@@ -488,9 +526,9 @@ test "AND with the 160-bit address mask touches only limb 2" {
     defer f.deinit();
     const a = try f.operand(wide);
     const masked = try andConst(&f.vs, a, (1 << 160) - 1);
-    // movz x16,#0xffff ; movk x16,#0xffff,lsl #16 ; and x4,x2,x16
+    // movz x16,#0xffff ; movk x16,#0xffff,lsl #16 ; and x2,x2,x16
     try testing.expectEqual(@as(usize, 3), f.e.words.items.len);
-    try testing.expectEqual(Limbs{ a[0], a[1], 4, zr }, masked);
+    try testing.expectEqual(Limbs{ a[0], a[1], a[2], zr }, masked);
 }
 
 test "constant shifts move whole limbs for free and split limbs with extr" {
@@ -543,6 +581,45 @@ test "comparisons of 64-bit values are one cmp; EQ of words is a ccmp chain" {
     try testing.expectEqual(@as(usize, 7), f.e.words.items.len);
     try testing.expectEqual(a64.Cond.lt, try compare(&f.vs, .slt, x, y));
     try testing.expectEqual(@as(usize, 11), f.e.words.items.len);
+}
+
+test "ADD and SUB of a small constant use an immediate and keep the chain" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(wide);
+    const lowered = try subSmall(&f.vs, a, 1);
+    // subs x0,x0,#1 ; sbcs x1,x1,xzr ; sbcs x2,x2,xzr ; sbcs x3,x3,xzr
+    try testing.expectEqualSlices(u32, &.{ 0xF1000400, 0xFA1F0021, 0xFA1F0042, 0xFA1F0063 }, f.e.words.items);
+    try testing.expectEqual(a, lowered);
+    var g: Fixture = undefined;
+    try g.init();
+    defer g.deinit();
+    const b = try g.operand(narrow);
+    const more = try addSmall(&g.vs, b, max_small);
+    // adds x0,x0,#4095 ; adc x1,xzr,xzr: the carry out of 64 bits is kept.
+    try testing.expectEqualSlices(u32, &.{ 0xB13FFC00, 0x9A1F03E1 }, g.e.words.items);
+    try testing.expectEqual(Limbs{ 0, 1, zr, zr }, more);
+}
+
+test "a shared operand register is never overwritten by a result" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = try f.operand(narrow);
+    const b = try f.operand(narrow);
+    // A second reference, as DUP leaves: the sum must go to a new register.
+    _ = f.vs.retain(a[0]);
+    _ = f.vs.retain(b[0]);
+    const sum = try add(&f.vs, a, b);
+    // adds x2,x0,x1 ; adc x3,xzr,xzr
+    try testing.expectEqualSlices(u32, &.{ 0xAB010002, 0x9A1F03E3 }, f.e.words.items);
+    try testing.expectEqual(Limbs{ 2, 3, zr, zr }, sum);
+    // One operand shared, the other not: the unshared one takes the result.
+    const c = try f.operand(narrow);
+    const diff = try sub(&f.vs, a, c);
+    try testing.expectEqual(c[0], diff[0]);
+    try testing.expectEqual(@as(u32, 2), f.vs.refs[a[0]]);
 }
 
 test "fold matches u256 semantics at the edges" {

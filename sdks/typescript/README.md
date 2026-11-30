@@ -70,10 +70,50 @@ Every state, simulation, and transaction method works across mainnet, `tracing` 
 | `GuillotineEvm.create(block, { hardfork: 'cancun' })` | Select Shanghai, Cancun, Prague, or Osaka semantics |
 | `call(params)` | Execute message call or CREATE/CREATE2 and commit state |
 | `simulate(params)` | Execute CALL without committing state |
+| `GuillotineEvm.create(block, { enableJit: true, jitHotThreshold: 2 })` | Choose execution tiers (see below) |
 | `executeTx(params)` | Full Ethereum transaction lifecycle (fees, nonce, refunds, floor, caps) |
+| `executeBlockParallel(txs, { threads })` | Execute one block on Block-STM workers; results and post-state equal serial `executeTx` |
+| `getExecutionOptions()`, `getJitStats()` | The tiers the EVM runs with, and its JIT counters (`null` without the JIT) |
+| `GuillotineEvm.jitSupported()` | Whether the native library can run JIT code on this host |
 | `setBlockInfo(block)` | Update block context in place without recreating the EVM |
 | `setBalance`, `getBalance`, `setNonce`, `getNonce` | Account balance and nonce access |
 | `setCode`, `getCode`, `setStorage`, `getStorage` | Bytecode and storage slot access |
+
+### Execution tiers
+
+Tiers change how fast code runs, never what it computes. Every combination returns the same results, gas and state.
+
+| Option | Default | Tier |
+| --- | --- | --- |
+| `enableColdTier0` | `true` | Tier 0: baseline interpreter for code that misses the dispatch cache |
+| `coldTier0OsrGas` | `50000n` | Static gas before a Tier 0 loop promotes to Tier 1. Tier 0 accepts the build value; the option is ignored when Tier 0 is disabled |
+| `enableFusion` | `true` | Tier 1: fuse common opcode sequences into one dispatch step |
+| `enableJit` | `false` | Tier 2: native code for hot contracts (AArch64 and x86_64) |
+| `jitHotThreshold` | `2` | Calls of one code hash before it compiles |
+
+```ts
+using evm = await GuillotineEvm.create({}, { enableJit: true, jitHotThreshold: 2 })
+const stats = await evm.getJitStats() // { nativeFrames, interpretedFrames, unhashedFrames, compileFailures }
+```
+
+Tier options select an Osaka EVM and cannot be combined with `tracing`, `callTracer` or `hardfork`.
+
+### Parallel block execution
+
+`executeBlockParallel` runs the transactions of one block on Block-STM worker threads and commits the post-state. The result is deterministic: for every `threads` value (1 to 256, default 4) the per-transaction results and the post-state equal calling `executeTx` for each transaction in order.
+
+```ts
+const block = await evm.executeBlockParallel(
+	[
+		{ from: alice, to: bob, nonce: 0n, gasLimit: 21_000n, value: U256.fromBigInt(1n), maxFeePerGas: fee },
+		{ from: carol, to: contract, nonce: 0n, gasLimit: 100_000n, maxFeePerGas: fee },
+	],
+	{ threads: 4 },
+)
+for (const tx of block.results) console.log(tx.success, tx.gasUsed, tx.output.toHex(), tx.logs)
+```
+
+It needs an Osaka EVM (the default) and transactions of type 0, 1 or 2. A transaction that fails admission (nonce, balance, intrinsic gas, EIP-7825 gas cap, fee caps) makes the block invalid: the call throws `ExecutionFailed` naming the transaction index, and the state is unchanged.
 
 ## Develop
 
@@ -85,8 +125,9 @@ cd sdks/typescript
 bun install
 bun run build          # dist/ via tsup
 bun run typecheck
-bun test               # Bun FFI test suite (341 tests)
+bun test               # Bun FFI test suite (353 tests)
 npm run test:node      # Node.js native Node-API E2E test suite
+bun run test:napi      # the Node-API addon under Bun: tiers and parallel blocks
 bun run lint:package   # publint --strict + attw
 ```
 

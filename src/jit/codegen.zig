@@ -3,9 +3,16 @@
 //! Stack: inside a basic block the EVM stack is a compile-time virtual stack
 //! (`vstack.zig`). PUSH, DUP, SWAP and POP emit nothing, constants fold, and
 //! arithmetic runs on register limbs (`lower.zig`). The virtual stack is
-//! written back to memory at block boundaries and before every call that
-//! reads the stack through the context, so each block starts and ends with
-//! the stack in memory and `R.sp` on its top item.
+//! written back to memory before every call that reads the stack through the
+//! context and wherever a block is entered from more than one place, with
+//! two exceptions that keep values in registers across blocks:
+//! - A short JUMPI window continues through fallthrough. Its taken edge uses
+//!   a stub after the last block. A large window is materialized once before
+//!   the branch and its taken edge goes to the in-memory entry.
+//! - A loop header (`Block.carry > 0`) has a register entry that takes its
+//!   top `carry` items in fixed registers. Static jumps and fall-through use
+//!   it; its JUMPDEST label is an entry stub, also after the last block, that
+//!   runs the same checks, loads those items and joins the block body.
 //!
 //! Gas: each block is cut into segments that end at GAS or at an opcode with
 //! dynamic gas (EXP, MLOAD, MSTORE, MSTORE8, MCOPY, KECCAK256, RETURN,
@@ -24,12 +31,12 @@
 //! dynamic jump, and it ends at the last JUMPDEST.
 //!
 //! Native register map inside a compiled function:
-//!   x0-x13 virtual stack values  x14-x17 scratch
+//!   x0-x13, x26-x28 virtual stack values  x14-x17 scratch
 //!   x19 ctx  x20 stack top  x21 gas  x22 stack base  x23 stack limit
 //!   x24 helpers table  x25 instruction budget.
-//! The native frame is 192 bytes: 80 for the saved registers (and a slot for
-//! a slow-path routine's return address) and 112 where that routine parks
-//! x0-x13 around a helper call (`fast_paths.zig`).
+//! The native frame is 224 bytes: 80 for x19-x25, the frame record and a
+//! slow-path routine's return address, 112 where that routine parks x0-x13
+//! around a helper call (`fast_paths.zig`), and 32 for x26-x28.
 
 const std = @import("std");
 const root = @import("root.zig");
@@ -66,9 +73,26 @@ const unbound = std.math.maxInt(u32);
 
 const Fixup = struct { at: u32, label: Label, kind: a64.FixupKind };
 
+/// The taken side of a conditional branch that has work to do before it
+/// reaches `target`: `VStack.emitEdge` on the window copied to `Codegen.saved`.
+const Edge = struct { entry: Label, target: Label, start: u32, len: u32, depth: i32, carry: u8 };
+
+/// The JUMPDEST entry of loop header `index`; `body` follows its checks.
+const HeaderEntry = struct { index: u32, body: Label };
+
+/// A block that continues its predecessor's window starts over in memory
+/// when the window is longer than this, which bounds the copy an edge takes.
+const max_continued_window = 64;
+
+/// Keep branch stubs small. Larger windows are materialized once before
+/// the conditional branch so both successors share that writeback.
+const max_edge_window = 8;
+
 /// Bytes of the native frame, and where the register save area starts in it.
-pub const frame_size = 192;
+pub const frame_size = 224;
 pub const save_base = 80;
+/// Where the prologue keeps x26-x28.
+const preserved_base = 192;
 
 pub const Codegen = struct {
     allocator: std.mem.Allocator,
@@ -79,8 +103,9 @@ pub const Codegen = struct {
     exp_byte_gas: u8,
     /// Charge every block against the instruction budget.
     count_budget: bool = true,
-    /// Byte offset of each label, or `unbound`. Block `i` owns label
-    /// `fixed_labels + i`; labels after the blocks are local.
+    /// Byte offset of each label, or `unbound`. Block `i` owns the labels
+    /// `fixed_labels + i` and `fixed_labels + blocks + i`; later ones are
+    /// local.
     labels: std.ArrayList(u32) = .empty,
     fixups: std.ArrayList(Fixup) = .empty,
     /// Set by the first dynamic jump that needs the table.
@@ -92,6 +117,10 @@ pub const Codegen = struct {
     slows: std.ArrayList(fast_paths.Slow) = .empty,
     /// The shared slow-path routines some slow path calls.
     routines: [routine_count]bool = @splat(false),
+    /// Edge stubs and loop-header entry stubs, placed after the last block.
+    edges: std.ArrayList(Edge) = .empty,
+    saved: std.ArrayList(vstack.Entry) = .empty,
+    headers: std.ArrayList(HeaderEntry) = .empty,
 
     // Fixed labels, allocated first in this order.
     pub const epilogue: Label = 0;
@@ -134,10 +163,19 @@ pub const Codegen = struct {
         self.fixups.deinit(self.allocator);
         self.vs.deinit();
         self.slows.deinit(self.allocator);
+        self.edges.deinit(self.allocator);
+        self.saved.deinit(self.allocator);
+        self.headers.deinit(self.allocator);
     }
 
+    /// The entry of block `index` with the whole stack in memory.
     fn blockLabel(index: usize) Label {
         return @intCast(fixed_labels + index);
+    }
+
+    /// The register entry of loop header `index`.
+    fn carryLabel(self: *const Codegen, index: usize) Label {
+        return @intCast(fixed_labels + self.an.blocks.items.len + index);
     }
 
     pub fn newLabel(self: *Codegen) error{OutOfMemory}!Label {
@@ -199,7 +237,7 @@ pub const Codegen = struct {
         try self.e.subs(reg, reg, T.a);
     }
 
-    fn chargeGas(self: *Codegen, amount: u64) Error!void {
+    pub fn chargeGas(self: *Codegen, amount: u64) Error!void {
         if (amount == 0) return;
         try self.subsConst(R.gas, amount);
         try self.bcond(.lt, exit_oog);
@@ -213,6 +251,8 @@ pub const Codegen = struct {
         try e.stp(21, 22, a64.sp, 32, .offset);
         try e.stp(23, 24, a64.sp, 48, .offset);
         try e.stp(R.budget, a64.xzr, a64.sp, 64, .offset);
+        try e.stp(26, 27, a64.sp, preserved_base, .offset);
+        try e.str(28, a64.sp, preserved_base + 16);
         try e.mov(R.ctx, 0);
         try e.ldr(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.ldr(R.base, R.ctx, ctxOffset("stack_base"));
@@ -246,6 +286,8 @@ pub const Codegen = struct {
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.str(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.strW(0, R.ctx, ctxOffset("exit_code"));
+        try e.ldr(28, a64.sp, preserved_base + 16);
+        try e.ldp(26, 27, a64.sp, preserved_base, .offset);
         try e.ldp(R.budget, a64.xzr, a64.sp, 64, .offset);
         try e.ldp(23, 24, a64.sp, 48, .offset);
         try e.ldp(21, 22, a64.sp, 32, .offset);
@@ -271,7 +313,7 @@ pub const Codegen = struct {
     /// Flushes the virtual stack, stores stack pointer and gas, calls
     /// `helper(ctx[, arg])`, reloads, and exits on a nonzero return code.
     /// The helper removed `pops` stack items and added `pushes`.
-    fn ctxCall(self: *Codegen, offset: u32, arg: ?u16, pops: usize, pushes: usize) Error!void {
+    pub fn ctxCall(self: *Codegen, offset: u32, arg: ?u16, pops: usize, pushes: usize) Error!void {
         const e = &self.e;
         try self.vs.flush();
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
@@ -329,9 +371,68 @@ pub const Codegen = struct {
         try e.br(T.a);
     }
 
-    pub fn staticTarget(self: *Codegen, target: u256) Label {
-        const index = self.an.destBlock(target) orelse return exit_invalid_jump;
-        return blockLabel(index);
+    /// Number of items the edge from the current window to block `index`
+    /// passes in registers.
+    fn carryTo(self: *const Codegen, index: usize) u8 {
+        const carry = self.an.blocks.items[index].carry;
+        return if (self.vs.len() >= carry) carry else 0;
+    }
+
+    /// Leaves the current block for block `index`, which is the next block
+    /// when `adjacent` is set.
+    fn leaveTo(self: *Codegen, index: usize, adjacent: bool) Error!void {
+        const carry = self.carryTo(index);
+        try self.vs.transfer(carry);
+        if (carry > 0) {
+            // A loop header starts with its register entry.
+            if (!adjacent) try self.b(self.carryLabel(index));
+            return;
+        }
+        if (!adjacent or self.an.blocks.items[index].carry > 0) try self.b(blockLabel(index));
+    }
+
+    /// Branches to the JUMPDEST at `target` when `cond` holds, and otherwise
+    /// continues with the virtual stack unchanged. Emits no flag-changing
+    /// code before the branch.
+    pub fn branchTo(self: *Codegen, cond: a64.Cond, target: u256) Error!void {
+        const vs = &self.vs;
+        // An invalid jump is an exceptional halt, which discards the stack.
+        const index = self.an.destBlock(target) orelse return self.bcond(cond, exit_invalid_jump);
+        if (vs.len() > max_edge_window) {
+            try vs.flush(); // Keeps the condition flags for b.cond intact.
+            return self.bcond(cond, blockLabel(index));
+        }
+        const carry = self.carryTo(index);
+        if (carry == 0 and vs.isFlushed()) return self.bcond(cond, blockLabel(index));
+        const entry = try self.newLabel();
+        try self.edges.append(self.allocator, .{
+            .entry = entry,
+            .target = if (carry > 0) self.carryLabel(index) else blockLabel(index),
+            .start = @intCast(self.saved.items.len),
+            .len = @intCast(vs.len()),
+            .depth = vs.depth,
+            .carry = carry,
+        });
+        try self.saved.appendSlice(self.allocator, vs.items.items);
+        try self.bcond(cond, entry);
+    }
+
+    fn emitEdgeStub(self: *Codegen, edge: Edge) Error!void {
+        self.bind(edge.entry);
+        try self.vs.emitEdge(self.saved.items[edge.start..][0..edge.len], edge.depth, edge.carry);
+        try self.b(edge.target);
+    }
+
+    /// The JUMPDEST entry of a loop header: the block's checks on the
+    /// in-memory stack, then its carried items into their registers.
+    fn emitHeaderEntry(self: *Codegen, header: HeaderEntry) Error!void {
+        const block = self.an.blocks.items[header.index];
+        self.bind(blockLabel(header.index));
+        try self.blockChecks(block, block.min_stack, block.max_growth);
+        for (0..block.carry) |position| {
+            try self.vs.loadInto(vstack.carryRegs(position), 32 * @as(i32, @intCast(position)));
+        }
+        try self.b(header.body);
     }
 
     /// Static gas of the segment that starts at `start`, within one block.
@@ -347,28 +448,64 @@ pub const Codegen = struct {
         return total;
     }
 
-    fn emitBlock(self: *Codegen, index: usize) Error!void {
+    /// The checks every block entry makes: instruction budget, static gas of
+    /// the first segment, `items` stack items at and below `R.sp`, and room
+    /// for `growth` more above it.
+    fn blockChecks(self: *Codegen, block: analysis.Block, items: u64, growth: i64) Error!void {
         const e = &self.e;
-        const block = self.an.blocks.items[index];
-        self.bind(blockLabel(index));
-
         if (self.count_budget) {
             try self.subsConst(R.budget, block.count);
             try self.bcond(.lo, exit_budget);
         }
         try self.chargeGas(self.segmentGas(block.start_pc, block.end_pc));
-        if (block.min_stack > 0) {
+        if (items > 0) {
             try e.sub(T.a, R.base, R.sp);
-            try self.cmpConst(T.a, @as(u64, block.min_stack) * 32);
+            try self.cmpConst(T.a, items * 32);
             try self.bcond(.lo, exit_underflow);
         }
-        if (block.max_growth > 0) {
+        if (growth > 0) {
             try e.sub(T.a, R.sp, R.limit);
-            try self.cmpConst(T.a, @as(u64, block.max_growth) * 32);
+            try self.cmpConst(T.a, @as(u64, @intCast(growth)) * 32);
             try self.bcond(.lo, exit_overflow);
         }
+    }
 
-        try self.vs.begin(block.min_stack);
+    /// Starts block `index` and leaves the virtual stack ready for its first
+    /// instruction.
+    fn enterBlock(self: *Codegen, index: usize) Error!void {
+        const vs = &self.vs;
+        const blocks = self.an.blocks.items;
+        const block = blocks[index];
+        if (block.carry > 0) {
+            // Carried items exist: the edge that passes them had them in its
+            // window. Only deeper items still need the underflow check.
+            self.bind(self.carryLabel(index));
+            try self.blockChecks(block, if (block.min_stack > block.carry) block.min_stack else 0, block.max_growth);
+            const body = try self.newLabel();
+            self.bind(body);
+            try self.headers.append(self.allocator, .{ .index = @intCast(index), .body = body });
+            return vs.beginCarried(block.min_stack, block.carry);
+        }
+        self.bind(blockLabel(index));
+        const continues = index > 0 and !block.is_dest and blocks[index - 1].falls_through;
+        if (!continues or vs.len() > max_continued_window) {
+            if (continues) try vs.flush();
+            try self.blockChecks(block, block.min_stack, block.max_growth);
+            return vs.begin(block.min_stack);
+        }
+        // The window covers `depth` items at and below `R.sp` and its top is
+        // `len - depth` items above `R.sp`.
+        const len: i64 = @intCast(vs.len());
+        const extra: u64 = @intCast(@max(0, @as(i64, block.min_stack) - len));
+        const items = if (extra > 0) @as(u64, @intCast(vs.depth)) + extra else 0;
+        try self.blockChecks(block, items, @as(i64, block.max_growth) + len - vs.depth);
+        try vs.extend(extra);
+    }
+
+    fn emitBlock(self: *Codegen, index: usize) Error!void {
+        const blocks = self.an.blocks.items;
+        const block = blocks[index];
+        try self.enterBlock(index);
         var pc: u32 = block.start_pc;
         var segment_ended = false;
         while (pc < block.end_pc) {
@@ -377,10 +514,13 @@ pub const Codegen = struct {
             segment_ended = instr.kind.endsSegment();
             pc = try self.emitInstr(instr, block.end_pc);
         }
-        if (block.falls_through) {
+        if (!block.falls_through) return;
+        if (index + 1 == blocks.len) {
             try self.vs.flush();
-            if (index + 1 == self.an.blocks.items.len) try self.exitWith(.stop);
+            return self.exitWith(.stop);
         }
+        // A block that is not a JUMPDEST continues with this virtual stack.
+        if (blocks[index + 1].is_dest) try self.leaveTo(index + 1, true);
     }
 
     /// Emits one instruction and returns the pc of the next one to emit. A
@@ -420,7 +560,7 @@ pub const Codegen = struct {
             .mstore8 => try fast_paths.store(self, .mstore8),
             .exp => try self.ctxCall(instr.shape().helper, self.exp_byte_gas, 2, 1),
             .keccak => try self.ctxCall(instr.shape().helper, null, 2, 1),
-            .mcopy => try self.ctxCall(instr.shape().helper, null, 3, 0),
+            .mcopy => try fast_paths.copy(self, instr),
             .host, .host_exit => try self.emitHost(instr),
             .stop, .invalid, .jumpdest, .ret, .revert, .jump, .jumpi => try self.emitControl(instr.kind),
             .unsupported => return error.UnsupportedOpcode,
@@ -455,9 +595,9 @@ pub const Codegen = struct {
                 const flag = try vs.toRegs(condition);
                 try lower.testZero(vs, flag);
                 vs.release(flag);
+                const limbs = target orelse return self.branchTo(.ne, dest.const_u256);
                 // The flush changes no flag and no register `target` owns.
                 try vs.flush();
-                const limbs = target orelse return self.bcond(.ne, self.staticTarget(dest.const_u256));
                 const skip = try self.newLabel();
                 try self.bcond(.eq, skip);
                 try self.dynamicJump(limbs);
@@ -471,8 +611,8 @@ pub const Codegen = struct {
     fn emitJump(self: *Codegen, dest: VVal) Error!void {
         const vs = &self.vs;
         if (dest == .const_u256) {
-            try vs.flush();
-            return self.b(self.staticTarget(dest.const_u256));
+            const index = self.an.destBlock(dest.const_u256) orelse return self.b(exit_invalid_jump);
+            return self.leaveTo(index, false);
         }
         const limbs = try vs.toRegs(dest);
         try vs.flush();
@@ -490,10 +630,12 @@ pub const Codegen = struct {
         try self.e.words.ensureTotalCapacity(self.allocator, self.code.len * 5 + 256);
         try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 2 + 64);
         try self.fixups.ensureTotalCapacity(self.allocator, blocks.len * 8 + 64);
-        try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + blocks.len);
+        try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 2 * blocks.len);
         try self.prologue();
         for (0..blocks.len) |index| try self.emitBlock(index);
         // After the last block, where no block can fall into them.
+        for (self.edges.items) |edge| try self.emitEdgeStub(edge);
+        for (self.headers.items) |header| try self.emitHeaderEntry(header);
         for (self.slows.items) |slow| try fast_paths.emitSlow(self, slow);
         for (std.enums.values(fast_paths.Routine)) |routine| {
             if (self.routines[@backingInt(routine)]) try fast_paths.emitRoutine(self, routine);
@@ -526,3 +668,24 @@ pub const Codegen = struct {
         }
     }
 };
+
+test "a short conditional edge keeps its window and a larger one shares writeback" {
+    const allocator = std.testing.allocator;
+    inline for (.{ max_edge_window, max_edge_window + 1 }) |slots| {
+        // Keep ordinary constants live across a single calldata-dependent
+        // branch. Both destinations stop with the original values intact.
+        const initial: [slots]u8 = @splat(0x5f);
+        const code = initial ++ [_]u8{
+            0x5f, 0x35, 0x15, 0x60, slots + 7, 0x57, 0x00, 0x5b, 0x00,
+        };
+        const kinds = analysis.kindTable(.{});
+        var an: Analysis = .{};
+        defer an.deinit(allocator);
+        try std.testing.expect(try analysis.analyze(allocator, &code, &kinds, &an));
+        var cg = Codegen.init(allocator, &code, &kinds, &an, 50);
+        defer cg.deinit();
+        _ = try cg.generate();
+        const expected: usize = if (slots <= max_edge_window) 1 else 0;
+        try std.testing.expectEqual(expected, cg.edges.items.len);
+    }
+}
