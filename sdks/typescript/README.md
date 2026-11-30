@@ -86,7 +86,7 @@ Tiers change how fast code runs, never what it computes. Every combination retur
 | Option | Default | Tier |
 | --- | --- | --- |
 | `enableColdTier0` | `true` | Tier 0: baseline interpreter for code that misses the dispatch cache |
-| `coldTier0OsrGas` | `50000n` | Static gas before a Tier 0 loop promotes to Tier 1. A build constant: only the default is accepted |
+| `coldTier0OsrGas` | `50000n` | Static gas before a Tier 0 loop promotes to Tier 1. Tier 0 accepts the build value; the option is ignored when Tier 0 is disabled |
 | `enableFusion` | `true` | Tier 1: fuse common opcode sequences into one dispatch step |
 | `enableJit` | `false` | Tier 2: native code for hot contracts (AArch64 and x86_64) |
 | `jitHotThreshold` | `2` | Calls of one code hash before it compiles |
@@ -113,7 +113,7 @@ const block = await evm.executeBlockParallel(
 for (const tx of block.results) console.log(tx.success, tx.gasUsed, tx.output.toHex(), tx.logs)
 ```
 
-It needs an Osaka EVM (the default) and transactions of type 0, 1 or 2. A transaction that fails admission (nonce, balance, intrinsic gas, fee caps) makes the block invalid: the call throws `ExecutionFailed` naming the transaction index, and the state is unchanged.
+It needs an Osaka EVM (the default) and transactions of type 0, 1 or 2. A transaction that fails admission (nonce, balance, intrinsic gas, EIP-7825 gas cap, fee caps) makes the block invalid: the call throws `ExecutionFailed` naming the transaction index, and the state is unchanged.
 
 ## Develop
 

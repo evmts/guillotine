@@ -457,7 +457,8 @@ bool guillotine_jit_supported(void);
 EvmHandle * guillotine_evm_create_with_options(const BlockInfoFFI * block_info_ptr, const GuillotineExecutionOptions * options);
 /* The tiers a handle runs with. They are the effective ones: tracing and call
  * tracer handles report enable_cold_tier0 false, and a host without native
- * code support reports enable_jit false. */
+ * code support reports enable_jit false. An active JIT reports a threshold of
+ * at least one. Without a JIT cache, the reported threshold is two. */
 bool guillotine_get_execution_options(EvmHandle * handle, GuillotineExecutionOptions * options);
 /* JIT counters; false on a handle that has no JIT. */
 bool guillotine_get_jit_stats(EvmHandle * handle, GuillotineJitStats * stats);

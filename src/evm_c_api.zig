@@ -1857,7 +1857,7 @@ fn executeBlock(instance: anytype, txs: []const BlockTxFFI, threads: u32) ?*Bloc
 /// Workers run the default interpreter tiers whatever the handle's options are, and
 /// produce no trace.
 ///
-/// A transaction that fails admission (nonce, balance, intrinsic gas, fee caps)
+/// A transaction that fails admission (nonce, balance, intrinsic gas, EIP-7825 gas cap, fee caps)
 /// makes the block invalid: the function returns NULL, the error names the
 /// transaction, and the database is unchanged. Free the result with
 /// `guillotine_free_block_result`.

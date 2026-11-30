@@ -103,7 +103,8 @@ export interface ExecutionOptions {
 	enableColdTier0?: boolean
 	/**
 	 * Static gas a Tier 0 frame executes before a backward jump promotes it to Tier 1.
-	 * A constant of the native library build: only its default (50000) is accepted.
+	 * With Tier 0 enabled, the native library accepts its build value (50000).
+	 * With Tier 0 disabled, it ignores this option.
 	 */
 	coldTier0OsrGas?: bigint
 	/** Compile hot contracts to native code. Defaults to false. */
@@ -120,6 +121,7 @@ export interface ResolvedExecutionOptions {
 	coldTier0OsrGas: bigint
 	/** False on a host without native code support, whatever was requested. */
 	enableJit: boolean
+	/** At least one for an active JIT. Handles without a JIT cache report two. */
 	jitHotThreshold: number
 	enableFusion: boolean
 }
