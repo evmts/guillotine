@@ -205,19 +205,60 @@ pub fn frobeniusMapAssign(self: *Fp12Mont) void {
     self.* = self.frobeniusMap();
 }
 
+/// Raises a cyclotomic-subgroup element to the curve parameter
+/// t = 4965661367192848881 with 62 cyclotomic squarings and 17
+/// multiplications. `self` must be in the cyclotomic subgroup, as it is
+/// after the easy part of the final exponentiation.
+///
+/// Addition chain (binary exponents):
+///   _10001  = 1 + (1 << 4)        _10011  = _10 + _10001
+///   _10100  = 1 + _10011          _11001  = _1000 + _10001
+///   _100010 = 2 * _10001          _100111 = _10011 + _10100
+///   _101001 = _10 + _100111
+///   i27 = ((_100010 << 6) + _100 + _11001 << 7) + _11001
+///   i44 = ((i27 << 8) + _101001 + _10 << 6) + _10001
+///   i70 = (((i44 << 8) + _101001 << 6) + _101001) << 10
+///   t   = ((_100111 + i70) << 6) + _101001 + _1000
 pub fn powParamT(self: *const Fp12Mont) Fp12Mont {
-    const exp = curve_parameters.CURVE_PARAM_T_NAF;
-    var result = ONE;
-    var base = self.*;
-    for (exp) |bit| {
-        if (bit == 1) {
-            result.mulAssign(&base);
-        } else if (bit == -1) {
-            result.mulAssign(&base.unaryInverse());
-        }
-        base.squareCyclotomicAssign();
-    }
+    const x_10 = self.squareCyclotomic();
+    const x_100 = x_10.squareCyclotomic();
+    const x_1000 = x_100.squareCyclotomic();
+    const x_10001 = self.mul(&x_1000.squareCyclotomic());
+    const x_10011 = x_10.mul(&x_10001);
+    const x_10100 = self.mul(&x_10011);
+    const x_11001 = x_1000.mul(&x_10001);
+    const x_100111 = x_10011.mul(&x_10100);
+    const x_101001 = x_10.mul(&x_100111);
+
+    var result = x_10001.squareCyclotomic();
+    result.squareCyclotomicTimes(6);
+    result.mulAssign(&x_100);
+    result.mulAssign(&x_11001);
+    result.squareCyclotomicTimes(7);
+    result.mulAssign(&x_11001);
+
+    result.squareCyclotomicTimes(8);
+    result.mulAssign(&x_101001);
+    result.mulAssign(&x_10);
+    result.squareCyclotomicTimes(6);
+    result.mulAssign(&x_10001);
+
+    result.squareCyclotomicTimes(8);
+    result.mulAssign(&x_101001);
+    result.squareCyclotomicTimes(6);
+    result.mulAssign(&x_101001);
+    result.squareCyclotomicTimes(10);
+
+    result.mulAssign(&x_100111);
+    result.squareCyclotomicTimes(6);
+    result.mulAssign(&x_101001);
+    result.mulAssign(&x_1000);
     return result;
+}
+
+/// Applies `squareCyclotomic` `count` times in place.
+pub fn squareCyclotomicTimes(self: *Fp12Mont, count: usize) void {
+    for (0..count) |_| self.* = self.squareCyclotomic();
 }
 
 pub fn powParamTAssign(self: *Fp12Mont) void {
@@ -613,4 +654,31 @@ test "Fp12Mont.squareCyclotomic matches square on cyclotomic elements" {
         cyclotomic = cyclotomic.frobeniusMap().frobeniusMap().mul(&cyclotomic);
         try std.testing.expect(cyclotomic.square().equal(&cyclotomic.squareCyclotomic()));
     }
+}
+
+test "Fp12Mont.powParamT addition chain matches square-and-multiply" {
+    const pairing = @import("pairing.zig");
+    const seeds = [_]Fp12Mont{
+        fp12mont(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12),
+        fp12mont(2, 1, 1, 2, 3, 1, 1, 2, 3, 1, 2, 1),
+        fp12mont(curve_parameters.FP_MOD - 1, 0, 7, curve_parameters.FP_MOD - 2, 0, 3, 5, 0, 0, 11, 13, 1),
+    };
+    for (seeds) |seed| {
+        var element = try pairing.finalExponentiationEasyPart(&seed);
+        for (0..4) |_| {
+            try expectFp12MontEqual(element.pow(curve_parameters.CURVE_PARAM_T), element.powParamT());
+            element = element.powParamT();
+        }
+    }
+}
+
+test "Fp12Mont.squareCyclotomicTimes repeats the cyclotomic squaring" {
+    const pairing = @import("pairing.zig");
+    const seed = fp12mont(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+    const element = try pairing.finalExponentiationEasyPart(&seed);
+    var repeated = element;
+    repeated.squareCyclotomicTimes(0);
+    try expectFp12MontEqual(element, repeated);
+    repeated.squareCyclotomicTimes(5);
+    try expectFp12MontEqual(element.pow(32), repeated);
 }

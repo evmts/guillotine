@@ -182,11 +182,13 @@ pub fn finalExponentiationEasyPart(f: *const Fp12Mont) !Fp12Mont {
 
 //this is algorithm 6 from this paper: https://eprint.iacr.org/2015/192.pdf
 pub fn finalExponentiationHardPart(f: *const Fp12Mont) Fp12Mont {
+    // Every value here is in the cyclotomic subgroup, so each squaring is
+    // the cheaper cyclotomic one.
     var t0 = f.powParamT().unaryInverse();
 
-    t0.squareAssign();
+    t0.squareCyclotomicAssign();
 
-    var t1 = t0.square();
+    var t1 = t0.squareCyclotomic();
     t1.mulAssign(&t0);
 
     var t2 = t1.powParamT().unaryInverse();
@@ -195,7 +197,7 @@ pub fn finalExponentiationHardPart(f: *const Fp12Mont) Fp12Mont {
     t1 = t2;
     t1.mulAssign(&t3);
 
-    t3 = t2.square();
+    t3 = t2.squareCyclotomic();
     var t4 = t3.powParamT().unaryInverse();
 
     t4.unaryInverseAssign();
