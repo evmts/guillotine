@@ -322,7 +322,7 @@ pub fn Evm(config: EvmConfig) type {
             self.origin = origin;
             self.call_arena = arena;
             self.frame_memory = FrameMemory.init(allocator);
-            self.frame_stacks.initInPlace(allocator);
+            self.frame_stacks = FrameStackPool.init(allocator);
             self.host_failure = null;
             self.native_stack_limit = 0;
             self.large_stack_worker = null;
@@ -379,26 +379,15 @@ pub fn Evm(config: EvmConfig) type {
             const max_retained = 16;
 
             allocator: std.mem.Allocator,
-            /// One stack per call depth. `stacks[0]` is `first`; the rest are owned
-            /// heap buffers.
             stacks: std.ArrayList(Buffer) = .empty,
             in_use: usize = 0,
-            /// The outermost frame's stack. It lives in the `Evm`, so a transaction
-            /// without nested calls allocates no stack, and a host that reuses the
-            /// storage of an `Evm` reuses these pages too.
-            first: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined,
 
-            /// Initialize in place: `first` stays undefined and is never copied.
-            fn initInPlace(self: *FrameStackPool, allocator: std.mem.Allocator) void {
-                self.allocator = allocator;
-                self.stacks = .empty;
-                self.in_use = 0;
+            fn init(allocator: std.mem.Allocator) FrameStackPool {
+                return .{ .allocator = allocator };
             }
 
             fn deinit(self: *FrameStackPool) void {
-                if (self.stacks.items.len > 1) {
-                    for (self.stacks.items[1..]) |buffer| self.allocator.free(buffer);
-                }
+                for (self.stacks.items) |buffer| self.allocator.free(buffer);
                 self.stacks.deinit(self.allocator);
                 self.in_use = 0;
             }
@@ -408,16 +397,9 @@ pub fn Evm(config: EvmConfig) type {
                 if (self.in_use == self.stacks.items.len) {
                     @branchHint(.unlikely);
                     try self.stacks.ensureUnusedCapacity(self.allocator, 1);
-                    if (self.in_use == 0) {
-                        self.stacks.appendAssumeCapacity(&self.first);
-                    } else {
-                        const words = try self.allocator.alignedAlloc(Frame.WordType, .@"64", Frame.Stack.buffer_len);
-                        self.stacks.appendAssumeCapacity(words[0..Frame.Stack.buffer_len]);
-                    }
+                    const words = try self.allocator.alignedAlloc(Frame.WordType, .@"64", Frame.Stack.buffer_len);
+                    self.stacks.appendAssumeCapacity(words[0..Frame.Stack.buffer_len]);
                 }
-                // An idle `Evm` may have moved since the last transaction (`init`
-                // returns it by value), so the address of `first` is taken anew.
-                if (self.in_use == 0) self.stacks.items[0] = &self.first;
                 const buffer = self.stacks.items[self.in_use];
                 self.in_use += 1;
                 return buffer;
@@ -429,8 +411,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.in_use -|= 1;
             }
 
-            /// Free the stacks beyond `max_retained` that no frame uses. `first` is
-            /// at index 0 and `max_retained` is positive, so it is never freed.
+            /// Free the stacks beyond `max_retained` that no frame uses.
             fn trim(self: *FrameStackPool) void {
                 while (self.stacks.items.len > @max(self.in_use, max_retained)) {
                     const buffer = self.stacks.items[self.stacks.items.len - 1];
@@ -3890,40 +3871,6 @@ test "EVM call() entry point method" {
     try std.testing.expectEqual(@as(u64, 979_000), result.gas_left);
     try std.testing.expectEqual(@as(usize, 0), result.output.len);
     try std.testing.expectEqual(@as(u64, 1), ((try db.get_account(origin.bytes)) orelse Account.zero()).nonce);
-}
-
-test "outermost frame stack lives in the Evm and follows it when it moves" {
-    const allocator = std.testing.allocator;
-    var db = Database.init(allocator);
-    defer db.deinit();
-    const BerlinEvm = Evm(.{ .eips = eips.Eips{ .hardfork = .BERLIN } });
-    const origin = primitives.ZERO_ADDRESS;
-    const target = primitives.Address{ .bytes = @splat(0x42) };
-    // PUSH1 1, PUSH1 0, MSTORE, STOP
-    const code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x52, 0x00 };
-    var account = Account.zero();
-    account.nonce = 1;
-    account.code_hash = try db.set_code(&code);
-    try db.set_account(target.bytes, account);
-
-    var first = try BerlinEvm.init(allocator, &db, regression_block_info, regression_context, 0, origin);
-    var first_result = first.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 100_000 } });
-    defer first_result.deinit(allocator);
-    try std.testing.expect(first_result.success);
-    // One frame ran: its stack is the inline one, and no stack was allocated.
-    try std.testing.expectEqual(@as(usize, 0), first.frame_stacks.in_use);
-    try std.testing.expectEqual(@as(usize, 1), first.frame_stacks.stacks.items.len);
-    try std.testing.expect(first.frame_stacks.stacks.items[0] == &first.frame_stacks.first);
-
-    // An idle Evm may move. The next frame must use the stack at the new address.
-    var moved = first;
-    defer moved.deinit();
-    var moved_result = moved.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 100_000 } });
-    defer moved_result.deinit(allocator);
-    try std.testing.expect(moved_result.success);
-    try std.testing.expectEqual(first_result.gas_left, moved_result.gas_left);
-    try std.testing.expectEqual(@as(usize, 1), moved.frame_stacks.stacks.items.len);
-    try std.testing.expect(moved.frame_stacks.stacks.items[0] == &moved.frame_stacks.first);
 }
 
 test "EVM call() method routes to different handlers" {
