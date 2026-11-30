@@ -305,16 +305,16 @@ export const home = S.Factory.Home({
           type: "hero",
           title: "Guillotine",
           tagline: "An ultra-fast, formally verified Ethereum Virtual Machine written in Zig 0.17.1 with register-passing tailcall dispatch.",
-          text: "Passes 66,652 / 66,652 official Ethereum Execution Spec Tests (Frontier through Osaka), 55 Zean Lean 4 proofs, 32 SMT theorems, and ships native Zig, C ABI, and Bun FFI TypeScript surfaces.",
-          install: "zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.0.tar.gz",
+          text: "Passes 66,652 / 66,652 official Ethereum Execution Spec Tests (Frontier through Osaka), 55 Zean Lean 4 proofs, 78 SMT theorems, 19 LLVM IR proofs, and ships native Zig, C ABI, EVMC v12, and Node-API / Bun TypeScript surfaces.",
+          install: "zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz",
           actions: [
             { label: "Read Docs", url: "https://guillotine.tevm.sh" },
             { label: "Audit Report", url: "https://guillotine.tevm.sh/audit.html" },
             { label: "Wiki and History", url: "https://guillotine.tevm.sh/wiki.html" }
           ],
           announcement: {
-            label: "v0.1.0 Beta · 100% EEST + Zean direct Zig AIR to Lean 4.35 proofs",
-            url: "https://github.com/evmts/guillotine/releases/tag/v0.1.0"
+            label: "v0.1.1 Beta · 100% EEST + Wave 4 DOD superinstructions + Three-Tier Adaptive Execution",
+            url: "https://github.com/evmts/guillotine/releases/tag/v0.1.1"
           }
         },
         {
@@ -327,10 +327,10 @@ export const home = S.Factory.Home({
           type: "stats",
           stats: [
             { value: "66,652 / 66,652", label: "Official EEST (Frontier to Osaka)" },
-            { value: "1.43x vs revm", label: "Classic interpreter suite (M3 Max)" },
-            { value: "183 Lean + 42 SMT", label: "Machine-checked formal proofs" },
+            { value: "1.78x vs revm", label: "Cross-EVM warm geomean (#1 on 21/25, 1.24s 100-block 1T)" },
+            { value: "55 Zean + 78 SMT", label: "Machine-checked Lean 4 & SMT formal proofs" },
             { value: "116,384 / 116,384", label: "Zig to Lean 4 differential vectors" },
-            { value: "Zig · C · Bun TS", label: "Native package and C ABI surfaces" },
+            { value: "Zig · C · EVMC · TS", label: "Native package, C ABI, EVMC v12 & Node/Bun surfaces" },
             { value: "MIT", label: "Open source license" }
           ]
         },
@@ -395,7 +395,7 @@ export const home = S.Factory.Home({
             {
               label: "TypeScript",
               title: "@tevm/guillotine",
-              text: "Zero-overhead Bun FFI SDK shipping both prebuilds with 340 passing E2E and fuzz tests.",
+              text: "Zero-node-gyp Node-API (Node.js >= 20) and Bun FFI SDK shipping both prebuilds with 341 passing E2E and fuzz tests.",
               url: "https://www.npmjs.com/package/@tevm/guillotine"
             },
             {
