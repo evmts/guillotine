@@ -75,6 +75,23 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
                 return vs.pushLimbs(out);
             }
         }
+        // x + c, c + x and x - c for a small c: one immediate, no register.
+        const subtrahend = instr.kind == .sub and b_val == .const_u256;
+        if ((instr.kind == .add or subtrahend) and constant != 0 and constant <= lower.max_small) {
+            const limbs = try vs.toRegs(other);
+            if (limbs[0] != vstack.zr) {
+                const small: u32 = @intCast(constant);
+                const out = try if (subtrahend) lower.subSmall(vs, limbs, small) else lower.addSmall(vs, limbs, small);
+                vs.release(limbs);
+                return vs.pushLimbs(out);
+            }
+            // A zero low limb leaves nothing for the immediate to add to.
+            const la = try vs.toRegs(.{ .const_u256 = constant });
+            const out = if (subtrahend) try lower.sub(vs, limbs, la) else try lower.add(vs, limbs, la);
+            vs.release(limbs);
+            vs.release(la);
+            return vs.pushLimbs(out);
+        }
     }
     const la = try vs.toRegs(a);
     const lb = try vs.toRegs(b_val);
@@ -171,9 +188,8 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
     vs.release(la);
     vs.release(lb);
     if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
-        // The flush changes no flag, so the branch still sees the compare.
-        try vs.flush();
-        try cg.bcond(if (fused.inverted) cond.invert() else cond, cg.staticTarget(fused.target));
+        // The edge changes no flag, so the branch still sees the compare.
+        try cg.branchTo(if (fused.inverted) cond.invert() else cond, fused.target);
         return fused.next_pc;
     }
     try vs.pushLimbs(try lower.boolean(vs, cond));

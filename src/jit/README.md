@@ -1,41 +1,43 @@
 # `src/jit`
 
-Compiler from EVM bytecode to AArch64 machine code, with no dependency outside Zig `std`. It is a library with its own tests, and `Evm` runs hot contracts through it when `EvmConfig.enable_jit` is set (`evm_bridge.zig`).
+Compiler from EVM bytecode to AArch64 and x86-64 machine code, with no dependency outside Zig `std`. It is a library with its own tests, and `Evm` runs hot contracts through it when `EvmConfig.enable_jit` is set (`evm_bridge.zig`).
 
 ## Modules
 
 - **`root.zig`**: public API (`compile`, `assemble`, `Program`, `Assembly`, `RunGuard`, `Options`, `Fork`, `JitCache`, `ExitCode`, `JitContext`, `RuntimeHelpers`, `HostHelpers`, `Frame`) and limits (`stack_capacity = 1024`, `instruction_limit = 300_000_000`).
 - **`options.zig`**: `Options` (fork-gated opcodes, EXP byte gas, `stateful`, `instruction_budget`) and `Options.forFork`.
-- **`analysis.zig`**: opcode shapes, on-demand instruction decoding (`Instr`, 4 bytes), basic blocks (`Block`, 12 bytes).
+- **`analysis.zig`**: opcode shapes, on-demand instruction decoding (`Instr`, 4 bytes), basic blocks (`Block`, 14 bytes).
 - **`vstack.zig`**: the per-block virtual stack and register allocator (`VVal`: constant, 64-bit register, four-limb registers, memory slot).
 - **`lower.zig`**: arithmetic on register limbs. A limb known to be zero costs no register and no instruction.
 - **`ops.zig`**: per-opcode emission on the virtual stack: constant folding, comparisons fused with `JUMPI`, constant shifts, `CLZ`.
-- **`fast_paths.zig`**: inline `MLOAD`, `MSTORE`, `MSTORE8`, `CALLDATALOAD`, `DIV`, `MOD`, `SDIV`, `SMOD` with shared out-of-line slow paths.
+- **`fast_paths.zig`**: inline `MLOAD`, `MSTORE`, `MSTORE8`, short constant-size `MCOPY`, `CALLDATALOAD`, `DIV`, `MOD`, `SDIV`, `SMOD` with shared out-of-line slow paths.
 - **`codegen.zig`**: blocks, gas segments, control flow, helper and host calls, the optional jump table, branch patching.
-- **`compiler.zig`**: `assemble` (machine code on any host), `compile` (mapped code, AArch64 only), `RunGuard` (context checks and the fallback contract).
+- **`compiler.zig`**: `assemble` and `assembleX86_64` (emit machine code on any host), `compile` (maps code for a supported native host), `RunGuard` (context checks and the fallback contract).
 - **`runtime_helpers.zig`**: default helpers the native code calls (division, EXP, memory, KECCAK256, RETURN).
 - **`host_trampolines.zig`**: the table of stateful opcodes and their nullable C-ABI trampolines (`HostHelpers`).
 - **`evm_bridge.zig`**: `JitBridge(Evm)`: the compiled-program cache of one `Evm`, and trampolines that run the interpreter's own opcode handlers on the frame. The only file here that imports the EVM.
-- **`arm64_emitter.zig`** / **`x86_64_emitter.zig`**: instruction encoders. Only the AArch64 one has a compiler on top.
+- **`arm64_emitter.zig`** / **`x86_64_emitter.zig`**: instruction encoders. Each backend has its own code generator.
 - **`jit_mem.zig`**: executable pages with W^X (`MAP_JIT` on macOS, `mprotect` elsewhere).
 - **`jit_cache.zig`**: bounded LRU cache of compiled programs with a dense hash index and a reusable compile arena.
 
-## Code generation
+## AArch64 code generation
 
 ```
-block entry: stack in memory, x20 on its top item
+block entry: stack in memory, carried from fallthrough, or up to three loop items in registers
    |  charge the segment's static gas, check stack bounds once
    v
 virtual stack: PUSH/DUP/SWAP/POP emit nothing, constants fold,
-               values live in x0-x13 (zero limbs take no register)
+               values live in x0-x13 and x26-x28 (zero limbs take no register)
    |  ADD/SUB/MUL/AND/OR/XOR/LT/GT/EQ/... on limbs
    |  MLOAD/MSTORE/CALLDATALOAD inline when in bounds  --cold-->  slow path: helper call
    |  compare + PUSH + JUMPI  ->  cmp ; b.cond
    v
-flush: write changed values to their slots, move x20 once
-block exit, helper call or host trampoline
+exit: carry values across fallthrough and static loop edges where possible
+      otherwise write changed items to their slots and move x20 once
+calls: materialize the window before context helpers and host trampolines
 ```
 
+- A conditional branch snapshots at most eight virtual slots. A larger window is written back once, before branching.
 - A value known to fit 64 bits is one register. `ADD` of two is `adds` plus a carry limb, `SUB` is `subs` plus a borrow limb shared by limbs 1 to 3, `MUL` is `mul` and `umulh`, `DIV` and `MOD` are `udiv` (`msub`). Nothing wraps at 2^64: the carry, borrow or high product becomes a real limb.
 - `DIV`, `MOD`, `SDIV` and `SMOD` on full words test at run time whether both operands fit 64 bits and divide inline when they do.
 - Shifts by a constant are `lsl`, `lsr` and `extr`; whole-limb shifts emit nothing.

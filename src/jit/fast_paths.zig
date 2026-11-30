@@ -1,5 +1,5 @@
 //! Inline fast paths with out-of-line slow paths: MLOAD, MSTORE, MSTORE8,
-//! CALLDATALOAD, DIV and MOD.
+//! MCOPY, CALLDATALOAD, DIV and MOD.
 //!
 //! The fast path keeps every virtual-stack register live. It checks its
 //! precondition and branches to a slow path placed after the last block:
@@ -8,6 +8,8 @@
 //!   The word moves between registers and `memory_ptr + offset` with a byte
 //!   swap. No gas is due: the memory is already paid for.
 //! - MSTORE8: `offset < memory_len`.
+//! - MCOPY: a constant size of one to four words with both ranges inside
+//!   active memory; the per-word copy gas is charged inline.
 //! - CALLDATALOAD: `offset + 32 <= calldata_len`.
 //! - DIV, MOD: both operands fit 64 bits; one `udiv`.
 //! - SDIV, SMOD: both operands are sign-extended 64-bit values and the
@@ -16,7 +18,7 @@
 //! The slow path is the runtime helper. It writes the operands to the stack
 //! slots they would occupy and calls one of three shared routines, which
 //! parks x0-x13 in the native frame, calls the helper on those slots and
-//! restores. The slow path then reads the result into the registers the fast
+//! restores (the helper itself preserves x26-x28). The slow path then reads the result into the registers the fast
 //! path would have filled and rejoins. The virtual stack is the same on both
 //! paths, and a slow path costs a handful of instructions per site.
 
@@ -45,7 +47,7 @@ pub const Operand = union(enum) {
     constant: u256,
 };
 
-pub const SlowKind = enum { mload, calldataload, mstore, mstore8, binary };
+pub const SlowKind = enum { mload, calldataload, mstore, mstore8, mcopy, binary };
 
 pub const Slow = struct {
     kind: SlowKind,
@@ -55,7 +57,7 @@ pub const Slow = struct {
     done: Label,
     /// Operands, top of stack first.
     count: u8,
-    operands: [2]Operand,
+    operands: [3]Operand,
     /// Registers that receive the result, when the operation has one.
     dest: Limbs,
     /// Offset from `R.sp` of the slot the top operand occupies.
@@ -107,7 +109,7 @@ fn releaseOperand(cg: *Codegen, operand: Operand) void {
 }
 
 /// Branches to `slow` unless `offset + width <= length`, where the length is
-/// the context field at `len_field` and `width` is 1 or 32.
+/// the context field at `len_field` and `width` is between 1 and 4095.
 fn boundsCheck(cg: *Codegen, offset: Operand, width: u32, len_field: u32, slow: Label) Error!void {
     const e = &cg.e;
     switch (offset) {
@@ -171,7 +173,7 @@ pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
         .entry = slow,
         .done = done,
         .count = 1,
-        .operands = .{ offset, .{ .constant = 0 } },
+        .operands = .{ offset, .{ .constant = 0 }, .{ .constant = 0 } },
         .dest = dest,
         .top_home = vs.home(vs.len()),
     });
@@ -232,9 +234,55 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
         .entry = slow,
         .done = done,
         .count = 2,
-        .operands = .{ offset, value },
+        .operands = .{ offset, value, .{ .constant = 0 } },
         .dest = vstack.zero_limbs,
         .top_home = vs.home(vs.len() + 1),
+    });
+    cg.bind(done);
+}
+
+/// Largest constant MCOPY size copied inline: four pairs of 16-byte
+/// registers (q0-q7, which hold nothing else).
+const max_inline_copy = 128;
+
+/// MCOPY. A constant size of whole words up to `max_inline_copy` whose
+/// source and destination lie inside active memory is copied inline: every
+/// load precedes every store, so overlapping ranges behave like `memmove`.
+/// The copy still pays its three gas per word; only the expansion, which is
+/// zero here, is skipped. Everything else takes the helper.
+pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const helper = instr.shape().helper;
+    const size = vs.peek(2) orelse return error.UnsupportedOpcode;
+    const inline_size = size == .const_u256 and size.const_u256 != 0 and
+        size.const_u256 <= max_inline_copy and size.const_u256 % 32 == 0;
+    if (!inline_size) return cg.ctxCall(helper, null, 3, 0);
+    const bytes: u32 = @intCast(size.const_u256);
+    const dest = try offsetOf(cg, try cg.popVal());
+    const src = try offsetOf(cg, try cg.popVal());
+    _ = try cg.popVal();
+    const slow = try cg.newLabel();
+    const done = try cg.newLabel();
+    try boundsCheck(cg, dest, bytes, ctxOffset("memory_len"), slow);
+    try boundsCheck(cg, src, bytes, ctxOffset("memory_len"), slow);
+    try cg.chargeGas(3 * (bytes / 32));
+    const pairs: usize = bytes / 32;
+    try address(cg, src, ctxOffset("memory_ptr"));
+    for (0..pairs) |pair| try e.ldpQ(@intCast(2 * pair), @intCast(2 * pair + 1), T.b, @intCast(32 * pair), .offset);
+    try address(cg, dest, ctxOffset("memory_ptr"));
+    for (0..pairs) |pair| try e.stpQ(@intCast(2 * pair), @intCast(2 * pair + 1), T.b, @intCast(32 * pair), .offset);
+    releaseOperand(cg, dest);
+    releaseOperand(cg, src);
+    try cg.slows.append(cg.allocator, .{
+        .kind = .mcopy,
+        .helper = helper,
+        .entry = slow,
+        .done = done,
+        .count = 3,
+        .operands = .{ dest, src, .{ .constant = bytes } },
+        .dest = vstack.zero_limbs,
+        .top_home = vs.home(vs.len() + 2),
     });
     cg.bind(done);
 }
@@ -291,7 +339,7 @@ pub fn divMod(cg: *Codegen, instr: analysis.Instr) Error!void {
         .entry = slow,
         .done = done,
         .count = 2,
-        .operands = .{ .{ .limbs = a }, .{ .limbs = d } },
+        .operands = .{ .{ .limbs = a }, .{ .limbs = d }, .{ .constant = 0 } },
         .dest = dest,
         .top_home = vs.home(vs.len() + 1),
     });
@@ -366,7 +414,7 @@ pub fn signedDivMod(cg: *Codegen, instr: analysis.Instr) Error!void {
         .entry = slow,
         .done = done,
         .count = 2,
-        .operands = .{ .{ .limbs = a }, .{ .limbs = d } },
+        .operands = .{ .{ .limbs = a }, .{ .limbs = d }, .{ .constant = 0 } },
         .dest = dest,
         .top_home = vs.home(vs.len() + 1),
     });
@@ -383,7 +431,7 @@ fn checkConst(value: u256) bool {
 /// Stores or reloads x0-x13 in the save area of the native frame.
 fn park(cg: *Codegen, restore: bool) Error!void {
     var reg: Reg = 0;
-    while (reg < vstack.alloc_count) : (reg += 2) {
+    while (reg < vstack.parked_count) : (reg += 2) {
         const at: i32 = @intCast(codegen.save_base + 8 * @as(u32, reg));
         if (restore) {
             try cg.e.ldp(reg, reg + 1, a64.sp, at, .offset);
@@ -395,7 +443,7 @@ fn park(cg: *Codegen, restore: bool) Error!void {
 
 /// The shared routine a slow path calls with `bl`.
 pub const Routine = enum(u8) {
-    /// `helper(ctx)` returning a code: MLOAD, MSTORE, MSTORE8.
+    /// `helper(ctx)` returning a code: MLOAD, MSTORE, MSTORE8, MCOPY.
     ctx,
     /// `helper(ctx)` returning nothing and charging nothing: CALLDATALOAD.
     ctx_void,
@@ -413,7 +461,7 @@ pub const Routine = enum(u8) {
 
 fn routineOf(kind: SlowKind) Routine {
     return switch (kind) {
-        .mload, .mstore, .mstore8 => .ctx,
+        .mload, .mstore, .mstore8, .mcopy => .ctx,
         .calldataload => .ctx_void,
         .binary => .binary,
     };
@@ -423,7 +471,7 @@ fn routineOf(kind: SlowKind) Routine {
 const link_slot = 72;
 
 /// Emits one shared routine. On entry `T.b` is the address of the top
-/// operand's stack slot and `R.call` the helper. Every register x0-x13
+/// operand's stack slot and `R.call` the helper. Every allocatable register
 /// survives; `T.a` and `T.b` do not.
 pub fn emitRoutine(cg: *Codegen, routine: Routine) Error!void {
     const e = &cg.e;
@@ -472,7 +520,7 @@ pub fn emitSlow(cg: *Codegen, slow: Slow) Error!void {
     switch (slow.kind) {
         .mload, .calldataload => try vs.loadInto(slow.dest, slow.top_home),
         .binary => try vs.loadInto(slow.dest, slow.top_home + 32),
-        .mstore, .mstore8 => {},
+        .mstore, .mstore8, .mcopy => {},
     }
     try cg.b(slow.done);
 }

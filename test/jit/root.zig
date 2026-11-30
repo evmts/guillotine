@@ -7,6 +7,7 @@ test {
     _ = @import("exec_ops_test.zig");
     _ = @import("exec_control_test.zig");
     _ = @import("fallback_test.zig");
+    _ = @import("loop_test.zig");
     _ = @import("regalloc_test.zig");
     _ = @import("x86_64_test.zig");
 }
