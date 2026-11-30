@@ -88,7 +88,7 @@ fn listIntrinsicGas(tx: executor.Transaction) u128 {
 
 /// Run `instance.inner_call(params)` on a thread whose stack fits the deepest call
 /// chain. The caller blocks until it finishes, so one thread at a time uses the EVM.
-fn innerCallOnFrameStack(
+pub fn innerCallOnFrameStack(
     allocator: std.mem.Allocator,
     comptime Evm: type,
     instance: *Evm,
@@ -1582,4 +1582,11 @@ test "touched empty fee recipient is pruned only after OP fee settlement" {
         try testing.expectEqual(@as(u256, 21_000) * tip, try db.get_balance(miner.bytes));
         try testing.expectEqual(@as(u256, if (tip == 0) 0 else 17), try db.get_storage(miner.bytes, 1));
     }
+}
+
+/// Arbitrum host over the same EVM (`Host`, `Transaction`, `Result`); see arbitrum/host.zig.
+pub const arbitrum_host = @import("arbitrum/host.zig");
+
+comptime {
+    _ = arbitrum_host;
 }

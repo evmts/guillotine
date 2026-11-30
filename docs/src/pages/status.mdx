@@ -152,7 +152,7 @@ The examples in [Getting started](/getting-started) were compiled and run with
 | --- | --- |
 | Ethereum mainnet | Frontier through Osaka |
 | Base L2 / OP Stack | Bedrock through Jovian (pre-Azul). `src/layer2/` implements fee, deposit and precompile rules and a transaction executor; `src/layer2/evm_host.zig` runs it on the real `Evm` engine (the type behind `DefaultEvm`), one comptime instance per OP Stack spec. `zig build test-layer2` tests it. |
-| Arbitrum Nitro | Not implemented yet. |
+| Arbitrum Nitro | Experimental EVM host for One, Sepolia and Nova. L1 poster fees are estimates. Nitro fixture validation is outstanding. See `src/layer2/README.md`. |
 | Hardforks | `Hardfork` spans `FRONTIER` through `AMSTERDAM`; the default is `OSAKA`. `state-tests` covers Frontier through Osaka. |
 | Precompiles | `0x01`–`0x11` and `P256VERIFY` (`0x100`, Osaka) in `lib/voltaire/src/precompiles/` |
 | Zig package | Public modules `evm`, `voltaire` and `layer2` (`dep.module("evm")`) |
