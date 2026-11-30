@@ -3016,6 +3016,83 @@ def check_pins(update: bool) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
+# Narrow arithmetic on the lowerer’s one-limb inputs.
+JIT_LOWER = "src/jit/lower.zig"
+
+theorem(
+    Theorem(
+        name="jit_narrow_add_equiv",
+        claim="""For zero-extended 64-bit inputs, the low 64-bit sum and its carry form the exact 256-bit sum. The carry flag equals the carry-out bit of the 65-bit sum. A runtime-zero input leaves the other operand unchanged on this arithmetic path.
+Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64))
+(define-fun a256 () Word ((_ zero_extend 192) a0))
+(define-fun b256 () Word ((_ zero_extend 192) b0))
+; lower.zig add on narrow operands: adds out0, a0, b0 ; adc out1, xzr, xzr
+(define-fun out0 () (_ BitVec 64) (bvadd a0 b0))
+(define-fun carry () Bool (bvult out0 a0))
+(define-fun out1 () (_ BitVec 64) (ite carry #x0000000000000001 #x0000000000000000))
+(define-fun jitResult () Word (concat #x0000000000000000 #x0000000000000000 out1 out0))""",
+        hyps=[],
+        goal="""(and (= jitResult (bvadd a256 b256))
+     (= carry (= ((_ extract 64 64) (bvadd ((_ zero_extend 1) a0) ((_ zero_extend 1) b0))) #b1))
+     (=> (= b0 #x0000000000000000) (= jitResult a256))
+     (=> (= a0 #x0000000000000000) (= jitResult b256)))""",
+        sources=src(JIT_LOWER, "add"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_narrow_sub_equiv",
+        claim="""For zero-extended 64-bit inputs, the low 64-bit difference and three copies of the borrow fill form the exact 256-bit difference. The fill is all ones precisely when the left operand is smaller. A runtime-zero right input leaves the left operand unchanged on this arithmetic path.
+Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64))
+(define-fun a256 () Word ((_ zero_extend 192) a0))
+(define-fun b256 () Word ((_ zero_extend 192) b0))
+; lower.zig sub on narrow operands: subs out0, a0, b0 ; sbcs fill, xzr, xzr
+(define-fun out0 () (_ BitVec 64) (bvsub a0 b0))
+(define-fun borrow () Bool (bvult a0 b0))
+(define-fun fill () (_ BitVec 64) (ite borrow #xffffffffffffffff #x0000000000000000))
+(define-fun jitResult () Word (concat fill fill fill out0))""",
+        hyps=[],
+        goal="""(and (= jitResult (bvsub a256 b256))
+     (= (= fill #xffffffffffffffff) (bvult a256 b256))
+     (= (= fill #x0000000000000000) (bvuge a256 b256))
+     (=> (= b0 #x0000000000000000) (= jitResult a256)))""",
+        sources=src(JIT_LOWER, "sub"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_narrow_cmp_equiv",
+        claim="""For zero-extended 64-bit inputs, unsigned comparison of the low words agrees with full-width unsigned and signed LT/GT, and equality agrees with full-width EQ. Equal low-word values make EQ true, including when both operands have the same value because they share a register.
+Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64))
+(define-fun a256 () Word ((_ zero_extend 192) a0))
+(define-fun b256 () Word ((_ zero_extend 192) b0))
+; lower.zig less (x[3] == zr and y[3] == zr => full = false, last = 0, single cmp, cond = .lo)
+(define-fun jitLt () Bool (bvult a0 b0))
+(define-fun jitGt () Bool (bvult b0 a0))
+; Equal low-word values satisfy EQ, including the identical-register case.
+(define-fun jitEq () Bool (= a0 b0))""",
+        hyps=[],
+        goal="""(and (= jitLt (bvult a256 b256))
+     (= jitGt (bvugt a256 b256))
+     (= jitLt (bvslt a256 b256))
+     (= jitGt (bvsgt a256 b256))
+     (= jitEq (= a256 b256)))""",
+        sources=src(JIT_LOWER, "compare", "less", "equal"),
+    )
+)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")
