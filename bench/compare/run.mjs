@@ -8,8 +8,8 @@
  * non-parametric distribution statistics (median, IQR, p95, min, MGas/s),
  * and emits:
  *   - bench/compare/results/latest.json
- *   - bench/compare/results/RESULTS.md
- *   - bench/compare/results/report.html
+ *   - bench/compare/RESULTS.md
+ *   - bench/compare/report.html
  */
 
 import crypto from "node:crypto";
@@ -17,19 +17,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { evm2Variants, fileSha256, inspectPair, microPairError } from "../evm2.mjs";
 
 const ROOT = path.resolve(import.meta.dirname);
 const REPO_ROOT = path.resolve(ROOT, "../..");
 const WORKLOADS_DIR = path.join(ROOT, "workloads");
-const RESULTS_DIR = path.join(ROOT, "results");
-const BIN_DIR = path.join(ROOT, "bin");
-
-fs.mkdirSync(RESULTS_DIR, { recursive: true });
 
 // --- CLI parsing ---
 const argv = process.argv.slice(2);
 const opts = {
   filter: null,
+  outputDir: null,
+  evm2BinDir: path.join(ROOT, "bin"),
   modes: ["warm", "cold", "jit"],
   engines: null,
   warmup: 20,
@@ -45,6 +44,8 @@ const opts = {
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "--filter") opts.filter = argv[++i];
+  else if (a === "--output-dir") opts.outputDir = path.resolve(argv[++i]);
+  else if (a === "--evm2-bin-dir") opts.evm2BinDir = path.resolve(argv[++i]);
   else if (a === "--modes") opts.modes = argv[++i].split(",").map((s) => s.trim());
   else if (a === "--engines") opts.engines = argv[++i].split(",").map((s) => s.trim());
   else if (a === "--warmup") opts.warmup = Number(argv[++i]);
@@ -56,23 +57,34 @@ for (let i = 0; i < argv.length; i++) {
     console.log(`Usage: node bench/compare/run.mjs [options]
   --filter <substr>        Substring filter on workload name or category
   --modes <warm,cold,jit>  Modes to run (default: warm,cold,jit)
-  --engines <a,b,c>        Subset of engines to run
+  --engines <a,b,c>        Subset of engines to run (evm2 = stable, evm2-nightly = nightly)
+  --output-dir <path>      Write report files to a separate directory
+  --evm2-bin-dir <path>     Use a separate directory for the verified evm2 binaries
   --warmup <N>             Warmup runs (default: 20)
   --min-samples <N>        Minimum measured samples (default: 15)
   --max-samples <N>        Maximum measured samples (default: 150)
   --target-ms <M>          Target measurement time ms for warm/jit (default: 1200)
   --cold-target-ms <M>     Target measurement time ms for cold (default: 600)`);
     process.exit(0);
-  }
+  } else throw new Error(`unknown option: ${a}`);
 }
+
+const RESULTS_DIR = opts.outputDir ?? path.join(ROOT, "results");
+const BIN_DIR = path.join(ROOT, "bin");
+fs.mkdirSync(RESULTS_DIR, { recursive: true });
 
 const versions = JSON.parse(fs.readFileSync(path.join(ROOT, "versions.json"), "utf8"));
 const manifest = JSON.parse(fs.readFileSync(path.join(WORKLOADS_DIR, "manifest.json"), "utf8"));
 
+const evm2Pair = opts.modes.some((mode) => mode !== "jit") &&
+  (!opts.engines || opts.engines.some((id) => evm2Variants.some((variant) => variant.id === id)))
+  ? inspectPair("compare", opts.evm2BinDir) : [];
+const requireEvm2Pair = evm2Variants.every(({ id }) => !opts.engines || opts.engines.includes(id));
+
 const INTERPRETER_ENGINES = [
   { id: "guillotine", bin: path.join(REPO_ROOT, "zig-out/bin/guillotine-compare"), engineArg: "guillotine" },
   { id: "guillotine-nofusion", bin: path.join(REPO_ROOT, "zig-out/bin/guillotine-compare"), engineArg: "guillotine-nofusion" },
-  { id: "evm2", bin: path.join(BIN_DIR, "compare-evm2"), engineArg: "evm2" },
+  ...evm2Pair.map((spec) => ({ ...spec, engineArg: "evm2" })),
   { id: "revm", bin: path.join(BIN_DIR, "compare-revm"), engineArg: "revm" },
   { id: "evmone-advanced", bin: path.join(BIN_DIR, "compare-evmone"), engineArg: "evmone-advanced" },
   { id: "evmone-baseline", bin: path.join(BIN_DIR, "compare-evmone"), engineArg: "evmone-baseline" },
@@ -83,7 +95,7 @@ const INTERPRETER_ENGINES = [
 
 const JIT_ENGINES = [
   { id: "guillotine-jit", bin: path.join(REPO_ROOT, "zig-out/bin/guillotine-compare"), engineArg: "guillotine-jit" },
-  { id: "evm2-jit", bin: path.join(BIN_DIR, "compare-evm2"), engineArg: "evm2-jit" },
+  { id: "evm2-jit", bin: path.join(BIN_DIR, "compare-evm2-jit"), engineArg: "evm2-jit" },
   { id: "revmc", bin: path.join(BIN_DIR, "compare-revmc"), engineArg: "revmc" },
 ];
 
@@ -100,7 +112,7 @@ function collectEnvironment() {
     process.platform === "darwin"
       ? cmdOut("sysctl", ["-n", "machdep.cpu.brand_string"])
       : os.cpus()[0]?.model || "unknown";
-  const guillotineRev = cmdOut("jj", ["--no-pager", "log", "-r", "@", "-T", "commit_id.short(12)", "--no-graph"]);
+  const guillotineRev = cmdOut("jj", ["--ignore-working-copy", "--no-pager", "log", "-r", "@", "-T", "commit_id.short(12)", "--no-graph"]);
   const zigBin = fs.existsSync("/Users/williamcory/.zvm/0.17.1/zig") ? "/Users/williamcory/.zvm/0.17.1/zig" : "zig";
   return {
     timestamp_iso: new Date().toISOString(),
@@ -125,6 +137,9 @@ function collectEnvironment() {
       cpp_evmone: "-DCMAKE_BUILD_TYPE=Release -O3 -mcpu=native -DEVMONE_PRECOMPILES_LIBSECP256K1=ON",
       go: "go build (default optimized Go 1.26)",
     },
+    evm2_builds: Object.fromEntries(evm2Pair.map(({ id, receipt, reason }) => [id,
+      receipt ?? { status: "unavailable", reason },
+    ])),
     sampling: {
       warmup: opts.warmup,
       warm_min_samples: opts.minSamples,
@@ -138,13 +153,13 @@ function collectEnvironment() {
 }
 
 function runSingle(engineSpec, workloadEntry, mode) {
-  if (!fs.existsSync(engineSpec.bin)) {
+  if (engineSpec.reason || !fs.existsSync(engineSpec.bin)) {
     return {
       engine: engineSpec.id,
       workload: workloadEntry.name,
       mode,
       status: "unavailable",
-      reason: `binary missing: ${engineSpec.bin}`,
+      reason: engineSpec.reason ?? `binary missing: ${engineSpec.bin}`,
     };
   }
   const workloadPath = path.join(WORKLOADS_DIR, workloadEntry.file);
@@ -188,14 +203,20 @@ function runSingle(engineSpec, workloadEntry, mode) {
   }
   try {
     const parsed = JSON.parse(lastLine);
-    return parsed;
+    if (parsed.engine !== engineSpec.engineArg || parsed.workload !== workloadEntry.name || parsed.mode !== mode ||
+        (parsed.status === "ok" && parsed.hardfork !== workloadEntry.hardfork) ||
+        (proc.status !== 0 && parsed.status === "ok") ||
+        (engineSpec.variant && parsed.status === "ok" && parsed.jit_compiled !== false)) {
+      throw new Error("unexpected runner identity, mode or exit status");
+    }
+    return { ...parsed, engine: engineSpec.id };
   } catch (e) {
     return {
       engine: engineSpec.id,
       workload: workloadEntry.name,
       mode,
       status: "failed",
-      reason: `invalid json output: ${lastLine.slice(0, 200)}`,
+      reason: `invalid runner result: ${e.message}`,
     };
   }
 }
@@ -229,6 +250,13 @@ const workloads = manifest.workloads.filter((w) => {
 
 const activeInterpreters = INTERPRETER_ENGINES.filter((e) => !opts.engines || opts.engines.includes(e.id));
 const activeJits = JIT_ENGINES.filter((e) => !opts.engines || opts.engines.includes(e.id));
+if (!workloads.length || !opts.modes.length || opts.modes.some((mode) => !["warm", "cold", "jit"].includes(mode)) ||
+    (opts.engines && opts.engines.some((id) => !Object.hasOwn(versions.engines, id)))) {
+  throw new Error("invalid engine, mode, or empty workload selection");
+}
+const shownInterpreters = INTERPRETER_ENGINES.filter(({ id }) => id !== "guillotine-nofusion" &&
+  (activeInterpreters.some((e) => e.id === id) || evm2Pair.some((e) => e.id === id)));
+const evm2Parity = { warm: {}, cold: {} };
 
 console.log(`=== Cross-EVM Benchmark Suite ===`);
 console.log(`Workloads: ${workloads.length}, Modes: ${opts.modes.join(", ")}`);
@@ -268,6 +296,16 @@ for (const mode of opts.modes) {
         lineParts.push(`${eng.id}=${res.status.toUpperCase()}`);
       }
     }
+    if (mode !== "jit") {
+      const bucket = results[mode][w.name];
+      for (const { id } of evm2Pair) {
+        if (!bucket[id]) bucket[id] = { engine: id, workload: w.name, mode, status: "unavailable", reason: "engine not selected" };
+      }
+      if (evm2Pair.length) {
+        const reason = microPairError(bucket);
+        evm2Parity[mode][w.name] = reason ? { verified: false, reason } : { verified: true };
+      }
+    }
     console.log(lineParts.join("  "));
   }
 }
@@ -293,6 +331,7 @@ for (const w of workloads) {
   const outVotes = new Map();
   for (const { mode, engId, r } of allOk) {
     if (mode !== "warm" && opts.modes.includes("warm")) continue;
+    if (engId === "evm2-nightly") continue;
     gasVotes.set(r.gas_used, (gasVotes.get(r.gas_used) || 0) + 1);
     if (r.output_hex !== null && r.output_hex !== undefined) {
       outVotes.set(r.output_hex, (outVotes.get(r.output_hex) || 0) + 1);
@@ -300,7 +339,8 @@ for (const w of workloads) {
   }
   // Fallback if warm mode wasn't run
   if (gasVotes.size === 0) {
-    for (const { r } of allOk) {
+    for (const { engId, r } of allOk) {
+      if (engId === "evm2-nightly" && allOk.some((entry) => entry.engId === "evm2")) continue;
       gasVotes.set(r.gas_used, (gasVotes.get(r.gas_used) || 0) + 1);
       if (r.output_hex !== null && r.output_hex !== undefined) {
         outVotes.set(r.output_hex, (outVotes.get(r.output_hex) || 0) + 1);
@@ -347,6 +387,8 @@ for (const w of workloads) {
     const bucket = results[mode]?.[w.name] || {};
     for (const [engId, r] of Object.entries(bucket)) {
       if (!r || r.status !== "ok") {
+        if (r.reason === "engine not selected") continue;
+        totalChecked++;
         r.verified = false;
         r.verification_error = r?.reason || r?.status || "failed";
         discrepancies.push({ mode, engine: engId, error: r.verification_error });
@@ -354,6 +396,14 @@ for (const w of workloads) {
       }
       totalChecked++;
       const errs = [];
+      if (r.success !== true || !Number.isSafeInteger(r.gas_used) ||
+          !Number.isFinite(r.median_ns) || r.median_ns <= 0) errs.push("invalid status, gas or timing");
+      if (!engId.startsWith("evmone-") && !/^0x(?:[0-9a-fA-F]{2})*$/.test(r.output_hex)) {
+        errs.push("missing or invalid return bytes");
+      }
+      if (mode !== "jit" && engId === "evm2-nightly" && requireEvm2Pair && !evm2Parity[mode][w.name]?.verified) {
+        errs.push(evm2Parity[mode][w.name].reason);
+      }
       if (canonicalGas !== null && r.gas_used !== canonicalGas) {
         errs.push(`gas mismatch: got ${r.gas_used}, canonical ${canonicalGas} (delta ${r.gas_used - canonicalGas})`);
       }
@@ -369,6 +419,13 @@ for (const w of workloads) {
         r.verification_error = null;
         verifiedCount++;
       }
+    }
+  }
+
+  for (const mode of ["warm", "cold"]) {
+    const pair = evm2Parity[mode][w.name];
+    if (pair?.verified && evm2Variants.some(({ id }) => !results[mode][w.name][id]?.verified)) {
+      evm2Parity[mode][w.name] = { verified: false, reason: "a variant failed cross-engine verification" };
     }
   }
 
@@ -422,6 +479,8 @@ const summaries = {
   warm_vs_evm2: computeSummary("warm", activeInterpreters, "evm2"),
   cold_vs_revm: computeSummary("cold", activeInterpreters, "revm"),
   cold_vs_evm2: computeSummary("cold", activeInterpreters, "evm2"),
+  warm_vs_evm2_nightly: computeSummary("warm", activeInterpreters, "evm2-nightly"),
+  cold_vs_evm2_nightly: computeSummary("cold", activeInterpreters, "evm2-nightly"),
 };
 
 // Strip giant output_hex blobs (e.g. 192 KB burntpix SVG) after 0-tolerance verification,
@@ -444,9 +503,11 @@ for (const mode of Object.keys(results)) {
 // Write latest.json atomically
 const fullReport = {
   schema_version: 1,
-  environment: envInfo,
+  environment: { ...envInfo, finished_timestamp_iso: new Date().toISOString() },
   versions: versions.engines,
-  workloads,
+  workloads: workloads.map((workload) => ({ ...workload, sha256: fileSha256(path.join(WORKLOADS_DIR, workload.file)) })),
+  evm2_parity: evm2Parity,
+  interpreter_columns: shownInterpreters.map(({ id }) => id),
   verification,
   summaries,
   results,
@@ -470,6 +531,15 @@ function buildMarkdown() {
   lines.push(``);
 
   // Pinned versions table
+  if (evm2Pair.length) {
+    lines.push("## evm2 interpreter build provenance", "");
+    for (const { label, receipt, reason } of evm2Pair) {
+      lines.push(receipt
+        ? `- **${label}** — \`${receipt.toolchain}\`, ${receipt.rustc.split("\n")[0]}, Cargo cfg \`${receipt.cargo_cfgs.join(", ")}\`, binary SHA-256 \`${receipt.binary_sha256}\`.`
+        : `- **${label}** — Unavailable (${reason}).`);
+    }
+    lines.push("");
+  }
   lines.push(`## Pinned Engine Versions`);
   lines.push(``);
   lines.push(`| Engine | Language | Tier | Source / Pinned Revision | Build Flags |`);
@@ -518,7 +588,7 @@ function buildMarkdown() {
 
   // Detailed Warm Interpreter Table
   if (opts.modes.includes("warm")) {
-    const showEngines = activeInterpreters.filter((e) => e.id !== "guillotine-nofusion");
+    const showEngines = shownInterpreters;
     lines.push(`## 2. Warm Steady-State Latency (Interpreters, Median per TX)`);
     lines.push(``);
     lines.push(`Bytecode pre-loaded/analyzed where supported; fresh clean state snapshot per transaction (no state accumulation). Lower is faster. Fastest verified interpreter per row is **bold**.`);
@@ -552,7 +622,7 @@ function buildMarkdown() {
 
   // Cold First-Run Table
   if (opts.modes.includes("cold")) {
-    const showEngines = activeInterpreters.filter((e) => e.id !== "guillotine-nofusion");
+    const showEngines = shownInterpreters;
     lines.push(`## 3. Cold First-Run Latency (Includes Bytecode Analysis + EVM Init)`);
     lines.push(``);
     lines.push(`Every sample constructs a fresh EVM with unanalyzed raw bytecode (empty dispatch/jumpdest cache), fairly measuring single-shot / cold-contract cost.`);
@@ -648,17 +718,13 @@ function buildMarkdown() {
   return lines.join("\n");
 }
 
-const mdPath = path.join(ROOT, "RESULTS.md");
+const mdPath = path.join(opts.outputDir ?? ROOT, "RESULTS.md");
 fs.writeFileSync(mdPath, buildMarkdown());
 
 // --- Generate Self-Contained Interactive HTML Report ---
 function buildHtml() {
   const embedded = JSON.stringify({
-    environment: envInfo,
-    versions: versions.engines,
-    workloads,
-    verification,
-    summaries,
+    ...fullReport,
     // Strip raw samples_ns from HTML payload to keep report crisp & snappy
     results: Object.fromEntries(
       Object.entries(results).map(([mode, wlMap]) => [
@@ -777,6 +843,7 @@ const COLORS = {
   "guillotine-nofusion": "#d97706",
   "guillotine-jit": "#fbbf24",
   "evm2": "#38bdf8",
+  "evm2-nightly": "#67e8f9",
   "evm2-jit": "#0ea5e9",
   "revm": "#a78bfa",
   "revmc": "#8b5cf6",
@@ -848,7 +915,7 @@ function render() {
       '<div style="text-align:right;font-weight:700">' + r.val.toFixed(2) + '×</div></div>'
     ).join("");
 
-    const showEng = engines.filter(id => id !== "guillotine-nofusion");
+    const showEng = DATA.interpreter_columns;
     document.getElementById("table-title").textContent =
       (mode === "warm" ? "Warm Steady-State" : "Cold First-Run") + " Median Latency (" + wls.length + " workloads)";
     let html = '<table><thead><tr><th>Workload</th><th>Cat</th><th>Gas</th>' +
@@ -909,11 +976,15 @@ function renderAudit() {
       discs.map(([name, v]) => '<tr><td class="mono">' + name + '</td><td>' + (v.canonical_gas?.toLocaleString() || '—') + '</td><td style="text-align:left">' +
         v.discrepancies.map(d => '<code>' + d.engine + '</code> (' + d.mode + '): ' + d.error).join("<br>") + '</td></tr>').join("") + '</tbody></table>';
   }
+  const builds = Object.entries(DATA.environment.evm2_builds).map(([id, b]) => {
+    const info = b.rustc ? b.rustc.split(String.fromCharCode(10))[0] + " · " + b.cargo_cfgs.join(", ") : "Unavailable";
+    return "<div><strong>" + DATA.versions[id].name + "</strong><br>" + info + "</div>";
+  });
   const c = DATA.environment.compilers;
   document.getElementById("meta-grid").innerHTML =
     '<div><strong>Zig:</strong> ' + c.zig + '<br><strong>Rust:</strong> ' + c.rustc + '</div>' +
     '<div><strong>C++:</strong> ' + c.clang + '<br><strong>Go:</strong> ' + c.go + '</div>' +
-    '<div><strong>LLVM (evm2-jit / revmc):</strong> ' + c.llvm_evm2_jit + ' / ' + c.llvm_revmc + '<br><strong>Pinned date:</strong> ' + DATA.environment.timestamp_iso + '</div>';
+    '<div><strong>LLVM (evm2-jit / revmc):</strong> ' + c.llvm_evm2_jit + ' / ' + c.llvm_revmc + '<br><strong>Run date:</strong> ' + DATA.environment.timestamp_iso + '</div>' + builds.join("");
 }
 
 document.querySelectorAll("#mode-tabs .tab").forEach(btn => btn.onclick = () => {
@@ -938,7 +1009,7 @@ renderAudit();
 `;
 }
 
-const htmlPath = path.join(ROOT, "report.html");
+const htmlPath = path.join(opts.outputDir ?? ROOT, "report.html");
 fs.writeFileSync(htmlPath, buildHtml());
 
 console.log(`\n=== Done ===`);
@@ -958,4 +1029,9 @@ if (anyDiscrepancy) {
   }
 } else {
   console.log(`\n✅ 100% differential verification passed across all engines and workloads!`);
+}
+
+if (requireEvm2Pair && Object.values(evm2Parity).some((rows) =>
+  Object.values(rows).some(({ verified }) => !verified))) {
+  process.exitCode = 1;
 }

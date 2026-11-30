@@ -73,7 +73,7 @@ OSR + Tier 1 single-pass `preserve_none` fused dispatch) vs **`evm2`**, **`revm`
 **`gevm`**, **`ethrex`**, and **`geth`** (1 cold warmup + 5 timed warm iterations,
 **100.00% `29,560 / 29,560` exact receipt parity on every engine**):
 
-#### Single-threaded leaderboard (apples-to-apples 1T)
+#### Apple M3 Max single-threaded leaderboard
 
 | Engine | Cold (100 blocks) | Warm median (100 blocks) | Per block | Warm MGas/s | Warm tx/s | vs `revm` | Receipt parity |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -104,8 +104,10 @@ OSR + Tier 1 single-pass `preserve_none` fused dispatch) vs **`evm2`**, **`revm`
 # 1. Fetch & cache the pinned 100-block pre-state bundle once (requires archive RPC)
 ETHEREUM_RPC_URL=https://... node bench/blocks/fetch.mjs --start 26498000 --count 100
 
-# 2. Build all 6 runners and run the unified single-threaded leaderboard
+# 2. Build the runners and run the single-threaded leaderboard
 zig build bench-blocks-build
+rustup toolchain install 1.100.1 nightly-2026-11-28 --profile minimal --no-self-update
+node bench/build-evm2.mjs blocks
 node bench/blocks/run-all.mjs --iterations 5 --warmup 1
 
 # 3. Run Guillotine's opt-in deterministic Block-STM parallel replay
@@ -156,7 +158,7 @@ every number is directly auditable and reproducible from this repository.
   per-workload speedups so a single long contract (`snailtracer`) cannot swamp
   the rest of the suite.
 
-### Warm steady-state interpreters (geometric mean)
+### Apple M3 Max warm steady-state interpreters (geometric mean)
 
 Measured on **Apple M3 Max** (16 cores, 64 GB RAM, macOS arm64), **Zig `0.17.1`**
 (`preserve_none` tail-call dispatch + fusions), Rust `1.100.0`, Apple Clang

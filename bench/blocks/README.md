@@ -4,7 +4,7 @@ Replays 100 contiguous Ethereum mainnet blocks (pinned to `26,498,000`–`26,498
 
 ## Results (Apple M3 Max, 100% receipt parity `29,560 / 29,560`)
 
-### Single-Threaded Leaderboard (`node bench/blocks/run-all.mjs --iterations 5 --warmup 1`)
+### Apple M3 Max single-threaded leaderboard (`node bench/blocks/run-all.mjs --iterations 5 --warmup 1`)
 
 | Engine | Exact receipts | Cold (ms) | Warm median (ms) | Warm ms/block | Warm MGas/s | Warm tx/s | vs `revm` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -30,12 +30,13 @@ Replays 100 contiguous Ethereum mainnet blocks (pinned to `26,498,000`–`26,498
 $ ETHEREUM_RPC_URL=https://... node bench/blocks/fetch.mjs --start 26498000 --count 100
 ```
 
-2. Build all 6 runners and run the unified single-threaded leaderboard:
+2. Install the pinned Rust toolchains alongside your default, build the runners and run the single-threaded leaderboard:
 
 ```console
+$ rustup toolchain install 1.100.1 nightly-2026-11-28 --profile minimal --no-self-update
 $ zig build bench-blocks-build
 $ RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --manifest-path bench/blocks/runners/revm/Cargo.toml
-$ RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --manifest-path bench/blocks/runners/evm2/Cargo.toml
+$ node bench/build-evm2.mjs blocks
 $ RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --manifest-path bench/blocks/runners/ethrex/Cargo.toml
 $ go -C bench/blocks/runners/geth build -mod=readonly -o target/blocks-geth ./cmd/geth
 $ go -C bench/blocks/runners/geth build -mod=readonly -o target/blocks-gevm ./cmd/gevm
@@ -48,3 +49,5 @@ $ node bench/blocks/run-all.mjs --iterations 5 --warmup 1
 $ ./zig-out/bin/guillotine-bench-blocks --threads 4 --iterations 5 --warmup 1
 $ ./zig-out/bin/guillotine-bench-blocks --threads 8 --iterations 5 --warmup 1
 ```
+
+`node bench/blocks/run-all.mjs --engines evm2,evm2-nightly` runs the evm2 pair only. It verifies the bundle SHA-256 and both runners verify each receipt's transaction status and gas. Each variant uses a separately built executable in `bench/blocks/bin/` with its own compiler and dispatch receipt. The command writes the leaderboard and adjacent evm2 time columns to Markdown, HTML and JSON under `bench/blocks/results/`. Use `--output-dir` to save a separate run.

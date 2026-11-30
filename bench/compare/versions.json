@@ -24,12 +24,20 @@
       "notes": "Zero-dependency ARM64 native JIT (enable_native_jit=true), ReleaseFast; falls back to interpreter for stateful/unsupported contracts"
     },
     "evm2": {
-      "name": "evm2",
+      "name": "evm2 stable",
       "language": "Rust",
       "tier": "interpreter",
       "repo": "https://github.com/alloy-rs/evm2",
       "rev": "e80df9c46a82",
-      "notes": "Alloy/revm team's new Rust EVM with tail-call interpreter and static dispatch tables"
+      "notes": "Pinned stable Rust with packed table interpreter (dispatch_packed)"
+    },
+    "evm2-nightly": {
+      "name": "evm2 nightly",
+      "language": "Rust",
+      "tier": "interpreter",
+      "repo": "https://github.com/alloy-rs/evm2",
+      "rev": "e80df9c46a82",
+      "notes": "Pinned dated nightly Rust with explicit tail-call interpreter (tco)"
     },
     "evm2-jit": {
       "name": "evm2 JIT",

@@ -19,8 +19,10 @@ Reproducible, in-process cross-EVM benchmark harness comparing **Guillotine** ag
 From the repository root:
 
 ```sh
+# Install the pinned interpreter toolchains alongside your existing default
+rustup toolchain install 1.100.1 nightly-2026-11-28 --profile minimal --no-self-update
+
 # 1. Fetch canonical workloads & build all engine binaries
-chmod +x bench/compare/build-all.sh
 ./bench/compare/build-all.sh
 
 # 2. Run the full suite (warm + cold + jit) sequentially on an idle machine
@@ -28,13 +30,28 @@ node bench/compare/run.mjs
 
 # 3. Filter to a subset or single mode
 node bench/compare/run.mjs --filter snailtracer --modes warm,jit
-node bench/compare/run.mjs --modes warm --engines guillotine,evm2,revm,evmone-advanced
+node bench/compare/run.mjs --modes warm --engines guillotine,evm2,evm2-nightly,revm,evmone-advanced
+
+# Build and measure only the two evm2 interpreters, using the checked-in workloads
+node bench/build-evm2.mjs compare
+node bench/compare/run.mjs --engines evm2,evm2-nightly --modes warm,cold --output-dir bench/compare/results
 ```
 
 Outputs are written to:
 - `bench/compare/results/latest.json` — full machine-readable dataset (including raw per-sample timings and environment provenance; gitignored)
 - `bench/compare/RESULTS.md` — Markdown comparison tables and differential verification audit
 - `bench/compare/report.html` — self-contained interactive HTML report
+
+## evm2 interpreter builds
+
+Both runners use evm2 `e80df9c46a8240b056a076ab930b1c5ecf7f1e47`, locked dependencies and the same native release flags. The build checks Cargo's active evm2 cfg before writing a receipt for each executable.
+
+| Compiler and interpreter | Dispatch cfg | Executable |
+| --- | --- | --- |
+| evm2 stable (Rust 1.100.1, native 64-bit auto selection) | `dispatch_packed` | `bench/compare/bin/compare-evm2-stable` |
+| evm2 nightly (nightly-2026-11-28, explicit tail-call selection) | `tco` | `bench/compare/bin/compare-evm2-nightly` |
+
+The report checks exit status, gas and complete return bytes across both variants for each workload and mode. A requested pair fails when either run or its parity check is missing, and the report carries the reason. The stable results keep the `evm2` key and remain the `*_vs_evm2` baseline. LLVM JIT uses its own `compare-evm2-jit` executable and the `evm2-jit` key.
 
 ## Notes on Platform & Engine Specifics
 

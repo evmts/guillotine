@@ -1,1 +1,3 @@
 runners/*/target/
+bin/
+results/

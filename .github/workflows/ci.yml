@@ -93,6 +93,8 @@ jobs:
         run: node .smithers/reports/audit.mjs --check
       - name: Run Smithers factory, auth, playground, wiki, and audit tests
         run: node --test .smithers/tests/*.test.mjs
+      - name: Test evm2 benchmark dispatch and parity checks
+        run: node --test bench/evm2.test.mjs
       - name: Build Vocs documentation site and verify llms.txt + audit + wiki
         working-directory: docs
         run: |

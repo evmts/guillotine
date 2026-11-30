@@ -53,6 +53,22 @@ const benchSources = S.Filegroup({
   ]
 })
 
+// The evm2 harness checks do not need the Zig or Rust toolchains.
+const evm2BenchmarkSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.glob("//bench/*.mjs"),
+    S.glob("//bench/compare/*.mjs"),
+    S.file("//bench/compare/build-all.sh"),
+    S.file("//bench/compare/versions.json"),
+    S.glob("//bench/compare/workloads/*.json"),
+    S.glob("//bench/blocks/*.mjs"),
+    S.file("//bench/blocks/manifest.json"),
+    S.glob("//bench/compare/runners/rust-evm2/**", { exclude: generated }),
+    S.glob("//bench/blocks/runners/evm2/**", { exclude: generated })
+  ]
+})
+
 // C and TypeScript SDK closures.
 const cSdkSources = S.Filegroup({
   cwd: "//",
@@ -249,6 +265,13 @@ export const Package = S.Package({
     "test-fusions": step("test-fusions"),
     "test-layer2": step("test-layer2"),
     "test-bench": step("test-bench", benchSources),
+    "test-evm2-bench": S.Shell.Test({
+      bin: S.Host.bin("node"),
+      args: ["--test", "bench/evm2.test.mjs"],
+      data: [evm2BenchmarkSources],
+      sandbox: "none",
+      timeout: "1m"
+    }),
     "test-integration": step("test-integration"),
     "test-fuzz": step("test-fuzz"),
     "test-jit": step("test-jit", zigCoreSources, true),

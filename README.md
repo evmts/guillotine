@@ -79,10 +79,12 @@ Offline replay of 100 contiguous Ethereum mainnet blocks against cached pre-stat
 Reproduce locally:
 
 ```console
-$ zig build bench                                             # in-repo ReleaseFast suite
-$ ./bench/compare/build-all.sh && node bench/compare/run.mjs  # 25-workload × 12-config cross-EVM suite
+$ zig build bench                                            # in-repo ReleaseFast suite
+$ rustup toolchain install 1.100.1 nightly-2026-11-28 --profile minimal --no-self-update
+$ ./bench/compare/build-all.sh && node bench/compare/run.mjs  # 25-workload cross-EVM suite
 $ ETHEREUM_RPC_URL=https://... node bench/blocks/fetch.mjs --start 26498000 --count 100
-$ node bench/blocks/run-all.mjs --iterations 5 --warmup 1     # 6-EVM single-threaded 100-block leaderboard
+$ node bench/build-evm2.mjs blocks
+$ node bench/blocks/run-all.mjs --iterations 5 --warmup 1     # single-threaded 100-block replay
 $ zig build bench-blocks -- --threads 8 --iterations 5 --warmup 1  # opt-in deterministic Block-STM replay
 ```
 
