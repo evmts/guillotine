@@ -183,6 +183,10 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         instruction_counter: config.createLoopSafetyCounter(),
         // Output data for RETURN and REVERT operations
         output_data: []const u8 = &[_]u8{},
+        /// The code's block schedule (`Evm.Baseline.Blocks`) while the frame runs
+        /// blocks published one at a time; null on a whole schedule. Only the
+        /// exits of published blocks read it.
+        blocks: ?*anyopaque = null,
 
         /// The fields most handlers read, in declaration order, and the bytes from
         /// the frame's start that all of them must end within (two cache lines).

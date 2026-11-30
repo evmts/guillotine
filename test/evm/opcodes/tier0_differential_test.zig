@@ -1,9 +1,10 @@
 //! Differential tests of the execution tiers.
 //!
-//! `ColdVm` (the default configuration) runs code that misses the dispatch cache in
-//! the Tier 0 baseline interpreter, promotes it to Tier 1 on its second call, and
-//! promotes a hot loop in the middle of a call (on-stack replacement). `WarmVm` has
-//! Tier 0 disabled: every call runs the Tier 1 dispatch schedule.
+//! `ColdVm` (the default configuration) starts every code in the Tier 0 baseline
+//! interpreter and moves it to Tier 1 one basic block at a time: a block is
+//! published on its second visit and runs in Tier 1 from its third, in the middle
+//! of a call when a loop reaches it again. `WarmVm` has Tier 0 disabled: every call
+//! runs the whole Tier 1 dispatch schedule.
 //!
 //! Every scenario runs the same call twice on both machines from the same state and
 //! requires the same success flag, gas left, output, logs, storage, balances and
@@ -71,8 +72,8 @@ const Observed = struct {
 const Run = struct {
     first: Observed,
     second: Observed,
-    /// Analyses the dispatch cache held after the first call.
-    cached_after_first: usize,
+    /// Blocks published in Tier 1 after the first call (zero without Tier 0).
+    published_after_first: usize,
 
     fn deinit(self: *Run, allocator: std.mem.Allocator) void {
         self.first.deinit(allocator);
@@ -159,13 +160,13 @@ fn runOn(comptime Vm: type, allocator: std.mem.Allocator, contracts: []const Con
     defer first_result.deinit(allocator);
     var first = try observe(allocator, &db, contracts, first_result);
     errdefer first.deinit(allocator);
-    const cached_after_first = vm.dispatch_cache.count();
+    const published_after_first = vm.dispatch_cache.blockStats().ready_blocks;
 
     var second_result = vm.call(.{ .call = .{ .caller = origin, .to = call.to, .value = call.value, .input = call.input, .gas = call.gas } });
     defer second_result.deinit(allocator);
     const second = try observe(allocator, &db, contracts, second_result);
 
-    return .{ .first = first, .second = second, .cached_after_first = cached_after_first };
+    return .{ .first = first, .second = second, .published_after_first = published_after_first };
 }
 
 fn expectSameObserved(comptime call_name: []const u8, cold: Observed, warm: Observed) !void {
@@ -299,8 +300,8 @@ test "tiers agree: arithmetic, comparison and bitwise opcodes" {
     defer run.deinit(allocator);
     try std.testing.expect(run.first.success);
     try std.testing.expectEqual(@as(usize, 32), run.first.output.len);
-    // The first call ran in Tier 0: nothing was analyzed.
-    try std.testing.expectEqual(@as(usize, 0), run.cached_after_first);
+    // The first call reached every block once: Tier 0 ran it and nothing was translated.
+    try std.testing.expectEqual(@as(usize, 0), run.published_after_first);
 }
 
 test "tiers agree: stack, memory, calldata, code and environment opcodes" {
@@ -710,10 +711,10 @@ test "tiers agree: a hot loop promotes in the middle of the call (OSR)" {
         defer run.deinit(allocator);
         try std.testing.expect(run.first.success);
         try std.testing.expectEqual(@as(u256, 0x1234), std.mem.readInt(u256, run.first.output[0x40..0x60], .big));
-        // One iteration executes 62 static gas. Below the 50,000 gas threshold the
-        // call stays in Tier 0; above it the loop is promoted and its schedule cached.
-        const promoted = iterations >= 1000;
-        try std.testing.expectEqual(@as(usize, @intFromBool(promoted)), run.cached_after_first);
+        // The loop body is the one block reached more than once: its second
+        // iteration publishes it and the rest run in Tier 1. The block before the
+        // loop and the one after it ran once and stay untranslated.
+        try std.testing.expectEqual(@as(usize, 1), run.published_after_first);
     }
 }
 
@@ -789,8 +790,8 @@ test "tiers agree: OSR out of gas, in nested calls and in init code" {
     var run = try expectTiersAgree(allocator, &contracts, .{ .to = addr(0x10), .gas = 3_000_000 });
     defer run.deinit(allocator);
     try std.testing.expect(run.first.success);
-    // The spinner and the counter both promoted during the first call.
-    try std.testing.expect(run.cached_after_first >= 2);
+    // The loops of the spinner and of the counter were both published during the first call.
+    try std.testing.expect(run.published_after_first >= 2);
 
     var alone = try expectTiersAgree(allocator, &contracts, .{ .to = addr(0x20), .gas = 300_000 });
     defer alone.deinit(allocator);

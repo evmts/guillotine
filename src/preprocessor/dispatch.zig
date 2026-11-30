@@ -489,7 +489,7 @@ pub fn Preprocessor(FrameType: type) type {
         }
 
         /// A static jump whose target is resolved once the whole schedule exists.
-        const UnresolvedJump = struct {
+        pub const UnresolvedJump = struct {
             /// Index of the jump's `jump_static` item. The target block's
             /// `jump_dest` metadata is the item after it.
             schedule_index: usize,
@@ -881,6 +881,140 @@ pub fn Preprocessor(FrameType: type) type {
             block.close(schedule_items.items);
 
             return finishSchedule(allocator, &schedule_items, jumpdest_entries.items, unresolved_jumps.items, has_first_block, opcode_handlers, null);
+        }
+
+        /// The handlers `emitBlock` gives a dynamic JUMP and JUMPI. A whole schedule
+        /// resolves them through its jump table; a schedule built block by block
+        /// supplies handlers that look the target block up instead.
+        pub const JumpHandlers = struct { jump: OpcodeHandler, jumpi: OpcodeHandler };
+
+        /// How the block `emitBlock` appended ends.
+        pub const BlockExit = union(enum) {
+            /// Nothing follows the block's last item: STOP, RETURN, REVERT,
+            /// SELFDESTRUCT, JUMP, an opcode that halts as invalid, or the end of
+            /// the code (an implicit STOP, which `emitBlock` appended).
+            closed,
+            /// Execution continues at `pc`, which starts another block: after a
+            /// JUMPI that was not taken, after a gas-observing instruction, or at a
+            /// JUMPDEST. `pc` may be the end of the code.
+            fallthrough: struct {
+                pc: usize,
+                /// The block ends with a static conditional jump, whose last item
+                /// is the metadata of the fall-through block (appended empty).
+                folded: bool,
+            },
+        };
+
+        /// Append the Tier 1 items of the one basic block that starts at `start_pc`
+        /// of raw `code`, and nothing after it.
+        ///
+        /// The block is the unit `initFromCode` charges at once: it starts at
+        /// `start_pc` and ends with its first block-ending instruction, before the
+        /// next JUMPDEST, at an opcode that halts as invalid, or with the code.
+        /// `start_pc` must start an instruction; a JUMPDEST there heads the block.
+        ///
+        /// The items are the ones `initFromCode` emits for the same instructions,
+        /// fusions included, with two differences. The block always starts with a
+        /// head, `[JUMPDEST or BLOCK_BEGIN handler][jump_dest metadata]`, so it can
+        /// be entered on its own. And nothing outside the block is resolved: every
+        /// static jump keeps its placeholder target and is listed in `jumps`
+        /// (indexes into `items`), and the block's successor is reported, not
+        /// emitted.
+        pub fn emitBlock(
+            comptime BytecodeType: type,
+            allocator: std.mem.Allocator,
+            items: *ArrayList(Item, null),
+            jumps: *ArrayList(UnresolvedJump, null),
+            code: []const u8,
+            start_pc: usize,
+            opcode_handlers: *const [256]OpcodeHandler,
+            jump_handlers: JumpHandlers,
+        ) !BlockExit {
+            const Iterator = BytecodeType.Iterator;
+            const frame_handlers = @import("../frame/frame_handlers.zig");
+            if (start_pc >= code.len) return error.BlockStartOutOfRange;
+
+            var acc = verified_ops.BlockAccumulator{};
+            var pc = start_pc;
+            const header = items.items.len + 1;
+            if (code[pc] == @backingInt(Opcode.JUMPDEST)) {
+                try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[code[pc]] });
+                acc.gas = 1;
+                pc += 1;
+            } else {
+                try items.append(allocator, .{ .opcode_handler = frame_handlers.getSyntheticHandler(FrameType, .BLOCK_BEGIN) });
+            }
+            try items.append(allocator, .{ .jump_dest = zero_block });
+
+            // Every iteration consumes at least one byte of code or ends the block.
+            const exit: BlockExit = exit: while (true) {
+                if (pc >= code.len) {
+                    // Code that runs off its end executes an implicit STOP.
+                    try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
+                    break :exit .closed;
+                }
+                const opcode = code[pc];
+                if (opcode == @backingInt(Opcode.JUMPDEST)) break :exit .{ .fallthrough = .{ .pc = pc, .folded = false } };
+
+                if (BytecodeType.fusionAt(code, pc)) |fused| {
+                    try Self.emitFused(items, jumps, allocator, fused, pc, null);
+                    const end = pc + switch (fused) {
+                        .iszero_jumpi => |data| data.original_length,
+                        .compare_jumpi => |data| data.original_length,
+                        .push_add_dup1 => |data| data.original_length,
+                        // PUSH + op. PUSH0 has no immediate: `opcode - 0x5F` is then 0.
+                        else => @as(usize, opcode - 0x5F) + 2,
+                    };
+                    // A fusion holds neither a JUMPDEST nor an undefined opcode.
+                    while (pc < end) : (pc += Iterator.instructionLen(code[pc])) Iterator.accumulate(&acc, code[pc]);
+                    switch (fused) {
+                        .push_jump_fusion => break :exit .closed,
+                        .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi => {
+                            try items.append(allocator, .{ .jump_dest = zero_block });
+                            break :exit .{ .fallthrough = .{ .pc = pc, .folded = true } };
+                        },
+                        else => continue,
+                    }
+                }
+
+                // An opcode that halts as invalid ends the block without joining it.
+                if (Iterator.halts_as_invalid[opcode]) {
+                    try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                    break :exit .closed;
+                }
+                Iterator.accumulate(&acc, opcode);
+                switch (opcode) {
+                    0x60...0x7F => { // PUSH1-PUSH32
+                        const push_size = opcode - 0x5F;
+                        try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                        try appendLimbs(items, allocator, BytecodeType.pushValueIn(code, pc, push_size), pushLimbCount(push_size));
+                        pc = @min(pc + 1 + push_size, code.len);
+                    },
+                    0x58 => { // PC
+                        try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                        try items.append(allocator, .{ .pc = .{ .value = @intCast(pc) } });
+                        pc += 1;
+                    },
+                    0x56 => { // JUMP
+                        try items.append(allocator, .{ .opcode_handler = jump_handlers.jump });
+                        break :exit .closed;
+                    },
+                    0x57 => { // JUMPI
+                        try items.append(allocator, .{ .opcode_handler = jump_handlers.jumpi });
+                        break :exit .{ .fallthrough = .{ .pc = pc + 1, .folded = false } };
+                    },
+                    else => {
+                        try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                        pc += 1;
+                        if (Iterator.endsBlockWithoutFallthrough(opcode)) break :exit .closed;
+                        if (Iterator.endsBlockWithFallthrough(opcode)) break :exit .{ .fallthrough = .{ .pc = pc, .folded = false } };
+                    },
+                }
+            };
+
+            const info = Iterator.blockInfoOf(acc);
+            items.items[header] = .{ .jump_dest = .init(info.gas, info.min_stack, info.max_stack) };
+            return exit;
         }
 
         /// Running totals of the basic block the single pass is inside, and the

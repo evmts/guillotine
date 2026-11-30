@@ -65,15 +65,16 @@ pub const EvmConfig = struct {
     /// Maximum total bytes kept by DispatchCache (default 32 MiB).
     dispatch_cache_bytes: usize = 32 * 1024 * 1024,
 
-    /// Run code that misses the dispatch cache in the Tier 0 baseline interpreter
-    /// (`frame/baseline_interpreter.zig`) instead of building its schedule (default:
-    /// true). The second call of the same code hash builds and caches the Tier 1
-    /// schedule. Builds with the tracer or an inspector always run Tier 1.
+    /// Start code in the Tier 0 baseline interpreter
+    /// (`frame/baseline_interpreter.zig`) and build its Tier 1 schedule one basic
+    /// block at a time (`frame/block_schedule.zig`) instead of building the whole
+    /// schedule up front (default: true). A block is published on its second visit
+    /// and runs in Tier 1 from its third, also in the middle of a call. Builds with
+    /// the tracer or an inspector always build the whole schedule.
     enable_cold_tier0: bool = true,
-    /// Static gas a Tier 0 frame must have executed before a backward jump promotes
-    /// it to Tier 1 in the middle of the call (on-stack replacement). Only the static
-    /// gas of instructions interpreted in the frame counts: storage, cold-access and
-    /// callee gas do not make code hot.
+    /// Not read since Tier 1 is built block by block: a block is promoted by its
+    /// visit count, not by the static gas its frame interpreted. Kept because the
+    /// C API carries the field (`ExecutionOptionsFFI.cold_tier0_osr_gas`).
     cold_tier0_osr_gas: u64 = 50_000,
 
     /// Disable gas checks for testing/development (default: false).

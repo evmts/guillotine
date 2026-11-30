@@ -30,9 +30,13 @@ return data. Those live on the EVM (`src/evm.zig`).
 
 - `frame.zig` - `Frame`, `interpret`, gas and tracer hooks, `pretty_print`
 - `frame_handlers.zig` - the 256-entry opcode handler table and synthetic handlers
-- `baseline_interpreter.zig` - Tier 0: runs raw bytecode on a frame for code the
-  dispatch cache does not hold, delegating every non-trivial instruction to its
-  Tier 1 handler; promotes hot loops to Tier 1 mid-call (`Outcome.promote`, `resumeAt`)
+- `baseline_interpreter.zig` - Tier 0, and the driver of Tier 1 by basic block: runs
+  raw bytecode on a frame, delegating every non-trivial instruction to its Tier 1
+  handler, reports every block entry to the block schedule of the code and runs
+  the blocks that are published
+- `block_schedule.zig` - Tier 1 built one basic block at a time: a block is
+  published on its second visit, and its exits are linked to other published
+  blocks the first time they are taken
 - `frame_config.zig` - stack size, word type, gas type, limits
 - `fork_gas.zig` - per-fork opcode availability and static gas
 - `call_params.zig`, `call_result.zig` - call inputs and results

@@ -45,12 +45,16 @@ pub fn Evm(config: EvmConfig) type {
         pub const FrameMemory = @import("memory/frame_memory_pool.zig").FrameMemoryPool(config.memory_limit);
 
         pub const Frame = @import("frame/frame.zig").Frame(config.frame_config(), Self);
-        /// Tier 0: runs code that misses the dispatch cache without building a schedule.
-        pub const Baseline = @import("frame/baseline_interpreter.zig").BaselineInterpreter(Frame);
-        /// True when a dispatch cache miss runs in Tier 0. The tracer and inspectors
-        /// follow Tier 1 schedules, so builds with either stay on Tier 1.
+        /// Tier 0, and the driver of Tier 1 by basic block: interprets a block on
+        /// its first two visits and runs its published Tier 1 items afterwards.
+        pub const Baseline = @import("frame/baseline_interpreter.zig").BaselineInterpreter(Frame, Bytecode);
+        /// True when code starts in Tier 0 and reaches Tier 1 one basic block at a
+        /// time (`Baseline.Blocks`). The tracer and inspectors follow whole Tier 1
+        /// schedules, so builds with either build the whole schedule up front.
         pub const cold_tier0_enabled = config.enable_cold_tier0 and !tracing_enabled and
             config.InspectorType == void and Baseline.supported;
+        /// Buffers a block emission uses, lent to every block schedule of this EVM.
+        const BlockScratch = if (cold_tier0_enabled) Baseline.Blocks.Scratch else void;
         pub const Bytecode = @import("bytecode/bytecode.zig").Bytecode(.{
             .max_bytecode_size = config.max_bytecode_size,
             .max_initcode_size = config.max_initcode_size,
@@ -208,11 +212,8 @@ pub fn Evm(config: EvmConfig) type {
         large_stack_worker: ?*native_stack.Worker = null,
         /// Analyzed deployed code by code hash. See `DispatchCache`.
         dispatch_cache: DispatchCache,
-        /// Code hashes that ran once in Tier 0, by four bytes of the hash: a
-        /// direct-mapped table without allocation. A second call of a recorded hash
-        /// builds the Tier 1 schedule. A collision only moves that promotion one
-        /// call earlier or later; it never changes a result.
-        tier0_seen: [tier0_seen_entries]u32 = @splat(0),
+        /// Buffers for publishing one block of a block schedule; see `BlockScratch`.
+        block_scratch: BlockScratch,
         /// Contracts marked for self-destruction (cold - only used in old hardforks)
         self_destruct: SelfDestruct,
 
@@ -331,7 +332,7 @@ pub fn Evm(config: EvmConfig) type {
             self.native_stack_limit = 0;
             self.large_stack_worker = null;
             self.dispatch_cache = DispatchCache.init(allocator);
-            self.tier0_seen = @splat(0);
+            self.block_scratch = if (comptime cold_tier0_enabled) BlockScratch.init(allocator) else {};
             self.self_destruct = SelfDestruct.init(allocator);
             self.touched_addresses = std.AutoHashMap(primitives.Address, void).init(allocator);
             self.touched_storage = std.AutoHashMap(primitives.Address, TouchedSlots).init(allocator);
@@ -536,6 +537,7 @@ pub fn Evm(config: EvmConfig) type {
             }
             if (comptime config.enable_jit) self.jit_bridge.deinit();
             self.dispatch_cache.deinit();
+            if (comptime cold_tier0_enabled) self.block_scratch.deinit();
             self.tracer.deinit();
             self.allocator.free(self.return_buffer);
             self.journal.deinit();
@@ -2823,9 +2825,17 @@ pub fn Evm(config: EvmConfig) type {
             };
 
             pub const Entry = struct {
-                /// Copy of the code the analysis points into.
+                /// Copy of the code the analysis points into. Empty for a block
+                /// schedule, which stores every operand inline and reads the code
+                /// of the frame that publishes a block.
                 code: []const u8,
-                analysis: Analysis,
+                /// Length of the code the entry was made for.
+                code_len: usize,
+                /// The whole schedule, in builds that analyze code up front.
+                analysis: if (cold_tier0_enabled) void else Analysis,
+                /// The schedule built block by block, in builds that start in Tier 0.
+                /// It grows while frames run it; `release` accounts for the growth.
+                blocks: if (cold_tier0_enabled) Baseline.Blocks else void,
                 /// Number of running frames that execute this entry.
                 pins: u32,
                 /// Hash the entry is stored under.
@@ -2890,7 +2900,7 @@ pub fn Evm(config: EvmConfig) type {
             }
 
             fn destroyEntry(self: *DispatchCache, entry: *Entry) void {
-                entry.analysis.deinit();
+                if (comptime cold_tier0_enabled) entry.blocks.deinit() else entry.analysis.deinit();
                 self.allocator.free(entry.code);
                 self.allocator.destroy(entry);
             }
@@ -2987,7 +2997,7 @@ pub fn Evm(config: EvmConfig) type {
                     // The database stores code under its keccak256, so equal hashes mean
                     // equal code. A length mismatch means the hash was not derived from
                     // this code; such code is not served from, or added to, the cache.
-                    if (entry.code.len != code.len) return null;
+                    if (entry.code_len != code.len) return null;
                     entry.pins += 1;
                     entry.referenced = true;
                     self.hits += 1;
@@ -3002,13 +3012,25 @@ pub fn Evm(config: EvmConfig) type {
 
                 const entry = self.allocator.create(Entry) catch return error.AllocationError;
                 errdefer self.allocator.destroy(entry);
+                if (comptime cold_tier0_enabled) return self.admitBlocks(entry, hash, code.len, slot);
                 const owned_code = self.allocator.dupe(u8, code) catch return error.AllocationError;
                 errdefer self.allocator.free(owned_code);
                 var analysis = try Analysis.init(self.allocator, owned_code, tracer);
                 errdefer analysis.deinit();
 
                 const bytes = analysisBytes(owned_code, &analysis);
-                entry.* = .{ .code = owned_code, .analysis = analysis, .pins = 1, .hash = hash, .bytes = bytes, .slot = null, .referenced = false, .spared_by = 0 };
+                entry.* = .{
+                    .code = owned_code,
+                    .code_len = owned_code.len,
+                    .analysis = analysis,
+                    .blocks = {},
+                    .pins = 1,
+                    .hash = hash,
+                    .bytes = bytes,
+                    .slot = null,
+                    .referenced = false,
+                    .spared_by = 0,
+                };
 
                 // Keep the cache within its byte budget. An analysis that still does
                 // not fit runs its frame uncached and is freed by `release`.
@@ -3024,10 +3046,83 @@ pub fn Evm(config: EvmConfig) type {
                 return entry;
             }
 
+            /// Cache an empty block schedule for code of `code_len` bytes in `slot`,
+            /// pinned once. The schedule holds no blocks yet: the frames that run
+            /// the code publish them. Takes ownership of `entry`.
+            fn admitBlocks(self: *DispatchCache, entry: *Entry, hash: [32]u8, code_len: usize, slot: usize) AnalysisError!?*Entry {
+                var blocks = Baseline.Blocks.init(self.allocator, code_len) catch |err| return switch (err) {
+                    error.AllocationError => error.AllocationError,
+                    // Code too long for a block table fails its call, like code too
+                    // long for the program counter.
+                    error.AnalysisInvariant => error.CodeTooLarge,
+                };
+                errdefer blocks.deinit();
+                const bytes = @sizeOf(Entry) + blocks.byteSize();
+                entry.* = .{
+                    .code = &.{},
+                    .code_len = code_len,
+                    .analysis = {},
+                    .blocks = blocks,
+                    .pins = 1,
+                    .hash = hash,
+                    .bytes = bytes,
+                    .slot = slot,
+                    .referenced = false,
+                    .spared_by = 0,
+                };
+                self.entries.put(self.allocator, hash, entry) catch return error.AllocationError;
+                self.slots[slot] = entry;
+                self.free_slots.take(slot);
+                self.bytes += bytes;
+                return entry;
+            }
+
             /// Unpin an entry returned by `acquire`.
             fn release(self: *DispatchCache, entry: *Entry) void {
                 entry.pins -= 1;
-                if (entry.pins == 0 and entry.slot == null) self.destroyEntry(entry);
+                if (entry.pins == 0 and entry.slot == null) return self.destroyEntry(entry);
+                if (comptime !cold_tier0_enabled) return;
+                // The frame may have published blocks. Account for them, then keep
+                // the cache within its byte budget: other entries go first, and
+                // this one too once no frame runs it.
+                const bytes = @sizeOf(Entry) + entry.blocks.byteSize();
+                self.bytes = self.bytes - entry.bytes + bytes;
+                entry.bytes = bytes;
+                while (self.bytes > max_bytes) {
+                    if (!self.evictOne()) break;
+                }
+            }
+
+            /// Totals over every cached block schedule.
+            pub const BlockStats = struct {
+                /// Cached codes, and their code bytes.
+                codes: usize = 0,
+                code_bytes: usize = 0,
+                /// Block entries visited at least once, and published blocks.
+                seen_blocks: usize = 0,
+                ready_blocks: usize = 0,
+                /// Code bytes the published blocks cover.
+                covered_bytes: usize = 0,
+                /// Bytes of published schedule items, and all bytes the schedules hold.
+                schedule_bytes: usize = 0,
+                retained_bytes: usize = 0,
+            };
+
+            /// Walk the cache and total its block schedules. For reports; O(cache).
+            pub fn blockStats(self: *const DispatchCache) BlockStats {
+                var stats: BlockStats = .{};
+                if (comptime !cold_tier0_enabled) return stats;
+                for (self.slots) |maybe_entry| {
+                    const entry = maybe_entry orelse continue;
+                    stats.codes += 1;
+                    stats.code_bytes += entry.code_len;
+                    stats.seen_blocks += entry.blocks.seenCount();
+                    stats.ready_blocks += entry.blocks.readyCount();
+                    stats.covered_bytes += entry.blocks.covered_bytes;
+                    stats.schedule_bytes += entry.blocks.published_items * @sizeOf(Frame.Dispatch.Item);
+                    stats.retained_bytes += @sizeOf(Entry) + entry.blocks.byteSize();
+                }
+                return stats;
             }
         };
 
@@ -3062,21 +3157,6 @@ pub fn Evm(config: EvmConfig) type {
             var failure = CallResult.failed(0);
             failure.trace = try self.topLevelTrace();
             return failure;
-        }
-
-        /// Entries of `tier0_seen`; a power of two.
-        const tier0_seen_entries = 1024;
-
-        /// Record that code with `hash` ran in Tier 0. Returns true when the table
-        /// already held it: this is its second call and Tier 1 should take over.
-        fn tier0SeenBefore(self: *Self, hash: [32]u8) bool {
-            // Zero marks an unused entry, so a prefix of zero is stored as one.
-            const prefix = @max(std.mem.readInt(u32, hash[0..4], .little), 1);
-            const index = std.mem.readInt(u16, hash[4..6], .little) & (tier0_seen_entries - 1);
-            const entry = &self.tier0_seen[index];
-            if (entry.* == prefix) return true;
-            entry.* = prefix;
-            return false;
         }
 
         /// Run `frame` on `schedule` from its start. Null when the handler chain
@@ -3141,8 +3221,10 @@ pub fn Evm(config: EvmConfig) type {
             return result;
         }
 
-        /// Execute a frame: Tier 1 (`Frame.interpret`) on its cached schedule, or
-        /// Tier 0 (`Baseline.execute`) for code the dispatch cache does not hold.
+        /// Execute a frame. Builds that start in Tier 0 (`cold_tier0_enabled`) run
+        /// `Baseline.execute` on the code's block schedule: the cached one, or one
+        /// in the call arena for code without a hash or a cache full of running
+        /// entries. Every other build runs `Frame.interpret` on the whole schedule.
         fn execute_frame(
             self: *Self,
             code: Code,
@@ -3202,13 +3284,17 @@ pub fn Evm(config: EvmConfig) type {
             // Analysis reports to the tracer only in builds that have one. Without it
             // the analysis passes compile their tracer hooks, and the work that only
             // feeds them, away.
+            const fits_pc = verified_ops.codeFitsPc(code.bytes.len, std.math.maxInt(Frame.PcType));
             const cached: ?*DispatchCache.Entry = cached: {
                 if (comptime tracing_enabled) break :cached null;
+                if (comptime cold_tier0_enabled) {
+                    if (!fits_pc) break :cached null;
+                }
                 const hash = code.hash orelse break :cached null;
                 const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
                 if (self.dispatch_cache.hints[index]) |slot| {
                     if (self.dispatch_cache.slots[slot]) |entry| {
-                        if (std.mem.eql(u8, &entry.hash, &hash) and entry.code.len == code.bytes.len) {
+                        if (std.mem.eql(u8, &entry.hash, &hash) and entry.code_len == code.bytes.len) {
                             entry.pins += 1;
                             entry.referenced = true;
                             self.dispatch_cache.hits += 1;
@@ -3216,42 +3302,38 @@ pub fn Evm(config: EvmConfig) type {
                         }
                     }
                 }
-                // First call of this code (or code exceeding Tier 1's PC width):
-                // Tier 0 runs it without a schedule.
-                if (comptime cold_tier0_enabled) {
-                    if (!verified_ops.codeFitsPc(code.bytes.len, std.math.maxInt(Frame.PcType))) break :cached null;
-                    if (!self.dispatch_cache.contains(hash) and !self.tier0SeenBefore(hash)) break :cached null;
-                }
+                // The first call of a code caches its entry: an empty block schedule
+                // in builds that start in Tier 0, the whole schedule otherwise.
                 const entry = try self.dispatch_cache.acquire(hash, code.bytes, null);
                 if (entry) |hit| self.dispatch_cache.hints[index] = hit.slot;
                 break :cached entry;
             };
-            var promoted: ?*DispatchCache.Entry = null;
-            defer if (promoted) |entry| self.dispatch_cache.release(entry);
             defer if (cached) |entry| self.dispatch_cache.release(entry);
 
             var frame_analysis: ?Analysis = null;
             defer if (frame_analysis) |*owned| owned.deinit();
 
             var termination_reason: ?FrameTermination = null;
-            const status: ?Frame.Error = if (cached) |entry|
-                runSchedule(&frame, &entry.analysis.schedule, entry.code)
-            else if (comptime cold_tier0_enabled) tier0: {
-                switch (Baseline.execute(&frame, code.bytes, config.cold_tier0_osr_gas, arena_allocator)) {
-                    .exit => |exit| break :tier0 handler_abi.errorFromExit(Frame.Error, exit),
-                    // A hot loop: build the schedule now and continue in Tier 1 at
-                    // the loop head. Cached when the code has a hash and the cache
-                    // has room, otherwise built for this frame alone.
-                    .promote => |target_pc| {
-                        if (code.hash) |hash| promoted = try self.dispatch_cache.acquire(hash, code.bytes, null);
-                        const schedule = if (promoted) |entry| &entry.analysis.schedule else owned: {
-                            frame_analysis = try Analysis.init(arena_allocator, code.bytes, null);
-                            break :owned &frame_analysis.?.schedule;
-                        };
-                        break :tier0 Baseline.resumeAt(&frame, schedule, target_pc);
-                    },
+            const status: ?Frame.Error = if (comptime cold_tier0_enabled) blocks: {
+                // Code exceeding Tier 1's PC width runs purely in Tier 0 without a
+                // block schedule; otherwise code the cache does not hold counts its
+                // block visits for this frame alone.
+                var frame_blocks: Baseline.Blocks = undefined;
+                const schedule: ?*Baseline.Blocks = if (!fits_pc) null else if (cached) |entry| &entry.blocks else own: {
+                    frame_blocks = Baseline.Blocks.init(arena_allocator, code.bytes.len) catch |err| return switch (err) {
+                        error.AllocationError => error.AllocationError,
+                        error.AnalysisInvariant => error.CodeTooLarge,
+                    };
+                    break :own &frame_blocks;
+                };
+                defer if (fits_pc and cached == null) frame_blocks.deinit();
+                switch (Baseline.execute(&frame, code.bytes, schedule, &self.block_scratch, arena_allocator)) {
+                    .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
+                    .fault => |err| return err,
                 }
-            } else uncached: {
+            } else if (cached) |entry|
+                runSchedule(&frame, &entry.analysis.schedule, entry.code)
+            else uncached: {
                 frame_analysis = if (comptime tracing_enabled)
                     try Analysis.init(arena_allocator, code.bytes, @as(?@TypeOf(&self.tracer), &self.tracer))
                 else

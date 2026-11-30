@@ -147,16 +147,21 @@ test "a memory commit the host refuses is a host failure and the next transactio
     const origin = Address{ .bytes = @as([20]u8, @splat(0xA9)) };
     const small = Address{ .bytes = @as([20]u8, @splat(0xB9)) };
     const large = Address{ .bytes = @as([20]u8, @splat(0xC9)) };
+    const sized = Address{ .bytes = @as([20]u8, @splat(0xD9)) };
 
     // MSTORE(0, 1); STOP and MSTORE(0x200000, 1); SSTORE(0, 1); STOP.
     const small_code = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0x52, 0x00 };
     const large_code = [_]u8{ 0x60, 0x01, 0x62, 0x20, 0x00, 0x00, 0x52, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00 };
+    // MSTORE(0x20, 1); SSTORE(0, 1); STOP, padded to the length of `large_code`:
+    // the first call of a code allocates its cache entry by code length.
+    const sized_code = [_]u8{ 0x60, 0x01, 0x60, 0x20, 0x52, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00, 0x00, 0x00 };
 
     var db = evm.Database.init(allocator);
     defer db.deinit();
     for ([_]struct { address: Address, code: []const u8 }{
         .{ .address = small, .code = &small_code },
         .{ .address = large, .code = &large_code },
+        .{ .address = sized, .code = &sized_code },
     }) |contract| {
         var account = evm.Account.zero();
         account.code_hash = try db.set_code(contract.code);
@@ -165,10 +170,11 @@ test "a memory commit the host refuses is a host failure and the next transactio
     var vm = try PooledVm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 30_000_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
     defer vm.deinit();
 
-    // A first transaction maps the buffer and commits its first pages, so the
-    // refused transaction below fails at the commit and nowhere else.
-    {
-        var warm = vm.call(.{ .call = .{ .caller = origin, .to = small, .value = 0, .input = &.{}, .gas = 100_000 } });
+    // Two first transactions map the buffer, commit its first pages and make
+    // every allocation a cold call of 13 bytes of code makes, so the refused
+    // transaction below fails at the commit and nowhere else.
+    for ([_]Address{ small, sized }) |target| {
+        var warm = vm.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 100_000 } });
         defer warm.deinit(allocator);
         try std.testing.expect(warm.success);
     }
