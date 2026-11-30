@@ -93,6 +93,11 @@ jobs:
         run: node .smithers/reports/audit.mjs --check
       - name: Run Smithers factory, auth, playground, wiki, and audit tests
         run: node --test .smithers/tests/*.test.mjs
+      - name: Check Arbitrum source and documentation freshness
+        run: |
+          npm install --prefix .smithers --ignore-scripts --no-audit --no-fund
+          scripts/smthrs test //.smithers:arbitrum-docs-check
+          scripts/smthrs docs //.smithers:arbitrum-status-fresh
       - name: Build Vocs documentation site and verify llms.txt + audit + wiki
         working-directory: docs
         run: |

@@ -91,6 +91,17 @@ const docsSources = S.Filegroup({
   ]
 })
 
+// Exactly the files .smithers/docs/arbitrum-networks.mjs reads
+// (.smithers/tests/arbitrum-docs.test.mjs pins this list to its INPUTS).
+const arbitrumDocsSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//src/layer2/arbitrum/chain_config.zig"),
+    S.file("//docs/src/pages/status.mdx"),
+    S.file("//src/layer2/README.md")
+  ]
+})
+
 // Wiki + mythical history sources.
 const wikiSources = S.Filegroup({
   srcs: [S.glob("wiki/**")]
@@ -174,6 +185,7 @@ export const Package = S.Package({
     "ts-sdk-sources": tsSdkSources,
     "verify-sources": verifySources,
     "docs-sources": docsSources,
+    "arbitrum-docs-sources": arbitrumDocsSources,
     "wiki-sources": wikiSources,
     "uphill-sources": uphillSources,
     "factory-sources": factorySources,
@@ -343,6 +355,32 @@ export const Package = S.Package({
       timeout: "15m",
       data: [docsSources],
       exclusive: true
+    }),
+
+    // Arbitrum public networks: names and chain IDs in the status page, the
+    // layer2 README and the chain_config.zig header must match ArbitrumChain.
+    "arbitrum-docs-check": S.Shell.Test({
+      bin: S.Host.bin("node"),
+      args: [".smithers/docs/arbitrum-networks.mjs"],
+      sandbox: "none",
+      timeout: "5m",
+      data: [arbitrumDocsSources, S.file("//.smithers/docs/arbitrum-networks.mjs")]
+    }),
+    // Status page freshness against the Arbitrum code its row describes:
+    // networks (chain_config), arbChainID (precompiles_sys), poster-fee
+    // estimates (gas_model) and the limits it links (layer2 README).
+    // Any edit to status.mdx or an input needs a review and
+    // `smthrs docs //.smithers:arbitrum-status-fresh --write`.
+    "arbitrum-status-fresh": S.Docs.Check({
+      stamp: S.file("//.smithers/docs/arbitrum-status.stamp.json"),
+      output: S.file("//docs/src/pages/status.mdx"),
+      inputs: [
+        S.file("//src/layer2/arbitrum/chain_config.zig"),
+        S.file("//src/layer2/arbitrum/gas_model.zig"),
+        S.file("//src/layer2/arbitrum/precompiles_sys.zig"),
+        S.file("//src/layer2/README.md")
+      ],
+      producer: "maintainer review gated by .smithers/docs/arbitrum-networks.mjs"
     }),
 
     // Benchmarks: compile is cached; timing measurement is always fresh (manual).
