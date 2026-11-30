@@ -58,18 +58,8 @@ pub fn Handlers(FrameType: type) type {
         }
 
         /// The address a delegated EOA (EIP-7702) runs the code of, or null.
-        ///
-        /// A database with a code cache (`Database.cachedCode`) answers for a
-        /// cached address without an account lookup. The cache holds only accounts
-        /// that run deployed code of their own: `Evm.performCallPreflight` never
-        /// remembers a delegated account, and every write to an account drops its
-        /// entry. A cached address therefore has no delegation.
         fn delegateOf(self: *FrameType, addr: Address) Error!?Address {
-            const database = self.getEvm().database;
-            if (comptime @hasDecl(@TypeOf(database.*), "cachedCode")) {
-                if (database.cachedCode(addr.bytes) != null) return null;
-            }
-            const account = database.get_account(addr.bytes) catch return Error.AllocationError;
+            const account = self.getEvm().database.get_account(addr.bytes) catch return Error.AllocationError;
             const existing = account orelse return null;
             return existing.get_effective_code_address();
         }

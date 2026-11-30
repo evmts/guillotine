@@ -3753,14 +3753,14 @@ pub fn Evm(config: EvmConfig) type {
 
             if (data.len <= self.inline_return.len) {
                 const buffer = self.simulation_return orelse &self.inline_return;
-                // `data` may be a view of this buffer (the current return data).
-                @memmove(buffer[0..data.len], data);
+                std.mem.copyForwards(u8, buffer[0..data.len], data);
                 self.return_data = buffer[0..data.len];
                 return;
             }
             if (data.len <= self.return_buffer.len) {
-                // `data` may be a view of this buffer (the current return data).
-                if (data.ptr != self.return_buffer.ptr) @memmove(self.return_buffer[0..data.len], data);
+                // `data` may be a view of this buffer (the current return data), and
+                // then starts at or after its first byte: a forward move is safe.
+                if (data.ptr != self.return_buffer.ptr) std.mem.copyForwards(u8, self.return_buffer[0..data.len], data);
                 self.return_data = self.return_buffer[0..data.len];
                 return;
             }
