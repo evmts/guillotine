@@ -73,7 +73,10 @@ const evm2BenchmarkSources = S.Filegroup({
 const evm2ReportSources = S.Filegroup({
   cwd: "//",
   srcs: [
-    S.glob("//docs/public/benchmarks/evm2-evidence/**"),
+    S.file("//docs/public/benchmarks/evm2-evidence/env.json.gz"),
+    S.file("//docs/public/benchmarks/evm2-evidence/compare.jsonl.gz"),
+    S.file("//docs/public/benchmarks/evm2-evidence/blocks.jsonl.gz"),
+    S.file("//docs/public/benchmarks/evm2-evidence/provenance.json.gz"),
     S.file("//docs/public/benchmarks/evm2-linux.json"),
     S.file("//docs/public/benchmarks/evm2-linux.md"),
     S.file("//docs/public/benchmarks/evm2-linux.html"),
@@ -292,6 +295,8 @@ export const Package = S.Package({
     "test-layer2": step("test-layer2"),
     "test-bench": step("test-bench", benchSources),
     "test-evm2-bench": S.Shell.Test({
+      // Re-read the selected files. Published source archives can omit the VCS glob inventory.
+      cache: false,
       bin: S.Host.bin("node"),
       args: ["--test", "bench/evm2.test.mjs"],
       data: [evm2BenchmarkSources],
@@ -300,6 +305,8 @@ export const Package = S.Package({
     }),
     // Re-hashes the served gzip evidence and fails if any generated report is stale.
     "evm2-report-fresh": S.Shell.Test({
+      // Re-read the selected files. Published source archives can omit the VCS glob inventory.
+      cache: false,
       bin: S.Host.bin("node"),
       args: ["bench/evm2-publish.mjs", "--check"],
       data: [evm2BenchmarkSources, evm2ReportSources],
