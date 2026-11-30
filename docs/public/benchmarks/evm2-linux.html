@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>evm2 stable and nightly on Linux</title>
+<style>body{font:1rem system-ui;margin:2rem auto;padding:0 1rem;max-width:66rem}table{border-collapse:collapse}th,td{padding:.5rem .75rem;text-align:right;border-bottom:1px solid #aaa}th:first-child,td:first-child{text-align:left}main{overflow:auto}</style></head>
+<body><main><h1>evm2 stable and nightly on Linux</h1>
+<p><a href="evm2-linux.json">Machine-readable report</a> · <a href="evm2-linux.md">Markdown</a></p>
+<p>Measured 2026-11-30T01:28:11Z to 2026-11-30T01:43:26.923630+00:00 on Linux x64, AMD EPYC 7443P 24-Core Processor, pinned to logical CPU 5.</p>
+<p>evm2 revision e80df9c46a8240b056a076ab930b1c5ecf7f1e47. Native release flags were opt-level=3, lto=thin, codegen-units=1, panic=abort, -C target-cpu=native.</p>
+<p>The build receipts record the requested profile. They predate the check of Cargo's resolved profile.</p>
+<p>25 workloads passed status, exact gas and return-byte parity in both modes. Both 100-block replay builds checked per-transaction status and gas against the pinned bundle.</p>
+<p>Three interleaved repetitions on CPU 5 per workload and warm/cold mode. Warm: 20 warmups, 15–150 samples, 1200 ms target. Cold: five warmups, 7–40 samples, 600 ms target. Every invocation verified status, gas and output.</p>
+<p>Ten interleaved 100-block repetitions on CPU 5, one warmup and five measured replays each. A process per variant and round produced the fresh first replay and within-process warm median. Paired aggregates exclude any round without matching observed affinity. The fixture checks transaction status and gas against execution receipts.</p>
+<p>The replay columns aggregate 8 paired rounds. Each latency column is the median of that build's own accepted runs.</p>
+<p>Stable packed dispatch is confirmed by linked interpreter symbols. Nightly tail-call dispatch is confirmed by the verbose Cargo compiler command for each runner. The JSON includes the evidence excerpts.</p>
+<p>Every number comes from the 4 gzip receipt files in the raw evidence table. The first digest covers the downloaded file and the second covers its decompressed contents.</p>
+<h2>100-block mainnet replay</h2>
+<table><thead><tr><th>Metric</th><th>evm2 stable</th><th>evm2 nightly</th></tr></thead><tbody>
+<tr><td>Cold total (ms)</td><td>1428.39</td><td>1313.58</td></tr>
+<tr><td>Warm median (ms)</td><td>1415.06</td><td>1305.51</td></tr>
+<tr><td>Warm ms/block</td><td>14.15</td><td>13.06</td></tr>
+<tr><td>Warm MGas/s</td><td>2101.00</td><td>2277.32</td></tr>
+<tr><td>Warm tx/s</td><td>20890</td><td>22643</td></tr>
+<tr><td>Exact receipts</td><td>29560/29560</td><td>29560/29560</td></tr>
+</tbody></table>
+<h2>Warm per-transaction median</h2>
+<table><thead><tr><th>Workload</th><th>evm2 stable</th><th>evm2 nightly</th></tr></thead><tbody>
+<tr><td>snailtracer</td><td>68.12 ms</td><td>44.75 ms</td></tr>
+<tr><td>erc20_transfer</td><td>6.88 ms</td><td>6.32 ms</td></tr>
+<tr><td>hash_10k</td><td>4.14 ms</td><td>3.82 ms</td></tr>
+<tr><td>fibonacci</td><td>39.49 µs</td><td>20.34 µs</td></tr>
+<tr><td>factorial</td><td>39.47 µs</td><td>24.62 µs</td></tr>
+<tr><td>bswap64</td><td>1.52 µs</td><td>1.36 µs</td></tr>
+<tr><td>counter</td><td>1.34 µs</td><td>1.36 µs</td></tr>
+<tr><td>weth</td><td>2.90 µs</td><td>2.74 µs</td></tr>
+<tr><td>usdc_proxy</td><td>1.63 µs</td><td>1.58 µs</td></tr>
+<tr><td>fiat_token</td><td>1.36 µs</td><td>1.37 µs</td></tr>
+<tr><td>uniswap_v2_pair</td><td>1.48 µs</td><td>1.44 µs</td></tr>
+<tr><td>uniswap_v3_pool</td><td>21.78 µs</td><td>16.03 µs</td></tr>
+<tr><td>seaport</td><td>1.71 µs</td><td>1.67 µs</td></tr>
+<tr><td>curve_stableswap</td><td>82.42 µs</td><td>56.64 µs</td></tr>
+<tr><td>burntpix</td><td>55.43 ms</td><td>36.27 ms</td></tr>
+<tr><td>push0_proxy</td><td>1.37 µs</td><td>1.37 µs</td></tr>
+<tr><td>precompile_ecrecover</td><td>34.98 µs</td><td>35.01 µs</td></tr>
+<tr><td>precompile_sha256</td><td>1.32 µs</td><td>1.36 µs</td></tr>
+<tr><td>precompile_modexp</td><td>1.24 ms</td><td>1.24 ms</td></tr>
+<tr><td>precompile_bn254_pairing</td><td>633.41 µs</td><td>634.55 µs</td></tr>
+<tr><td>precompile_bls12_381</td><td>4.34 µs</td><td>4.34 µs</td></tr>
+<tr><td>loop_arithmetic</td><td>131.12 µs</td><td>113.72 µs</td></tr>
+<tr><td>loop_memory</td><td>88.73 µs</td><td>50.27 µs</td></tr>
+<tr><td>loop_storage</td><td>89.59 µs</td><td>77.01 µs</td></tr>
+<tr><td>loop_staticcall</td><td>58.08 µs</td><td>50.55 µs</td></tr>
+</tbody></table>
+<h2>Cold per-transaction median</h2>
+<table><thead><tr><th>Workload</th><th>evm2 stable</th><th>evm2 nightly</th></tr></thead><tbody>
+<tr><td>snailtracer</td><td>66.35 ms</td><td>44.98 ms</td></tr>
+<tr><td>erc20_transfer</td><td>7.38 ms</td><td>6.75 ms</td></tr>
+<tr><td>hash_10k</td><td>4.14 ms</td><td>3.81 ms</td></tr>
+<tr><td>fibonacci</td><td>74.90 µs</td><td>20.72 µs</td></tr>
+<tr><td>factorial</td><td>39.84 µs</td><td>25.01 µs</td></tr>
+<tr><td>bswap64</td><td>1.95 µs</td><td>1.77 µs</td></tr>
+<tr><td>counter</td><td>1.69 µs</td><td>1.72 µs</td></tr>
+<tr><td>weth</td><td>3.57 µs</td><td>3.35 µs</td></tr>
+<tr><td>usdc_proxy</td><td>2.19 µs</td><td>2.11 µs</td></tr>
+<tr><td>fiat_token</td><td>4.00 µs</td><td>4.05 µs</td></tr>
+<tr><td>uniswap_v2_pair</td><td>2.96 µs</td><td>2.91 µs</td></tr>
+<tr><td>uniswap_v3_pool</td><td>24.76 µs</td><td>20.17 µs</td></tr>
+<tr><td>seaport</td><td>5.03 µs</td><td>4.92 µs</td></tr>
+<tr><td>curve_stableswap</td><td>81.83 µs</td><td>57.97 µs</td></tr>
+<tr><td>burntpix</td><td>54.54 ms</td><td>36.69 ms</td></tr>
+<tr><td>push0_proxy</td><td>1.75 µs</td><td>1.74 µs</td></tr>
+<tr><td>precompile_ecrecover</td><td>35.20 µs</td><td>35.22 µs</td></tr>
+<tr><td>precompile_sha256</td><td>1.55 µs</td><td>1.58 µs</td></tr>
+<tr><td>precompile_modexp</td><td>1.24 ms</td><td>1.24 ms</td></tr>
+<tr><td>precompile_bn254_pairing</td><td>633.89 µs</td><td>633.91 µs</td></tr>
+<tr><td>precompile_bls12_381</td><td>4.53 µs</td><td>4.58 µs</td></tr>
+<tr><td>loop_arithmetic</td><td>131.26 µs</td><td>113.99 µs</td></tr>
+<tr><td>loop_memory</td><td>89.07 µs</td><td>49.24 µs</td></tr>
+<tr><td>loop_storage</td><td>91.94 µs</td><td>77.73 µs</td></tr>
+<tr><td>loop_staticcall</td><td>58.70 µs</td><td>52.32 µs</td></tr>
+</tbody></table>
+<h2>Build provenance</h2>
+<table><thead><tr><th>Suite</th><th>Interpreter</th><th>Toolchain</th><th>Compiler</th><th>Dispatch cfg</th><th>Binary SHA-256</th></tr></thead><tbody>
+<tr><td>compare</td><td>evm2 stable</td><td>1.100.1</td><td>rustc 1.100.1 (20ddd0171 2026-11-25)</td><td>dispatch_packed</td><td>6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d</td></tr>
+<tr><td>compare</td><td>evm2 nightly</td><td>nightly-2026-11-28</td><td>rustc 1.102.0-nightly (c82ce1563 2026-11-27)</td><td>tco</td><td>5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad</td></tr>
+<tr><td>blocks</td><td>evm2 stable</td><td>1.100.1</td><td>rustc 1.100.1 (20ddd0171 2026-11-25)</td><td>dispatch_packed</td><td>1a4c747bf63b9e5ad6bdce538ff7115c0f29a4eef246d56285218f7c67effe6c</td></tr>
+<tr><td>blocks</td><td>evm2 nightly</td><td>nightly-2026-11-28</td><td>rustc 1.102.0-nightly (c82ce1563 2026-11-27)</td><td>tco</td><td>322a711a410616e22f2a59bb9b7abfbc83cf92615689ac326169928292416e0c</td></tr>
+</tbody></table>
+<h2>Raw evidence</h2>
+<table><thead><tr><th>File</th><th>SHA-256 (gzip file)</th><th>SHA-256 (decompressed)</th></tr></thead><tbody>
+<tr><td><a href="evm2-evidence/env.json.gz">env.json.gz</a></td><td>99bbab28d15a8f0147b259d8765edb3d1feb4fe843a31be6e98b6f2640c6140f</td><td>c453269e13e74a36c2491a6d8858a9b8e557d3e87a595bfc8b9c0518ea47a9fd</td></tr>
+<tr><td><a href="evm2-evidence/compare.jsonl.gz">compare.jsonl.gz</a></td><td>e9b46d347121c6b8618b5118d451d2cc15185e5dae1866b9aa0066f76cacbf08</td><td>4be133be68a6b59d48067280478088c001e5893a48824ebe40bb1d4f685a010a</td></tr>
+<tr><td><a href="evm2-evidence/blocks.jsonl.gz">blocks.jsonl.gz</a></td><td>a5248790c7d740258bdcafde098c8f10984cff5353e15c8573cf7357fd55b82f</td><td>0dab09f462cdc221c623dc26fc9fc0a3f3e281ddfc02efee7abc27cc8d35a2cd</td></tr>
+<tr><td><a href="evm2-evidence/provenance.json.gz">provenance.json.gz</a></td><td>9e900c3e9df3f465d264cdfc237db91e668b458734ba5a68470b2808cefe95cd</td><td>3602992f31cf8e321bb938bf0f92782a849b967c7f6d81d2bf55c66baeb81aa5</td></tr>
+</tbody></table>
+</main></body></html>

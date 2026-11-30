@@ -1,10 +1,9 @@
-#!/usr/bin/env node
-// Import an interleaved evm2 Linux run with the bench owner's raw receipts and build metadata.
+// Import an interleaved evm2 Linux run from the public gzip receipts in
+// docs/public/benchmarks/evm2-evidence/. `node bench/evm2-publish.mjs --write` runs it.
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { evm2Variants, fileSha256, median } from "./evm2.mjs";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { evidenceDir, evidenceFiles, evm2Variants, fileSha256, median, publicRoot, readEvidence } from "./evm2.mjs";
 import { validateComparison } from "./evm2-publish.mjs";
 
 const keys = ["stable-packed", "nightly-tco"];
@@ -12,8 +11,16 @@ const [stable, nightly] = evm2Variants;
 const bench = import.meta.dirname;
 const manifestPath = join(bench, "compare/workloads/manifest.json");
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
-const readLines = (file) => readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 const hashOutput = (hex) => createHash("sha256").update(hex).digest("hex");
+
+function parse(file, lines) {
+  try {
+    const text = file.text.trim();
+    return lines ? text.split(/\r?\n/).map((line) => JSON.parse(line)) : JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${file.path}: invalid ${lines ? "JSON Lines" : "JSON"}: ${error.message}`);
+  }
+}
 
 export function pairedRounds(rows, roundKey, count, cpu, label) {
   const rounds = new Map();
@@ -42,13 +49,19 @@ export function pairedRounds(rows, roundKey, count, cpu, label) {
   return { included, excluded };
 }
 
-export function importReceipts(dir) {
-  const envPath = join(dir, "env.json");
-  const microPath = join(dir, "compare.jsonl");
-  const blockPath = join(dir, "blocks.jsonl");
-  const provenancePath = join(dir, "provenance.json");
-  const env = readJson(envPath);
-  const { finished_at, host, builds, settings, workload_sha256, counts, evidence } = readJson(provenancePath);
+// `root` is the directory served as the site root (docs/public). Tests pass a
+// temporary root holding their own benchmarks/evm2-evidence/ files.
+export function importReceipts(root = publicRoot) {
+  const [envFile, microFile, blockFile, provenanceFile] = evidenceFiles.map((name) => readEvidence(root, `${evidenceDir}/${name}`));
+  const env = parse(envFile);
+  const { finished_at, host, builds, settings, workload_sha256, counts, evidence = [] } = parse(provenanceFile);
+  if (!Array.isArray(evidence)) throw new Error(`${provenanceFile.path}: evidence must be an array`);
+  // Extra files named by provenance.json must also be published in the evidence directory.
+  const extra = evidence.map((entry) => {
+    const file = readEvidence(root, entry?.path);
+    if (file.sha256 !== entry.sha256) throw new Error(`evidence digest mismatch: ${file.path}`);
+    return file;
+  });
   if (env.manifest_sha256 !== fileSha256(manifestPath) || env.host !== host.hostname ||
       env.cpu !== String(host.affinity_cpu) ||
       ![counts.micro, counts.blocks].every((n) => Number.isSafeInteger(n) && n > 0)) {
@@ -61,12 +74,8 @@ export function importReceipts(dir) {
       }
     }
   }
-  const readEvidence = [envPath, microPath, blockPath, provenancePath].map((file) => ({
-    path: join("validation/evm2-dispatch", basename(file)),
-    sha256: fileSha256(file),
-  }));
   const micro = { cold: {}, warm: {} };
-  const recorded = readLines(microPath).filter((row) => keys.includes(row.build));
+  const recorded = parse(microFile, true).filter((row) => keys.includes(row.build));
   const workloads = readJson(manifestPath).workloads;
   if (recorded.length !== workloads.length * 2 * keys.length * counts.micro) {
     throw new Error("unexpected number of micro benchmark receipts");
@@ -110,7 +119,7 @@ export function importReceipts(dir) {
     }
   }
   const blockManifest = readJson(join(bench, "blocks/manifest.json"));
-  const blockRows = readLines(blockPath).filter((row) => keys.includes(row.build));
+  const blockRows = parse(blockFile, true).filter((row) => keys.includes(row.build));
   for (const row of blockRows) {
     if (row.raw?.engine !== "evm2" || row.raw.verified_txs !== blockManifest.total_transactions ||
         row.raw.total_txs !== row.raw.verified_txs || row.txs !== row.raw.verified_txs ||
@@ -138,18 +147,9 @@ export function importReceipts(dir) {
   };
   const data = {
     schema_version: 1, started_at: env.started, finished_at, host, settings, builds, micro, blocks,
-    evidence: [...readEvidence, ...evidence],
+    evidence: [envFile, microFile, blockFile, provenanceFile, ...extra].map(({ path, sha256, uncompressed_sha256 }) =>
+      ({ path, sha256, uncompressed_sha256 })),
   };
-  validateComparison(data);
+  validateComparison(data, root);
   return data;
-}
-
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [dir, output, extra] = process.argv.slice(2);
-  if (!dir || !output || extra) {
-    throw new Error("Usage: node bench/evm2-import-receipts.mjs <owner receipt directory> <output.json>");
-  }
-  const data = importReceipts(resolve(dir));
-  mkdirSync(dirname(resolve(output)), { recursive: true });
-  writeFileSync(output, JSON.stringify(data, null, 2) + "\n");
 }

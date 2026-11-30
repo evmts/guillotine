@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import {
-  currentHost, evm2Profile, evm2Rustflags, evm2Variants, fileSha256, pairBinaries, verifyCargoDispatch, verifyRustc,
+  currentHost, evm2Profile, evm2Rustflags, evm2Variants, fileSha256, pairBinaries, verifyCargoDispatch,
+  verifyReleaseProfile, verifyRustc,
 } from "./evm2.mjs";
 
 const [suite = "both", extra] = process.argv.slice(2);
@@ -48,6 +49,8 @@ function build(suite, runner, spec) {
     "--config", "profile.release.codegen-units=1", "--config", 'profile.release.panic="abort"',
   ]).trim().split("\n").map((line) => JSON.parse(line));
   const cfgs = verifyCargoDispatch(metadata, messages, spec);
+  // lto, codegen-units and panic do not appear in Cargo's JSON; they rely on the --config flags above.
+  const cargoProfile = verifyReleaseProfile(metadata, messages, runner.name, spec);
   const artifacts = messages.filter((msg) =>
     msg.reason === "compiler-artifact" && msg.target.name === runner.name && msg.executable);
   if (artifacts.length !== 1) throw new Error(`${runner.name}: expected exactly one Cargo executable`);
@@ -61,6 +64,7 @@ function build(suite, runner, spec) {
     cargo_cfgs: cfgs,
     rustflags: evm2Rustflags,
     profile: evm2Profile,
+    cargo_profile: cargoProfile,
     native_target_cfgs: nativeTargetCfgs,
     host: currentHost(),
     built_at: new Date().toISOString(),

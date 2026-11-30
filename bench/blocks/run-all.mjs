@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
-import { currentHost, evm2Variants, fileSha256, inspectPair, normalizeBlockPair } from "../evm2.mjs";
+import { currentHost, evm2Variants, fileSha256, inspectPair, normalizeBlockPair, pairRequired } from "../evm2.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const manifest = JSON.parse(readFileSync(new URL("manifest.json", import.meta.url), "utf8"));
@@ -73,7 +73,7 @@ function leaderboard() {
   const selected = values.engines?.split(",").map((id) => id.trim());
   const includes = (id) => !selected || selected.includes(id);
   const showPair = evm2Variants.some(({ id }) => includes(id));
-  const requirePair = evm2Variants.every(({ id }) => includes(id));
+  const requirePair = pairRequired(selected);
   const evm2Pair = showPair ? inspectPair("blocks", resolve(values["evm2-bin-dir"]), selected) : [];
   const bins = [
     { id: "guillotine", bin: resolve(root, "zig-out/bin/guillotine-bench-blocks") },

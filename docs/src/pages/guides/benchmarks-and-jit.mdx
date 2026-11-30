@@ -5,6 +5,8 @@ description: Apples-to-apples cross-EVM benchmarks, the self-contained ReleaseFa
 
 # Benchmarks and native JIT
 
+[evm2 stable and nightly on Linux](/guides/evm2-stable-nightly) gives side-by-side warm and cold times for all 25 workloads and the 100-block replay. It includes compiler, dispatch, CPU affinity, and receipt provenance. The Apple M3 Max leaderboards are historical.
+
 Guillotine ships **three benchmark suites** directly inside `bench/`:
 
 1. **100-block Ethereum mainnet replay (`bench/blocks/`)**: offline,
@@ -182,8 +184,10 @@ Higher is faster (`> 1.00×` beats the baseline):
 
 ### Selected warm workload latencies (median per tx)
 
-Lower is faster. Fastest verified interpreter per row is **bold**. Full 25-row
-tables live in `bench/compare/RESULTS.md` and `bench/compare/report.html`.
+Lower is faster. Fastest verified interpreter per row is **bold**. The full
+25-row tables of this historical Apple M3 Max run are checked in as
+`bench/compare/RESULTS.md` and `bench/compare/report.html`. New runs write to
+`bench/compare/results/` instead.
 
 | Workload | Cat | Guillotine | `evm2` | `revm` | `evmone` (Baseline) | `ethrex` | `gevm` | `geth` | Guillotine vs `revm` | Guillotine vs `evm2` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -214,6 +218,9 @@ tables live in `bench/compare/RESULTS.md` and `bench/compare/report.html`.
 ### Reproducing the cross-EVM suite
 
 ```bash
+# 0. Install the pinned evm2 stable and nightly toolchains beside your default
+rustup toolchain install 1.100.1 nightly-2026-11-28 --profile minimal --no-self-update
+
 # 1. Fetch pinned workloads & compile all native runners
 ./bench/compare/build-all.sh
 
@@ -222,14 +229,24 @@ node bench/compare/run.mjs
 
 # 3. Filter to specific workloads or engines
 node bench/compare/run.mjs --filter snailtracer,burntpix --modes warm,jit
-node bench/compare/run.mjs --modes warm --engines guillotine,evm2,revm,evmone-baseline
+node bench/compare/run.mjs --modes warm --engines guillotine,evm2,evm2-nightly,revm,evmone-baseline
 ```
 
-Outputs are written to `bench/compare/RESULTS.md` (Markdown report),
-`bench/compare/report.html` (self-contained interactive HTML report), and
-`bench/compare/results/latest.json` (gitignored full dataset with raw samples
-and environment provenance). See `bench/compare/README.md` for pinned revisions
-and platform notes (including why `category-labs/monad` requires Linux x86-64-v3).
+`build-all.sh` exits non-zero when either evm2 toolchain is missing, after it
+builds the other engines. `evm2` is the stable interpreter and `evm2-nightly`
+the nightly tail-call interpreter. A default run reports a missing variant as
+unavailable, like any other engine. Naming both in `--engines` makes the pair
+mandatory: the run exits 1 unless both variants match on status, gas and return
+bytes for every workload.
+
+Outputs are written to `bench/compare/results/`, or to `--output-dir` when
+given: `RESULTS.md` (Markdown report), `report.html` (self-contained interactive
+HTML report) and `latest.json` (full dataset with raw samples and environment
+provenance). `bench/compare/results/` is gitignored. See
+`bench/compare/README.md` for pinned revisions and platform notes (including
+why `category-labs/monad` requires Linux x86-64-v3). The paired Linux evm2
+measurements and their raw receipts are on
+[evm2 stable and nightly on Linux](/guides/evm2-stable-nightly).
 
 ---
 

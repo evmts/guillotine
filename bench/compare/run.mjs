@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { evm2Variants, fileSha256, inspectPair, microPairError } from "../evm2.mjs";
+import { evm2Variants, fileSha256, inspectPair, microPairError, pairRequired } from "../evm2.mjs";
 
 const ROOT = path.resolve(import.meta.dirname);
 const REPO_ROOT = path.resolve(ROOT, "../..");
@@ -79,7 +79,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(WORKLOADS_DIR, "manifest.j
 const evm2Pair = opts.modes.some((mode) => mode !== "jit") &&
   (!opts.engines || opts.engines.some((id) => evm2Variants.some((variant) => variant.id === id)))
   ? inspectPair("compare", opts.evm2BinDir, opts.engines ?? undefined) : [];
-const requireEvm2Pair = evm2Variants.every(({ id }) => !opts.engines || opts.engines.includes(id));
+const requireEvm2Pair = pairRequired(opts.engines);
 
 const INTERPRETER_ENGINES = [
   { id: "guillotine", bin: path.join(REPO_ROOT, "zig-out/bin/guillotine-compare"), engineArg: "guillotine" },
@@ -407,7 +407,9 @@ for (const w of workloads) {
       if (!engId.startsWith("evmone-") && !/^0x(?:[0-9a-fA-F]{2})*$/.test(r.output_hex)) {
         errs.push("missing or invalid return bytes");
       }
-      if (mode !== "jit" && engId === "evm2-nightly" && requireEvm2Pair && !evm2Parity[mode][w.name]?.verified) {
+      // A default run still marks a measured stable/nightly mismatch; it only skips an absent variant.
+      if (mode !== "jit" && engId === "evm2-nightly" && evm2Parity[mode][w.name]?.verified === false &&
+          (requireEvm2Pair || bucket.evm2?.status === "ok")) {
         errs.push(evm2Parity[mode][w.name].reason);
       }
       if (canonicalGas !== null && r.gas_used !== canonicalGas) {

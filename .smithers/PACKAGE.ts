@@ -69,6 +69,18 @@ const evm2BenchmarkSources = S.Filegroup({
   ]
 })
 
+// Published evm2 report: gzip receipts plus every file evm2-publish.mjs generates from them.
+const evm2ReportSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.glob("//docs/public/benchmarks/evm2-evidence/**"),
+    S.file("//docs/public/benchmarks/evm2-linux.json"),
+    S.file("//docs/public/benchmarks/evm2-linux.md"),
+    S.file("//docs/public/benchmarks/evm2-linux.html"),
+    S.file("//docs/src/pages/guides/evm2-stable-nightly.mdx")
+  ]
+})
+
 // C and TypeScript SDK closures.
 const cSdkSources = S.Filegroup({
   cwd: "//",
@@ -198,6 +210,7 @@ export const Package = S.Package({
     "zig-test-sources": zigTestSources,
     "bench-sources": benchSources,
     "evm2-benchmark-sources": evm2BenchmarkSources,
+    "evm2-report-sources": evm2ReportSources,
     "c-sdk-sources": cSdkSources,
     "ts-sdk-sources": tsSdkSources,
     "verify-sources": verifySources,
@@ -282,6 +295,14 @@ export const Package = S.Package({
       bin: S.Host.bin("node"),
       args: ["--test", "bench/evm2.test.mjs"],
       data: [evm2BenchmarkSources],
+      sandbox: "none",
+      timeout: "1m"
+    }),
+    // Re-hashes the served gzip evidence and fails if any generated report is stale.
+    "evm2-report-fresh": S.Shell.Test({
+      bin: S.Host.bin("node"),
+      args: ["bench/evm2-publish.mjs", "--check"],
+      data: [evm2BenchmarkSources, evm2ReportSources],
       sandbox: "none",
       timeout: "1m"
     }),
@@ -377,7 +398,7 @@ export const Package = S.Package({
       tools: [S.Host.bin("node")],
       sandbox: "none",
       timeout: "15m",
-      data: [docsSources],
+      data: [docsSources, evm2BenchmarkSources],
       exclusive: true
     }),
 

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vocs dev",
+    "prebuild": "node ../bench/evm2-publish.mjs --check",
     "build": "vocs build",
     "preview": "vocs preview"
   },
