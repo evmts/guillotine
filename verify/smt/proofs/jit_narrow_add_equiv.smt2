@@ -2,14 +2,8 @@
 ;; Theorem : jit_narrow_add_equiv
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
-;;   For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
-;;   `src/jit/lower.zig::add` lowers `a + b` to `adds out0, a0, b0 ; adc out1, xzr, xzr` with
-;;   limbs 2 and 3 left as `zr`:
-;;     (1) the resulting 256-bit word `(0, 0, out1, out0)` equals full 256-bit `bvadd(zext(a0), zext(b0))`,
-;;     (2) the carry into limb 1 is exact (`out1 = 1` iff `a0 + b0 >= 2^64`, else `0`), and limb 1
-;;         can never carry into limb 2,
-;;     (3) when either operand is statically zero (`zr`), passing the other operand through unchanged
-;;         matches 256-bit addition.
+;;   For zero-extended 64-bit inputs, the low 64-bit sum and its carry form the exact 256-bit sum. The carry is either zero or one. A runtime-zero input leaves the other operand unchanged on this arithmetic path.
+;;   Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:

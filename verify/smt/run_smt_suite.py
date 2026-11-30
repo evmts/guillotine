@@ -3022,14 +3022,8 @@ JIT_LOWER = "src/jit/lower.zig"
 theorem(
     Theorem(
         name="jit_narrow_add_equiv",
-        claim="""For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
-`src/jit/lower.zig::add` lowers `a + b` to `adds out0, a0, b0 ; adc out1, xzr, xzr` with
-limbs 2 and 3 left as `zr`:
-  (1) the resulting 256-bit word `(0, 0, out1, out0)` equals full 256-bit `bvadd(zext(a0), zext(b0))`,
-  (2) the carry into limb 1 is exact (`out1 = 1` iff `a0 + b0 >= 2^64`, else `0`), and limb 1
-      can never carry into limb 2,
-  (3) when either operand is statically zero (`zr`), passing the other operand through unchanged
-      matches 256-bit addition.""",
+        claim="""For zero-extended 64-bit inputs, the low 64-bit sum and its carry form the exact 256-bit sum. The carry is either zero or one. A runtime-zero input leaves the other operand unchanged on this arithmetic path.
+Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.""",
         logic="QF_BV",
         decls="""(declare-const a0 (_ BitVec 64))
 (declare-const b0 (_ BitVec 64))
@@ -3052,14 +3046,8 @@ limbs 2 and 3 left as `zr`:
 theorem(
     Theorem(
         name="jit_narrow_sub_equiv",
-        claim="""For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
-`src/jit/lower.zig::sub` lowers `a - b` to `subs out0, a0, b0 ; sbcs fill, xzr, xzr` and
-shares `fill` across limbs 1, 2, and 3:
-  (1) `(fill, fill, fill, out0)` equals full 256-bit `bvsub(zext(a0), zext(b0))`,
-  (2) `fill = 0xFFFFFFFFFFFFFFFF` iff `a0 < b0` (borrow) and `0` otherwise,
-  (3) propagating `0 - 0 - borrow` preserves the borrow flag identically across upper limbs,
-      justifying sharing a single register `fill` for limbs 1..3,
-  (4) when `b0 == 0` (`y == zr`), passing `a` through unchanged matches 256-bit subtraction.""",
+        claim="""For zero-extended 64-bit inputs, the low 64-bit difference and three copies of the borrow fill form the exact 256-bit difference. The fill is all ones precisely when the left operand is smaller. A runtime-zero right input leaves the left operand unchanged on this arithmetic path.
+Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.""",
         logic="QF_BV",
         decls="""(declare-const a0 (_ BitVec 64))
 (declare-const b0 (_ BitVec 64))
@@ -3082,14 +3070,8 @@ shares `fill` across limbs 1, 2, and 3:
 theorem(
     Theorem(
         name="jit_narrow_cmp_equiv",
-        claim="""For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
-`src/jit/lower.zig::compare` (`less` and `equal`) emits a single 64-bit `cmp` with unsigned
-condition `.lo` for LT/GT/SLT/SGT and `.eq` for EQ:
-  (1) `cmp a0, b0` (.lo) equals 256-bit unsigned `LT` (bvult),
-  (2) `cmp b0, a0` (.lo) equals 256-bit unsigned `GT` (bvugt),
-  (3) `cmp a0, b0` (.lo) ALSO equals 256-bit SIGNED `SLT` (bvslt) because bit 255 is 0 on both,
-  (4) `cmp b0, a0` (.lo) ALSO equals 256-bit SIGNED `SGT` (bvsgt),
-  (5) `cmp a0, b0` (.eq) equals 256-bit `EQ`.""",
+        claim="""For zero-extended 64-bit inputs, unsigned comparison of the low words agrees with full-width unsigned and signed LT/GT, and equality agrees with full-width EQ. The model compares values. The same-register EQ path emits a comparison of the zero register with itself and returns true.
+Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.""",
         logic="QF_BV",
         decls="""(declare-const a0 (_ BitVec 64))
 (declare-const b0 (_ BitVec 64))
@@ -3098,7 +3080,7 @@ condition `.lo` for LT/GT/SLT/SGT and `.eq` for EQ:
 ; lower.zig less (x[3] == zr and y[3] == zr => full = false, last = 0, single cmp, cond = .lo)
 (define-fun jitLt () Bool (bvult a0 b0))
 (define-fun jitGt () Bool (bvult b0 a0))
-; lower.zig equal (limbs 1..3 equal zr => single cmp a0, b0, cond = .eq)
+; Equal low-word values satisfy EQ, including the identical-register case.
 (define-fun jitEq () Bool (= a0 b0))""",
         hyps=[],
         goal="""(and (= jitLt (bvult a256 b256))

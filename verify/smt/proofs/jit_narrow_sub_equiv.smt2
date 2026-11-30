@@ -2,14 +2,8 @@
 ;; Theorem : jit_narrow_sub_equiv
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
-;;   For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
-;;   `src/jit/lower.zig::sub` lowers `a - b` to `subs out0, a0, b0 ; sbcs fill, xzr, xzr` and
-;;   shares `fill` across limbs 1, 2, and 3:
-;;     (1) `(fill, fill, fill, out0)` equals full 256-bit `bvsub(zext(a0), zext(b0))`,
-;;     (2) `fill = 0xFFFFFFFFFFFFFFFF` iff `a0 < b0` (borrow) and `0` otherwise,
-;;     (3) propagating `0 - 0 - borrow` preserves the borrow flag identically across upper limbs,
-;;         justifying sharing a single register `fill` for limbs 1..3,
-;;     (4) when `b0 == 0` (`y == zr`), passing `a` through unchanged matches 256-bit subtraction.
+;;   For zero-extended 64-bit inputs, the low 64-bit difference and three copies of the borrow fill form the exact 256-bit difference. The fill is all ones precisely when the left operand is smaller. A runtime-zero right input leaves the left operand unchanged on this arithmetic path.
+;;   Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:

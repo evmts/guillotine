@@ -2,14 +2,8 @@
 ;; Theorem : jit_narrow_cmp_equiv
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
-;;   For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
-;;   `src/jit/lower.zig::compare` (`less` and `equal`) emits a single 64-bit `cmp` with unsigned
-;;   condition `.lo` for LT/GT/SLT/SGT and `.eq` for EQ:
-;;     (1) `cmp a0, b0` (.lo) equals 256-bit unsigned `LT` (bvult),
-;;     (2) `cmp b0, a0` (.lo) equals 256-bit unsigned `GT` (bvugt),
-;;     (3) `cmp a0, b0` (.lo) ALSO equals 256-bit SIGNED `SLT` (bvslt) because bit 255 is 0 on both,
-;;     (4) `cmp b0, a0` (.lo) ALSO equals 256-bit SIGNED `SGT` (bvsgt),
-;;     (5) `cmp a0, b0` (.eq) equals 256-bit `EQ`.
+;;   For zero-extended 64-bit inputs, unsigned comparison of the low words agrees with full-width unsigned and signed LT/GT, and equality agrees with full-width EQ. The model compares values. The same-register EQ path emits a comparison of the zero register with itself and returns true.
+;;   Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
@@ -65,7 +59,7 @@
 ; lower.zig less (x[3] == zr and y[3] == zr => full = false, last = 0, single cmp, cond = .lo)
 (define-fun jitLt () Bool (bvult a0 b0))
 (define-fun jitGt () Bool (bvult b0 a0))
-; lower.zig equal (limbs 1..3 equal zr => single cmp a0, b0, cond = .eq)
+; Equal low-word values satisfy EQ, including the identical-register case.
 (define-fun jitEq () Bool (= a0 b0))
 
 ;; ---- Negated claim (a model would be a counterexample)
