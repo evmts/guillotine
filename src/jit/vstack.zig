@@ -25,9 +25,9 @@
 //!
 //! Across blocks. A block normally starts with its whole window in memory
 //! (`begin`). Two cases keep registers alive instead:
-//! - The block after a JUMPI has one predecessor and simply continues with
-//!   the window of that block (`extend`); the taken edge leaves through
-//!   `emitEdge` on a copy of the window.
+//! - A JUMPI can keep a short window for fallthrough while its taken edge
+//!   uses `emitEdge` on a snapshot. Larger windows are materialized before
+//!   the branch, so both edges continue from memory.
 //! - A loop header takes its top `carry` items in fixed registers
 //!   (`carryRegs`, `beginCarried`). An edge that passes them (`transfer`)
 //!   stores every other value, moves those items to their registers and

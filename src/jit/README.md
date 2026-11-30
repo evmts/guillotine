@@ -34,6 +34,7 @@ virtual stack: PUSH/DUP/SWAP/POP emit nothing, constants fold,
    v
 exit: carry values across fallthrough and static loop edges where possible
       otherwise write changed items to their slots and move x20 once
+calls: materialize the window before context helpers and host trampolines
 ```
 
 - A conditional branch snapshots at most eight virtual slots. A larger window is written back once, before branching.

@@ -42,7 +42,7 @@ Guillotine's `src/jit/` compiles EVM bytecode **directly to native AArch64 and x
    - Maintain a compile-time **virtual stack** across straight-line fallthrough and static loop entries. Static loop edges may carry up to three stack items in registers. Other control transfers materialize stack values as needed:
      - Each virtual slot is one of:
        - `.const_u256(val)` — deferred constant (never written to memory unless spilled or consumed by a non-specialized op!)
-       - `.reg_u64(reg)` — **known 64-bit narrow value** (upper 3 limbs are statically guaranteed zero!) held in a single ARM64 general-purpose register (`x0–x15` / callee-saved scratch `x26–x28`)!
+       - `.reg_u64(reg)` — **known 64-bit narrow value** (upper 3 limbs are statically guaranteed zero!) held in a single ARM64 general-purpose register (`x0–x13` and callee-saved `x26–x28`)!
        - `.reg_u256(r0..r3)` or `.mem(sp_offset)` — full 256-bit value.
      - Sources of guaranteed `.reg_u64`: `PUSH0..PUSH8`, `CALLDATASIZE`, `CODESIZE`, `MSIZE`, `GAS`, `PC`, `RETURNDATASIZE`, `ISZERO`, `EQ`, `LT`, `GT`, `SLT`, `SGT`, `BYTE`, `CLZ`, `AND` with 64-bit mask, `SHR` by `>= 192`.
      - **64-bit fast-path lowering:**

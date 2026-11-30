@@ -6,9 +6,9 @@
 //! written back to memory before every call that reads the stack through the
 //! context and wherever a block is entered from more than one place, with
 //! two exceptions that keep values in registers across blocks:
-//! - The block after a JUMPI is entered only from that JUMPI, so it continues
-//!   with the same virtual stack. The taken edge leaves through an edge stub,
-//!   placed after the last block, that writes the stack back.
+//! - A short JUMPI window continues through fallthrough. Its taken edge uses
+//!   a stub after the last block. A large window is materialized once before
+//!   the branch and its taken edge goes to the in-memory entry.
 //! - A loop header (`Block.carry > 0`) has a register entry that takes its
 //!   top `carry` items in fixed registers. Static jumps and fall-through use
 //!   it; its JUMPDEST label is an entry stub, also after the last block, that
@@ -668,3 +668,23 @@ pub const Codegen = struct {
         }
     }
 };
+
+test "a short conditional edge keeps its window and a larger one shares writeback" {
+    const allocator = std.testing.allocator;
+    inline for (.{ max_edge_window, max_edge_window + 1 }) |slots| {
+        // Keep ordinary constants live across a single calldata-dependent
+        // branch. Both destinations stop with the original values intact.
+        const code = [_]u8{0x5f} ** slots ++ [_]u8{
+            0x5f, 0x35, 0x15, 0x60, slots + 7, 0x57, 0x00, 0x5b, 0x00,
+        };
+        const kinds = analysis.kindTable(.{});
+        var an: Analysis = .{};
+        defer an.deinit(allocator);
+        try std.testing.expect(try analysis.analyze(allocator, &code, &kinds, &an));
+        var cg = Codegen.init(allocator, &code, &kinds, &an, 50);
+        defer cg.deinit();
+        _ = try cg.generate();
+        const expected: usize = if (slots <= max_edge_window) 1 else 0;
+        try std.testing.expectEqual(expected, cg.edges.items.len);
+    }
+}
