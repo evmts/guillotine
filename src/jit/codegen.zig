@@ -674,7 +674,8 @@ test "a short conditional edge keeps its window and a larger one shares writebac
     inline for (.{ max_edge_window, max_edge_window + 1 }) |slots| {
         // Keep ordinary constants live across a single calldata-dependent
         // branch. Both destinations stop with the original values intact.
-        const code = [_]u8{0x5f} ** slots ++ [_]u8{
+        const initial: [slots]u8 = @splat(0x5f);
+        const code = initial ++ [_]u8{
             0x5f, 0x35, 0x15, 0x60, slots + 7, 0x57, 0x00, 0x5b, 0x00,
         };
         const kinds = analysis.kindTable(.{});
