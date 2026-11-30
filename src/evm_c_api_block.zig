@@ -11,7 +11,7 @@
 //! transactions do not conflict on the coinbase account, and EIP-7702 signers are
 //! recovered once for the whole block before the workers start.
 //!
-//! A transaction that fails admission (nonce, balance, intrinsic gas, fee caps) makes
+//! A transaction that fails admission (nonce, balance, intrinsic gas, EIP-7825 gas cap, fee caps) makes
 //! the block invalid: the call fails and the database is left untouched.
 
 const std = @import("std");

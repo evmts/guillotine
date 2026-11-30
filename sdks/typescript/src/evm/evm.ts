@@ -566,7 +566,7 @@ export class GuillotineEvm implements Disposable {
 	 *
 	 * Opt-in: the EVM must run Osaka (the default) and the transactions must be of
 	 * type 0, 1 or 2. A transaction that fails admission (nonce, balance, intrinsic
-	 * gas, fee caps) makes the block invalid: the call throws `ExecutionFailed` naming
+	 * gas, EIP-7825 gas cap, fee caps) makes the block invalid: the call throws `ExecutionFailed` naming
 	 * the transaction index and the state is unchanged.
 	 */
 	async executeBlockParallel(
