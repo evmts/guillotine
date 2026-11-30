@@ -2,7 +2,7 @@
 ;; Theorem : jit_narrow_add_equiv
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
-;;   For zero-extended 64-bit inputs, the low 64-bit sum and its carry form the exact 256-bit sum. The carry is either zero or one. A runtime-zero input leaves the other operand unchanged on this arithmetic path.
+;;   For zero-extended 64-bit inputs, the low 64-bit sum and its carry form the exact 256-bit sum. The carry flag equals the carry-out bit of the 65-bit sum. A runtime-zero input leaves the other operand unchanged on this arithmetic path.
 ;;   Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.

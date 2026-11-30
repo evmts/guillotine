@@ -3022,7 +3022,7 @@ JIT_LOWER = "src/jit/lower.zig"
 theorem(
     Theorem(
         name="jit_narrow_add_equiv",
-        claim="""For zero-extended 64-bit inputs, the low 64-bit sum and its carry form the exact 256-bit sum. The carry is either zero or one. A runtime-zero input leaves the other operand unchanged on this arithmetic path.
+        claim="""For zero-extended 64-bit inputs, the low 64-bit sum and its carry form the exact 256-bit sum. The carry flag equals the carry-out bit of the 65-bit sum. A runtime-zero input leaves the other operand unchanged on this arithmetic path.
 Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.""",
         logic="QF_BV",
         decls="""(declare-const a0 (_ BitVec 64))
@@ -3070,7 +3070,7 @@ Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-opera
 theorem(
     Theorem(
         name="jit_narrow_cmp_equiv",
-        claim="""For zero-extended 64-bit inputs, unsigned comparison of the low words agrees with full-width unsigned and signed LT/GT, and equality agrees with full-width EQ. The model compares values. The same-register EQ path emits a comparison of the zero register with itself and returns true.
+        claim="""For zero-extended 64-bit inputs, unsigned comparison of the low words agrees with full-width unsigned and signed LT/GT, and equality agrees with full-width EQ. Equal low-word values make EQ true, including when both operands have the same value because they share a register.
 Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-operand register representation, and the caller’s mapping from EVM operators to comparisons or arithmetic.""",
         logic="QF_BV",
         decls="""(declare-const a0 (_ BitVec 64))
