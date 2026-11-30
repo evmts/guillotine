@@ -60,7 +60,7 @@ function testRustc(spec) {
   const nightly = spec.variant === "nightly";
   return [
     `release: ${nightly ? "1.102.0-nightly" : "1.100.1"}`,
-    `commit-hash: ${(nightly ? "c82ce1563" : "20ddd0171") + "0".repeat(31)}`,
+    `commit-hash: ${nightly ? "c82ce15637153c025d29abbaff6035a177361788" : "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"}`,
     `commit-date: ${nightly ? "2026-11-27" : "2026-11-25"}`,
   ].join("\n");
 }
@@ -150,7 +150,9 @@ test("receipt import and publication validate all workloads and recompute each m
     .map(([suite, crate]) => [suite, Object.fromEntries(evm2Variants.map((spec, i) => [spec.id, {
       suite, variant: spec.variant, toolchain: spec.toolchain, rustc: testRustc(spec), evm2_rev: spec.rev,
       rustflags: evm2Rustflags, profile: evm2Profile, dispatch_selection: spec.selection, host, built_at: iso,
-      cargo_cfgs: [spec.cfg], binary_sha256: String((suite === "compare" ? 1 : 3) + i).repeat(64),
+      cargo_cfgs: [spec.cfg], dispatch_evidence: spec.variant === "stable"
+        ? "evm2::interpreter::dispatch::table::packed::dispatch" : "--crate-name evm2 --cfg tco",
+      binary_sha256: String((suite === "compare" ? 1 : 3) + i).repeat(64),
       cargo_lock_sha256: fileSha256(join(import.meta.dirname, crate, "Cargo.lock")),
     }]))]));
   const binaryMap = (suite) => Object.fromEntries(evm2Variants.map(({ id }, i) =>

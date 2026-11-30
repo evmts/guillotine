@@ -62,7 +62,7 @@ export function importReceipts(dir) {
     }
   }
   const readEvidence = [envPath, microPath, blockPath, provenancePath].map((file) => ({
-    path: join("validation/evm2-dispatch", basename(file)),
+    path: join("validation/evm2-dispatch", "import", basename(file)),
     sha256: fileSha256(file),
   }));
   const micro = { cold: {}, warm: {} };

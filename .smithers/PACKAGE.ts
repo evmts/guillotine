@@ -365,7 +365,7 @@ export const Package = S.Package({
       tools: [S.Host.bin("node")],
       sandbox: "none",
       timeout: "15m",
-      data: [docsSources],
+      data: [docsSources, evm2BenchmarkSources],
       exclusive: true
     }),
 

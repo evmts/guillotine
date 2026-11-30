@@ -25,6 +25,8 @@ Each opcode handler is a `preserve_none` tailcall (`@call(.always_tail, ...)`, n
 
 ## Benchmarks
 
+See [evm2 stable and nightly on Linux](https://guillotine.tevm.sh/guides/evm2-stable-nightly) for paired warm and cold results across all 25 microbenchmarks and the 100-block replay.
+
 ### Cross-EVM apples-to-apples suite (`bench/compare/`)
 
 Reproducible, **in-process** comparison (zero CLI startup overhead, 0-tolerance gas + byte-for-byte output differential gate across all 25 workloads and 12 engine configs; 21 fixtures verbatim from `alloy-rs/evm2` + 4 hot loops) on Apple M3 Max (macOS arm64, Zig `0.17.1` `preserve_none` + fusions, Rust `1.100.0`, Apple Clang `17.0.0`, Go `1.26.0`):

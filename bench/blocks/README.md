@@ -22,6 +22,8 @@ Replays 100 contiguous Ethereum mainnet blocks (pinned to `26,498,000`–`26,498
 | **Guillotine (`--threads 4`)** | `29,560 / 29,560` | Bit-exact vs 1T | `966.64` | **`728.50`** | `7.29` | **`4,081.06`** | `40,577` |
 | **Guillotine (`--threads 8`)** | `29,560 / 29,560` | Bit-exact vs 1T | `931.46` | **`664.82`** | `6.65` | **`4,471.94`** | `44,463` |
 
+See the [Linux evm2 results](../../docs/public/benchmarks/evm2-linux.md#100-block-mainnet-replay) for the paired cold and warm replay timings.
+
 ## Reproduce
 
 1. Fetch and cache the pinned 100-block pre-state bundle once from any Ethereum archive RPC that supports `debug_traceBlockByNumber` (`prestateTracer`) and `eth_getBlockReceipts`:

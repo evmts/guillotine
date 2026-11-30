@@ -50,6 +50,11 @@ export function validateComparison(data) {
       const build = builds[suite]?.[spec.id];
       if (!build) throw new Error(`${suite}: missing ${spec.label} build`);
       validateProvenance(build, spec, suite);
+      const evidence = build.dispatch_evidence ?? "";
+      if (spec.variant === "stable" ? !evidence.includes("evm2::interpreter::dispatch::table::packed::dispatch")
+        : !evidence.includes("--crate-name evm2") || !evidence.includes("--cfg tco")) {
+        throw new Error(`${suite}: missing dispatch evidence for ${spec.label}`);
+      }
       if (expectedLock !== build.cargo_lock_sha256 ||
           ["platform", "arch", "cpu"].some((key) => host[key] !== build.host[key]) ||
           hashes.has(build.binary_sha256)) {
@@ -145,7 +150,7 @@ function render(data, table) {
   }
   sections.push({
     heading: "Build provenance",
-    table: table(["Suite", "Interpreter", "Toolchain", "Compiler", "Cargo dispatch cfg", "Binary SHA-256"],
+    table: table(["Suite", "Interpreter", "Toolchain", "Compiler", "Dispatch cfg", "Binary SHA-256"],
       Object.entries(builds).flatMap(([suite, records]) => evm2Variants.map(({ id, label }) => {
         const info = records[id];
         return [suite, label, info.toolchain, info.rustc.split("\n")[0], info.cargo_cfgs.join(", "), info.binary_sha256];
@@ -159,6 +164,8 @@ function render(data, table) {
       `${workloads.length} workloads passed status, exact gas and return-byte parity in both modes. Both 100-block replay builds checked per-transaction status and gas against the pinned bundle.`,
       settings.micro,
       settings.blocks,
+      `The replay columns aggregate ${blockPair[0].runs.length} paired rounds. Each latency column is the median of that build's own accepted runs.`,
+      "Stable packed dispatch is confirmed by linked interpreter symbols. Nightly tail-call dispatch is confirmed by the verbose Cargo compiler command for each runner. The JSON includes the evidence excerpts.",
       ...evidence.map(({ path, sha256 }) => `Evidence ${path} (SHA-256 ${sha256}).`),
     ],
   };
@@ -176,7 +183,7 @@ description: Paired compiler and dispatch benchmarks on 25 EVM workloads and 100
 ---
 
 ${md}
-[Machine-readable report](/benchmarks/evm2-linux.json) · [Standalone HTML](/benchmarks/evm2-linux.html) · [Markdown](/benchmarks/evm2-linux.md)
+<a href="/benchmarks/evm2-linux.json">Machine-readable report</a> · <a href="/benchmarks/evm2-linux.html">Standalone HTML</a> · <a href="/benchmarks/evm2-linux.md">Markdown</a>
 `;
   const html = render(data, htmlTable);
   return {

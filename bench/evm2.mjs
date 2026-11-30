@@ -71,8 +71,8 @@ export function verifyRustc(rustc, spec) {
   const commit = rustc.match(/^commit-hash: ([a-f0-9]{40})$/m)?.[1];
   const date = rustc.match(/^commit-date: (\d{4}-\d{2}-\d{2})$/m)?.[1];
   const matches = spec.variant === "stable"
-    ? release === spec.toolchain && commit?.startsWith("20ddd0171") && date === "2026-11-25"
-    : release === "1.102.0-nightly" && commit?.startsWith("c82ce1563") && date === "2026-11-27";
+    ? release === spec.toolchain && commit === "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf" && date === "2026-11-25"
+    : release === "1.102.0-nightly" && commit === "c82ce15637153c025d29abbaff6035a177361788" && date === "2026-11-27";
   if (!commit || !date || !matches) {
     throw new Error(`${spec.label}: invalid compiler receipt for ${spec.toolchain}`);
   }

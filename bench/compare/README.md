@@ -42,7 +42,7 @@ Outputs are written to:
 - `bench/compare/results/RESULTS.md` — Markdown comparison tables and differential verification audit
 - `bench/compare/results/report.html` — self-contained interactive HTML report
 
-The checked-in [Markdown](RESULTS.md) and [HTML](report.html) reports record the historical Apple M3 Max run.
+The checked-in [Markdown](RESULTS.md) and [HTML](report.html) reports record the historical Apple M3 Max run. The [Linux evm2 interpreter results](../../docs/public/benchmarks/evm2-linux.md) give paired timings and build provenance.
 
 ## evm2 interpreter builds
 
