@@ -46,4 +46,4 @@ do
   fi
 done
 
-exec npx --yes --package=@smthrs/cli@1.0.0-rc.18 smthrs "$@"
+exec npx --yes --package=@smthrs/cli@1.0.0-rc.23 smthrs "$@"
