@@ -3016,6 +3016,101 @@ def check_pins(update: bool) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
+# Narrow arithmetic on the lowerer’s one-limb inputs.
+JIT_LOWER = "src/jit/lower.zig"
+
+theorem(
+    Theorem(
+        name="jit_narrow_add_equiv",
+        claim="""For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
+`src/jit/lower.zig::add` lowers `a + b` to `adds out0, a0, b0 ; adc out1, xzr, xzr` with
+limbs 2 and 3 left as `zr`:
+  (1) the resulting 256-bit word `(0, 0, out1, out0)` equals full 256-bit `bvadd(zext(a0), zext(b0))`,
+  (2) the carry into limb 1 is exact (`out1 = 1` iff `a0 + b0 >= 2^64`, else `0`), and limb 1
+      can never carry into limb 2,
+  (3) when either operand is statically zero (`zr`), passing the other operand through unchanged
+      matches 256-bit addition.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64))
+(define-fun a256 () Word ((_ zero_extend 192) a0))
+(define-fun b256 () Word ((_ zero_extend 192) b0))
+; lower.zig add on narrow operands: adds out0, a0, b0 ; adc out1, xzr, xzr
+(define-fun out0 () (_ BitVec 64) (bvadd a0 b0))
+(define-fun carry () Bool (bvult out0 a0))
+(define-fun out1 () (_ BitVec 64) (ite carry #x0000000000000001 #x0000000000000000))
+(define-fun jitResult () Word (concat #x0000000000000000 #x0000000000000000 out1 out0))""",
+        hyps=[],
+        goal="""(and (= jitResult (bvadd a256 b256))
+     (= carry (= ((_ extract 64 64) (bvadd ((_ zero_extend 1) a0) ((_ zero_extend 1) b0))) #b1))
+     (=> (= b0 #x0000000000000000) (= jitResult a256))
+     (=> (= a0 #x0000000000000000) (= jitResult b256)))""",
+        sources=src(JIT_LOWER, "add"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_narrow_sub_equiv",
+        claim="""For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
+`src/jit/lower.zig::sub` lowers `a - b` to `subs out0, a0, b0 ; sbcs fill, xzr, xzr` and
+shares `fill` across limbs 1, 2, and 3:
+  (1) `(fill, fill, fill, out0)` equals full 256-bit `bvsub(zext(a0), zext(b0))`,
+  (2) `fill = 0xFFFFFFFFFFFFFFFF` iff `a0 < b0` (borrow) and `0` otherwise,
+  (3) propagating `0 - 0 - borrow` preserves the borrow flag identically across upper limbs,
+      justifying sharing a single register `fill` for limbs 1..3,
+  (4) when `b0 == 0` (`y == zr`), passing `a` through unchanged matches 256-bit subtraction.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64))
+(define-fun a256 () Word ((_ zero_extend 192) a0))
+(define-fun b256 () Word ((_ zero_extend 192) b0))
+; lower.zig sub on narrow operands: subs out0, a0, b0 ; sbcs fill, xzr, xzr
+(define-fun out0 () (_ BitVec 64) (bvsub a0 b0))
+(define-fun borrow () Bool (bvult a0 b0))
+(define-fun fill () (_ BitVec 64) (ite borrow #xffffffffffffffff #x0000000000000000))
+(define-fun jitResult () Word (concat fill fill fill out0))""",
+        hyps=[],
+        goal="""(and (= jitResult (bvsub a256 b256))
+     (= (= fill #xffffffffffffffff) (bvult a256 b256))
+     (= (= fill #x0000000000000000) (bvuge a256 b256))
+     (=> (= b0 #x0000000000000000) (= jitResult a256)))""",
+        sources=src(JIT_LOWER, "sub"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_narrow_cmp_equiv",
+        claim="""For ALL 64-bit narrow operands `a0, b0` (upper 3 limbs statically `zr` = 0),
+`src/jit/lower.zig::compare` (`less` and `equal`) emits a single 64-bit `cmp` with unsigned
+condition `.lo` for LT/GT/SLT/SGT and `.eq` for EQ:
+  (1) `cmp a0, b0` (.lo) equals 256-bit unsigned `LT` (bvult),
+  (2) `cmp b0, a0` (.lo) equals 256-bit unsigned `GT` (bvugt),
+  (3) `cmp a0, b0` (.lo) ALSO equals 256-bit SIGNED `SLT` (bvslt) because bit 255 is 0 on both,
+  (4) `cmp b0, a0` (.lo) ALSO equals 256-bit SIGNED `SGT` (bvsgt),
+  (5) `cmp a0, b0` (.eq) equals 256-bit `EQ`.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const b0 (_ BitVec 64))
+(define-fun a256 () Word ((_ zero_extend 192) a0))
+(define-fun b256 () Word ((_ zero_extend 192) b0))
+; lower.zig less (x[3] == zr and y[3] == zr => full = false, last = 0, single cmp, cond = .lo)
+(define-fun jitLt () Bool (bvult a0 b0))
+(define-fun jitGt () Bool (bvult b0 a0))
+; lower.zig equal (limbs 1..3 equal zr => single cmp a0, b0, cond = .eq)
+(define-fun jitEq () Bool (= a0 b0))""",
+        hyps=[],
+        goal="""(and (= jitLt (bvult a256 b256))
+     (= jitGt (bvugt a256 b256))
+     (= jitLt (bvslt a256 b256))
+     (= jitGt (bvsgt a256 b256))
+     (= jitEq (= a256 b256)))""",
+        sources=src(JIT_LOWER, "compare", "less", "equal"),
+    )
+)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")
