@@ -58,6 +58,7 @@
 		"prepublishOnly": "bun run build:native && bun run build && bun run typecheck && bun test && npm run test:node && bun run lint:package",
 		"test": "bun test",
 		"test:node": "node --test test/node.e2e.mjs",
+		"test:napi": "bun test ./test/napi-backend.parity.ts",
 		"test:coverage": "bun test --coverage",
 		"test:fuzz": "bun test test/fuzz/",
 		"fuzz": "bun --preload ./test/setup.ts test/fuzz/campaign.ts",

@@ -87,6 +87,30 @@ pub fn subAssign(self: *FpMont, other: *const FpMont) void {
     self.* = self.sub(other);
 }
 
+/// Largest multiple of p not above `top * 2^252`, for every `top` that the
+/// top bits of a value below 10p can take. Stored modulo 2^256.
+const SMALL_MULTIPLE_TABLE: [31]u256 = blk: {
+    var table: [31]u256 = undefined;
+    for (&table, 0..) |*entry, top| {
+        const quotient = (@as(u512, top) << 252) / FP_MOD;
+        entry.* = @truncate(quotient * FP_MOD);
+    }
+    break :blk table;
+};
+
+/// Reduces a value below 10p to its canonical residue.
+///
+/// The table subtracts a multiple of p chosen from the bits above 2^252.
+/// That multiple is at most `wide`, and `wide` exceeds it by less than
+/// p + 2^252 < 2p, so one conditional subtraction finishes. The difference
+/// fits 256 bits, so the subtraction is done modulo 2^256.
+pub fn reduceSmallMultiple(wide: u320) FpMont {
+    const top: usize = @as(u8, @truncate(wide >> 252));
+    const partial = @as(u256, @truncate(wide)) -% SMALL_MULTIPLE_TABLE[@min(top, SMALL_MULTIPLE_TABLE.len - 1)];
+    const reduced = @subWithOverflow(partial, FP_MOD);
+    return FpMont{ .value = if (reduced[1] == 0) reduced[0] else partial };
+}
+
 const Limbs = [4]u64;
 
 fn toLimbs(value: u256) Limbs {
@@ -133,6 +157,55 @@ pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
     return FpMont{
         .value = if (reduced[1] == 0) reduced[0] else c,
     };
+}
+
+/// The unreduced 512-bit product of two 256-bit integers. Extension fields
+/// add and subtract these products and reduce the sums once with `redcWide`.
+pub fn mulWide(lhs: u256, rhs: u256) u512 {
+    return @as(u512, lhs) * rhs;
+}
+
+/// `p * 2^256`. Adding it to a wide value leaves `redcWide` unchanged modulo p.
+pub const FP_MOD_WIDE: u512 = @as(u512, FP_MOD) << 256;
+
+/// `lhs - rhs` for wide products, kept non-negative by adding `p * 2^256`
+/// when the difference borrows. With `lhs` and `rhs` below `p * 2^256` the
+/// result is below `p * 2^256` and congruent to the difference modulo p.
+pub fn subWide(lhs: u512, rhs: u512) u512 {
+    const difference = @subWithOverflow(lhs, rhs);
+    const mask: u512 = @bitCast(-@as(i512, difference[1]));
+    return difference[0] +% (FP_MOD_WIDE & mask);
+}
+
+fn mulHigh(lhs: u64, rhs: u64) u64 {
+    return @truncate((@as(u128, lhs) * rhs) >> 64);
+}
+
+/// `p * digit` as a 320-bit integer. The four low and the four high product
+/// halves form two rows, so their sum is a single carry chain.
+fn modulusTimes(digit: u64) u320 {
+    const p = FP_MOD_LIMBS;
+    const low = fromLimbs(.{ p[0] *% digit, p[1] *% digit, p[2] *% digit, p[3] *% digit });
+    const high = fromLimbs(.{ mulHigh(p[0], digit), mulHigh(p[1], digit), mulHigh(p[2], digit), mulHigh(p[3], digit) });
+    return @as(u320, low) +% (@as(u320, high) << 64);
+}
+
+/// One Montgomery round: adds the multiple of p that clears the low limb,
+/// then drops that limb.
+fn redcRound(wide: u576) u576 {
+    const factor = @as(u64, @truncate(wide)) *% MINUS_P_INV_MOD_LIMB;
+    return (wide +% modulusTimes(factor)) >> 64;
+}
+
+/// Montgomery reduction of a wide value: returns `wide * 2^-256 mod p`,
+/// fully reduced.
+///
+/// `wide` must be below `p * 2^256`. Four rounds add less than `p * 2^256`
+/// in total, so the quotient is below 2p and one subtraction of p finishes.
+pub inline fn redcWide(wide: u512) u256 {
+    const quotient: u256 = @truncate(redcRound(redcRound(redcRound(redcRound(wide)))));
+    const reduced = @subWithOverflow(quotient, FP_MOD);
+    return if (reduced[1] == 0) reduced[0] else quotient;
 }
 
 pub fn mulAssign(self: *FpMont, other: *const FpMont) void {
@@ -687,5 +760,103 @@ test "FpMont add, sub and neg match wide-integer modular arithmetic" {
         try std.testing.expectEqual(@as(u256, @intCast((wide_a + FP_MOD - wide_b) % FP_MOD)), a.sub(&b).value);
         try std.testing.expectEqual(@as(u256, @intCast((FP_MOD - wide_a) % FP_MOD)), a.neg().value);
         try std.testing.expectEqual(@as(u256, @intCast((wide_a * 2) % FP_MOD)), a.double().value);
+    }
+}
+
+test "FpMont.redcWide divides by 2^256 modulo p up to the input bound" {
+    const bound = FP_MOD_WIDE;
+    const top = FP_MOD - 1;
+    var prng = std.Random.DefaultPrng.init(0x5eed_0001);
+    const random = prng.random();
+    var samples: [1024 + 9]u512 = undefined;
+    samples[0..9].* = .{
+        0,
+        1,
+        FP_MOD,
+        bound - 1,
+        bound - FP_MOD,
+        @as(u512, top) * top,
+        2 * @as(u512, top) * top,
+        4 * @as(u512, top) * top,
+        @as(u512, std.math.maxInt(u256)),
+    };
+    for (samples[9..]) |*sample| sample.* = random.int(u512) % bound;
+    for (samples) |wide| {
+        const reduced = redcWide(wide);
+        try std.testing.expect(reduced < FP_MOD);
+        try std.testing.expectEqual(wide % FP_MOD, (@as(u512, reduced) << 256) % FP_MOD);
+    }
+}
+
+test "FpMont.mul matches wide integer multiplication at the operand bounds" {
+    const edges = [_]u256{ 0, 1, 2, FP_MOD - 2, FP_MOD - 1, ONE.value, FP_MOD >> 1, std.math.maxInt(u64), 1 << 192 };
+    for (edges) |lhs| {
+        for (edges) |rhs| {
+            const product = (FpMont{ .value = lhs }).mul(&FpMont{ .value = rhs });
+            try std.testing.expect(product.value < FP_MOD);
+            const expected = @as(u512, lhs) * rhs % FP_MOD;
+            try std.testing.expectEqual(expected, (@as(u512, product.value) << 256) % FP_MOD);
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed_0002);
+    const random = prng.random();
+    for (0..2048) |_| {
+        const lhs = random.int(u256) % FP_MOD;
+        const rhs = random.int(u256) % FP_MOD;
+        const product = (FpMont{ .value = lhs }).mul(&FpMont{ .value = rhs });
+        try std.testing.expect(product.value < FP_MOD);
+        try std.testing.expectEqual(@as(u512, lhs) * rhs % FP_MOD, (@as(u512, product.value) << 256) % FP_MOD);
+    }
+}
+
+test "FpMont.subWide stays below p * 2^256 and matches modular subtraction" {
+    const top = FP_MOD - 1;
+    const square_wide = @as(u512, top) * top;
+    const edges = [_]u512{ 0, 1, FP_MOD, square_wide, square_wide - 1, 2 * square_wide, FP_MOD_WIDE - 1, @as(u512, 1) << 256 };
+    for (edges) |lhs| {
+        for (edges) |rhs| {
+            const difference = subWide(lhs, rhs);
+            try std.testing.expect(difference < FP_MOD_WIDE);
+            const expected = (lhs % FP_MOD + FP_MOD - rhs % FP_MOD) % FP_MOD;
+            try std.testing.expectEqual(expected, difference % FP_MOD);
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed_0003);
+    const random = prng.random();
+    for (0..2048) |_| {
+        const lhs = random.int(u512) % FP_MOD_WIDE;
+        const rhs = random.int(u512) % FP_MOD_WIDE;
+        const difference = subWide(lhs, rhs);
+        try std.testing.expect(difference < FP_MOD_WIDE);
+        try std.testing.expectEqual((lhs % FP_MOD + FP_MOD - rhs % FP_MOD) % FP_MOD, difference % FP_MOD);
+    }
+}
+
+test "FpMont.reduceSmallMultiple reduces every value class below 10p" {
+    const limit = 10 * @as(u320, FP_MOD);
+    // Around every multiple of p.
+    for (0..10) |multiple| {
+        const base = @as(u320, multiple) * FP_MOD;
+        const offsets = [_]u320{ 0, 1, 2, FP_MOD >> 1, FP_MOD - 2, FP_MOD - 1 };
+        for (offsets) |offset| {
+            const wide = base + offset;
+            try std.testing.expectEqual(@as(u256, @truncate(wide % FP_MOD)), reduceSmallMultiple(wide).value);
+        }
+    }
+    // Around every table boundary top * 2^252.
+    for (1..SMALL_MULTIPLE_TABLE.len) |top| {
+        const boundary = @as(u320, top) << 252;
+        const candidates = [_]u320{ boundary - 1, boundary, boundary + 1, boundary + (@as(u320, 1) << 252) - 1 };
+        for (candidates) |wide| {
+            if (wide >= limit) continue;
+            try std.testing.expectEqual(@as(u256, @truncate(wide % FP_MOD)), reduceSmallMultiple(wide).value);
+        }
+    }
+    try std.testing.expectEqual(@as(u256, @truncate((limit - 1) % FP_MOD)), reduceSmallMultiple(limit - 1).value);
+    var prng = std.Random.DefaultPrng.init(0x5eed_0004);
+    const random = prng.random();
+    for (0..4096) |_| {
+        const wide = random.int(u320) % limit;
+        try std.testing.expectEqual(@as(u256, @truncate(wide % FP_MOD)), reduceSmallMultiple(wide).value);
     }
 }

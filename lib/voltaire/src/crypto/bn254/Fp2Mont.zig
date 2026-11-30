@@ -61,23 +61,21 @@ pub fn subAssign(self: *Fp2Mont, other: *const Fp2Mont) void {
     self.* = self.sub(other);
 }
 
-/// Karatsuba multiplication (u^2 = -1):
+/// Karatsuba multiplication (u^2 = -1) with lazy reduction:
 /// v0 = a0*b0, v1 = a1*b1, v2 = (a0+a1)*(b0+b1)
 /// (a0 + a1*u)(b0 + b1*u) = (v0 - v1) + (v2 - v0 - v1)*u
+///
+/// The three products stay 512 bits wide and each coefficient is reduced
+/// once. Coordinates are below p < 2^254, so the operand sums are below
+/// 2^255, v2 is below 4p^2, and v2 - v0 - v1 = a0*b1 + a1*b0 is below 2p^2,
+/// all within the `p * 2^256` bound of `FpMont.redcWide`.
 pub inline fn mul(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
-    // a = a0 + a1*u, b = b0 + b1*u
-    const a0_b0 = self.u0.mul(&other.u0);
-    const a1_b1 = self.u1.mul(&other.u1);
-    const a0_plus_a1 = self.u0.add(&self.u1);
-    const b0_plus_b1 = other.u0.add(&other.u1);
-    const v2 = a0_plus_a1.mul(&b0_plus_b1);
-
-    const c0 = a0_b0.sub(&a1_b1); // Real part: v0 - v1
-    const c1 = v2.sub(&a0_b0).sub(&a1_b1); // Imag part: v2 - v0 - v1
-
+    const v0 = FpMont.mulWide(self.u0.value, other.u0.value);
+    const v1 = FpMont.mulWide(self.u1.value, other.u1.value);
+    const v2 = FpMont.mulWide(self.u0.value +% self.u1.value, other.u0.value +% other.u1.value);
     return Fp2Mont{
-        .u0 = c0,
-        .u1 = c1,
+        .u0 = .{ .value = FpMont.redcWide(FpMont.subWide(v0, v1)) },
+        .u1 = .{ .value = FpMont.redcWide(v2 -% v0 -% v1) },
     };
 }
 
@@ -103,12 +101,15 @@ pub fn double(self: *const Fp2Mont) Fp2Mont {
 
 /// Multiplies by ξ = 9 + u using additions only:
 /// (a0 + a1*u)(9 + u) = (9*a0 - a1) + (9*a1 + a0)*u.
+///
+/// Each coefficient is formed as an integer below 10p, with -a1 taken as
+/// p - a1, and reduced once.
 pub fn mulByXi(self: *const Fp2Mont) Fp2Mont {
-    const a0_times_8 = self.u0.double().double().double();
-    const a1_times_8 = self.u1.double().double().double();
+    const a0: u320 = self.u0.value;
+    const a1: u320 = self.u1.value;
     return Fp2Mont{
-        .u0 = a0_times_8.add(&self.u0).sub(&self.u1),
-        .u1 = a1_times_8.add(&self.u1).add(&self.u0),
+        .u0 = FpMont.reduceSmallMultiple((a0 << 3) +% a0 +% (FpMont.FP_MOD -% a1)),
+        .u1 = FpMont.reduceSmallMultiple((a1 << 3) +% a1 +% a0),
     };
 }
 
@@ -131,18 +132,17 @@ pub fn mulBySmallIntAssign(self: *Fp2Mont, other: u8) void {
 }
 
 /// Complex squaring: (a0 + a1*u)² = (a0 + a1)(a0 - a1) + 2*a0*a1*u
-/// Optimized for β = -1
+/// Optimized for β = -1, with lazy reduction.
+///
+/// a0 - a1 is taken as a0 + p - a1, which is below 2p, so the real product
+/// is below 4p^2. The doubled imaginary product is below 2p^2. Both are
+/// within the `p * 2^256` bound of `FpMont.redcWide`.
 pub inline fn square(self: *const Fp2Mont) Fp2Mont {
-    // a = a0 + a1*u
-    const a0_plus_a1 = self.u0.add(&self.u1);
-    const a0_minus_a1 = self.u0.sub(&self.u1);
-
-    const c0 = a0_plus_a1.mul(&a0_minus_a1); // Real part: (a0+a1)(a0-a1) = a0² - a1²
-    const c1 = self.u0.mul(&self.u1).double(); // Imag part: 2*a0*a1
-
+    const sum = self.u0.value +% self.u1.value;
+    const difference = self.u0.value +% (FpMont.FP_MOD -% self.u1.value);
     return Fp2Mont{
-        .u0 = c0,
-        .u1 = c1,
+        .u0 = .{ .value = FpMont.redcWide(FpMont.mulWide(sum, difference)) },
+        .u1 = .{ .value = FpMont.redcWide(FpMont.mulWide(self.u0.value, self.u1.value) << 1) },
     };
 }
 
@@ -721,5 +721,49 @@ test "Fp2Mont.mulByXi and double match the generic multiplications" {
         if (round == 1) a = Fp2Mont.initFromInt(curve_parameters.FP_MOD - 1, curve_parameters.FP_MOD - 1);
         try std.testing.expect(a.mul(&curve_parameters.XI).equal(&a.mulByXi()));
         try std.testing.expect(a.mulBySmallInt(2).equal(&a.double()));
+    }
+}
+
+test "Fp2Mont lazy mul, square and mulByXi match coefficient-wise field arithmetic" {
+    const p = FpMont.FP_MOD;
+    var values: [5 + 64]u256 = undefined;
+    values[0..5].* = .{ 0, 1, FpMont.ONE.value, p - 2, p - 1 };
+    var prng = std.Random.DefaultPrng.init(0x5eed_0005);
+    const random = prng.random();
+    for (values[5..]) |*value| value.* = random.int(u256) % p;
+
+    const nine = FpMont.init(9);
+    // Every edge combination, then random operands.
+    var round: usize = 0;
+    while (round < 5 * 5 * 5 * 5 + 4096) : (round += 1) {
+        var picks: [4]u256 = undefined;
+        if (round < 625) {
+            var index = round;
+            for (&picks) |*pick| {
+                pick.* = values[index % 5];
+                index /= 5;
+            }
+        } else {
+            for (&picks) |*pick| pick.* = values[random.uintLessThan(usize, values.len)];
+        }
+        const a = Fp2Mont{ .u0 = .{ .value = picks[0] }, .u1 = .{ .value = picks[1] } };
+        const b = Fp2Mont{ .u0 = .{ .value = picks[2] }, .u1 = .{ .value = picks[3] } };
+
+        const product = a.mul(&b);
+        try std.testing.expect(product.u0.value < p and product.u1.value < p);
+        const real = a.u0.mul(&b.u0).sub(&a.u1.mul(&b.u1));
+        const imag = a.u0.mul(&b.u1).add(&a.u1.mul(&b.u0));
+        try std.testing.expectEqual(real.value, product.u0.value);
+        try std.testing.expectEqual(imag.value, product.u1.value);
+
+        const squared = a.square();
+        const squared_real = a.u0.mul(&a.u0).sub(&a.u1.mul(&a.u1));
+        const squared_imag = a.u0.mul(&a.u1).double();
+        try std.testing.expectEqual(squared_real.value, squared.u0.value);
+        try std.testing.expectEqual(squared_imag.value, squared.u1.value);
+
+        const scaled = a.mulByXi();
+        try std.testing.expectEqual(a.u0.mul(&nine).sub(&a.u1).value, scaled.u0.value);
+        try std.testing.expectEqual(a.u1.mul(&nine).add(&a.u0).value, scaled.u1.value);
     }
 }

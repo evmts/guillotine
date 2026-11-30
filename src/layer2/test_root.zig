@@ -13,6 +13,17 @@ comptime {
     _ = @import("base/hardforks.zig");
     _ = @import("base/fees.zig");
     _ = @import("base/precompiles.zig");
+    _ = @import("arbitrum/mod.zig");
+    _ = @import("arbitrum/chain_config.zig");
+    _ = @import("arbitrum/abi.zig");
+    _ = @import("arbitrum/arbos_state.zig");
+    _ = @import("arbitrum/gas_model.zig");
+    _ = @import("arbitrum/precompiles.zig");
+    _ = @import("arbitrum/precompiles_sys.zig");
+    _ = @import("arbitrum/precompiles_ops.zig");
+    _ = @import("arbitrum/precompiles_table.zig");
+    _ = @import("arbitrum/arbos_types.zig");
+    _ = @import("arbitrum/transactions.zig");
 }
 
 test {

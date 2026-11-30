@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "guillotine.h"
@@ -502,6 +503,205 @@ static napi_value js_execute_tx(napi_env env, napi_callback_info info) {
   return js_res;
 }
 
+static napi_value js_null(napi_env env) {
+  napi_value n = NULL;
+  napi_get_null(env, &n);
+  return n;
+}
+
+/* The JS side packs GuillotineExecutionOptions in its native little-endian layout. */
+static napi_value js_default_execution_options(napi_env env, napi_callback_info info) {
+  (void)info;
+  GuillotineExecutionOptions options;
+  memset(&options, 0, sizeof(options));
+  guillotine_execution_options_default(&options);
+  return make_buffer(env, (const uint8_t*)&options, sizeof(options));
+}
+
+static napi_value js_jit_supported(napi_env env, napi_callback_info info) {
+  (void)info;
+  napi_value out = NULL;
+  napi_get_boolean(env, guillotine_jit_supported(), &out);
+  return out;
+}
+
+static napi_value js_create_evm_with_options(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value argv[2];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  if (argc < 2) {
+    napi_throw_type_error(env, "ERR_ARGS", "createEvmWithOptions(blockInfoBuf, optionsBuf) requires 2 args");
+    return NULL;
+  }
+  BlockInfoFFI blk;
+  if (!unpack_block_info(env, argv[0], &blk)) return NULL;
+  GuillotineExecutionOptions options;
+  if (!get_fixed_bytes(env, argv[1], (uint8_t*)&options, sizeof(options))) return NULL;
+  EvmHandle* h = guillotine_evm_create_with_options(&blk, &options);
+  if (h == NULL) return js_null(env);
+  napi_value out = NULL;
+  napi_create_bigint_uint64(env, (uint64_t)(uintptr_t)h, &out);
+  return out;
+}
+
+static napi_value js_get_execution_options(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  EvmHandle* h = NULL;
+  if (argc < 1 || !get_handle(env, argv[0], &h)) return NULL;
+  GuillotineExecutionOptions options;
+  memset(&options, 0, sizeof(options));
+  if (!guillotine_get_execution_options(h, &options)) return js_null(env);
+  return make_buffer(env, (const uint8_t*)&options, sizeof(options));
+}
+
+static napi_value js_get_jit_stats(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  EvmHandle* h = NULL;
+  if (argc < 1 || !get_handle(env, argv[0], &h)) return NULL;
+  GuillotineJitStats stats;
+  memset(&stats, 0, sizeof(stats));
+  if (!guillotine_get_jit_stats(h, &stats)) return js_null(env);
+  return make_buffer(env, (const uint8_t*)&stats, sizeof(stats));
+}
+
+static napi_value convert_logs(napi_env env, const LogEntry* logs, size_t logs_len) {
+  napi_value v_logs = NULL;
+  napi_create_array_with_length(env, logs_len, &v_logs);
+  for (size_t i = 0; i < logs_len; i++) {
+    napi_value log_obj = NULL;
+    napi_create_object(env, &log_obj);
+    napi_set_named_property(env, log_obj, "address", make_buffer(env, logs[i].address, 20));
+    napi_value v_topics = NULL;
+    napi_create_array_with_length(env, logs[i].topics_len, &v_topics);
+    for (size_t t = 0; t < logs[i].topics_len; t++) {
+      napi_set_element(env, v_topics, (uint32_t)t, make_buffer(env, logs[i].topics[t], 32));
+    }
+    napi_set_named_property(env, log_obj, "topics", v_topics);
+    napi_set_named_property(env, log_obj, "data", make_buffer(env, logs[i].data, logs[i].data_len));
+    napi_set_element(env, v_logs, (uint32_t)i, log_obj);
+  }
+  return v_logs;
+}
+
+static napi_value convert_block_result(napi_env env, const GuillotineBlockResult* r) {
+  napi_value obj = NULL;
+  if (napi_create_object(env, &obj) != napi_ok) return NULL;
+  napi_value v_results = NULL;
+  napi_create_array_with_length(env, r->results_len, &v_results);
+  for (size_t i = 0; i < r->results_len; i++) {
+    const GuillotineBlockTxResult* tx = &r->results[i];
+    napi_value tx_obj = NULL, v_success = NULL, v_used = NULL, v_left = NULL, v_created = NULL;
+    napi_create_object(env, &tx_obj);
+    napi_get_boolean(env, tx->success, &v_success);
+    napi_create_bigint_uint64(env, tx->gas_used, &v_used);
+    napi_create_bigint_uint64(env, tx->gas_left, &v_left);
+    napi_set_named_property(env, tx_obj, "success", v_success);
+    napi_set_named_property(env, tx_obj, "gasUsed", v_used);
+    napi_set_named_property(env, tx_obj, "gasLeft", v_left);
+    napi_set_named_property(env, tx_obj, "output", make_buffer(env, tx->output, tx->output_len));
+    napi_set_named_property(env, tx_obj, "logs", convert_logs(env, tx->logs, tx->logs_len));
+    if (tx->has_created_address) {
+      v_created = make_buffer(env, tx->created_address, 20);
+    } else {
+      napi_get_null(env, &v_created);
+    }
+    napi_set_named_property(env, tx_obj, "createdAddress", v_created);
+    napi_set_element(env, v_results, (uint32_t)i, tx_obj);
+  }
+  napi_value v_gas = NULL, v_threads = NULL, v_exec = NULL, v_reexec = NULL, v_valid = NULL;
+  napi_create_bigint_uint64(env, r->gas_used, &v_gas);
+  napi_create_uint32(env, r->threads, &v_threads);
+  napi_create_bigint_uint64(env, r->executions, &v_exec);
+  napi_create_bigint_uint64(env, r->reexecutions, &v_reexec);
+  napi_create_bigint_uint64(env, r->validations, &v_valid);
+  napi_set_named_property(env, obj, "results", v_results);
+  napi_set_named_property(env, obj, "gasUsed", v_gas);
+  napi_set_named_property(env, obj, "threads", v_threads);
+  napi_set_named_property(env, obj, "executions", v_exec);
+  napi_set_named_property(env, obj, "reexecutions", v_reexec);
+  napi_set_named_property(env, obj, "validations", v_valid);
+  return obj;
+}
+
+/* Point every transaction at its input bytes. Throws and returns false when
+ * `inputs` is not an array of `count` Uint8Arrays. */
+static bool attach_block_inputs(napi_env env, napi_value inputs, GuillotineBlockTx* txs, uint32_t count) {
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value v_input = NULL;
+    const uint8_t* input = NULL;
+    size_t input_len = 0;
+    if (napi_get_element(env, inputs, i, &v_input) != napi_ok || !get_bytes(env, v_input, &input, &input_len)) {
+      napi_throw_type_error(env, "ERR_INVALID_ARG", "inputs must be an array of Uint8Array");
+      return false;
+    }
+    txs[i].params.input = input_len > 0 ? input : NULL;
+    txs[i].params.input_len = input_len;
+    /* Pointers cannot cross from JS: this binding carries no per-transaction lists. */
+    txs[i].access_list = NULL;
+    txs[i].access_list_len = 0;
+    txs[i].blob_hashes = NULL;
+    txs[i].blob_hashes_len = 0;
+    txs[i].max_fee_per_blob_gas = NULL;
+    txs[i].authorizations = NULL;
+    txs[i].authorizations_len = 0;
+  }
+  return true;
+}
+
+/* executeBlockParallel(handle, records, inputs, threads). `records` holds one
+ * native-layout GuillotineBlockTx per transaction with every pointer field zero;
+ * `inputs[i]` is the calldata or init code of transaction i. JS runs one thread and
+ * the call is synchronous, so the input buffers stay in place for its duration. */
+static napi_value js_execute_block_parallel(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value argv[4];
+  napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  if (argc < 4) {
+    napi_throw_type_error(env, "ERR_ARGS", "executeBlockParallel requires 4 arguments");
+    return NULL;
+  }
+  EvmHandle* h = NULL;
+  const uint8_t* records = NULL;
+  size_t records_len = 0;
+  uint32_t count = 0, threads = 0;
+  if (!get_handle(env, argv[0], &h) || !get_bytes(env, argv[1], &records, &records_len) ||
+      napi_get_array_length(env, argv[2], &count) != napi_ok ||
+      napi_get_value_uint32(env, argv[3], &threads) != napi_ok) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG", "executeBlockParallel(handle, Uint8Array, Uint8Array[], uint32)");
+    return NULL;
+  }
+  if (records_len != (size_t)count * sizeof(GuillotineBlockTx)) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG", "records must hold one GuillotineBlockTx per input");
+    return NULL;
+  }
+  /* malloc aligns for GuillotineBlockTx; a JS buffer may start at any byte. */
+  GuillotineBlockTx* txs = NULL;
+  if (count > 0) {
+    txs = (GuillotineBlockTx*)malloc(records_len);
+    if (txs == NULL) {
+      napi_throw_error(env, "ERR_MEMORY", "Failed to allocate the block transaction array");
+      return NULL;
+    }
+    memcpy(txs, records, records_len);
+  }
+  napi_value js_res = NULL;
+  if (attach_block_inputs(env, argv[2], txs, count)) {
+    GuillotineBlockResult* r = guillotine_execute_block_parallel(h, txs, count, threads);
+    if (r == NULL) {
+      js_res = js_null(env);
+    } else {
+      js_res = convert_block_result(env, r);
+      guillotine_free_block_result(r);
+    }
+  }
+  free(txs);
+  return js_res;
+}
+
 NAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
   static const napi_property_descriptor props[] = {
     {"init", NULL, js_init, NULL, NULL, NULL, napi_default, NULL},
@@ -520,6 +720,12 @@ NAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value e
     {"call", NULL, js_call, NULL, NULL, NULL, napi_default, NULL},
     {"simulate", NULL, js_simulate, NULL, NULL, NULL, napi_default, NULL},
     {"executeTx", NULL, js_execute_tx, NULL, NULL, NULL, napi_default, NULL},
+    {"defaultExecutionOptions", NULL, js_default_execution_options, NULL, NULL, NULL, napi_default, NULL},
+    {"jitSupported", NULL, js_jit_supported, NULL, NULL, NULL, napi_default, NULL},
+    {"createEvmWithOptions", NULL, js_create_evm_with_options, NULL, NULL, NULL, napi_default, NULL},
+    {"getExecutionOptions", NULL, js_get_execution_options, NULL, NULL, NULL, napi_default, NULL},
+    {"getJitStats", NULL, js_get_jit_stats, NULL, NULL, NULL, napi_default, NULL},
+    {"executeBlockParallel", NULL, js_execute_block_parallel, NULL, NULL, NULL, napi_default, NULL},
   };
   napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);
   return exports;
