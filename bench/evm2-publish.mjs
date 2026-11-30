@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { evm2Variants, fileSha256, normalizeBlockPair, validateProvenance } from "./evm2.mjs";
+import { evm2Variants, fileSha256, median, normalizeBlockPair, validateProvenance } from "./evm2.mjs";
 
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const bench = import.meta.dirname;
@@ -14,13 +14,30 @@ const labels = evm2Variants.map(({ label }) => label);
 const validDigest = (value) => /^[a-f0-9]{64}$/.test(value);
 const validTime = (value) => Number.isFinite(value) && value > 0;
 
+function verifyMedians(pair, round, fields) {
+  const indexes = pair.map((row) => row.runs.map((run) => run[round]).sort((a, b) => a - b));
+  if (!indexes[0].length || indexes[0].join(",") !== indexes[1].join(",") ||
+      new Set(indexes[0]).size !== indexes[0].length ||
+      indexes[0].some((index) => !Number.isSafeInteger(index) || index < 0)) {
+    throw new Error("unpaired or duplicate accepted rounds");
+  }
+  for (const row of pair) {
+    for (const [summary, sample] of fields) {
+      const times = row.runs.map((run) => run[sample]);
+      if (!times.every(validTime) || row[summary] !== median(times)) {
+        throw new Error(`${row.engine}: invalid aggregate median for ${summary}`);
+      }
+    }
+  }
+}
+
 export function validateComparison(data) {
   const { host, builds, micro, blocks } = data;
   if (data.schema_version !== 1 || !Number.isFinite(Date.parse(data.started_at)) ||
       !Number.isFinite(Date.parse(data.finished_at)) || Date.parse(data.started_at) > Date.parse(data.finished_at) ||
       host?.platform !== "linux" || !host.arch || !host.cpu || !host.hostname ||
       !Number.isSafeInteger(host.affinity_cpu) || host.affinity_cpu < 0 ||
-      !data.settings?.micro || !data.settings?.blocks || !data.evidence?.length ||
+      typeof data.settings?.micro !== "string" || typeof data.settings?.blocks !== "string" || !data.evidence?.length ||
       data.evidence.some((entry) => !entry.path || !validDigest(entry.sha256))) {
     throw new Error("missing Linux run, settings or evidence provenance");
   }
@@ -60,6 +77,7 @@ export function validateComparison(data) {
           throw new Error(`${mode}/${name}: missing or invalid verified timing for ${labels[index]}`);
         }
       }
+      verifyMedians(pair, "rep", [["median_ns", "median_ns"]]);
       for (const key of ["gas_used", "output_bytes", "output_sha256"]) {
         if (pair[0][key] !== pair[1][key]) throw new Error(`${mode}/${name}: ${key} parity mismatch`);
       }
@@ -77,6 +95,7 @@ export function validateComparison(data) {
       throw new Error(`blocks: missing or invalid verified timing for ${row.engine}`);
     }
   }
+  verifyMedians(pair, "round", [["cold", "cold_ms"], ["warm", "warm_median_ms"]]);
   return pair;
 }
 

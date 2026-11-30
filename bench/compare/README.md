@@ -39,8 +39,10 @@ node bench/compare/run.mjs --engines evm2,evm2-nightly --modes warm,cold --outpu
 
 Outputs are written to:
 - `bench/compare/results/latest.json` — full machine-readable dataset (including raw per-sample timings and environment provenance; gitignored)
-- `bench/compare/RESULTS.md` — Markdown comparison tables and differential verification audit
-- `bench/compare/report.html` — self-contained interactive HTML report
+- `bench/compare/results/RESULTS.md` — Markdown comparison tables and differential verification audit
+- `bench/compare/results/report.html` — self-contained interactive HTML report
+
+The checked-in [Markdown](RESULTS.md) and [HTML](report.html) reports record the historical Apple M3 Max run.
 
 ## evm2 interpreter builds
 
@@ -52,6 +54,8 @@ Both runners use evm2 `e80df9c46a8240b056a076ab930b1c5ecf7f1e47`, locked depende
 | evm2 nightly (nightly-2026-11-28, explicit tail-call selection) | `tco` | `bench/compare/bin/compare-evm2-nightly` |
 
 The report checks exit status, gas and complete return bytes across both variants for each workload and mode. A requested pair fails when either run or its parity check is missing, and the report carries the reason. The stable results keep the `evm2` key and remain the `*_vs_evm2` baseline. LLVM JIT uses its own `compare-evm2-jit` executable and the `evm2-jit` key.
+
+An interleaved Linux timing run can be imported with `node bench/evm2-import-receipts.mjs <receipt-dir> <output.json>`. The importer reads `env.json`, `compare.jsonl`, `blocks.jsonl` and `provenance.json`. Preserve the compare runner's echoed identity and JIT flag as `runner` on each row, and keep the original block summary as `raw`. The importer verifies complete stable/nightly pairs before aggregating. It excludes CPU-affinity failures by round for both variants and calculates each variant's median from its own accepted runs.
 
 ## Notes on Platform & Engine Specifics
 

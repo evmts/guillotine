@@ -30,14 +30,22 @@ function build(suite, runner, spec) {
     encoding: "utf8", env, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"],
   });
 
-  // The dated rustup selector identifies the compiler; Cargo independently reports which cfg evm2 received.
-  const rustc = run(["rustc", "-Vv"]);
+  // Bind Cargo to the selected rustc even when a user's Cargo config names a different compiler.
+  const compiler = execFileSync("rustup", ["which", "--toolchain", spec.toolchain, "rustc"], {
+    encoding: "utf8", env, stdio: ["ignore", "pipe", "inherit"],
+  }).trim();
+  Object.assign(env, { RUSTC: compiler, RUSTC_WRAPPER: "", RUSTC_WORKSPACE_WRAPPER: "" });
+  const rustc = run([compiler, "-Vv"]);
   verifyRustc(rustc, spec);
-  const nativeTargetCfgs = run(["rustc", "--print", "cfg", "-C", "target-cpu=native"]).trim().split("\n");
+  const hostTarget = rustc.match(/^host: (.+)$/m)?.[1];
+  if (!hostTarget) throw new Error("rustc did not identify its native target");
+  const nativeTargetCfgs = run([compiler, "--print", "cfg", "-C", "target-cpu=native"]).trim().split("\n");
   const metadata = JSON.parse(run(["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", manifest]));
   const messages = run([
     "cargo", "build", "--locked", "--release", "--no-default-features", "--manifest-path", manifest,
-    "--target-dir", target, "--message-format=json-render-diagnostics",
+    "--target", hostTarget, "--target-dir", target, "--message-format=json-render-diagnostics",
+    "--config", "profile.release.opt-level=3", "--config", 'profile.release.lto="thin"',
+    "--config", "profile.release.codegen-units=1", "--config", 'profile.release.panic="abort"',
   ]).trim().split("\n").map((line) => JSON.parse(line));
   const cfgs = verifyCargoDispatch(metadata, messages, spec);
   const artifacts = messages.filter((msg) =>
@@ -75,7 +83,6 @@ for (const name of suite === "both" ? Object.keys(suites) : [suite]) {
       build(name, runner, spec);
     } catch (error) {
       console.error(`${name} / ${spec.label}: ${error.message}`);
-      console.error(`Requires rustup toolchain install ${spec.toolchain} --profile minimal`);
       process.exitCode = 1;
     }
   }

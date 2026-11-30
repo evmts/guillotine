@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { evm2Variants, fileSha256 } from "./evm2.mjs";
+import { evm2Variants, fileSha256, median } from "./evm2.mjs";
 import { validateComparison } from "./evm2-publish.mjs";
 
 const keys = ["stable-packed", "nightly-tco"];
@@ -14,12 +14,6 @@ const manifestPath = join(bench, "compare/workloads/manifest.json");
 const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
 const readLines = (file) => readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 const hashOutput = (hex) => createHash("sha256").update(hex).digest("hex");
-
-function median(values) {
-  const sorted = [...values].sort((a, b) => a - b);
-  const index = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[index] : (sorted[index - 1] + sorted[index]) / 2;
-}
 
 export function pairedRounds(rows, roundKey, count, cpu, label) {
   const rounds = new Map();
@@ -73,7 +67,11 @@ export function importReceipts(dir) {
   }));
   const micro = { cold: {}, warm: {} };
   const recorded = readLines(microPath).filter((row) => keys.includes(row.build));
-  for (const { name, file } of readJson(manifestPath).workloads) {
+  const workloads = readJson(manifestPath).workloads;
+  if (recorded.length !== workloads.length * 2 * keys.length * counts.micro) {
+    throw new Error("unexpected number of micro benchmark receipts");
+  }
+  for (const { name, file, hardfork } of workloads) {
     let canonical;
     for (const mode of ["warm", "cold"]) {
       const label = `${mode}/${name}`;
@@ -82,7 +80,8 @@ export function importReceipts(dir) {
       for (const row of rows) {
         if (row.status !== "ok" || row.success !== true || !Number.isSafeInteger(row.gas_used) || row.gas_used <= 0 ||
             !/^0x(?:[0-9a-fA-F]{2})*$/.test(row.output_hex) ||
-            (row.jit_compiled !== undefined && row.jit_compiled !== false) ||
+            row.runner?.engine !== "evm2" || row.runner.workload !== name || row.runner.mode !== mode ||
+            row.runner.hardfork !== hardfork || row.runner.jit_compiled !== false ||
             !Number.isFinite(row.median_ns) || row.median_ns <= 0 || !Number.isSafeInteger(row.sample_count) || row.sample_count <= 0) {
           throw new Error(`${label}: failed or incomplete ${row.build} receipt`);
         }

@@ -186,6 +186,7 @@ export const Package = S.Package({
     "zig-core-sources": zigCoreSources,
     "zig-test-sources": zigTestSources,
     "bench-sources": benchSources,
+    "evm2-benchmark-sources": evm2BenchmarkSources,
     "c-sdk-sources": cSdkSources,
     "ts-sdk-sources": tsSdkSources,
     "verify-sources": verifySources,

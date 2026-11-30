@@ -8,8 +8,8 @@
  * non-parametric distribution statistics (median, IQR, p95, min, MGas/s),
  * and emits:
  *   - bench/compare/results/latest.json
- *   - bench/compare/RESULTS.md
- *   - bench/compare/report.html
+ *   - bench/compare/results/RESULTS.md
+ *   - bench/compare/results/report.html
  */
 
 import crypto from "node:crypto";
@@ -78,7 +78,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(WORKLOADS_DIR, "manifest.j
 
 const evm2Pair = opts.modes.some((mode) => mode !== "jit") &&
   (!opts.engines || opts.engines.some((id) => evm2Variants.some((variant) => variant.id === id)))
-  ? inspectPair("compare", opts.evm2BinDir) : [];
+  ? inspectPair("compare", opts.evm2BinDir, opts.engines ?? undefined) : [];
 const requireEvm2Pair = evm2Variants.every(({ id }) => !opts.engines || opts.engines.includes(id));
 
 const INTERPRETER_ENGINES = [
@@ -250,9 +250,15 @@ const workloads = manifest.workloads.filter((w) => {
 
 const activeInterpreters = INTERPRETER_ENGINES.filter((e) => !opts.engines || opts.engines.includes(e.id));
 const activeJits = JIT_ENGINES.filter((e) => !opts.engines || opts.engines.includes(e.id));
-if (!workloads.length || !opts.modes.length || opts.modes.some((mode) => !["warm", "cold", "jit"].includes(mode)) ||
+if (!workloads.length || new Set(opts.modes).size !== opts.modes.length ||
+    opts.modes.some((mode) => !["warm", "cold", "jit"].includes(mode)) ||
     (opts.engines && opts.engines.some((id) => !Object.hasOwn(versions.engines, id)))) {
   throw new Error("invalid engine, mode, or empty workload selection");
+}
+if (!opts.modes.some((mode) => mode === "jit"
+  ? activeJits.length && workloads.some((workload) => workload.category !== "precompile")
+  : activeInterpreters.length)) {
+  throw new Error("no executable workloads for the selected engines and modes");
 }
 const shownInterpreters = INTERPRETER_ENGINES.filter(({ id }) => id !== "guillotine-nofusion" &&
   (activeInterpreters.some((e) => e.id === id) || evm2Pair.some((e) => e.id === id)));
@@ -320,7 +326,7 @@ for (const w of workloads) {
   for (const mode of opts.modes) {
     const bucket = results[mode]?.[w.name] || {};
     for (const [engId, r] of Object.entries(bucket)) {
-      if (r && r.status === "ok" && r.success) {
+      if (r?.status === "ok" && r.success === true && Number.isSafeInteger(r.gas_used)) {
         allOk.push({ mode, engId, r });
       }
     }
@@ -333,7 +339,7 @@ for (const w of workloads) {
     if (mode !== "warm" && opts.modes.includes("warm")) continue;
     if (engId === "evm2-nightly") continue;
     gasVotes.set(r.gas_used, (gasVotes.get(r.gas_used) || 0) + 1);
-    if (r.output_hex !== null && r.output_hex !== undefined) {
+    if (typeof r.output_hex === "string") {
       outVotes.set(r.output_hex, (outVotes.get(r.output_hex) || 0) + 1);
     }
   }
@@ -342,7 +348,7 @@ for (const w of workloads) {
     for (const { engId, r } of allOk) {
       if (engId === "evm2-nightly" && allOk.some((entry) => entry.engId === "evm2")) continue;
       gasVotes.set(r.gas_used, (gasVotes.get(r.gas_used) || 0) + 1);
-      if (r.output_hex !== null && r.output_hex !== undefined) {
+      if (typeof r.output_hex === "string") {
         outVotes.set(r.output_hex, (outVotes.get(r.output_hex) || 0) + 1);
       }
     }
@@ -372,7 +378,7 @@ for (const w of workloads) {
       if (ar && ar.status === "ok" && ar.success) {
         if ((gasVotes.get(ar.gas_used) || 0) >= maxGasVotes) {
           canonicalGas = ar.gas_used;
-          if (ar.output_hex !== null && ar.output_hex !== undefined) canonicalOut = ar.output_hex;
+          if (typeof ar.output_hex === "string") canonicalOut = ar.output_hex;
           break;
         }
       }
@@ -407,7 +413,7 @@ for (const w of workloads) {
       if (canonicalGas !== null && r.gas_used !== canonicalGas) {
         errs.push(`gas mismatch: got ${r.gas_used}, canonical ${canonicalGas} (delta ${r.gas_used - canonicalGas})`);
       }
-      if (canonicalOut !== null && r.output_hex !== null && r.output_hex !== undefined && r.output_hex !== canonicalOut) {
+      if (canonicalOut !== null && typeof r.output_hex === "string" && r.output_hex !== canonicalOut) {
         errs.push(`output mismatch: got ${r.output_hex.slice(0, 34)}..., canonical ${canonicalOut.slice(0, 34)}...`);
       }
       if (errs.length > 0) {
@@ -718,7 +724,7 @@ function buildMarkdown() {
   return lines.join("\n");
 }
 
-const mdPath = path.join(opts.outputDir ?? ROOT, "RESULTS.md");
+const mdPath = path.join(RESULTS_DIR, "RESULTS.md");
 fs.writeFileSync(mdPath, buildMarkdown());
 
 // --- Generate Self-Contained Interactive HTML Report ---
@@ -1009,7 +1015,7 @@ renderAudit();
 `;
 }
 
-const htmlPath = path.join(opts.outputDir ?? ROOT, "report.html");
+const htmlPath = path.join(RESULTS_DIR, "report.html");
 fs.writeFileSync(htmlPath, buildHtml());
 
 console.log(`\n=== Done ===`);

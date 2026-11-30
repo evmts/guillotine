@@ -71,7 +71,7 @@ export function verifyRustc(rustc, spec) {
   const commit = rustc.match(/^commit-hash: ([a-f0-9]{40})$/m)?.[1];
   const date = rustc.match(/^commit-date: (\d{4}-\d{2}-\d{2})$/m)?.[1];
   const matches = spec.variant === "stable"
-    ? release === spec.toolchain
+    ? release === spec.toolchain && commit?.startsWith("20ddd0171") && date === "2026-11-25"
     : release === "1.102.0-nightly" && commit?.startsWith("c82ce1563") && date === "2026-11-27";
   if (!commit || !date || !matches) {
     throw new Error(`${spec.label}: invalid compiler receipt for ${spec.toolchain}`);
@@ -91,13 +91,14 @@ export function validateProvenance(receipt, spec, suite) {
   verifyRustc(receipt.rustc, spec);
 }
 
-export function inspectPair(suite, dir) {
+export function inspectPair(suite, dir, selected = evm2Variants.map(({ id }) => id)) {
   const specs = pairBinaries(suite, dir);
-  assertDistinctBinaries(specs);
+  assertDistinctBinaries(specs.filter(({ id }) => selected.includes(id)));
   const host = currentHost();
   const crate = suite === "compare" ? "compare/runners/rust-evm2" : "blocks/runners/evm2";
   const lock = fileSha256(join(import.meta.dirname, crate, "Cargo.lock"));
   return specs.map((spec) => {
+    if (!selected.includes(spec.id)) return { ...spec, reason: "engine not selected" };
     let receipt;
     try {
       accessSync(spec.bin, constants.X_OK);
@@ -153,4 +154,10 @@ export function normalizeBlockPair(rows) {
     throw new Error("stable/nightly block receipt parity mismatch");
   }
   return pair;
+}
+
+export function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  const index = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[index] : (sorted[index - 1] + sorted[index]) / 2;
 }

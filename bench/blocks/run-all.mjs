@@ -74,7 +74,7 @@ function leaderboard() {
   const includes = (id) => !selected || selected.includes(id);
   const showPair = evm2Variants.some(({ id }) => includes(id));
   const requirePair = evm2Variants.every(({ id }) => includes(id));
-  const evm2Pair = showPair ? inspectPair("blocks", resolve(values["evm2-bin-dir"])) : [];
+  const evm2Pair = showPair ? inspectPair("blocks", resolve(values["evm2-bin-dir"]), selected) : [];
   const bins = [
     { id: "guillotine", bin: resolve(root, "zig-out/bin/guillotine-bench-blocks") },
     { id: "revm", bin: resolve(root, "bench/blocks/runners/revm/target/release/blocks-revm") },
@@ -92,7 +92,10 @@ function leaderboard() {
   const entries = [];
   try {
     for (const spec of bins) {
-      if (!includes(spec.id)) continue;
+      if (!includes(spec.id)) {
+        if (spec.variant) entries.push({ engine: spec.id, status: "unavailable", reason: spec.reason });
+        continue;
+      }
       const out = join(dir, `${spec.id}.json`);
       try {
         if (spec.reason) {
