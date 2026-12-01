@@ -82,6 +82,8 @@ pub const ArbOsState = struct {
     current_redeemer: Address = Address.fromU256(0),
     tx_caller_aliased: bool = false,
     in_system_tx: bool = false,
+    active_retry_ticket: ?[32]u8 = null,
+    current_tx_donated_retry_gas: u64 = 0,
 
     /// Batch poster / aggregator configuration (ArbAggregator).
     aggregators: types.AggregatorTable = .{},

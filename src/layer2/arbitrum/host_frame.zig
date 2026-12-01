@@ -142,7 +142,8 @@ fn runAt(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !FrameRes
     const tokens = eips.tokens_in_calldata(call.input);
     const intrinsic_wide = @as(u128, eips.intrinsic_gas_cost(is_create)) +
         eips.calldata_gas_cost(tokens, is_create, call.input.len);
-    if (call.gas_limit < intrinsic_wide) return error.IntrinsicGasTooLow;
+    const floor_gas: u64 = eips.floor_gas_cost(tokens);
+    if (call.gas_limit < @max(intrinsic_wide, floor_gas)) return error.IntrinsicGasTooLow;
     const intrinsic: u64 = @intCast(intrinsic_wide);
     // Nitro `GasChargingHook`: poster gas comes out of what intrinsic gas left.
     if (call.gas_limit - intrinsic < call.poster_gas) return error.IntrinsicGasTooLow;
@@ -223,16 +224,20 @@ fn runAt(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !FrameRes
 
     if (!result.success) {
         arbos.rollback(arbos_mark);
+        try instance.pruneTouchedEmptyAccounts();
         const outcome: Outcome = if (result.reverted) .revert else .halt;
-        return .{ .outcome = outcome, .gas_used = intrinsic + (execution_gas - result.gas_left), .refund_counter = 0 };
+        const used = @max(intrinsic + (execution_gas - result.gas_left), floor_gas);
+        return .{ .outcome = outcome, .gas_used = used, .refund_counter = 0 };
     }
     arbos.commit(arbos_mark);
     for (instance.logs.items) |log| try host.appendLog(log.address, log.topics, log.data);
     var destructions = instance.self_destruct.iterator();
     while (destructions.next()) |entry| try host.database.delete_account(entry.key_ptr.bytes);
+    try instance.pruneTouchedEmptyAccounts();
+    const used = @max(intrinsic + (execution_gas - result.gas_left), floor_gas);
     return .{
         .outcome = .success,
-        .gas_used = intrinsic + (execution_gas - result.gas_left),
+        .gas_used = used,
         .refund_counter = instance.gas_refund_counter,
     };
 }

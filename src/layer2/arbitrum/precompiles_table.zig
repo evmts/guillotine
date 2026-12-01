@@ -151,10 +151,14 @@ fn decodeRlpU64(buf: []const u8, offset: usize) ?struct { value: u64, next_offse
     if (offset >= buf.len) return null;
     const tag = buf[offset];
     if (tag == 0x80) return .{ .value = 0, .next_offset = offset + 1 };
+    if (tag == 0x00) return null;
     if (tag < 0x80) return .{ .value = tag, .next_offset = offset + 1 };
     if (tag > 0x88) return null;
     const n: usize = tag - 0x80;
     if (offset + 1 + n > buf.len) return null;
+    const first = buf[offset + 1];
+    // Canonical RLP rejects leading zeros and single-byte encodings < 0x80.
+    if (first == 0 or (n == 1 and first < 0x80)) return null;
     var val: u64 = 0;
     for (buf[offset + 1 .. offset + 1 + n]) |byte| {
         val = (val << 8) | byte;

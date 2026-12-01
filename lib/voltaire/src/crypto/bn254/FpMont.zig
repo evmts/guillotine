@@ -288,8 +288,8 @@ pub fn inv(self: *const FpMont) !FpMont {
     return x.mul(&FpMont{ .value = curve_parameters.MONTGOMERY_R3_MOD_P });
 }
 
-pub fn invAssign(self: *FpMont) void {
-    self.* = self.inv();
+pub fn invAssign(self: *FpMont) !void {
+    self.* = try self.inv();
 }
 
 pub fn pow(self: *const FpMont, exponent: u256) FpMont {

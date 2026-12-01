@@ -206,12 +206,13 @@ const ONE_IN_BIPS: u64 = 10_000;
 /// Taylor polynomial of `e^(value / 10000)` in basis points, evaluated by Horner's rule.
 pub fn approxExpBasisPoints(value: u64, accuracy: u64) u64 {
     if (accuracy == 0) return ONE_IN_BIPS;
-    var res: u64 = ONE_IN_BIPS + value / accuracy;
+    var res: u128 = @as(u128, ONE_IN_BIPS) + @as(u128, value / accuracy);
     var i: u64 = accuracy - 1;
     while (i > 0) : (i -= 1) {
-        res = ONE_IN_BIPS +| (res *| value) / (i * ONE_IN_BIPS);
+        const denom: u128 = @as(u128, i) * ONE_IN_BIPS;
+        res = @as(u128, ONE_IN_BIPS) +| (res *| value) / denom;
     }
-    return res;
+    return std.math.cast(u64, res) orelse std.math.maxInt(u64);
 }
 
 /// Record compute gas a transaction used (Nitro `AddToGasPool(-gas)`): it joins the backlog.
@@ -234,7 +235,8 @@ pub fn updatePricingModel(arbos: *ArbOsState, time_passed: u64) void {
     }
     // Nitro saturates the excess to int64 before converting it to basis points.
     const excess: u64 = @min(arbos.gas_backlog - tolerated, std.math.maxInt(i64));
-    const exponent_bips = (excess *| ONE_IN_BIPS) / divisor;
+    const exponent_wide: u128 = (@as(u128, excess) * ONE_IN_BIPS) / divisor;
+    const exponent_bips: u64 = std.math.cast(u64, exponent_wide) orelse std.math.maxInt(u64);
     const factor = approxExpBasisPoints(exponent_bips, 4);
     arbos.l2_base_fee = (arbos.min_l2_base_fee *| factor) / ONE_IN_BIPS;
 }

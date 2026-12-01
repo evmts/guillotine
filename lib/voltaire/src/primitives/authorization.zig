@@ -26,13 +26,18 @@ pub const Authorization = struct {
     r: [32]u8,
     s: [32]u8,
 
+    fn isValidParity(v: u64) bool {
+        return v == 0 or v == 1 or v == 27 or v == 28;
+    }
+
     pub fn authority(self: *const Authorization) !Address {
+        if (!isValidParity(self.v)) return AuthorizationError.InvalidSignature;
         // Recover the authority (signer) from the authorization
         const h = try self.signingHash();
         const r_value = std.mem.readInt(u256, &self.r, .big);
         const s_value = std.mem.readInt(u256, &self.s, .big);
         const signature = crypto.Signature{
-            .v = std.math.cast(u8, self.v) orelse return AuthorizationError.InvalidSignature,
+            .v = @intCast(self.v),
             .r = r_value,
             .s = s_value,
         };
@@ -75,7 +80,8 @@ pub const Authorization = struct {
     /// Checks the signature fields. EIP-7702 accepts `chain_id == 0` (valid on every
     /// chain) and the zero target address (clears the authority's delegation).
     pub fn validate(self: *const Authorization) AuthorizationError!void {
-        const v = std.math.cast(u8, self.v) orelse return AuthorizationError.InvalidSignature;
+        if (!isValidParity(self.v)) return AuthorizationError.InvalidSignature;
+        const v: u8 = @intCast(self.v);
         const r_value = std.mem.readInt(u256, &self.r, .big);
         const s_value = std.mem.readInt(u256, &self.s, .big);
         if (!crypto.isValidSignature(.{ .v = v, .r = r_value, .s = s_value })) {

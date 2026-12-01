@@ -278,6 +278,9 @@ fn handleRetryableRedeem(
     if (frame.is_static or !frame.caller_known) return Result.fail(gas_limit);
     if (gas_limit < sys.GAS_STATE_WRITE) return Result.fail(gas_limit);
     const id = abi.readBytes32(args, 0) orelse return Result.fail(gas_limit);
+    if (ctx.arbos.active_retry_ticket) |active| {
+        if (std.mem.eql(u8, &active, &id)) return Result.fail(gas_limit);
+    }
     const seq = ctx.arbos.redeem_nonce;
     // Nitro donates all gas left after the bookkeeping to the retry and charges it to
     // the redeemer, who receives the refund for what the retry does not use.
@@ -286,6 +289,7 @@ fn handleRetryableRedeem(
         error.OutOfMemory => return err,
         else => return Result.fail(gas_limit),
     };
+    ctx.arbos.current_tx_donated_retry_gas +|= donated;
 
     const log_data = try abi.encodeWords(allocator, &.{ donated, frame.caller.toU256(), 0, 0 });
     defer allocator.free(log_data);
@@ -331,6 +335,9 @@ fn handleRetryableCancel(
     if (frame.is_static or !frame.caller_known) return Result.fail(gas_limit);
     if (gas_limit < sys.GAS_STATE_WRITE) return Result.fail(gas_limit);
     const id = abi.readBytes32(args, 0) orelse return Result.fail(gas_limit);
+    if (ctx.arbos.active_retry_ticket) |active| {
+        if (std.mem.eql(u8, &active, &id)) return Result.fail(gas_limit);
+    }
     const refund = ctx.arbos.cancelRetryable(id, frame.caller) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return Result.fail(gas_limit),

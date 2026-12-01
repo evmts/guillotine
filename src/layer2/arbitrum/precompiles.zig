@@ -59,6 +59,9 @@ pub fn execute(
     if (raw == chain_config.ARBSYS_ADDRESS.toU256()) {
         return sys.executeArbSys(ctx, allocator, input, gas_limit);
     }
+    // Only ArbSys.sendTxToL1 and ArbSys.withdrawEth are payable in Arbitrum Nitro.
+    // Every other ArbOS precompile rejects non-zero msg.value so ETH is never trapped.
+    if (ctx.currentFrame().value > 0) return Result.fail(gas_limit);
     if (raw == chain_config.ARBINFO_ADDRESS.toU256()) {
         return sys.executeArbInfo(ctx, allocator, input, gas_limit);
     }

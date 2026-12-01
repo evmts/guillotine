@@ -117,11 +117,19 @@ pub const Host = struct {
     /// `database` and `arbos` as they were before the failing transaction or retry.
     pub fn execute(self: *Host, tx: Transaction) !Result {
         self.clearLogs();
+        errdefer self.arbos.scheduled_redeems.clearRetainingCapacity();
         var result = try self.atomic(.{ .tx = tx });
         while (self.arbos.scheduled_redeems.items.len > 0) {
-            if (result.retries >= MAX_SCHEDULED_REDEEMS) return error.TooManyScheduledRedeems;
+            if (result.retries >= MAX_SCHEDULED_REDEEMS) {
+                self.arbos.scheduled_redeems.clearRetainingCapacity();
+                return error.TooManyScheduledRedeems;
+            }
             const redeem = self.arbos.scheduled_redeems.orderedRemove(0);
-            const retried = try self.atomic(.{ .redeem = redeem });
+            const retried = self.atomic(.{ .redeem = redeem }) catch |err| switch (err) {
+                // A ticket redeemed or cancelled by an earlier retry is a no-op.
+                error.NoTicketWithID => continue,
+                else => return err,
+            };
             result.retries += 1;
             if (retried.outcome == .success) result.retries_succeeded += 1;
         }
@@ -192,7 +200,7 @@ pub const Host = struct {
     /// A message call or creation that buys gas at the L2 base fee (Nitro drops the tip).
     fn message(self: *Host, tx: Transaction, poster: bool, check_nonce: bool, aliased: bool) !Result {
         const arbos = self.arbos;
-        const price = arbos.l2_base_fee;
+        const price = @max(arbos.l2_base_fee, arbos.min_l2_base_fee);
         if (tx.max_fee_per_gas < price) return error.GasPriceBelowBaseFee;
         var sender = try self.account(tx.sender);
         if (check_nonce) {
@@ -209,6 +217,12 @@ pub const Host = struct {
         const poster_gas = gas_model.l1PosterGas(poster_cost, price);
         arbos.current_tx_l1_gas_fees = price *| poster_gas;
         arbos.tx_caller_aliased = aliased;
+        arbos.current_tx_donated_retry_gas = 0;
+        defer {
+            arbos.current_tx_l1_gas_fees = 0;
+            arbos.tx_caller_aliased = false;
+            arbos.current_tx_donated_retry_gas = 0;
+        }
         const frame = try frames.run(self, .{
             .sender = tx.sender,
             .to = tx.to,
@@ -230,7 +244,9 @@ pub const Host = struct {
         try self.mint(tx.sender, settled.caller_refund);
         try self.mint(arbos.network_fee_account, settled.l2_base_fee_paid + settled.l2_surplus_fee_paid);
         try self.mint(chain_config.L1_PRICER_FUNDS_POOL_ADDRESS, settled.l1_poster_fee);
-        gas_model.addGasUsed(arbos, settled.l2_execution_gas);
+        // Donated retry gas is counted in the retry itself, not double-counted in gas_backlog.
+        const donated = if (frame.outcome == .success) arbos.current_tx_donated_retry_gas else 0;
+        gas_model.addGasUsed(arbos, settled.l2_execution_gas -| donated);
         return .{ .outcome = frame.outcome, .gas_used = settled.total_gas_used, .poster_gas = poster_gas };
     }
 
@@ -301,11 +317,14 @@ pub const Host = struct {
         const escrow = chain_config.retryableEscrowAddress(ticket_id);
         if (!try self.transfer(escrow, from, value)) return error.RetryableEscrowUnderfunded;
 
-        const price = arbos.l2_base_fee;
+        const price = @max(arbos.l2_base_fee, arbos.min_l2_base_fee);
         arbos.current_redeemer = refund_to;
         defer arbos.current_redeemer = Address.fromU256(0);
+        arbos.active_retry_ticket = ticket_id;
+        defer arbos.active_retry_ticket = null;
         arbos.current_tx_l1_gas_fees = 0;
         arbos.tx_caller_aliased = true;
+        defer arbos.tx_caller_aliased = false;
         const call = frames.FrameCall{
             .sender = from,
             .to = ticket.to,
@@ -339,10 +358,12 @@ pub const Host = struct {
         const selector = arb.abi.readSelector(tx.input) orelse return error.MalformedInternalTx;
         if (!std.mem.eql(u8, &selector, &START_BLOCK)) return error.UnsupportedInternalTx;
         const args = tx.input[4..];
+        const l1_base_fee = arb.abi.readWord(args, 0) orelse return error.MalformedInternalTx;
         const l1_block = arb.abi.readU64(args, 1) orelse return error.MalformedInternalTx;
         const l2_block = arb.abi.readU64(args, 2) orelse return error.MalformedInternalTx;
         const time_passed = arb.abi.readU64(args, 3) orelse return error.MalformedInternalTx;
         const arbos = self.arbos;
+        if (l1_base_fee > 0) arbos.l1_base_fee_estimate = l1_base_fee;
         if (l1_block > arbos.l1_block_number) arbos.l1_block_number = l1_block;
         arbos.l2_block_number = l2_block;
         arbos.timestamp +|= time_passed;
