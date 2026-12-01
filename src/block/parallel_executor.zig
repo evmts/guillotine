@@ -68,22 +68,42 @@ pub const ParallelExecutor = struct {
         const started = now(pool.io);
         pool.dispatch(workers, &plan, @TypeOf(plan).entry);
         const speculated = now(pool.io);
-        if (plan.failure) |err| return err;
-        for (rows) |*row| {
-            if (!row.published) return error.MissingExecution;
-            if (row.failure) |err| return err;
+        const CtxType = if (@typeInfo(@TypeOf(ctx)) == .pointer) std.meta.Child(@TypeOf(ctx)) else @TypeOf(ctx);
+        if (plan.failure) |err| {
+            if (comptime @hasDecl(CtxType, "onFailure")) ctx.onFailure(plan.failure_tx);
+            return err;
+        }
+        for (rows, 0..) |*row, idx| {
+            if (!row.published) {
+                if (comptime @hasDecl(CtxType, "onFailure")) ctx.onFailure(@intCast(idx));
+                return error.MissingExecution;
+            }
+            if (row.failure) |err| {
+                if (comptime @hasDecl(CtxType, "onFailure")) ctx.onFailure(@intCast(idx));
+                return err;
+            }
+        }
+        const executions = plan.executions.load(.monotonic);
+        const stats_pre: Stats = .{
+            .executions = executions,
+            .reexecutions = executions - count,
+            .validations = plan.validations.load(.monotonic),
+            .speculate_ns = speculated -| started,
+            .install_ns = 0,
+        };
+        if (comptime @hasDecl(CtxType, "beforeInstall")) {
+            try ctx.beforeInstall(rows, stats_pre);
         }
         try install(allocator, base, rows);
         for (rows, results) |*row, *result| {
             result.* = row.result;
             row.result = .{};
         }
-        const executions = plan.executions.load(.monotonic);
         return .{
-            .executions = executions,
-            .reexecutions = executions - count,
-            .validations = plan.validations.load(.monotonic),
-            .speculate_ns = speculated -| started,
+            .executions = stats_pre.executions,
+            .reexecutions = stats_pre.reexecutions,
+            .validations = stats_pre.validations,
+            .speculate_ns = stats_pre.speculate_ns,
             .install_ns = now(pool.io) -| speculated,
         };
     }
@@ -113,6 +133,7 @@ pub const ParallelExecutor = struct {
     /// A recovered authority is warm even when its nonce or code makes its tuple ineligible.
     pub fn applyAuthorizations(vm: anytype, db: anytype, eips: Eips, chain: u64, tuples: []const Authorization, authorities: []const ?Address) !u64 {
         if (tuples.len != authorities.len) return error.InvalidRecoveryCount;
+        if (tuples.len > 0 and !eips.is_eip_active(7702)) return error.AuthorizationsNotActive;
         var gas: i64 = std.math.maxInt(i64);
         var processor = AuthorizationProcessorFor(@TypeOf(db.*)){
             .db = db,

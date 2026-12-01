@@ -124,6 +124,18 @@ pub const DecodeError = error{
     AccessListNotAllowed,
     BlobFieldsNotAllowed,
     AuthorizationsNotAllowed,
+    MissingMaxFeePerGas,
+    BlobContractCreation,
+    EmptyBlobList,
+    EmptyAuthorizationList,
+    AuthorizationContractCreation,
+    BlockBlobGasLimitExceeded,
+};
+
+pub const TouchedSink = struct {
+    ctx: *anyopaque,
+    touch_address: *const fn (*anyopaque, Address) anyerror!void,
+    touch_storage: *const fn (*anyopaque, Address, u256) anyerror!void,
 };
 
 /// What the last incarnation of one transaction left for its result. Written only
@@ -152,6 +164,10 @@ const Context = struct {
     offsets: []const usize,
     hints: []const ?u32,
     extras: []Extra,
+    threads: u32,
+    touched: ?TouchedSink = null,
+    failed_tx: ?usize = null,
+    built: ?*BlockResultFFI = null,
 
     const Worker = struct {
         vm: *WorkerEvm,
@@ -161,6 +177,50 @@ const Context = struct {
             allocator.destroy(self.vm);
         }
     };
+
+    pub fn onFailure(self: *Context, index: ?u32) void {
+        if (index) |idx| self.failed_tx = idx;
+    }
+
+    /// Validate cumulative block gas and build the C result BEFORE `install()`
+    /// mutates `base`, keeping `execute()` atomic on any validation or allocation error.
+    pub fn beforeInstall(self: *Context, rows: anytype, stats: Executor.Stats) !void {
+        var cumulative_gas: u64 = 0;
+        for (self.txs, rows, 0..) |tx, *row, index| {
+            const limit_sum = std.math.add(u64, cumulative_gas, tx.gas_limit) catch {
+                self.failed_tx = index;
+                return error.GasLimitExceedsBlock;
+            };
+            if (limit_sum > self.info.gas_limit) {
+                self.failed_tx = index;
+                return error.GasLimitExceedsBlock;
+            }
+            cumulative_gas = std.math.add(u64, cumulative_gas, row.result.gas_used) catch {
+                self.failed_tx = index;
+                return error.GasOverflow;
+            };
+        }
+        if (self.touched) |sink| {
+            for (rows) |*row| {
+                for (row.db.overlay.writes.items) |w| switch (w.key) {
+                    .account => |addr| {
+                        if (w.stale) continue;
+                        try sink.touch_address(sink.ctx, .{ .bytes = addr });
+                    },
+                    .storage => |slot| {
+                        if (w.stale) continue;
+                        try sink.touch_storage(sink.ctx, .{ .bytes = slot.addr }, slot.slot);
+                    },
+                    else => {},
+                };
+                if (row.db.coinbase_reward != 0) {
+                    try sink.touch_address(sink.ctx, .{ .bytes = row.db.coinbase });
+                }
+            }
+        }
+        const built = try buildResultFromRows(rows, self.extras, stats, @intCast(@min(self.threads, self.txs.len)));
+        self.built = built;
+    }
 
     pub fn initWorker(self: *Context, _: std.mem.Allocator, db: *SpeculativeDb, _: usize) !Worker {
         const vm = try allocator.create(WorkerEvm);
@@ -325,10 +385,23 @@ fn runTx(vm: *WorkerEvm, db: *SpeculativeDb, tx: Transaction, authorities: []con
 
     vm.resetForTx();
     var sender = (try db.get_account(tx.from.bytes)) orelse Account.zero();
+    // EIP-3607: reject transactions from senders with deployed non-delegated bytecode.
+    if (Account.is_code_hash_present(sender.code_hash) and sender.delegated_address == null) {
+        return error.SenderHasCode;
+    }
     if (tx.nonce) |expected| {
         if (sender.nonce != expected) return error.NonceMismatch;
     }
     const next_nonce = std.math.add(u64, sender.nonce, 1) catch return error.NonceOverflow;
+    if (tx.tx_type == 3) {
+        eips.validate_blob_gas(
+            true,
+            tx.blob_hashes,
+            tx.max_fee_per_blob_gas orelse 0,
+            vm.block_info.blob_base_fee,
+            tx.to,
+        ) catch return error.InvalidBlobTransaction;
+    }
     const upfront = try upfrontCost(vm, tx, price);
     if (!tx.disable_balance_check and sender.balance < upfront.max) return error.InsufficientBalance;
 
@@ -400,9 +473,18 @@ fn decodeAuthorizations(arena: std.mem.Allocator, tx: *const BlockTxFFI) DecodeE
 fn decodeTx(arena: std.mem.Allocator, tx: *const BlockTxFFI) DecodeError!Transaction {
     const p = &tx.params;
     if (p.tx_type > 4) return error.InvalidTransactionType;
+    if (p.tx_type >= 2 and !p.has_max_fee) return error.MissingMaxFeePerGas;
     const input: []const u8 = if (p.input_len == 0) &.{} else (p.input orelse return error.NullInput)[0..p.input_len];
     const is_blob = p.tx_type == 3;
     if (!is_blob and (tx.blob_hashes_len != 0 or tx.max_fee_per_blob_gas != null)) return error.BlobFieldsNotAllowed;
+    if (is_blob) {
+        if (!p.has_to) return error.BlobContractCreation;
+        if (tx.blob_hashes_len == 0) return error.EmptyBlobList;
+    }
+    if (p.tx_type == 4) {
+        if (!p.has_to) return error.AuthorizationContractCreation;
+        if (tx.authorizations_len == 0) return error.EmptyAuthorizationList;
+    }
     const blob_hashes: []const [32]u8 = if (tx.blob_hashes_len == 0)
         &.{}
     else
@@ -484,9 +566,8 @@ fn fillTxResult(out: *BlockTxResultFFI, receipt: *const Receipt, extra: *Extra) 
     }
 }
 
-/// Copy the receipts into a C result. Every pointer is set before an allocation
-/// that can fail, so `free` releases a partial result.
-fn buildResult(receipts: []const Receipt, extras: []Extra, stats: Executor.Stats, threads: u32) !*BlockResultFFI {
+/// Copy the validated rows' receipts into a C result before `install()`.
+fn buildResultFromRows(rows: anytype, extras: []Extra, stats: Executor.Stats, threads: u32) !*BlockResultFFI {
     const out = try allocator.create(BlockResultFFI);
     out.* = .{
         .results = emptyPtr(BlockTxResultFFI),
@@ -498,8 +579,8 @@ fn buildResult(receipts: []const Receipt, extras: []Extra, stats: Executor.Stats
         .validations = stats.validations,
     };
     errdefer free(out);
-    if (receipts.len == 0) return out;
-    const results = try allocator.alloc(BlockTxResultFFI, receipts.len);
+    if (rows.len == 0) return out;
+    const results = try allocator.alloc(BlockTxResultFFI, rows.len);
     for (results) |*result| result.* = .{
         .success = false,
         .gas_used = 0,
@@ -513,10 +594,25 @@ fn buildResult(receipts: []const Receipt, extras: []Extra, stats: Executor.Stats
     };
     out.results = results.ptr;
     out.results_len = results.len;
-    for (results, receipts, extras) |*result, *receipt, *extra| {
-        try fillTxResult(result, receipt, extra);
-        out.gas_used = std.math.add(u64, out.gas_used, receipt.gas_used) catch return error.GasOverflow;
+    for (results, rows, extras) |*result, *row, *extra| {
+        try fillTxResult(result, &row.result, extra);
+        out.gas_used = std.math.add(u64, out.gas_used, row.result.gas_used) catch return error.GasOverflow;
     }
+    return out;
+}
+
+/// Build an empty C result for a 0-tx block.
+fn buildEmptyResult() !*BlockResultFFI {
+    const out = try allocator.create(BlockResultFFI);
+    out.* = .{
+        .results = emptyPtr(BlockTxResultFFI),
+        .results_len = 0,
+        .gas_used = 0,
+        .threads = 0,
+        .executions = 0,
+        .reexecutions = 0,
+        .validations = 0,
+    };
     return out;
 }
 
@@ -555,11 +651,28 @@ pub fn execute(
     threads: u32,
     failed_tx: *?usize,
 ) !*BlockResultFFI {
+    return executeWithSink(base, info, context, raw, threads, null, failed_tx);
+}
+
+pub fn executeWithSink(
+    base: *Database,
+    info: evm.BlockInfo,
+    context: evm.TransactionContext,
+    raw: []const BlockTxFFI,
+    threads: u32,
+    touched: ?TouchedSink,
+    failed_tx: *?usize,
+) !*BlockResultFFI {
     failed_tx.* = null;
     if (threads == 0 or threads > max_threads) return error.InvalidThreadCount;
+    if (raw.len == 0) return buildEmptyResult();
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+
+    const eips = evm.Eips{ .hardfork = hardfork };
+    const max_blob_gas = eips.max_blob_gas();
+    var block_blob_gas: u64 = 0;
 
     const txs = try arena.alloc(Transaction, raw.len);
     const offsets = try arena.alloc(usize, raw.len);
@@ -569,6 +682,20 @@ pub fn execute(
             failed_tx.* = index;
             return err;
         };
+        if (tx.tx_type == 3) {
+            const tx_blob_gas = std.math.mul(u64, @intCast(tx.blob_hashes.len), primitives.Blob.BLOB_GAS_PER_BLOB) catch {
+                failed_tx.* = index;
+                return error.BlockBlobGasLimitExceeded;
+            };
+            block_blob_gas = std.math.add(u64, block_blob_gas, tx_blob_gas) catch {
+                failed_tx.* = index;
+                return error.BlockBlobGasLimitExceeded;
+            };
+            if (block_blob_gas > max_blob_gas) {
+                failed_tx.* = index;
+                return error.BlockBlobGasLimitExceeded;
+            }
+        }
         offset.* = tuples.items.len;
         try tuples.appendSlice(arena, tx.authorizations);
     }
@@ -596,13 +723,19 @@ pub fn execute(
         .offsets = offsets,
         .hints = try dependencyHints(arena, txs),
         .extras = extras,
+        .threads = threads,
+        .touched = touched,
     };
+    errdefer if (ctx.built) |built| free(built);
+
     const io = std.Io.Threaded.global_single_threaded.io();
-    const stats = Executor.run(allocator, io, threads, base, info.coinbase.bytes, receipts, &ctx) catch |err| {
-        failed_tx.* = failedIndex(extras, err);
+    _ = Executor.run(allocator, io, threads, base, info.coinbase.bytes, receipts, &ctx) catch |err| {
+        failed_tx.* = ctx.failed_tx orelse failedIndex(extras, err);
         return err;
     };
-    return buildResult(receipts, extras, stats, @intCast(@min(threads, raw.len)));
+    const built = ctx.built orelse return error.MissingExecution;
+    ctx.built = null;
+    return built;
 }
 
 test "block execution equals serial tx_runner execution with access list and EIP-7702 transactions" {
@@ -758,4 +891,26 @@ test "block execution equals serial tx_runner execution with access list and EIP
     try testing.expectError(error.NonceMismatch, execute(&rejected, info, context, &raw, 4, &failed));
     try testing.expectEqual(@as(?usize, 4), failed);
     try testing.expectEqual(root_before, try rejected.get_state_root());
+    raw[4].params.nonce = 2;
+
+    // Exceeding the block gas limit rejects the block at the offending tx and leaves base untouched.
+    var tight_info = info;
+    tight_info.gas_limit = 310_000;
+    failed = null;
+    try testing.expectError(error.GasLimitExceedsBlock, execute(&rejected, tight_info, context, &raw, 4, &failed));
+    try testing.expectEqual(@as(?usize, 1), failed);
+    try testing.expectEqual(root_before, try rejected.get_state_root());
+
+    // EIP-3607: a sender with deployed non-delegated contract code is rejected.
+    var code_sender_tx = [_]BlockTxFFI{Build.tx(2, counter, 1, bob, 0)};
+    failed = null;
+    try testing.expectError(error.SenderHasCode, execute(&rejected, info, context, &code_sender_tx, 1, &failed));
+    try testing.expectEqual(@as(?usize, 0), failed);
+    try testing.expectEqual(root_before, try rejected.get_state_root());
+
+    // EIP-7702 type-4 transactions must have a recipient and non-empty authorization list.
+    var bad_auth_tx = [_]BlockTxFFI{Build.tx(4, alice, 0, bob, 0)};
+    failed = null;
+    try testing.expectError(error.EmptyAuthorizationList, execute(&rejected, info, context, &bad_auth_tx, 1, &failed));
+    try testing.expectEqual(@as(?usize, 0), failed);
 }

@@ -1834,9 +1834,24 @@ fn executeBlock(instance: anytype, txs: []const BlockTxFFI, threads: u32) ?*Bloc
         setError("guillotine_execute_block_parallel needs an Osaka handle with in-memory state", .{});
         return null;
     } else {
+        const Hooks = struct {
+            fn touchAddr(ctx: *anyopaque, addr: primitives.Address) anyerror!void {
+                const vm: *E = @ptrCast(@alignCast(ctx));
+                try vm.touchAddress(addr);
+            }
+            fn touchSlot(ctx: *anyopaque, addr: primitives.Address, slot: u256) anyerror!void {
+                const vm: *E = @ptrCast(@alignCast(ctx));
+                try vm.touchStorageSlot(addr, slot);
+            }
+        };
+        const sink: block_api.TouchedSink = .{
+            .ctx = @ptrCast(instance),
+            .touch_address = Hooks.touchAddr,
+            .touch_storage = Hooks.touchSlot,
+        };
         var failed: ?usize = null;
         const database: *Database = instance.database;
-        return block_api.execute(database, instance.block_info, instance.context, txs, threads, &failed) catch |err| {
+        return block_api.executeWithSink(database, instance.block_info, instance.context, txs, threads, sink, &failed) catch |err| {
             if (failed) |index| {
                 setError("Block rejected at transaction {d}: {s}", .{ index, @errorName(err) });
             } else {

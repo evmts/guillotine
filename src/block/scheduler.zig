@@ -142,13 +142,21 @@ pub fn Scheduler(comptime Context: type) type {
         validations: Atomic(u64) = .init(0),
         failure_lock: std.atomic.Mutex = .unlocked,
         failure: ?anyerror = null,
+        failure_tx: ?u32 = null,
+
+        fn recordFailure(self: *Self, err: anyerror, tx_idx: ?u32) void {
+            acquire(&self.failure_lock);
+            if (self.failure == null) {
+                self.failure = err;
+                self.failure_tx = tx_idx;
+            }
+            self.failure_lock.unlock();
+        }
 
         pub fn entry(context: *anyopaque, worker_index: usize) void {
             const self: *Self = @ptrCast(@alignCast(context));
             self.work(worker_index) catch |err| {
-                acquire(&self.failure_lock);
-                if (self.failure == null) self.failure = err;
-                self.failure_lock.unlock();
+                self.recordFailure(err, null);
                 self.finish();
             };
         }
@@ -361,7 +369,10 @@ pub fn Scheduler(comptime Context: type) type {
                 if (failure) |err| {
                     result.deinit(self.allocator);
                     switch (err) {
-                        error.OutOfMemory, error.AllocationError => return err,
+                        error.OutOfMemory, error.AllocationError => {
+                            self.recordFailure(err, task.index);
+                            return err;
+                        },
                         error.Dependency => {
                             const blocking = db.dependency orelse return error.InvalidDependency;
                             if (try self.wait(task.index, blocking)) return null;

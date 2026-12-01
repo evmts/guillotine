@@ -185,13 +185,19 @@ pub const SpeculativeDb = struct {
                 var i: u32 = if (seen.origin) |v| v.tx_idx else 0;
                 while (i < self.tx_idx) : (i += 1) {
                     if ((try self.observe(.{ .reward = i })).value) |v|
-                        rewards = std.math.add(u256, rewards, v.reward) catch return error.DatabaseCorrupted;
+                        rewards = std.math.add(u256, rewards, v.reward) catch {
+                            self.note(error.DatabaseCorrupted);
+                            return error.DatabaseCorrupted;
+                        };
                 }
             }
         }
         if (beneficiary and rewards != 0) {
             var cb = account orelse Account.zero();
-            cb.balance = std.math.add(u256, cb.balance, rewards) catch return error.DatabaseCorrupted;
+            cb.balance = std.math.add(u256, cb.balance, rewards) catch {
+                self.note(error.DatabaseCorrupted);
+                return error.DatabaseCorrupted;
+            };
             return cb;
         }
         return account;
@@ -211,7 +217,10 @@ pub const SpeculativeDb = struct {
     }
 
     pub fn deferReward(self: *Self, amount: u256) Error!void {
-        self.coinbase_reward = std.math.add(u256, self.coinbase_reward, amount) catch return error.DatabaseCorrupted;
+        self.coinbase_reward = std.math.add(u256, self.coinbase_reward, amount) catch {
+            self.note(error.DatabaseCorrupted);
+            return error.DatabaseCorrupted;
+        };
     }
 
     pub fn account_exists(self: *Self, addr: Addr) bool {

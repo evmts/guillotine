@@ -288,7 +288,7 @@ pub const MVMemory = struct {
 
     fn published(self: *const MVMemory, hash: u64) bool {
         const bit = (hash >> 20) % filter_bits;
-        return self.filter[bit / 64].load(.acquire) & (@as(u64, 1) << @intCast(bit % 64)) != 0;
+        return self.filter[bit / 64].load(.seq_cst) & (@as(u64, 1) << @intCast(bit % 64)) != 0;
     }
 
     pub fn read(self: *MVMemory, key: Key, reader: u32) Read {
@@ -378,8 +378,10 @@ pub const MVMemory = struct {
         if (replace) history.items[pos] = entry else history.insertAssumeCapacity(pos, entry);
         // Readers that miss this bit read the state before this publication. The
         // scheduler validates them again once the writer has finished.
+        // seq_cst pairs with note() and readersOf() to prevent store-buffering
+        // between filter and readers on weak memory models.
         const bit = (hash >> 20) % filter_bits;
-        _ = self.filter[bit / 64].fetchOr(@as(u64, 1) << @intCast(bit % 64), .release);
+        _ = self.filter[bit / 64].fetchOr(@as(u64, 1) << @intCast(bit % 64), .seq_cst);
     }
 
     pub fn estimate(self: *MVMemory, key: Key, version: Version) void {
