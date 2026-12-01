@@ -19,8 +19,10 @@ Reproducible, in-process cross-EVM benchmark harness comparing **Guillotine** ag
 From the repository root:
 
 ```sh
+# Install the pinned interpreter toolchains alongside your existing default
+rustup toolchain install 1.100.1 nightly-2026-11-28 --profile minimal --no-self-update
+
 # 1. Fetch canonical workloads & build all engine binaries
-chmod +x bench/compare/build-all.sh
 ./bench/compare/build-all.sh
 
 # 2. Run the full suite (warm + cold + jit) sequentially on an idle machine
@@ -28,13 +30,65 @@ node bench/compare/run.mjs
 
 # 3. Filter to a subset or single mode
 node bench/compare/run.mjs --filter snailtracer --modes warm,jit
-node bench/compare/run.mjs --modes warm --engines guillotine,evm2,revm,evmone-advanced
+node bench/compare/run.mjs --modes warm --engines guillotine,evm2,evm2-nightly,revm,evmone-advanced
+
+# Build and measure only the two evm2 interpreters, using the checked-in workloads
+node bench/build-evm2.mjs compare
+node bench/compare/run.mjs --engines evm2,evm2-nightly --modes warm,cold --output-dir bench/compare/results
 ```
 
 Outputs are written to:
 - `bench/compare/results/latest.json` — full machine-readable dataset (including raw per-sample timings and environment provenance; gitignored)
-- `bench/compare/RESULTS.md` — Markdown comparison tables and differential verification audit
-- `bench/compare/report.html` — self-contained interactive HTML report
+- `bench/compare/results/RESULTS.md` — Markdown comparison tables and differential verification audit
+- `bench/compare/results/report.html` — self-contained interactive HTML report
+
+The checked-in [Markdown](RESULTS.md) and [HTML](report.html) reports record the historical Apple M3 Max run. The [Linux evm2 interpreter results](../../docs/public/benchmarks/evm2-linux.md) give paired timings and build provenance.
+
+## evm2 interpreter builds
+
+Both runners use evm2 `e80df9c46a8240b056a076ab930b1c5ecf7f1e47`, locked dependencies and the same native release flags. The build checks Cargo's active evm2 cfg before writing a receipt for each executable.
+
+| Compiler and interpreter | Dispatch cfg | Executable |
+| --- | --- | --- |
+| evm2 stable (Rust 1.100.1, native 64-bit auto selection) | `dispatch_packed` | `bench/compare/bin/compare-evm2-stable` |
+| evm2 nightly (nightly-2026-11-28, explicit tail-call selection) | `tco` | `bench/compare/bin/compare-evm2-nightly` |
+
+The report checks exit status, gas and complete return bytes across both variants for each workload and mode. The stable results keep the `evm2` key and remain the `*_vs_evm2` baseline. LLVM JIT uses its own `compare-evm2-jit` executable and the `evm2-jit` key.
+
+| Command | Missing nightly toolchain or binary | Stable/nightly mismatch |
+| --- | --- | --- |
+| `node bench/compare/run.mjs` (no `--engines`) | `evm2-nightly` is reported unavailable; exit status unaffected | Marked on the `evm2-nightly` row; exit status unaffected |
+| `--engines` naming both `evm2` and `evm2-nightly` | Exit 1, with the reason in the report | Exit 1, with the reason in the report |
+
+`build-evm2.mjs` also requires Cargo's resolved profile for evm2 and the runner to be `opt-level` 3 with debug assertions and overflow checks off, and records it as `cargo_profile` in each receipt. Cargo's JSON does not report `lto`, `codegen-units` or `panic`; those come from the `--config` flags the script passes.
+
+## Publishing a measured Linux run
+
+The published report is generated from four gzip receipt files committed in [`docs/public/benchmarks/evm2-evidence/`](../../docs/public/benchmarks/evm2-evidence/) and served at `/benchmarks/evm2-evidence/<name>`:
+
+| File | Contents |
+| --- | --- |
+| `env.json.gz` | Run start, host, CPU, manifest and bundle digests, measured binary digests |
+| `compare.jsonl.gz` | One row per micro invocation, with the runner's echoed identity and JIT flag as `runner` |
+| `blocks.jsonl.gz` | One row per replay invocation, with the original block summary as `raw` |
+| `provenance.json.gz` | Finish time, host, settings, run counts, workload digests and build receipts |
+
+The receipts must not contain host-specific paths. The importer refuses home, temp, `/proc` and cgroup paths. Record any normalization of the original receipts, and the original SHA-256 values, in `provenance.json` before packing.
+
+```sh
+# 1. Gzip the owner's plain receipt directory into the evidence directory (refuses to overwrite)
+node bench/evm2-publish.mjs --pack <receipt-dir>
+
+# 2. Import the evidence and regenerate the JSON, Markdown, HTML and guide
+node bench/evm2-publish.mjs --write
+
+# 3. Verify the digests and freshness, as CI and docs prebuild do
+node bench/evm2-publish.mjs --check
+```
+
+`--write` writes `docs/public/benchmarks/evm2-linux.{json,md,html}` and `docs/src/pages/guides/evm2-stable-nightly.mdx`. The importer verifies complete stable/nightly pairs before aggregating. It excludes CPU-affinity failures by round for both variants and calculates each variant's median from its own accepted runs. Each evidence entry records the SHA-256 of the served gzip file and of its decompressed contents.
+
+`--check` fails when an evidence file is missing, is a link, sits outside `benchmarks/evm2-evidence/`, is not gzip or does not match its recorded digests, and when any generated file differs from a fresh import. To check a download, compare `sha256sum <file>` with the first digest and `gzip -dc <file> | sha256sum` with the second.
 
 ## Notes on Platform & Engine Specifics
 

@@ -20,17 +20,18 @@ node "$ROOT/fetch-workloads.mjs"
 echo "==> [2/7] Building Guillotine (Zig ReleaseFast)"
 (cd "$REPO_ROOT" && "$ZIG_BIN" build bench-compare-build)
 
-echo "==> [3/7] Building alloy-rs/evm2 (+ LLVM 23 JIT if available)"
+echo "==> [3/7] Building evm2 stable and nightly interpreters"
+evm2_status=0
+node "$ROOT/../build-evm2.mjs" compare || evm2_status=$?
+
+# LLVM JIT has its own binary and keeps stable as its compiler.
 LLVM23_PREFIX="${LLVM_SYS_231_PREFIX:-/opt/homebrew/opt/llvm}"
 if [ -d "$LLVM23_PREFIX" ]; then
-  LLVM_SYS_231_PREFIX="$LLVM23_PREFIX" RUSTFLAGS="-C target-cpu=native" \
-    cargo build --release --features jit --manifest-path "$ROOT/runners/rust-evm2/Cargo.toml"
-else
-  RUSTFLAGS="-C target-cpu=native" \
-    cargo build --release --manifest-path "$ROOT/runners/rust-evm2/Cargo.toml"
+  LLVM_SYS_231_PREFIX="$LLVM23_PREFIX" EVM2_DISPATCH_BACKEND=auto RUSTFLAGS="-C target-cpu=native" \
+    cargo +1.100.1 build --release --locked --features jit \
+      --target-dir "$ROOT/runners/rust-evm2/target/jit" --manifest-path "$ROOT/runners/rust-evm2/Cargo.toml"
+  cp "$ROOT/runners/rust-evm2/target/jit/release/compare-evm2" "$BIN_DIR/compare-evm2-jit"
 fi
-cp "$ROOT/runners/rust-evm2/target/release/compare-evm2" "$BIN_DIR/compare-evm2"
-rm -rf "$ROOT/runners/rust-evm2/target"
 
 echo "==> [4/7] Building bluealloy/revm"
 RUSTFLAGS="-C target-cpu=native" \
@@ -73,3 +74,4 @@ if [ -d "$LLVM22_PREFIX" ]; then
 fi
 
 echo "==> All benchmark binaries built in $BIN_DIR and zig-out/bin/guillotine-compare"
+exit "$evm2_status"

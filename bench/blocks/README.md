@@ -4,7 +4,7 @@ Replays 100 contiguous Ethereum mainnet blocks (pinned to `26,498,000`–`26,498
 
 ## Results (Apple M3 Max, 100% receipt parity `29,560 / 29,560`)
 
-### Single-Threaded Leaderboard (`node bench/blocks/run-all.mjs --iterations 5 --warmup 1`)
+### Apple M3 Max single-threaded leaderboard (`node bench/blocks/run-all.mjs --iterations 5 --warmup 1`)
 
 | Engine | Exact receipts | Cold (ms) | Warm median (ms) | Warm ms/block | Warm MGas/s | Warm tx/s | vs `revm` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -22,6 +22,8 @@ Replays 100 contiguous Ethereum mainnet blocks (pinned to `26,498,000`–`26,498
 | **Guillotine (`--threads 4`)** | `29,560 / 29,560` | Bit-exact vs 1T | `966.64` | **`728.50`** | `7.29` | **`4,081.06`** | `40,577` |
 | **Guillotine (`--threads 8`)** | `29,560 / 29,560` | Bit-exact vs 1T | `931.46` | **`664.82`** | `6.65` | **`4,471.94`** | `44,463` |
 
+See the [Linux evm2 results](../../docs/public/benchmarks/evm2-linux.md#100-block-mainnet-replay) for the paired cold and warm replay timings.
+
 ## Reproduce
 
 1. Fetch and cache the pinned 100-block pre-state bundle once from any Ethereum archive RPC that supports `debug_traceBlockByNumber` (`prestateTracer`) and `eth_getBlockReceipts`:
@@ -30,12 +32,13 @@ Replays 100 contiguous Ethereum mainnet blocks (pinned to `26,498,000`–`26,498
 $ ETHEREUM_RPC_URL=https://... node bench/blocks/fetch.mjs --start 26498000 --count 100
 ```
 
-2. Build all 6 runners and run the unified single-threaded leaderboard:
+2. Install the pinned Rust toolchains alongside your default, build the runners and run the single-threaded leaderboard:
 
 ```console
+$ rustup toolchain install 1.100.1 nightly-2026-11-28 --profile minimal --no-self-update
 $ zig build bench-blocks-build
 $ RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --manifest-path bench/blocks/runners/revm/Cargo.toml
-$ RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --manifest-path bench/blocks/runners/evm2/Cargo.toml
+$ node bench/build-evm2.mjs blocks
 $ RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --manifest-path bench/blocks/runners/ethrex/Cargo.toml
 $ go -C bench/blocks/runners/geth build -mod=readonly -o target/blocks-geth ./cmd/geth
 $ go -C bench/blocks/runners/geth build -mod=readonly -o target/blocks-gevm ./cmd/gevm
@@ -48,3 +51,5 @@ $ node bench/blocks/run-all.mjs --iterations 5 --warmup 1
 $ ./zig-out/bin/guillotine-bench-blocks --threads 4 --iterations 5 --warmup 1
 $ ./zig-out/bin/guillotine-bench-blocks --threads 8 --iterations 5 --warmup 1
 ```
+
+A default `node bench/blocks/run-all.mjs` reports a missing evm2 variant as unavailable, like any other engine. `node bench/blocks/run-all.mjs --engines evm2,evm2-nightly` runs the evm2 pair only and exits 1 unless both variants pass. It verifies the bundle SHA-256 and both runners verify each receipt's transaction status and gas. Each variant uses a separately built executable in `bench/blocks/bin/` with its own compiler and dispatch receipt. The command writes the leaderboard and adjacent evm2 time columns to Markdown, HTML and JSON under `bench/blocks/results/`. Use `--output-dir` to save a separate run.

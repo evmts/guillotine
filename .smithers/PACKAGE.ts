@@ -53,6 +53,37 @@ const benchSources = S.Filegroup({
   ]
 })
 
+// The evm2 harness checks do not need the Zig or Rust toolchains.
+const evm2BenchmarkSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.glob("bench/*.mjs"),
+    S.glob("bench/compare/*.mjs"),
+    S.file("//bench/compare/build-all.sh"),
+    S.file("//bench/compare/versions.json"),
+    S.glob("bench/compare/workloads/*.json"),
+    S.glob("bench/blocks/*.mjs"),
+    S.file("//bench/blocks/manifest.json"),
+    S.glob("bench/compare/runners/rust-evm2/**", { exclude: generated }),
+    S.glob("bench/blocks/runners/evm2/**", { exclude: generated })
+  ]
+})
+
+// Published evm2 report: gzip receipts plus every file evm2-publish.mjs generates from them.
+const evm2ReportSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//docs/public/benchmarks/evm2-evidence/env.json.gz"),
+    S.file("//docs/public/benchmarks/evm2-evidence/compare.jsonl.gz"),
+    S.file("//docs/public/benchmarks/evm2-evidence/blocks.jsonl.gz"),
+    S.file("//docs/public/benchmarks/evm2-evidence/provenance.json.gz"),
+    S.file("//docs/public/benchmarks/evm2-linux.json"),
+    S.file("//docs/public/benchmarks/evm2-linux.md"),
+    S.file("//docs/public/benchmarks/evm2-linux.html"),
+    S.file("//docs/src/pages/guides/evm2-stable-nightly.mdx")
+  ]
+})
+
 // C and TypeScript SDK closures.
 const cSdkSources = S.Filegroup({
   cwd: "//",
@@ -181,6 +212,8 @@ export const Package = S.Package({
     "zig-core-sources": zigCoreSources,
     "zig-test-sources": zigTestSources,
     "bench-sources": benchSources,
+    "evm2-benchmark-sources": evm2BenchmarkSources,
+    "evm2-report-sources": evm2ReportSources,
     "c-sdk-sources": cSdkSources,
     "ts-sdk-sources": tsSdkSources,
     "verify-sources": verifySources,
@@ -261,6 +294,21 @@ export const Package = S.Package({
     "test-fusions": step("test-fusions"),
     "test-layer2": step("test-layer2"),
     "test-bench": step("test-bench", benchSources),
+    "test-evm2-bench": S.Shell.Test({
+      bin: S.Host.bin("node"),
+      args: ["--test", "bench/evm2.test.mjs"],
+      data: [evm2BenchmarkSources],
+      sandbox: "none",
+      timeout: "1m"
+    }),
+    // Re-hashes the served gzip evidence and fails if any generated report is stale.
+    "evm2-report-fresh": S.Shell.Test({
+      bin: S.Host.bin("node"),
+      args: ["bench/evm2-publish.mjs", "--check"],
+      data: [evm2BenchmarkSources, evm2ReportSources],
+      sandbox: "none",
+      timeout: "1m"
+    }),
     "test-integration": step("test-integration"),
     "test-fuzz": step("test-fuzz"),
     "test-jit": step("test-jit", zigCoreSources, true),
@@ -353,7 +401,7 @@ export const Package = S.Package({
       tools: [S.Host.bin("node")],
       sandbox: "none",
       timeout: "15m",
-      data: [docsSources],
+      data: [docsSources, evm2BenchmarkSources],
       exclusive: true
     }),
 

@@ -1,0 +1,4501 @@
+{
+  "schema_version": 1,
+  "started_at": "2026-11-30T01:28:11Z",
+  "finished_at": "2026-11-30T01:43:26.923630+00:00",
+  "host": {
+    "hostname": "NYC-01",
+    "cpu": "AMD EPYC 7443P 24-Core Processor",
+    "arch": "x64",
+    "platform": "linux",
+    "affinity_cpu": 5
+  },
+  "settings": {
+    "micro": "Three interleaved repetitions on CPU 5 per workload and warm/cold mode. Warm: 20 warmups, 15–150 samples, 1200 ms target. Cold: five warmups, 7–40 samples, 600 ms target. Every invocation verified status, gas and output.",
+    "blocks": "Ten interleaved 100-block repetitions on CPU 5, one warmup and five measured replays each. A process per variant and round produced the fresh first replay and within-process warm median. Paired aggregates exclude any round without matching observed affinity. The fixture checks transaction status and gas against execution receipts."
+  },
+  "builds": {
+    "compare": {
+      "evm2": {
+        "suite": "compare",
+        "variant": "stable",
+        "toolchain": "1.100.1",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5",
+        "evm2_rev": "e80df9c46a8240b056a076ab930b1c5ecf7f1e47",
+        "dispatch_selection": "auto",
+        "cargo_cfgs": [
+          "dispatch_packed"
+        ],
+        "rustflags": "-C target-cpu=native",
+        "profile": "opt-level=3, lto=thin, codegen-units=1, panic=abort",
+        "native_target_cfgs": [
+          "debug_assertions",
+          "panic=\"unwind\"",
+          "target_abi=\"\"",
+          "target_arch=\"x86_64\"",
+          "target_endian=\"little\"",
+          "target_env=\"gnu\"",
+          "target_family=\"unix\"",
+          "target_feature=\"adx\"",
+          "target_feature=\"aes\"",
+          "target_feature=\"avx\"",
+          "target_feature=\"avx2\"",
+          "target_feature=\"bmi1\"",
+          "target_feature=\"bmi2\"",
+          "target_feature=\"cmpxchg16b\"",
+          "target_feature=\"f16c\"",
+          "target_feature=\"fma\"",
+          "target_feature=\"fxsr\"",
+          "target_feature=\"lzcnt\"",
+          "target_feature=\"movbe\"",
+          "target_feature=\"pclmulqdq\"",
+          "target_feature=\"popcnt\"",
+          "target_feature=\"rdrand\"",
+          "target_feature=\"rdseed\"",
+          "target_feature=\"sha\"",
+          "target_feature=\"sse\"",
+          "target_feature=\"sse2\"",
+          "target_feature=\"sse3\"",
+          "target_feature=\"sse4.1\"",
+          "target_feature=\"sse4.2\"",
+          "target_feature=\"sse4a\"",
+          "target_feature=\"ssse3\"",
+          "target_feature=\"vaes\"",
+          "target_feature=\"vpclmulqdq\"",
+          "target_feature=\"xsave\"",
+          "target_feature=\"xsavec\"",
+          "target_feature=\"xsaveopt\"",
+          "target_feature=\"xsaves\"",
+          "target_has_atomic=\"16\"",
+          "target_has_atomic=\"32\"",
+          "target_has_atomic=\"64\"",
+          "target_has_atomic=\"8\"",
+          "target_has_atomic=\"ptr\"",
+          "target_has_atomic_primitive_alignment=\"16\"",
+          "target_has_atomic_primitive_alignment=\"32\"",
+          "target_has_atomic_primitive_alignment=\"64\"",
+          "target_has_atomic_primitive_alignment=\"8\"",
+          "target_has_atomic_primitive_alignment=\"ptr\"",
+          "target_os=\"linux\"",
+          "target_pointer_width=\"64\"",
+          "target_vendor=\"unknown\"",
+          "unix"
+        ],
+        "host": {
+          "hostname": "NYC-01",
+          "cpu": "AMD EPYC 7443P 24-Core Processor",
+          "arch": "x64",
+          "platform": "linux",
+          "affinity_cpu": 5
+        },
+        "built_at": "2026-11-29T15:09:37.655879+00:00",
+        "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+        "cargo_lock_sha256": "271db878fa21f0542c46f3edb479783e777d9ec67b257d456d2ad451c7f421bc",
+        "dispatch_evidence": "ELF symbol 00000000002699e0 t evm2::interpreter::dispatch::table::packed::dispatch::<evm2::evm::config::BaseEvmTypes, evm2::evm::config::BaseEvmConfig<0>, evm2::interpreter::dispatch::NoInspector, 0>"
+      },
+      "evm2-nightly": {
+        "suite": "compare",
+        "variant": "nightly",
+        "toolchain": "nightly-2026-11-28",
+        "rustc": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)\nbinary: rustc\ncommit-hash: c82ce15637153c025d29abbaff6035a177361788\ncommit-date: 2026-11-27\nhost: x86_64-unknown-linux-gnu\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+        "evm2_rev": "e80df9c46a8240b056a076ab930b1c5ecf7f1e47",
+        "dispatch_selection": "tco",
+        "cargo_cfgs": [
+          "tco"
+        ],
+        "rustflags": "-C target-cpu=native",
+        "profile": "opt-level=3, lto=thin, codegen-units=1, panic=abort",
+        "native_target_cfgs": [
+          "debug_assertions",
+          "fmt_debug=\"full\"",
+          "overflow_checks",
+          "panic=\"unwind\"",
+          "relocation_model=\"pic\"",
+          "target_abi=\"\"",
+          "target_arch=\"x86_64\"",
+          "target_endian=\"little\"",
+          "target_env=\"gnu\"",
+          "target_family=\"unix\"",
+          "target_feature=\"adx\"",
+          "target_feature=\"aes\"",
+          "target_feature=\"avx\"",
+          "target_feature=\"avx2\"",
+          "target_feature=\"bmi1\"",
+          "target_feature=\"bmi2\"",
+          "target_feature=\"clflushopt\"",
+          "target_feature=\"cmpxchg16b\"",
+          "target_feature=\"f16c\"",
+          "target_feature=\"fma\"",
+          "target_feature=\"fxsr\"",
+          "target_feature=\"lahfsahf\"",
+          "target_feature=\"lzcnt\"",
+          "target_feature=\"movbe\"",
+          "target_feature=\"pclmulqdq\"",
+          "target_feature=\"popcnt\"",
+          "target_feature=\"prfchw\"",
+          "target_feature=\"rdrand\"",
+          "target_feature=\"rdseed\"",
+          "target_feature=\"sha\"",
+          "target_feature=\"sse\"",
+          "target_feature=\"sse2\"",
+          "target_feature=\"sse3\"",
+          "target_feature=\"sse4.1\"",
+          "target_feature=\"sse4.2\"",
+          "target_feature=\"sse4a\"",
+          "target_feature=\"ssse3\"",
+          "target_feature=\"vaes\"",
+          "target_feature=\"vpclmulqdq\"",
+          "target_feature=\"x87\"",
+          "target_feature=\"xsave\"",
+          "target_feature=\"xsavec\"",
+          "target_feature=\"xsaveopt\"",
+          "target_feature=\"xsaves\"",
+          "target_has_atomic",
+          "target_has_atomic=\"16\"",
+          "target_has_atomic=\"32\"",
+          "target_has_atomic=\"64\"",
+          "target_has_atomic=\"8\"",
+          "target_has_atomic=\"ptr\"",
+          "target_has_atomic_load_store",
+          "target_has_atomic_load_store=\"16\"",
+          "target_has_atomic_load_store=\"32\"",
+          "target_has_atomic_load_store=\"64\"",
+          "target_has_atomic_load_store=\"8\"",
+          "target_has_atomic_load_store=\"ptr\"",
+          "target_has_atomic_primitive_alignment=\"16\"",
+          "target_has_atomic_primitive_alignment=\"32\"",
+          "target_has_atomic_primitive_alignment=\"64\"",
+          "target_has_atomic_primitive_alignment=\"8\"",
+          "target_has_atomic_primitive_alignment=\"ptr\"",
+          "target_has_reliable_f128",
+          "target_has_reliable_f128_math",
+          "target_has_reliable_f16",
+          "target_has_reliable_f16_math",
+          "target_has_threads",
+          "target_object_format=\"elf\"",
+          "target_os=\"linux\"",
+          "target_pointer_width=\"64\"",
+          "target_thread_local",
+          "target_vendor=\"unknown\"",
+          "ub_checks",
+          "unix"
+        ],
+        "host": {
+          "hostname": "NYC-01",
+          "cpu": "AMD EPYC 7443P 24-Core Processor",
+          "arch": "x64",
+          "platform": "linux",
+          "affinity_cpu": 5
+        },
+        "built_at": "2026-11-30T01:24:58.941064+00:00",
+        "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+        "cargo_lock_sha256": "271db878fa21f0542c46f3edb479783e777d9ec67b257d456d2ad451c7f421bc",
+        "dispatch_evidence": "verbose Cargo rustc invocation for --crate-name evm2 with --cfg tco; sha256 2702e759431741f705ffcf3f1f29033b89d61b45aa0ef4cd8814ca1f7e07eee7"
+      }
+    },
+    "blocks": {
+      "evm2": {
+        "suite": "blocks",
+        "variant": "stable",
+        "toolchain": "1.100.1",
+        "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5",
+        "evm2_rev": "e80df9c46a8240b056a076ab930b1c5ecf7f1e47",
+        "dispatch_selection": "auto",
+        "cargo_cfgs": [
+          "dispatch_packed"
+        ],
+        "rustflags": "-C target-cpu=native",
+        "profile": "opt-level=3, lto=thin, codegen-units=1, panic=abort",
+        "native_target_cfgs": [
+          "debug_assertions",
+          "panic=\"unwind\"",
+          "target_abi=\"\"",
+          "target_arch=\"x86_64\"",
+          "target_endian=\"little\"",
+          "target_env=\"gnu\"",
+          "target_family=\"unix\"",
+          "target_feature=\"adx\"",
+          "target_feature=\"aes\"",
+          "target_feature=\"avx\"",
+          "target_feature=\"avx2\"",
+          "target_feature=\"bmi1\"",
+          "target_feature=\"bmi2\"",
+          "target_feature=\"cmpxchg16b\"",
+          "target_feature=\"f16c\"",
+          "target_feature=\"fma\"",
+          "target_feature=\"fxsr\"",
+          "target_feature=\"lzcnt\"",
+          "target_feature=\"movbe\"",
+          "target_feature=\"pclmulqdq\"",
+          "target_feature=\"popcnt\"",
+          "target_feature=\"rdrand\"",
+          "target_feature=\"rdseed\"",
+          "target_feature=\"sha\"",
+          "target_feature=\"sse\"",
+          "target_feature=\"sse2\"",
+          "target_feature=\"sse3\"",
+          "target_feature=\"sse4.1\"",
+          "target_feature=\"sse4.2\"",
+          "target_feature=\"sse4a\"",
+          "target_feature=\"ssse3\"",
+          "target_feature=\"vaes\"",
+          "target_feature=\"vpclmulqdq\"",
+          "target_feature=\"xsave\"",
+          "target_feature=\"xsavec\"",
+          "target_feature=\"xsaveopt\"",
+          "target_feature=\"xsaves\"",
+          "target_has_atomic=\"16\"",
+          "target_has_atomic=\"32\"",
+          "target_has_atomic=\"64\"",
+          "target_has_atomic=\"8\"",
+          "target_has_atomic=\"ptr\"",
+          "target_has_atomic_primitive_alignment=\"16\"",
+          "target_has_atomic_primitive_alignment=\"32\"",
+          "target_has_atomic_primitive_alignment=\"64\"",
+          "target_has_atomic_primitive_alignment=\"8\"",
+          "target_has_atomic_primitive_alignment=\"ptr\"",
+          "target_os=\"linux\"",
+          "target_pointer_width=\"64\"",
+          "target_vendor=\"unknown\"",
+          "unix"
+        ],
+        "host": {
+          "hostname": "NYC-01",
+          "cpu": "AMD EPYC 7443P 24-Core Processor",
+          "arch": "x64",
+          "platform": "linux",
+          "affinity_cpu": 5
+        },
+        "built_at": "2026-11-29T15:09:37.015855+00:00",
+        "binary_sha256": "1a4c747bf63b9e5ad6bdce538ff7115c0f29a4eef246d56285218f7c67effe6c",
+        "cargo_lock_sha256": "6e4c6b4691ab2924b431e4a338eab6d786100fe1abaabbca99f6bdcd968ba6c7",
+        "dispatch_evidence": "ELF symbol 0000000000260c90 t evm2::interpreter::dispatch::table::packed::dispatch::<evm2::evm::config::BaseEvmTypes, evm2::evm::config::BaseEvmConfig<0>, evm2::interpreter::dispatch::NoInspector, 0>"
+      },
+      "evm2-nightly": {
+        "suite": "blocks",
+        "variant": "nightly",
+        "toolchain": "nightly-2026-11-28",
+        "rustc": "rustc 1.102.0-nightly (c82ce1563 2026-11-27)\nbinary: rustc\ncommit-hash: c82ce15637153c025d29abbaff6035a177361788\ncommit-date: 2026-11-27\nhost: x86_64-unknown-linux-gnu\nrelease: 1.102.0-nightly\nLLVM version: 23.1.6",
+        "evm2_rev": "e80df9c46a8240b056a076ab930b1c5ecf7f1e47",
+        "dispatch_selection": "tco",
+        "cargo_cfgs": [
+          "tco"
+        ],
+        "rustflags": "-C target-cpu=native",
+        "profile": "opt-level=3, lto=thin, codegen-units=1, panic=abort",
+        "native_target_cfgs": [
+          "debug_assertions",
+          "fmt_debug=\"full\"",
+          "overflow_checks",
+          "panic=\"unwind\"",
+          "relocation_model=\"pic\"",
+          "target_abi=\"\"",
+          "target_arch=\"x86_64\"",
+          "target_endian=\"little\"",
+          "target_env=\"gnu\"",
+          "target_family=\"unix\"",
+          "target_feature=\"adx\"",
+          "target_feature=\"aes\"",
+          "target_feature=\"avx\"",
+          "target_feature=\"avx2\"",
+          "target_feature=\"bmi1\"",
+          "target_feature=\"bmi2\"",
+          "target_feature=\"clflushopt\"",
+          "target_feature=\"cmpxchg16b\"",
+          "target_feature=\"f16c\"",
+          "target_feature=\"fma\"",
+          "target_feature=\"fxsr\"",
+          "target_feature=\"lahfsahf\"",
+          "target_feature=\"lzcnt\"",
+          "target_feature=\"movbe\"",
+          "target_feature=\"pclmulqdq\"",
+          "target_feature=\"popcnt\"",
+          "target_feature=\"prfchw\"",
+          "target_feature=\"rdrand\"",
+          "target_feature=\"rdseed\"",
+          "target_feature=\"sha\"",
+          "target_feature=\"sse\"",
+          "target_feature=\"sse2\"",
+          "target_feature=\"sse3\"",
+          "target_feature=\"sse4.1\"",
+          "target_feature=\"sse4.2\"",
+          "target_feature=\"sse4a\"",
+          "target_feature=\"ssse3\"",
+          "target_feature=\"vaes\"",
+          "target_feature=\"vpclmulqdq\"",
+          "target_feature=\"x87\"",
+          "target_feature=\"xsave\"",
+          "target_feature=\"xsavec\"",
+          "target_feature=\"xsaveopt\"",
+          "target_feature=\"xsaves\"",
+          "target_has_atomic",
+          "target_has_atomic=\"16\"",
+          "target_has_atomic=\"32\"",
+          "target_has_atomic=\"64\"",
+          "target_has_atomic=\"8\"",
+          "target_has_atomic=\"ptr\"",
+          "target_has_atomic_load_store",
+          "target_has_atomic_load_store=\"16\"",
+          "target_has_atomic_load_store=\"32\"",
+          "target_has_atomic_load_store=\"64\"",
+          "target_has_atomic_load_store=\"8\"",
+          "target_has_atomic_load_store=\"ptr\"",
+          "target_has_atomic_primitive_alignment=\"16\"",
+          "target_has_atomic_primitive_alignment=\"32\"",
+          "target_has_atomic_primitive_alignment=\"64\"",
+          "target_has_atomic_primitive_alignment=\"8\"",
+          "target_has_atomic_primitive_alignment=\"ptr\"",
+          "target_has_reliable_f128",
+          "target_has_reliable_f128_math",
+          "target_has_reliable_f16",
+          "target_has_reliable_f16_math",
+          "target_has_threads",
+          "target_object_format=\"elf\"",
+          "target_os=\"linux\"",
+          "target_pointer_width=\"64\"",
+          "target_thread_local",
+          "target_vendor=\"unknown\"",
+          "ub_checks",
+          "unix"
+        ],
+        "host": {
+          "hostname": "NYC-01",
+          "cpu": "AMD EPYC 7443P 24-Core Processor",
+          "arch": "x64",
+          "platform": "linux",
+          "affinity_cpu": 5
+        },
+        "built_at": "2026-11-30T01:24:49.555705+00:00",
+        "binary_sha256": "322a711a410616e22f2a59bb9b7abfbc83cf92615689ac326169928292416e0c",
+        "cargo_lock_sha256": "6e4c6b4691ab2924b431e4a338eab6d786100fe1abaabbca99f6bdcd968ba6c7",
+        "dispatch_evidence": "verbose Cargo rustc invocation for --crate-name evm2 with --cfg tco; sha256 f20e512dd5b0e983ab6556a3a2ee94793d7fba6e852ceea36eb6761b61084fa0"
+      }
+    }
+  },
+  "micro": {
+    "cold": {
+      "snailtracer": {
+        "workload_sha256": "1fc88399756534d1bba74d1c64a718939d36a7daae32b93960d09cc1bd27f1bf",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 205087902,
+            "output_sha256": "0b48943d6b12b4d21369bbcf0f4eb0ed073f2758e3b477130844815630b30450",
+            "output_bytes": 96,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 66348379.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 67092257,
+                "iqr_ns": 110663,
+                "min_ns": 66912760,
+                "max_ns": 67137719,
+                "sample_count": 9
+              },
+              {
+                "rep": 1,
+                "median_ns": 66348379.5,
+                "iqr_ns": 631103,
+                "min_ns": 66160232,
+                "max_ns": 67030136,
+                "sample_count": 10
+              },
+              {
+                "rep": 2,
+                "median_ns": 64964459.5,
+                "iqr_ns": 623844,
+                "min_ns": 64251792,
+                "max_ns": 65120485,
+                "sample_count": 10
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 205087902,
+            "output_sha256": "0b48943d6b12b4d21369bbcf0f4eb0ed073f2758e3b477130844815630b30450",
+            "output_bytes": 96,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 44982733,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 44970137,
+                "iqr_ns": 180327,
+                "min_ns": 44497959,
+                "max_ns": 45134314,
+                "sample_count": 14
+              },
+              {
+                "rep": 1,
+                "median_ns": 45558764,
+                "iqr_ns": 496449,
+                "min_ns": 45064975,
+                "max_ns": 46150357,
+                "sample_count": 14
+              },
+              {
+                "rep": 2,
+                "median_ns": 44982733,
+                "iqr_ns": 207647,
+                "min_ns": 44712948,
+                "max_ns": 45319800,
+                "sample_count": 14
+              }
+            ]
+          }
+        }
+      },
+      "erc20_transfer": {
+        "workload_sha256": "cc10babf6e8ad1582f624e1cc59b954927d206abe68d3a752a30498a376d21ac",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 13529850,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 7381467,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 7381467,
+                "iqr_ns": 625484,
+                "min_ns": 6987971,
+                "max_ns": 7815993,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 7410527,
+                "iqr_ns": 646325,
+                "min_ns": 7073504,
+                "max_ns": 7821843,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 7328878.5,
+                "iqr_ns": 638695,
+                "min_ns": 6993740,
+                "max_ns": 7752089,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 13529850,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 6750570.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 6735737,
+                "iqr_ns": 634785,
+                "min_ns": 6367057,
+                "max_ns": 7116576,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 6799528,
+                "iqr_ns": 645565,
+                "min_ns": 6449749,
+                "max_ns": 7219509,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 6750570.5,
+                "iqr_ns": 659636,
+                "min_ns": 6385526,
+                "max_ns": 7184528,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "hash_10k": {
+        "workload_sha256": "398b53a95e2081ea2f88bc19e3a5aeeb58c6da7ea0496c271bc0306c69c0d9d7",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 2572907,
+            "output_sha256": "f9b23465f7d6ad3220447cec3f279a4046f408b66938151596a0d1a5bb0462e3",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 4137555.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 4131625.5,
+                "iqr_ns": 29560,
+                "min_ns": 4011716,
+                "max_ns": 4186803,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 4137555.5,
+                "iqr_ns": 8791,
+                "min_ns": 4125210,
+                "max_ns": 4144331,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 4151045,
+                "iqr_ns": 5611,
+                "min_ns": 4139680,
+                "max_ns": 4160801,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 2572907,
+            "output_sha256": "f9b23465f7d6ad3220447cec3f279a4046f408b66938151596a0d1a5bb0462e3",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 3812027.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 3812027.5,
+                "iqr_ns": 7260,
+                "min_ns": 3798548,
+                "max_ns": 3821849,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 3812013,
+                "iqr_ns": 5961,
+                "min_ns": 3756656,
+                "max_ns": 3833408,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 3819862,
+                "iqr_ns": 7970,
+                "min_ns": 3812407,
+                "max_ns": 3834578,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "fibonacci": {
+        "workload_sha256": "fe6e18a211ba22728f49f3605b94bb29a2a5b114e471737d0f2f7860111a95c7",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 84203,
+            "output_sha256": "5596d202c8daf5860eeced09430e56ad915accae7f3d69cc6a3aa4a895d67692",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 74902.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 74902.5,
+                "iqr_ns": 1300,
+                "min_ns": 74763,
+                "max_ns": 80493,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 76198,
+                "iqr_ns": 1290,
+                "min_ns": 75063,
+                "max_ns": 83364,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 42126.5,
+                "iqr_ns": 81,
+                "min_ns": 42012,
+                "max_ns": 47692,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 84203,
+            "output_sha256": "5596d202c8daf5860eeced09430e56ad915accae7f3d69cc6a3aa4a895d67692",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 20720.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 20720.5,
+                "iqr_ns": 180,
+                "min_ns": 20571,
+                "max_ns": 27532,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 20710.5,
+                "iqr_ns": 120,
+                "min_ns": 20631,
+                "max_ns": 34471,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 21136,
+                "iqr_ns": 961,
+                "min_ns": 20620,
+                "max_ns": 29511,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "factorial": {
+        "workload_sha256": "465d01a21aa374728f7a58b98ef28d24a599a34edb6af624abca7b4385226110",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 87203,
+            "output_sha256": "6aed34e6bddff5e1d872b5d7d5698a7b73abd6f3b33402732edc73ab9ffb9c70",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 39842,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 39792,
+                "iqr_ns": 149,
+                "min_ns": 39651,
+                "max_ns": 50372,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 88459,
+                "iqr_ns": 1611,
+                "min_ns": 87633,
+                "max_ns": 99314,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 39842,
+                "iqr_ns": 110,
+                "min_ns": 39751,
+                "max_ns": 95113,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 87203,
+            "output_sha256": "6aed34e6bddff5e1d872b5d7d5698a7b73abd6f3b33402732edc73ab9ffb9c70",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 25005.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 25026,
+                "iqr_ns": 240,
+                "min_ns": 24761,
+                "max_ns": 33041,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 25005.5,
+                "iqr_ns": 210,
+                "min_ns": 24790,
+                "max_ns": 31641,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 25001,
+                "iqr_ns": 180,
+                "min_ns": 24791,
+                "max_ns": 32021,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "bswap64": {
+        "workload_sha256": "501437088c0e52d03860ae78a7c03c598293f01ec8b38a591e221ae9b1493537",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 21986,
+            "output_sha256": "f49845df7ab6293a5e10768c9b53521864353cb9aa7a6452bbe3b7fa4f7c3d7d",
+            "output_bytes": 96,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1950,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1950,
+                "iqr_ns": 70,
+                "min_ns": 1880,
+                "max_ns": 2071,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 2040,
+                "iqr_ns": 60,
+                "min_ns": 1920,
+                "max_ns": 2390,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1920,
+                "iqr_ns": 70,
+                "min_ns": 1820,
+                "max_ns": 2051,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 21986,
+            "output_sha256": "f49845df7ab6293a5e10768c9b53521864353cb9aa7a6452bbe3b7fa4f7c3d7d",
+            "output_bytes": 96,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1770,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1725,
+                "iqr_ns": 70,
+                "min_ns": 1620,
+                "max_ns": 2080,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1805.5,
+                "iqr_ns": 50,
+                "min_ns": 1730,
+                "max_ns": 2200,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1770,
+                "iqr_ns": 60,
+                "min_ns": 1700,
+                "max_ns": 2071,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "counter": {
+        "workload_sha256": "ac591892355df81c05640aea90d1e92695461fb3472f13a123b24c88ceaf882a",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 43363,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1690,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1710,
+                "iqr_ns": 109,
+                "min_ns": 1609,
+                "max_ns": 3469,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1690,
+                "iqr_ns": 70,
+                "min_ns": 1590,
+                "max_ns": 3610,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1660,
+                "iqr_ns": 100,
+                "min_ns": 1570,
+                "max_ns": 3580,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 43363,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1720,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1720,
+                "iqr_ns": 70,
+                "min_ns": 1620,
+                "max_ns": 3620,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1730,
+                "iqr_ns": 100,
+                "min_ns": 1640,
+                "max_ns": 3500,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1710.5,
+                "iqr_ns": 70,
+                "min_ns": 1630,
+                "max_ns": 3460,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "weth": {
+        "workload_sha256": "1152d8427cffa3d3a94c88733b832a812d8e8c7ded1b9bb59de6d5f7b128434e",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 51318,
+            "output_sha256": "4eaddc8cfcdd27223821e3e31ab54b2416dd3b0c1a86afd7e8d6538ca1bd0a77",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 3570,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 3560,
+                "iqr_ns": 71,
+                "min_ns": 3461,
+                "max_ns": 9880,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 3570,
+                "iqr_ns": 110,
+                "min_ns": 3500,
+                "max_ns": 5541,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 3570,
+                "iqr_ns": 130,
+                "min_ns": 3500,
+                "max_ns": 5621,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 51318,
+            "output_sha256": "4eaddc8cfcdd27223821e3e31ab54b2416dd3b0c1a86afd7e8d6538ca1bd0a77",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 3350,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 3330,
+                "iqr_ns": 101,
+                "min_ns": 3230,
+                "max_ns": 5170,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 3360,
+                "iqr_ns": 120,
+                "min_ns": 3230,
+                "max_ns": 5130,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 3350,
+                "iqr_ns": 130,
+                "min_ns": 3230,
+                "max_ns": 5161,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "usdc_proxy": {
+        "workload_sha256": "5c05696816f0c310abfd3fa882be85eff2d5cf23616549b402950b0c16544095",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 25644,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 2185,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 2185,
+                "iqr_ns": 130,
+                "min_ns": 2060,
+                "max_ns": 4710,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 2140,
+                "iqr_ns": 80,
+                "min_ns": 2021,
+                "max_ns": 3850,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 2189.5,
+                "iqr_ns": 140,
+                "min_ns": 2090,
+                "max_ns": 4250,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 25644,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 2111,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 2130,
+                "iqr_ns": 110,
+                "min_ns": 2040,
+                "max_ns": 3890,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 2111,
+                "iqr_ns": 70,
+                "min_ns": 1971,
+                "max_ns": 3810,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 2070,
+                "iqr_ns": 110,
+                "min_ns": 1970,
+                "max_ns": 3840,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "fiat_token": {
+        "workload_sha256": "cfcec1aa0d80d118097fe84a8c421a93061822a799f37eafc17cd6d4c5c620a4",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23445,
+            "output_sha256": "6aed34e6bddff5e1d872b5d7d5698a7b73abd6f3b33402732edc73ab9ffb9c70",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 3995,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 3985,
+                "iqr_ns": 160,
+                "min_ns": 3880,
+                "max_ns": 4860,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 4035.5,
+                "iqr_ns": 110,
+                "min_ns": 3911,
+                "max_ns": 5301,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 3995,
+                "iqr_ns": 130,
+                "min_ns": 3880,
+                "max_ns": 4350,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23445,
+            "output_sha256": "6aed34e6bddff5e1d872b5d7d5698a7b73abd6f3b33402732edc73ab9ffb9c70",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 4045.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 4130,
+                "iqr_ns": 140,
+                "min_ns": 3990,
+                "max_ns": 5020,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 4045.5,
+                "iqr_ns": 130,
+                "min_ns": 3920,
+                "max_ns": 9280,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 4020,
+                "iqr_ns": 120,
+                "min_ns": 3900,
+                "max_ns": 7820,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "uniswap_v2_pair": {
+        "workload_sha256": "ce4690b4aa66e0ccc0f44ded0af26baa4958e75dc9ebbfc939265967d7003ec3",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23568,
+            "output_sha256": "99f04938c7c4ec2d96848ba4b5f83c21997510310837643df1527d30fc14daa5",
+            "output_bytes": 96,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 2965,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 2965,
+                "iqr_ns": 70,
+                "min_ns": 2840,
+                "max_ns": 3250,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 2960,
+                "iqr_ns": 120,
+                "min_ns": 2860,
+                "max_ns": 3420,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 3070,
+                "iqr_ns": 119,
+                "min_ns": 2950,
+                "max_ns": 3520,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23568,
+            "output_sha256": "99f04938c7c4ec2d96848ba4b5f83c21997510310837643df1527d30fc14daa5",
+            "output_bytes": 96,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 2911,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 2840.5,
+                "iqr_ns": 100,
+                "min_ns": 2740,
+                "max_ns": 3130,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 3045.5,
+                "iqr_ns": 120,
+                "min_ns": 2930,
+                "max_ns": 3420,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 2911,
+                "iqr_ns": 110,
+                "min_ns": 2750,
+                "max_ns": 3441,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "uniswap_v3_pool": {
+        "workload_sha256": "e150e6092accc06d12c03993f4d9f5b555f40f4fad3d6127b7a11ea5964241c5",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 79765,
+            "output_sha256": "a9b022144fb8b5eed85717856cd40441775e6eb9aad667310cf87159a286517b",
+            "output_bytes": 256,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 24761,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 25221,
+                "iqr_ns": 930,
+                "min_ns": 24640,
+                "max_ns": 30571,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 24761,
+                "iqr_ns": 1300,
+                "min_ns": 24001,
+                "max_ns": 29911,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 24421,
+                "iqr_ns": 1010,
+                "min_ns": 23681,
+                "max_ns": 28921,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 79765,
+            "output_sha256": "a9b022144fb8b5eed85717856cd40441775e6eb9aad667310cf87159a286517b",
+            "output_bytes": 256,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 20171,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 19970.5,
+                "iqr_ns": 2220,
+                "min_ns": 18801,
+                "max_ns": 25581,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 20506,
+                "iqr_ns": 2141,
+                "min_ns": 19091,
+                "max_ns": 26021,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 20171,
+                "iqr_ns": 2030,
+                "min_ns": 18690,
+                "max_ns": 24211,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "seaport": {
+        "workload_sha256": "f16d3198ccaff4c038b53c34d14c07e716ad07a60d6ddbb31c4931768569891b",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 24051,
+            "output_sha256": "a6f62d47134db7ae83625aebea05a083437d4358420f5f05bd73ca3b0c4aebb0",
+            "output_bytes": 128,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 5030,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 5030,
+                "iqr_ns": 90,
+                "min_ns": 4970,
+                "max_ns": 5430,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 4990,
+                "iqr_ns": 189,
+                "min_ns": 4830,
+                "max_ns": 11100,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 5030,
+                "iqr_ns": 170,
+                "min_ns": 4931,
+                "max_ns": 9491,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 24051,
+            "output_sha256": "a6f62d47134db7ae83625aebea05a083437d4358420f5f05bd73ca3b0c4aebb0",
+            "output_bytes": 128,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 4925,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 4925,
+                "iqr_ns": 81,
+                "min_ns": 4800,
+                "max_ns": 5371,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 4920,
+                "iqr_ns": 190,
+                "min_ns": 4771,
+                "max_ns": 5560,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 4970,
+                "iqr_ns": 120,
+                "min_ns": 4850,
+                "max_ns": 9610,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "curve_stableswap": {
+        "workload_sha256": "325eeac4dd3022e2424bc59f6a1ac97f5ffe79e0bc0b15936a4136655efeb27f",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 157780,
+            "output_sha256": "c346cdcdb5376634712846a9e75e63fc902285a210406ccbafebeef83cd4649d",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 81833.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 81833.5,
+                "iqr_ns": 1060,
+                "min_ns": 80693,
+                "max_ns": 90783,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 80618,
+                "iqr_ns": 1120,
+                "min_ns": 79523,
+                "max_ns": 101574,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 88149,
+                "iqr_ns": 2011,
+                "min_ns": 84563,
+                "max_ns": 95854,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 157780,
+            "output_sha256": "c346cdcdb5376634712846a9e75e63fc902285a210406ccbafebeef83cd4649d",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 57972.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 57947.5,
+                "iqr_ns": 1951,
+                "min_ns": 56192,
+                "max_ns": 65923,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 57972.5,
+                "iqr_ns": 1990,
+                "min_ns": 55903,
+                "max_ns": 64672,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 58637,
+                "iqr_ns": 2491,
+                "min_ns": 56142,
+                "max_ns": 65473,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "burntpix": {
+        "workload_sha256": "3f585c5b17c74e5b04490c4956f1d2976480bb7772fe9415d0bbd051cef94d21",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 92399448,
+            "output_sha256": "227c7984600aa1fbe43ff32a205518157280508cf689aad79e5f47849797d50d",
+            "output_bytes": 192288,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 54542397,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 54542397,
+                "iqr_ns": 800662,
+                "min_ns": 53577850,
+                "max_ns": 56069166,
+                "sample_count": 11
+              },
+              {
+                "rep": 1,
+                "median_ns": 55731936,
+                "iqr_ns": 599223,
+                "min_ns": 54912835,
+                "max_ns": 56208066,
+                "sample_count": 11
+              },
+              {
+                "rep": 2,
+                "median_ns": 54100459,
+                "iqr_ns": 412777,
+                "min_ns": 53194014,
+                "max_ns": 54475283,
+                "sample_count": 12
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 92399448,
+            "output_sha256": "227c7984600aa1fbe43ff32a205518157280508cf689aad79e5f47849797d50d",
+            "output_bytes": 192288,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 36693035,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 36693035,
+                "iqr_ns": 1325392,
+                "min_ns": 35454346,
+                "max_ns": 37640862,
+                "sample_count": 17
+              },
+              {
+                "rep": 1,
+                "median_ns": 35586667,
+                "iqr_ns": 545491,
+                "min_ns": 34514456,
+                "max_ns": 36334566,
+                "sample_count": 17
+              },
+              {
+                "rep": 2,
+                "median_ns": 37223307,
+                "iqr_ns": 432996,
+                "min_ns": 35215999,
+                "max_ns": 38028779,
+                "sample_count": 17
+              }
+            ]
+          }
+        }
+      },
+      "push0_proxy": {
+        "workload_sha256": "371a5aef30846f8898f5080a414a0dddf391bb6acf9a27c0af36763d60db6edf",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23652,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1755,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1755,
+                "iqr_ns": 80,
+                "min_ns": 1640,
+                "max_ns": 11550,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1790,
+                "iqr_ns": 90,
+                "min_ns": 1670,
+                "max_ns": 3590,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1690,
+                "iqr_ns": 90,
+                "min_ns": 1629,
+                "max_ns": 3600,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23652,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1735,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1735,
+                "iqr_ns": 120,
+                "min_ns": 1611,
+                "max_ns": 3680,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1690,
+                "iqr_ns": 70,
+                "min_ns": 1580,
+                "max_ns": 3530,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1771,
+                "iqr_ns": 90,
+                "min_ns": 1690,
+                "max_ns": 3581,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "precompile_ecrecover": {
+        "workload_sha256": "778b03d88c7f0717087cf582cc5321814bcf45d614c5f51851d39afb023c8920",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 25676,
+            "output_sha256": "0df1fed10fa2c4b0a57e4ba44b1a80bd44102bc5a7a57ad37646e09c7d5560c0",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 35196.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 35216,
+                "iqr_ns": 69,
+                "min_ns": 35161,
+                "max_ns": 66593,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 35196.5,
+                "iqr_ns": 61,
+                "min_ns": 35132,
+                "max_ns": 41772,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 35196.5,
+                "iqr_ns": 51,
+                "min_ns": 35101,
+                "max_ns": 41642,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 25676,
+            "output_sha256": "0df1fed10fa2c4b0a57e4ba44b1a80bd44102bc5a7a57ad37646e09c7d5560c0",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 35216.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 35291,
+                "iqr_ns": 80,
+                "min_ns": 35171,
+                "max_ns": 41752,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 35206.5,
+                "iqr_ns": 70,
+                "min_ns": 35131,
+                "max_ns": 45002,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 35216.5,
+                "iqr_ns": 99,
+                "min_ns": 35092,
+                "max_ns": 41141,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "precompile_sha256": {
+        "workload_sha256": "4fec55deb378889698e201da386a5eb06c8c6fa3c936af63ca91893fd3116c71",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 61900,
+            "output_sha256": "ca9707d10c1af6eb2faaaca3ae90db147260baa420b89c5b3db75515acb0581d",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1550,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1550,
+                "iqr_ns": 49,
+                "min_ns": 1510,
+                "max_ns": 10701,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1580,
+                "iqr_ns": 40,
+                "min_ns": 1510,
+                "max_ns": 1720,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1541,
+                "iqr_ns": 20,
+                "min_ns": 1510,
+                "max_ns": 1660,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 61900,
+            "output_sha256": "ca9707d10c1af6eb2faaaca3ae90db147260baa420b89c5b3db75515acb0581d",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1580,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1650,
+                "iqr_ns": 40,
+                "min_ns": 1590,
+                "max_ns": 1850,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1570,
+                "iqr_ns": 50,
+                "min_ns": 1530,
+                "max_ns": 1730,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1580,
+                "iqr_ns": 21,
+                "min_ns": 1540,
+                "max_ns": 1700,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "precompile_modexp": {
+        "workload_sha256": "be68857bdea1060869ece0fe12e763461bd9569f09a24060e853549397d5edb8",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 3699628,
+            "output_sha256": "2c1ee0429ef0f728070c8bc9726cf78e2ef577bf4cc896174c31b1c075fef4c9",
+            "output_bytes": 256,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1241538,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1244488,
+                "iqr_ns": 4661,
+                "min_ns": 1243048,
+                "max_ns": 1255189,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1241083,
+                "iqr_ns": 3910,
+                "min_ns": 1239518,
+                "max_ns": 1339522,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1241538,
+                "iqr_ns": 5800,
+                "min_ns": 1240348,
+                "max_ns": 1261959,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 3699628,
+            "output_sha256": "2c1ee0429ef0f728070c8bc9726cf78e2ef577bf4cc896174c31b1c075fef4c9",
+            "output_bytes": 256,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1242073,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1241308,
+                "iqr_ns": 2270,
+                "min_ns": 1239738,
+                "max_ns": 1255619,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 1244203,
+                "iqr_ns": 4371,
+                "min_ns": 1241968,
+                "max_ns": 1254468,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 1242073,
+                "iqr_ns": 3410,
+                "min_ns": 1239858,
+                "max_ns": 1253368,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "precompile_bn254_pairing": {
+        "workload_sha256": "b12c0b21f93cbd0c28ab7f0faec86d0d153e516e36decce4a6011deb8005e453",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 140120,
+            "output_sha256": "4eaddc8cfcdd27223821e3e31ab54b2416dd3b0c1a86afd7e8d6538ca1bd0a77",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 633889,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 633889,
+                "iqr_ns": 5271,
+                "min_ns": 627854,
+                "max_ns": 701748,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 632514.5,
+                "iqr_ns": 4629,
+                "min_ns": 627655,
+                "max_ns": 653405,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 634189,
+                "iqr_ns": 5161,
+                "min_ns": 628064,
+                "max_ns": 646575,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 140120,
+            "output_sha256": "4eaddc8cfcdd27223821e3e31ab54b2416dd3b0c1a86afd7e8d6538ca1bd0a77",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 633915,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 631559.5,
+                "iqr_ns": 4691,
+                "min_ns": 626514,
+                "max_ns": 719668,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 633915,
+                "iqr_ns": 5121,
+                "min_ns": 627514,
+                "max_ns": 642075,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 635994,
+                "iqr_ns": 4490,
+                "min_ns": 630814,
+                "max_ns": 646975,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "precompile_bls12_381": {
+        "workload_sha256": "d8401e200289e3e3bb0ab14c5e54dffd3afea7b7951e71ab33667c3f8564b004",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 29320,
+            "output_sha256": "48e52fcda98aa17f61824c676ed93c03a00a061d29c938a59e6820864a1ebef9",
+            "output_bytes": 128,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 4525,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 4525,
+                "iqr_ns": 49,
+                "min_ns": 4480,
+                "max_ns": 4660,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 4560,
+                "iqr_ns": 40,
+                "min_ns": 4500,
+                "max_ns": 4670,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 4520,
+                "iqr_ns": 30,
+                "min_ns": 4490,
+                "max_ns": 4660,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 29320,
+            "output_sha256": "48e52fcda98aa17f61824c676ed93c03a00a061d29c938a59e6820864a1ebef9",
+            "output_bytes": 128,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 4580,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 4580,
+                "iqr_ns": 50,
+                "min_ns": 4540,
+                "max_ns": 12510,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 4610,
+                "iqr_ns": 50,
+                "min_ns": 4560,
+                "max_ns": 4690,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 4570,
+                "iqr_ns": 60,
+                "min_ns": 4520,
+                "max_ns": 12301,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "loop_arithmetic": {
+        "workload_sha256": "0b3d523f2e50e1f50d505ed5babc7c3d44d79ddd18a7742f739819e10aec83fb",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 154141,
+            "output_sha256": "28a479c42bdc4645a445d220af20704db55554915e8c8561989812d8d20b51cc",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 131260,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 131645,
+                "iqr_ns": 570,
+                "min_ns": 130055,
+                "max_ns": 141926,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 130170,
+                "iqr_ns": 890,
+                "min_ns": 129005,
+                "max_ns": 184127,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 131260,
+                "iqr_ns": 1060,
+                "min_ns": 129796,
+                "max_ns": 136535,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 154141,
+            "output_sha256": "28a479c42bdc4645a445d220af20704db55554915e8c8561989812d8d20b51cc",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 113990,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 113949,
+                "iqr_ns": 911,
+                "min_ns": 113045,
+                "max_ns": 121005,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 113990,
+                "iqr_ns": 1250,
+                "min_ns": 112964,
+                "max_ns": 120374,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 114069,
+                "iqr_ns": 881,
+                "min_ns": 113115,
+                "max_ns": 136525,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "loop_memory": {
+        "workload_sha256": "a56344b4127f0e4434faada8b53a9c00d80775ca5907ece8a4413ee599ee2e56",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 143910,
+            "output_sha256": "5333b164619cb0a5ea91f4d77f4d7ed926b632fb3cc69586dc5facf105f9b601",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 89073.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 89064,
+                "iqr_ns": 110,
+                "min_ns": 88973,
+                "max_ns": 109344,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 89083,
+                "iqr_ns": 119,
+                "min_ns": 89003,
+                "max_ns": 95444,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 89073.5,
+                "iqr_ns": 200,
+                "min_ns": 88963,
+                "max_ns": 112524,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 143910,
+            "output_sha256": "5333b164619cb0a5ea91f4d77f4d7ed926b632fb3cc69586dc5facf105f9b601",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 49237.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 49187,
+                "iqr_ns": 170,
+                "min_ns": 48932,
+                "max_ns": 53982,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 49237.5,
+                "iqr_ns": 150,
+                "min_ns": 48942,
+                "max_ns": 56562,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 49256.5,
+                "iqr_ns": 380,
+                "min_ns": 48922,
+                "max_ns": 112264,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "loop_storage": {
+        "workload_sha256": "2605ae46f45c9af5b9e3405ef58e00e419be1a942ddd6866af010876a6f4b361",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 427409,
+            "output_sha256": "218226919d8fdd2a207f5376017426e5d6e7851adc3992a9bfed02c5c39b4dd6",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 91943,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 91943,
+                "iqr_ns": 6090,
+                "min_ns": 85643,
+                "max_ns": 100344,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 91443.5,
+                "iqr_ns": 6230,
+                "min_ns": 85943,
+                "max_ns": 102724,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 92798.5,
+                "iqr_ns": 6451,
+                "min_ns": 86684,
+                "max_ns": 131055,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 427409,
+            "output_sha256": "218226919d8fdd2a207f5376017426e5d6e7851adc3992a9bfed02c5c39b4dd6",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 77728.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 77728.5,
+                "iqr_ns": 6361,
+                "min_ns": 73133,
+                "max_ns": 88934,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 77922.5,
+                "iqr_ns": 6430,
+                "min_ns": 73603,
+                "max_ns": 88294,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 76618,
+                "iqr_ns": 6760,
+                "min_ns": 74623,
+                "max_ns": 87683,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      },
+      "loop_staticcall": {
+        "workload_sha256": "6e981c3fa9fcd7201802af100049595bf465a8fe2060f4bce7ecd22fbcaded77",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 68576,
+            "output_sha256": "4f3707696341d9a6f1724eec6cc3b29751045e6feacffbc5c83441281d19cf45",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 58697.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 58697.5,
+                "iqr_ns": 1190,
+                "min_ns": 57672,
+                "max_ns": 112274,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 59352,
+                "iqr_ns": 2630,
+                "min_ns": 57482,
+                "max_ns": 71543,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 58352.5,
+                "iqr_ns": 980,
+                "min_ns": 57512,
+                "max_ns": 73422,
+                "sample_count": 40
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 68576,
+            "output_sha256": "4f3707696341d9a6f1724eec6cc3b29751045e6feacffbc5c83441281d19cf45",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 52322,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 53517,
+                "iqr_ns": 3311,
+                "min_ns": 52102,
+                "max_ns": 64222,
+                "sample_count": 40
+              },
+              {
+                "rep": 1,
+                "median_ns": 52322,
+                "iqr_ns": 1540,
+                "min_ns": 51152,
+                "max_ns": 64443,
+                "sample_count": 40
+              },
+              {
+                "rep": 2,
+                "median_ns": 52192,
+                "iqr_ns": 1820,
+                "min_ns": 50672,
+                "max_ns": 58972,
+                "sample_count": 40
+              }
+            ]
+          }
+        }
+      }
+    },
+    "warm": {
+      "snailtracer": {
+        "workload_sha256": "1fc88399756534d1bba74d1c64a718939d36a7daae32b93960d09cc1bd27f1bf",
+        "excluded_affinity_rounds": [
+          0
+        ],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 205087902,
+            "output_sha256": "0b48943d6b12b4d21369bbcf0f4eb0ed073f2758e3b477130844815630b30450",
+            "output_bytes": 96,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 68115914,
+            "runs": [
+              {
+                "rep": 1,
+                "median_ns": 70908691,
+                "iqr_ns": 163497,
+                "min_ns": 70752355,
+                "max_ns": 71178401,
+                "sample_count": 17
+              },
+              {
+                "rep": 2,
+                "median_ns": 65323137,
+                "iqr_ns": 463888,
+                "min_ns": 65005244,
+                "max_ns": 65915329,
+                "sample_count": 19
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 205087902,
+            "output_sha256": "0b48943d6b12b4d21369bbcf0f4eb0ed073f2758e3b477130844815630b30450",
+            "output_bytes": 96,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 44753493,
+            "runs": [
+              {
+                "rep": 1,
+                "median_ns": 44905291,
+                "iqr_ns": 379645,
+                "min_ns": 44464834,
+                "max_ns": 45553227,
+                "sample_count": 27
+              },
+              {
+                "rep": 2,
+                "median_ns": 44601695,
+                "iqr_ns": 238919,
+                "min_ns": 44285013,
+                "max_ns": 45030582,
+                "sample_count": 27
+              }
+            ]
+          }
+        }
+      },
+      "erc20_transfer": {
+        "workload_sha256": "cc10babf6e8ad1582f624e1cc59b954927d206abe68d3a752a30498a376d21ac",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 13529850,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 6879362,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 6890894,
+                "iqr_ns": 9621,
+                "min_ns": 6762858,
+                "max_ns": 6946276,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 6879362,
+                "iqr_ns": 7160,
+                "min_ns": 6867566,
+                "max_ns": 6968180,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 6876601,
+                "iqr_ns": 9460,
+                "min_ns": 6860365,
+                "max_ns": 7058263,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 13529850,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 6319294.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 6362318,
+                "iqr_ns": 114764,
+                "min_ns": 6158196,
+                "max_ns": 6431875,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 6319294.5,
+                "iqr_ns": 9300,
+                "min_ns": 6222411,
+                "max_ns": 6406738,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 6283788,
+                "iqr_ns": 30771,
+                "min_ns": 6254642,
+                "max_ns": 6348325,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "hash_10k": {
+        "workload_sha256": "398b53a95e2081ea2f88bc19e3a5aeeb58c6da7ea0496c271bc0306c69c0d9d7",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 2572907,
+            "output_sha256": "f9b23465f7d6ad3220447cec3f279a4046f408b66938151596a0d1a5bb0462e3",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 4136348.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 4136348.5,
+                "iqr_ns": 38193,
+                "min_ns": 4007483,
+                "max_ns": 4189260,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 4137130.5,
+                "iqr_ns": 3570,
+                "min_ns": 4083378,
+                "max_ns": 4184632,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 4136250,
+                "iqr_ns": 5681,
+                "min_ns": 4127880,
+                "max_ns": 4187252,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 2572907,
+            "output_sha256": "f9b23465f7d6ad3220447cec3f279a4046f408b66938151596a0d1a5bb0462e3",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 3816812.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 3783199,
+                "iqr_ns": 91293,
+                "min_ns": 3689141,
+                "max_ns": 3842817,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 3829183.5,
+                "iqr_ns": 5590,
+                "min_ns": 3788967,
+                "max_ns": 3880060,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 3816812.5,
+                "iqr_ns": 9081,
+                "min_ns": 3806778,
+                "max_ns": 3917581,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "fibonacci": {
+        "workload_sha256": "fe6e18a211ba22728f49f3605b94bb29a2a5b114e471737d0f2f7860111a95c7",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 84203,
+            "output_sha256": "5596d202c8daf5860eeced09430e56ad915accae7f3d69cc6a3aa4a895d67692",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 39486.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 39486.5,
+                "iqr_ns": 35061,
+                "min_ns": 39381,
+                "max_ns": 80423,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 41732,
+                "iqr_ns": 40,
+                "min_ns": 41671,
+                "max_ns": 68773,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 39472,
+                "iqr_ns": 35012,
+                "min_ns": 39381,
+                "max_ns": 86913,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 84203,
+            "output_sha256": "5596d202c8daf5860eeced09430e56ad915accae7f3d69cc6a3aa4a895d67692",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 20341,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 20350.5,
+                "iqr_ns": 139,
+                "min_ns": 20181,
+                "max_ns": 25551,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 20291,
+                "iqr_ns": 130,
+                "min_ns": 20080,
+                "max_ns": 26531,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 20341,
+                "iqr_ns": 140,
+                "min_ns": 20081,
+                "max_ns": 49722,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "factorial": {
+        "workload_sha256": "465d01a21aa374728f7a58b98ef28d24a599a34edb6af624abca7b4385226110",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 87203,
+            "output_sha256": "6aed34e6bddff5e1d872b5d7d5698a7b73abd6f3b33402732edc73ab9ffb9c70",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 39472,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 39472,
+                "iqr_ns": 51,
+                "min_ns": 39392,
+                "max_ns": 46462,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 39461,
+                "iqr_ns": 41,
+                "min_ns": 39371,
+                "max_ns": 45052,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 42582,
+                "iqr_ns": 59,
+                "min_ns": 42501,
+                "max_ns": 48982,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 87203,
+            "output_sha256": "6aed34e6bddff5e1d872b5d7d5698a7b73abd6f3b33402732edc73ab9ffb9c70",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 24621,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 24691,
+                "iqr_ns": 191,
+                "min_ns": 24341,
+                "max_ns": 31381,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 24595.5,
+                "iqr_ns": 170,
+                "min_ns": 24321,
+                "max_ns": 30222,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 24621,
+                "iqr_ns": 170,
+                "min_ns": 24381,
+                "max_ns": 31571,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "bswap64": {
+        "workload_sha256": "501437088c0e52d03860ae78a7c03c598293f01ec8b38a591e221ae9b1493537",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 21986,
+            "output_sha256": "f49845df7ab6293a5e10768c9b53521864353cb9aa7a6452bbe3b7fa4f7c3d7d",
+            "output_bytes": 96,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1515.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1515.5,
+                "iqr_ns": 40,
+                "min_ns": 1480,
+                "max_ns": 1970,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1520,
+                "iqr_ns": 40,
+                "min_ns": 1460,
+                "max_ns": 1690,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1511,
+                "iqr_ns": 40,
+                "min_ns": 1470,
+                "max_ns": 2311,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 21986,
+            "output_sha256": "f49845df7ab6293a5e10768c9b53521864353cb9aa7a6452bbe3b7fa4f7c3d7d",
+            "output_bytes": 96,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1355.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1350,
+                "iqr_ns": 42,
+                "min_ns": 1280,
+                "max_ns": 1730,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1355.5,
+                "iqr_ns": 50,
+                "min_ns": 1271,
+                "max_ns": 1930,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1400.5,
+                "iqr_ns": 50,
+                "min_ns": 1320,
+                "max_ns": 1820,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "counter": {
+        "workload_sha256": "ac591892355df81c05640aea90d1e92695461fb3472f13a123b24c88ceaf882a",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 43363,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1340,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 2120,
+                "iqr_ns": 90,
+                "min_ns": 1980,
+                "max_ns": 4281,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1340,
+                "iqr_ns": 50,
+                "min_ns": 1260,
+                "max_ns": 3391,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1300,
+                "iqr_ns": 40,
+                "min_ns": 1250,
+                "max_ns": 3360,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 43363,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1360,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1360,
+                "iqr_ns": 41,
+                "min_ns": 1280,
+                "max_ns": 3140,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1330,
+                "iqr_ns": 50,
+                "min_ns": 1260,
+                "max_ns": 10070,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1360,
+                "iqr_ns": 40,
+                "min_ns": 1280,
+                "max_ns": 3310,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "weth": {
+        "workload_sha256": "1152d8427cffa3d3a94c88733b832a812d8e8c7ded1b9bb59de6d5f7b128434e",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 51318,
+            "output_sha256": "4eaddc8cfcdd27223821e3e31ab54b2416dd3b0c1a86afd7e8d6538ca1bd0a77",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 2900,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 2900,
+                "iqr_ns": 60,
+                "min_ns": 2830,
+                "max_ns": 4840,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 2890,
+                "iqr_ns": 50,
+                "min_ns": 2820,
+                "max_ns": 9960,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 2950,
+                "iqr_ns": 50,
+                "min_ns": 2870,
+                "max_ns": 4910,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 51318,
+            "output_sha256": "4eaddc8cfcdd27223821e3e31ab54b2416dd3b0c1a86afd7e8d6538ca1bd0a77",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 2740,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 2740,
+                "iqr_ns": 70,
+                "min_ns": 2640,
+                "max_ns": 5310,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 2740,
+                "iqr_ns": 60,
+                "min_ns": 2630,
+                "max_ns": 4501,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 2670,
+                "iqr_ns": 50,
+                "min_ns": 2589,
+                "max_ns": 4770,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "usdc_proxy": {
+        "workload_sha256": "5c05696816f0c310abfd3fa882be85eff2d5cf23616549b402950b0c16544095",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 25644,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1630,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1630,
+                "iqr_ns": 31,
+                "min_ns": 1560,
+                "max_ns": 3480,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1650,
+                "iqr_ns": 59,
+                "min_ns": 1560,
+                "max_ns": 3870,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1630,
+                "iqr_ns": 50,
+                "min_ns": 1551,
+                "max_ns": 3809,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 25644,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1580,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1580,
+                "iqr_ns": 50,
+                "min_ns": 1500,
+                "max_ns": 9130,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1590,
+                "iqr_ns": 50,
+                "min_ns": 1480,
+                "max_ns": 6540,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1500,
+                "iqr_ns": 50,
+                "min_ns": 1420,
+                "max_ns": 3440,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "fiat_token": {
+        "workload_sha256": "cfcec1aa0d80d118097fe84a8c421a93061822a799f37eafc17cd6d4c5c620a4",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23445,
+            "output_sha256": "6aed34e6bddff5e1d872b5d7d5698a7b73abd6f3b33402732edc73ab9ffb9c70",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1360,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1390,
+                "iqr_ns": 60,
+                "min_ns": 1310,
+                "max_ns": 3260,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1360,
+                "iqr_ns": 61,
+                "min_ns": 1280,
+                "max_ns": 3070,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1350,
+                "iqr_ns": 50,
+                "min_ns": 1289,
+                "max_ns": 3150,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23445,
+            "output_sha256": "6aed34e6bddff5e1d872b5d7d5698a7b73abd6f3b33402732edc73ab9ffb9c70",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1370,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1370,
+                "iqr_ns": 60,
+                "min_ns": 1280,
+                "max_ns": 8050,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1370,
+                "iqr_ns": 50,
+                "min_ns": 1290,
+                "max_ns": 3310,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 2510,
+                "iqr_ns": 180,
+                "min_ns": 1920,
+                "max_ns": 9680,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "uniswap_v2_pair": {
+        "workload_sha256": "ce4690b4aa66e0ccc0f44ded0af26baa4958e75dc9ebbfc939265967d7003ec3",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23568,
+            "output_sha256": "99f04938c7c4ec2d96848ba4b5f83c21997510310837643df1527d30fc14daa5",
+            "output_bytes": 96,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1475.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1475.5,
+                "iqr_ns": 40,
+                "min_ns": 1410,
+                "max_ns": 3511,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1480,
+                "iqr_ns": 40,
+                "min_ns": 1430,
+                "max_ns": 3420,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1470,
+                "iqr_ns": 50,
+                "min_ns": 1410,
+                "max_ns": 9730,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23568,
+            "output_sha256": "99f04938c7c4ec2d96848ba4b5f83c21997510310837643df1527d30fc14daa5",
+            "output_bytes": 96,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1440,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1440,
+                "iqr_ns": 59,
+                "min_ns": 1340,
+                "max_ns": 3230,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1430,
+                "iqr_ns": 40,
+                "min_ns": 1370,
+                "max_ns": 3150,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1450,
+                "iqr_ns": 60,
+                "min_ns": 1350,
+                "max_ns": 3270,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "uniswap_v3_pool": {
+        "workload_sha256": "e150e6092accc06d12c03993f4d9f5b555f40f4fad3d6127b7a11ea5964241c5",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 79765,
+            "output_sha256": "a9b022144fb8b5eed85717856cd40441775e6eb9aad667310cf87159a286517b",
+            "output_bytes": 256,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 21781,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 21781,
+                "iqr_ns": 380,
+                "min_ns": 21091,
+                "max_ns": 29891,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 18810,
+                "iqr_ns": 451,
+                "min_ns": 18340,
+                "max_ns": 29311,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 22796,
+                "iqr_ns": 430,
+                "min_ns": 22031,
+                "max_ns": 28941,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 79765,
+            "output_sha256": "a9b022144fb8b5eed85717856cd40441775e6eb9aad667310cf87159a286517b",
+            "output_bytes": 256,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 16030.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 16030.5,
+                "iqr_ns": 830,
+                "min_ns": 15171,
+                "max_ns": 22981,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 15975.5,
+                "iqr_ns": 1221,
+                "min_ns": 14730,
+                "max_ns": 23061,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 16585,
+                "iqr_ns": 1440,
+                "min_ns": 15660,
+                "max_ns": 26481,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "seaport": {
+        "workload_sha256": "f16d3198ccaff4c038b53c34d14c07e716ad07a60d6ddbb31c4931768569891b",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 24051,
+            "output_sha256": "a6f62d47134db7ae83625aebea05a083437d4358420f5f05bd73ca3b0c4aebb0",
+            "output_bytes": 128,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1710,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1660,
+                "iqr_ns": 40,
+                "min_ns": 1590,
+                "max_ns": 1910,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1870,
+                "iqr_ns": 80,
+                "min_ns": 1760,
+                "max_ns": 9611,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1710,
+                "iqr_ns": 50,
+                "min_ns": 1650,
+                "max_ns": 1880,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 24051,
+            "output_sha256": "a6f62d47134db7ae83625aebea05a083437d4358420f5f05bd73ca3b0c4aebb0",
+            "output_bytes": 128,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1670,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1670,
+                "iqr_ns": 40,
+                "min_ns": 1600,
+                "max_ns": 1980,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1620,
+                "iqr_ns": 40,
+                "min_ns": 1570,
+                "max_ns": 1780,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1711,
+                "iqr_ns": 61,
+                "min_ns": 1620,
+                "max_ns": 2010,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "curve_stableswap": {
+        "workload_sha256": "325eeac4dd3022e2424bc59f6a1ac97f5ffe79e0bc0b15936a4136655efeb27f",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 157780,
+            "output_sha256": "c346cdcdb5376634712846a9e75e63fc902285a210406ccbafebeef83cd4649d",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 82423,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 82423,
+                "iqr_ns": 1680,
+                "min_ns": 79573,
+                "max_ns": 98044,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 79928,
+                "iqr_ns": 960,
+                "min_ns": 78363,
+                "max_ns": 102884,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 89213.5,
+                "iqr_ns": 2901,
+                "min_ns": 87524,
+                "max_ns": 102664,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 157780,
+            "output_sha256": "c346cdcdb5376634712846a9e75e63fc902285a210406ccbafebeef83cd4649d",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 56642,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 55502,
+                "iqr_ns": 1280,
+                "min_ns": 53242,
+                "max_ns": 62312,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 57507,
+                "iqr_ns": 1359,
+                "min_ns": 55362,
+                "max_ns": 63593,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 56642,
+                "iqr_ns": 1400,
+                "min_ns": 54242,
+                "max_ns": 64513,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "burntpix": {
+        "workload_sha256": "3f585c5b17c74e5b04490c4956f1d2976480bb7772fe9415d0bbd051cef94d21",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 92399448,
+            "output_sha256": "227c7984600aa1fbe43ff32a205518157280508cf689aad79e5f47849797d50d",
+            "output_bytes": 192288,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 55434918,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 52711600,
+                "iqr_ns": 483698,
+                "min_ns": 51860897,
+                "max_ns": 53619115,
+                "sample_count": 23
+              },
+              {
+                "rep": 1,
+                "median_ns": 56848887.5,
+                "iqr_ns": 666456,
+                "min_ns": 56250349,
+                "max_ns": 57392033,
+                "sample_count": 22
+              },
+              {
+                "rep": 2,
+                "median_ns": 55434918,
+                "iqr_ns": 1468458,
+                "min_ns": 54475356,
+                "max_ns": 57326365,
+                "sample_count": 22
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 92399448,
+            "output_sha256": "227c7984600aa1fbe43ff32a205518157280508cf689aad79e5f47849797d50d",
+            "output_bytes": 192288,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 36274001,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 36962917,
+                "iqr_ns": 785430,
+                "min_ns": 35244630,
+                "max_ns": 38211246,
+                "sample_count": 33
+              },
+              {
+                "rep": 1,
+                "median_ns": 35860174.5,
+                "iqr_ns": 534921,
+                "min_ns": 35121251,
+                "max_ns": 36610369,
+                "sample_count": 34
+              },
+              {
+                "rep": 2,
+                "median_ns": 36274001,
+                "iqr_ns": 1691334,
+                "min_ns": 35493102,
+                "max_ns": 38031660,
+                "sample_count": 33
+              }
+            ]
+          }
+        }
+      },
+      "push0_proxy": {
+        "workload_sha256": "371a5aef30846f8898f5080a414a0dddf391bb6acf9a27c0af36763d60db6edf",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23652,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1370,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1360,
+                "iqr_ns": 40,
+                "min_ns": 1300,
+                "max_ns": 1480,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1400,
+                "iqr_ns": 40,
+                "min_ns": 1340,
+                "max_ns": 1530,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1370,
+                "iqr_ns": 49,
+                "min_ns": 1320,
+                "max_ns": 20990,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 23652,
+            "output_sha256": "a54942c8e365f3784f38b8d437f9d708290db60738b00cdcfb934c32d1be97f3",
+            "output_bytes": 0,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1370,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1370,
+                "iqr_ns": 60,
+                "min_ns": 1300,
+                "max_ns": 1540,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1390,
+                "iqr_ns": 60,
+                "min_ns": 1310,
+                "max_ns": 1511,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1340,
+                "iqr_ns": 50,
+                "min_ns": 1260,
+                "max_ns": 1501,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "precompile_ecrecover": {
+        "workload_sha256": "778b03d88c7f0717087cf582cc5321814bcf45d614c5f51851d39afb023c8920",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 25676,
+            "output_sha256": "0df1fed10fa2c4b0a57e4ba44b1a80bd44102bc5a7a57ad37646e09c7d5560c0",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 34981,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 34981,
+                "iqr_ns": 51,
+                "min_ns": 34901,
+                "max_ns": 41212,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 50842,
+                "iqr_ns": 19951,
+                "min_ns": 34842,
+                "max_ns": 61523,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 34981,
+                "iqr_ns": 60,
+                "min_ns": 34912,
+                "max_ns": 39801,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 25676,
+            "output_sha256": "0df1fed10fa2c4b0a57e4ba44b1a80bd44102bc5a7a57ad37646e09c7d5560c0",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 35006.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 35006.5,
+                "iqr_ns": 79,
+                "min_ns": 34911,
+                "max_ns": 42571,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 35062,
+                "iqr_ns": 61,
+                "min_ns": 34941,
+                "max_ns": 42002,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 34971,
+                "iqr_ns": 79,
+                "min_ns": 34841,
+                "max_ns": 43302,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "precompile_sha256": {
+        "workload_sha256": "4fec55deb378889698e201da386a5eb06c8c6fa3c936af63ca91893fd3116c71",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 61900,
+            "output_sha256": "ca9707d10c1af6eb2faaaca3ae90db147260baa420b89c5b3db75515acb0581d",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1320,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1320,
+                "iqr_ns": 20,
+                "min_ns": 1290,
+                "max_ns": 1400,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1310,
+                "iqr_ns": 30,
+                "min_ns": 1270,
+                "max_ns": 1430,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1360,
+                "iqr_ns": 30,
+                "min_ns": 1300,
+                "max_ns": 1460,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 61900,
+            "output_sha256": "ca9707d10c1af6eb2faaaca3ae90db147260baa420b89c5b3db75515acb0581d",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1360,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1360,
+                "iqr_ns": 40,
+                "min_ns": 1320,
+                "max_ns": 1490,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1350,
+                "iqr_ns": 20,
+                "min_ns": 1329,
+                "max_ns": 1450,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1360,
+                "iqr_ns": 30,
+                "min_ns": 1320,
+                "max_ns": 9140,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "precompile_modexp": {
+        "workload_sha256": "be68857bdea1060869ece0fe12e763461bd9569f09a24060e853549397d5edb8",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 3699628,
+            "output_sha256": "2c1ee0429ef0f728070c8bc9726cf78e2ef577bf4cc896174c31b1c075fef4c9",
+            "output_bytes": 256,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 1241407.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1249079,
+                "iqr_ns": 4340,
+                "min_ns": 1243918,
+                "max_ns": 1270669,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1240448,
+                "iqr_ns": 2710,
+                "min_ns": 1238808,
+                "max_ns": 1257329,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1241407.5,
+                "iqr_ns": 4430,
+                "min_ns": 1240088,
+                "max_ns": 1280369,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 3699628,
+            "output_sha256": "2c1ee0429ef0f728070c8bc9726cf78e2ef577bf4cc896174c31b1c075fef4c9",
+            "output_bytes": 256,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 1240783,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 1241498,
+                "iqr_ns": 2440,
+                "min_ns": 1239688,
+                "max_ns": 1259699,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 1240683.5,
+                "iqr_ns": 2530,
+                "min_ns": 1239018,
+                "max_ns": 1247688,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 1240783,
+                "iqr_ns": 3320,
+                "min_ns": 1232637,
+                "max_ns": 1256618,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "precompile_bn254_pairing": {
+        "workload_sha256": "b12c0b21f93cbd0c28ab7f0faec86d0d153e516e36decce4a6011deb8005e453",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 140120,
+            "output_sha256": "4eaddc8cfcdd27223821e3e31ab54b2416dd3b0c1a86afd7e8d6538ca1bd0a77",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 633409.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 632844.5,
+                "iqr_ns": 4900,
+                "min_ns": 626775,
+                "max_ns": 637625,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 633409.5,
+                "iqr_ns": 5710,
+                "min_ns": 626734,
+                "max_ns": 647355,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 644915,
+                "iqr_ns": 4470,
+                "min_ns": 638805,
+                "max_ns": 661246,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 140120,
+            "output_sha256": "4eaddc8cfcdd27223821e3e31ab54b2416dd3b0c1a86afd7e8d6538ca1bd0a77",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 634554.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 634554.5,
+                "iqr_ns": 4420,
+                "min_ns": 626634,
+                "max_ns": 665345,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 634459.5,
+                "iqr_ns": 5511,
+                "min_ns": 628454,
+                "max_ns": 726648,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 648130,
+                "iqr_ns": 4529,
+                "min_ns": 641965,
+                "max_ns": 650656,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "precompile_bls12_381": {
+        "workload_sha256": "d8401e200289e3e3bb0ab14c5e54dffd3afea7b7951e71ab33667c3f8564b004",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 29320,
+            "output_sha256": "48e52fcda98aa17f61824c676ed93c03a00a061d29c938a59e6820864a1ebef9",
+            "output_bytes": 128,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 4341,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 4341,
+                "iqr_ns": 41,
+                "min_ns": 4270,
+                "max_ns": 10260,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 6376,
+                "iqr_ns": 520,
+                "min_ns": 5080,
+                "max_ns": 13871,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 4320,
+                "iqr_ns": 49,
+                "min_ns": 4260,
+                "max_ns": 36871,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 29320,
+            "output_sha256": "48e52fcda98aa17f61824c676ed93c03a00a061d29c938a59e6820864a1ebef9",
+            "output_bytes": 128,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 4340,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 4340,
+                "iqr_ns": 30,
+                "min_ns": 4280,
+                "max_ns": 11091,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 4320,
+                "iqr_ns": 40,
+                "min_ns": 4270,
+                "max_ns": 12091,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 4450,
+                "iqr_ns": 40,
+                "min_ns": 4370,
+                "max_ns": 4591,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "loop_arithmetic": {
+        "workload_sha256": "0b3d523f2e50e1f50d505ed5babc7c3d44d79ddd18a7742f739819e10aec83fb",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 154141,
+            "output_sha256": "28a479c42bdc4645a445d220af20704db55554915e8c8561989812d8d20b51cc",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 131115,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 131115,
+                "iqr_ns": 501,
+                "min_ns": 129825,
+                "max_ns": 146636,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 131105,
+                "iqr_ns": 490,
+                "min_ns": 129805,
+                "max_ns": 164186,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 131415,
+                "iqr_ns": 860,
+                "min_ns": 129385,
+                "max_ns": 146466,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 154141,
+            "output_sha256": "28a479c42bdc4645a445d220af20704db55554915e8c8561989812d8d20b51cc",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 113725,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 113714.5,
+                "iqr_ns": 320,
+                "min_ns": 113195,
+                "max_ns": 139326,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 113734.5,
+                "iqr_ns": 701,
+                "min_ns": 112655,
+                "max_ns": 219329,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 113725,
+                "iqr_ns": 309,
+                "min_ns": 112584,
+                "max_ns": 125605,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "loop_memory": {
+        "workload_sha256": "a56344b4127f0e4434faada8b53a9c00d80775ca5907ece8a4413ee599ee2e56",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 143910,
+            "output_sha256": "5333b164619cb0a5ea91f4d77f4d7ed926b632fb3cc69586dc5facf105f9b601",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 88734,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 88753,
+                "iqr_ns": 61,
+                "min_ns": 88654,
+                "max_ns": 115904,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 88714,
+                "iqr_ns": 70,
+                "min_ns": 88633,
+                "max_ns": 94084,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 88734,
+                "iqr_ns": 70,
+                "min_ns": 88633,
+                "max_ns": 113555,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 143910,
+            "output_sha256": "5333b164619cb0a5ea91f4d77f4d7ed926b632fb3cc69586dc5facf105f9b601",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 50272,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 50252,
+                "iqr_ns": 210,
+                "min_ns": 49761,
+                "max_ns": 58012,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 50277.5,
+                "iqr_ns": 170,
+                "min_ns": 50042,
+                "max_ns": 55432,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 50272,
+                "iqr_ns": 170,
+                "min_ns": 49982,
+                "max_ns": 55542,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "loop_storage": {
+        "workload_sha256": "2605ae46f45c9af5b9e3405ef58e00e419be1a942ddd6866af010876a6f4b361",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 427409,
+            "output_sha256": "218226919d8fdd2a207f5376017426e5d6e7851adc3992a9bfed02c5c39b4dd6",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 89593,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 90344,
+                "iqr_ns": 6241,
+                "min_ns": 85174,
+                "max_ns": 105684,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 89593,
+                "iqr_ns": 6331,
+                "min_ns": 84893,
+                "max_ns": 130595,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 86743,
+                "iqr_ns": 6450,
+                "min_ns": 84553,
+                "max_ns": 100624,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 427409,
+            "output_sha256": "218226919d8fdd2a207f5376017426e5d6e7851adc3992a9bfed02c5c39b4dd6",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 77013,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 74237.5,
+                "iqr_ns": 6300,
+                "min_ns": 71903,
+                "max_ns": 95473,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 85784,
+                "iqr_ns": 6421,
+                "min_ns": 80553,
+                "max_ns": 96004,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 77013,
+                "iqr_ns": 6400,
+                "min_ns": 72313,
+                "max_ns": 98853,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      },
+      "loop_staticcall": {
+        "workload_sha256": "6e981c3fa9fcd7201802af100049595bf465a8fe2060f4bce7ecd22fbcaded77",
+        "excluded_affinity_rounds": [],
+        "results": {
+          "evm2": {
+            "engine": "evm2",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 68576,
+            "output_sha256": "4f3707696341d9a6f1724eec6cc3b29751045e6feacffbc5c83441281d19cf45",
+            "output_bytes": 32,
+            "binary_sha256": "6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d",
+            "median_ns": 58082,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 59942.5,
+                "iqr_ns": 2579,
+                "min_ns": 58122,
+                "max_ns": 84644,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 57677,
+                "iqr_ns": 670,
+                "min_ns": 56593,
+                "max_ns": 87973,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 58082,
+                "iqr_ns": 811,
+                "min_ns": 57073,
+                "max_ns": 81753,
+                "sample_count": 150
+              }
+            ]
+          },
+          "evm2-nightly": {
+            "engine": "evm2-nightly",
+            "status": "ok",
+            "success": true,
+            "jit_compiled": false,
+            "gas_used": 68576,
+            "output_sha256": "4f3707696341d9a6f1724eec6cc3b29751045e6feacffbc5c83441281d19cf45",
+            "output_bytes": 32,
+            "binary_sha256": "5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad",
+            "median_ns": 50546.5,
+            "runs": [
+              {
+                "rep": 0,
+                "median_ns": 50546.5,
+                "iqr_ns": 620,
+                "min_ns": 49661,
+                "max_ns": 56722,
+                "sample_count": 150
+              },
+              {
+                "rep": 1,
+                "median_ns": 50257,
+                "iqr_ns": 510,
+                "min_ns": 49211,
+                "max_ns": 55742,
+                "sample_count": 150
+              },
+              {
+                "rep": 2,
+                "median_ns": 51447,
+                "iqr_ns": 620,
+                "min_ns": 50052,
+                "max_ns": 56522,
+                "sample_count": 150
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "blocks": {
+    "bundle_sha256": "0d5f37acd48cef2568ffa25cfcfeeb16d0c842ecd02c1531fe32e6c6876ef184",
+    "excluded_affinity_rounds": [
+      4,
+      7
+    ],
+    "results": {
+      "evm2": {
+        "engine": "evm2",
+        "status": "ok",
+        "gas": 2973053521,
+        "total": 29560,
+        "verified": 29560,
+        "binary_sha256": "1a4c747bf63b9e5ad6bdce538ff7115c0f29a4eef246d56285218f7c67effe6c",
+        "cold": 1428.3932,
+        "warm": 1415.064623,
+        "runs": [
+          {
+            "round": 0,
+            "cold_ms": 1508.66038,
+            "warm_median_ms": 1447.106908
+          },
+          {
+            "round": 1,
+            "cold_ms": 1445.286584,
+            "warm_median_ms": 1442.850661
+          },
+          {
+            "round": 2,
+            "cold_ms": 1404.776447,
+            "warm_median_ms": 1412.755502
+          },
+          {
+            "round": 3,
+            "cold_ms": 1418.485803,
+            "warm_median_ms": 1408.865475
+          },
+          {
+            "round": 5,
+            "cold_ms": 1418.758937,
+            "warm_median_ms": 1415.70262
+          },
+          {
+            "round": 6,
+            "cold_ms": 1428.184359,
+            "warm_median_ms": 1412.1134049999998
+          },
+          {
+            "round": 8,
+            "cold_ms": 1430.715339,
+            "warm_median_ms": 1414.426626
+          },
+          {
+            "round": 9,
+            "cold_ms": 1428.602041,
+            "warm_median_ms": 1425.42291
+          }
+        ]
+      },
+      "evm2-nightly": {
+        "engine": "evm2-nightly",
+        "status": "ok",
+        "gas": 2973053521,
+        "total": 29560,
+        "verified": 29560,
+        "binary_sha256": "322a711a410616e22f2a59bb9b7abfbc83cf92615689ac326169928292416e0c",
+        "cold": 1313.5777905,
+        "warm": 1305.5054405,
+        "runs": [
+          {
+            "round": 0,
+            "cold_ms": 1309.22449,
+            "warm_median_ms": 1329.569338
+          },
+          {
+            "round": 1,
+            "cold_ms": 1279.07945,
+            "warm_median_ms": 1278.837471
+          },
+          {
+            "round": 2,
+            "cold_ms": 1318.496848,
+            "warm_median_ms": 1347.902242
+          },
+          {
+            "round": 3,
+            "cold_ms": 1280.1820180000002,
+            "warm_median_ms": 1271.949273
+          },
+          {
+            "round": 5,
+            "cold_ms": 1314.094398,
+            "warm_median_ms": 1305.422086
+          },
+          {
+            "round": 6,
+            "cold_ms": 1322.416638,
+            "warm_median_ms": 1305.5887950000001
+          },
+          {
+            "round": 8,
+            "cold_ms": 1313.061183,
+            "warm_median_ms": 1297.204866
+          },
+          {
+            "round": 9,
+            "cold_ms": 1320.003009,
+            "warm_median_ms": 1316.620839
+          }
+        ]
+      }
+    }
+  },
+  "evidence": [
+    {
+      "path": "benchmarks/evm2-evidence/env.json.gz",
+      "sha256": "99bbab28d15a8f0147b259d8765edb3d1feb4fe843a31be6e98b6f2640c6140f",
+      "uncompressed_sha256": "c453269e13e74a36c2491a6d8858a9b8e557d3e87a595bfc8b9c0518ea47a9fd"
+    },
+    {
+      "path": "benchmarks/evm2-evidence/compare.jsonl.gz",
+      "sha256": "e9b46d347121c6b8618b5118d451d2cc15185e5dae1866b9aa0066f76cacbf08",
+      "uncompressed_sha256": "4be133be68a6b59d48067280478088c001e5893a48824ebe40bb1d4f685a010a"
+    },
+    {
+      "path": "benchmarks/evm2-evidence/blocks.jsonl.gz",
+      "sha256": "a5248790c7d740258bdcafde098c8f10984cff5353e15c8573cf7357fd55b82f",
+      "uncompressed_sha256": "0dab09f462cdc221c623dc26fc9fc0a3f3e281ddfc02efee7abc27cc8d35a2cd"
+    },
+    {
+      "path": "benchmarks/evm2-evidence/provenance.json.gz",
+      "sha256": "9e900c3e9df3f465d264cdfc237db91e668b458734ba5a68470b2808cefe95cd",
+      "uncompressed_sha256": "3602992f31cf8e321bb938bf0f92782a849b967c7f6d81d2bf55c66baeb81aa5"
+    }
+  ]
+}
