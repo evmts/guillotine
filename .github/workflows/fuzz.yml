@@ -21,7 +21,11 @@ jobs:
   zig-fuzz-ubuntu:
     name: Zig Native --fuzz & Multi-Threaded Campaign (Ubuntu)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,8 +40,30 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Zig
+        uses: actions/cache@v4
+        with:
+          path: |
+            .smithers/cache/tools/zig/global
+            .smithers/cache/tools/zig/local
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-
+
       - name: Run Zig fuzz corpus & leak regression suite
-        run: zig build test-fuzz
+        run: zig build test-fuzz -j1
 
       - name: Run multi-threaded cross-subsystem fuzz campaign
         env:
@@ -48,7 +74,7 @@ jobs:
             ''|*[!0-9]*) echo "::error::duration_seconds must be a positive integer" >&2; exit 1 ;;
           esac
           THREADS_INPUT="$(nproc)"
-          zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds="$SECONDS_INPUT" --threads="$THREADS_INPUT"
+          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -- --seconds="$SECONDS_INPUT" --threads="$THREADS_INPUT"
 
       - name: Run Zig LLVM coverage-guided --fuzz on differential EVM & precompiles
         env:

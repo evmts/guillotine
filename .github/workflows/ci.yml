@@ -204,7 +204,7 @@ jobs:
       - name: Rust workspace tests
         run: cargo test --locked
       - name: Build
-        run: zig build
+        run: zig build -j1
       - name: Unit tests
         if: ${{ !cancelled() }}
         run: zig build test-unit
