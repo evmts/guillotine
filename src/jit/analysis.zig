@@ -202,8 +202,17 @@ pub fn kindTable(options: Options) KindTable {
     const gated = [_]struct { first: u8, last: u8, enabled: bool }{
         .{ .first = 0x1B, .last = 0x1D, .enabled = options.shifts },
         .{ .first = 0x1E, .last = 0x1E, .enabled = options.clz },
+        .{ .first = 0x3D, .last = 0x3E, .enabled = options.byzantium_stateful },
+        .{ .first = 0x3F, .last = 0x3F, .enabled = options.constantinople_stateful },
+        .{ .first = 0x46, .last = 0x47, .enabled = options.istanbul_stateful },
+        .{ .first = 0x48, .last = 0x48, .enabled = options.london_stateful },
+        .{ .first = 0x49, .last = 0x4A, .enabled = options.cancun_stateful },
+        .{ .first = 0x5C, .last = 0x5D, .enabled = options.cancun_stateful },
         .{ .first = 0x5E, .last = 0x5E, .enabled = options.mcopy },
         .{ .first = 0x5F, .last = 0x5F, .enabled = options.push0 },
+        .{ .first = 0xF4, .last = 0xF4, .enabled = options.delegatecall },
+        .{ .first = 0xF5, .last = 0xF5, .enabled = options.constantinople_stateful },
+        .{ .first = 0xFA, .last = 0xFA, .enabled = options.byzantium_stateful },
         .{ .first = 0xFD, .last = 0xFD, .enabled = options.revert },
     };
     for (gated) |gate| {

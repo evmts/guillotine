@@ -333,3 +333,72 @@ pub fn compile(allocator: std.mem.Allocator, code: []const u8, options: Options)
         else => null,
     };
 }
+
+test "block 0 loop header checks underflow and loads carried values on initial entry" {
+    if (!native_supported) return;
+    const allocator = std.testing.allocator;
+
+    // 1. JUMPDEST, DUP1, PUSH0, MSTORE, PUSH0, PUSH0, JUMPI, PUSH1 32, PUSH0, RETURN
+    // Block 0 is a loop header with carry=1, min_stack=1. Empty stack must underflow,
+    // never reading host registers (x0 = &ctx) or returning memory.
+    const leak_repro = [_]u8{ 0x5B, 0x80, 0x5F, 0x52, 0x5F, 0x5F, 0x57, 0x60, 0x20, 0x5F, 0xF3 };
+    var p1 = (try compile(allocator, &leak_repro, .{})).?;
+    defer p1.deinit();
+    var f1: root.Frame = undefined;
+    f1.init(100_000, &.{}, &root.default_helpers);
+    defer f1.deinit();
+    try std.testing.expectEqual(root.ExitCode.stack_underflow, p1.run(&f1.ctx));
+    try std.testing.expectEqual(@as(usize, 0), f1.output().len);
+
+    // 2. JUMPDEST, DUP3, PUSH0, PUSH0, JUMPI, STOP
+    // Block 0 has carry=3, min_stack=3. Must underflow without writing past stack_base
+    // into JitContext.
+    const oob_repro = [_]u8{ 0x5B, 0x82, 0x5F, 0x5F, 0x57, 0x00 };
+    var p2 = (try compile(allocator, &oob_repro, .{})).?;
+    defer p2.deinit();
+    var f2: root.Frame = undefined;
+    f2.init(100_000, &.{}, &root.default_helpers);
+    defer f2.deinit();
+    const saved_base = f2.ctx.stack_base;
+    const saved_helpers = f2.ctx.helpers;
+    try std.testing.expectEqual(root.ExitCode.stack_underflow, p2.run(&f2.ctx));
+    try std.testing.expectEqual(saved_base, f2.ctx.stack_base);
+    try std.testing.expectEqual(saved_helpers, f2.ctx.helpers);
+
+    // 3. Same program with 3 pre-pushed items must load them from memory via blockLabel(0).
+    var f3: root.Frame = undefined;
+    f3.init(100_000, &.{}, &root.default_helpers);
+    defer f3.deinit();
+    try f3.push(0x1111);
+    try f3.push(0x2222);
+    try f3.push(0x3333);
+    try std.testing.expectEqual(root.ExitCode.stop, p2.run(&f3.ctx));
+    try std.testing.expectEqual(@as(usize, 4), f3.stackItems().len);
+    try std.testing.expectEqual(@as(u256, 0x1111), f3.stackItems()[0]);
+    try std.testing.expectEqual(@as(u256, 0x3333), f3.stackItems()[1]);
+}
+
+test "stateful opcodes are fork-gated to invalid before their activating fork" {
+    const allocator = std.testing.allocator;
+    const berlin_stateful = blk: {
+        var opts = Options.forFork(.berlin);
+        opts.stateful = true;
+        break :blk opts;
+    };
+    const kinds = analysis.kindTable(berlin_stateful);
+    // BASEFEE (0x48) is London+, TLOAD/TSTORE (0x5C/0x5D) are Cancun+.
+    try std.testing.expectEqual(analysis.Kind.invalid, kinds[0x48]);
+    try std.testing.expectEqual(analysis.Kind.invalid, kinds[0x5C]);
+    try std.testing.expectEqual(analysis.Kind.invalid, kinds[0x5D]);
+    // CHAINID (0x46) is Istanbul+ so active on Berlin.
+    try std.testing.expect(kinds[0x46] != .invalid);
+
+    if (!native_supported) return;
+    // Compiling BASEFEE on Berlin (stateful=true) must halt with invalid_opcode.
+    var prog = (try compile(allocator, &.{0x48}, berlin_stateful)).?;
+    defer prog.deinit();
+    var frame: root.Frame = undefined;
+    frame.init(100_000, &.{}, &root.default_helpers);
+    defer frame.deinit();
+    try std.testing.expectEqual(root.ExitCode.invalid_opcode, prog.run(&frame.ctx));
+}

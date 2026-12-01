@@ -127,7 +127,11 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             @setEvalBranchQuota(20_000);
             var table: [256]u32 = @splat(0);
             for (&table, 0..) |*gas, op| {
-                gas.* = @intCast(fork_gas.staticGas(hardfork, @intCast(op), opcode_data.OPCODE_INFO[op].gas_cost));
+                const opcode: u8 = @intCast(op);
+                gas.* = if (fork_gas.isOpcodeDefined(hardfork, opcode))
+                    @intCast(fork_gas.staticGas(hardfork, opcode, opcode_data.OPCODE_INFO[op].gas_cost))
+                else
+                    0;
             }
             break :blk table;
         };

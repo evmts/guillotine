@@ -47,6 +47,18 @@ pub const Options = struct {
     shifts: bool = true,
     /// REVERT (Byzantium). When false, 0xFD is an undefined opcode.
     revert: bool = true,
+    /// DELEGATECALL (Homestead). When false, 0xF4 is an undefined opcode.
+    delegatecall: bool = true,
+    /// RETURNDATASIZE, RETURNDATACOPY, STATICCALL (Byzantium).
+    byzantium_stateful: bool = true,
+    /// EXTCODEHASH, CREATE2 (Constantinople).
+    constantinople_stateful: bool = true,
+    /// CHAINID, SELFBALANCE (Istanbul).
+    istanbul_stateful: bool = true,
+    /// BASEFEE (London).
+    london_stateful: bool = true,
+    /// BLOBHASH, BLOBBASEFEE, TLOAD, TSTORE (Cancun).
+    cancun_stateful: bool = true,
     /// Set false when the host has no KECCAK256 helper; KECCAK256 then makes
     /// the code ineligible.
     keccak256: bool = true,
@@ -75,6 +87,12 @@ pub const Options = struct {
             .clz = fork.isAtLeast(.osaka),
             .shifts = fork.isAtLeast(.constantinople),
             .revert = fork.isAtLeast(.byzantium),
+            .delegatecall = fork.isAtLeast(.homestead),
+            .byzantium_stateful = fork.isAtLeast(.byzantium),
+            .constantinople_stateful = fork.isAtLeast(.constantinople),
+            .istanbul_stateful = fork.isAtLeast(.istanbul),
+            .london_stateful = fork.isAtLeast(.london),
+            .cancun_stateful = fork.isAtLeast(.cancun),
             .exp_byte_gas = if (fork.isAtLeast(.spurious_dragon)) exp_byte_gas_eip160 else exp_byte_gas_frontier,
         };
     }
@@ -113,10 +131,16 @@ test "forFork switches EXP byte gas exactly at Spurious Dragon" {
 test "forFork enables each opcode from its fork" {
     const Case = struct { before: Fork, from: Fork, field: []const u8 };
     inline for ([_]Case{
+        .{ .before = .frontier, .from = .homestead, .field = "delegatecall" },
         .{ .before = .spurious_dragon, .from = .byzantium, .field = "revert" },
+        .{ .before = .spurious_dragon, .from = .byzantium, .field = "byzantium_stateful" },
         .{ .before = .byzantium, .from = .constantinople, .field = "shifts" },
+        .{ .before = .byzantium, .from = .constantinople, .field = "constantinople_stateful" },
+        .{ .before = .petersburg, .from = .istanbul, .field = "istanbul_stateful" },
+        .{ .before = .berlin, .from = .london, .field = "london_stateful" },
         .{ .before = .merge, .from = .shanghai, .field = "push0" },
         .{ .before = .shanghai, .from = .cancun, .field = "mcopy" },
+        .{ .before = .shanghai, .from = .cancun, .field = "cancun_stateful" },
         .{ .before = .prague, .from = .osaka, .field = "clz" },
     }) |case| {
         try std.testing.expect(!@field(Options.forFork(case.before), case.field));

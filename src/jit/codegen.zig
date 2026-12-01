@@ -260,6 +260,9 @@ pub const Codegen = struct {
         try e.ldr(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.ldr(R.helpers, R.ctx, ctxOffset("helpers"));
         try e.ldr(R.budget, R.ctx, ctxOffset("instruction_budget"));
+        if (self.an.blocks.items.len > 0 and self.an.blocks.items[0].carry > 0) {
+            try self.b(blockLabel(0));
+        }
     }
 
     fn exits(self: *Codegen) Error!void {
