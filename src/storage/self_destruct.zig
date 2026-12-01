@@ -131,9 +131,9 @@ pub const SelfDestruct = struct {
     }
 
     /// Clear all marked contracts (used for testing/cleanup)
-    pub fn clear(self: *SelfDestruct) void {
-        self.destructions.clearRetainingCapacity();
-        self.replaced.clearRetainingCapacity();
+    pub inline fn clear(self: *SelfDestruct) void {
+        if (self.destructions.count() != 0) self.destructions.clearRetainingCapacity();
+        if (self.replaced.items.len != 0) self.replaced.clearRetainingCapacity();
     }
 };
 

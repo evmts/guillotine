@@ -4,37 +4,22 @@
 //! raw bytecode on the frame's pooled stack and memory, so a cold call pays nothing
 //! per byte of code it does not execute.
 //!
-//! Consensus rules live in one place. The interpreter owns only the instructions
-//! whose semantics are a stack shuffle or one word operation (PUSH, DUP, SWAP, POP,
-//! the simple arithmetic, comparison and bitwise opcodes, JUMP, JUMPI, JUMPDEST, PC,
-//! GAS). Every other instruction runs the Tier 1 handler itself (`delegate`): the
-//! handler is entered on a two-item schedule whose second item hands control back.
-//! Static gas comes from the table the schedule builder charges blocks from
-//! (`OPCODE_INFO` through `fork_gas.staticGas`), and the same predicate decides which
-//! bytes are instructions on the configured fork.
-//!
-//! Tier 0 charges static gas and checks stack bounds per instruction; Tier 1 does
-//! both per basic block. The two agree on every outcome: an exceptional halt
-//! consumes all gas and reverts the frame whichever instruction of a block detects
-//! it, and the instructions that observe gas (GAS, CALL*, CREATE*, SSTORE) end
-//! their Tier 1 block.
-//!
-//! JUMPDEST analysis is lazy. Nothing is scanned until the first JUMP or JUMPI, and
-//! then only the code up to the jump target (`JumpDests`).
-//!
-//! The interpreter is also the driver of Tier 1 by basic block (`BlockSchedule`). It
-//! reports every block entry to the code's schedule: the first visit of a block runs
-//! here, the second runs here once more while the schedule derives and publishes the
-//! block's Tier 1 items, and from the third on the published block runs. A published
-//! block that reaches a block which is not ready leaves back to this loop, at a block
-//! entry, so each block's static gas is charged by exactly one tier per visit. A loop
-//! counts its visits inside one call, so no separate on-stack replacement exists.
+//! Unseen cold calls execute in `tco_tier0.zig` — a `preserve_none` tail-call (TCO)
+//! interpreter with top-of-stack cached in registers and lazy JUMPDEST validation —
+//! without allocating a `BlockSchedule`. When a single backward-jump target loops 6+
+//! times (or a contract reaches the cache admission threshold), execution promotes
+//! into `BlockSchedule` (`executeWithSchedule`), which publishes hot blocks into Tier 1.
 const std = @import("std");
 const opcode_data = @import("../opcodes/opcode_data.zig");
 const Opcode = opcode_data.Opcode;
 const fork_gas = @import("fork_gas.zig");
 const handler_abi = @import("../preprocessor/handler_abi.zig");
 const block_schedule = @import("block_schedule.zig");
+const wide_arith = @import("../core/wide_arith.zig");
+const verified_ops = @import("../core/verified_ops.zig");
+const memory_mod = @import("../memory/memory.zig");
+const slot_hash = @import("../storage/slot_hash.zig");
+const tco_tier0 = @import("tco_tier0.zig");
 
 /// Largest code whose JUMPDEST bitmap fits the interpreter's own stack buffer: the
 /// EIP-170 contract size limit.
@@ -50,26 +35,6 @@ const instruction_len: [256]u8 = table: {
 };
 
 /// Lazily validated JUMPDESTs of one code, one bit per code byte.
-///
-/// A 0x5B byte is a JUMPDEST unless it is PUSH data, and whether a byte is PUSH data
-/// depends on how the code before it decodes. Decoding the whole prefix costs time
-/// proportional to the code, which a cold call that makes a few jumps should not pay.
-/// A jump target is therefore validated locally:
-///
-/// 1. `provablyStartsInstruction` finds a position at or just below the target that
-///    is an instruction boundary whatever precedes it: no byte in the 32 before it is
-///    a PUSH long enough to cover it.
-/// 2. Decoding forward from that boundary either lands exactly on the target (it
-///    starts an instruction) or steps over it (it is PUSH data).
-///
-/// Validated targets are remembered in `bits`. When no provable boundary lies within
-/// `sync_search_limit` bytes below a target (code dense in wide PUSH bytes), the
-/// prefix scan `scanThrough` decides instead. `scanned` is an instruction boundary:
-/// every JUMPDEST below it has its bit set, so the prefix is decoded at most once
-/// and the work of all lookups is bounded by the code length.
-///
-/// The set holds no reference to the code: every call names it. One set then serves
-/// every frame that runs the same code, whichever copy of the bytes a frame holds.
 pub const JumpDests = struct {
     bits: []u8,
     scanned: usize = 0,
@@ -99,9 +64,6 @@ pub const JumpDests = struct {
     }
 
     const Window = @Vector(32, u8);
-    /// For window index `j`, the byte sits `32 - j` positions before the position
-    /// under test and covers it when it is PUSHn with `n >= 32 - j`, that is a byte
-    /// in `0x5F + (32 - j) ..= 0x7F`.
     const cover_first: Window = table: {
         var first: [32]u8 = undefined;
         for (&first, 0..) |*byte, j| byte.* = 0x5F + (32 - j);
@@ -113,11 +75,7 @@ pub const JumpDests = struct {
         break :table span;
     };
 
-    /// True when `pc` starts an instruction whatever the code before it is: none of
-    /// the up to 32 bytes before it is a PUSH opcode byte whose immediate would
-    /// reach `pc`. A byte that is PUSH data lies within the immediate of a PUSH
-    /// opcode at most 32 bytes before it, so a position no such byte can cover is
-    /// not data. False says nothing: the position may still start an instruction.
+    /// True when `pc` starts an instruction whatever the code before it is.
     pub fn provablyStartsInstruction(code: []const u8, pc: usize) bool {
         if (pc >= 32) {
             const window: Window = code[pc - 32 ..][0..32].*;
@@ -131,9 +89,7 @@ pub const JumpDests = struct {
         return true;
     }
 
-    /// Decode instructions until the boundary is past `target`, recording every
-    /// JUMPDEST. Every step moves `scanned` forward, so the loop ends after at most
-    /// `code.len` steps.
+    /// Decode instructions until the boundary is past `target`, recording every JUMPDEST.
     fn scanThrough(self: *JumpDests, code: []const u8, target: usize) void {
         var pc = self.scanned;
         while (pc <= target and pc < code.len) {
@@ -144,38 +100,47 @@ pub const JumpDests = struct {
         self.scanned = pc;
     }
 
-    /// True when `target` is a JUMPDEST instruction of `code` (not a 0x5B byte of
-    /// PUSH data). `code` is the code the set was made for, on every call.
-    pub fn contains(self: *JumpDests, code: []const u8, target: usize) bool {
-        if (target >= code.len) return false;
-        if (code[target] != 0x5B) return false;
-        if (self.isMarked(target)) return true;
-        // Below the scanned prefix every JUMPDEST is marked.
-        if (target < self.scanned) return false;
+    pub const LocalResult = enum { valid, invalid, need_scan };
 
-        // Position 0 always starts an instruction, so `boundary` never wraps.
+    /// Stateless local validation of a jump target without touching any bitmap.
+    pub fn validateLocal(code: []const u8, target: usize) LocalResult {
+        if (target >= code.len or code[target] != 0x5B) return .invalid;
         var boundary = target;
         var tries: usize = 0;
         while (!provablyStartsInstruction(code, boundary)) : (boundary -= 1) {
-            if (tries == sync_search_limit) {
-                self.scanThrough(code, target);
-                return self.isMarked(target);
-            }
+            if (tries == sync_search_limit) return .need_scan;
             tries += 1;
         }
         var pc = boundary;
         while (pc < target) pc += instruction_len[code[pc]];
-        if (pc != target) return false;
-        self.mark(target);
-        return true;
+        return if (pc == target) .valid else .invalid;
+    }
+
+    /// True when `target` is a JUMPDEST instruction of `code` (not a 0x5B byte of PUSH data).
+    pub fn contains(self: *JumpDests, code: []const u8, target: usize) bool {
+        if (target >= code.len) return false;
+        if (code[target] != 0x5B) return false;
+        if (self.isMarked(target)) return true;
+        if (target < self.scanned) return false;
+
+        switch (validateLocal(code, target)) {
+            .valid => {
+                self.mark(target);
+                return true;
+            },
+            .invalid => return false,
+            .need_scan => {
+                self.scanThrough(code, target);
+                return self.isMarked(target);
+            },
+        }
     }
 };
 
-/// `BytecodeType` is the EVM's `Bytecode` specialization (fork, fusion setting): the
-/// block schedule derives Tier 1 items with it, and its block rules are the ones
-/// this interpreter reports block entries by.
+/// `BytecodeType` is the EVM's `Bytecode` specialization (fork, fusion setting).
 pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type) type {
     return struct {
+        const Self = @This();
         const Item = FrameType.Dispatch.Item;
         const Word = FrameType.WordType;
         const Gas = FrameType.GasType;
@@ -183,45 +148,47 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         const hardfork = FrameType.config.hardfork;
         const stack_capacity: usize = FrameType.Stack.stack_capacity;
         const Iterator = BytecodeType.Iterator;
+        pub const inline_bitmap_bytes = @import("baseline_interpreter.zig").inline_bitmap_bytes;
 
         /// The Tier 1 schedule this interpreter builds block by block.
         pub const Blocks = block_schedule.BlockSchedule(FrameType, BytecodeType);
+        const Tco = tco_tier0.TcoTier0(FrameType, Self);
 
-        /// True when this frame configuration can run in Tier 0. Without gas checks
-        /// (a Debug-only setting) gas no longer bounds the loop, and the inline
-        /// instructions are written for 256-bit words.
+        /// True when this frame configuration can run in Tier 0.
         pub const supported = Word == u256 and !FrameType.gas_checks_disabled;
 
         /// How the frame stopped.
         pub const Outcome = union(enum) {
-            /// The frame ended. `frame.stack` and `frame.gas_remaining` are current.
             exit: ExitCode,
-            /// A block could not be published: the host is out of memory, or the
-            /// analysis broke one of its own invariants. Not an EVM outcome.
             fault: Blocks.Error,
         };
 
         /// What the interpreter needs to know about one opcode byte before it runs.
-        const OpInfo = struct {
-            /// Static gas on the configured fork.
-            gas: u32,
-            /// Stack items the instruction reads.
-            need: u8,
-            /// Stack items it adds on top of the height it started with (0 or 1).
-            grow: u8,
-            /// The byte does not continue the block it is met in: it is not an
-            /// instruction on the configured fork (`invalid`), or it is a JUMPDEST,
-            /// which starts the next block.
+        /// Packed into 4 bytes so the entire 256-entry table fits in 1 KiB.
+        pub const OpInfo = packed struct(u32) {
+            gas: u16,
+            need: u5,
+            grow: u1,
             boundary: bool,
-            /// Not an instruction on the configured fork: halts and consumes all gas.
             invalid: bool,
-            /// Execution continues at the next instruction in a new block.
             ends_block: bool,
+            _pad: u7 = 0,
         };
 
-        /// One entry per opcode byte. The static gas and the `invalid` predicate are
-        /// the ones the schedule builders charge and end blocks with.
-        const op_table: [256]OpInfo = table: {
+        const hashed_storage = @hasDecl(FrameType.Evm, "access_storage_slot_hashed") and
+            @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed");
+        const memory_limit: u64 = @min(FrameType.Memory.MEMORY_LIMIT, std.math.maxInt(u32));
+        const sload_base_gas: u64 = opcode_data.OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost;
+
+        /// Metadata enabling lazy promotion of an uncached cold call into a `BlockSchedule`.
+        pub const ColdTarget = struct {
+            address: @FieldType(FrameType, "contract_address"),
+            code_hash: ?[32]u8,
+            allow_promote: bool,
+        };
+
+        /// One entry per opcode byte.
+        pub const op_table: [256]OpInfo = table: {
             @setEvalBranchQuota(200_000);
             var entries: [256]OpInfo = undefined;
             for (&entries, 0..) |*entry, byte| {
@@ -244,10 +211,13 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                     need = opcode - 0x90 + 2;
                     grow = 0;
                 }
+                const static_gas = fork_gas.staticGas(hardfork, opcode, info.gas_cost);
+                if (static_gas > std.math.maxInt(u16)) @compileError("static gas exceeds u16");
+                if (grow > 1) @compileError("an EVM instruction grows the stack by at most one item");
                 entry.* = .{
-                    .gas = @intCast(fork_gas.staticGas(hardfork, opcode, info.gas_cost)),
-                    .need = need,
-                    .grow = grow,
+                    .gas = @intCast(static_gas),
+                    .need = @intCast(need),
+                    .grow = @intCast(grow),
                     .boundary = invalid or opcode == 0x5B,
                     .invalid = invalid,
                     .ends_block = Iterator.endsBlockWithFallthrough(opcode),
@@ -259,22 +229,14 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         comptime {
             @setEvalBranchQuota(20_000);
             for (op_table, 0..) |entry, byte| {
-                if (entry.grow > 1) @compileError("an EVM instruction grows the stack by at most one item");
-                // Both tiers must cut code into the same blocks.
                 if (entry.invalid != Iterator.halts_as_invalid[byte]) {
                     @compileError("Tier 0 and the schedule builders disagree on which opcodes are invalid");
                 }
             }
         }
 
-        /// Static gas of a JUMPDEST, which its block charges.
         const jumpdest_gas: Gas = @intCast(op_table[0x5B].gas);
 
-        /// Second item of the two-item schedule a delegated instruction runs on.
-        /// The Tier 1 handler tail-calls it as its "next instruction". It writes the
-        /// register state back to the frame and records its own cursor in
-        /// `frame.dispatch`, which is how `delegate` tells "the instruction
-        /// finished" from "the handler ended the frame".
         fn landing(
             frame: *FrameType,
             cursor: [*]const Item,
@@ -292,19 +254,15 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             return .stop;
         }
 
-        /// The immediate of the PUSH at `pc` with `size` immediate bytes. Bytes past
-        /// the end of the code read as zero.
-        inline fn pushValue(code: []const u8, pc: usize, size: usize) Word {
-            // A whole word of code follows the opcode: read it at once and drop
-            // the bytes past the immediate. `size` is 2 to 32 here.
+        pub inline fn pushValue(code: []const u8, pc: usize, size: usize) Word {
             if (code.len >= 33 and pc < code.len - 32) {
-                const word = std.mem.readInt(u256, code[pc + 1 ..][0..32], .big);
+                const word = memory_mod.loadWordBigEndian(code[pc + 1 ..][0..32]);
                 return word >> @intCast((32 - size) * 8);
             }
             var bytes: [32]u8 = @splat(0);
             const available = @min(size, code.len - pc - 1);
             @memcpy(bytes[32 - size ..][0..available], code[pc + 1 ..][0..available]);
-            return std.mem.readInt(u256, &bytes, .big);
+            return memory_mod.loadWordBigEndian(&bytes);
         }
 
         inline fn finish(frame: *FrameType, sp: [*]Word, gas: Gas, code: ExitCode) Outcome {
@@ -313,17 +271,157 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             return .{ .exit = code };
         }
 
-        /// Run `code` in `frame` until the frame ends.
-        ///
-        /// `blocks` is the code's block schedule and `emit` the buffer its emissions
-        /// use. With a schedule, every block entry is reported to it and published
-        /// blocks run in Tier 1 (see `BlockSchedule`). Without one the whole frame
-        /// is interpreted here and nothing is translated.
-        ///
-        /// Without a schedule the interpreter makes no heap allocation for code up
-        /// to `inline_bitmap_code_len` bytes; longer code takes its JUMPDEST bitmap
-        /// from `scratch` on the first jump. With a schedule the bitmap is the
-        /// schedule's.
+        pub inline fn calldataLoadWord(cd: []const u8, offset: Word) Word {
+            const full_end = cd.len -| 32;
+            if (cd.len >= 32 and offset <= full_end) {
+                @branchHint(.likely);
+                return memory_mod.loadWordBigEndian(cd[@as(usize, @intCast(offset))..][0..32]);
+            }
+            if (offset >= cd.len) return 0;
+            var buf: [32]u8 = @splat(0);
+            const start: usize = @intCast(offset);
+            @memcpy(buf[0 .. cd.len - start], cd[start..]);
+            return memory_mod.loadWordBigEndian(&buf);
+        }
+
+        pub inline fn mstoreInline(frame: *FrameType, gas: *Gas, offset: Word, value: Word) bool {
+            if (frame.memory.word_in_bounds(offset)) {
+                @branchHint(.likely);
+                memory_mod.storeWordBigEndian(frame.memory.word_ptr_unchecked(offset), value);
+                return true;
+            }
+            if (!verified_ops.checkMemoryBoundsFast(offset, 32, memory_limit)) return false;
+            const off_usize: usize = @truncate(offset);
+            const cost = frame.memory.get_expansion_cost(off_usize + 32);
+            const gas_after = verified_ops.chargeGasChecked(Gas, gas.*, cost) orelse return false;
+            if (!frame.memory.growWithinCapacityForWordWrite(off_usize)) return false;
+            gas.* = gas_after;
+            memory_mod.storeWordBigEndian(frame.memory.word_ptr_unchecked(offset), value);
+            return true;
+        }
+
+        pub inline fn mcopyInline(frame: *FrameType, gas: *Gas, dest_off: Word, src_off: Word, len: Word) bool {
+            if (len == 0) return true;
+            if (comptime !FrameType.Memory.is_flat) return false;
+            const mem_len = frame.memory.flat.len;
+            if (dest_off > mem_len or src_off > mem_len) return false;
+            const d: usize = @intCast(dest_off);
+            const s: usize = @intCast(src_off);
+            if (len > mem_len - d or len > mem_len - s) return false;
+            const l: usize = @intCast(len);
+            const words: u64 = (@as(u64, l) + 31) >> 5;
+            const gas_after = verified_ops.chargeGasChecked(Gas, gas.*, words * 3) orelse return false;
+            gas.* = gas_after;
+            const data = frame.memory.flat.data;
+            if (d <= s) {
+                std.mem.copyForwards(u8, data[d .. d + l], data[s .. s + l]);
+            } else {
+                std.mem.copyBackwards(u8, data[d .. d + l], data[s .. s + l]);
+            }
+            return true;
+        }
+
+        pub inline fn calldatacopyInline(frame: *FrameType, gas: *Gas, dest_off: Word, src_off: Word, len: Word) bool {
+            if (len == 0) return true;
+            if (comptime !FrameType.Memory.is_flat) return false;
+            const mem_len = frame.memory.flat.len;
+            const cd = frame.calldata_slice;
+            if (dest_off > mem_len or src_off > cd.len) return false;
+            const d: usize = @intCast(dest_off);
+            const s: usize = @intCast(src_off);
+            if (len > mem_len - d or len > cd.len - s) return false;
+            const l: usize = @intCast(len);
+            const words: u64 = (@as(u64, l) + 31) >> 5;
+            const gas_after = verified_ops.chargeGasChecked(Gas, gas.*, words * 3) orelse return false;
+            gas.* = gas_after;
+            @memcpy(frame.memory.flat.data[d .. d + l], cd[s .. s + l]);
+            return true;
+        }
+
+        pub inline fn returndatacopyInline(
+            frame: *FrameType,
+            evm: *FrameType.Evm,
+            gas: *Gas,
+            dest_off: Word,
+            src_off: Word,
+            len: Word,
+        ) bool {
+            const ret = evm.get_return_data() orelse &[_]u8{};
+            if (src_off > ret.len) return false;
+            const s: usize = @intCast(src_off);
+            if (len > ret.len - s) return false;
+            if (len == 0) return true;
+            if (comptime !FrameType.Memory.is_flat) return false;
+            const mem_len = frame.memory.flat.len;
+            if (dest_off > mem_len) return false;
+            const d: usize = @intCast(dest_off);
+            const l: usize = @intCast(len);
+            if (l > mem_len - d) return false;
+            const words: u64 = (@as(u64, l) + 31) >> 5;
+            const gas_after = verified_ops.chargeGasChecked(Gas, gas.*, words * 3) orelse return false;
+            gas.* = gas_after;
+            @memcpy(frame.memory.flat.data[d .. d + l], ret[s .. s + l]);
+            return true;
+        }
+
+        pub inline fn sloadInline(frame: *FrameType, evm: *FrameType.Evm, gas: *Gas, slot_ptr: *Word) ?ExitCode {
+            const slot = slot_ptr.*;
+            const contract_addr = frame.contract_address;
+            const hash = slot_hash.hash(contract_addr.bytes, slot);
+            const access_cost = evm.access_storage_slot_hashed(contract_addr, slot, hash) catch return .allocation_error;
+            const surcharge: u64 = if (comptime fork_gas.hasAccessLists(hardfork))
+                access_cost -| sload_base_gas
+            else
+                0;
+            if (surcharge != 0) {
+                const gas_after = verified_ops.chargeGasChecked(Gas, gas.*, surcharge) orelse {
+                    gas.* = 0;
+                    return .out_of_gas;
+                };
+                gas.* = gas_after;
+            }
+            slot_ptr.* = frame.getDatabase().read_storage_hashed(contract_addr.bytes, slot, hash);
+            return null;
+        }
+
+        pub inline fn haltInline(frame: *FrameType, offset: Word, len: Word, exit_code: ExitCode) ?ExitCode {
+            if (len == 0) {
+                frame.output_data = &.{};
+                return exit_code;
+            }
+            if (comptime FrameType.Memory.is_flat) {
+                const mem_len = frame.memory.flat.len;
+                if (offset <= mem_len) {
+                    const off_usize: usize = @intCast(offset);
+                    if (len <= mem_len - off_usize) {
+                        const len_usize: usize = @intCast(len);
+                        frame.output_data = frame.memory.flat.data[off_usize .. off_usize + len_usize];
+                        return exit_code;
+                    }
+                }
+            }
+            return null;
+        }
+
+        pub inline fn delegateOp(
+            frame: *FrameType,
+            bridge: *[2]Item,
+            opcode: u8,
+            sp: *[*]Word,
+            gas: *Gas,
+        ) ?ExitCode {
+            const bridge_cursor: [*]const Item = bridge;
+            bridge[0] = .{ .opcode_handler = FrameType.opcode_handlers[opcode] };
+            frame.stack.stack_ptr = sp.*;
+            frame.gas_remaining = gas.*;
+            frame.dispatch = .{ .cursor = bridge_cursor };
+            const code_exit = handler_abi.enter(FrameType, frame, bridge_cursor);
+            if (frame.dispatch.cursor != bridge_cursor + 1) return code_exit;
+            sp.* = frame.stack.stack_ptr;
+            gas.* = frame.gas_remaining;
+            return null;
+        }
+
         pub fn execute(
             frame: *FrameType,
             code: []const u8,
@@ -331,11 +429,20 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             emit: *Blocks.Scratch,
             scratch: std.mem.Allocator,
         ) Outcome {
-            return executeInternal(frame, code, blocks, emit, scratch, null);
+            if (blocks) |schedule| return executeWithSchedule(frame, code, schedule, emit, scratch, null, 0, false);
+            return executePureTier0(frame, code, .{ .address = frame.contract_address, .code_hash = null, .allow_promote = false }, emit, scratch);
         }
 
-        /// Resume a frame that entered Tier 1 directly on a warm block schedule and
-        /// left at an unlinked exit `left`.
+        pub fn executeCold(
+            frame: *FrameType,
+            code: []const u8,
+            target: ColdTarget,
+            emit: *Blocks.Scratch,
+            scratch: std.mem.Allocator,
+        ) Outcome {
+            return executePureTier0(frame, code, target, emit, scratch);
+        }
+
         pub fn executeFrom(
             frame: *FrameType,
             code: []const u8,
@@ -344,241 +451,438 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             scratch: std.mem.Allocator,
             left: Blocks.Exit,
         ) Outcome {
-            return executeInternal(frame, code, blocks, emit, scratch, left);
+            return executeWithSchedule(frame, code, blocks, emit, scratch, left, 0, false);
         }
 
-        fn executeInternal(
+        /// Lazy JUMPDEST cache + per-edge `(pc, target)` backward-jump loop detector for pure Tier 0.
+        /// Keying on both source `pc` and `target` distinguishes genuine loops (same back-edge
+        /// repeating) from internal Solidity helper calls (same target reached from many call sites).
+        /// Large contracts require more back-edge iterations before paying `BlockSchedule` promotion.
+        pub const ColdJumpState = struct {
+            const BackSlot = struct { edge: u64 = 0, hits: u8 = 0 };
+            inline_jd: [4]u32 = undefined,
+            inline_jd_len: u8 = 0,
+            back_hits: [4]BackSlot = @splat(.{}),
+            own_jumpdests: ?JumpDests = null,
+
+            pub inline fn noteBackJump(self: *ColdJumpState, pc: usize, target: usize, code_len: usize, looping: *bool) void {
+                const edge: u64 = (@as(u64, @as(u32, @truncate(pc))) << 32) | @as(u32, @truncate(target));
+                const idx: usize = ((target >> 2) ^ (pc >> 2)) & 3;
+                const slot = &self.back_hits[idx];
+                const threshold: u8 = if (code_len >= 8192) 16 else 2;
+                if (slot.edge == edge) {
+                    slot.hits +|= 1;
+                    if (slot.hits >= threshold) looping.* = true;
+                } else {
+                    slot.* = .{ .edge = edge, .hits = 1 };
+                }
+            }
+
+            noinline fn ensureBitmap(self: *ColdJumpState, code_len: usize, inline_bits: []u8, scratch: std.mem.Allocator) ?*JumpDests {
+                if (self.own_jumpdests == null) {
+                    const needed = JumpDests.bitmapLen(code_len);
+                    const bits: []u8 = if (needed <= inline_bits.len)
+                        inline_bits
+                    else
+                        scratch.alloc(u8, needed) catch return null;
+                    var jd = JumpDests.init(code_len, bits);
+                    for (self.inline_jd[0..self.inline_jd_len]) |prev| jd.mark(prev);
+                    self.own_jumpdests = jd;
+                }
+                return &self.own_jumpdests.?;
+            }
+
+            pub fn validate(
+                self: *ColdJumpState,
+                code: []const u8,
+                target: usize,
+                pc: usize,
+                inline_bits: []u8,
+                scratch: std.mem.Allocator,
+                looping: *bool,
+            ) enum { valid, invalid, allocation_error } {
+                if (self.own_jumpdests == null) {
+                    if (target <= std.math.maxInt(u32)) {
+                        const t32: u32 = @intCast(target);
+                        for (self.inline_jd[0..self.inline_jd_len]) |prev| {
+                            if (prev == t32) {
+                                if (target <= pc) self.noteBackJump(pc, target, code.len, looping);
+                                return .valid;
+                            }
+                        }
+                    }
+                    switch (JumpDests.validateLocal(code, target)) {
+                        .invalid => return .invalid,
+                        .valid => {
+                            if (target <= pc) self.noteBackJump(pc, target, code.len, looping);
+                            if (code.len > 4096 and self.inline_jd_len < self.inline_jd.len and target <= std.math.maxInt(u32)) {
+                                self.inline_jd[self.inline_jd_len] = @intCast(target);
+                                self.inline_jd_len += 1;
+                                return .valid;
+                            }
+                            const jd = self.ensureBitmap(code.len, inline_bits, scratch) orelse return .allocation_error;
+                            jd.mark(target);
+                            return .valid;
+                        },
+                        .need_scan => {
+                            const jd = self.ensureBitmap(code.len, inline_bits, scratch) orelse return .allocation_error;
+                            if (!jd.contains(code, target)) return .invalid;
+                            if (target <= pc) self.noteBackJump(pc, target, code.len, looping);
+                            return .valid;
+                        },
+                    }
+                }
+                const jd = &self.own_jumpdests.?;
+                if (target < code.len and code[target] == 0x5B and jd.isMarked(target)) {
+                    if (target <= pc) self.noteBackJump(pc, target, code.len, looping);
+                    return .valid;
+                }
+                if (!jd.contains(code, target)) return .invalid;
+                if (target <= pc) self.noteBackJump(pc, target, code.len, looping);
+                return .valid;
+            }
+        };
+
+        /// Execute an unseen cold call in `preserve_none` TCO Tier 0, promoting into
+        /// `executeWithSchedule` only if a single backward-jump target loops 6+ times.
+        fn executePureTier0(
             frame: *FrameType,
             code: []const u8,
-            blocks: ?*Blocks,
+            cold_target: ColdTarget,
             emit: *Blocks.Scratch,
             scratch: std.mem.Allocator,
-            initial_exit: ?Blocks.Exit,
         ) Outcome {
             comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
             const evm = frame.getEvm();
             frame.database = @ptrCast(evm.database);
             frame.code = code;
-            frame.blocks = if (blocks) |schedule| @ptrCast(schedule) else null;
+            frame.blocks = null;
 
+            var ctx = Tco.Context{
+                .code_end = code.ptr + code.len,
+                .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
+                .stack_limit = frame.stack.buf_ptr,
+                .frame = frame,
+                .evm = evm,
+                .code_ptr = code.ptr,
+                .code_len = code.len,
+                .scratch = scratch,
+                .allow_promote = cold_target.allow_promote,
+                .bridge = .{ .{ .opcode_handler = &landing }, .{ .opcode_handler = &landing } },
+            };
+            const exit = Tco.run(&ctx);
+            if (ctx.promoted) {
+                @branchHint(.unlikely);
+                return promoteAndRun(frame, evm, code, cold_target, emit, scratch, frame.stack.stack_ptr, frame.gas_remaining, ctx.promote_pc);
+            }
+            return .{ .exit = exit };
+        }
+
+        noinline fn promoteAndRun(
+            frame: *FrameType,
+            evm: *FrameType.Evm,
+            code: []const u8,
+            cold_target: ColdTarget,
+            emit: *Blocks.Scratch,
+            scratch: std.mem.Allocator,
+            sp: [*]Word,
+            gas: Gas,
+            start_pc: usize,
+        ) Outcome {
+            if (comptime !@hasDecl(FrameType.Evm, "promoteColdSchedule")) return finish(frame, sp, gas, .invalid_opcode);
+            var local_blocks: Blocks = undefined;
+            const promoted = evm.promoteColdSchedule(cold_target.address, cold_target.code_hash, code, &local_blocks, scratch) catch |err| return .{ .fault = err };
+            defer {
+                if (promoted.cached_entry) |entry| {
+                    if (comptime @hasDecl(FrameType.Evm, "releasePromotedSchedule")) evm.releasePromotedSchedule(entry);
+                }
+                if (promoted.local_owned) local_blocks.deinit();
+            }
+            frame.stack.stack_ptr = sp;
+            frame.gas_remaining = gas;
+            return executeWithSchedule(frame, code, promoted.blocks, emit, scratch, null, start_pc, true);
+        }
+
+        /// Tier 0 + Tier 1 block-schedule driver. Published blocks run in Tier 1;
+        /// Visit #1 of any unpublished block runs once in this compact loop before
+        /// Visit #2 publishes and links it into Tier 1 (or publishes immediately
+        /// when `eager_publish` is set after OSR promotion from a hot Tier 0 loop).
+        fn executeWithSchedule(
+            frame: *FrameType,
+            code: []const u8,
+            schedule: *Blocks,
+            emit: *Blocks.Scratch,
+            scratch: std.mem.Allocator,
+            initial_exit: ?Blocks.Exit,
+            start_pc: usize,
+            eager_publish: bool,
+        ) Outcome {
+            _ = scratch;
+            comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
+            const evm = frame.getEvm();
+            frame.database = @ptrCast(evm.database);
+            frame.code = code;
+            frame.blocks = @ptrCast(schedule);
+
+            const code_len = code.len;
             const base: [*]Word = @as([*]Word, frame.stack.buf_ptr) + stack_capacity;
             const limit: [*]Word = frame.stack.buf_ptr;
             var sp: [*]Word = frame.stack.stack_ptr;
             var gas: Gas = frame.gas_remaining;
-            var pc: usize = 0;
+            var pc: usize = start_pc;
 
             var bridge: [2]Item = .{ .{ .opcode_handler = &landing }, .{ .opcode_handler = &landing } };
-            const bridge_cursor: [*]const Item = &bridge;
-
-            var inline_bits: [inline_bitmap_bytes + 1]u8 = undefined;
-            var own_jumpdests: ?JumpDests = null;
-
             var pending_exit = initial_exit;
 
-            // Every pass starts at a block entry: PC 0, a validated jump target, a
-            // JUMPDEST reached from the instruction before it, or the instruction
-            // after one that ends its block by falling through.
             entry: while (true) {
-                if (blocks) |schedule| {
-                    var ready: ?[*]const Item = null;
-                    if (pending_exit) |left| {
-                        pending_exit = null;
-                        if (left.kind != .fall) {
-                            const target = std.math.cast(usize, left.pc) orelse code.len;
-                            if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
-                        }
-                        pc = @intCast(left.pc);
-                        if (pc >= code.len) return finish(frame, sp, gas, .stop);
-                        ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
-                        if (ready) |target_head| schedule.link(left, target_head);
-                    } else {
-                        if (pc >= code.len) return finish(frame, sp, gas, .stop);
-                        ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
+                var ready: ?[*]const Item = null;
+                if (pending_exit) |left| {
+                    pending_exit = null;
+                    if (left.kind != .fall) {
+                        const target = std.math.cast(usize, left.pc) orelse code_len;
+                        if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
                     }
-                    // Tier 1: run published blocks until the frame ends or the
-                    // chain leaves at a block that is not ready.
-                    while (ready) |head| {
-                        frame.stack.stack_ptr = sp;
-                        frame.gas_remaining = gas;
-                        const code_exit = handler_abi.enter(FrameType, frame, head);
-                        const left = schedule.takeExit() orelse return .{ .exit = code_exit };
-                        sp = frame.stack.stack_ptr;
-                        gas = frame.gas_remaining;
-                        // A jump names its target, and only a JUMPDEST is one.
-                        if (left.kind != .fall) {
-                            const target = std.math.cast(usize, left.pc) orelse code.len;
-                            if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
-                        }
-                        pc = @intCast(left.pc);
-                        ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
-                        if (ready) |target_head| schedule.link(left, target_head);
-                    }
+                    pc = @intCast(left.pc);
+                    if (pc >= code_len) return finish(frame, sp, gas, .stop);
+                    ready = (if (eager_publish) schedule.visitEager(emit, code, pc) else schedule.visit(emit, code, pc)) catch |err| return .{ .fault = err };
+                    if (ready) |target_head| schedule.link(left, target_head);
                 } else {
-                    if (pc >= code.len) return finish(frame, sp, gas, .stop);
+                    if (pc >= code_len) return finish(frame, sp, gas, .stop);
+                    ready = (if (eager_publish) schedule.visitEager(emit, code, pc) else schedule.visit(emit, code, pc)) catch |err| return .{ .fault = err };
+                }
+                while (ready) |head| {
+                    frame.stack.stack_ptr = sp;
+                    frame.gas_remaining = gas;
+                    const code_exit = handler_abi.enter(FrameType, frame, head);
+                    const left = schedule.takeExit() orelse return .{ .exit = code_exit };
+                    sp = frame.stack.stack_ptr;
+                    gas = frame.gas_remaining;
+                    if (left.kind != .fall) {
+                        const target = std.math.cast(usize, left.pc) orelse code_len;
+                        if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
+                    }
+                    pc = @intCast(left.pc);
+                    if (pc >= code_len) return finish(frame, sp, gas, .stop);
+                    ready = (if (eager_publish) schedule.visitEager(emit, code, pc) else schedule.visit(emit, code, pc)) catch |err| return .{ .fault = err };
+                    if (ready) |target_head| schedule.link(left, target_head);
                 }
 
-                // Tier 0 interprets the block that starts at `pc`. A JUMPDEST there
-                // heads it.
                 if (code[pc] == 0x5B) {
                     gas -= jumpdest_gas;
                     if (gas < 0) return finish(frame, sp, 0, .out_of_gas);
                     pc += 1;
                 }
-
-                // Every iteration ends the frame or the block, or charges an
-                // instruction with a positive cost; the zero-cost instructions (STOP,
-                // SSTORE and SELFDESTRUCT on some forks) end the frame, end the block
-                // or charge dynamically. Gas bounds the loop.
-                while (true) {
-                    if (pc >= code.len) return finish(frame, sp, gas, .stop);
-                    const opcode = code[pc];
-                    const info = op_table[opcode];
+                while (pc < code_len) {
+                    const op = code[pc];
+                    const info = op_table[op];
                     if (info.boundary) {
                         if (info.invalid) return finish(frame, sp, 0, .invalid_opcode);
-                        // A JUMPDEST reached from the instruction before it starts
-                        // the next block, which charges it.
                         continue :entry;
                     }
-
                     gas -= @as(Gas, @intCast(info.gas));
                     if (gas < 0) return finish(frame, sp, 0, .out_of_gas);
-                    const size = (@intFromPtr(base) - @intFromPtr(sp)) / @sizeOf(Word);
-                    if (size < info.need) return finish(frame, sp, gas, .stack_underflow);
-                    if (info.grow != 0 and @intFromPtr(sp) <= @intFromPtr(limit)) return finish(frame, sp, gas, .stack_overflow);
-
-                    switch (opcode) {
-                        0x01 => { // ADD
+                    if (@intFromPtr(base) - @intFromPtr(sp) < @as(usize, info.need) * @sizeOf(Word)) {
+                        return finish(frame, sp, gas, .stack_underflow);
+                    }
+                    if (info.grow != 0 and @intFromPtr(sp) <= @intFromPtr(limit)) {
+                        return finish(frame, sp, gas, .stack_overflow);
+                    }
+                    switch (op) {
+                        0x00 => return finish(frame, sp, gas, .stop),
+                        0x01 => {
                             sp[1] = sp[0] +% sp[1];
                             sp += 1;
+                            pc += 1;
                         },
-                        0x02 => { // MUL
+                        0x02 => {
                             sp[1] = sp[0] *% sp[1];
                             sp += 1;
+                            pc += 1;
                         },
-                        0x03 => { // SUB
+                        0x03 => {
                             sp[1] = sp[0] -% sp[1];
                             sp += 1;
+                            pc += 1;
                         },
-                        0x10 => { // LT
+                        0x04 => {
+                            sp[1] = if (wide_arith.fitsU64(sp[0] | sp[1]))
+                                wide_arith.div64(@truncate(sp[0]), @truncate(sp[1]))
+                            else
+                                wide_arith.div(sp[0], sp[1]);
+                            sp += 1;
+                            pc += 1;
+                        },
+                        0x06 => {
+                            sp[1] = if (wide_arith.fitsU64(sp[0] | sp[1]))
+                                wide_arith.rem64(@truncate(sp[0]), @truncate(sp[1]))
+                            else
+                                wide_arith.rem(sp[0], sp[1]);
+                            sp += 1;
+                            pc += 1;
+                        },
+                        0x10 => {
                             sp[1] = @intFromBool(sp[0] < sp[1]);
                             sp += 1;
+                            pc += 1;
                         },
-                        0x11 => { // GT
+                        0x11 => {
                             sp[1] = @intFromBool(sp[0] > sp[1]);
                             sp += 1;
+                            pc += 1;
                         },
-                        0x14 => { // EQ
+                        0x14 => {
                             sp[1] = @intFromBool(sp[0] == sp[1]);
                             sp += 1;
+                            pc += 1;
                         },
-                        0x15 => sp[0] = @intFromBool(sp[0] == 0), // ISZERO
-                        0x16 => { // AND
+                        0x15 => {
+                            sp[0] = @intFromBool(sp[0] == 0);
+                            pc += 1;
+                        },
+                        0x16 => {
                             sp[1] = sp[0] & sp[1];
                             sp += 1;
+                            pc += 1;
                         },
-                        0x17 => { // OR
+                        0x17 => {
                             sp[1] = sp[0] | sp[1];
                             sp += 1;
+                            pc += 1;
                         },
-                        0x18 => { // XOR
+                        0x18 => {
                             sp[1] = sp[0] ^ sp[1];
                             sp += 1;
+                            pc += 1;
                         },
-                        0x19 => sp[0] = ~sp[0], // NOT
-                        0x1B => { // SHL: shift on top, value below
+                        0x19 => {
+                            sp[0] = ~sp[0];
+                            pc += 1;
+                        },
+                        0x1B => {
                             const shift = sp[0];
                             sp[1] = if (shift >= 256) 0 else sp[1] << @as(u8, @intCast(shift));
                             sp += 1;
+                            pc += 1;
                         },
-                        0x1C => { // SHR
+                        0x1C => {
                             const shift = sp[0];
                             sp[1] = if (shift >= 256) 0 else sp[1] >> @as(u8, @intCast(shift));
                             sp += 1;
+                            pc += 1;
                         },
-                        0x50 => sp += 1, // POP
-                        0x56, 0x57 => { // JUMP, JUMPI
-                            const dest = sp[0];
-                            if (opcode == 0x57) {
-                                const condition = sp[1];
-                                sp += 2;
-                                if (condition == 0) {
-                                    // Not taken: the next instruction starts a block.
-                                    pc += 1;
-                                    continue :entry;
-                                }
-                            } else {
-                                sp += 1;
+                        0x50 => {
+                            sp += 1;
+                            pc += 1;
+                        },
+                        0x51 => {
+                            if (frame.memory.word_in_bounds(sp[0])) {
+                                sp[0] = memory_mod.loadWordBigEndian(frame.memory.word_ptr_unchecked(sp[0]));
+                            } else if (delegateOp(frame, &bridge, 0x51, &sp, &gas)) |code_exit| {
+                                return .{ .exit = code_exit };
                             }
-                            if (dest >= code.len) return finish(frame, sp, gas, .invalid_jump);
+                            pc += 1;
+                        },
+                        0x52 => {
+                            if (mstoreInline(frame, &gas, sp[0], sp[1])) {
+                                sp += 2;
+                            } else if (delegateOp(frame, &bridge, 0x52, &sp, &gas)) |code_exit| {
+                                return .{ .exit = code_exit };
+                            }
+                            pc += 1;
+                        },
+                        0x54 => {
+                            if (comptime hashed_storage) {
+                                if (sloadInline(frame, evm, &gas, &sp[0])) |halt| return finish(frame, sp, gas, halt);
+                            } else if (delegateOp(frame, &bridge, 0x54, &sp, &gas)) |code_exit| {
+                                return .{ .exit = code_exit };
+                            }
+                            pc += 1;
+                        },
+                        0x56 => {
+                            const dest = sp[0];
+                            sp += 1;
+                            if (dest >= code_len) return finish(frame, sp, gas, .invalid_jump);
                             const target: usize = @intCast(dest);
-                            const valid = if (blocks) |schedule| schedule.jumpdests.contains(code, target) else valid: {
-                                if (own_jumpdests == null) {
-                                    const needed = JumpDests.bitmapLen(code.len);
-                                    const bits: []u8 = if (needed <= inline_bits.len)
-                                        &inline_bits
-                                    else
-                                        scratch.alloc(u8, needed) catch return finish(frame, sp, gas, .allocation_error);
-                                    own_jumpdests = JumpDests.init(code.len, bits);
-                                }
-                                break :valid own_jumpdests.?.contains(code, target);
-                            };
-                            if (!valid) return finish(frame, sp, gas, .invalid_jump);
+                            if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
                             pc = target;
                             continue :entry;
                         },
-                        0x58 => { // PC
+                        0x57 => {
+                            const dest = sp[0];
+                            const condition = sp[1];
+                            sp += 2;
+                            if (condition == 0) {
+                                pc += 1;
+                                continue :entry;
+                            }
+                            if (dest >= code_len) return finish(frame, sp, gas, .invalid_jump);
+                            const target: usize = @intCast(dest);
+                            if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
+                            pc = target;
+                            continue :entry;
+                        },
+                        0x58 => {
                             sp -= 1;
                             sp[0] = pc;
+                            pc += 1;
                         },
-                        0x5A => { // GAS: what is left after this instruction's own charge
+                        0x5A => {
                             sp -= 1;
                             sp[0] = @as(u64, @intCast(gas));
+                            pc += 1;
+                            continue :entry;
                         },
-                        0x5F => { // PUSH0
+                        0x5F => {
                             sp -= 1;
                             sp[0] = 0;
+                            pc += 1;
                         },
-                        0x60 => { // PUSH1
+                        0x60 => {
                             sp -= 1;
-                            sp[0] = if (pc + 1 < code.len) code[pc + 1] else 0;
+                            sp[0] = if (pc + 1 < code_len) code[pc + 1] else 0;
                             pc += 2;
-                            continue;
                         },
-                        0x61...0x7F => { // PUSH2..PUSH32
-                            const push_size: usize = opcode - 0x5F;
+                        0x61...0x7F => {
+                            const push_size: usize = op - 0x5F;
                             sp -= 1;
                             sp[0] = pushValue(code, pc, push_size);
                             pc += 1 + push_size;
-                            continue;
                         },
-                        0x80...0x8F => { // DUP1..DUP16
-                            const value = sp[opcode - 0x80];
+                        0x80...0x8F => {
+                            const value = sp[op - 0x80];
                             sp -= 1;
                             sp[0] = value;
+                            pc += 1;
                         },
-                        0x90...0x9F => { // SWAP1..SWAP16
-                            const depth: usize = opcode - 0x90 + 1;
+                        0x90...0x9F => {
+                            const depth: usize = op - 0x90 + 1;
                             const top = sp[0];
                             sp[0] = sp[depth];
                             sp[depth] = top;
+                            pc += 1;
+                        },
+                        0xF3 => {
+                            if (haltInline(frame, sp[0], sp[1], .@"return")) |code_exit| {
+                                return finish(frame, sp + 2, gas, code_exit);
+                            }
+                            if (delegateOp(frame, &bridge, 0xF3, &sp, &gas)) |code_exit| return .{ .exit = code_exit };
+                            return finish(frame, sp, gas, .@"return");
+                        },
+                        0xFD => {
+                            if (haltInline(frame, sp[0], sp[1], .revert)) |code_exit| {
+                                return finish(frame, sp + 2, gas, code_exit);
+                            }
+                            if (delegateOp(frame, &bridge, 0xFD, &sp, &gas)) |code_exit| return .{ .exit = code_exit };
+                            return finish(frame, sp, gas, .revert);
                         },
                         else => {
-                            // The Tier 1 handler runs the instruction: dynamic gas, memory,
-                            // host access and every fork rule are its own.
-                            bridge[0] = .{ .opcode_handler = FrameType.opcode_handlers[opcode] };
-                            frame.stack.stack_ptr = sp;
-                            frame.gas_remaining = gas;
-                            frame.dispatch = .{ .cursor = bridge_cursor };
-                            const code_exit = handler_abi.enter(FrameType, frame, bridge_cursor);
-                            if (frame.dispatch.cursor != bridge_cursor + 1) return .{ .exit = code_exit };
-                            sp = frame.stack.stack_ptr;
-                            gas = frame.gas_remaining;
+                            if (delegateOp(frame, &bridge, op, &sp, &gas)) |code_exit| return .{ .exit = code_exit };
+                            pc += 1;
+                            if (info.ends_block) continue :entry;
                         },
                     }
-                    pc += 1;
-                    // GAS, SSTORE, CALL* and CREATE* end their block.
-                    if (info.ends_block) continue :entry;
                 }
+                return finish(frame, sp, gas, .stop);
             }
         }
     };

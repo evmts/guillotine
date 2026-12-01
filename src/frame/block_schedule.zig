@@ -287,13 +287,20 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             return self.revisit(scratch, code, pc);
         }
 
+        /// Publish `pc` immediately (used after OSR promotion from a loop already hot in Tier 0).
+        pub inline fn visitEager(self: *Self, scratch: *Scratch, code: []const u8, pc: usize) Error!?[*]const Item {
+            const byte = &self.seen[pc >> 3];
+            const mask = @as(u8, 1) << @as(u3, @intCast(pc & 7));
+            byte.* |= mask;
+            return self.revisit(scratch, code, pc);
+        }
+
         fn revisit(self: *Self, scratch: *Scratch, code: []const u8, pc: usize) Error!?[*]const Item {
             if (pc == 0) {
                 if (self.start) |head| return head;
             }
             if (self.find(pc)) |bucket| return bucket.cursor;
-            try self.publish(scratch, code, pc);
-            return null;
+            return try self.publish(scratch, code, pc);
         }
 
         /// The newest chunk with room for `count` more items.
@@ -335,8 +342,9 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         /// Derive the block entered at `pc` from its opcodes and publish it.
         ///
         /// Every step that can fail runs before the first published item is
-        /// written, so a failure publishes nothing.
-        fn publish(self: *Self, scratch: *Scratch, code: []const u8, pc: usize) Error!void {
+        /// written, so a failure publishes nothing. Returns the block's head (null
+        /// when folded into a preceding static conditional jump).
+        fn publish(self: *Self, scratch: *Scratch, code: []const u8, pc: usize) Error!?[*]const Item {
             scratch.items.clearRetainingCapacity();
             scratch.jumps.clearRetainingCapacity();
             const exit = Dispatch.emitBlock(
@@ -438,6 +446,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                 .pc = stub.pc,
                 .fold = if (exit.fallthrough.folded) &placed[source.len - stub_items - 1] else null,
             } else null;
+            return head;
         }
 
         /// Bytes of code a block that starts at `pc` and does not fall through
@@ -478,6 +487,9 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             switch (taken.kind) {
                 .none, .dynamic => {},
                 .fall => {
+                    // When `publish` just extended the tip stub in-place, `stub == head`
+                    // and the block head already occupies `stub[0..2]`.
+                    if (@as([*]const Item, stub) == head) return;
                     stub[1] = .{ .jump_static = .{ .dispatch = @ptrCast(head) } };
                     stub[0] = .{ .opcode_handler = &goto };
                     // The stub no longer waits for a block to replace it.

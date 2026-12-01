@@ -136,6 +136,14 @@ pub const Database = struct {
     allocator: std.mem.Allocator,
     // Ephemeral overlay state (active only during simulate)
     overlay_active: bool = false,
+    /// Single-entry inline fast path for ephemeral overlay account writes. Most
+    /// `simulate()` calls write only the transaction origin, so keeping the first
+    /// distinct account inline avoids allocating, hashing, probing, and clearing
+    /// `overlay_accounts`. A second distinct address spills into `overlay_accounts`.
+    overlay_single_addr: [20]u8 = @splat(0),
+    overlay_single_val: ?Account = null,
+    overlay_single_active: bool = false,
+    overlay_single_spilled: bool = false,
     /// Overlay accounts. A null value is a tombstone: the account is deleted in the view.
     overlay_accounts: std.HashMap([20]u8, ?Account, ArrayHashContext, std.hash_map.default_max_load_percentage),
     /// First allocation failure of a write or snapshot since the field was last
@@ -226,6 +234,15 @@ pub const Database = struct {
     const ArrayHashContext = struct {
         pub fn hash(self: @This(), s: anytype) u64 {
             _ = self;
+            if (@TypeOf(s) == [20]u8) {
+                const lo = std.mem.readInt(u64, s[0..8], .little);
+                const mid = std.mem.readInt(u64, s[8..16], .little);
+                const hi: u64 = std.mem.readInt(u32, s[16..20], .little);
+                var h = (lo ^ (hi *% 0x9E3779B97F4A7C15)) *% 0xBF58476D1CE4E5B9;
+                h ^= mid;
+                h = (h ^ (h >> 30)) *% 0x94D049BB133111EB;
+                return h ^ (h >> 31);
+            }
             return std.hash_map.hashString(@as([]const u8, &s));
         }
         pub fn eql(self: @This(), a: anytype, b: anytype) bool {
@@ -258,8 +275,18 @@ pub const Database = struct {
         return if (std.mem.eql(u8, &entry.address, &address)) entry else null;
     }
 
+    inline fn getOverlayAccount(self: *const Database, address: [20]u8) ??Account {
+        if (!self.overlay_single_spilled) {
+            if (self.overlay_single_active and std.mem.eql(u8, &self.overlay_single_addr, &address)) {
+                return self.overlay_single_val;
+            }
+            return null;
+        }
+        return self.overlay_accounts.get(address);
+    }
+
     pub fn rememberCode(self: *Database, address: [20]u8, hash: [32]u8, bytes: []const u8) void {
-        if (self.overlay_active and ((self.overlay_dirty.accounts and self.overlay_accounts.contains(address)) or
+        if (self.overlay_active and ((self.overlay_dirty.accounts and self.getOverlayAccount(address) != null) or
             (self.overlay_dirty.code and self.overlay_code.contains(hash)))) return;
         self.hot_code[codeIndex(address)] = .{ .address = address, .hash = hash, .bytes = bytes };
     }
@@ -303,10 +330,25 @@ pub const Database = struct {
     /// also cleared when it holds entries without being marked (a host wrote the
     /// field directly). An undo entry for the overlay exists only when an overlay
     /// table was written, so a clean overlay skips the undo-log scan as well.
-    fn clearOverlay(self: *Database) void {
+    inline fn clearOverlay(self: *Database) void {
+        if (!self.overlay_single_spilled and self.undo_log.len() == 0 and
+            !self.overlay_dirty.storage and !self.overlay_dirty.transient and !self.overlay_dirty.code and
+            self.overlay_accounts.count() == 0 and self.overlay_storage.count() == 0 and
+            self.overlay_transient.count() == 0 and self.overlay_code.count() == 0)
+        {
+            self.overlay_single_active = false;
+            self.overlay_dirty = .{};
+            return;
+        }
+        self.clearOverlaySlow();
+    }
+
+    noinline fn clearOverlaySlow(self: *Database) void {
         const dirty = self.overlay_dirty;
-        if (dirty.any()) self.undo_log.discardLayer(.overlay);
-        if (dirty.accounts or self.overlay_accounts.count() != 0) self.overlay_accounts.clearRetainingCapacity();
+        if (dirty.any() and self.undo_log.len() != 0) self.undo_log.discardLayer(.overlay);
+        self.overlay_single_active = false;
+        if (self.overlay_single_spilled or self.overlay_accounts.count() != 0) self.overlay_accounts.clearRetainingCapacity();
+        self.overlay_single_spilled = false;
         if (dirty.storage or self.overlay_storage.count() != 0) self.overlay_storage.clearRetainingCapacity();
         if (dirty.transient or self.overlay_transient.count() != 0) self.overlay_transient.clearRetainingCapacity();
         if (dirty.code or self.overlay_code.count() != 0) {
@@ -331,12 +373,16 @@ pub const Database = struct {
     /// slots, which `clear_transient_storage` drops without an undo record), so
     /// discarding it removes exactly the writes made since, never the outer view's.
     /// Opening the outermost view cannot fail; a nested one allocates its mark.
-    pub fn begin_ephemeral_view(self: *Database) Error!void {
+    pub inline fn begin_ephemeral_view(self: *Database) Error!void {
         if (!self.overlay_active) {
             self.clearOverlay();
             self.overlay_active = true;
             return;
         }
+        return self.beginNestedEphemeralView();
+    }
+
+    noinline fn beginNestedEphemeralView(self: *Database) Error!void {
         errdefer self.noteAllocationFailure();
         try self.nested_views.ensureUnusedCapacity(self.allocator, 1);
         var saved_transient: ?TransientMap = null;
@@ -349,13 +395,18 @@ pub const Database = struct {
 
     /// Close the innermost open ephemeral view and drop its writes. Does nothing
     /// when no view is open. Never allocates and cannot fail.
-    pub fn discard_ephemeral_view(self: *Database) void {
+    pub inline fn discard_ephemeral_view(self: *Database) void {
         if (!self.overlay_active) return;
-        var view = self.nested_views.pop() orelse {
+        if (self.nested_views.items.len == 0) {
             self.overlay_active = false;
             self.clearOverlay();
             return;
-        };
+        }
+        self.discardNestedEphemeralView();
+    }
+
+    noinline fn discardNestedEphemeralView(self: *Database) void {
+        var view = self.nested_views.pop() orelse return;
         self.revert_to_depth(view.snapshot_depth);
         // Transient slots the nested view left behind have no undo record once a
         // transaction end cleared them, so the saved table replaces the current one.
@@ -439,18 +490,38 @@ pub const Database = struct {
         if (self.recording()) self.undo_log.pushCode(layer, hash);
     }
 
-    /// Write `value` into a tombstone-capable account map and record what it replaces.
-    fn writeLayeredAccount(self: *Database, map: anytype, layer: Layer, address: [20]u8, value: ?Account) Error!void {
+    /// Write `value` into the overlay account layer, keeping a single distinct
+    /// address inline until a second address forces a spill into `overlay_accounts`.
+    fn writeOverlayAccount(self: *Database, address: [20]u8, value: ?Account) Error!void {
         try self.reserveUndo(.account);
-        if (layer == .overlay) self.overlay_dirty.accounts = true;
-        const slot = try map.getOrPut(address);
+        if (!self.overlay_single_spilled) {
+            if (!self.overlay_single_active) {
+                self.overlay_single_addr = address;
+                self.overlay_single_val = value;
+                self.overlay_single_active = true;
+                self.overlay_dirty.accounts = true;
+                self.recordAccountUndo(.overlay, address, .absent);
+                return;
+            }
+            if (std.mem.eql(u8, &self.overlay_single_addr, &address)) {
+                const previous: PreviousAccount = if (self.overlay_single_val) |acc| .{ .present = acc } else .deleted;
+                self.overlay_single_val = value;
+                self.recordAccountUndo(.overlay, address, previous);
+                return;
+            }
+            try self.overlay_accounts.put(self.overlay_single_addr, self.overlay_single_val);
+            self.overlay_single_active = false;
+            self.overlay_single_spilled = true;
+        }
+        self.overlay_dirty.accounts = true;
+        const slot = try self.overlay_accounts.getOrPut(address);
         const previous: PreviousAccount = if (!slot.found_existing)
             .absent
         else if (slot.value_ptr.*) |account|
             .{ .present = account }
         else
             .deleted;
-        self.recordAccountUndo(layer, address, previous);
+        self.recordAccountUndo(.overlay, address, previous);
         slot.value_ptr.* = value;
     }
 
@@ -518,7 +589,25 @@ pub const Database = struct {
                     .absent, .deleted => _ = self.accounts.remove(e.address),
                     .present => |account| restoreEntry(&self.accounts, e.address, @as(?Account, account)),
                 },
-                .overlay => restoreLayeredAccount(&self.overlay_accounts, e.address, e.previous),
+                .overlay => {
+                    if (!self.overlay_single_spilled) {
+                        switch (e.previous) {
+                            .absent => self.overlay_single_active = false,
+                            .deleted => {
+                                self.overlay_single_addr = e.address;
+                                self.overlay_single_val = null;
+                                self.overlay_single_active = true;
+                            },
+                            .present => |account| {
+                                self.overlay_single_addr = e.address;
+                                self.overlay_single_val = account;
+                                self.overlay_single_active = true;
+                            },
+                        }
+                    } else {
+                        restoreLayeredAccount(&self.overlay_accounts, e.address, e.previous);
+                    }
+                },
             },
             .storage => |e| switch (e.layer) {
                 .base => self.storage.restore(e.key, e.previous),
@@ -538,16 +627,16 @@ pub const Database = struct {
     // Account operations
 
     /// Get account data for the given address
-    pub fn get_account(self: *Database, address: [20]u8) Error!?Account {
+    pub inline fn get_account(self: *Database, address: [20]u8) Error!?Account {
         return self.find_account(address);
     }
 
     /// The account a read sees at `address`, or null. An in-memory lookup that
     /// cannot fail; `get_account` is the same read behind the database interface.
-    pub fn find_account(self: *Database, address: [20]u8) ?Account {
+    pub inline fn find_account(self: *const Database, address: [20]u8) ?Account {
         // Check overlay first (simulate mode), skipping clean overlay tables.
         if (self.overlay_active and self.overlay_dirty.accounts) {
-            if (self.overlay_accounts.get(address)) |maybe_acc| {
+            if (self.getOverlayAccount(address)) |maybe_acc| {
                 return maybe_acc; // null means deleted in the view
             }
         }
@@ -576,7 +665,7 @@ pub const Database = struct {
         self.hot_code[codeIndex(address)] = null;
         const account = self.normalizeDelegation(value);
         if (self.overlay_active) {
-            return self.writeLayeredAccount(&self.overlay_accounts, .overlay, address, account);
+            return self.writeOverlayAccount(address, account);
         }
         try self.reserveUndo(.account);
         const slot = try self.accounts.getOrPut(address);
@@ -595,7 +684,7 @@ pub const Database = struct {
         try self.clear_account_storage(address);
         if (self.overlay_active) {
             // A tombstone hides the base account for the lifetime of the view.
-            return self.writeLayeredAccount(&self.overlay_accounts, .overlay, address, null);
+            return self.writeOverlayAccount(address, null);
         }
         const existing = self.accounts.get(address) orelse return;
         try self.reserveUndo(.account);
@@ -606,7 +695,7 @@ pub const Database = struct {
     /// Check if account exists in the database
     pub fn account_exists(self: *Database, address: [20]u8) bool {
         if (self.overlay_active and self.overlay_dirty.accounts) {
-            if (self.overlay_accounts.get(address)) |maybe_acc| {
+            if (self.getOverlayAccount(address)) |maybe_acc| {
                 return maybe_acc != null;
             }
         }
@@ -863,13 +952,17 @@ pub const Database = struct {
     /// Uses clearRetainingCapacity to avoid memory churn between transactions.
     /// A layer that no TSTORE has written since its last clear is skipped in
     /// O(1): it holds nothing and no undo entry points into it.
-    pub fn clear_transient_storage(self: *Database) void {
-        const layer: Layer = if (self.overlay_active) .overlay else .base;
-        const dirty = switch (layer) {
-            .base => self.transient_dirty or self.transient_storage.count() != 0,
-            .overlay => self.overlay_dirty.transient or self.overlay_transient.count() != 0,
-        };
+    pub inline fn clear_transient_storage(self: *Database) void {
+        const dirty = if (self.overlay_active)
+            self.overlay_dirty.transient or self.overlay_transient.count() != 0
+        else
+            self.transient_dirty or self.transient_storage.count() != 0;
         if (!dirty) return;
+        self.clearTransientStorageSlow();
+    }
+
+    noinline fn clearTransientStorageSlow(self: *Database) void {
+        const layer: Layer = if (self.overlay_active) .overlay else .base;
         // Undo entries for cleared slots must not bring the values back. Entries
         // older than the innermost nested view belong to the enclosing view, whose
         // transient slots that view's discard restores, so they are kept.
@@ -898,7 +991,19 @@ pub const Database = struct {
 
     /// Create a state snapshot and return its ID. O(1): the snapshot is the current
     /// length of the undo log.
-    pub fn create_snapshot(self: *Database) Error!u64 {
+    pub inline fn create_snapshot(self: *Database) Error!u64 {
+        const snapshot_id = self.next_snapshot_id;
+        const len = self.snapshots.items.len;
+        if (len < self.snapshots.capacity) {
+            self.snapshots.items.len = len + 1;
+            self.snapshots.items[len] = .{ .id = snapshot_id, .undo_len = self.undo_log.len() };
+            self.next_snapshot_id = snapshot_id + 1;
+            return snapshot_id;
+        }
+        return self.createSnapshotSlow();
+    }
+
+    noinline fn createSnapshotSlow(self: *Database) Error!u64 {
         errdefer self.noteAllocationFailure();
         const snapshot_id = self.next_snapshot_id;
         try self.snapshots.append(self.allocator, .{ .id = snapshot_id, .undo_len = self.undo_log.len() });
@@ -936,10 +1041,10 @@ pub const Database = struct {
     /// Commit and close every snapshot above `depth`: their writes stay, recorded
     /// for the snapshots still open. Does nothing when no more than `depth`
     /// snapshots are open. Never allocates and cannot fail.
-    pub fn commit_to_depth(self: *Database, depth: usize) void {
+    pub inline fn commit_to_depth(self: *Database, depth: usize) void {
         if (self.snapshots.items.len <= depth) return;
         self.snapshots.shrinkRetainingCapacity(depth);
-        if (depth == 0) self.undo_log.clear();
+        if (depth == 0 and self.undo_log.len() != 0) self.undo_log.clear();
     }
 
     /// Revert state to the given snapshot and close it together with every snapshot
@@ -955,7 +1060,7 @@ pub const Database = struct {
     pub fn commit_snapshot(self: *Database, snapshot_id: u64) Error!void {
         const index = self.snapshotIndex(snapshot_id) orelse return Error.SnapshotNotFound;
         _ = self.snapshots.orderedRemove(index);
-        if (self.snapshots.items.len == 0) self.undo_log.clear();
+        if (self.snapshots.items.len == 0 and self.undo_log.len() != 0) self.undo_log.clear();
     }
 
     // EIP-7702 Delegation operations
@@ -3566,4 +3671,57 @@ test "account code cache invalidates on deletion, code rollback and overlay writ
     db.revert_to_depth(start);
     try testing.expect(db.cachedCode(address) == null);
     try testing.expectError(error.CodeNotFound, db.get_code(account.code_hash));
+}
+
+test "inline overlay single-account fast path, tombstone, spill, and snapshot revert" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+
+    const addr1: [20]u8 = @splat(0x11);
+    const addr2: [20]u8 = @splat(0x22);
+    var base1 = Account.zero();
+    base1.balance = 100;
+    base1.nonce = 1;
+    try db.set_account(addr1, base1);
+
+    try db.begin_ephemeral_view();
+    // Single-account update stays inline without touching overlay_accounts map.
+    var updated1 = base1;
+    updated1.balance = 90;
+    updated1.nonce = 2;
+    try db.set_account(addr1, updated1);
+    try testing.expect(db.overlay_single_active);
+    try testing.expect(!db.overlay_single_spilled);
+    try testing.expectEqual(@as(u256, 90), (try db.get_account(addr1)).?.balance);
+    try testing.expectEqual(@as(u64, 2), (try db.get_account(addr1)).?.nonce);
+
+    // Snapshot inside inline state reverts in-place update and deletion tombstone.
+    const snap_inline = try db.create_snapshot();
+    try db.delete_account(addr1);
+    try testing.expect(!db.overlay_single_spilled);
+    try testing.expect(!db.account_exists(addr1));
+    try testing.expectEqual(@as(?Account, null), try db.get_account(addr1));
+    try db.revert_to_snapshot(snap_inline);
+    try testing.expect(db.account_exists(addr1));
+    try testing.expectEqual(@as(u256, 90), (try db.get_account(addr1)).?.balance);
+
+    // Second distinct address spills into overlay_accounts, and snapshot reverts across spill.
+    const snap_spill = try db.create_snapshot();
+    var acc2 = Account.zero();
+    acc2.balance = 50;
+    try db.set_account(addr2, acc2);
+    try testing.expect(db.overlay_single_spilled);
+    try testing.expectEqual(@as(u256, 90), (try db.get_account(addr1)).?.balance);
+    try testing.expectEqual(@as(u256, 50), (try db.get_account(addr2)).?.balance);
+
+    try db.revert_to_snapshot(snap_spill);
+    try testing.expectEqual(@as(u256, 90), (try db.get_account(addr1)).?.balance);
+    try testing.expectEqual(@as(?Account, null), try db.get_account(addr2));
+
+    // Discarding view restores base state and resets inline overlay state.
+    db.discard_ephemeral_view();
+    try testing.expect(!db.overlay_single_active);
+    try testing.expect(!db.overlay_single_spilled);
+    try testing.expectEqual(@as(u256, 100), (try db.get_account(addr1)).?.balance);
+    try testing.expectEqual(@as(u64, 1), (try db.get_account(addr1)).?.nonce);
 }

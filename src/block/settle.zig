@@ -113,6 +113,9 @@ pub fn stateRoot(db: *SpeculativeDb) Error!Hash {
     var base = db.base.accounts.keyIterator();
     while (base.next()) |addr| try accounts.append(db.allocator, addr.*);
     if (db.base.overlay_active) {
+        if (db.base.overlay_single_active) {
+            try accounts.append(db.allocator, db.base.overlay_single_addr);
+        }
         var overlay = db.base.overlay_accounts.keyIterator();
         while (overlay.next()) |addr| try accounts.append(db.allocator, addr.*);
     }

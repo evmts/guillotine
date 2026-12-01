@@ -147,11 +147,11 @@ pub fn CallResult(config: anytype) type {
         /// (a result of `toOwnedResult` does). Empty slices own nothing and are
         /// safe to free.
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-            allocator.free(self.output);
-            freeLogs(allocator, self.logs);
-            allocator.free(self.selfdestructs);
-            allocator.free(self.accessed_addresses);
-            allocator.free(self.accessed_storage);
+            if (self.output.len != 0) allocator.free(self.output);
+            if (self.logs.len != 0) freeLogs(allocator, self.logs);
+            if (self.selfdestructs.len != 0) allocator.free(self.selfdestructs);
+            if (self.accessed_addresses.len != 0) allocator.free(self.accessed_addresses);
+            if (self.accessed_storage.len != 0) allocator.free(self.accessed_storage);
             if (self.trace) |*trace| trace.deinit();
             if (self.error_info) |info| allocator.free(info);
             self.* = undefined;

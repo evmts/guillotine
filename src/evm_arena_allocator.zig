@@ -190,7 +190,7 @@ pub const GrowingArenaAllocator = struct {
     /// block is reserved again. The arena stays usable in every case; the next
     /// call allocates what it needs.
     pub fn resetRetainCapacity(self: *Self) void {
-        if (self.current_capacity == 0 and self.used == 0 and self.tracer == null) return;
+        if (self.current_capacity == 0 and self.used == 0) return;
         const capacity_before = self.arena.queryCapacity();
         self.used = 0;
         if (capacity_before <= self.max_capacity) {

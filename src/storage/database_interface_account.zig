@@ -53,9 +53,10 @@ pub const Account = struct {
     /// True when `code_hash` names non-empty code. An account without code carries
     /// either the all-zero hash (never initialized) or `EMPTY_CODE_HASH`
     /// (keccak256 of the empty string); both mean "no code".
-    pub fn is_code_hash_present(code_hash: [32]u8) bool {
-        return !std.mem.eql(u8, &code_hash, &@as([32]u8, @splat(0))) and
-            !std.mem.eql(u8, &code_hash, &primitives.EMPTY_CODE_HASH);
+    pub inline fn is_code_hash_present(code_hash: [32]u8) bool {
+        const word: u256 = @bitCast(code_hash);
+        const empty: u256 = @bitCast(primitives.EMPTY_CODE_HASH);
+        return word != 0 and word != empty;
     }
 
     /// True when the account has code: stored contract code, or an EIP-7702

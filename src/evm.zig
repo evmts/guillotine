@@ -340,7 +340,7 @@ pub fn Evm(config: EvmConfig) type {
             self.host_failure = null;
             self.native_stack_limit = 0;
             self.large_stack_worker = null;
-            self.dispatch_cache = DispatchCache.init(allocator);
+            self.dispatch_cache.initInPlace(allocator);
             self.block_scratch = if (comptime cold_tier0_enabled) BlockScratch.init(allocator) else {};
             self.self_destruct = SelfDestruct.init(allocator);
             self.touched_addresses = std.AutoHashMap(primitives.Address, void).init(allocator);
@@ -771,13 +771,13 @@ pub fn Evm(config: EvmConfig) type {
             }
 
             fn end(self: *SimulationIsolation, evm: *Self) void {
-                evm.allocator.free(evm.return_buffer);
+                if (evm.return_buffer.len > 0) evm.allocator.free(evm.return_buffer);
                 evm.return_buffer = self.return_buffer;
                 evm.return_data = self.return_data;
                 if (comptime state_dump_enabled) {
                     if (evm.suppress_dump) evm.access_list.clearRecorded() else self.restoreTouched(evm);
+                    self.touched_slot_counts.deinit(evm.allocator);
                 }
-                self.touched_slot_counts.deinit(evm.allocator);
             }
 
             fn restoreTouched(self: *SimulationIsolation, evm: *Self) void {
@@ -1200,23 +1200,29 @@ pub fn Evm(config: EvmConfig) type {
         fn resetTransactionState(self: *Self) void {
             self.depth = 0;
             self.access_list.clearKeepingAddresses(self.keptWarmPrecompiles());
-            self.journal.clear();
+            if (self.journal.entries.items.len != 0 or self.journal.original_storage_dirty or
+                self.journal.next_snapshot_id != 0 or self.journal.original_storage.count() != 0)
+            {
+                self.journal.clear();
+            }
             self.gas_refund_counter = 0;
-            self.logs.clearRetainingCapacity();
-            self.created_contracts.clear();
+            if (self.logs.items.len != 0) self.logs.clearRetainingCapacity();
+            if (self.created_contracts.count() != 0) self.created_contracts.clear();
             self.self_destruct.clear();
-            self.consensus_touched.clearRetainingCapacity();
+            if (self.consensus_touched.items.len != 0) self.consensus_touched.clearRetainingCapacity();
             self.database.clear_transient_storage();
             self.current_snapshot_id = 0;
             self.tx_sender_nonce_incremented = false;
             self.frame_memory.trim();
             self.frame_stacks.trim();
             self.call_arena.resetRetainCapacity();
-            self.tracer.instruction_safety.count = 0;
-            self.tracer.instruction_count = 0;
-            self.tracer.schedule_index = 0;
-            self.tracer.simple_instruction_count = 0;
-            self.tracer.fused_instruction_count = 0;
+            if (comptime tracing_enabled) {
+                self.tracer.instruction_safety.count = 0;
+                self.tracer.instruction_count = 0;
+                self.tracer.schedule_index = 0;
+                self.tracer.simple_instruction_count = 0;
+                self.tracer.fused_instruction_count = 0;
+            }
         }
 
         /// The addresses every transaction starts with warm, apart from its own
@@ -1284,7 +1290,41 @@ pub fn Evm(config: EvmConfig) type {
             try self.access_list.pre_warm_addresses(warm_precompiles);
         }
 
-        fn prewarmTransactionAccessList(self: *Self, params: CallParams) ?CallResult {
+        inline fn prewarmTransactionAccessList(self: *Self, params: CallParams) ?CallResult {
+            if (comptime fast_access_list) {
+                if (self.context.access_list.len == 0 and
+                    !self.access_list.inline_state.spilled and
+                    self.access_list.inline_state.len == 0)
+                {
+                    var count: u8 = 1;
+                    self.access_list.inline_state.addrs[0] = self.origin;
+                    const to = params.get_to();
+                    if (to) |target| {
+                        if (!target.equals(self.origin)) {
+                            self.access_list.inline_state.addrs[count] = target;
+                            count += 1;
+                        }
+                        self.access_list.last_warm_addr = target;
+                        self.access_list.last_warm_index = 0;
+                    } else {
+                        self.access_list.last_warm_addr = self.origin;
+                        self.access_list.last_warm_index = 0;
+                    }
+                    if (comptime config.eips.is_eip_active(3651)) {
+                        const cb = self.block_info.coinbase;
+                        if (!cb.equals(self.origin) and (to == null or !cb.equals(to.?))) {
+                            self.access_list.inline_state.addrs[count] = cb;
+                            count += 1;
+                        }
+                    }
+                    self.access_list.inline_state.len = count;
+                    return null;
+                }
+            }
+            return self.prewarmTransactionAccessListSlow(params);
+        }
+
+        noinline fn prewarmTransactionAccessListSlow(self: *Self, params: CallParams) ?CallResult {
             self.warmPrecompiles() catch |err| {
                 @branchHint(.cold);
                 log.warn("Failed to pre-warm precompile: {s}", .{@errorName(err)});
@@ -1325,6 +1365,7 @@ pub fn Evm(config: EvmConfig) type {
             charged: u256,
             tx_snapshot_depth: usize,
             tx_snapshot: u64,
+            tx_snapshot_opened: bool,
         };
 
         const PreflightOutcome = union(enum) {
@@ -1334,10 +1375,15 @@ pub fn Evm(config: EvmConfig) type {
 
         fn validateAndChargeTransaction(self: *Self, params: CallParams, gas_limit: u64) PreflightOutcome {
             const input = params.getInput();
-            const calldata_tokens = config.eips.tokens_in_calldata(input);
-            const intrinsic_gas_cost = config.eips.intrinsic_gas_cost(params.isCreate());
-            const calldata_gas_cost = config.eips.calldata_gas_cost(calldata_tokens, params.isCreate(), input.len);
-            const floor_gas_cost = config.eips.floor_gas_cost(calldata_tokens);
+            const is_create = params.isCreate();
+            const intrinsic_gas_cost = config.eips.intrinsic_gas_cost(is_create);
+            var calldata_gas_cost: u64 = 0;
+            var floor_gas_cost: u64 = comptime config.eips.floor_gas_cost(0);
+            if (input.len != 0) {
+                const calldata_tokens = config.eips.tokens_in_calldata(input);
+                calldata_gas_cost = config.eips.calldata_gas_cost(calldata_tokens, is_create, input.len);
+                floor_gas_cost = config.eips.floor_gas_cost(calldata_tokens);
+            }
             const access_list = self.context.access_list;
             const authorization_list = self.context.authorization_list;
             var access_list_keys: usize = 0;
@@ -1462,7 +1508,12 @@ pub fn Evm(config: EvmConfig) type {
             }
 
             const tx_snapshot_depth = self.database.snapshot_depth();
-            const tx_snapshot = self.database.create_snapshot() catch |err| {
+            // In an outermost `simulate()` call with no open snapshots, `discard_ephemeral_view`
+            // drops the entire overlay on every exit path, so skipping the transaction-level
+            // snapshot avoids recording an AccountUndo entry for the origin nonce/gas update.
+            const skip_tx_snapshot = self.simulation_return != null and tx_snapshot_depth == 0 and
+                (if (comptime @hasDecl(Db, "ephemeral_view_depth")) self.database.ephemeral_view_depth() == 1 else false);
+            const tx_snapshot: u64 = if (skip_tx_snapshot) 0 else self.database.create_snapshot() catch |err| {
                 @branchHint(.cold);
                 log.warn("Failed to open the transaction snapshot: {s}", .{@errorName(err)});
                 return .{ .early_exit = self.hostFailureResult(err) };
@@ -1496,6 +1547,7 @@ pub fn Evm(config: EvmConfig) type {
                 .charged = charged,
                 .tx_snapshot_depth = tx_snapshot_depth,
                 .tx_snapshot = tx_snapshot,
+                .tx_snapshot_opened = !skip_tx_snapshot,
             } };
         }
 
@@ -1621,13 +1673,15 @@ pub fn Evm(config: EvmConfig) type {
                 self.allocator.free(result.logs);
                 result.logs = owned_logs;
             }
-            const records = self.self_destruct.toOwnedSlice(self.allocator) catch |err| {
-                @branchHint(.cold);
-                result.deinit(self.allocator);
-                return self.abortTransaction(preflight.tx_snapshot_depth, err);
-            };
-            self.allocator.free(result.selfdestructs);
-            result.selfdestructs = records;
+            if (self.self_destruct.count() > 0) {
+                const records = self.self_destruct.toOwnedSlice(self.allocator) catch |err| {
+                    @branchHint(.cold);
+                    result.deinit(self.allocator);
+                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                };
+                self.allocator.free(result.selfdestructs);
+                result.selfdestructs = records;
+            }
 
             if (comptime state_dump_enabled) {
                 const accessed_addresses = self.allocator.dupe(primitives.Address, self.access_list.addresses.keys()) catch |err| {
@@ -1651,11 +1705,13 @@ pub fn Evm(config: EvmConfig) type {
                 result.accessed_storage = storage_access;
             }
 
-            self.database.commit_snapshot(preflight.tx_snapshot) catch |err| {
-                @branchHint(.cold);
-                result.deinit(self.allocator);
-                return self.abortTransaction(preflight.tx_snapshot_depth, err);
-            };
+            if (preflight.tx_snapshot_opened) {
+                self.database.commit_snapshot(preflight.tx_snapshot) catch |err| {
+                    @branchHint(.cold);
+                    result.deinit(self.allocator);
+                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                };
+            }
             return null;
         }
 
@@ -1665,11 +1721,17 @@ pub fn Evm(config: EvmConfig) type {
             const prev_root = self.frame_stacks.root;
             self.frame_stacks.root = &root_stack;
             defer self.frame_stacks.root = prev_root;
-            self.call_arena.tracer = @as(*anyopaque, @ptrCast(&self.tracer));
-            defer self.call_arena.tracer = null;
+            if (comptime tracing_enabled) {
+                self.call_arena.tracer = @as(*anyopaque, @ptrCast(&self.tracer));
+            }
+            defer if (comptime tracing_enabled) {
+                self.call_arena.tracer = null;
+            };
             // A trace belongs to the transaction that produced it and stays readable
             // (records, `isTruncated`) until the next transaction starts.
-            self.tracer.clearSteps();
+            if (comptime tracing_enabled) {
+                self.tracer.clearSteps();
+            }
 
             const gas_limit = params.getGas();
             if (gas_limit > max_frame_gas) {
@@ -1678,26 +1740,31 @@ pub fn Evm(config: EvmConfig) type {
                 return self.rejectTransaction("gas limit exceeds the configured frame gas capacity");
             }
 
-            const to_address = params.get_to() orelse primitives.ZERO_ADDRESS;
-            const value = switch (params) {
-                .call => |p| p.value,
-                .callcode => |p| p.value,
-                .delegatecall => 0,
-                .staticcall => 0,
-                .create => |p| p.value,
-                .create2 => |p| p.value,
-            };
-            self.tracer.onCallStart(@tagName(params), @as(i64, @intCast(gas_limit)), to_address, value);
+            if (comptime tracing_enabled) {
+                const to_address = params.get_to() orelse primitives.ZERO_ADDRESS;
+                const value = switch (params) {
+                    .call => |p| p.value,
+                    .callcode => |p| p.value,
+                    .delegatecall => 0,
+                    .staticcall => 0,
+                    .create => |p| p.value,
+                    .create2 => |p| p.value,
+                };
+                self.tracer.onCallStart(@tagName(params), @as(i64, @intCast(gas_limit)), to_address, value);
+            }
 
-            self.touchAddress(self.origin) catch |err| {
-                @branchHint(.cold);
-                return self.hostFailureResult(err);
-            };
-            if (!to_address.equals(primitives.ZERO_ADDRESS)) {
-                self.touchAddress(to_address) catch |err| {
+            if (comptime state_dump_enabled) {
+                const to_address = params.get_to() orelse primitives.ZERO_ADDRESS;
+                self.touchAddress(self.origin) catch |err| {
                     @branchHint(.cold);
                     return self.hostFailureResult(err);
                 };
+                if (!to_address.equals(primitives.ZERO_ADDRESS)) {
+                    self.touchAddress(to_address) catch |err| {
+                        @branchHint(.cold);
+                        return self.hostFailureResult(err);
+                    };
+                }
             }
 
             params.validateFor(config.eips.hardfork, config.max_initcode_size) catch |err| {
@@ -1739,9 +1806,13 @@ pub fn Evm(config: EvmConfig) type {
             modified_params.setGas(preflight.execution_gas_limit);
 
             var arena_result = message: {
+                const target_has_hot_code = if (comptime Db == @import("storage/database.zig").Database)
+                    (if (modified_params.get_to()) |to| self.database.cachedCode(to.bytes) != null else false)
+                else
+                    false;
                 if (modified_params == .call and self.context.authorization_list.len == 0 and self.context.access_list.len == 0) {
                     const p = modified_params.call;
-                    if (p.input.len == 0) {
+                    if (p.input.len == 0 and !target_has_hot_code) {
                         if (self.plainTransfer(p.caller, p.to, p.value, p.gas) catch |err| {
                             return self.abortTransaction(preflight.tx_snapshot_depth, err);
                         }) |result| {
@@ -1750,19 +1821,24 @@ pub fn Evm(config: EvmConfig) type {
                         }
                     }
                     if (p.value == 0) {
-                        if (self.directPrecompileCall(p.to, p.input, p.gas) catch |err| {
-                            return self.abortTransaction(preflight.tx_snapshot_depth, err);
-                        }) |result| {
-                            break :message result;
+                        const hi = std.mem.readInt(u128, p.to.bytes[0..16], .big) | @as(u128, std.mem.readInt(u16, p.to.bytes[16..18], .big));
+                        if (hi == 0) {
+                            if (self.directPrecompileCall(p.to, p.input, p.gas) catch |err| {
+                                return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                            }) |result| {
+                                break :message result;
+                            }
                         }
                     }
                 }
                 // EIP-7702: the delegate of a delegated transaction target starts warm.
-                self.warmDelegatedTarget(params.get_to()) catch |err| {
-                    @branchHint(.cold);
-                    log.warn("Failed to pre-warm the delegate of the target: {s}", .{@errorName(err)});
-                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
-                };
+                if (!target_has_hot_code) {
+                    self.warmDelegatedTarget(params.get_to()) catch |err| {
+                        @branchHint(.cold);
+                        log.warn("Failed to pre-warm the delegate of the target: {s}", .{@errorName(err)});
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    };
+                }
                 break :message self.inner_call(modified_params);
             };
             var trace = arena_result.trace;
@@ -1774,14 +1850,28 @@ pub fn Evm(config: EvmConfig) type {
                 return self.abortTransaction(preflight.tx_snapshot_depth, err);
             }
 
-            var result = arena_result.toOwnedResult(self.allocator) catch |err| {
+            var result: CallResult = if (arena_result.logs.len == 0 and
+                arena_result.selfdestructs.len == 0 and
+                arena_result.accessed_addresses.len == 0 and
+                arena_result.accessed_storage.len == 0 and
+                arena_result.error_info == null)
+            owned: {
+                var out = arena_result;
+                out.output = if (arena_result.output.len == 0) &.{} else self.allocator.dupe(u8, arena_result.output) catch |err| {
+                    @branchHint(.cold);
+                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                };
+                break :owned out;
+            } else arena_result.toOwnedResult(self.allocator) catch |err| {
                 @branchHint(.cold);
                 return self.abortTransaction(preflight.tx_snapshot_depth, err);
             };
             result.trace = trace;
             trace = null;
 
-            self.tracer.onCallComplete(result.success, @as(i64, @intCast(result.gas_left)), result.output.len);
+            if (comptime tracing_enabled) {
+                self.tracer.onCallComplete(result.success, @as(i64, @intCast(result.gas_left)), result.output.len);
+            }
             if (self.settleTransactionFees(&result, gas_limit, preflight)) |aborted| return aborted;
             if (self.finalizeTransactionResult(&result, preflight)) |aborted| return aborted;
             return result;
@@ -2988,10 +3078,26 @@ pub fn Evm(config: EvmConfig) type {
                 spared_by: u64,
             };
 
+            /// Direct-mapped tag filter size for cold calls in Tier 0.
+            const seen_cold_len: usize = if (max_entries >= 1024) 4096 else 64;
+            /// Number of cold calls before admitting an acyclic contract into `DispatchCache`.
+            /// Small caches (micros/tests) admit on call #2; large caches (block replay) keep
+            /// lightly-called contracts in fast TCO Tier 0 and promote only hot contracts.
+            const cold_admit_calls: u32 = if (max_entries >= 1024) 8 else 2;
+
             /// Hints never own a pointer. Eviction clears the authoritative slot,
             /// and slot reuse must match the full hash before a frame can pin it.
-            /// `no_hint` marks an address bucket without one.
-            hints: [256]Hint = @splat(no_hint),
+            /// Lazily initialized on first cache admission so cold `Evm` construction
+            /// skips writing 512 bytes of hints.
+            hints: [256]Hint = undefined,
+            hints_initialized: bool = false,
+
+            /// Single-contract fast filter + lazily-initialized direct-mapped table for
+            /// cold calls in Tier 0 (top 30 bits = hash tag, low 2 bits = call count).
+            seen_first_hash: if (cold_tier0_enabled) u64 else void = if (cold_tier0_enabled) 0 else {},
+            seen_first_count: if (cold_tier0_enabled) u8 else void = if (cold_tier0_enabled) 0 else {},
+            seen_cold_initialized: if (cold_tier0_enabled) bool else void = if (cold_tier0_enabled) false else {},
+            seen_cold: if (cold_tier0_enabled) [seen_cold_len]u32 else void = if (cold_tier0_enabled) undefined else {},
 
             /// Cached entries by code hash. The key is a keccak256 digest, so its
             /// first eight bytes serve as the table hash (`CodeHashContext`).
@@ -2999,8 +3105,8 @@ pub fn Evm(config: EvmConfig) type {
             /// Every cached entry, at the index its `slot` names. Lazily allocated on
             /// first admission so cold `Evm` construction stays small and skips zeroing it.
             slots: []?*Entry,
-            /// One bit per slot, set while the slot is free. Admission takes the
-            /// lowest set bit instead of scanning `slots`.
+            /// One bit per slot, set while the slot is free. Lazily initialized inside
+            /// `ensureSlots` on first cache admission.
             free_slots: FreeSlots,
             /// Sum of `bytes` over the cached entries.
             bytes: usize,
@@ -3017,18 +3123,27 @@ pub fn Evm(config: EvmConfig) type {
             eviction_attempts: u64,
 
             pub fn init(allocator: std.mem.Allocator) DispatchCache {
-                return .{
-                    .entries = .empty,
-                    .slots = &.{},
-                    .free_slots = FreeSlots.initFull(),
-                    .bytes = 0,
-                    .random_state = 0x9E3779B97F4A7C15,
-                    .allocator = allocator,
-                    .hits = 0,
-                    .misses = 0,
-                    .evictions = 0,
-                    .eviction_attempts = 0,
-                };
+                var cache: DispatchCache = undefined;
+                cache.initInPlace(allocator);
+                return cache;
+            }
+
+            pub fn initInPlace(self: *DispatchCache, allocator: std.mem.Allocator) void {
+                self.hints_initialized = false;
+                if (comptime cold_tier0_enabled) {
+                    self.seen_first_hash = 0;
+                    self.seen_first_count = 0;
+                    self.seen_cold_initialized = false;
+                }
+                self.entries = .empty;
+                self.slots = &.{};
+                self.bytes = 0;
+                self.random_state = 0x9E3779B97F4A7C15;
+                self.allocator = allocator;
+                self.hits = 0;
+                self.misses = 0;
+                self.evictions = 0;
+                self.eviction_attempts = 0;
             }
 
             pub fn deinit(self: *DispatchCache) void {
@@ -3043,6 +3158,9 @@ pub fn Evm(config: EvmConfig) type {
                 const table = self.allocator.alloc(?*Entry, max_entries) catch return error.AllocationError;
                 @memset(table, null);
                 self.slots = table;
+                self.free_slots = FreeSlots.initFull();
+                @memset(&self.hints, no_hint);
+                self.hints_initialized = true;
             }
 
             fn destroyEntry(self: *DispatchCache, entry: *Entry) void {
@@ -3132,6 +3250,61 @@ pub fn Evm(config: EvmConfig) type {
                 return @sizeOf(Entry) + code.len +
                     std.mem.sliceAsBytes(analysis.schedule.items).len +
                     analysis.schedule.jump_table.byteSize();
+            }
+
+            /// Look up and pin an already-cached entry without allocating on a miss.
+            inline fn lookupOnly(self: *DispatchCache, hash: [32]u8, code_len: usize) ?*Entry {
+                if (self.entries.count() == 0) return null;
+                const entry = self.entries.get(hash) orelse return null;
+                if (entry.code_len != code_len) return null;
+                entry.pins += 1;
+                entry.referenced = true;
+                self.hits += 1;
+                return entry;
+            }
+
+            /// Returns true once `hash` has reached `cold_admit_calls` cold executions;
+            /// otherwise records its tag/count and returns false so 1-shot cold calls
+            /// skip `DispatchCache` / `BlockSchedule` allocation and table zeroing.
+            inline fn seenColdBefore(self: *DispatchCache, hash: [32]u8) bool {
+                const raw = std.mem.readInt(u64, hash[0..8], .little);
+                const full_tag = raw | 1;
+                if (!self.seen_cold_initialized) {
+                    if (self.seen_first_hash == 0) {
+                        self.seen_first_hash = full_tag;
+                        self.seen_first_count = 1;
+                        return false;
+                    }
+                    if (self.seen_first_hash == full_tag) {
+                        self.seen_first_count +|= 1;
+                        return self.seen_first_count >= cold_admit_calls;
+                    }
+                    return self.spillSeenCold(raw);
+                }
+                return self.probeSeenCold(raw);
+            }
+
+            noinline fn spillSeenCold(self: *DispatchCache, raw: u64) bool {
+                @memset(&self.seen_cold, 0);
+                self.seen_cold_initialized = true;
+                const prev = self.seen_first_hash;
+                const prev_idx: usize = @intCast(prev & (seen_cold_len - 1));
+                const prev_tag: u32 = (@as(u32, @truncate(prev >> 32)) & ~@as(u32, 0xF)) | 0x10;
+                self.seen_cold[prev_idx] = prev_tag | @min(@as(u32, self.seen_first_count), 15);
+                return self.probeSeenCold(raw);
+            }
+
+            inline fn probeSeenCold(self: *DispatchCache, raw: u64) bool {
+                const idx: usize = @intCast(raw & (seen_cold_len - 1));
+                const tag: u32 = (@as(u32, @truncate(raw >> 32)) & ~@as(u32, 0xF)) | 0x10;
+                const prev = self.seen_cold[idx];
+                if ((prev & ~@as(u32, 0xF)) == tag) {
+                    const count_next = @min((prev & 0xF) + 1, 15);
+                    self.seen_cold[idx] = tag | count_next;
+                    return count_next >= cold_admit_calls;
+                }
+                self.seen_cold[idx] = tag | 1;
+                return false;
             }
 
             /// The pinned analysis of `code`, stored under `hash`: the cached one, or a
@@ -3276,6 +3449,44 @@ pub fn Evm(config: EvmConfig) type {
                 return stats;
             }
         };
+
+        pub const PromotedSchedule = struct {
+            blocks: *Baseline.Blocks,
+            cached_entry: ?*anyopaque,
+            local_owned: bool,
+        };
+
+        /// Lazily promote an uncached cold frame that hit a repeating jump target
+        /// into a `BlockSchedule` (`dispatch_cache` when hashed, or `local_blocks`).
+        pub fn promoteColdSchedule(
+            self: *Self,
+            address: primitives.Address,
+            code_hash: ?[32]u8,
+            code: []const u8,
+            local_blocks: *Baseline.Blocks,
+            scratch: std.mem.Allocator,
+        ) Baseline.Blocks.Error!PromotedSchedule {
+            if (comptime cold_tier0_enabled) {
+                if (code_hash) |hash| {
+                    const entry = self.dispatch_cache.acquire(hash, code, null) catch |err| return switch (err) {
+                        error.AllocationError => error.AllocationError,
+                        else => error.AnalysisInvariant,
+                    };
+                    if (entry) |hit| {
+                        const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
+                        self.dispatch_cache.hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
+                        return .{ .blocks = &hit.blocks, .cached_entry = @ptrCast(hit), .local_owned = false };
+                    }
+                }
+            }
+            local_blocks.* = try Baseline.Blocks.init(scratch, code.len);
+            return .{ .blocks = local_blocks, .cached_entry = null, .local_owned = true };
+        }
+
+        pub fn releasePromotedSchedule(self: *Self, entry_ptr: *anyopaque) void {
+            const entry: *DispatchCache.Entry = @ptrCast(@alignCast(entry_ptr));
+            self.dispatch_cache.release(entry);
+        }
 
         const FrameTermination = error{ Stop, Return, SelfDestruct };
 
@@ -3459,16 +3670,25 @@ pub fn Evm(config: EvmConfig) type {
                 }
                 const hash = code.hash orelse break :cached null;
                 const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
-                const hint = self.dispatch_cache.hints[index];
-                if (hint != DispatchCache.no_hint) {
-                    if (self.dispatch_cache.slots[hint]) |entry| {
-                        if (std.mem.eql(u8, &entry.hash, &hash) and entry.code_len == code.bytes.len) {
-                            entry.pins += 1;
-                            entry.referenced = true;
-                            self.dispatch_cache.hits += 1;
-                            break :cached entry;
+                if (self.dispatch_cache.hints_initialized) {
+                    const hint = self.dispatch_cache.hints[index];
+                    if (hint != DispatchCache.no_hint) {
+                        if (self.dispatch_cache.slots[hint]) |entry| {
+                            if (std.mem.eql(u8, &entry.hash, &hash) and entry.code_len == code.bytes.len) {
+                                entry.pins += 1;
+                                entry.referenced = true;
+                                self.dispatch_cache.hits += 1;
+                                break :cached entry;
+                            }
                         }
                     }
+                }
+                if (comptime cold_tier0_enabled) {
+                    if (self.dispatch_cache.lookupOnly(hash, code.bytes.len)) |hit| {
+                        self.dispatch_cache.hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
+                        break :cached hit;
+                    }
+                    if (!self.dispatch_cache.seenColdBefore(hash)) break :cached null;
                 }
                 // The first call of a code caches its entry: an empty block schedule
                 // in builds that start in Tier 0, the whole schedule otherwise.
@@ -3504,20 +3724,20 @@ pub fn Evm(config: EvmConfig) type {
                         }
                         break :blocks handler_abi.errorFromExit(Frame.Error, code_exit);
                     }
+                    switch (Baseline.execute(&frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator)) {
+                        .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
+                        .fault => |err| return err,
+                    }
                 }
-                // Code exceeding Tier 1's PC width runs purely in Tier 0 without a
-                // block schedule; otherwise code the cache does not hold counts its
-                // block visits for this frame alone.
-                var frame_blocks: Baseline.Blocks = undefined;
-                const schedule: ?*Baseline.Blocks = if (!fits_pc) null else if (cached) |entry| &entry.blocks else own: {
-                    frame_blocks = Baseline.Blocks.init(arena_allocator, code.bytes.len) catch |err| return switch (err) {
-                        error.AllocationError => error.AllocationError,
-                        error.AnalysisInvariant => error.CodeTooLarge,
-                    };
-                    break :own &frame_blocks;
-                };
-                defer if (fits_pc and cached == null) frame_blocks.deinit();
-                switch (Baseline.execute(&frame, code.bytes, schedule, &self.block_scratch, arena_allocator)) {
+                // Uncached 1-shot cold call (or initcode): stay in pure Tier 0 with
+                // zero `BlockSchedule` allocation; lazily promote if a loop repeats.
+                switch (Baseline.executeCold(
+                    &frame,
+                    code.bytes,
+                    .{ .address = address, .code_hash = code.hash, .allow_promote = fits_pc and !tracing_enabled },
+                    &self.block_scratch,
+                    arena_allocator,
+                )) {
                     .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
                     .fault => |err| return err,
                 }
@@ -3585,6 +3805,7 @@ pub fn Evm(config: EvmConfig) type {
             code_hash: [32]u8,
             code_bytes: []const u8,
         ) ?*DispatchCache.Entry {
+            if (!self.dispatch_cache.hints_initialized) return null;
             const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
             const hint = self.dispatch_cache.hints[index];
             if (hint == DispatchCache.no_hint) return null;

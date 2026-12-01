@@ -1,0 +1,1212 @@
+//! `preserve_none` tail-call (TCO) Tier 0 bytecode interpreter for unseen cold calls.
+//!
+//! Runs directly on raw bytecode without allocating or emitting a `BlockSchedule`,
+//! keeping `(ctx, pc, sp, gas, t0..t3)` pinned in `preserve_none` registers across
+//! per-opcode tail calls (`@call(tail_mod, table[pc[0]], ...)`).
+//!
+//! Cold exits and slow fallbacks are tail-called through `outlined(...)` so hot
+//! handlers keep empty prologues and never inline flush/error paths.
+const std = @import("std");
+const builtin = @import("builtin");
+const handler_abi = @import("../preprocessor/handler_abi.zig");
+const wide_arith = @import("../core/wide_arith.zig");
+const verified_ops = @import("../core/verified_ops.zig");
+const memory_mod = @import("../memory/memory.zig");
+
+/// Build the `preserve_none` TCO Tier 0 interpreter specialized for `Baseline`.
+pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
+    return struct {
+        const Word = FrameType.WordType;
+        const Gas = FrameType.GasType;
+        const Item = FrameType.Dispatch.Item;
+        const ExitCode = handler_abi.ExitCode;
+        const ColdJumpState = Baseline.ColdJumpState;
+        const op_table = Baseline.op_table;
+        const hashed_storage = @hasDecl(FrameType.Evm, "access_storage_slot_hashed") and
+            @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed");
+        const jumpdest_gas: Gas = @intCast(op_table[0x5B].gas);
+
+        /// Per-frame execution context passed in register 0. Hot read-only bounds
+        /// sit in cache line 0 for single-instruction memory-operand compares.
+        pub const Context = struct {
+            code_end: [*]const u8,
+            stack_base: [*]Word,
+            stack_limit: [*]Word,
+            frame: *FrameType,
+            evm: *FrameType.Evm,
+            code_ptr: [*]const u8,
+            code_len: usize,
+            jd_bits: ?[*]const u8 = null,
+            scratch: std.mem.Allocator,
+            allow_promote: bool,
+            promoted: bool = false,
+            promote_pc: usize = 0,
+            cold_jumps: ColdJumpState = .{},
+            bridge: [2]Item,
+            inline_bits: [Baseline.inline_bitmap_bytes + 1]u8 = undefined,
+        };
+
+        const Handler = *const fn (
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode;
+
+        inline fn outlined(comptime h: Handler) Handler {
+            if (comptime !handler_abi.has_preserve_none) return h;
+            return switch (builtin.cpu.arch) {
+                .x86_64 => asm (""
+                    : [_] "={rax}" (-> Handler),
+                    : [_] "{rax}" (h),
+                ),
+                .aarch64, .aarch64_be => asm (""
+                    : [_] "={x16}" (-> Handler),
+                    : [_] "{x16}" (h),
+                ),
+                else => h,
+            };
+        }
+
+        inline fn flush(ctx: *Context, sp: [*]Word, gas: Gas, tos: Word) void {
+            handler_abi.spill(Word, &sp[0], tos);
+            ctx.frame.stack.stack_ptr = sp;
+            ctx.frame.gas_remaining = gas;
+        }
+
+        fn makeExit(comptime code: ExitCode, comptime zero_gas: bool) Handler {
+            return &struct {
+                fn run(ctx: *Context, _: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    @branchHint(.cold);
+                    flush(ctx, sp, if (comptime zero_gas) 0 else gas, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                    return code;
+                }
+            }.run;
+        }
+
+        const exitStop = makeExit(.stop, false);
+        const exitOog = makeExit(.out_of_gas, true);
+        const exitUnderflow = makeExit(.stack_underflow, false);
+        const exitOverflow = makeExit(.stack_overflow, false);
+        const exitInvalidOp = makeExit(.invalid_opcode, true);
+
+        inline fn next(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, tos: Word) ExitCode {
+            const limbs = handler_abi.toLimbs(Word, tos);
+            if (@intFromPtr(pc) < @intFromPtr(ctx.code_end)) {
+                @branchHint(.likely);
+                return @call(handler_abi.tail_mod, table[pc[0]], .{ ctx, pc, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+            }
+            return @call(handler_abi.tail_mod, outlined(exitStop), .{ ctx, pc, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+        }
+
+        inline fn nextLimbs(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) ExitCode {
+            if (@intFromPtr(pc) < @intFromPtr(ctx.code_end)) {
+                @branchHint(.likely);
+                return @call(handler_abi.tail_mod, table[pc[0]], .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            return @call(handler_abi.tail_mod, outlined(exitStop), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        inline fn checkGas(comptime op: u8, gas_in: Gas) Gas {
+            return gas_in - comptime @as(Gas, @intCast(op_table[op].gas));
+        }
+
+        inline fn underflows(comptime op: u8, ctx: *Context, sp: [*]Word) bool {
+            const need_bytes = comptime @as(usize, op_table[op].need) * @sizeOf(Word);
+            if (comptime need_bytes == 0) return false;
+            return @intFromPtr(ctx.stack_base) - @intFromPtr(sp) < need_bytes;
+        }
+
+        inline fn overflows(comptime op: u8, ctx: *Context, sp: [*]Word) bool {
+            if (comptime op_table[op].grow == 0) return false;
+            return @intFromPtr(sp) <= @intFromPtr(ctx.stack_limit);
+        }
+
+        /// Read a 20-byte big-endian immediate as three native loads + bswaps.
+        inline fn loadU160BigEndian(bytes: *const [20]u8) Word {
+            const hi32: u64 = std.mem.bigToNative(u32, @bitCast(bytes[0..4].*));
+            const mid64: u64 = std.mem.bigToNative(u64, @bitCast(bytes[4..12].*));
+            const lo64: u64 = std.mem.bigToNative(u64, @bitCast(bytes[12..20].*));
+            return (@as(Word, hi32) << 128) | (@as(Word, mid64) << 64) | @as(Word, lo64);
+        }
+
+        /// Outlined slow path for an instruction whose static gas and stack bounds
+        /// were already checked: delegates to the Tier 1 handler and resumes at `pc + 1`.
+        fn delegateCharged(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            var cur_sp = sp;
+            var cur_gas = gas;
+            handler_abi.spill(Word, &cur_sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            if (Baseline.delegateOp(ctx.frame, &ctx.bridge, pc[0], &cur_sp, &cur_gas)) |code_exit| {
+                return code_exit;
+            }
+            return next(ctx, pc + 1, cur_sp, cur_gas, cur_sp[0]);
+        }
+
+        /// Outlined slow path for RETURN/REVERT when output needs memory expansion.
+        fn delegateHaltCharged(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            var cur_sp = sp;
+            var cur_gas = gas;
+            handler_abi.spill(Word, &cur_sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            if (Baseline.delegateOp(ctx.frame, &ctx.bridge, pc[0], &cur_sp, &cur_gas)) |code_exit| {
+                return code_exit;
+            }
+            return if (pc[0] == 0xF3) .@"return" else .revert;
+        }
+
+        /// Shared handler for all valid opcodes delegated to Tier 1.
+        fn opDelegate(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const op = pc[0];
+            const info = op_table[op];
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            var cur_gas = gas - @as(Gas, @intCast(info.gas));
+            if (cur_gas < 0) {
+                @branchHint(.cold);
+                flush(ctx, sp, 0, tos);
+                return .out_of_gas;
+            }
+            if (@intFromPtr(ctx.stack_base) - @intFromPtr(sp) < @as(usize, info.need) * @sizeOf(Word)) {
+                @branchHint(.cold);
+                flush(ctx, sp, cur_gas, tos);
+                return .stack_underflow;
+            }
+            if (info.grow != 0 and @intFromPtr(sp) <= @intFromPtr(ctx.stack_limit)) {
+                @branchHint(.cold);
+                flush(ctx, sp, cur_gas, tos);
+                return .stack_overflow;
+            }
+            var cur_sp = sp;
+            handler_abi.spill(Word, &cur_sp[0], tos);
+            if (Baseline.delegateOp(ctx.frame, &ctx.bridge, op, &cur_sp, &cur_gas)) |code_exit| {
+                return code_exit;
+            }
+            return next(ctx, pc + 1, cur_sp, cur_gas, cur_sp[0]);
+        }
+
+        fn makeBinary(comptime op: u8, comptime func: fn (Word, Word) Word) Handler {
+            return &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    const gas = checkGas(op, gas_in);
+                    if (gas < 0) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (underflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                    return next(ctx, pc + 1, sp + 1, gas, func(tos, sp[1]));
+                }
+            }.run;
+        }
+
+        fn opAddFn(a: Word, b: Word) Word {
+            return a +% b;
+        }
+        fn opMulFn(a: Word, b: Word) Word {
+            return a *% b;
+        }
+        fn opSubFn(a: Word, b: Word) Word {
+            return a -% b;
+        }
+        fn opLtFn(a: Word, b: Word) Word {
+            return @intFromBool(a < b);
+        }
+        fn opGtFn(a: Word, b: Word) Word {
+            return @intFromBool(a > b);
+        }
+        fn opSltFn(a: Word, b: Word) Word {
+            return @intFromBool(@as(i256, @bitCast(a)) < @as(i256, @bitCast(b)));
+        }
+        fn opSgtFn(a: Word, b: Word) Word {
+            return @intFromBool(@as(i256, @bitCast(a)) > @as(i256, @bitCast(b)));
+        }
+        fn opEqFn(a: Word, b: Word) Word {
+            return @intFromBool(a == b);
+        }
+        fn opAndFn(a: Word, b: Word) Word {
+            return a & b;
+        }
+        fn opOrFn(a: Word, b: Word) Word {
+            return a | b;
+        }
+        fn opXorFn(a: Word, b: Word) Word {
+            return a ^ b;
+        }
+        fn opByteFn(a: Word, b: Word) Word {
+            return verified_ops.byteFast(a, b);
+        }
+        fn opSignextendFn(a: Word, b: Word) Word {
+            return verified_ops.signextendFast(a, b);
+        }
+        fn opShlFn(a: Word, b: Word) Word {
+            return if (a >= 256) 0 else b << @as(u8, @intCast(a));
+        }
+        fn opShrFn(a: Word, b: Word) Word {
+            return if (a >= 256) 0 else b >> @as(u8, @intCast(a));
+        }
+        fn opSarFn(a: Word, b: Word) Word {
+            return verified_ops.sarFast(a, b);
+        }
+
+        fn makeDivMod(comptime op: u8, comptime is_rem: bool, comptime is_signed: bool) Handler {
+            const slow = &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    const a = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                    const b = sp[1];
+                    const res = if (comptime !is_signed and !is_rem)
+                        wide_arith.div(a, b)
+                    else if (comptime is_signed and !is_rem)
+                        verified_ops.sdivFromUnsignedQuotient(a, b, wide_arith.div(verified_ops.absTwoComp(a), verified_ops.absTwoComp(b)))
+                    else if (comptime !is_signed and is_rem)
+                        wide_arith.rem(a, b)
+                    else
+                        verified_ops.smodFromUnsignedRem(a, wide_arith.rem(verified_ops.absTwoComp(a), verified_ops.absTwoComp(b)));
+                    return next(ctx, pc + 1, sp + 1, gas, res);
+                }
+            }.run;
+            return &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    const gas = checkGas(op, gas_in);
+                    if (gas < 0) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (underflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    const b_limbs = handler_abi.toLimbs(Word, sp[1]);
+                    if ((t1 | t2 | t3 | b_limbs[1] | b_limbs[2] | b_limbs[3]) == 0) {
+                        @branchHint(.likely);
+                        const q: u64 = if (comptime is_rem) wide_arith.rem64(t0, b_limbs[0]) else wide_arith.div64(t0, b_limbs[0]);
+                        return nextLimbs(ctx, pc + 1, sp + 1, gas, q, 0, 0, 0);
+                    }
+                    return @call(handler_abi.tail_mod, outlined(slow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                }
+            }.run;
+        }
+
+        fn opAddmod(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x08, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x08, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp + 2, gas, wide_arith.addmod(tos, sp[1], sp[2]));
+        }
+
+        fn opMulmod(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x09, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x09, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp + 2, gas, wide_arith.mulmod(tos, sp[1], sp[2]));
+        }
+
+        fn opIszero(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x15, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x15, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const z: u64 = @intFromBool((t0 | t1 | t2 | t3) == 0);
+            return nextLimbs(ctx, pc + 1, sp, gas, z, 0, 0, 0);
+        }
+
+        fn opNot(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x19, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x19, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            return nextLimbs(ctx, pc + 1, sp, gas, ~t0, ~t1, ~t2, ~t3);
+        }
+
+        fn opAddress(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x30, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x30, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, loadU160BigEndian(&ctx.frame.contract_address.bytes));
+        }
+
+        fn opOrigin(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x32, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x32, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, loadU160BigEndian(&ctx.evm.origin.bytes));
+        }
+
+        fn opCaller(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x33, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x33, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, loadU160BigEndian(&ctx.frame.caller.bytes));
+        }
+
+        fn opCallvalue(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x34, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x34, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, ctx.frame.value);
+        }
+
+        fn opCalldataloadSlow(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            return next(ctx, pc + 1, sp, gas, Baseline.calldataLoadWord(ctx.frame.calldata_slice, tos));
+        }
+
+        fn opCalldataload(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x35, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x35, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const cd = ctx.frame.calldata_slice;
+            if ((t1 | t2 | t3 | (t0 >> 32)) == 0 and t0 + 32 <= cd.len) {
+                @branchHint(.likely);
+                return next(ctx, pc + 1, sp, gas, memory_mod.loadWordBigEndian(cd[@as(usize, @intCast(t0))..][0..32]));
+            }
+            return @call(handler_abi.tail_mod, outlined(&opCalldataloadSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opCalldatasize(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x36, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x36, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.frame.calldata_slice.len, 0, 0, 0);
+        }
+
+        fn opCalldatacopySlow(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            var gas = gas_in;
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            if (Baseline.calldatacopyInline(ctx.frame, &gas, tos, sp[1], sp[2])) {
+                const new_sp = sp + 3;
+                return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opCalldatacopy(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x37, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x37, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (sp[2] == 0) {
+                const new_sp = sp + 3;
+                return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            }
+            return @call(handler_abi.tail_mod, outlined(&opCalldatacopySlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opCodesize(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x38, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x38, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.code_len, 0, 0, 0);
+        }
+
+        fn opReturndatasize(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x3D, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x3D, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            const len: u64 = if (ctx.evm.get_return_data()) |d| d.len else 0;
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, len, 0, 0, 0);
+        }
+
+        fn opReturndatacopySlow(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            var gas = gas_in;
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            if (Baseline.returndatacopyInline(ctx.frame, ctx.evm, &gas, tos, sp[1], sp[2])) {
+                const new_sp = sp + 3;
+                return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opReturndatacopy(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x3E, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x3E, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            return @call(handler_abi.tail_mod, outlined(&opReturndatacopySlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opTimestamp(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x42, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x42, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.evm.get_block_info().timestamp, 0, 0, 0);
+        }
+
+        fn opNumber(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x43, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x43, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.evm.get_block_info().number, 0, 0, 0);
+        }
+
+        fn opChainid(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x46, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x46, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, ctx.evm.get_chain_id());
+        }
+
+        fn opBasefee(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x48, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x48, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, ctx.evm.get_block_info().base_fee);
+        }
+
+        fn opPop(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x50, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x50, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const new_sp = sp + 1;
+            return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+        }
+
+        fn opMload(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x51, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x51, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime FrameType.Memory.is_flat) {
+                const mem_len = ctx.frame.memory.flat.len;
+                if ((t1 | t2 | t3 | (t0 >> 32)) == 0 and t0 + 32 <= mem_len) {
+                    @branchHint(.likely);
+                    const ptr: *const [32]u8 = @ptrCast(ctx.frame.memory.flat.data + @as(usize, @intCast(t0)));
+                    return next(ctx, pc + 1, sp, gas, memory_mod.loadWordBigEndian(ptr));
+                }
+            } else {
+                const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                if (ctx.frame.memory.word_in_bounds(tos)) {
+                    @branchHint(.likely);
+                    return next(ctx, pc + 1, sp, gas, memory_mod.loadWordBigEndian(ctx.frame.memory.word_ptr_unchecked(tos)));
+                }
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opMstoreGrow(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            var gas = gas_in;
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            if (Baseline.mstoreInline(ctx.frame, &gas, tos, sp[1])) {
+                const new_sp = sp + 2;
+                return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opMstore(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x52, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x52, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime FrameType.Memory.is_flat) {
+                const mem_len = ctx.frame.memory.flat.len;
+                if ((t1 | t2 | t3 | (t0 >> 32)) == 0 and t0 + 32 <= mem_len) {
+                    @branchHint(.likely);
+                    const ptr: *[32]u8 = @ptrCast(ctx.frame.memory.flat.data + @as(usize, @intCast(t0)));
+                    memory_mod.storeWordBigEndian(ptr, sp[1]);
+                    const new_sp = sp + 2;
+                    return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+                }
+            } else {
+                const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                if (ctx.frame.memory.word_in_bounds(tos)) {
+                    @branchHint(.likely);
+                    memory_mod.storeWordBigEndian(ctx.frame.memory.word_ptr_unchecked(tos), sp[1]);
+                    const new_sp = sp + 2;
+                    return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+                }
+            }
+            return @call(handler_abi.tail_mod, outlined(&opMstoreGrow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opMstore8(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x53, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x53, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime FrameType.Memory.is_flat) {
+                const mem_len = ctx.frame.memory.flat.len;
+                if ((t1 | t2 | t3) == 0 and t0 < mem_len) {
+                    @branchHint(.likely);
+                    ctx.frame.memory.flat.data[@as(usize, @intCast(t0))] = @truncate(sp[1]);
+                    const new_sp = sp + 2;
+                    return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+                }
+            } else {
+                const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                if (ctx.frame.memory.byte_in_bounds(tos)) {
+                    @branchHint(.likely);
+                    ctx.frame.memory.byte_ptr_unchecked(tos).* = @truncate(sp[1]);
+                    const new_sp = sp + 2;
+                    return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+                }
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opSload(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            var gas = checkGas(0x54, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x54, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime hashed_storage) {
+                var slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                if (Baseline.sloadInline(ctx.frame, ctx.evm, &gas, &slot)) |halt| {
+                    @branchHint(.cold);
+                    flush(ctx, sp, gas, slot);
+                    return halt;
+                }
+                return next(ctx, pc + 1, sp, gas, slot);
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// Outlined cold jump validator + loop promoter. Called only on first visit to
+        /// a JUMPDEST, before bitmap spill, on promotion, or on invalid targets.
+        fn makeJumpSlow(comptime pop_count: usize) Handler {
+            return &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    @branchHint(.cold);
+                    const dest = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                    const new_sp = sp + pop_count;
+                    const new_tos = new_sp[0];
+                    if (dest >= ctx.code_len) {
+                        flush(ctx, new_sp, gas, new_tos);
+                        return .invalid_jump;
+                    }
+                    const target: usize = @intCast(dest);
+                    const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+                    var looping = false;
+                    switch (ctx.cold_jumps.validate(ctx.code_ptr[0..ctx.code_len], target, cur_pc, &ctx.inline_bits, ctx.scratch, &looping)) {
+                        .valid => {},
+                        .invalid => {
+                            flush(ctx, new_sp, gas, new_tos);
+                            return .invalid_jump;
+                        },
+                        .allocation_error => {
+                            flush(ctx, new_sp, gas, new_tos);
+                            return .allocation_error;
+                        },
+                    }
+                    if (ctx.jd_bits == null) {
+                        if (ctx.cold_jumps.own_jumpdests) |jd| ctx.jd_bits = jd.bits.ptr;
+                    }
+                    if (looping and ctx.allow_promote) {
+                        ctx.promoted = true;
+                        ctx.promote_pc = target;
+                        flush(ctx, new_sp, gas, new_tos);
+                        return .stop;
+                    }
+                    const limbs = handler_abi.toLimbs(Word, new_tos);
+                    return @call(handler_abi.tail_mod, opJumpdest, .{ ctx, ctx.code_ptr + target, new_sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+                }
+            }.run;
+        }
+
+        const jumpSlow = makeJumpSlow(1);
+        const jumpiSlow = makeJumpSlow(2);
+
+        /// Fast inline bitmap check for `JUMP`/`JUMPI`: zero stack frame on cached targets.
+        inline fn fastBitmapJump(
+            comptime slow_handler: Handler,
+            ctx: *Context,
+            pc: [*]const u8,
+            sp: [*]Word,
+            new_sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) ExitCode {
+            if ((t1 | t2 | t3) == 0 and t0 < ctx.code_len) {
+                if (ctx.jd_bits) |bits| {
+                    const target: usize = @intCast(t0);
+                    if (ctx.code_ptr[target] == 0x5B and (bits[target >> 3] & (@as(u8, 1) << @as(u3, @truncate(target)))) != 0) {
+                        const target_ptr = ctx.code_ptr + target;
+                        if (@intFromPtr(target_ptr) > @intFromPtr(pc)) {
+                            @branchHint(.likely);
+                            const limbs = handler_abi.toLimbs(Word, new_sp[0]);
+                            return @call(handler_abi.tail_mod, opJumpdest, .{ ctx, target_ptr, new_sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+                        }
+                        var looping = false;
+                        const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+                        ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
+                        if (!looping or !ctx.allow_promote) {
+                            const limbs = handler_abi.toLimbs(Word, new_sp[0]);
+                            return @call(handler_abi.tail_mod, opJumpdest, .{ ctx, target_ptr, new_sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+                        }
+                    }
+                }
+            }
+            return @call(handler_abi.tail_mod, outlined(slow_handler), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opJump(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x56, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x56, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            return fastBitmapJump(jumpSlow, ctx, pc, sp, sp + 1, gas, t0, t1, t2, t3);
+        }
+
+        fn opJumpi(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x57, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x57, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const new_sp = sp + 2;
+            if (sp[1] == 0) return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            return fastBitmapJump(jumpiSlow, ctx, pc, sp, new_sp, gas, t0, t1, t2, t3);
+        }
+
+        fn opPc(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x58, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x58, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            const offset: u64 = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, offset, 0, 0, 0);
+        }
+
+        fn opMsize(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x59, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x59, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.frame.memory.size(), 0, 0, 0);
+        }
+
+        fn opGas(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x5A, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x5A, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, @as(u64, @intCast(gas)), 0, 0, 0);
+        }
+
+        fn opJumpdest(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = gas_in - jumpdest_gas;
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            return nextLimbs(ctx, pc + 1, sp, gas, t0, t1, t2, t3);
+        }
+
+        fn opMcopySlow(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            var gas = gas_in;
+            const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            if (Baseline.mcopyInline(ctx.frame, &gas, tos, sp[1], sp[2])) {
+                const new_sp = sp + 3;
+                return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opMcopy(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x5E, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x5E, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (sp[2] == 0) {
+                const new_sp = sp + 3;
+                return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            }
+            return @call(handler_abi.tail_mod, outlined(&opMcopySlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opPush0(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x5F, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x5F, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, 0, 0, 0, 0);
+        }
+
+        fn pushEdgeSlow(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            const size: usize = pc[0] - 0x5F;
+            const offset = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            const val = Baseline.pushValue(ctx.code_ptr[0..ctx.code_len], offset, size);
+            return next(ctx, pc + (1 + size), sp - 1, gas, val);
+        }
+
+        fn makePush(comptime size: usize) Handler {
+            const op: u8 = @intCast(0x5F + size);
+            return &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    const gas = checkGas(op, gas_in);
+                    if (gas < 0) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (overflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    const next_pc = pc + (1 + size);
+                    if (@intFromPtr(next_pc) < @intFromPtr(ctx.code_end)) {
+                        @branchHint(.likely);
+                        handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                        if (comptime size == 1) {
+                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, pc[1], 0, 0, 0 });
+                        } else if (comptime size == 2) {
+                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, std.mem.bigToNative(u16, @bitCast(pc[1..][0..2].*)), 0, 0, 0 });
+                        } else if (comptime size == 4) {
+                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, std.mem.bigToNative(u32, @bitCast(pc[1..][0..4].*)), 0, 0, 0 });
+                        } else if (comptime size == 20) {
+                            const limbs = handler_abi.toLimbs(Word, loadU160BigEndian(pc[1..][0..20]));
+                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+                        } else {
+                            const limbs = handler_abi.toLimbs(Word, memory_mod.loadWordBigEndian(pc[1..][0..32]));
+                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+                        }
+                    }
+                    return @call(handler_abi.tail_mod, outlined(&pushEdgeSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                }
+            }.run;
+        }
+
+        /// Shared handler for PUSH3 and PUSH5..PUSH8 using one 8-byte big-endian load + shift.
+        fn opPushShort(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x64, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x64, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const size: usize = pc[0] - 0x5F;
+            if (@intFromPtr(pc + 9) <= @intFromPtr(ctx.code_end)) {
+                @branchHint(.likely);
+                handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                const next_pc = pc + (1 + size);
+                const w64 = std.mem.bigToNative(u64, @bitCast(pc[1..][0..8].*)) >> @intCast((8 - size) * 8);
+                return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, w64, 0, 0, 0 });
+            }
+            return @call(handler_abi.tail_mod, outlined(&pushEdgeSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// Shared handler for PUSH9..PUSH19 and PUSH21..PUSH31 using four 64-bit bswaps + shift.
+        fn opPushWide(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x68, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x68, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const size: usize = pc[0] - 0x5F;
+            if (@intFromPtr(pc + 33) <= @intFromPtr(ctx.code_end)) {
+                @branchHint(.likely);
+                handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                const next_pc = pc + (1 + size);
+                const w256 = memory_mod.loadWordBigEndian(pc[1..][0..32]) >> @intCast((32 - size) * 8);
+                const limbs = handler_abi.toLimbs(Word, w256);
+                return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+            }
+            return @call(handler_abi.tail_mod, outlined(&pushEdgeSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn makeDup(comptime n: u8) Handler {
+            const op: u8 = 0x7F + n;
+            return &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    const gas = checkGas(op, gas_in);
+                    if (gas < 0) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (underflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (overflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                    if (comptime n == 1) {
+                        return nextLimbs(ctx, pc + 1, sp - 1, gas, t0, t1, t2, t3);
+                    }
+                    return next(ctx, pc + 1, sp - 1, gas, sp[n - 1]);
+                }
+            }.run;
+        }
+
+        /// Shared handler for DUP5..DUP16 to keep icache and compile footprint compact.
+        fn opDupN(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x84, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const n: usize = pc[0] - 0x7F;
+            if (@intFromPtr(ctx.stack_base) - @intFromPtr(sp) < n * @sizeOf(Word)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x84, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, sp[n - 1]);
+        }
+
+        fn makeSwap(comptime n: u8) Handler {
+            const op: u8 = 0x8F + n;
+            return &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    const gas = checkGas(op, gas_in);
+                    if (gas < 0) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (underflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    const tmp = sp[n];
+                    handler_abi.spill(Word, &sp[n], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                    return next(ctx, pc + 1, sp, gas, tmp);
+                }
+            }.run;
+        }
+
+        /// Shared handler for SWAP5..SWAP16 to keep icache and compile footprint compact.
+        fn opSwapN(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x94, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const n: usize = pc[0] - 0x8F;
+            if (@intFromPtr(ctx.stack_base) - @intFromPtr(sp) < (n + 1) * @sizeOf(Word)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const tmp = sp[n];
+            handler_abi.spill(Word, &sp[n], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp, gas, tmp);
+        }
+
+        fn makeHalt(comptime op: u8, comptime code: ExitCode) Handler {
+            return &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    const gas = checkGas(op, gas_in);
+                    if (gas < 0) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (underflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    const tos = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                    if (Baseline.haltInline(ctx.frame, tos, sp[1], code)) |exit_code| {
+                        @branchHint(.likely);
+                        const new_sp = sp + 2;
+                        flush(ctx, new_sp, gas, new_sp[0]);
+                        return exit_code;
+                    }
+                    return @call(handler_abi.tail_mod, outlined(&delegateHaltCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                }
+            }.run;
+        }
+
+        const table: [256]Handler = blk: {
+            @setEvalBranchQuota(200_000);
+            var t: [256]Handler = undefined;
+            for (&t, 0..) |*slot, byte| {
+                const op: u8 = @intCast(byte);
+                if (op_table[op].invalid) {
+                    slot.* = exitInvalidOp;
+                    continue;
+                }
+                slot.* = switch (op) {
+                    0x00 => exitStop,
+                    0x01 => makeBinary(0x01, opAddFn),
+                    0x02 => makeBinary(0x02, opMulFn),
+                    0x03 => makeBinary(0x03, opSubFn),
+                    0x04 => makeDivMod(0x04, false, false),
+                    0x05 => makeDivMod(0x05, false, true),
+                    0x06 => makeDivMod(0x06, true, false),
+                    0x07 => makeDivMod(0x07, true, true),
+                    0x08 => &opAddmod,
+                    0x09 => &opMulmod,
+                    0x0B => makeBinary(0x0B, opSignextendFn),
+                    0x10 => makeBinary(0x10, opLtFn),
+                    0x11 => makeBinary(0x11, opGtFn),
+                    0x12 => makeBinary(0x12, opSltFn),
+                    0x13 => makeBinary(0x13, opSgtFn),
+                    0x14 => makeBinary(0x14, opEqFn),
+                    0x15 => &opIszero,
+                    0x16 => makeBinary(0x16, opAndFn),
+                    0x17 => makeBinary(0x17, opOrFn),
+                    0x18 => makeBinary(0x18, opXorFn),
+                    0x19 => &opNot,
+                    0x1A => makeBinary(0x1A, opByteFn),
+                    0x1B => makeBinary(0x1B, opShlFn),
+                    0x1C => makeBinary(0x1C, opShrFn),
+                    0x1D => makeBinary(0x1D, opSarFn),
+                    0x30 => &opAddress,
+                    0x32 => &opOrigin,
+                    0x33 => &opCaller,
+                    0x34 => &opCallvalue,
+                    0x35 => &opCalldataload,
+                    0x36 => &opCalldatasize,
+                    0x37 => &opCalldatacopy,
+                    0x38 => &opCodesize,
+                    0x3D => &opReturndatasize,
+                    0x3E => &opReturndatacopy,
+                    0x42 => &opTimestamp,
+                    0x43 => &opNumber,
+                    0x46 => &opChainid,
+                    0x48 => &opBasefee,
+                    0x50 => &opPop,
+                    0x51 => &opMload,
+                    0x52 => &opMstore,
+                    0x53 => &opMstore8,
+                    0x54 => &opSload,
+                    0x56 => &opJump,
+                    0x57 => &opJumpi,
+                    0x58 => &opPc,
+                    0x59 => &opMsize,
+                    0x5A => &opGas,
+                    0x5B => &opJumpdest,
+                    0x5E => &opMcopy,
+                    0x5F => &opPush0,
+                    0x60 => makePush(1),
+                    0x61 => makePush(2),
+                    0x62 => &opPushShort,
+                    0x63 => makePush(4),
+                    0x64...0x67 => &opPushShort,
+                    0x68...0x72 => &opPushWide,
+                    0x73 => makePush(20),
+                    0x74...0x7E => &opPushWide,
+                    0x7F => makePush(32),
+                    0x80...0x83 => makeDup(op - 0x7F),
+                    0x84...0x8F => &opDupN,
+                    0x90...0x93 => makeSwap(op - 0x8F),
+                    0x94...0x9F => &opSwapN,
+                    0xF3 => makeHalt(0xF3, .@"return"),
+                    0xFD => makeHalt(0xFD, .revert),
+                    else => &opDelegate,
+                };
+            }
+            break :blk t;
+        };
+
+        /// Enter the TCO Tier 0 handler chain from ordinary code.
+        pub fn run(ctx: *Context) ExitCode {
+            if (ctx.code_len == 0) return .stop;
+            const sp = ctx.frame.stack.stack_ptr;
+            const tos = handler_abi.toLimbs(Word, sp[0]);
+            return @call(
+                .never_inline,
+                table[ctx.code_ptr[0]],
+                .{ ctx, ctx.code_ptr, sp, ctx.frame.gas_remaining, tos[0], tos[1], tos[2], tos[3] },
+            );
+        }
+    };
+}

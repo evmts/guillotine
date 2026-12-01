@@ -162,10 +162,7 @@ pub const SpeculativeDb = struct {
     }
 
     pub fn baseAccount(self: *const Self, addr: Addr) ?Account {
-        if (self.base.overlay_active) {
-            if (self.base.overlay_accounts.get(addr)) |account| return account;
-        }
-        return self.base.accounts.get(addr);
+        return self.base.find_account(addr);
     }
 
     pub fn get_account(self: *Self, addr: Addr) Error!?Account {

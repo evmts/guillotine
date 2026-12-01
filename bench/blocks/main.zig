@@ -739,8 +739,12 @@ fn executeOneTx(
     if (comptime @TypeOf(db) == *SpeculativeDb) {
         // A deferred tip, or a beneficiary that already holds state, cannot be pruned.
         if (!try db.beneficiaryNonEmpty()) try vm.touchForPruning(blk.coinbase);
-    } else try vm.touchForPruning(blk.coinbase);
-    try vm.pruneTouchedEmptyAccounts();
+    } else if (tip == 0 or gas_used == 0) {
+        if (try db.get_account(blk.coinbase.bytes)) |cb_acc| {
+            if (cb_acc.is_empty()) try db.delete_account(blk.coinbase.bytes);
+        }
+    }
+    if (vm.consensus_touched.items.len > 0) try vm.pruneTouchedEmptyAccounts();
     return .{ .success = success, .gas_used = gas_used };
 }
 
