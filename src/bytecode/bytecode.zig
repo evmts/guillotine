@@ -699,8 +699,15 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 }
                 return value;
             }
-            var bytes: [32]u8 = @splat(0);
             const first = push_pc + 1;
+            // A whole word of code follows the opcode (every PUSH but the ones in
+            // the last 32 bytes): read it at once and drop the bytes past the
+            // immediate. A fixed-size read needs no call to memcpy.
+            if (size != 0 and code.len >= 32 and first <= code.len - 32) {
+                const word = std.mem.readInt(u256, code[first..][0..32], .big);
+                return word >> @intCast((32 - size) * 8);
+            }
+            var bytes: [32]u8 = @splat(0);
             const available = if (first >= code.len) 0 else @min(size, code.len - first);
             if (available > 0) @memcpy(bytes[32 - size ..][0..available], code[first..][0..available]);
             return std.mem.readInt(u256, &bytes, .big);
@@ -1828,6 +1835,29 @@ test "Bytecode validation - truncated PUSH is zero-padded for every PUSH size" {
             var pc: usize = 0;
             while (pc < 1 + k) : (pc += 1) {
                 try testing.expect(!bytecode.isValidJumpDest(@intCast(pc)));
+            }
+        }
+    }
+}
+
+test "pushValueIn - every PUSH size at every position agrees with a byte-wise read" {
+    // 80 bytes: positions with a whole word of code behind them take the
+    // word-at-once path, the last 32 positions take the zero-padding path.
+    var prng = std.Random.DefaultPrng.init(0x9E37_79B9);
+    var code: [80]u8 = undefined;
+    prng.random().bytes(&code);
+    for ([_]usize{ 0, 1, 31, 32, 33, 34, 80 }) |len| {
+        var pc: usize = 0;
+        while (pc <= len) : (pc += 1) {
+            var size: usize = 0;
+            while (size <= 32) : (size += 1) {
+                var expected: u256 = 0;
+                var index: usize = 0;
+                while (index < size) : (index += 1) {
+                    const at = pc + 1 + index;
+                    expected = (expected << 8) | @as(u256, if (at < len) code[at] else 0);
+                }
+                try testing.expectEqual(expected, BytecodeDefault.pushValueIn(code[0..len], pc, size));
             }
         }
     }

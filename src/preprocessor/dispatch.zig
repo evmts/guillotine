@@ -755,6 +755,31 @@ pub fn Preprocessor(FrameType: type) type {
         /// jump item and the two closing STOPs.
         const schedule_trailer_items = 8;
 
+        /// Opcodes whose schedule is one handler item and whose only effect on a
+        /// schedule builder is their block accounting: one byte long, never the
+        /// start of a fusion, never the end of a block, defined on the fork, and
+        /// neither JUMPDEST nor PC. Most instructions of compiled code are one.
+        fn plainOpcodes(comptime BytecodeType: type) [256]bool {
+            const Iterator = BytecodeType.Iterator;
+            var entries: [256]bool = undefined;
+            for (&entries, 0..) |*entry, byte| {
+                const op: u8 = @intCast(byte);
+                entry.* = !(Iterator.halts_as_invalid[op] or
+                    Iterator.endsBlockWithFallthrough(op) or
+                    Iterator.endsBlockWithoutFallthrough(op) or
+                    Iterator.instructionLen(op) != 1 or
+                    BytecodeType.fusablePushSize(op) != null or
+                    BytecodeType.isBranchCompare(op) or
+                    op == 0x15 or op == 0x5B or op == 0x58);
+            }
+            return entries;
+        }
+
+        /// Upper bound on the schedule items one instruction appends in the
+        /// single pass: a PUSH32 or a fused PUSH + op with four limbs is five, and
+        /// a static jump with its fall-through metadata is four.
+        const max_instruction_items = 8;
+
         /// Build the schedule of raw `code` in one forward pass.
         ///
         /// Produces the schedule and jump table `init` produces for
@@ -801,6 +826,8 @@ pub fn Preprocessor(FrameType: type) type {
                 schedule_items.appendAssumeCapacity(.{ .first_block_gas = .{ .gas = first.gas, .min_stack = first.min_stack, .max_stack = first.max_stack } });
             }
 
+            const plain = comptime plainOpcodes(BytecodeType);
+
             // The first block is open from PC 0 and its metadata is already final.
             var block = BlockBuilder(Iterator){ .open = true, .header = null };
             const frame_handlers = @import("../frame/frame_handlers.zig");
@@ -808,8 +835,17 @@ pub fn Preprocessor(FrameType: type) type {
             // Every iteration consumes at least one byte of code.
             var pc: usize = 0;
             while (pc < code.len) {
+                // One reservation covers everything an instruction appends, so
+                // the appends below never grow the list.
+                try schedule_items.ensureUnusedCapacity(allocator, max_instruction_items);
                 const instr_pc = pc;
                 const opcode = code[pc];
+                if (plain[opcode]) {
+                    schedule_items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
+                    if (block.open) Iterator.accumulate(&block.acc, opcode);
+                    pc += 1;
+                    continue;
+                }
                 var block_end: BlockEnd = .none;
 
                 if (BytecodeType.fusionAt(code, pc)) |fused| {
@@ -947,13 +983,23 @@ pub fn Preprocessor(FrameType: type) type {
             try items.append(allocator, .{ .jump_dest = zero_block });
 
             // Every iteration consumes at least one byte of code or ends the block.
+            const plain = comptime plainOpcodes(BytecodeType);
             const exit: BlockExit = exit: while (true) {
+                // One reservation covers everything an instruction appends, so
+                // the appends below never grow the list.
+                try items.ensureUnusedCapacity(allocator, max_instruction_items);
                 if (pc >= code.len) {
                     // Code that runs off its end executes an implicit STOP.
                     try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
                     break :exit .closed;
                 }
                 const opcode = code[pc];
+                if (plain[opcode]) {
+                    items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
+                    Iterator.accumulate(&acc, opcode);
+                    pc += 1;
+                    continue;
+                }
                 if (opcode == @backingInt(Opcode.JUMPDEST)) break :exit .{ .fallthrough = .{ .pc = pc, .folded = false } };
 
                 if (BytecodeType.fusionAt(code, pc)) |fused| {

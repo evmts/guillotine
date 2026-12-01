@@ -295,6 +295,12 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         /// The immediate of the PUSH at `pc` with `size` immediate bytes. Bytes past
         /// the end of the code read as zero.
         inline fn pushValue(code: []const u8, pc: usize, size: usize) Word {
+            // A whole word of code follows the opcode: read it at once and drop
+            // the bytes past the immediate. `size` is 2 to 32 here.
+            if (code.len >= 33 and pc < code.len - 32) {
+                const word = std.mem.readInt(u256, code[pc + 1 ..][0..32], .big);
+                return word >> @intCast((32 - size) * 8);
+            }
             var bytes: [32]u8 = @splat(0);
             const available = @min(size, code.len - pc - 1);
             @memcpy(bytes[32 - size ..][0..available], code[pc + 1 ..][0..available]);
