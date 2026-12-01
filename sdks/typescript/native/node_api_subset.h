@@ -94,6 +94,7 @@ extern napi_status napi_get_cb_info(napi_env env, napi_callback_info cbinfo, siz
 extern napi_status napi_typeof(napi_env env, napi_value value, napi_valuetype* result);
 extern napi_status napi_get_value_int32(napi_env env, napi_value value, int32_t* result);
 extern napi_status napi_get_value_uint32(napi_env env, napi_value value, uint32_t* result);
+extern napi_status napi_get_value_double(napi_env env, napi_value value, double* result);
 extern napi_status napi_get_value_bool(napi_env env, napi_value value, bool* result);
 extern napi_status napi_get_value_bigint_uint64(napi_env env, napi_value value, uint64_t* result, bool* lossless);
 extern napi_status napi_is_typedarray(napi_env env, napi_value value, bool* result);

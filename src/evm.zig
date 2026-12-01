@@ -39,6 +39,7 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         pub const tracing_enabled = config.tracer_config.enabled;
+        pub const eips_config = config.eips;
 
         /// Pool of frame memory buffers. See `memory/frame_memory_pool.zig`.
         pub const FrameMemory = @import("memory/frame_memory_pool.zig").FrameMemoryPool(config.memory_limit);
@@ -254,6 +255,9 @@ pub fn Evm(config: EvmConfig) type {
             if (config.InspectorType == void) {} else null,
         /// Compiled programs and counters of the native JIT (0 bytes unless `config.enable_jit`).
         jit_bridge: JitBridge = if (config.enable_jit) .{} else {},
+        /// Scoped runtime balance-check bypass (used by `tx_runner` when
+        /// `Transaction.disable_balance_check == true` on a normal `Evm`).
+        skip_balance_checks: bool = false,
 
         /// Initialize a new EVM instance.
         ///
@@ -339,6 +343,7 @@ pub fn Evm(config: EvmConfig) type {
             self.runtime_precompile_overrides = &.{};
             self.inspector = if (config.InspectorType == void) {} else null;
             self.jit_bridge = if (config.enable_jit) .{} else {};
+            self.skip_balance_checks = false;
 
             // `self` moves when returned by `init`, so the arena's tracer pointer is set at
             // the start of each call (`callImpl`), when the address is final.
@@ -556,7 +561,8 @@ pub fn Evm(config: EvmConfig) type {
         /// neither wrap nor trap.
         fn transferWithBalanceChecks(self: *Self, from: primitives.Address, to: primitives.Address, value: u256, snapshot_id: Journal.SnapshotIdType) !void {
             var from_account = try self.database.get_account(from.bytes) orelse Account.zero();
-            if (!config.disable_balance_checks) {
+            const bypass = config.disable_balance_checks or self.skip_balance_checks;
+            if (!bypass) {
                 if (from_account.balance < value) return error.InsufficientBalance;
             }
             if (from.equals(to)) return;
@@ -572,7 +578,7 @@ pub fn Evm(config: EvmConfig) type {
             try self.touchAddress(to);
             try self.touchForPruning(from);
 
-            from_account.balance = if (config.disable_balance_checks)
+            from_account.balance = if (bypass)
                 from_account.balance -| value
             else
                 from_account.balance - value;
@@ -1958,7 +1964,7 @@ pub fn Evm(config: EvmConfig) type {
             errdefer self.revertTouches(touched, false);
             if (value != 0) {
                 var sender = (try self.database.get_account(from.bytes)) orelse Account.zero();
-                if (!config.disable_balance_checks and sender.balance < value) return CallResult.failed(gas);
+                if (!(config.disable_balance_checks or self.skip_balance_checks) and sender.balance < value) return CallResult.failed(gas);
                 if (!from.equals(to)) {
                     recipient.balance = std.math.add(u256, recipient.balance, value) catch return CallResult.failed(0);
                     sender.balance -|= value;
@@ -2081,7 +2087,7 @@ pub fn Evm(config: EvmConfig) type {
             const db_snapshot_id = try self.database.create_snapshot();
 
             if (params.value > 0) {
-                if (!config.disable_balance_checks) {
+                if (!(config.disable_balance_checks or self.skip_balance_checks)) {
                     const caller_account = self.database.get_account(params.caller.bytes) catch |err| {
                         @branchHint(.cold);
                         self.noteHostFailure(err);
@@ -2293,7 +2299,7 @@ pub fn Evm(config: EvmConfig) type {
                 if (account.nonce == 0) return error.TransactionNonceNotIncremented;
                 return account.nonce - 1;
             }
-            if (!config.disable_balance_checks and account.balance < value) return null;
+            if (!(config.disable_balance_checks or self.skip_balance_checks) and account.balance < value) return null;
             if (account.nonce == std.math.maxInt(u64)) return null;
             try self.journal.record_nonce_change(self.current_snapshot_id, caller, account.nonce);
             const creation_nonce = account.nonce;
@@ -3080,6 +3086,61 @@ pub fn Evm(config: EvmConfig) type {
             return null;
         }
 
+        /// Execute an EVMC-style pre-funded message frame directly without
+        /// re-transferring `value` (per EVMC v12, the host transfers `msg->value`
+        /// before calling `vm->execute`). Preserves `is_static`, `value` (even
+        /// on DELEGATECALL at depth 0), and initial `depth`.
+        pub fn executePreFundedFrame(
+            self: *Self,
+            code_bytes: []const u8,
+            input: []const u8,
+            gas: u64,
+            address: primitives.Address,
+            caller: primitives.Address,
+            value: u256,
+            is_static: bool,
+            initial_depth: u11,
+        ) CallResult {
+            if (initial_depth > config.max_call_depth) return CallResult.failed(gas);
+            const saved_depth = self.depth;
+            self.depth = initial_depth;
+            defer self.depth = saved_depth;
+            const snapshot_id = self.journal.create_snapshot() catch |err| {
+                self.noteHostFailure(err);
+                return CallResult.failed(0);
+            };
+            const db_snapshot_id = self.database.create_snapshot() catch |err| {
+                self.noteHostFailure(err);
+                self.journal.revert_to_snapshot(snapshot_id);
+                return CallResult.failed(0);
+            };
+            const result = self.execute_frame(
+                .{ .bytes = code_bytes, .hash = null },
+                input,
+                gas,
+                address,
+                caller,
+                value,
+                is_static,
+                snapshot_id,
+            ) catch |err| {
+                self.noteHostFailure(err);
+                self.journal.revert_to_snapshot(snapshot_id);
+                self.database.revert_to_snapshot(db_snapshot_id) catch |rev_err| self.noteHostFailure(rev_err);
+                return CallResult.failed(0);
+            };
+            if (result.success) {
+                self.database.commit_snapshot(db_snapshot_id) catch |err| {
+                    self.noteHostFailure(err);
+                    return CallResult.failed(0);
+                };
+            } else {
+                self.journal.revert_to_snapshot(snapshot_id);
+                self.database.revert_to_snapshot(db_snapshot_id) catch |err| self.noteHostFailure(err);
+            }
+            return result;
+        }
+
         /// Execute a frame: Tier 1 (`Frame.interpret`) on its cached schedule, or
         /// Tier 0 (`Baseline.execute`) for code the dispatch cache does not hold.
         fn execute_frame(
@@ -3155,8 +3216,10 @@ pub fn Evm(config: EvmConfig) type {
                         }
                     }
                 }
-                // First call of this code: Tier 0 runs it without a schedule.
+                // First call of this code (or code exceeding Tier 1's PC width):
+                // Tier 0 runs it without a schedule.
                 if (comptime cold_tier0_enabled) {
+                    if (!verified_ops.codeFitsPc(code.bytes.len, std.math.maxInt(Frame.PcType))) break :cached null;
                     if (!self.dispatch_cache.contains(hash) and !self.tier0SeenBefore(hash)) break :cached null;
                 }
                 const entry = try self.dispatch_cache.acquire(hash, code.bytes, null);
@@ -3336,7 +3399,11 @@ pub fn Evm(config: EvmConfig) type {
         /// (EIP-7702) has the designator `0xef0100 || delegate` as its code. An account
         /// that does not exist has empty code: calling it succeeds and EXTCODE* see nothing.
         fn codeAt(self: *Self, address: primitives.Address) !Code {
-            return self.codeOfAccount(try self.database.get_account(address.bytes));
+            const maybe_account = self.database.get_account(address.bytes) catch |err| {
+                self.failHost(err);
+                return err;
+            };
+            return self.codeOfAccount(maybe_account);
         }
 
         /// `codeAt` for an account the caller has already read; null is an account
@@ -3352,7 +3419,11 @@ pub fn Evm(config: EvmConfig) type {
             if (!Account.is_code_hash_present(account.code_hash)) {
                 return .{ .bytes = &.{}, .hash = null };
             }
-            return .{ .bytes = try self.database.get_code(account.code_hash), .hash = account.code_hash };
+            const bytes = self.database.get_code(account.code_hash) catch |err| {
+                self.failHost(err);
+                return err;
+            };
+            return .{ .bytes = bytes, .hash = account.code_hash };
         }
 
         /// Get block information
@@ -3434,7 +3505,7 @@ pub fn Evm(config: EvmConfig) type {
         /// Record `slot` of `address` as touched by a call. Recording the slot
         /// recorded last costs one comparison; another slot of the same address
         /// skips the per-address lookup.
-        fn touchStorageSlot(self: *Self, address: primitives.Address, slot: u256) !void {
+        pub fn touchStorageSlot(self: *Self, address: primitives.Address, slot: u256) !void {
             if (!state_dump_enabled or self.suppress_dump) return;
             if (self.last_touched_storage) |*last| {
                 if (last.address.equals(address)) {

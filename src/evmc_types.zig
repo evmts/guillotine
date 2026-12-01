@@ -16,6 +16,7 @@ pub const EvmcCallKind = enum(c_int) {
     create = 3,
     create2 = 4,
     eofcreate = 5,
+    _,
 };
 
 pub const EvmcStatusCode = enum(c_int) {
@@ -58,6 +59,7 @@ pub const EvmcRevision = enum(c_int) {
     cancun = 12,
     prague = 13,
     osaka = 14,
+    _,
 };
 
 pub const EvmcSetOptionResult = enum(c_int) {

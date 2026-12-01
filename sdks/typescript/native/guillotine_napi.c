@@ -64,9 +64,13 @@ static bool get_u64(napi_env env, napi_value val, uint64_t* out) {
     return true;
   }
   if (t == napi_number) {
-    uint32_t v = 0;
-    if (napi_get_value_uint32(env, val, &v) != napi_ok) return false;
-    *out = (uint64_t)v;
+    double d = 0.0;
+    if (napi_get_value_double(env, val, &d) != napi_ok) return false;
+    if (!(d >= 0.0 && d <= 4294967295.0) || (double)(uint32_t)d != d) {
+      napi_throw_type_error(env, "ERR_INVALID_ARG", "Number out of uint32 range");
+      return false;
+    }
+    *out = (uint64_t)(uint32_t)d;
     return true;
   }
   napi_throw_type_error(env, "ERR_INVALID_ARG", "Expected BigInt or uint32");
@@ -455,6 +459,10 @@ static napi_value js_execute_tx(napi_env env, napi_callback_info info) {
   if (!get_handle(env, argv[0], &h) ||
       napi_get_value_uint32(env, argv[1], &tx_type) != napi_ok ||
       !get_fixed_bytes(env, argv[2], tx.from, 20)) {
+    return NULL;
+  }
+  if (tx_type > 4) {
+    napi_throw_type_error(env, "ERR_INVALID_ARG", "txType must be between 0 and 4");
     return NULL;
   }
   tx.tx_type = (uint8_t)tx_type;

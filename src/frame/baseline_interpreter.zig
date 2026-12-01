@@ -34,6 +34,7 @@ const opcode_data = @import("../opcodes/opcode_data.zig");
 const Opcode = opcode_data.Opcode;
 const fork_gas = @import("fork_gas.zig");
 const handler_abi = @import("../preprocessor/handler_abi.zig");
+const verified_ops = @import("../core/verified_ops.zig");
 
 /// Largest code whose JUMPDEST bitmap fits the interpreter's own stack buffer: the
 /// EIP-170 contract size limit.
@@ -399,7 +400,7 @@ pub fn BaselineInterpreter(comptime FrameType: type) type {
                         }
                         if (!jumpdests.?.contains(target)) return finish(frame, sp, gas, .invalid_jump);
                         if (osr_gas) |threshold| {
-                            if (target < pc and interpreted >= threshold) {
+                            if (target < pc and interpreted >= threshold and verified_ops.codeFitsPc(code.len, std.math.maxInt(FrameType.PcType))) {
                                 if (std.math.cast(FrameType.PcType, target)) |target_pc| {
                                     frame.stack.stack_ptr = sp;
                                     frame.gas_remaining = gas;

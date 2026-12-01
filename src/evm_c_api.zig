@@ -1706,7 +1706,7 @@ export fn guillotine_simulate(handle: ?*EvmHandle, params: ?*const CallParams) ?
     return run(handle, params, .simulate);
 }
 
-fn convertTxResult(tx_res: *const evm.tx_runner.TxResult, call_tracer: ?*evm.CallTracer) !*EvmResult {
+fn convertTxResult(tx_res: *const evm.tx_runner.TxResult, call_tracer: ?*evm.CallTracer, trace_status: TraceStatus) !*EvmResult {
     const out = try ffi_allocator.create(EvmResult);
     out.* = emptyResult();
     errdefer freeResult(out);
@@ -1743,6 +1743,17 @@ fn convertTxResult(tx_res: *const evm.tx_runner.TxResult, call_tracer: ?*evm.Cal
         out.created_address = addr.bytes;
         out.has_created_address = true;
     }
+    if (trace_status.include) {
+        if (tx_res.trace) |*trace| {
+            const json = try writeTraceJson(ffi_allocator, trace, trace_status);
+            if (json.len == 0) {
+                ffi_allocator.free(json);
+            } else {
+                out.trace_json = json.ptr;
+                out.trace_json_len = json.len;
+            }
+        }
+    }
     try attachCallTraceJson(out, call_tracer);
     return out;
 }
@@ -1752,6 +1763,7 @@ fn executeTxOnInstance(
     p: *const TxParamsFFI,
     input: []const u8,
     call_tracer: ?*evm.CallTracer,
+    include_trace: bool,
     ext: *const Extensions,
 ) ?*EvmResult {
     const E = @TypeOf(instance.*);
@@ -1797,7 +1809,7 @@ fn executeTxOnInstance(
         return null;
     };
     defer tx_res.deinit(ffi_allocator);
-    const converted = convertTxResult(&tx_res, call_tracer) catch |err| {
+    const converted = convertTxResult(&tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
         database.revert_to_depth(depth);
         setError("Failed to copy transaction result, transaction rolled back: {s}", .{@errorName(err)});
         return null;
@@ -1821,10 +1833,15 @@ export fn guillotine_execute_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI
         setError("params is NULL", .{});
         return null;
     };
+    if (p.tx_type > 4) {
+        setError("Invalid transaction type: {d}", .{p.tx_type});
+        return null;
+    }
     const input = inputSlice(p.input, p.input_len, "params.input") orelse return null;
     return switch (box.variant) {
-        .call_tracer => |instance| executeTxOnInstance(instance, p, input, box.call_tracer, &box.ext),
-        inline else => |instance| executeTxOnInstance(instance, p, input, null, &box.ext),
+        .call_tracer => |instance| executeTxOnInstance(instance, p, input, box.call_tracer, false, &box.ext),
+        .mainnet_with_tracer => |instance| executeTxOnInstance(instance, p, input, null, true, &box.ext),
+        inline else => |instance| executeTxOnInstance(instance, p, input, null, false, &box.ext),
     };
 }
 

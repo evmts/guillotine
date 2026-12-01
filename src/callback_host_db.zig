@@ -64,12 +64,24 @@ pub const CallbackHostDb = struct {
     user_ctx: ?*anyopaque,
     loaded_accounts: std.AutoHashMap([20]u8, void),
     loaded_storage: std.AutoHashMap(SlotKey, void),
+    loaded_account_log: std.ArrayList([20]u8) = .empty,
+    loaded_storage_log: std.ArrayList(SlotKey) = .empty,
+    snap_marks: std.ArrayList(SnapMark) = .empty,
     failure: ?Error = null,
     views: std.ArrayList(View) = .empty,
+
+    const SnapMark = struct {
+        id: u64,
+        acc_len: usize,
+        stor_len: usize,
+    };
 
     const View = struct {
         accounts: std.AutoHashMap([20]u8, void),
         storage: std.AutoHashMap(SlotKey, void),
+        acc_log_len: usize,
+        stor_log_len: usize,
+        snap_len: usize,
     };
 
     pub fn begin_ephemeral_view(self: *CallbackHostDb) Error!void {
@@ -79,7 +91,13 @@ pub const CallbackHostDb = struct {
         var storage = try self.loaded_storage.clone();
         errdefer storage.deinit();
         try self.inner.begin_ephemeral_view();
-        self.views.appendAssumeCapacity(.{ .accounts = accounts, .storage = storage });
+        self.views.appendAssumeCapacity(.{
+            .accounts = accounts,
+            .storage = storage,
+            .acc_log_len = self.loaded_account_log.items.len,
+            .stor_log_len = self.loaded_storage_log.items.len,
+            .snap_len = self.snap_marks.items.len,
+        });
     }
 
     pub fn discard_ephemeral_view(self: *CallbackHostDb) void {
@@ -89,6 +107,9 @@ pub const CallbackHostDb = struct {
         self.loaded_storage.deinit();
         self.loaded_accounts = saved.accounts;
         self.loaded_storage = saved.storage;
+        self.loaded_account_log.shrinkRetainingCapacity(saved.acc_log_len);
+        self.loaded_storage_log.shrinkRetainingCapacity(saved.stor_log_len);
+        self.snap_marks.shrinkRetainingCapacity(saved.snap_len);
     }
 
     pub fn init(allocator: std.mem.Allocator, vtable: GuillotineHostVTable, user_ctx: ?*anyopaque) CallbackHostDb {
@@ -104,6 +125,9 @@ pub const CallbackHostDb = struct {
     pub fn deinit(self: *CallbackHostDb) void {
         while (self.views.items.len != 0) self.discard_ephemeral_view();
         self.views.deinit(self.inner.allocator);
+        self.snap_marks.deinit(self.inner.allocator);
+        self.loaded_account_log.deinit(self.inner.allocator);
+        self.loaded_storage_log.deinit(self.inner.allocator);
         self.loaded_accounts.deinit();
         self.loaded_storage.deinit();
         self.inner.deinit();
@@ -114,17 +138,42 @@ pub const CallbackHostDb = struct {
         return err;
     }
 
+    fn markAccountLoaded(self: *CallbackHostDb, address: [20]u8) Error!void {
+        const gop = try self.loaded_accounts.getOrPut(address);
+        if (!gop.found_existing and self.snap_marks.items.len > 0) {
+            errdefer _ = self.loaded_accounts.remove(address);
+            try self.loaded_account_log.append(self.inner.allocator, address);
+        }
+    }
+
+    fn markStorageLoaded(self: *CallbackHostDb, sk: SlotKey) Error!void {
+        const gop = try self.loaded_storage.getOrPut(sk);
+        if (!gop.found_existing and self.snap_marks.items.len > 0) {
+            errdefer _ = self.loaded_storage.remove(sk);
+            try self.loaded_storage_log.append(self.inner.allocator, sk);
+        }
+    }
+
+    fn rollbackLoadedTo(self: *CallbackHostDb, acc_len: usize, stor_len: usize) void {
+        while (self.loaded_account_log.items.len > acc_len) {
+            _ = self.loaded_accounts.remove(self.loaded_account_log.pop().?);
+        }
+        while (self.loaded_storage_log.items.len > stor_len) {
+            _ = self.loaded_storage.remove(self.loaded_storage_log.pop().?);
+        }
+    }
+
     fn ensureAccountLoaded(self: *CallbackHostDb, address: [20]u8) Error!void {
         if (self.loaded_accounts.contains(address)) return;
         const get_acc = self.vtable.get_account orelse {
-            try self.loaded_accounts.put(address, {});
+            try self.markAccountLoaded(address);
             return;
         };
         var raw = GuillotineHostAccount{ .balance = @splat(0), .nonce = 0, .exists = false };
         if (!get_acc(self.user_ctx, &address, &raw)) {
             return self.noteFailure(error.DatabaseCorrupted);
         }
-        try self.loaded_accounts.put(address, {});
+        try self.markAccountLoaded(address);
         if (!raw.exists) return;
 
         var code_hash: [32]u8 = @splat(0);
@@ -150,7 +199,7 @@ pub const CallbackHostDb = struct {
         const sk = SlotKey{ .address = address, .key = key };
         if (self.loaded_storage.contains(sk)) return;
         const get_slot = self.vtable.get_storage orelse {
-            try self.loaded_storage.put(sk, {});
+            try self.markStorageLoaded(sk);
             return;
         };
         var key_be: [32]u8 = undefined;
@@ -159,7 +208,7 @@ pub const CallbackHostDb = struct {
         if (!get_slot(self.user_ctx, &address, &key_be, &val_be)) {
             return self.noteFailure(error.DatabaseCorrupted);
         }
-        try self.loaded_storage.put(sk, {});
+        try self.markStorageLoaded(sk);
         const val = std.mem.readInt(u256, &val_be, .big);
         if (val != 0) try self.inner.set_storage(address, key, val);
     }
@@ -170,12 +219,12 @@ pub const CallbackHostDb = struct {
     }
 
     pub fn set_account(self: *CallbackHostDb, address: [20]u8, account: Account) Error!void {
-        try self.loaded_accounts.put(address, {});
+        try self.markAccountLoaded(address);
         return self.inner.set_account(address, account);
     }
 
     pub fn delete_account(self: *CallbackHostDb, address: [20]u8) Error!void {
-        try self.loaded_accounts.put(address, {});
+        try self.markAccountLoaded(address);
         return self.inner.delete_account(address);
     }
 
@@ -204,7 +253,7 @@ pub const CallbackHostDb = struct {
     }
 
     pub fn set_storage(self: *CallbackHostDb, address: [20]u8, key: u256, value: u256) Error!void {
-        try self.loaded_storage.put(.{ .address = address, .key = key }, {});
+        try self.markStorageLoaded(.{ .address = address, .key = key });
         return self.inner.set_storage(address, key, value);
     }
 
@@ -237,15 +286,44 @@ pub const CallbackHostDb = struct {
     }
 
     pub fn create_snapshot(self: *CallbackHostDb) Error!u64 {
-        return self.inner.create_snapshot();
+        try self.snap_marks.ensureUnusedCapacity(self.inner.allocator, 1);
+        const id = try self.inner.create_snapshot();
+        self.snap_marks.appendAssumeCapacity(.{
+            .id = id,
+            .acc_len = self.loaded_account_log.items.len,
+            .stor_len = self.loaded_storage_log.items.len,
+        });
+        return id;
     }
 
     pub fn revert_to_snapshot(self: *CallbackHostDb, id: u64) Error!void {
-        return self.inner.revert_to_snapshot(id);
+        try self.inner.revert_to_snapshot(id);
+        var idx = self.snap_marks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.snap_marks.items[idx].id == id) {
+                const mark = self.snap_marks.items[idx];
+                self.rollbackLoadedTo(mark.acc_len, mark.stor_len);
+                self.snap_marks.shrinkRetainingCapacity(idx);
+                return;
+            }
+        }
     }
 
     pub fn commit_snapshot(self: *CallbackHostDb, id: u64) Error!void {
-        return self.inner.commit_snapshot(id);
+        try self.inner.commit_snapshot(id);
+        var idx = self.snap_marks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.snap_marks.items[idx].id == id) {
+                self.snap_marks.shrinkRetainingCapacity(idx);
+                break;
+            }
+        }
+        if (self.snap_marks.items.len == 0) {
+            self.loaded_account_log.clearRetainingCapacity();
+            self.loaded_storage_log.clearRetainingCapacity();
+        }
     }
 
     pub fn snapshot_depth(self: *const CallbackHostDb) usize {
@@ -254,10 +332,22 @@ pub const CallbackHostDb = struct {
 
     pub fn commit_to_depth(self: *CallbackHostDb, depth: usize) void {
         self.inner.commit_to_depth(depth);
+        if (depth < self.snap_marks.items.len) {
+            self.snap_marks.shrinkRetainingCapacity(depth);
+        }
+        if (self.snap_marks.items.len == 0) {
+            self.loaded_account_log.clearRetainingCapacity();
+            self.loaded_storage_log.clearRetainingCapacity();
+        }
     }
 
     pub fn revert_to_depth(self: *CallbackHostDb, depth: usize) void {
         self.inner.revert_to_depth(depth);
+        if (depth < self.snap_marks.items.len) {
+            const mark = self.snap_marks.items[depth];
+            self.rollbackLoadedTo(mark.acc_len, mark.stor_len);
+            self.snap_marks.shrinkRetainingCapacity(depth);
+        }
     }
 };
 
@@ -327,6 +417,23 @@ test "CallbackHostDb lazily loads accounts, code, and storage once and caches" {
     try std.testing.expectEqual(@as(u256, 105), try db.get_storage(addr, 5));
     try std.testing.expectEqual(@as(u256, 105), try db.get_storage(addr, 5));
     try std.testing.expectEqual(@as(usize, 1), mock.storage_calls);
+
+    // Reverting a snapshot that lazily hydrated a new account/slot must not poison the cache.
+    var db2 = CallbackHostDb.init(std.testing.allocator, .{
+        .get_account = Mock.getAccount,
+        .get_storage = Mock.getStorage,
+        .get_code = Mock.getCode,
+    }, &mock);
+    defer db2.deinit();
+    const snap = try db2.create_snapshot();
+    const loaded_in_snap = (try db2.get_account(addr)).?;
+    try std.testing.expectEqual(@as(u256, 9_000), loaded_in_snap.balance);
+    try std.testing.expectEqual(@as(u256, 107), try db2.get_storage(addr, 7));
+    try db2.revert_to_snapshot(snap);
+    // Subsequent reads after revert must still see the host account and storage slot.
+    const after_revert = (try db2.get_account(addr)).?;
+    try std.testing.expectEqual(@as(u256, 9_000), after_revert.balance);
+    try std.testing.expectEqual(@as(u256, 107), try db2.get_storage(addr, 7));
 
     // Host failure records db.failure and propagates error.
     mock.fail_next = true;

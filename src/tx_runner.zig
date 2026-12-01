@@ -87,6 +87,11 @@ pub const TxError = error{
     InsufficientBalance,
     NonceMismatch,
     NonceOverflow,
+    SenderHasCode,
+    InvalidTransactionType,
+    AccessListNotAllowed,
+    InvalidBlobTransaction,
+    InvalidAuthorizationTransaction,
     InitcodeTooLarge,
     HostFailure,
     OutOfMemory,
@@ -158,7 +163,26 @@ pub fn executeTx(
     tx: Transaction,
 ) TxError!TxResult {
     const hardfork = EvmType.Frame.config.hardfork;
-    const eips = eips_mod.Eips{ .hardfork = hardfork };
+    const eips = EvmType.eips_config;
+    if (tx.tx_type > 4) return error.InvalidTransactionType;
+    if (tx.access_list.len > 0 and !eips.is_eip_active(2930)) return error.AccessListNotAllowed;
+    if (tx.tx_type == 3) {
+        eips.validate_blob_gas(
+            true,
+            tx.blob_hashes,
+            tx.max_fee_per_blob_gas orelse 0,
+            vm.block_info.blob_base_fee,
+            tx.to,
+        ) catch return error.InvalidBlobTransaction;
+    } else if (tx.blob_hashes.len > 0 and !eips.is_eip_active(4844)) {
+        return error.InvalidBlobTransaction;
+    }
+    if (tx.tx_type == 4 or tx.authorizations.len > 0) {
+        if (!eips.is_eip_active(7702)) return error.InvalidAuthorizationTransaction;
+        if (tx.tx_type == 4 and (tx.to == null or tx.authorizations.len == 0)) {
+            return error.InvalidAuthorizationTransaction;
+        }
+    }
     eips.validate_transaction_gas_limit(tx.gas_limit) catch return error.GasLimitExceedsCap;
     if (tx.to == null and hardfork.isAtLeast(.SHANGHAI) and tx.input.len > primitives.GasConstants.MaxInitcodeSize) {
         return error.InitcodeTooLarge;
@@ -173,6 +197,10 @@ pub fn executeTx(
     vm.resetForTx();
     const db = vm.database;
     var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
+    // EIP-3607: reject transactions from accounts with deployed non-delegated code.
+    if (Account.is_code_hash_present(sender.code_hash) and sender.delegated_address == null) {
+        return error.SenderHasCode;
+    }
     if (tx.nonce) |expected| {
         if (sender.nonce != expected) return error.NonceMismatch;
     }
@@ -208,8 +236,13 @@ pub fn executeTx(
     if (!tx.disable_balance_check) sender.balance -= actual_upfront;
     sender.nonce = next_nonce;
     db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
+    vm.touchAddress(tx.from) catch return error.HostFailure;
+    if (tx.to) |to| vm.touchAddress(to) catch return error.HostFailure;
 
     configureVmContext(EvmType, vm, tx, effective_price);
+    const saved_skip = vm.skip_balance_checks;
+    vm.skip_balance_checks = tx.disable_balance_check;
+    defer vm.skip_balance_checks = saved_skip;
     const exec_gas = tx.gas_limit - schedule.intrinsic;
     var auth_refund: u64 = 0;
     var call_res = message: {
@@ -275,7 +308,6 @@ fn processAuthorizations(
     tx: Transaction,
 ) TxError!u64 {
     if (tx.authorizations.len == 0) return 0;
-    if (comptime EvmType.Db != @import("storage/database.zig").Database) return 0;
     var unmetered: i64 = std.math.maxInt(i64);
     const AuthProc = AuthorizationProcessorFor(EvmType.Db);
     var proc = AuthProc{
@@ -326,7 +358,7 @@ fn settlePostExecution(
     const db = vm.database;
     const raw_used = tx.gas_limit -| gas_left;
     const raw_refund = auth_refund + if (success) vm.gas_refund_counter else 0;
-    const eips = eips_mod.Eips{ .hardfork = EvmType.Frame.config.hardfork };
+    const eips = EvmType.eips_config;
     const applied_refund = eips.eip_3529_gas_refund_cap(raw_used, raw_refund);
     const gas_used = @max(raw_used - applied_refund, floor);
 
@@ -336,7 +368,7 @@ fn settlePostExecution(
         db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
 
         const tip: u256 = if (eips.eip_1559_is_enabled()) effective_price -| @as(u256, vm.block_info.base_fee) else effective_price;
-        if (tip > 0 and gas_used > 0) {
+        if ((tip > 0 and gas_used > 0) or !eips.is_eip_active(161)) {
             var cb = (db.get_account(vm.block_info.coinbase.bytes) catch return error.HostFailure) orelse
                 Account.zero();
             cb.balance = std.math.add(u256, cb.balance, @as(u256, gas_used) * tip) catch return error.HostFailure;

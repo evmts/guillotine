@@ -79,6 +79,7 @@ fn buildBlockAndTx(host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, msg:
     var block = evm.BlockInfo.init();
     var origin = primitives.Address{ .bytes = msg.sender.bytes };
     var gas_price: u256 = 0;
+    var blob_hashes: []const [32]u8 = &.{};
     if (host) |h| {
         const tc = h.get_tx_context(ctx);
         gas_price = bytes32ToU256(tc.tx_gas_price);
@@ -91,54 +92,33 @@ fn buildBlockAndTx(host: ?*const EvmcHostInterface, ctx: ?*EvmcHostContext, msg:
         block.chain_id = @truncate(bytes32ToU256(tc.chain_id));
         block.base_fee = @truncate(bytes32ToU256(tc.block_base_fee));
         block.blob_base_fee = @truncate(bytes32ToU256(tc.blob_base_fee));
+        if (tc.blob_hashes) |bh_ptr| {
+            if (tc.blob_hashes_count > 0) {
+                const raw_ptr: [*]const [32]u8 = @ptrCast(bh_ptr);
+                blob_hashes = raw_ptr[0..tc.blob_hashes_count];
+            }
+        }
     }
     const tx = evm.TransactionContext{
         .gas_limit = if (msg.gas > 0) @intCast(msg.gas) else 0,
         .coinbase = block.coinbase,
         .chain_id = block.chain_id,
         .blob_base_fee = block.blob_base_fee,
+        .blob_versioned_hashes = blob_hashes,
+        .is_blob_transaction = blob_hashes.len > 0,
     };
     return .{ .block = block, .tx = tx, .gas_price = gas_price, .origin = origin };
 }
 
-fn buildEvmcCallParams(
+fn buildEvmcCreateParams(
     comptime EvmType: type,
     msg: *const EvmcMessage,
-    input_slice: []const u8,
     code_slice: []const u8,
 ) ?EvmType.CallParams {
     const gas_u64: u64 = @intCast(msg.gas);
     const val = bytes32ToU256(msg.value);
     const caller = primitives.Address{ .bytes = msg.sender.bytes };
-    const recipient = primitives.Address{ .bytes = msg.recipient.bytes };
-    const code_addr = primitives.Address{ .bytes = msg.code_address.bytes };
-    const is_static = (msg.flags & EVMC_STATIC) != 0;
-
     return switch (msg.kind) {
-        .call => if (is_static)
-            .{ .staticcall = .{ .caller = caller, .to = recipient, .input = input_slice, .gas = gas_u64 } }
-        else
-            .{ .call = .{
-                .caller = caller,
-                .to = recipient,
-                .value = val,
-                .input = input_slice,
-                .gas = gas_u64,
-            } },
-        .delegatecall => .{ .delegatecall = .{
-            .caller = caller,
-            .to = code_addr,
-            .input = input_slice,
-            .gas = gas_u64,
-            .context_address = recipient,
-        } },
-        .callcode => .{ .callcode = .{
-            .caller = caller,
-            .to = code_addr,
-            .value = val,
-            .input = input_slice,
-            .gas = gas_u64,
-        } },
         .create => .{ .create = .{ .caller = caller, .value = val, .init_code = code_slice, .gas = gas_u64 } },
         .create2 => .{ .create2 = .{
             .caller = caller,
@@ -147,7 +127,7 @@ fn buildEvmcCallParams(
             .salt = bytes32ToU256(msg.create2_salt),
             .gas = gas_u64,
         } },
-        .eofcreate => null,
+        else => null,
     };
 }
 
@@ -159,7 +139,7 @@ fn packEvmcResult(call_res: anytype, gas_refund: u64) EvmcResult {
     }
     const status: EvmcStatusCode = if (call_res.success)
         .success
-    else if (call_res.gas_left > 0 or call_res.output.len > 0)
+    else if (call_res.reverted)
         .revert
     else
         .failure;
@@ -184,7 +164,12 @@ fn executeForFork(
     code_size: usize,
 ) EvmcResult {
     if (msg.gas < 0) return emptyResult(.out_of_gas, 0);
-    if (msg.kind == .eofcreate) return emptyResult(.rejected, msg.gas);
+    if (msg.depth < 0) return emptyResult(.rejected, msg.gas);
+    if (msg.depth > 1024) return emptyResult(.call_depth_exceeded, msg.gas);
+    switch (msg.kind) {
+        .call, .delegatecall, .callcode, .create, .create2 => {},
+        else => return emptyResult(.rejected, msg.gas),
+    }
 
     const EvmType = evm.Evm(.{
         .eips = .{ .hardfork = hardfork },
@@ -216,10 +201,29 @@ fn executeForFork(
     };
     defer vm.deinit();
 
-    const params = buildEvmcCallParams(EvmType, msg, input_slice, code_slice) orelse {
-        return emptyResult(.rejected, msg.gas);
+    const is_static = (msg.flags & EVMC_STATIC) != 0;
+    const call_res = switch (msg.kind) {
+        .call, .delegatecall, .callcode => vm.executePreFundedFrame(
+            code_slice,
+            input_slice,
+            @intCast(msg.gas),
+            primitives.Address{ .bytes = msg.recipient.bytes },
+            primitives.Address{ .bytes = msg.sender.bytes },
+            bytes32ToU256(msg.value),
+            is_static,
+            @intCast(msg.depth),
+        ),
+        .create, .create2 => blk: {
+            if (is_static) return emptyResult(.static_mode_violation, 0);
+            const params = buildEvmcCreateParams(EvmType, msg, code_slice) orelse {
+                return emptyResult(.rejected, msg.gas);
+            };
+            vm.depth = @intCast(msg.depth);
+            vm.skip_balance_checks = true;
+            break :blk vm.inner_call(params);
+        },
+        else => return emptyResult(.rejected, msg.gas),
     };
-    const call_res = vm.inner_call(params);
     if (vm.host_failure != null) return emptyResult(.internal_error, 0);
 
     if (call_res.success) {
@@ -268,7 +272,8 @@ fn dispatchRevision(
         .tangerine_whistle => executeForFork(.TANGERINE_WHISTLE, enable_fusion, host, ctx, msg, code, code_size),
         .spurious_dragon => executeForFork(.SPURIOUS_DRAGON, enable_fusion, host, ctx, msg, code, code_size),
         .byzantium => executeForFork(.BYZANTIUM, enable_fusion, host, ctx, msg, code, code_size),
-        .constantinople, .petersburg => executeForFork(.CONSTANTINOPLE, enable_fusion, host, ctx, msg, code, code_size),
+        .constantinople => executeForFork(.CONSTANTINOPLE, enable_fusion, host, ctx, msg, code, code_size),
+        .petersburg => executeForFork(.PETERSBURG, enable_fusion, host, ctx, msg, code, code_size),
         .istanbul => executeForFork(.ISTANBUL, enable_fusion, host, ctx, msg, code, code_size),
         .berlin => executeForFork(.BERLIN, enable_fusion, host, ctx, msg, code, code_size),
         .london => executeForFork(.LONDON, enable_fusion, host, ctx, msg, code, code_size),
@@ -277,6 +282,7 @@ fn dispatchRevision(
         .cancun => executeForFork(.CANCUN, enable_fusion, host, ctx, msg, code, code_size),
         .prague => executeForFork(.PRAGUE, enable_fusion, host, ctx, msg, code, code_size),
         .osaka => executeForFork(.OSAKA, enable_fusion, host, ctx, msg, code, code_size),
+        _ => emptyResult(.rejected, msg.gas),
     };
 }
 
