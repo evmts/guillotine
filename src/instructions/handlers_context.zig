@@ -189,7 +189,32 @@ pub fn Handlers(FrameType: type) type {
 
         /// CALLDATACOPY opcode (0x37) - Copy input data in current environment to memory.
         /// Stack: [destOffset, offset, length] → []
-        pub fn calldatacopy(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        const calldatacopy_general_handler = handler_abi.wrap(FrameType, calldatacopy_general);
+        const returndatacopy_general_handler = handler_abi.wrap(FrameType, returndatacopy_general);
+
+        pub fn calldatacopy(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas_left: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime !N.traced) {
+                const base: [*]WordType = self.stack.buf_ptr + FrameType.Stack.stack_capacity;
+                if (@intFromPtr(sp) + 2 * @sizeOf(WordType) < @intFromPtr(base) and sp[2] == 0) {
+                    const next_sp = sp + 3;
+                    const tos = handler_abi.toLimbs(WordType, next_sp[0]);
+                    const next = cursor + 1;
+                    return @call(handler_abi.tail_mod, next[0].opcode_handler, .{ self, next, next_sp, gas_left, tos[0], tos[1], tos[2], tos[3] });
+                }
+            }
+            return @call(handler_abi.tail_mod, calldatacopy_general_handler, .{ self, cursor, sp, gas_left, t0, t1, t2, t3 });
+        }
+
+        pub fn calldatacopy_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.CALLDATACOPY, cursor);
             {
                 (&self.getEvm().tracer).assert(self.stack.size() >= 3, "CALLDATACOPY requires 3 stack items");
@@ -532,7 +557,32 @@ pub fn Handlers(FrameType: type) type {
 
         /// RETURNDATACOPY opcode (0x3E) - Copy output data from the previous call to memory.
         /// Stack: [destOffset, offset, length] → []
-        pub fn returndatacopy(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        pub fn returndatacopy(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas_left: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime !N.traced) {
+                const base: [*]WordType = self.stack.buf_ptr + FrameType.Stack.stack_capacity;
+                if (@intFromPtr(sp) + 2 * @sizeOf(WordType) < @intFromPtr(base) and sp[2] == 0) {
+                    const ret_len: usize = if (self.getEvm().get_return_data()) |d| d.len else 0;
+                    if (sp[1] <= ret_len) {
+                        const next_sp = sp + 3;
+                        const tos = handler_abi.toLimbs(WordType, next_sp[0]);
+                        const next = cursor + 1;
+                        return @call(handler_abi.tail_mod, next[0].opcode_handler, .{ self, next, next_sp, gas_left, tos[0], tos[1], tos[2], tos[3] });
+                    }
+                }
+            }
+            return @call(handler_abi.tail_mod, returndatacopy_general_handler, .{ self, cursor, sp, gas_left, t0, t1, t2, t3 });
+        }
+
+        pub fn returndatacopy_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.RETURNDATACOPY, cursor);
             // EVM stack order: [destOffset, offset, length] with dest on top
             {

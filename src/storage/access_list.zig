@@ -160,6 +160,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         }
 
         fn spillInline(self: *Self, extra: usize) !void {
+            self.last_warm_index = no_last_warm;
             const existing = self.inline_state.addrs[0..self.inline_state.len];
             try self.addresses.ensureUnusedCapacity(self.allocator, existing.len + extra);
             for (existing) |addr| {
@@ -180,15 +181,22 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         pub fn accessAddressEntry(self: *Self, address: Address) !Access {
             if (comptime inline_fast) {
                 if (!self.inline_state.spilled) {
+                    if (self.last_warm_index != no_last_warm and self.last_warm_addr.equals(address)) {
+                        return .{ .cost = WARM_ACCOUNT_ACCESS_COST, .recorded = &self.inline_state.dummy_recorded };
+                    }
                     const count: usize = self.inline_state.len;
                     for (self.inline_state.addrs[0..count]) |existing| {
                         if (existing.equals(address)) {
+                            self.last_warm_addr = address;
+                            self.last_warm_index = 0;
                             return .{ .cost = WARM_ACCOUNT_ACCESS_COST, .recorded = &self.inline_state.dummy_recorded };
                         }
                     }
                     if (count < inline_capacity) {
                         self.inline_state.addrs[count] = address;
                         self.inline_state.len = @intCast(count + 1);
+                        self.last_warm_addr = address;
+                        self.last_warm_index = 0;
                         return .{ .cost = COLD_ACCOUNT_ACCESS_COST, .recorded = &self.inline_state.dummy_recorded };
                     }
                     try self.spillInline(1);
@@ -234,6 +242,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
 
         /// Check if an address is warm (has been accessed)
         pub fn is_address_warm(self: *Self, address: Address) bool {
+            if (self.last_warm_index != no_last_warm and self.last_warm_addr.equals(address)) return true;
             if (comptime inline_fast) {
                 if (!self.inline_state.spilled) {
                     for (self.inline_state.addrs[0..self.inline_state.len]) |existing| {
@@ -242,7 +251,6 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
                     return false;
                 }
             }
-            if (self.last_warm_index != no_last_warm and self.last_warm_addr.equals(address)) return true;
             return self.addresses.contains(address);
         }
 

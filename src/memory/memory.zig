@@ -248,6 +248,30 @@ pub fn Memory(config: MemoryConfig) type {
             self.sync();
         }
 
+        /// Fast-path growth inside already-available capacity (the 4 KiB inline
+        /// backing or a committed reservation) for a 32-byte word write at `offset`.
+        /// Zeroes only bytes outside `[offset, offset + 32)`. Returns false when the
+        /// write needs more capacity, overflows, or uses a nonzero checkpoint.
+        pub inline fn growWithinCapacityForWordWrite(self: *Self, offset: usize) bool {
+            if (comptime !is_flat) return false;
+            if (self.checkpoint != 0) return false;
+            const end, const overflow = @addWithOverflow(offset, WORD_SIZE);
+            if (overflow != 0 or end > MEMORY_LIMIT) return false;
+            const rounded, const round_ov = @addWithOverflow(end, WORD_MASK);
+            if (round_ov != 0) return false;
+            const new_len = rounded & ~@as(usize, WORD_MASK);
+            if (new_len > MEMORY_LIMIT or new_len > self.buffer_ptr.capacity) return false;
+            const old_len = self.flat.len;
+            if (new_len > old_len) {
+                const data = self.flat.data;
+                if (offset > old_len) @memset(data[old_len..offset], 0);
+                if (end < new_len) @memset(data[end..new_len], 0);
+                self.buffer_ptr.items.len = new_len;
+                self.flat.len = new_len;
+            }
+            return true;
+        }
+
         /// `ensure_capacity` on the buffer itself.
         inline fn growBuffer(self: *Self, allocator: std.mem.Allocator, new_size: usize) !void {
             const checkpoint_usize = @as(usize, self.checkpoint);

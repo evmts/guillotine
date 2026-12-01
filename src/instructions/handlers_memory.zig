@@ -106,10 +106,16 @@ pub fn Handlers(FrameType: type) type {
                     gas
                 else
                     verified_ops.chargeGasChecked(FrameType.GasType, gas, cost) orelse break :grown;
-                // A failed growth leaves memory as it was; the general handler then
-                // fails the same way and reports it.
-                self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch break :grown;
-                if (!self.memory.word_in_bounds(offset)) break :grown;
+                // Fast path: grows inside already-available capacity (4 KiB inline backing
+                // or committed reservation) without calling the arena allocator or zeroing
+                // bytes that the 32-byte store is about to overwrite.
+                const offset_usize: usize = @truncate(offset);
+                if (!self.memory.growWithinCapacityForWordWrite(offset_usize)) {
+                    // A failed growth leaves memory as it was; the general handler then
+                    // fails the same way and reports it.
+                    self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch break :grown;
+                    if (!self.memory.word_in_bounds(offset)) break :grown;
+                }
                 _ = s.pop_unsafe();
                 memory_mod.storeWordBigEndian(self.memory.word_ptr_unchecked(offset), s.pop_unsafe());
                 return N.next(self, .MSTORE, cursor, s, gas_after);

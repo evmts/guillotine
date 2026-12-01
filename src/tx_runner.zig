@@ -383,8 +383,18 @@ fn settlePostExecution(
             db.delete_account(entry.key_ptr.bytes) catch return error.HostFailure;
         }
     }
-    vm.touchForPruning(vm.block_info.coinbase) catch return error.HostFailure;
-    vm.pruneTouchedEmptyAccounts() catch return error.HostFailure;
+    if (comptime eips.is_eip_active(161)) {
+        const cb_paid = !tx.disable_balance_check and gas_used > 0 and
+            (if (eips.eip_1559_is_enabled()) effective_price > @as(u256, vm.block_info.base_fee) else effective_price > 0);
+        if (!cb_paid) {
+            if (db.get_account(vm.block_info.coinbase.bytes) catch return error.HostFailure) |cb_acc| {
+                if (cb_acc.is_empty()) db.delete_account(vm.block_info.coinbase.bytes) catch return error.HostFailure;
+            }
+        }
+        if (vm.consensus_touched.items.len > 0) {
+            vm.pruneTouchedEmptyAccounts() catch return error.HostFailure;
+        }
+    }
     return .{ .gas_used = gas_used, .refund = applied_refund };
 }
 

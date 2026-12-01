@@ -119,14 +119,14 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.CALLVALUE)] = &ContextHandlers.callvalue;
     h[@backingInt(Opcode.CALLDATALOAD)] = &ContextHandlers.calldataload;
     h[@backingInt(Opcode.CALLDATASIZE)] = &ContextHandlers.calldatasize;
-    h[@backingInt(Opcode.CALLDATACOPY)] = handler_abi.wrap(FrameType, ContextHandlers.calldatacopy);
+    h[@backingInt(Opcode.CALLDATACOPY)] = &ContextHandlers.calldatacopy;
     h[@backingInt(Opcode.CODESIZE)] = &ContextHandlers.codesize;
     h[@backingInt(Opcode.CODECOPY)] = handler_abi.wrap(FrameType, ContextHandlers.codecopy);
     h[@backingInt(Opcode.GASPRICE)] = &ContextHandlers.gasprice;
     h[@backingInt(Opcode.EXTCODESIZE)] = handler_abi.wrap(FrameType, ContextHandlers.extcodesize);
     h[@backingInt(Opcode.EXTCODECOPY)] = handler_abi.wrap(FrameType, ContextHandlers.extcodecopy);
     h[@backingInt(Opcode.RETURNDATASIZE)] = &ContextHandlers.returndatasize;
-    h[@backingInt(Opcode.RETURNDATACOPY)] = handler_abi.wrap(FrameType, ContextHandlers.returndatacopy);
+    h[@backingInt(Opcode.RETURNDATACOPY)] = &ContextHandlers.returndatacopy;
     h[@backingInt(Opcode.EXTCODEHASH)] = handler_abi.wrap(FrameType, ContextHandlers.extcodehash);
     h[@backingInt(Opcode.BLOCKHASH)] = handler_abi.wrap(FrameType, ContextHandlers.blockhash);
     h[@backingInt(Opcode.COINBASE)] = &ContextHandlers.coinbase;
@@ -182,10 +182,10 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.CALL)] = handler_abi.wrap(FrameType, SystemHandlers.call);
     h[@backingInt(Opcode.CREATE2)] = handler_abi.wrap(FrameType, SystemHandlers.create2);
     h[@backingInt(Opcode.CALLCODE)] = handler_abi.wrap(FrameType, SystemHandlers.callcode);
-    h[@backingInt(Opcode.RETURN)] = handler_abi.wrap(FrameType, SystemHandlers.@"return");
-    h[@backingInt(Opcode.DELEGATECALL)] = handler_abi.wrap(FrameType, SystemHandlers.delegatecall);
-    h[@backingInt(Opcode.STATICCALL)] = handler_abi.wrap(FrameType, SystemHandlers.staticcall);
-    h[@backingInt(Opcode.REVERT)] = handler_abi.wrap(FrameType, SystemHandlers.revert);
+    h[@backingInt(Opcode.RETURN)] = &SystemHandlers.@"return";
+    h[@backingInt(Opcode.DELEGATECALL)] = &SystemHandlers.delegatecall;
+    h[@backingInt(Opcode.STATICCALL)] = &SystemHandlers.staticcall;
+    h[@backingInt(Opcode.REVERT)] = &SystemHandlers.revert;
     h[@backingInt(Opcode.INVALID)] = invalid;
     h[@backingInt(Opcode.SELFDESTRUCT)] = handler_abi.wrap(FrameType, SystemHandlers.selfdestruct);
     // 0xF6 and 0xF7 (AUTH/AUTHCALL) belonged to EIP-3074, which was withdrawn and never

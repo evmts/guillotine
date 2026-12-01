@@ -92,8 +92,14 @@ pub fn Evm(config: EvmConfig) type {
         /// and static precompile warmth (nothing inspects `access_list.addresses` directly).
         pub const fast_access_list = !state_dump_enabled and !tracing_enabled;
         pub const AccessList = access_list_mod.createAccessList(.{ .inline_fast_addresses = fast_access_list });
+        pub const max_call_depth_const = config.max_call_depth;
         /// Largest `return_buffer` kept after the data it held is cleared.
         pub const max_retained_return_data: usize = 64 * 1024;
+        /// Compact register-returned outcome of a nested readonly call.
+        pub const NestedCallOutcome = struct {
+            gas_left: u64,
+            success: bool,
+        };
         const CallStackEntry = struct {
             caller: primitives.Address,
             value: config.WordType,
@@ -1464,16 +1470,6 @@ pub fn Evm(config: EvmConfig) type {
 
             const charged: u256 = if (config.disable_balance_checks) @min(origin_before.balance, upfront_cost[0]) else upfront_cost[0];
             var origin_account = origin_before;
-            self.journal.record_nonce_change(self.current_snapshot_id, self.origin, origin_account.nonce) catch |err| {
-                @branchHint(.cold);
-                log.warn("Failed to journal the origin nonce: {s}", .{@errorName(err)});
-                return .{ .early_exit = self.abortTransaction(tx_snapshot_depth, err) };
-            };
-            self.journal.record_balance_change(self.current_snapshot_id, self.origin, origin_account.balance) catch |err| {
-                @branchHint(.cold);
-                log.warn("Failed to journal the gas purchase: {s}", .{@errorName(err)});
-                return .{ .early_exit = self.abortTransaction(tx_snapshot_depth, err) };
-            };
             origin_account.nonce += 1;
             origin_account.balance -= charged;
             self.database.set_account(self.origin.bytes, origin_account) catch |err| {
@@ -1491,13 +1487,6 @@ pub fn Evm(config: EvmConfig) type {
             self.gas_refund_counter = self.applyAuthorizationList() catch |err| {
                 @branchHint(.cold);
                 log.warn("Failed to apply the authorization list: {s}", .{@errorName(err)});
-                return .{ .early_exit = self.abortTransaction(tx_snapshot_depth, err) };
-            };
-            // EIP-7702: the delegate of a delegated transaction target starts warm.
-            // The authorization list can change the delegation, so this follows it.
-            self.warmDelegatedTarget(params.get_to()) catch |err| {
-                @branchHint(.cold);
-                log.warn("Failed to pre-warm the delegate of the target: {s}", .{@errorName(err)});
                 return .{ .early_exit = self.abortTransaction(tx_snapshot_depth, err) };
             };
 
@@ -1567,11 +1556,6 @@ pub fn Evm(config: EvmConfig) type {
                     result.deinit(self.allocator);
                     return self.abortTransaction(preflight.tx_snapshot_depth, error.BalanceOverflow);
                 }
-                self.journal.record_balance_change(0, self.block_info.coinbase, coinbase.balance) catch |err| {
-                    @branchHint(.cold);
-                    result.deinit(self.allocator);
-                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
-                };
                 coinbase.balance = rewarded[0];
                 self.database.set_account(self.block_info.coinbase.bytes, coinbase) catch |err| {
                     @branchHint(.cold);
@@ -1596,19 +1580,34 @@ pub fn Evm(config: EvmConfig) type {
             }
             // EIP-161: the coinbase is touched by every transaction, and every touched
             // account that is empty now is deleted (`destroy_touched_empty_accounts`).
-            // Touches of calls that failed were already dropped.
-            self.touchForPruning(self.block_info.coinbase) catch |err| {
-                @branchHint(.cold);
-                log.warn("Failed to record the coinbase touch: {s}", .{@errorName(err)});
-                result.deinit(self.allocator);
-                return self.abortTransaction(preflight.tx_snapshot_depth, err);
-            };
-            self.pruneTouchedEmptyAccounts() catch |err| {
-                @branchHint(.cold);
-                log.warn("Failed to delete touched empty accounts: {s}", .{@errorName(err)});
-                result.deinit(self.allocator);
-                return self.abortTransaction(preflight.tx_snapshot_depth, err);
-            };
+            // A positive reward leaves coinbase non-empty; a zero reward is checked
+            // directly without appending to `consensus_touched`.
+            if (comptime eip161_active) {
+                if (coinbase_reward == 0) {
+                    const cb = self.database.get_account(self.block_info.coinbase.bytes) catch |err| {
+                        @branchHint(.cold);
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    };
+                    if (cb) |acc| {
+                        if (acc.is_empty()) {
+                            self.database.delete_account(self.block_info.coinbase.bytes) catch |err| {
+                                @branchHint(.cold);
+                                result.deinit(self.allocator);
+                                return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                            };
+                        }
+                    }
+                }
+                if (self.consensus_touched.items.len > 0) {
+                    self.pruneTouchedEmptyAccounts() catch |err| {
+                        @branchHint(.cold);
+                        log.warn("Failed to delete touched empty accounts: {s}", .{@errorName(err)});
+                        result.deinit(self.allocator);
+                        return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                    };
+                }
+            }
             return null;
         }
 
@@ -1750,7 +1749,20 @@ pub fn Evm(config: EvmConfig) type {
                             break :message result;
                         }
                     }
+                    if (p.value == 0) {
+                        if (self.directPrecompileCall(p.to, p.input, p.gas) catch |err| {
+                            return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                        }) |result| {
+                            break :message result;
+                        }
+                    }
                 }
+                // EIP-7702: the delegate of a delegated transaction target starts warm.
+                self.warmDelegatedTarget(params.get_to()) catch |err| {
+                    @branchHint(.cold);
+                    log.warn("Failed to pre-warm the delegate of the target: {s}", .{@errorName(err)});
+                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                };
                 break :message self.inner_call(modified_params);
             };
             var trace = arena_result.trace;
@@ -2025,6 +2037,30 @@ pub fn Evm(config: EvmConfig) type {
             return PreflightResult{ .execute_with_code = code };
         }
 
+        /// Fast path for a top-level zero-value call directly to a standard precompile.
+        /// Verifies once that `to` is not EIP-7702 delegated, skips redundant snapshots
+        /// and access-list/pruning lookups when `to` does not exist in state.
+        fn directPrecompileCall(self: *Self, to: primitives.Address, input: []const u8, gas: u64) !?CallResult {
+            if (comptime !config.enable_precompiles or !fast_access_list) return null;
+            if (!self.canSkipStaticSnapshot()) return null;
+            const hi = std.mem.readInt(u128, to.bytes[0..16], .big) | @as(u128, std.mem.readInt(u16, to.bytes[16..18], .big));
+            if (hi != 0) return null;
+            if (!precompiles.isPrecompile(to, config.eips.hardfork)) return null;
+            if (try self.database.get_account(to.bytes)) |acc| {
+                if (comptime config.eips.is_eip_active(7702)) {
+                    if (acc.get_effective_code_address() != null) return null;
+                }
+                try self.touchForPruning(to);
+            }
+            const res = self.executePrecompileInline(to, input, gas, false, 0) catch |err| {
+                log.debug("Precompile at {x} failed: {s}", .{ to.bytes, @errorName(err) });
+                self.noteHostFailure(err);
+                return CallResult.failed(0);
+            };
+            try self.set_return_data(res.output);
+            return res;
+        }
+
         /// Execute the message portion of a plain transfer. The envelope runner
         /// owns nonce, fee settlement, gas floors, and end-of-transaction pruning.
         pub fn plainTransfer(self: *Self, from: primitives.Address, to: primitives.Address, value: u256, gas: u64) !?CallResult {
@@ -2087,10 +2123,6 @@ pub fn Evm(config: EvmConfig) type {
                 };
             }
 
-            // EIP-161: record target touch only after balance transfer succeeds so an
-            // unfunded CALL never records a premature touch (including to RIPEMD160 0x03).
-            try self.touchForPruning(params.to);
-
             // Before EIP-161 (Spurious Dragon) every message call creates its target
             // account if missing (execution-specs frontier `process_message` ->
             // `touch_account`), precompiles included. The database snapshot reverts the
@@ -2113,6 +2145,9 @@ pub fn Evm(config: EvmConfig) type {
 
             switch (preflight) {
                 .precompile_result => |result| {
+                    // EIP-161: record target touch (including RIPEMD160 0x03) after
+                    // balance checks succeeded.
+                    try self.touchForPruning(params.to);
                     // A failed precompile call undoes its value transfer, like any failed call.
                     if (!result.success) {
                         self.journal.revert_to_snapshot(snapshot_id);
@@ -2121,10 +2156,15 @@ pub fn Evm(config: EvmConfig) type {
                     return result;
                 },
                 .empty_account => |gas| {
+                    try self.touchForPruning(params.to);
                     self.tracer.onCodeRetrieval(params.to, 0, true);
                     return CallResult.succeeded_empty(gas);
                 },
                 .execute_with_code => |code| {
+                    // Non-empty deployed code (`code.hash != null`) cannot become EIP-161
+                    // empty (SELFDESTRUCT deletes directly), so only unhashed/delegated
+                    // targets need `touchForPruning`.
+                    if (code.hash == null) try self.touchForPruning(params.to);
                     self.tracer.onCodeRetrieval(params.to, code.bytes.len, false);
                     const result = self.execute_frame(
                         code,
@@ -2292,7 +2332,7 @@ pub fn Evm(config: EvmConfig) type {
             }
         }
 
-        fn canSkipStaticSnapshot(self: *const Self) bool {
+        pub fn canSkipStaticSnapshot(self: *const Self) bool {
             return !tracing_enabled and eip161_active and config.InspectorType == void and config.precompile_overrides.len == 0 and
                 self.runtime_precompile_overrides.len == 0;
         }
@@ -3239,15 +3279,28 @@ pub fn Evm(config: EvmConfig) type {
 
         const FrameTermination = error{ Stop, Return, SelfDestruct };
 
+        /// Copy `frame.output_data` (which points directly into `frame.memory`) out
+        /// before the frame is destroyed. Outputs up to 64 bytes go into the inline
+        /// return buffer with zero heap or arena allocation; larger outputs live in
+        /// `call_arena`.
+        inline fn copyFrameOutput(self: *Self, out: []const u8) ![]const u8 {
+            if (out.len == 0) return &.{};
+            if (out.len <= self.inline_return.len) {
+                const buf = self.simulation_return orelse &self.inline_return;
+                @memcpy(buf[0..out.len], out);
+                return buf[0..out.len];
+            }
+            return self.getCallArenaAllocator().dupe(u8, out) catch return error.AllocationError;
+        }
+
         fn handleFrameRevert(self: *Self, frame: *const Frame) !CallResult {
             @branchHint(.cold);
             var execution_trace = try self.topLevelTrace();
             errdefer if (execution_trace) |*trace| trace.deinit();
 
             const gas_left: u64 = @intCast(@max(frame.gas_remaining, 0));
-            // REVERT copied its data into the call arena (`frame.output_data`), which
-            // outlives the frame, so the result takes that copy as it is.
-            var result = CallResult.revert_adopting(gas_left, frame.output_data);
+            const output = try self.copyFrameOutput(frame.output_data);
+            var result = CallResult.revert_adopting(gas_left, output);
             result.trace = execution_trace;
             return result;
         }
@@ -3385,7 +3438,8 @@ pub fn Evm(config: EvmConfig) type {
                 if (self.jit_bridge.tryExecute(self, &frame, code.bytes, code.hash)) |status| switch (status) {
                     error.REVERT => return self.handleFrameRevert(&frame),
                     error.Stop, error.SelfDestruct, error.Return => {
-                        const output: []const u8 = if (status == error.Return) frame.output_data else &.{};
+                        const raw: []const u8 = if (status == error.Return) frame.output_data else &.{};
+                        const output = try self.copyFrameOutput(raw);
                         var native = CallResult.success_adopting(@intCast(@max(frame.gas_remaining, 0)), output);
                         native.trace = try self.topLevelTrace();
                         return native;
@@ -3490,16 +3544,228 @@ pub fn Evm(config: EvmConfig) type {
             errdefer if (execution_trace) |*trace| trace.deinit();
 
             const gas_left: u64 = @intCast(@max(frame.gas_remaining, 0));
-            const out_slice: []const u8 = if (termination_reason) |reason| switch (reason) {
+            const raw_out: []const u8 = if (termination_reason) |reason| switch (reason) {
                 error.Stop, error.SelfDestruct => &.{},
                 error.Return => frame.output_data,
             } else frame.output_data;
 
-            // RETURN copied its output into the call arena (`frame.output_data`), which
-            // outlives the frame, so the result takes that copy as it is.
+            const out_slice = try self.copyFrameOutput(raw_out);
             var result = CallResult.success_adopting(gas_left, out_slice);
             result.trace = execution_trace;
             return result;
+        }
+
+        /// Publish `out` directly into EVM return data and parent `out_buf` in a single
+        /// pass while `frame.memory` is still live (zero `call_arena` allocation).
+        inline fn publishNestedOutput(self: *Self, out: []const u8, out_buf: []u8) void {
+            if (out.len == 0) {
+                self.clear_return_data();
+                return;
+            }
+            if (out.len <= self.inline_return.len) {
+                const buf = self.simulation_return orelse &self.inline_return;
+                @memcpy(buf[0..out.len], out);
+                self.return_data = buf[0..out.len];
+            } else {
+                self.set_return_data(out) catch |err| {
+                    @branchHint(.cold);
+                    self.failHost(err);
+                    self.clear_return_data();
+                };
+            }
+            const copy_len = @min(out_buf.len, out.len);
+            if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
+        }
+
+        /// Look up a cached `DispatchCache.Entry` via the address hint without
+        /// admitting new entries (returns null on cold miss).
+        inline fn lookupHintedDispatch(
+            self: *Self,
+            address: primitives.Address,
+            code_hash: [32]u8,
+            code_bytes: []const u8,
+        ) ?*DispatchCache.Entry {
+            const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
+            const hint = self.dispatch_cache.hints[index];
+            if (hint == DispatchCache.no_hint) return null;
+            const entry = self.dispatch_cache.slots[hint] orelse return null;
+            if (!std.mem.eql(u8, &entry.hash, &code_hash) or entry.code_len != code_bytes.len) return null;
+            entry.pins += 1;
+            entry.referenced = true;
+            self.dispatch_cache.hits += 1;
+            return entry;
+        }
+
+        /// Fallback helper for `executeNestedStaticCode` when the target is not yet
+        /// warm/published or requires a large native stack.
+        noinline fn nestedStaticFallback(
+            self: *Self,
+            caller: primitives.Address,
+            to: primitives.Address,
+            input: []const u8,
+            gas: u64,
+            out_buf: []u8,
+        ) NestedCallOutcome {
+            var res = self.inner_call(.{ .staticcall = .{ .caller = caller, .to = to, .input = input, .gas = gas } });
+            defer if (res.trace) |*trace| trace.deinit();
+            const copy_len = @min(out_buf.len, res.output.len);
+            if (copy_len > 0) @memcpy(out_buf[0..copy_len], res.output[0..copy_len]);
+            return .{ .gas_left = res.gas_left, .success = res.success };
+        }
+
+        /// Fast nested STATICCALL execution for warm non-precompile deployed code when
+        /// `canSkipStaticSnapshot()` holds. Avoids `CallParams`/`CallResult` marshalling,
+        /// `call_arena` output allocation, and duplicate `cachedCode` lookups. Cold
+        /// (unpublished) callees fall back to `inner_call` without duplicating Tier 0.
+        pub noinline fn executeNestedStaticCode(
+            self: *Self,
+            caller: primitives.Address,
+            to: primitives.Address,
+            code_hash: [32]u8,
+            code_bytes: []const u8,
+            input: []const u8,
+            gas: u64,
+            out_buf: []u8,
+        ) NestedCallOutcome {
+            if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
+                @branchHint(.cold);
+                return self.nestedStaticFallback(caller, to, input, gas, out_buf);
+            }
+            const cached: ?*DispatchCache.Entry = if (comptime !config.enable_jit) blk: {
+                const entry = self.lookupHintedDispatch(to, code_hash, code_bytes) orelse {
+                    @branchHint(.cold);
+                    return self.nestedStaticFallback(caller, to, input, gas, out_buf);
+                };
+                if (comptime cold_tier0_enabled) {
+                    if (entry.blocks.start == null) {
+                        @branchHint(.cold);
+                        self.dispatch_cache.release(entry);
+                        return self.nestedStaticFallback(caller, to, input, gas, out_buf);
+                    }
+                }
+                break :blk entry;
+            } else null;
+            defer if (cached) |entry| self.dispatch_cache.release(entry);
+
+            const gas_cast = std.math.cast(Frame.GasType, gas) orelse {
+                self.failHost(error.GasExceedsFrameCapacity);
+                return .{ .gas_left = 0, .success = false };
+            };
+            const access_mark = self.access_list.checkpoint();
+            const touched_mark = self.consensus_touched.items.len;
+            var fallback_needed = false;
+            const outcome: NestedCallOutcome = blk: {
+                self.depth += 1;
+                defer if (self.depth > 0) {
+                    self.depth -= 1;
+                };
+                self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = 0, .is_static = true }) catch |err| {
+                    self.failHost(err);
+                    return .{ .gas_left = 0, .success = false };
+                };
+                self.clear_return_data();
+                const stack_buffer = self.frame_stacks.acquire() catch |err| {
+                    self.failHost(err);
+                    return .{ .gas_left = 0, .success = false };
+                };
+                defer self.frame_stacks.release();
+                var inline_backing: Frame.Memory.InlineBacking = undefined;
+                var frame: Frame = undefined;
+                frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, 0, input, @ptrCast(self)) catch |err| {
+                    self.failHost(err);
+                    return .{ .gas_left = 0, .success = false };
+                };
+                frame.contract_address = to;
+                defer frame.deinitBorrowedInPlace(&inline_backing, self.getCallArenaAllocator());
+
+                const exit_code: handler_abi.ExitCode = exec: {
+                    if (comptime config.enable_jit) {
+                        if (self.jit_bridge.tryExecute(self, &frame, code_bytes, code_hash)) |status| {
+                            break :exec handler_abi.exitFromError(Frame.Error, status);
+                        }
+                        fallback_needed = true;
+                        break :blk .{ .gas_left = 0, .success = false };
+                    }
+                    const entry = cached.?;
+                    if (comptime cold_tier0_enabled) {
+                        frame.database = @ptrCast(self.database);
+                        frame.code = code_bytes;
+                        frame.blocks = @ptrCast(&entry.blocks);
+                        const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
+                        if (entry.blocks.takeExit()) |left| {
+                            @branchHint(.cold);
+                            switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
+                                .exit => |exit| break :exec exit,
+                                .fault => |err| {
+                                    self.noteHostFailure(err);
+                                    break :exec .allocation_error;
+                                },
+                            }
+                        }
+                        break :exec code_exit;
+                    }
+                    const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
+                    break :exec handler_abi.exitFromError(Frame.Error, st);
+                };
+                break :blk self.finishNestedStaticFrame(&frame, exit_code, access_mark, touched_mark, out_buf);
+            };
+            if (fallback_needed) return self.nestedStaticFallback(caller, to, input, gas, out_buf);
+            return outcome;
+        }
+
+        fn finishNestedStaticFrame(
+            self: *Self,
+            frame: *const Frame,
+            exit_code: handler_abi.ExitCode,
+            access_mark: AccessList.Checkpoint,
+            touched_mark: usize,
+            out_buf: []u8,
+        ) NestedCallOutcome {
+            if (comptime @hasField(Db, "failure")) {
+                if (self.database.failure) |err| self.failHost(err);
+            }
+            if (self.host_failure != null) {
+                @branchHint(.cold);
+                self.clear_return_data();
+                self.revertTouches(touched_mark, true);
+                self.access_list.revert(access_mark);
+                return .{ .gas_left = 0, .success = false };
+            }
+            switch (exit_code) {
+                .@"return" => {
+                    @branchHint(.likely);
+                    self.publishNestedOutput(frame.output_data, out_buf);
+                    if (self.host_failure != null) {
+                        self.revertTouches(touched_mark, true);
+                        self.access_list.revert(access_mark);
+                        return .{ .gas_left = 0, .success = false };
+                    }
+                    return .{ .gas_left = @intCast(@max(frame.gas_remaining, 0)), .success = true };
+                },
+                .stop, .self_destruct => {
+                    self.clear_return_data();
+                    return .{ .gas_left = @intCast(@max(frame.gas_remaining, 0)), .success = true };
+                },
+                .revert => {
+                    @branchHint(.cold);
+                    self.publishNestedOutput(frame.output_data, out_buf);
+                    self.revertTouches(touched_mark, true);
+                    self.access_list.revert(access_mark);
+                    if (self.host_failure != null) return .{ .gas_left = 0, .success = false };
+                    return .{ .gas_left = @intCast(@max(frame.gas_remaining, 0)), .success = false };
+                },
+                else => {
+                    @branchHint(.cold);
+                    const err = handler_abi.errorFromExit(Frame.Error, exit_code);
+                    if (isHostFailure(err)) {
+                        self.failHost(if (err == error.AllocationError) error.OutOfMemory else err);
+                    }
+                    self.clear_return_data();
+                    self.revertTouches(touched_mark, true);
+                    self.access_list.revert(access_mark);
+                    return .{ .gas_left = 0, .success = false };
+                },
+            }
         }
 
         fn execute_init_code(
@@ -3568,6 +3834,19 @@ pub fn Evm(config: EvmConfig) type {
                 if (address.equals(precompiles.POINT_EVALUATION_ADDRESS) and !kzg_setup.isInitialized()) {
                     return error.TrustedSetupNotLoaded;
                 }
+            }
+
+            if (address.equals(precompiles.SHA256_ADDRESS)) {
+                const words: u64 = @as(u64, input.len / 32) + @intFromBool(input.len % 32 != 0);
+                const gas_cost = precompiles.sha256.BASE_GAS + precompiles.sha256.PER_WORD_GAS * words;
+                if (gas < gas_cost) return CallResult.failed(0);
+                const buf = self.simulation_return orelse &self.inline_return;
+                std.crypto.hash.sha2.Sha256.hash(input, buf[0..32], .{});
+                return CallResult{
+                    .success = true,
+                    .gas_left = gas - gas_cost,
+                    .output = buf[0..32],
+                };
             }
 
             const result = precompiles.execute(self.getCallArenaAllocator(), address, input, gas, config.eips.hardfork) catch |err| {
@@ -3805,6 +4084,15 @@ pub fn Evm(config: EvmConfig) type {
             try self.access_list.pre_warm_addresses(&[_]primitives.Address{delegate});
         }
 
+        /// Access an address already proven not to be a standard precompile or override.
+        pub inline fn accessNonPrecompileAddress(self: *Self, address: primitives.Address) !u64 {
+            if (comptime fast_access_list) {
+                if (comptime !config.eips.is_eip_active(2929)) return primitives.GasConstants.WarmStorageReadCost;
+                return self.noting(self.access_list.access_address(address));
+            }
+            return self.access_address(address);
+        }
+
         /// Access an address and return the gas cost (EIP-2929)
         pub fn access_address(self: *Self, address: primitives.Address) !u64 {
             return self.noting(self.accessAddressUnnoted(address));
@@ -4015,7 +4303,7 @@ pub fn Evm(config: EvmConfig) type {
 
             if (data.len <= self.inline_return.len) {
                 const buffer = self.simulation_return orelse &self.inline_return;
-                std.mem.copyForwards(u8, buffer[0..data.len], data);
+                if (data.ptr != buffer.ptr) std.mem.copyForwards(u8, buffer[0..data.len], data);
                 self.return_data = buffer[0..data.len];
                 return;
             }

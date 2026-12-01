@@ -1,4 +1,5 @@
 const std = @import("std");
+const verified_ops = @import("../core/verified_ops.zig");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
 const memory_mod = @import("../memory/memory.zig");
@@ -61,6 +62,39 @@ pub fn Handlers(FrameType: type) type {
                 N.before(self, .PUSH_MSTORE_INLINE, cursor, s, gas);
                 memory_mod.storeWordBigEndian(word, s.pop_unsafe());
                 return N.next(self, .PUSH_MSTORE_INLINE, cursor, s, gas);
+            }
+            return @call(handler_abi.tail_mod, N.outlined(&push_mstore_inline_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// Outlined fast path for `PUSH_MSTORE_INLINE` past the current memory end
+        /// (notably `PUSH0; MSTORE` and Solidity's `PUSH1 0x40; MSTORE` prologue).
+        fn push_mstore_inline_grow(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime !N.traced) grown: {
+                const offset: u64 = cursor[1].push_inline.value;
+                if (offset > MEMORY_LIMIT - 32) break :grown;
+                const offset_usize: usize = @intCast(offset);
+                const end = offset_usize + 32;
+                const cost = self.memory.get_expansion_cost(end);
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, cost) orelse break :grown;
+                if (!self.memory.growWithinCapacityForWordWrite(offset_usize)) {
+                    self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch break :grown;
+                    if (!self.memory.word_in_bounds(offset)) break :grown;
+                }
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                memory_mod.storeWordBigEndian(self.memory.word_ptr_unchecked(offset), s.pop_unsafe());
+                return N.next(self, .PUSH_MSTORE_INLINE, cursor, s, gas_after);
             }
             return @call(handler_abi.tail_mod, push_mstore_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
