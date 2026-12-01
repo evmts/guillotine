@@ -135,6 +135,63 @@ fn subWith(vs: *VStack, a: Limbs, b: Limbs, small: u32) Error!Limbs {
     return out;
 }
 
+/// Low 256 bits of a * b into pre-allocated `out` (all 4 limbs non-zr, distinct from `a` and `b`).
+pub fn mulInto(vs: *VStack, out: Limbs, a: Limbs, b: Limbs) Error!void {
+    const e = vs.e;
+    var initialized = [4]bool{ false, false, false, false };
+    for (0..4) |column| {
+        for (0..2) |high| {
+            if (high == 1 and column == 0) continue;
+            const sum = column - high;
+            for (0..sum + 1) |i| {
+                const x = a[i];
+                const y = b[sum - i];
+                if (x == zr or y == zr) continue;
+                if (!initialized[column]) {
+                    initialized[column] = true;
+                    if (high == 1) try e.umulh(out[column], x, y) else try e.mul(out[column], x, y);
+                    continue;
+                }
+                if (column == 3) {
+                    if (high == 0) {
+                        try e.madd(out[3], x, y, out[3]);
+                        continue;
+                    }
+                    try e.umulh(T.a, x, y);
+                    try e.add(out[3], out[3], T.a);
+                    continue;
+                }
+                if (high == 1) try e.umulh(T.a, x, y) else try e.mul(T.a, x, y);
+                try e.adds(out[column], out[column], T.a);
+                if (!initialized[column + 1]) {
+                    initialized[column + 1] = true;
+                    try e.adc(out[column + 1], zr, zr);
+                    continue;
+                }
+                try e.adc(out[column + 1], out[column + 1], zr);
+            }
+        }
+    }
+    for (0..4) |column| {
+        if (!initialized[column]) try e.movz(out[column], 0, 0);
+    }
+}
+
+/// Low 256 bits of 1-limb `s` times 4-limb `b` into pre-allocated `out`.
+pub fn mul1x4Into(vs: *VStack, out: Limbs, s: Reg, b: Limbs) Error!void {
+    const e = vs.e;
+    try e.mul(out[0], s, b[0]);
+    try e.umulh(T.a, s, b[0]);
+    try e.mul(T.b, s, b[1]);
+    try e.adds(out[1], T.b, T.a);
+    try e.umulh(T.a, s, b[1]);
+    try e.mul(T.b, s, b[2]);
+    try e.adcs(out[2], T.b, T.a);
+    try e.umulh(T.a, s, b[2]);
+    try e.mul(T.b, s, b[3]);
+    try e.adc(out[3], T.b, T.a);
+}
+
 /// Low 256 bits of a * b. Products with a zero limb are skipped, so two
 /// 64-bit operands cost one `mul` and one `umulh`.
 pub fn mul(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
@@ -365,6 +422,61 @@ pub fn shlConst(vs: *VStack, a: Limbs, shift: u8) Error!Limbs {
     return out;
 }
 
+/// BYTE(index, value) for a compile-time constant byte index `0..31` (big-endian).
+pub fn byteConst(vs: *VStack, value: Limbs, index: u8) Error!Limbs {
+    if (index >= 32) return vstack.zero_limbs;
+    const limb = value[3 - (index >> 3)];
+    if (limb == zr) return vstack.zero_limbs;
+    const lsb: u6 = @intCast(56 - 8 * (index & 7));
+    const out = try vs.allocOver(limb, zr);
+    try vs.e.ubfx(out, limb, lsb, 8);
+    return .{ out, zr, zr, zr };
+}
+
+/// BYTE(index, value) for a runtime index: branchless limb select, shift, and bounds mask.
+pub fn byte(vs: *VStack, index: Limbs, value: Limbs) Error!Limbs {
+    if (value[0] == zr and value[1] == zr and value[2] == zr and value[3] == zr) return vstack.zero_limbs;
+    const e = vs.e;
+    var hi: Reg = zr;
+    for (index[1..4]) |r| {
+        if (r == zr) continue;
+        if (hi == zr) {
+            hi = r;
+        } else {
+            try e.orr(T.a, hi, r);
+            hi = T.a;
+        }
+    }
+    if (index[0] == zr) {
+        if (hi == zr) return byteConst(vs, value, 0);
+        if (value[3] == zr) return vstack.zero_limbs;
+        const out = try vs.alloc();
+        try e.ubfx(out, value[3], 56, 8);
+        try e.cmp(hi, zr);
+        try e.csel(out, out, zr, .eq);
+        return .{ out, zr, zr, zr };
+    }
+    const out = try vs.alloc();
+    try e.lsrImm(T.c, index[0], 3);
+    try e.cmpImm(T.c, 0);
+    try e.csel(out, value[3], value[2], .eq);
+    try e.cmpImm(T.c, 2);
+    try e.csel(T.b, value[1], value[0], .eq);
+    try e.csel(out, out, T.b, .lo);
+    try e.orn(T.b, zr, index[0]);
+    try e.lslImm(T.b, T.b, 3);
+    try e.lsrv(out, out, T.b);
+    try e.ubfx(out, out, 0, 8);
+    try e.cmpImm(index[0], 32);
+    if (hi != zr) {
+        try e.ccmp(hi, zr, 0, .lo);
+        try e.csel(out, out, zr, .eq);
+    } else {
+        try e.csel(out, out, zr, .lo);
+    }
+    return .{ out, zr, zr, zr };
+}
+
 /// CLZ a (EIP-7939): 256 for zero.
 pub fn clz(vs: *VStack, a: Limbs) Error!Limbs {
     const e = vs.e;
@@ -433,6 +545,7 @@ pub fn fold(op: u8, a: u256, b: u256) ?u256 {
         0x17 => a | b,
         0x18 => a ^ b,
         0x19 => ~a,
+        0x1A => if (a >= 32) 0 else (b >> @intCast(248 - 8 * a)) & 0xFF,
         0x1B => if (a >= 256) 0 else b << @intCast(a),
         0x1C => if (a >= 256) 0 else b >> @intCast(a),
         else => null,

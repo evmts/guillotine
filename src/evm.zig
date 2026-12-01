@@ -19,6 +19,7 @@ const EvmConfig = @import("evm_config.zig").EvmConfig;
 const TransactionContext = @import("block/transaction_context.zig").TransactionContext;
 const AuthorizationProcessorFor = @import("eips_and_hardforks/authorization_processor.zig").AuthorizationProcessorFor;
 const GrowingArenaAllocator = @import("evm_arena_allocator.zig").GrowingArenaAllocator;
+const SlabPool = @import("internal/slab_pool.zig").SlabPool;
 const native_stack = @import("native_stack.zig");
 const call_result_module = @import("frame/call_result.zig");
 const call_params_module = @import("frame/call_params.zig");
@@ -389,45 +390,47 @@ pub fn Evm(config: EvmConfig) type {
         const FrameStackPool = struct {
             /// The whole stack buffer, sentinel word included (`Stack.buffer_len`).
             const Buffer = Frame.StackBuffer;
+            /// Number of outermost call depths served from caller-owned native-stack buffers.
+            const inline_depths = 2;
             /// Free stacks kept after a transaction (512 KiB). A deeper call chain
             /// frees the rest when its transaction ends.
             const max_retained = 16;
 
             allocator: std.mem.Allocator,
-            /// Heap-allocated stacks for nested frames (or depth 0 when no native-stack
-            /// root buffer is installed).
+            /// Heap-allocated stacks for frames deeper than `inline_depths` (or depth 0
+            /// when no native-stack root buffers are installed).
             stacks: std.ArrayList(Buffer) = .empty,
             in_use: usize = 0,
-            /// Optional caller-owned stack buffer for the outermost frame (`depth == 0`),
-            /// installed on the native stack of `callImpl` so `Evm` stays compact and a
-            /// single-frame call allocates zero heap stacks.
-            root: ?Buffer = null,
+            /// Optional caller-owned stack buffers for depths `0..inline_depths`,
+            /// installed on the native stack of `callImpl` so `Evm` stays compact and
+            /// single- and two-frame calls perform zero heap allocations or `mmap`s.
+            roots: ?[inline_depths]Buffer = null,
 
             fn initInPlace(self: *FrameStackPool, allocator: std.mem.Allocator) void {
                 self.allocator = allocator;
                 self.stacks = .empty;
                 self.in_use = 0;
-                self.root = null;
+                self.roots = null;
             }
 
             fn deinit(self: *FrameStackPool) void {
                 for (self.stacks.items) |buffer| self.allocator.free(buffer);
                 self.stacks.deinit(self.allocator);
                 self.in_use = 0;
-                self.root = null;
+                self.roots = null;
             }
 
-            /// Take the next stack, using `root` for depth 0 when available and
+            /// Take the next stack, using `roots` for shallow depths when available and
             /// allocating a heap stack only when every retained stack is in use.
             fn acquire(self: *FrameStackPool) error{OutOfMemory}!Buffer {
                 const depth = self.in_use;
-                if (depth == 0) {
-                    if (self.root) |buf| {
-                        self.in_use = 1;
-                        return buf;
+                if (self.roots) |roots| {
+                    if (depth < inline_depths) {
+                        self.in_use = depth + 1;
+                        return roots[depth];
                     }
                 }
-                const heap_index = if (self.root != null) depth - 1 else depth;
+                const heap_index = if (self.roots != null) depth - inline_depths else depth;
                 if (heap_index == self.stacks.items.len) {
                     @branchHint(.unlikely);
                     try self.stacks.ensureUnusedCapacity(self.allocator, 1);
@@ -447,7 +450,7 @@ pub fn Evm(config: EvmConfig) type {
 
             /// Free the heap stacks beyond `max_retained` that no frame uses.
             fn trim(self: *FrameStackPool) void {
-                const live_heap = if (self.root != null) self.in_use -| 1 else self.in_use;
+                const live_heap = if (self.roots != null) self.in_use -| inline_depths else self.in_use;
                 while (self.stacks.items.len > @max(live_heap, max_retained)) {
                     const buffer = self.stacks.items[self.stacks.items.len - 1];
                     self.stacks.items.len -= 1;
@@ -1717,10 +1720,11 @@ pub fn Evm(config: EvmConfig) type {
 
         fn callImpl(self: *Self, params: CallParams) CallResult {
             self.tracer.assert(self.depth == 0, "call() should only be called at top level");
-            var root_stack: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
-            const prev_root = self.frame_stacks.root;
-            self.frame_stacks.root = &root_stack;
-            defer self.frame_stacks.root = prev_root;
+            var root_stack0: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
+            var root_stack1: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
+            const prev_roots = self.frame_stacks.roots;
+            self.frame_stacks.roots = .{ &root_stack0, &root_stack1 };
+            defer self.frame_stacks.roots = prev_roots;
             if (comptime tracing_enabled) {
                 self.call_arena.tracer = @as(*anyopaque, @ptrCast(&self.tracer));
             }
@@ -3073,6 +3077,9 @@ pub fn Evm(config: EvmConfig) type {
                 slot: ?usize,
                 /// Set by a hit, cleared when eviction passes the entry over.
                 referenced: bool,
+                /// Cold Tier 0 executions served through this entry's shared `JumpDests`
+                /// bitmap before promoting non-looping contracts into Tier 1 emission.
+                tier0_calls: u16 = 0,
                 /// Number of the eviction that last cleared `referenced`. That
                 /// eviction does not take the entry, however often it probes it.
                 spared_by: u64,
@@ -3080,10 +3087,16 @@ pub fn Evm(config: EvmConfig) type {
 
             /// Direct-mapped tag filter size for cold calls in Tier 0.
             const seen_cold_len: usize = if (max_entries >= 1024) 4096 else 64;
-            /// Number of cold calls before admitting an acyclic contract into `DispatchCache`.
-            /// Small caches (micros/tests) admit on call #2; large caches (block replay) keep
-            /// lightly-called contracts in fast TCO Tier 0 and promote only hot contracts.
-            const cold_admit_calls: u32 = if (max_entries >= 1024) 8 else 2;
+            /// Number of cold calls before admitting a contract into `DispatchCache`
+            /// to share its `JumpDests` bitmap across subsequent calls.
+            const cold_admit_calls: u32 = 2;
+            /// Additional cached-JumpDests Tier 0 calls in large caches (block replay)
+            /// before emitting Tier 1 blocks for non-looping contracts.
+            const tier1_admit_calls: u16 = if (max_entries >= 1024) 64 else 0;
+            /// Use geometric 64 KiB..1 MiB slabs for large block-replay caches to avoid
+            /// SmpAllocator 64 KiB slab trimming churn, while keeping small single-tx
+            /// caches on the backing allocator's thread-local freelists (zero mmap per tx).
+            const use_slab_pool: bool = cold_tier0_enabled and max_entries >= 1024;
 
             /// Hints never own a pointer. Eviction clears the authoritative slot,
             /// and slot reuse must match the full hash before a frame can pin it.
@@ -3113,6 +3126,8 @@ pub fn Evm(config: EvmConfig) type {
             /// State of the xorshift64 generator that picks eviction probes.
             random_state: u64,
             allocator: std.mem.Allocator,
+            /// Refcounted bump-slab pool backing cached `BlockSchedule` allocations.
+            slab_pool: SlabPool,
             /// Calls served from the cache.
             hits: u64,
             /// Calls that had to analyze their code.
@@ -3140,6 +3155,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.bytes = 0;
                 self.random_state = 0x9E3779B97F4A7C15;
                 self.allocator = allocator;
+                self.slab_pool = SlabPool.init(allocator);
                 self.hits = 0;
                 self.misses = 0;
                 self.evictions = 0;
@@ -3151,22 +3167,34 @@ pub fn Evm(config: EvmConfig) type {
                 while (it.next()) |entry| self.destroyEntry(entry.*);
                 self.entries.deinit(self.allocator);
                 if (self.slots.len > 0) self.allocator.free(self.slots);
+                self.slab_pool.deinit();
             }
 
-            fn ensureSlots(self: *DispatchCache) AnalysisError!void {
-                if (self.slots.len > 0) return;
-                const table = self.allocator.alloc(?*Entry, max_entries) catch return error.AllocationError;
-                @memset(table, null);
-                self.slots = table;
-                self.free_slots = FreeSlots.initFull();
-                @memset(&self.hints, no_hint);
-                self.hints_initialized = true;
+            fn ensureSlotsFor(self: *DispatchCache, needed_slot: usize) AnalysisError!void {
+                if (self.slots.len == 0) {
+                    const cap = @min(max_entries, @max(@as(usize, 16), needed_slot + 1));
+                    const table = self.allocator.alloc(?*Entry, cap) catch return error.AllocationError;
+                    @memset(table, null);
+                    self.slots = table;
+                    self.free_slots = FreeSlots.initFull();
+                    @memset(&self.hints, no_hint);
+                    self.hints_initialized = true;
+                    return;
+                }
+                if (needed_slot < self.slots.len) return;
+                const cap = @min(max_entries, @max(self.slots.len * 2, needed_slot + 1));
+                const grown = self.allocator.alloc(?*Entry, cap) catch return error.AllocationError;
+                @memcpy(grown[0..self.slots.len], self.slots);
+                @memset(grown[self.slots.len..], null);
+                self.allocator.free(self.slots);
+                self.slots = grown;
             }
 
             fn destroyEntry(self: *DispatchCache, entry: *Entry) void {
                 if (comptime cold_tier0_enabled) entry.blocks.deinit() else entry.analysis.deinit();
                 self.allocator.free(entry.code);
-                self.allocator.destroy(entry);
+                const entry_alloc = if (comptime use_slab_pool) self.slab_pool.allocator() else self.allocator;
+                entry_alloc.destroy(entry);
             }
 
             /// Number of cached analyses.
@@ -3204,11 +3232,13 @@ pub fn Evm(config: EvmConfig) type {
             /// Evict one entry that no running frame uses. Returns false when every
             /// entry is in use.
             fn evictOne(self: *DispatchCache) bool {
+                const len = self.slots.len;
+                if (len == 0) return false;
                 self.eviction_attempts += 1;
                 const attempt = self.eviction_attempts;
                 var probe: usize = 0;
                 while (probe < eviction_probes) : (probe += 1) {
-                    const index: usize = @intCast(self.nextRandom() % max_entries);
+                    const index: usize = @intCast(self.nextRandom() % len);
                     const entry = self.slots[index] orelse continue;
                     if (entry.pins != 0) continue;
                     if (entry.referenced) {
@@ -3223,11 +3253,11 @@ pub fn Evm(config: EvmConfig) type {
                 // The probes met only empty, pinned or spared slots. Sweep once for
                 // an entry this eviction has not spared, then for any entry that is
                 // not in use.
-                const first: usize = @intCast(self.nextRandom() % max_entries);
+                const first: usize = @intCast(self.nextRandom() % len);
                 for ([_]bool{ false, true }) |take_spared| {
                     var offset: usize = 0;
-                    while (offset < max_entries) : (offset += 1) {
-                        const index = (first + offset) % max_entries;
+                    while (offset < len) : (offset += 1) {
+                        const index = (first + offset) % len;
                         const entry = self.slots[index] orelse continue;
                         if (entry.pins != 0) continue;
                         if (!take_spared and (entry.referenced or entry.spared_by == attempt)) continue;
@@ -3327,11 +3357,13 @@ pub fn Evm(config: EvmConfig) type {
                 // One entry makes room for one entry. Evict before analyzing, so that
                 // a cache full of entries in use costs no analysis here.
                 if (self.entries.count() >= max_entries and !self.evictOne()) return null;
-                try self.ensureSlots();
+                if (self.slots.len == 0) try self.ensureSlotsFor(0);
                 const slot = self.freeSlot() orelse return null;
+                try self.ensureSlotsFor(slot);
 
-                const entry = self.allocator.create(Entry) catch return error.AllocationError;
-                errdefer self.allocator.destroy(entry);
+                const entry_alloc = if (comptime use_slab_pool) self.slab_pool.allocator() else self.allocator;
+                const entry = entry_alloc.create(Entry) catch return error.AllocationError;
+                errdefer entry_alloc.destroy(entry);
                 if (comptime cold_tier0_enabled) return self.admitBlocks(entry, hash, code.len, slot);
                 const owned_code = self.allocator.dupe(u8, code) catch return error.AllocationError;
                 errdefer self.allocator.free(owned_code);
@@ -3370,7 +3402,8 @@ pub fn Evm(config: EvmConfig) type {
             /// pinned once. The schedule holds no blocks yet: the frames that run
             /// the code publish them. Takes ownership of `entry`.
             fn admitBlocks(self: *DispatchCache, entry: *Entry, hash: [32]u8, code_len: usize, slot: usize) AnalysisError!?*Entry {
-                var blocks = Baseline.Blocks.init(self.allocator, code_len) catch |err| return switch (err) {
+                const block_alloc = if (comptime use_slab_pool) self.slab_pool.allocator() else self.allocator;
+                var blocks = Baseline.Blocks.init(block_alloc, code_len) catch |err| return switch (err) {
                     error.AllocationError => error.AllocationError,
                     // Code too long for a block table fails its call, like code too
                     // long for the program counter.
@@ -3724,6 +3757,15 @@ pub fn Evm(config: EvmConfig) type {
                         }
                         break :blocks handler_abi.errorFromExit(Frame.Error, code_exit);
                     }
+                    if (comptime DispatchCache.tier1_admit_calls > 0) {
+                        if (entry.blocks.ready == 0 and entry.tier0_calls < DispatchCache.tier1_admit_calls) {
+                            entry.tier0_calls += 1;
+                            switch (Baseline.executeColdWithSchedule(&frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator)) {
+                                .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
+                                .fault => |err| return err,
+                            }
+                        }
+                    }
                     switch (Baseline.execute(&frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator)) {
                         .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
                         .fault => |err| return err,
@@ -4057,6 +4099,17 @@ pub fn Evm(config: EvmConfig) type {
                 }
             }
 
+            if (address.equals(precompiles.ECRECOVER_ADDRESS)) {
+                if (gas < precompiles.ecrecover.GAS) return CallResult.failed(0);
+                const buf = self.simulation_return orelse &self.inline_return;
+                const out = precompiles.ecrecover.executeInto(input, buf[0..32]);
+                return CallResult{
+                    .success = true,
+                    .gas_left = gas - precompiles.ecrecover.GAS,
+                    .output = out,
+                };
+            }
+
             if (address.equals(precompiles.SHA256_ADDRESS)) {
                 const words: u64 = @as(u64, input.len / 32) + @intFromBool(input.len % 32 != 0);
                 const gas_cost = precompiles.sha256.BASE_GAS + precompiles.sha256.PER_WORD_GAS * words;
@@ -4158,9 +4211,29 @@ pub fn Evm(config: EvmConfig) type {
             // EIP-214: Prevent log emission in static context
             if (!eips.Eips.is_log_emission_allowed(self.is_static_context())) return;
 
-            // Topics and data live in the call arena, like the logs of LOG0-LOG4.
-            const topics_copy = try self.getCallArenaAllocator().dupe(u256, topics);
-            const data_copy = try self.getCallArenaAllocator().dupe(u8, data);
+            // Pack topics and data into one call-arena allocation to cut arena
+            // allocations in half for log-heavy transactions.
+            const topics_bytes = topics.len * @sizeOf(u256);
+            const total_bytes = std.math.add(usize, topics_bytes, data.len) catch return error.OutOfMemory;
+            var topics_copy: []const u256 = &.{};
+            var data_copy: []const u8 = &.{};
+            if (total_bytes > 0) {
+                const buf = try self.getCallArenaAllocator().alignedAlloc(
+                    u8,
+                    .fromByteUnits(@alignOf(u256)),
+                    total_bytes,
+                );
+                if (topics.len > 0) {
+                    const dst_topics: []u256 = @as([*]u256, @ptrCast(buf.ptr))[0..topics.len];
+                    @memcpy(dst_topics, topics);
+                    topics_copy = dst_topics;
+                }
+                if (data.len > 0) {
+                    const dst_data = buf[topics_bytes .. topics_bytes + data.len];
+                    @memcpy(dst_data, data);
+                    data_copy = dst_data;
+                }
+            }
 
             try self.logs.append(self.allocator, @import("frame/call_result.zig").Log{
                 .address = contract_address,

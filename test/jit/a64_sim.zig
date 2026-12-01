@@ -190,6 +190,7 @@ fn step(m: *Machine, word: u32) Error!void {
         return m.setReg(r5(word, 0), m.reg(r5(word, 10)) -% m.reg(r5(word, 5)) *% m.reg(r5(word, 16)));
     }
     if (word & 0xFFE0F800 == 0x9AC00800) return divide(m, word);
+    if (word & 0xFFE0F000 == 0x9AC02000) return shiftRegister(m, word);
     if (word & 0xFFFFFC00 == 0xDAC00C00) return m.setReg(r5(word, 0), @byteSwap(m.reg(r5(word, 5))));
     if (word & 0xFFFFFC00 == 0xDAC01000) return m.setReg(r5(word, 0), @clz(m.reg(r5(word, 5))));
     if (word & 0xFFE00C10 == 0xFA400000) return conditionalCompare(m, word);
@@ -309,6 +310,19 @@ fn divide(m: *Machine, word: u32) Error!void {
     m.setReg(r5(word, 0), @bitCast(@divTrunc(sn, sd)));
 }
 
+/// LSLV, LSRV, and ASRV on X registers (shift amount taken mod 64).
+fn shiftRegister(m: *Machine, word: u32) Error!void {
+    const n = m.reg(r5(word, 5));
+    const shift: u6 = @truncate(m.reg(r5(word, 16)));
+    const result: u64 = switch (field(word, 10, 2)) {
+        0 => n << shift,
+        1 => n >> shift,
+        2 => @bitCast(@as(i64, @bitCast(n)) >> shift),
+        else => return error.UnsupportedInstruction,
+    };
+    m.setReg(r5(word, 0), result);
+}
+
 /// CCMP (register): compares when the condition holds, else loads NZCV.
 fn conditionalCompare(m: *Machine, word: u32) Error!void {
     if (m.holds(@intCast(field(word, 12, 4)))) {
@@ -328,7 +342,11 @@ fn bitfield(m: *Machine, word: u32) Error!void {
     const rd = r5(word, 0);
     switch (field(word, 29, 2)) {
         2 => {
-            if (imms == 63) return m.setReg(rd, value >> immr);
+            if (imms >= immr) {
+                const width: u7 = @as(u7, imms - immr) + 1;
+                const mask: u64 = if (width == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(width)) - 1;
+                return m.setReg(rd, (value >> immr) & mask);
+            }
             if (imms +% 1 != immr) return error.UnsupportedInstruction;
             return m.setReg(rd, value << (63 - imms));
         },

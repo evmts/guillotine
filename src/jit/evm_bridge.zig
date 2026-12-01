@@ -27,6 +27,10 @@ const opcode_data = @import("../opcodes/opcode_data.zig");
 const handler_abi = @import("../preprocessor/handler_abi.zig");
 const wide_arith = @import("../core/wide_arith.zig");
 const verified_ops = @import("../core/verified_ops.zig");
+const memory_mod = @import("../memory/memory.zig");
+const slot_hash = @import("../storage/slot_hash.zig");
+const keccak_fast = @import("crypto").keccak_fast;
+const primitives = @import("voltaire");
 const log = @import("../log.zig");
 
 const JitContext = root.JitContext;
@@ -187,6 +191,22 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             });
         }
 
+        inline fn syncMemoryFromCtx(frame: *Frame, ctx: *const JitContext) void {
+            if (ctx.memory_len > frame.memory.flat.len) {
+                frame.memory.flat.len = ctx.memory_len;
+                frame.memory.buffer_ptr.items.len = ctx.memory_len;
+            }
+        }
+
+        inline fn syncMemoryToCtx(frame: *const Frame, ctx: *JitContext) void {
+            const len = frame.memory.flat.len;
+            ctx.memory_ptr = frame.memory.flat.data;
+            ctx.memory_len = len;
+            ctx.memory_cap = if (frame.memory.checkpoint == 0) frame.memory.buffer_ptr.capacity else len;
+            const words: u64 = len >> 5;
+            ctx.memory_cost = 3 * words + ((words * words) >> 9);
+        }
+
         /// Runs the interpreter's handler of `op` on the frame behind `ctx`.
         /// Returns 0 when execution continues or the frame ended without a
         /// halt (RETURN, REVERT, SELFDESTRUCT), else the native halt code.
@@ -194,6 +214,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         noinline fn runOp(ctx: *JitContext, op: u8, charge_static: bool) u32 {
             const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
             const frame = state.frame;
+            syncMemoryFromCtx(frame, ctx);
             frame.stack.stack_ptr = @ptrCast(ctx.stack_ptr);
             frame.gas_remaining = @intCast(ctx.gas_remaining);
             if (charge_static and !frame.chargeDynamicGas(static_gas[op])) {
@@ -205,8 +226,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             const exit = handler_abi.enter(Frame, frame, schedule);
             ctx.stack_ptr = @ptrCast(@alignCast(frame.stack.stack_ptr));
             ctx.gas_remaining = frame.gas_remaining;
-            ctx.memory_ptr = frame.memory.flat.data;
-            ctx.memory_len = frame.memory.flat.len;
+            syncMemoryToCtx(frame, ctx);
             if (frame.dispatch.cursor != schedule) return 0;
             state.exit = exit;
             return switch (exit) {
@@ -233,7 +253,443 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         }
 
         fn ret(ctx: *JitContext, is_revert: u32) callconv(.c) u32 {
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const sp = ctx.stack_ptr;
+            const size = sp[1];
+            if (size == 0) {
+                state.frame.output_data = &.{};
+                state.exit = if (is_revert != 0) .revert else .@"return";
+                ctx.stack_ptr = sp + 2;
+                return 0;
+            }
+            const off = sp[0];
+            if (off <= ctx.memory_len and size <= ctx.memory_len) {
+                const off_u: usize = @intCast(off);
+                const len_u: usize = @intCast(size);
+                if (off_u + len_u <= ctx.memory_len) {
+                    if (ctx.memory_ptr) |mem_ptr| {
+                        @branchHint(.likely);
+                        state.frame.output_data = mem_ptr[off_u .. off_u + len_u];
+                        state.exit = if (is_revert != 0) .revert else .@"return";
+                        ctx.stack_ptr = sp + 2;
+                        return 0;
+                    }
+                }
+            }
             return runOp(ctx, if (is_revert != 0) 0xFD else 0xF3, false);
+        }
+
+        noinline fn keccak256Slow(ctx: *JitContext) callconv(.c) u32 {
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const sp = ctx.stack_ptr;
+            const size = sp[1];
+            if (size == 0) {
+                ctx.stack_ptr = sp + 1;
+                sp[1] = keccak_fast.EMPTY_HASH_WORD;
+                return 0;
+            }
+            const off = sp[0];
+            if (off <= ctx.memory_len and size <= ctx.memory_len) {
+                const off_u: usize = @intCast(off);
+                const len_u: usize = @intCast(size);
+                if (off_u + len_u <= ctx.memory_len) {
+                    if (ctx.memory_ptr) |mem_ptr| {
+                        const word_gas: u64 = ((@as(u64, len_u) + 31) >> 5) * 6;
+                        if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < word_gas) {
+                            @branchHint(.cold);
+                            state.exit = .out_of_gas;
+                            return exitCode(.out_of_gas);
+                        }
+                        ctx.gas_remaining -= @intCast(word_gas);
+                        ctx.stack_ptr = sp + 1;
+                        sp[1] = keccak_fast.keccak256Word(mem_ptr[off_u .. off_u + len_u]);
+                        return 0;
+                    }
+                }
+            }
+            return runOp(ctx, 0x20, false);
+        }
+
+        fn keccak256Direct(ctx: *JitContext) callconv(.c) u32 {
+            if (comptime keccak_fast.has_arm64_direct_word) {
+                const sp = ctx.stack_ptr;
+                const off_limbs: [4]u64 = @bitCast(sp[0]);
+                const size_limbs: [4]u64 = @bitCast(sp[1]);
+                const high_bits = size_limbs[1] | size_limbs[2] | size_limbs[3] |
+                    off_limbs[1] | off_limbs[2] | off_limbs[3];
+                if (high_bits == 0) {
+                    const len_u = size_limbs[0];
+                    const off_u = off_limbs[0];
+                    const mem_len: u64 = ctx.memory_len;
+                    if (len_u == 64) {
+                        if (off_u <= mem_len and mem_len - off_u >= 64 and ctx.gas_remaining >= 12) {
+                            if (ctx.memory_ptr) |mem_ptr| {
+                                ctx.gas_remaining -= 12;
+                                ctx.stack_ptr = sp + 1;
+                                return keccak_fast.keccak256Arm64Word64(mem_ptr[@intCast(off_u)..][0..64], &sp[1]);
+                            }
+                        }
+                    } else if (len_u == 32) {
+                        if (off_u <= mem_len and mem_len - off_u >= 32 and ctx.gas_remaining >= 6) {
+                            if (ctx.memory_ptr) |mem_ptr| {
+                                ctx.gas_remaining -= 6;
+                                ctx.stack_ptr = sp + 1;
+                                return keccak_fast.keccak256Arm64Word32(mem_ptr[@intCast(off_u)..][0..32], &sp[1]);
+                            }
+                        }
+                    }
+                }
+            }
+            return keccak256Slow(ctx);
+        }
+
+        noinline fn mstoreSlow(ctx: *JitContext) callconv(.c) u32 {
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            syncMemoryFromCtx(frame, ctx);
+            const sp = ctx.stack_ptr;
+            const off = sp[0];
+            if (off <= 0x100000) {
+                const off_u: usize = @intCast(off);
+                const mem_cost = frame.memory.get_expansion_cost(off_u + 32);
+                if (ctx.gas_remaining >= 0 and @as(u64, @intCast(ctx.gas_remaining)) >= mem_cost) {
+                    frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch {
+                        return runOp(ctx, 0x52, false);
+                    };
+                    ctx.gas_remaining -= @intCast(mem_cost);
+                    memory_mod.storeWordBigEndian(frame.memory.flat.data[off_u..][0..32], sp[1]);
+                    syncMemoryToCtx(frame, ctx);
+                    ctx.stack_ptr = sp + 2;
+                    return 0;
+                }
+            }
+            return runOp(ctx, 0x52, false);
+        }
+
+        fn mstoreDirect(ctx: *JitContext) callconv(.c) u32 {
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            syncMemoryFromCtx(frame, ctx);
+            const sp = ctx.stack_ptr;
+            const off = sp[0];
+            if (off <= 0x100000) {
+                const off_u: usize = @intCast(off);
+                const old_len = frame.memory.flat.len;
+                const end_u = off_u + 32;
+                const new_len = (end_u + 31) & ~@as(usize, 31);
+                const mem_cost: u64 = if (new_len <= old_len) 0 else blk: {
+                    const nw: u64 = new_len >> 5;
+                    const ow: u64 = old_len >> 5;
+                    break :blk (3 * nw + ((nw * nw) >> 9)) - (3 * ow + ((ow * ow) >> 9));
+                };
+                if (ctx.gas_remaining >= 0 and @as(u64, @intCast(ctx.gas_remaining)) >= mem_cost) {
+                    if (frame.memory.growWithinCapacityForWordWrite(off_u)) {
+                        @branchHint(.likely);
+                        ctx.gas_remaining -= @intCast(mem_cost);
+                        memory_mod.storeWordBigEndian(frame.memory.flat.data[off_u..][0..32], sp[1]);
+                        syncMemoryToCtx(frame, ctx);
+                        ctx.stack_ptr = sp + 2;
+                        return 0;
+                    }
+                }
+            }
+            return mstoreSlow(ctx);
+        }
+
+        fn mloadDirect(ctx: *JitContext) callconv(.c) u32 {
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            syncMemoryFromCtx(frame, ctx);
+            const sp = ctx.stack_ptr;
+            const off = sp[0];
+            if (off <= 0x100000) {
+                const off_u: usize = @intCast(off);
+                const mem_cost = frame.memory.get_expansion_cost(off_u + 32);
+                if (ctx.gas_remaining >= 0 and @as(u64, @intCast(ctx.gas_remaining)) >= mem_cost) {
+                    frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch {
+                        return runOp(ctx, 0x51, false);
+                    };
+                    ctx.gas_remaining -= @intCast(mem_cost);
+                    sp[0] = memory_mod.loadWordBigEndian(frame.memory.flat.data[off_u..][0..32]);
+                    syncMemoryToCtx(frame, ctx);
+                    return 0;
+                }
+            }
+            return runOp(ctx, 0x51, false);
+        }
+
+        fn mstore8Direct(ctx: *JitContext) callconv(.c) u32 {
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            syncMemoryFromCtx(frame, ctx);
+            const sp = ctx.stack_ptr;
+            const off = sp[0];
+            if (off <= 0x100000) {
+                const off_u: usize = @intCast(off);
+                const mem_cost = frame.memory.get_expansion_cost(off_u + 1);
+                if (ctx.gas_remaining >= 0 and @as(u64, @intCast(ctx.gas_remaining)) >= mem_cost) {
+                    frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 1) catch {
+                        return runOp(ctx, 0x53, false);
+                    };
+                    ctx.gas_remaining -= @intCast(mem_cost);
+                    frame.memory.flat.data[off_u] = @truncate(sp[1]);
+                    syncMemoryToCtx(frame, ctx);
+                    ctx.stack_ptr = sp + 2;
+                    return 0;
+                }
+            }
+            return runOp(ctx, 0x53, false);
+        }
+
+        fn copyPaddedDirect(ctx: *JitContext, comptime op: u8, source: []const u8, strict_bounds: bool) u32 {
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            syncMemoryFromCtx(frame, ctx);
+            const sp = ctx.stack_ptr;
+            const dest = sp[0];
+            const src_off = sp[1];
+            const len = sp[2];
+            if (strict_bounds) {
+                if (src_off > source.len or len > source.len or @as(usize, @intCast(src_off)) + @as(usize, @intCast(len)) > source.len) {
+                    return runOp(ctx, op, true);
+                }
+            }
+            const base_gas: u64 = static_gas[op];
+            if (len == 0) {
+                if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < base_gas) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= @intCast(base_gas);
+                ctx.stack_ptr = sp + 3;
+                return 0;
+            }
+            if (dest > 0x100000 or len > 0x100000) return runOp(ctx, op, true);
+            const dest_u: usize = @intCast(dest);
+            const len_u: usize = @intCast(len);
+            const end_u = dest_u + len_u;
+            const mem_cost = frame.memory.get_expansion_cost(end_u);
+            const copy_cost: u64 = ((@as(u64, len_u) + 31) >> 5) * 3;
+            const total_gas = base_gas +| mem_cost +| copy_cost;
+            if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < total_gas) {
+                @branchHint(.cold);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), end_u) catch {
+                return runOp(ctx, op, true);
+            };
+            ctx.gas_remaining -= @intCast(total_gas);
+            const dst = frame.memory.flat.data[dest_u..end_u];
+            if (src_off < source.len) {
+                const off_u: usize = @intCast(src_off);
+                const avail = @min(len_u, source.len - off_u);
+                @memcpy(dst[0..avail], source[off_u .. off_u + avail]);
+                if (avail < len_u) @memset(dst[avail..len_u], 0);
+            } else {
+                @memset(dst, 0);
+            }
+            syncMemoryToCtx(frame, ctx);
+            ctx.stack_ptr = sp + 3;
+            return 0;
+        }
+
+        fn calldatacopyDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            return copyPaddedDirect(ctx, 0x37, state.frame.calldata_slice, false);
+        }
+
+        fn codecopyDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            return copyPaddedDirect(ctx, 0x39, state.frame.code, false);
+        }
+
+        fn returndatacopyDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const ret_data = state.frame.getEvm().get_return_data() orelse &.{};
+            return copyPaddedDirect(ctx, 0x3E, ret_data, true);
+        }
+
+        fn returndatasizeDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const base_gas: u64 = static_gas[0x3D];
+            if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < base_gas) {
+                @branchHint(.cold);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            ctx.gas_remaining -= @intCast(base_gas);
+            const ret_data = state.frame.getEvm().get_return_data() orelse &.{};
+            const sp = ctx.stack_ptr - 1;
+            sp[0] = ret_data.len;
+            ctx.stack_ptr = sp;
+            return 0;
+        }
+
+        const hashed_storage = @hasDecl(EvmType, "access_storage_slot_hashed") and
+            @hasDecl(EvmType, "get_original_storage_hashed") and
+            @hasDecl(EvmType, "record_storage_change_hashed") and
+            @hasDecl(EvmType.Db, "read_storage_hashed") and
+            @hasDecl(EvmType.Db, "set_storage_hashed");
+
+        fn sloadDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !hashed_storage) return runOp(ctx, 0x54, true);
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            const evm = frame.getEvm();
+            const sp = ctx.stack_ptr;
+            const base_gas: u64 = static_gas[0x54];
+            if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < base_gas) {
+                @branchHint(.cold);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            const slot = sp[0];
+            const addr = frame.contract_address;
+            const hash = slot_hash.hash(addr.bytes, slot);
+            const access_cost = evm.access_storage_slot_hashed(addr, slot, hash) catch {
+                @branchHint(.cold);
+                state.exit = .allocation_error;
+                return haltCode(.allocation_error);
+            };
+            const total_gas: u64 = if (comptime fork_gas.hasAccessLists(hardfork)) access_cost else base_gas;
+            if (@as(u64, @intCast(ctx.gas_remaining)) < total_gas) {
+                @branchHint(.cold);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            ctx.gas_remaining -= @intCast(total_gas);
+            sp[0] = frame.getDatabase().read_storage_hashed(addr.bytes, slot, hash);
+            return 0;
+        }
+
+        const has_fast_slot_update = @hasDecl(EvmType.Db, "read_storage_entry_hashed") and
+            @hasDecl(EvmType.Db, "try_update_slot_fast");
+
+        fn sstoreDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !(hashed_storage and fork_gas.sstoreHasSentry(hardfork))) return runOp(ctx, 0x55, true);
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            const evm = frame.getEvm();
+            if (ctx.gas_remaining <= @as(i64, @intCast(fork_gas.sstore_sentry_gas)) or evm.is_static_context()) {
+                @branchHint(.cold);
+                return runOp(ctx, 0x55, true);
+            }
+            const sp = ctx.stack_ptr;
+            const slot = sp[0];
+            const value = sp[1];
+            const addr = frame.contract_address;
+            const db = frame.getDatabase();
+            const hash = slot_hash.hash(addr.bytes, slot);
+            const read_entry = if (comptime has_fast_slot_update)
+                db.read_storage_entry_hashed(addr.bytes, slot, hash)
+            else
+                .{ .value = db.read_storage_hashed(addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
+            const current = read_entry.value;
+            const access_cost = evm.access_storage_slot_hashed(addr, slot, hash) catch {
+                @branchHint(.cold);
+                state.exit = .allocation_error;
+                return haltCode(.allocation_error);
+            };
+            const original_opt = evm.get_original_storage_hashed(addr, slot, hash);
+            const original = original_opt orelse current;
+            const cost = fork_gas.sstoreCostFor(hardfork, .{
+                .original = original,
+                .current = current,
+                .new = value,
+                .is_cold = access_cost == primitives.GasConstants.ColdSloadCost,
+            });
+            if (@as(u64, @intCast(ctx.gas_remaining)) < cost.gas) {
+                @branchHint(.cold);
+                state.exit = .out_of_gas;
+                return exitCode(.out_of_gas);
+            }
+            ctx.gas_remaining -= @intCast(cost.gas);
+            if (original_opt == null) {
+                evm.record_storage_change_hashed(addr, slot, hash, original) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+            }
+            const updated_fast = if (comptime has_fast_slot_update) blk: {
+                if (read_entry.slot_ptr) |slot_ptr| {
+                    break :blk db.try_update_slot_fast(addr.bytes, slot, slot_ptr, current, value);
+                }
+                break :blk false;
+            } else false;
+            if (!updated_fast) {
+                db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
+                    @branchHint(.cold);
+                    state.exit = if (err == error.WriteProtection) .write_protection else .allocation_error;
+                    return haltCode(state.exit.?);
+                };
+            }
+            if (!applySstoreRefund(evm, state, cost.refund)) return exitCode(.out_of_gas);
+            ctx.stack_ptr = sp + 2;
+            return 0;
+        }
+
+        inline fn applySstoreRefund(evm: *EvmType, state: *State, refund: i64) bool {
+            if (refund > 0) {
+                evm.add_gas_refund(@intCast(refund));
+            } else if (refund < 0) {
+                const taken: u64 = @intCast(-refund);
+                if (taken > evm.gas_refund_counter) {
+                    @branchHint(.cold);
+                    state.exit = .gas_overflow;
+                    return false;
+                }
+                evm.gas_refund_counter -= taken;
+            }
+            return true;
+        }
+
+        fn LogDirect(comptime topic_count: u8) type {
+            return struct {
+                fn call(raw: *anyopaque) callconv(.c) u32 {
+                    const ctx: *JitContext = @ptrCast(@alignCast(raw));
+                    const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                    const frame = state.frame;
+                    const evm = frame.getEvm();
+                    if (evm.is_static_context()) return runOp(ctx, 0xA0 + topic_count, true);
+                    const sp = ctx.stack_ptr;
+                    const off = sp[0];
+                    const size = sp[1];
+                    const empty = size == 0;
+                    const in_bounds = empty or (off <= ctx.memory_len and size <= ctx.memory_len and
+                        @as(usize, @intCast(off)) + @as(usize, @intCast(size)) <= ctx.memory_len);
+                    if (!in_bounds) return runOp(ctx, 0xA0 + topic_count, true);
+                    const data: []const u8 = if (empty) &.{} else blk: {
+                        const mem_ptr = ctx.memory_ptr orelse return runOp(ctx, 0xA0 + topic_count, true);
+                        break :blk mem_ptr[@intCast(off)..][0..@intCast(size)];
+                    };
+                    const log_data_gas = primitives.GasConstants.LogDataGas;
+                    const total_gas: u64 = static_gas[0xA0 + topic_count] + @as(u64, data.len) * log_data_gas;
+                    if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < total_gas) {
+                        @branchHint(.cold);
+                        state.exit = .out_of_gas;
+                        return exitCode(.out_of_gas);
+                    }
+                    ctx.gas_remaining -= @intCast(total_gas);
+                    var topics: [topic_count]u256 = undefined;
+                    inline for (0..topic_count) |i| topics[i] = sp[2 + i];
+                    evm.emit_log(frame.contract_address, topics[0..topic_count], data) catch {
+                        @branchHint(.cold);
+                        state.exit = .allocation_error;
+                        return haltCode(.allocation_error);
+                    };
+                    ctx.stack_ptr = sp + 2 + topic_count;
+                    return 0;
+                }
+            };
         }
 
         /// Frame memory is owned by the frame; the memory trampolines grow
@@ -284,17 +740,28 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             table.smod = &arithmetic.smod;
             table.addmod = &arithmetic.addmod;
             table.mulmod = &arithmetic.mulmod;
-            table.mload = &MemoryTrampoline(0x51).call;
-            table.mstore = &MemoryTrampoline(0x52).call;
-            table.mstore8 = &MemoryTrampoline(0x53).call;
+            table.mload = &mloadDirect;
+            table.mstore = &mstoreDirect;
+            table.mstore8 = &mstore8Direct;
             table.mcopy = &MemoryTrampoline(0x5E).call;
-            table.keccak256 = &MemoryTrampoline(0x20).call;
+            table.keccak256 = &keccak256Direct;
             table.ret = &ret;
             table.memory_grow = &refuseGrow;
             table.memory_free = &keepMemory;
             for (root.host_trampolines.ops) |entry| {
                 @field(table.host, entry.name) = &HostTrampoline(entry.op).call;
             }
+            table.host.calldatacopy = &calldatacopyDirect;
+            table.host.codecopy = &codecopyDirect;
+            table.host.returndatasize = &returndatasizeDirect;
+            table.host.returndatacopy = &returndatacopyDirect;
+            table.host.sload = &sloadDirect;
+            table.host.sstore = &sstoreDirect;
+            table.host.log0 = &LogDirect(0).call;
+            table.host.log1 = &LogDirect(1).call;
+            table.host.log2 = &LogDirect(2).call;
+            table.host.log3 = &LogDirect(3).call;
+            table.host.log4 = &LogDirect(4).call;
             break :blk table;
         };
 
@@ -366,15 +833,17 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             frame.code = code;
             var state = State{ .frame = frame };
             const buffer: [*]align(32) u256 = frame.stack.buf_ptr;
+            const init_len = frame.memory.flat.len;
+            const init_words: u64 = init_len >> 5;
             var ctx = JitContext{
                 .stack_ptr = @ptrCast(@alignCast(frame.stack.stack_ptr)),
                 .stack_base = buffer + root.stack_capacity,
                 .stack_limit = buffer,
                 .gas_remaining = frame.gas_remaining,
                 .memory_ptr = frame.memory.flat.data,
-                .memory_len = frame.memory.flat.len,
-                .memory_cap = frame.memory.flat.len,
-                .memory_cost = 0,
+                .memory_len = init_len,
+                .memory_cap = if (frame.memory.checkpoint == 0) frame.memory.buffer_ptr.capacity else init_len,
+                .memory_cost = 3 * init_words + ((init_words * init_words) >> 9),
                 .calldata_ptr = frame.calldata_slice.ptr,
                 .calldata_len = frame.calldata_slice.len,
                 .output_offset = 0,
@@ -382,12 +851,14 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 .exit_code = 0,
                 .helpers = &helpers,
                 .host_ctx = &state,
+                .memory_limit = Frame.Memory.MEMORY_LIMIT,
                 .instruction_budget = std.math.maxInt(u64),
                 .address = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.contract_address.bytes, .big)),
                 .caller = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.caller.bytes, .big)),
                 .callvalue = handler_abi.toLimbs(u256, frame.value),
             };
             const rc = compiled.entry(&ctx);
+            syncMemoryFromCtx(frame, &ctx);
             frame.stack.stack_ptr = @ptrCast(ctx.stack_ptr);
             frame.gas_remaining = @intCast(@max(ctx.gas_remaining, 0));
             return status(std.enums.fromInt(root.ExitCode, rc), state.exit);

@@ -143,6 +143,14 @@ pub fn wnaf(digits: *[wnaf_len]i8, scalar: u256, negative: bool, comptime w: u4)
     comptime {
         if (w < 2 or w > 8) @compileError("wNAF width must be in 2..8");
     }
+    return wnafWide(i8, digits, scalar, negative, w);
+}
+
+/// Generic-width wNAF recoding supporting wider windows (up to `w = 15` with `i16` digits).
+pub fn wnafWide(comptime Digit: type, digits: *[wnaf_len]Digit, scalar: u256, negative: bool, comptime w: u4) ?usize {
+    comptime {
+        if (w < 2 or w > @bitSizeOf(Digit)) @compileError("wNAF width exceeds digit bit width");
+    }
     @memset(digits, 0);
     if (scalar >= half_bound) return null;
 
@@ -157,10 +165,10 @@ pub fn wnaf(digits: *[wnaf_len]i8, scalar: u256, negative: bool, comptime w: u4)
         if (i >= wnaf_len) return null;
 
         // k is odd. Take its low w bits as a signed digit and clear them.
-        const low: u16 = @intCast(k & (window - 1));
-        var digit: i16 = @intCast(low);
+        const low: u32 = @intCast(k & (window - 1));
+        var digit: i32 = @intCast(low);
         if (low >= window / 2) {
-            digit -= @as(i16, 1) << w;
+            digit -= @as(i32, 1) << w;
             k += window - low;
         } else {
             k -= low;

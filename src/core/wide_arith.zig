@@ -97,40 +97,66 @@ pub fn Wide(comptime Limb: type) type {
             return n;
         }
 
-        /// Divide `u` by `v`. Stores the quotient in `q` and returns the remainder.
-        /// A zero `v` gives a zero quotient and a zero remainder.
-        pub inline fn divRem(comptime N: usize, comptime M: usize, u: [N]Limb, v: [M]Limb, q: *[N]Limb) [M]Limb {
+        /// One-limb divisor with fully static limb accesses (zero stack spills)
+        /// that skips `divWide` on leading zero or undersized limbs.
+        inline fn divByOneLimb(
+            comptime N: usize,
+            comptime M: usize,
+            comptime need_q: bool,
+            comptime need_r: bool,
+            u: [N]Limb,
+            d: Limb,
+            q: *[N]Limb,
+        ) [M]Limb {
+            var r: [M]Limb = @splat(0);
+            var carry: Limb = 0;
+            comptime var idx: usize = N;
+            inline while (idx > 0) {
+                idx -= 1;
+                if (idx > 0) {
+                    if ((carry | u[idx]) != 0) {
+                        if (carry == 0 and u[idx] < d) {
+                            carry = u[idx];
+                        } else {
+                            const qi = divWide(Limb, carry, u[idx], d, &carry);
+                            if (comptime need_q) q[idx] = qi;
+                        }
+                    }
+                } else {
+                    const qi = divWide(Limb, carry, u[0], d, &carry);
+                    if (comptime need_q) q[0] = qi;
+                }
+            }
+            if (comptime need_r) r[0] = carry;
+            return r;
+        }
+
+        /// Divide `u` by `v`, optionally skipping quotient or remainder materialization.
+        pub inline fn divRemOpts(
+            comptime N: usize,
+            comptime M: usize,
+            comptime need_q: bool,
+            comptime need_r: bool,
+            u: [N]Limb,
+            v: [M]Limb,
+            q: *[N]Limb,
+        ) [M]Limb {
             comptime if (M > N) @compileError("divRem needs a dividend at least as long as the divisor");
             var r: [M]Limb = @splat(0);
-            q.* = @splat(0);
+            if (comptime need_q) q.* = @splat(0);
 
             const n = significant(M, v);
             if (n == 0) return r;
+            if (n == 1) return divByOneLimb(N, M, need_q, need_r, u, v[0], q);
 
-            // One-limb divisor: schoolbook division, one hardware divide per limb.
-            if (n == 1) {
-                var carry: Limb = 0;
-                var i: usize = N;
-                while (i > 0) {
-                    i -= 1;
-                    q[i] = divWide(Limb, carry, u[i], v[0], &carry);
-                }
-                r[0] = carry;
-                return r;
-            }
-
-            // Dividend shorter than the divisor: the quotient is zero.
-            // Limbs of `u` above `m` are zero, so copying `M` limbs copies all of `u`.
             const m = significant(N, u);
             if (m < n) {
-                for (0..M) |i| r[i] = u[i];
+                if (comptime need_r) {
+                    for (0..M) |i| r[i] = u[i];
+                }
                 return r;
             }
 
-            // D1: shift both operands left so the divisor's top limb has its top bit set.
-            // `un` gets one extra limb for the bits shifted out of the dividend. The loops
-            // run over every limb, not just the significant ones: the limbs above are zero
-            // and stay zero, and fixed bounds keep the loops free of `memcpy` calls.
             const s = @clz(v[n - 1]);
             var vn: [M]Limb = v;
             var un: [N + 1]Limb = @splat(0);
@@ -150,9 +176,6 @@ pub fn Wide(comptime Limb: type) type {
             const v_next = vn[n - 2];
             var j: usize = m - n;
             while (true) {
-                // D3: estimate the quotient limb from the top two limbs of the running
-                // remainder. The invariant `un[j + n] <= v_top` holds, and equality means
-                // the estimate saturates at the largest limb.
                 var qhat: Limb = undefined;
                 var rhat: Limb = undefined;
                 var rhat_fits = true;
@@ -164,9 +187,6 @@ pub fn Wide(comptime Limb: type) type {
                 } else {
                     qhat = divWide(Limb, un[j + n], un[j + n - 1], v_top, &rhat);
                 }
-                // Lower the estimate while it is provably too large. Each step adds
-                // `v_top >= 2^(bits-1)` to `rhat`, so `rhat` overflows a limb and the loop
-                // stops after at most two steps.
                 while (rhat_fits) {
                     const lhs = @as(Double, qhat) * v_next;
                     const rhs = (@as(Double, rhat) << bits) | un[j + n - 2];
@@ -177,7 +197,6 @@ pub fn Wide(comptime Limb: type) type {
                     rhat_fits = sum[1] == 0;
                 }
 
-                // D4: subtract `qhat * vn` from the running remainder.
                 var carry: Limb = 0;
                 var borrow: u1 = 0;
                 for (0..n) |i| {
@@ -192,7 +211,6 @@ pub fn Wide(comptime Limb: type) type {
                 const t2 = @subWithOverflow(t1[0], @as(Limb, borrow));
                 un[j + n] = t2[0];
 
-                // D5/D6: the estimate was one too large; add the divisor back once.
                 if ((t1[1] | t2[1]) != 0) {
                     qhat -= 1;
                     var c: u1 = 0;
@@ -205,21 +223,27 @@ pub fn Wide(comptime Limb: type) type {
                     un[j + n] +%= c;
                 }
 
-                q[j] = qhat;
+                if (comptime need_q) q[j] = qhat;
                 if (j == 0) break;
                 j -= 1;
             }
 
-            // D8: undo the normalization shift. The remainder is in `un[0..n]`, and every
-            // limb of `un` above it is zero.
-            if (s == 0) {
-                for (0..M) |i| r[i] = un[i];
-            } else {
-                const right: Shift = @intCast(s);
-                const left: Shift = @intCast(bits - @as(usize, s));
-                for (0..M) |i| r[i] = (un[i] >> right) | (un[i + 1] << left);
+            if (comptime need_r) {
+                if (s == 0) {
+                    for (0..M) |i| r[i] = un[i];
+                } else {
+                    const right: Shift = @intCast(s);
+                    const left: Shift = @intCast(bits - @as(usize, s));
+                    for (0..M) |i| r[i] = (un[i] >> right) | (un[i + 1] << left);
+                }
             }
             return r;
+        }
+
+        /// Divide `u` by `v`. Stores the quotient in `q` and returns the remainder.
+        /// A zero `v` gives a zero quotient and a zero remainder.
+        pub inline fn divRem(comptime N: usize, comptime M: usize, u: [N]Limb, v: [M]Limb, q: *[N]Limb) [M]Limb {
+            return divRemOpts(N, M, true, true, u, v, q);
         }
     };
 }
@@ -246,15 +270,18 @@ pub inline fn fitsU64(x: u256) bool {
 
 /// `numerator / divisor`, or 0 when `divisor` is 0.
 pub inline fn div(numerator: u256, divisor: u256) u256 {
+    if (divisor == 0 or numerator < divisor) return 0;
     var q: [4]u64 = undefined;
-    _ = W.divRem(4, 4, toLimbs(numerator), toLimbs(divisor), &q);
+    _ = W.divRemOpts(4, 4, true, false, toLimbs(numerator), toLimbs(divisor), &q);
     return fromLimbs(q);
 }
 
 /// `numerator % divisor`, or 0 when `divisor` is 0.
 pub inline fn rem(numerator: u256, divisor: u256) u256 {
+    if (divisor == 0) return 0;
+    if (numerator < divisor) return numerator;
     var q: [4]u64 = undefined;
-    return fromLimbs(W.divRem(4, 4, toLimbs(numerator), toLimbs(divisor), &q));
+    return fromLimbs(W.divRemOpts(4, 4, false, true, toLimbs(numerator), toLimbs(divisor), &q));
 }
 
 /// `(a + b) % modulus` over the 257-bit sum, or 0 when `modulus` is 0.
@@ -266,27 +293,152 @@ pub inline fn addmod(a: u256, b: u256, modulus: u256) u256 {
     const low = toLimbs(sum[0]);
     const numerator = [5]u64{ low[0], low[1], low[2], low[3], sum[1] };
     var q: [5]u64 = undefined;
-    return fromLimbs(W.divRem(5, 4, numerator, toLimbs(modulus), &q));
+    return fromLimbs(W.divRemOpts(5, 4, false, true, numerator, toLimbs(modulus), &q));
+}
+
+/// Möller-Granlund (2010) `recip_2by1`: `floor((2^128 - 1) / d) - 2^64` for
+/// normalized `d >= 2^63`, computed with one hardware wide division.
+pub inline fn recip2by1(d: u64) u64 {
+    var rem_unused: u64 = undefined;
+    return divWide(u64, ~d, std.math.maxInt(u64), d, &rem_unused);
+}
+
+/// Exact `(hi * 2^64 + lo) / d` with `hi < d` and normalized `d >= 2^63`,
+/// using `d_inv = recip2by1(d)` (zero hardware divisions; Möller-Granlund Algorithm 4).
+inline fn divWidePreinv(hi: u64, lo: u64, d: u64, d_inv: u64, rem_out: *u64) u64 {
+    const prod: u128 = @as(u128, hi) * d_inv + ((@as(u128, hi) << 64) | lo);
+    var q1: u64 = @truncate(prod >> 64);
+    const q0: u64 = @truncate(prod);
+    q1 +%= 1;
+    var r: u64 = lo -% q1 *% d;
+    if (r > q0) {
+        q1 -%= 1;
+        r +%= d;
+    }
+    if (r >= d) {
+        q1 +%= 1;
+        r -%= d;
+    }
+    rem_out.* = r;
+    return q1;
+}
+
+/// One quotient-step of Knuth Algorithm D for a 4-limb normalized divisor `vn`.
+inline fn rem512Step4(un: *[9]u64, vn: [4]u64, d_inv: u64, j: usize) void {
+    const v_top = vn[3];
+    const v_next = vn[2];
+    var qhat: u64 = undefined;
+    var rhat: u64 = undefined;
+    var rhat_fits = true;
+    if (un[j + 4] >= v_top) {
+        qhat = std.math.maxInt(u64);
+        const sum = @addWithOverflow(un[j + 3], v_top);
+        rhat = sum[0];
+        rhat_fits = sum[1] == 0;
+    } else {
+        qhat = divWidePreinv(un[j + 4], un[j + 3], v_top, d_inv, &rhat);
+    }
+    while (rhat_fits) {
+        const lhs = @as(u128, qhat) * v_next;
+        const rhs = (@as(u128, rhat) << 64) | un[j + 2];
+        if (lhs <= rhs) break;
+        qhat -= 1;
+        const sum = @addWithOverflow(rhat, v_top);
+        rhat = sum[0];
+        rhat_fits = sum[1] == 0;
+    }
+
+    var carry: u64 = 0;
+    var borrow: u1 = 0;
+    inline for (0..4) |i| {
+        const prod = @as(u128, qhat) * vn[i] + carry;
+        carry = @intCast(prod >> 64);
+        const d1 = @subWithOverflow(un[j + i], @as(u64, @truncate(prod)));
+        const d2 = @subWithOverflow(d1[0], @as(u64, borrow));
+        un[j + i] = d2[0];
+        borrow = d1[1] | d2[1];
+    }
+    const t1 = @subWithOverflow(un[j + 4], carry);
+    const t2 = @subWithOverflow(t1[0], @as(u64, borrow));
+    un[j + 4] = t2[0];
+
+    if ((t1[1] | t2[1]) != 0) {
+        var c: u1 = 0;
+        inline for (0..4) |i| {
+            const a1 = @addWithOverflow(un[j + i], vn[i]);
+            const a2 = @addWithOverflow(a1[0], @as(u64, c));
+            un[j + i] = a2[0];
+            c = a1[1] | a2[1];
+        }
+        un[j + 4] +%= c;
+    }
+}
+
+/// Unrolled remainder of a 512-bit value modulo a 4-limb (193..256-bit) divisor.
+fn rem512By4Limbs(u: [8]u64, v: [4]u64) u256 {
+    var m: usize = 8;
+    while (m > 4 and u[m - 1] == 0) m -= 1;
+    const s = @clz(v[3]);
+    var vn: [4]u64 = v;
+    var un: [9]u64 = @splat(0);
+    if (s == 0) {
+        inline for (0..8) |i| un[i] = u[i];
+    } else {
+        const left: u6 = @intCast(s);
+        const right: u6 = @intCast(64 - @as(usize, s));
+        vn[0] = v[0] << left;
+        inline for (1..4) |i| vn[i] = (v[i] << left) | (v[i - 1] >> right);
+        un[0] = u[0] << left;
+        inline for (1..8) |i| un[i] = (u[i] << left) | (u[i - 1] >> right);
+        un[8] = u[7] >> right;
+    }
+
+    const d_inv = recip2by1(vn[3]);
+    var j: usize = m - 4;
+    while (true) {
+        rem512Step4(&un, vn, d_inv, j);
+        if (j == 0) break;
+        j -= 1;
+    }
+
+    var r: [4]u64 = undefined;
+    if (s == 0) {
+        inline for (0..4) |i| r[i] = un[i];
+    } else {
+        const right: u6 = @intCast(s);
+        const left: u6 = @intCast(64 - @as(usize, s));
+        inline for (0..4) |i| r[i] = (un[i] >> right) | (un[i + 1] << left);
+    }
+    return fromLimbs(r);
 }
 
 /// `(a * b) % modulus` over the 512-bit product, or 0 when `modulus` is 0.
 pub inline fn mulmod(a: u256, b: u256, modulus: u256) u256 {
     if (modulus <= 1 or a == 0 or b == 0) return 0;
-    const x = toLimbs(a);
-    const y = toLimbs(b);
-    var product: [8]u64 = @splat(0);
-    for (0..4) |i| {
-        var carry: u64 = 0;
-        for (0..4) |j| {
-            // At most (2^64-1)^2 + 2*(2^64-1) = 2^128 - 1: no overflow.
-            const t = @as(u128, x[i]) * y[j] + product[i + j] + carry;
-            product[i + j] = @truncate(t);
-            carry = @intCast(t >> 64);
-        }
-        product[i + 4] = carry;
+    // Fast path for `modulus == 2^256 - 1` (Uniswap V3 FullMath.mulDiv):
+    // 2^256 ≡ 1 (mod 2^256 - 1), so folding hi + lo + carry needs zero divisions.
+    if (modulus == std.math.maxInt(u256)) {
+        const wide = @as(u512, a) * b;
+        const lo: u256 = @truncate(wide);
+        const hi: u256 = @truncate(wide >> 256);
+        const s1 = @addWithOverflow(lo, hi);
+        const s2 = @addWithOverflow(s1[0], @as(u256, s1[1]));
+        const folded = s2[0] +% @as(u256, s2[1]);
+        return if (folded == std.math.maxInt(u256)) 0 else folded;
     }
+    // Power-of-two modulus: bitmask with zero divisions.
+    if ((modulus & (modulus - 1)) == 0) {
+        return (a *% b) & (modulus - 1);
+    }
+    const wide = @as(u512, a) * b;
+    if (wide < modulus) return @truncate(wide);
+    if ((wide >> 256) == 0) return rem(@truncate(wide), modulus);
+    var product: [8]u64 = undefined;
+    inline for (0..8) |i| product[i] = @truncate(wide >> (64 * i));
+    const mod_limbs = toLimbs(modulus);
+    if (mod_limbs[3] != 0) return rem512By4Limbs(product, mod_limbs);
     var q: [8]u64 = undefined;
-    return fromLimbs(W.divRem(8, 4, product, toLimbs(modulus), &q));
+    return fromLimbs(W.divRemOpts(8, 4, false, true, product, mod_limbs, &q));
 }
 
 /// `a / b` for one-limb operands, or 0 when `b` is 0.
@@ -554,5 +706,65 @@ test "one-limb fast paths match the wide routines" {
         try testing.expectEqual(want, mulmod64(a, b, m));
         try testing.expect(fitsU64(a));
         try testing.expect(!fitsU64((@as(u256, 1) << 64) | a));
+    }
+}
+
+test "divWidePreinv matches divWide across exhaustive 8-bit and 200k 64-bit cases" {
+    // Exhaustively verify Möller-Granlund Algorithm 4 over all normalized u8 triples.
+    var d8: usize = 128;
+    while (d8 < 256) : (d8 += 1) {
+        const d: u8 = @intCast(d8);
+        const inv: u8 = @intCast((@as(u32, 0xFFFF) / d) - 256);
+        var hi_i: usize = 0;
+        while (hi_i < d8) : (hi_i += 1) {
+            const hi: u8 = @intCast(hi_i);
+            var lo_i: usize = 0;
+            while (lo_i < 256) : (lo_i += 1) {
+                const lo: u8 = @intCast(lo_i);
+                const prod: u16 = @as(u16, hi) * inv + ((@as(u16, hi) << 8) | lo);
+                var q1: u8 = @truncate(prod >> 8);
+                const q0: u8 = @truncate(prod);
+                q1 +%= 1;
+                var r: u8 = lo -% q1 *% d;
+                if (r > q0) {
+                    q1 -%= 1;
+                    r +%= d;
+                }
+                if (r >= d) {
+                    q1 +%= 1;
+                    r -%= d;
+                }
+                const num: u16 = (@as(u16, hi) << 8) | lo;
+                try testing.expectEqual(@as(u8, @intCast(num / d)), q1);
+                try testing.expectEqual(@as(u8, @intCast(num % d)), r);
+            }
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed_d1f1_de00_0008);
+    const random = prng.random();
+    const edge_ds = [_]u64{ 1 << 63, (1 << 63) + 1, std.math.maxInt(u64), std.math.maxInt(u64) - 1, 0xC19139CB84C680A6 };
+    for (edge_ds) |d| {
+        const d_inv = recip2by1(d);
+        for ([_]u64{ 0, 1, d - 1, d >> 1 }) |hi| {
+            for ([_]u64{ 0, 1, d - 1, d, std.math.maxInt(u64) }) |lo| {
+                var r_ref: u64 = undefined;
+                const q_ref = divWide(u64, hi, lo, d, &r_ref);
+                var r_got: u64 = undefined;
+                const q_got = divWidePreinv(hi, lo, d, d_inv, &r_got);
+                try testing.expectEqual(q_ref, q_got);
+                try testing.expectEqual(r_ref, r_got);
+            }
+        }
+    }
+    for (0..200_000) |_| {
+        const d = edgeLimb(random) | (@as(u64, 1) << 63);
+        const hi = edgeLimb(random) % d;
+        const lo = edgeLimb(random);
+        var r_ref: u64 = undefined;
+        const q_ref = divWide(u64, hi, lo, d, &r_ref);
+        var r_got: u64 = undefined;
+        const q_got = divWidePreinv(hi, lo, d, recip2by1(d), &r_got);
+        try testing.expectEqual(q_ref, q_got);
+        try testing.expectEqual(r_ref, r_got);
     }
 }

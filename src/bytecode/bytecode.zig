@@ -597,13 +597,42 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         }
 
         /// The fused instruction that starts at `pc` of raw `code`, or null when the
-        /// instruction there runs unfused. Decides exactly what the validation
-        /// pass's candidate bit followed by `getFusionData` decides, without a
-        /// bitmap: the single-pass schedule builder calls it once per instruction.
-        pub fn fusionAt(code: []const u8, pc: usize) ?OpcodeData {
+        /// instruction there runs unfused. Decides in a single pass exactly what the
+        /// validation pass's candidate bit followed by `getFusionData` decides.
+        pub inline fn fusionAt(code: []const u8, pc: usize) ?OpcodeData {
             if (comptime !fusions_enabled) return null;
-            if (!startsFusionIn(code, pc, code.len)) return null;
-            return fusionDataIn(code, pc);
+            const first_op = code[pc];
+            if (first_op == 0x15) return checkIszeroJumpiPattern(code, pc);
+            if (isBranchCompare(first_op)) return checkCompareJumpiPattern(code, pc);
+            const push_size = fusablePushSize(first_op) orelse return null;
+            const second_op_pc = pc + 1 + @as(usize, push_size);
+            if (second_op_pc >= code.len) return null;
+            const second_op = code[second_op_pc];
+            if (!fusesAfterPush(push_size, second_op)) return null;
+            const value = pushValueIn(code, pc, push_size);
+            if (second_op == 0x01 and second_op_pc + 1 < code.len and code[second_op_pc + 1] == 0x80) {
+                return .{ .push_add_dup1 = .{
+                    .value = value,
+                    .original_length = @intCast(1 + @as(usize, push_size) + 2),
+                } };
+            }
+            return switch (second_op) {
+                0x01 => .{ .push_add_fusion = .{ .value = value } },
+                0x02 => .{ .push_mul_fusion = .{ .value = value } },
+                0x03 => .{ .push_sub_fusion = .{ .value = value } },
+                0x04 => .{ .push_div_fusion = .{ .value = value } },
+                0x16 => .{ .push_and_fusion = .{ .value = value } },
+                0x17 => .{ .push_or_fusion = .{ .value = value } },
+                0x18 => .{ .push_xor_fusion = .{ .value = value } },
+                0x1B => .{ .push_shl_fusion = .{ .value = value } },
+                0x1C => .{ .push_shr_fusion = .{ .value = value } },
+                0x51 => .{ .push_mload_fusion = .{ .value = value } },
+                0x52 => .{ .push_mstore_fusion = .{ .value = value } },
+                0x53 => .{ .push_mstore8_fusion = .{ .value = value } },
+                0x56 => .{ .push_jump_fusion = .{ .value = value } },
+                0x57 => .{ .push_jumpi_fusion = .{ .value = value } },
+                else => null,
+            };
         }
 
         /// `getFusionData` on raw code. `pc` is inside `code`.
@@ -685,27 +714,36 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             return pushValueIn(self.runtime_code, push_pc, size);
         }
 
-        /// `pushValuePadded` on raw code. A PUSH carries at most 32 immediate
-        /// bytes; they are copied into a zeroed word and read at once.
-        pub fn pushValueIn(code: []const u8, push_pc: usize, size: usize) u256 {
+        /// `pushValuePadded` on raw code. Fast-paths PUSH1, PUSH2, and PUSH3..PUSH8
+        /// with native loads instead of a 256-bit variable shift.
+        pub inline fn pushValueIn(code: []const u8, push_pc: usize, size: usize) u256 {
+            const first = push_pc + 1;
+            if (size == 1) {
+                return if (first < code.len) code[first] else 0;
+            }
+            if (size == 2 and first + 2 <= code.len) {
+                return std.mem.readInt(u16, code[first..][0..2], .big);
+            }
+            if (size <= 8 and size != 0 and code.len >= 8 and first <= code.len - 8) {
+                return std.mem.readInt(u64, code[first..][0..8], .big) >> @intCast((8 - size) * 8);
+            }
+            if (size <= 32 and size != 0 and code.len >= 32 and first <= code.len - 32) {
+                const word = std.mem.readInt(u256, code[first..][0..32], .big);
+                return word >> @intCast((32 - size) * 8);
+            }
+            return pushValueSlow(code, first, size);
+        }
+
+        noinline fn pushValueSlow(code: []const u8, first: usize, size: usize) u256 {
             if (size > 32) {
-                // Not a PUSH width. Kept exact for any caller that asks anyway.
                 var value: u256 = 0;
                 var i: usize = 0;
                 while (i < size) : (i += 1) {
-                    const index = push_pc + 1 + i;
+                    const index = first + i;
                     const byte: u8 = if (index < code.len) code[index] else 0;
                     value = (value << 8) | byte;
                 }
                 return value;
-            }
-            const first = push_pc + 1;
-            // A whole word of code follows the opcode (every PUSH but the ones in
-            // the last 32 bytes): read it at once and drop the bytes past the
-            // immediate. A fixed-size read needs no call to memcpy.
-            if (size != 0 and code.len >= 32 and first <= code.len - 32) {
-                const word = std.mem.readInt(u256, code[first..][0..32], .big);
-                return word >> @intCast((32 - size) * 8);
             }
             var bytes: [32]u8 = @splat(0);
             const available = if (first >= code.len) 0 else @min(size, code.len - first);

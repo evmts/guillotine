@@ -277,6 +277,11 @@ pub const Emitter = struct {
     pub fn lsrImm(self: *Emitter, rd: Reg, rn: Reg, shift: u6) Error!void {
         try self.emit(0xD3400000 | @as(u32, shift) << 16 | 63 << 10 | @as(u32, rn) << 5 | rd);
     }
+    /// UBFX Xd, Xn, #lsb, #width (UBFM alias; requires `lsb + width <= 64`, `width >= 1`).
+    pub fn ubfx(self: *Emitter, rd: Reg, rn: Reg, lsb: u6, width: u6) Error!void {
+        const imms: u32 = @as(u32, lsb) + @as(u32, width) - 1;
+        try self.emit(0xD3400000 | @as(u32, lsb) << 16 | imms << 10 | @as(u32, rn) << 5 | rd);
+    }
     /// ASR Xd, Xn, #shift (SBFM alias).
     pub fn asrImm(self: *Emitter, rd: Reg, rn: Reg, shift: u6) Error!void {
         try self.emit(0x93400000 | @as(u32, shift) << 16 | 63 << 10 | @as(u32, rn) << 5 | rd);

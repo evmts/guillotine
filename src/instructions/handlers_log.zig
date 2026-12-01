@@ -25,22 +25,21 @@ pub fn Handlers(FrameType: type) type {
         /// Generate a log handler for LOG0-LOG4
         pub fn generateLogHandler(comptime topic_count: u8) FrameType.OpcodeHandler {
             if (topic_count > 4) @compileError("Only LOG0 to LOG4 is supported");
-            return handler_abi.wrap(FrameType, struct {
+            const N = handler_abi.Native(FrameType);
+            const unified_opcode: FrameType.Dispatch.UnifiedOpcode = comptime switch (topic_count) {
+                0 => .LOG0,
+                1 => .LOG1,
+                2 => .LOG2,
+                3 => .LOG3,
+                4 => .LOG4,
+                else => @compileError("Only LOG0 to LOG4 is supported"),
+            };
+            const general_handler = handler_abi.wrap(FrameType, struct {
                 pub fn logHandler(
                     self: *FrameType,
                     cursor: [*]const Dispatch.Item,
                 ) Error![*]const FrameType.Dispatch.Item {
                     const dispatch = Dispatch{ .cursor = cursor };
-
-                    // Add debug logging for the specific LOG opcode
-                    const unified_opcode = comptime switch (topic_count) {
-                        0 => .LOG0,
-                        1 => .LOG1,
-                        2 => .LOG2,
-                        3 => .LOG3,
-                        4 => .LOG4,
-                        else => @compileError("Only LOG0 to LOG4 is supported"),
-                    };
                     self.beforeInstruction(unified_opcode, cursor);
 
                     // EIP-214: WriteProtection is handled by host interface for static calls
@@ -138,37 +137,62 @@ pub fn Handlers(FrameType: type) type {
                         return Error.AllocationError;
                     };
 
-                    // Map topic_count to the appropriate LOG opcode
-                    switch (topic_count) {
-                        0 => {
-                            const op = dispatch.getOpData(.LOG0);
-                            self.afterInstruction(.LOG0, op.next_handler, op.next_cursor.cursor);
-                            return op.next_cursor.cursor;
-                        },
-                        1 => {
-                            const op = dispatch.getOpData(.LOG1);
-                            self.afterInstruction(.LOG1, op.next_handler, op.next_cursor.cursor);
-                            return op.next_cursor.cursor;
-                        },
-                        2 => {
-                            const op = dispatch.getOpData(.LOG2);
-                            self.afterInstruction(.LOG2, op.next_handler, op.next_cursor.cursor);
-                            return op.next_cursor.cursor;
-                        },
-                        3 => {
-                            const op = dispatch.getOpData(.LOG3);
-                            self.afterInstruction(.LOG3, op.next_handler, op.next_cursor.cursor);
-                            return op.next_cursor.cursor;
-                        },
-                        4 => {
-                            const op = dispatch.getOpData(.LOG4);
-                            self.afterInstruction(.LOG4, op.next_handler, op.next_cursor.cursor);
-                            return op.next_cursor.cursor;
-                        },
-                        else => @compileError("Only LOG0 to LOG4 is supported"),
-                    }
+                    const op = dispatch.getOpData(unified_opcode);
+                    self.afterInstruction(unified_opcode, op.next_handler, op.next_cursor.cursor);
+                    return op.next_cursor.cursor;
                 }
             }.logHandler);
+
+            return &struct {
+                fn nativeLog(
+                    self: *FrameType,
+                    cursor: [*]const Dispatch.Item,
+                    sp: [*]WordType,
+                    gas: FrameType.GasType,
+                    t0: u64,
+                    t1: u64,
+                    t2: u64,
+                    t3: u64,
+                ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+                    if (comptime @bitSizeOf(WordType) == 256 and FrameType.Memory.is_flat) {
+                        const evm = self.getEvm();
+                        if (!evm.is_static_context()) {
+                            const length = sp[1];
+                            const len_limbs = handler_abi.toLimbs(WordType, length);
+                            const empty = length == 0;
+                            const in_bounds = empty or
+                                ((t1 | t2 | t3 | (t0 >> 32) | len_limbs[1] | len_limbs[2] | len_limbs[3] | (len_limbs[0] >> 32)) == 0 and
+                                    @as(usize, @intCast(t0)) + @as(usize, @intCast(len_limbs[0])) <= self.memory.flat.len);
+                            if (in_bounds) {
+                                @branchHint(.likely);
+                                const len_usize: usize = if (empty) 0 else @intCast(len_limbs[0]);
+                                const data_gas: u64 = @as(u64, len_usize) * GasConstants.LogDataGas;
+                                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                                    gas
+                                else
+                                    verified_ops.chargeGasChecked(FrameType.GasType, gas, data_gas) orelse {
+                                        @branchHint(.cold);
+                                        return @call(handler_abi.tail_mod, N.outlined(general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+                                    };
+                                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                                N.before(self, unified_opcode, cursor, s, gas);
+                                const off_usize: usize = if (empty) 0 else @intCast(t0);
+                                var topic_words: [4]u256 = undefined;
+                                inline for (0..topic_count) |j| topic_words[j] = sp[2 + j];
+                                s.sp = sp + (2 + topic_count);
+                                s.tos = s.sp[0];
+                                const data: []const u8 = if (empty) &.{} else self.memory.flat.data[off_usize .. off_usize + len_usize];
+                                evm.emit_log(self.contract_address, topic_words[0..topic_count], data) catch {
+                                    @branchHint(.cold);
+                                    return N.exit(self, unified_opcode, s, gas_after, .allocation_error);
+                                };
+                                return N.next(self, unified_opcode, cursor, s, gas_after);
+                            }
+                        }
+                    }
+                    return @call(handler_abi.tail_mod, N.outlined(general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+                }
+            }.nativeLog;
         }
 
         /// LOG0 opcode (0xA0) - Emit log with no topics

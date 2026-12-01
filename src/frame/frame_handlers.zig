@@ -111,7 +111,7 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.SHR)] = &BitwiseHandlers.shr;
     h[@backingInt(Opcode.SAR)] = &BitwiseHandlers.sar;
     h[@backingInt(Opcode.CLZ)] = &BitwiseHandlers.clz;
-    h[@backingInt(Opcode.KECCAK256)] = handler_abi.wrap(FrameType, KeccakHandlers.keccak);
+    h[@backingInt(Opcode.KECCAK256)] = &KeccakHandlers.keccak;
     h[@backingInt(Opcode.ADDRESS)] = &ContextHandlers.address;
     h[@backingInt(Opcode.BALANCE)] = handler_abi.wrap(FrameType, ContextHandlers.balance);
     h[@backingInt(Opcode.ORIGIN)] = &ContextHandlers.origin;
@@ -143,8 +143,8 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.MLOAD)] = &MemoryHandlers.mload;
     h[@backingInt(Opcode.MSTORE)] = &MemoryHandlers.mstore;
     h[@backingInt(Opcode.MSTORE8)] = &MemoryHandlers.mstore8;
-    h[@backingInt(Opcode.SLOAD)] = handler_abi.wrap(FrameType, StorageHandlers.sload);
-    h[@backingInt(Opcode.SSTORE)] = handler_abi.wrap(FrameType, StorageHandlers.sstore);
+    h[@backingInt(Opcode.SLOAD)] = &StorageHandlers.sload;
+    h[@backingInt(Opcode.SSTORE)] = &StorageHandlers.sstore;
     h[@backingInt(Opcode.JUMP)] = &JumpHandlers.jump;
     h[@backingInt(Opcode.JUMPI)] = &JumpHandlers.jumpi;
     h[@backingInt(Opcode.PC)] = &ContextHandlers.pc;

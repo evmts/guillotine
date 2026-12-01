@@ -7,6 +7,8 @@ const Opcode = @import("../opcodes/opcode_data.zig").Opcode;
 const OPCODE_INFO = @import("../opcodes/opcode_data.zig").OPCODE_INFO;
 const fork_gas = @import("../frame/fork_gas.zig");
 const slot_hash = @import("../storage/slot_hash.zig");
+const verified_ops = @import("../core/verified_ops.zig");
+const handler_abi = @import("../preprocessor/handler_abi.zig");
 
 /// Storage operation handlers for the EVM stack frame.
 /// These are generic structs that return static handlers for a given FrameType.
@@ -16,6 +18,9 @@ pub fn Handlers(FrameType: type) type {
         pub const Dispatch = FrameType.Dispatch;
         pub const WordType = FrameType.WordType;
         const dispatch_next = @import("dispatch_next.zig");
+        const N = handler_abi.Native(FrameType);
+        const sload_general_handler = handler_abi.wrap(FrameType, sload_general);
+        const sstore_general_handler = handler_abi.wrap(FrameType, sstore_general);
 
         /// True when the frame's EVM and database take a precomputed slot hash, so
         /// one opcode hashes `(address, slot)` once for the access list, the
@@ -27,9 +32,142 @@ pub fn Handlers(FrameType: type) type {
             @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed") and
             @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed");
 
+        /// Native `preserve_none` SLOAD (0x54) for hashed storage databases.
+        pub fn sload(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime hashed) {
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                N.before(self, .SLOAD, cursor, s, gas);
+                const slot = s.peek_unsafe();
+                const contract_addr = self.contract_address;
+                const evm = self.getEvm();
+                const hash = slot_hash.hash(contract_addr.bytes, slot);
+                const access_cost = evm.access_storage_slot_hashed(contract_addr, slot, hash) catch {
+                    @branchHint(.cold);
+                    return N.exit(self, .SLOAD, s, gas, .allocation_error);
+                };
+                const surcharge: u64 = if (comptime fork_gas.hasAccessLists(FrameType.config.hardfork))
+                    access_cost -| OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost
+                else
+                    0;
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else if (surcharge == 0)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, surcharge) orelse {
+                        @branchHint(.cold);
+                        return N.exit(self, .SLOAD, s, gas, .out_of_gas);
+                    };
+                s.set_top_unsafe(self.getDatabase().read_storage_hashed(contract_addr.bytes, slot, hash));
+                return N.next(self, .SLOAD, cursor, s, gas_after);
+            }
+            return @call(handler_abi.tail_mod, N.outlined(sload_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        const has_fast_slot_update = @hasDecl(FrameType.config.DatabaseType, "read_storage_entry_hashed") and
+            @hasDecl(FrameType.config.DatabaseType, "try_update_slot_fast");
+
+        /// Native `preserve_none` SSTORE (0x55) for Istanbul+ hashed storage databases.
+        pub fn sstore(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            const hardfork = comptime FrameType.config.hardfork;
+            if (comptime hashed and fork_gas.sstoreHasSentry(hardfork)) {
+                if (comptime !FrameType.gas_checks_disabled) {
+                    if (gas <= @as(FrameType.GasType, @intCast(fork_gas.sstore_sentry_gas))) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, N.outlined(sstore_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+                    }
+                }
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                N.before(self, .SSTORE, cursor, s, gas);
+                const slot = s.pop_unsafe();
+                const value = s.pop_unsafe();
+                const contract_addr = self.contract_address;
+                const evm = self.getEvm();
+                const database = self.getDatabase();
+                const hash = slot_hash.hash(contract_addr.bytes, slot);
+                const read_entry = if (comptime has_fast_slot_update)
+                    database.read_storage_entry_hashed(contract_addr.bytes, slot, hash)
+                else
+                    .{ .value = database.read_storage_hashed(contract_addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
+                const current_value = read_entry.value;
+                const access_cost = evm.access_storage_slot_hashed(contract_addr, slot, hash) catch {
+                    @branchHint(.cold);
+                    return N.exit(self, .SSTORE, s, gas, .allocation_error);
+                };
+                const is_cold = access_cost == GasConstants.ColdSloadCost;
+                const original_opt = evm.get_original_storage_hashed(contract_addr, slot, hash);
+                const original_value: WordType = original_opt orelse current_value;
+                const cost = fork_gas.sstoreCostFor(hardfork, .{
+                    .original = original_value,
+                    .current = current_value,
+                    .new = value,
+                    .is_cold = is_cold,
+                });
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, cost.gas) orelse {
+                        @branchHint(.cold);
+                        return N.exit(self, .SSTORE, s, gas, .out_of_gas);
+                    };
+                if (evm.is_static_context()) {
+                    @branchHint(.cold);
+                    return N.exit(self, .SSTORE, s, gas_after, .write_protection);
+                }
+                if (original_opt == null) {
+                    evm.record_storage_change_hashed(contract_addr, slot, hash, original_value) catch {
+                        @branchHint(.cold);
+                        return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
+                    };
+                }
+                const updated_fast = if (comptime has_fast_slot_update) blk: {
+                    if (read_entry.slot_ptr) |slot_ptr| {
+                        break :blk database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
+                    }
+                    break :blk false;
+                } else false;
+                if (!updated_fast) {
+                    database.set_storage_hashed(contract_addr.bytes, slot, hash, value) catch |err| {
+                        @branchHint(.cold);
+                        return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
+                    };
+                }
+                if (cost.refund > 0) {
+                    evm.add_gas_refund(@intCast(cost.refund));
+                } else if (cost.refund < 0) {
+                    const taken_back: u64 = @intCast(-cost.refund);
+                    if (taken_back > evm.gas_refund_counter) {
+                        @branchHint(.cold);
+                        return N.exit(self, .SSTORE, s, gas_after, .gas_overflow);
+                    }
+                    evm.gas_refund_counter -= taken_back;
+                }
+                return N.next(self, .SSTORE, cursor, s, gas_after);
+            }
+            return @call(handler_abi.tail_mod, N.outlined(sstore_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
         /// SLOAD opcode (0x54) - Load from storage.
         /// Loads value from storage slot and pushes it onto the stack.
-        pub fn sload(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        pub fn sload_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.SLOAD, cursor);
             self.validateOpcodeHandler(.SLOAD, cursor);
             // SLOAD loads a value from storage
@@ -85,7 +223,7 @@ pub fn Handlers(FrameType: type) type {
         /// SSTORE opcode (0x55) - Store to storage.
         /// Stores value to storage slot. Subject to gas refunds and write protection checks.
         /// EIP-214: Static calls use database that throws WriteProtection errors
-        pub fn sstore(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        pub fn sstore_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.SSTORE, cursor);
             // SSTORE stores a value to storage
 

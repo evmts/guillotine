@@ -48,6 +48,11 @@
 //! - [EIP-198](https://eips.ethereum.org/EIPS/eip-198) - ModExp precompile
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+const has_x86_adx = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .adx) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .bmi2);
 
 /// Error set for modular exponentiation operations
 pub const ModExpError = error{
@@ -346,9 +351,43 @@ inline fn pack4(words: [4]u64) u256 {
 
 // acc += a * b + carry over four limbs; returns the carry limb.
 //
-// The four low and four high product halves form two 256-bit rows, so the
-// additions are two carry chains instead of one carry per limb product.
+// Uses ADX+BMI2 dual carry chains on x86_64 and two 256-bit carry chains elsewhere.
 inline fn mulAddChunk(acc: *[4]u64, a: *const [4]u64, b: u64, carry: u64) u64 {
+    if (comptime has_x86_adx) {
+        var out_carry: u64 = undefined;
+        asm volatile (
+            \\xor %eax, %eax
+            \\mov 0(%[acc]), %r8
+            \\mov 8(%[acc]), %r9
+            \\mov 16(%[acc]), %r10
+            \\mov 24(%[acc]), %r11
+            \\mulx 0(%[a]), %rcx, %rax
+            \\adcx %[cin], %r8
+            \\adox %rcx, %r8
+            \\mov %r8, 0(%[acc])
+            \\mulx 8(%[a]), %rcx, %r8
+            \\adcx %rax, %r9
+            \\adox %rcx, %r9
+            \\mov %r9, 8(%[acc])
+            \\mulx 16(%[a]), %rcx, %r9
+            \\adcx %r8, %r10
+            \\adox %rcx, %r10
+            \\mov %r10, 16(%[acc])
+            \\mulx 24(%[a]), %rcx, %[cout]
+            \\adcx %r9, %r11
+            \\adox %rcx, %r11
+            \\mov %r11, 24(%[acc])
+            \\mov $0, %eax
+            \\adcx %rax, %[cout]
+            \\adox %rax, %[cout]
+            : [cout] "=&r" (out_carry),
+            : [acc] "r" (acc),
+              [a] "r" (a),
+              [b] "{rdx}" (b),
+              [cin] "r" (carry),
+            : .{ .rax = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true });
+        return out_carry;
+    }
     var low: [4]u64 = undefined;
     var high: [4]u64 = undefined;
     inline for (0..4) |k| {
@@ -406,23 +445,35 @@ fn mulWide(comptime fixed: usize, wide: []u64, lhs: []const u64, rhs: []const u6
     for (rhs, 0..) |digit, i| wide[i + n] = mulAddWidth(fixed, wide[i..][0..n], lhs, digit);
 }
 
+fn sqrWide(wide: []u64, value: []const u64) void {
+    sqrWideFixed(0, wide, value);
+}
+
 // wide (2n limbs) = value^2. Each cross product value[i] * value[j], i < j,
 // is computed once and doubled, about half the limb products of mulWide.
-fn sqrWide(wide: []u64, value: []const u64) void {
-    const n = value.len;
-    @memset(wide, 0);
+fn sqrWideFixed(comptime fixed: usize, wide: []u64, value: []const u64) void {
+    const n = if (comptime fixed == 0) value.len else fixed;
+    @memset(wide[0 .. 2 * n], 0);
     // Row i adds value[i] * value[i+1..] at limb 2i+1 and carries into
     // limb i+n, which no earlier row has written.
-    for (value[0 .. n - 1], 0..) |digit, i| {
-        const row = value[i + 1 ..];
-        wide[i + n] = mulAddRow(wide[2 * i + 1 ..][0..row.len], row, digit);
+    if (comptime fixed == 0) {
+        for (value[0 .. n - 1], 0..) |digit, i| {
+            const row = value[i + 1 ..];
+            wide[i + n] = mulAddRow(wide[2 * i + 1 ..][0..row.len], row, digit);
+        }
+    } else {
+        for (0..n - 1) |i| {
+            const row = value[i + 1 .. n];
+            wide[i + n] = mulAddRow(wide[2 * i + 1 ..][0..row.len], row, value[i]);
+        }
     }
 
     // Double the cross products and add the squares value[i]^2 at limb 2i.
     // The total is value^2, below 2^(128n), so the final carry is zero.
     var shifted: u64 = 0;
     var carry: u64 = 0;
-    for (value, 0..) |digit, i| {
+    for (0..n) |i| {
+        const digit = value[i];
         const square = @as(u128, digit) * digit;
         const low_word = wide[2 * i];
         const high_word = wide[2 * i + 1];
@@ -493,13 +544,14 @@ const Montgomery = struct {
     fn sqr(self: Montgomery, out: []u64, value: []const u64) void {
         const n = self.modulus.len;
         if (n == 1 or n == 4) return self.mul(out, value, value);
-        sqrWide(self.wide, value);
         inline for (fixed_widths) |width| {
             if (n == width) {
+                sqrWideFixed(width, self.wide, value);
                 montReduce(width, out, self.wide, self.modulus, self.inv);
                 return;
             }
         }
+        sqrWideFixed(0, self.wide, value);
         montReduce(0, out, self.wide, self.modulus, self.inv);
     }
 };

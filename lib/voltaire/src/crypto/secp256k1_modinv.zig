@@ -69,58 +69,126 @@ fn negatedInverse62(comptime modulus: u256) u64 {
     return (0 -% inv) & ((1 << 62) - 1);
 }
 
-// (x*d + y*e) / 2^62 modulo `modulus`, for d and e in [0, modulus) and
-// |x| + |y| at most 2^62.
-inline fn combine(x: i64, y: i64, d: u256, e: u256, comptime modulus: u256) u256 {
-    const m: i320 = modulus;
-    // |sum| is at most 2^62 * modulus. Adding k * modulus with k below 2^62
-    // makes it a multiple of 2^62 and keeps it inside (-2^318, 2^319).
-    const sum = @as(i320, x) * @as(i320, d) + @as(i320, y) * @as(i320, e);
-    const low: u64 = @truncate(@as(u320, @bitCast(sum)));
-    const k: u64 = (low *% comptime negatedInverse62(modulus)) & ((1 << 62) - 1);
-    // The quotient lies in (-modulus, 2*modulus).
-    const quotient = (sum + @as(i320, k) * m) >> 62;
-    if (quotient < 0) return @intCast(quotient + m);
-    if (quotient >= m) return @intCast(quotient - m);
-    return @intCast(quotient);
+const Signed62 = [5]i64;
+const M62: u64 = (1 << 62) - 1;
+const M62_I64: i64 = @intCast(M62);
+
+inline fn fromU256(a: u256) Signed62 {
+    return .{
+        @intCast(@as(u64, @truncate(a)) & M62),
+        @intCast(@as(u64, @truncate(a >> 62)) & M62),
+        @intCast(@as(u64, @truncate(a >> 124)) & M62),
+        @intCast(@as(u64, @truncate(a >> 186)) & M62),
+        @intCast(@as(u64, @truncate(a >> 248))),
+    };
 }
 
-/// Inverts `a` modulo the odd prime `modulus` (above 2^255) with the
+inline fn toU256(v: Signed62) u256 {
+    return @as(u256, @as(u64, @intCast(v[0]))) |
+        (@as(u256, @as(u64, @intCast(v[1]))) << 62) |
+        (@as(u256, @as(u64, @intCast(v[2]))) << 124) |
+        (@as(u256, @as(u64, @intCast(v[3]))) << 186) |
+        (@as(u256, @as(u64, @intCast(v[4]))) << 248);
+}
+
+inline fn isZero62(v: Signed62) bool {
+    return (v[0] | v[1] | v[2] | v[3] | v[4]) == 0;
+}
+
+inline fn addMod62(v: Signed62, comptime m: Signed62) Signed62 {
+    var c: i64 = 0;
+    var out: Signed62 = undefined;
+    inline for (0..4) |i| {
+        c += v[i] + m[i];
+        out[i] = c & M62_I64;
+        c >>= 62;
+    }
+    out[4] = v[4] + m[4] + c;
+    return out;
+}
+
+inline fn subMod62(v: Signed62, comptime m: Signed62) Signed62 {
+    var c: i64 = 0;
+    var out: Signed62 = undefined;
+    inline for (0..4) |i| {
+        c += v[i] - m[i];
+        out[i] = c & M62_I64;
+        c >>= 62;
+    }
+    out[4] = v[4] - m[4] + c;
+    return out;
+}
+
+// Computes (u*f + v*g) >> 62 for exact multiples of 2^62.
+inline fn updateFG62(u: i64, v: i64, f: Signed62, g: Signed62) Signed62 {
+    var c: i128 = @as(i128, u) * f[0] + @as(i128, v) * g[0];
+    c >>= 62;
+    var out: Signed62 = undefined;
+    inline for (1..5) |i| {
+        c += @as(i128, u) * f[i] + @as(i128, v) * g[i];
+        out[i - 1] = @intCast(@as(u64, @truncate(@as(u128, @bitCast(c)))) & M62);
+        c >>= 62;
+    }
+    out[4] = @intCast(c);
+    return out;
+}
+
+// (x*d + y*e) / 2^62 modulo `modulus`, keeping inputs and output in [0, modulus).
+inline fn combine62(x: i64, y: i64, d: Signed62, e: Signed62, comptime modulus: u256) Signed62 {
+    const m = comptime fromU256(modulus);
+    const neg_inv = comptime negatedInverse62(modulus);
+    var c: i128 = @as(i128, x) * d[0] + @as(i128, y) * e[0];
+    const k: i64 = @intCast((@as(u64, @truncate(@as(u128, @bitCast(c)))) *% neg_inv) & M62);
+    c += @as(i128, k) * m[0];
+    c >>= 62;
+    var out: Signed62 = undefined;
+    inline for (1..5) |i| {
+        c += @as(i128, x) * d[i] + @as(i128, y) * e[i] + @as(i128, k) * m[i];
+        out[i - 1] = @intCast(@as(u64, @truncate(@as(u128, @bitCast(c)))) & M62);
+        c >>= 62;
+    }
+    out[4] = @intCast(c);
+    if (out[4] < 0) return addMod62(out, m);
+    const reduced = subMod62(out, m);
+    return if (reduced[4] >= 0) reduced else out;
+}
+
+/// Inverts `a` modulo the odd prime `modulus` (above 2^253) with the
 /// safegcd division-step algorithm of Bernstein and Yang, in batches of 62
 /// steps. Returns null unless `a` is in [1, modulus).
 pub fn inverse(a: u256, comptime modulus: u256) ?u256 {
     comptime {
-        if (modulus & 1 == 0 or modulus >> 255 == 0) @compileError("modulus must be odd and above 2^255");
+        if (modulus & 1 == 0 or modulus >> 253 == 0) @compileError("modulus must be odd and above 2^253");
     }
     if (a == 0 or a >= modulus) return null;
 
-    // Invariants: d*a ≡ f and e*a ≡ g (mod modulus), f is odd, and
-    // |f|, |g| <= modulus.
-    var f: i320 = modulus;
-    var g: i320 = a;
-    var d: u256 = 0;
-    var e: u256 = 1;
+    var f: Signed62 = comptime fromU256(modulus);
+    var g: Signed62 = fromU256(a);
+    var d: Signed62 = .{ 0, 0, 0, 0, 0 };
+    var e: Signed62 = .{ 1, 0, 0, 0, 0 };
     var eta: i64 = -1;
     // 256-bit inputs need at most 744 division steps, which is 12 batches.
     var budget: usize = 12;
-    while (g != 0) {
+    while (!isZero62(g)) {
         if (budget == 0) return null;
         budget -= 1;
 
-        const t = divsteps62(&eta, @truncate(@as(u320, @bitCast(f))), @truncate(@as(u320, @bitCast(g))));
-        // Both combinations are exact multiples of 2^62.
-        const next_f = (@as(i320, t.u) * f + @as(i320, t.v) * g) >> 62;
-        const next_g = (@as(i320, t.q) * f + @as(i320, t.r) * g) >> 62;
-        const next_d = combine(t.u, t.v, d, e, modulus);
-        e = combine(t.q, t.r, d, e, modulus);
+        const t = divsteps62(&eta, @bitCast(f[0]), @bitCast(g[0]));
+        const next_f = updateFG62(t.u, t.v, f, g);
+        const next_g = updateFG62(t.q, t.r, f, g);
+        const next_d = combine62(t.u, t.v, d, e, modulus);
+        e = combine62(t.q, t.r, d, e, modulus);
         d = next_d;
         f = next_f;
         g = next_g;
     }
 
     // g is 0 and f is ±gcd(a, modulus).
-    if (f == 1) return d;
-    if (f == -1) return if (d == 0) 0 else modulus - d;
+    if (f[0] == 1 and (f[1] | f[2] | f[3] | f[4]) == 0) return toU256(d);
+    if (f[0] == M62_I64 and f[1] == M62_I64 and f[2] == M62_I64 and f[3] == M62_I64 and f[4] == -1) {
+        const res = toU256(d);
+        return if (res == 0) 0 else modulus - res;
+    }
     return null;
 }
 

@@ -12,6 +12,7 @@ const analysis = @import("analysis.zig");
 const lower = @import("lower.zig");
 const vstack = @import("vstack.zig");
 const codegen = @import("codegen.zig");
+const fast_paths = @import("fast_paths.zig");
 
 const Codegen = codegen.Codegen;
 const Error = codegen.Error;
@@ -95,6 +96,24 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
     }
     const la = try vs.toRegs(a);
     const lb = try vs.toRegs(b_val);
+    if (instr.kind == .mul and la[1] != vstack.zr and la[2] != vstack.zr and la[3] != vstack.zr and
+        lb[1] != vstack.zr and lb[2] != vstack.zr and lb[3] != vstack.zr)
+    {
+        const out = try vs.alloc4();
+        const slow = try cg.newLabel();
+        const done = try cg.newLabel();
+        try cg.e.orr(vstack.T.a, la[1], la[2]);
+        try cg.e.orr(vstack.T.a, vstack.T.a, la[3]);
+        try cg.cbnz(vstack.T.a, slow);
+        try lower.mul1x4Into(vs, out, la[0], lb);
+        try cg.b(done);
+        cg.bind(slow);
+        try lower.mulInto(vs, out, la, lb);
+        cg.bind(done);
+        vs.release(la);
+        vs.release(lb);
+        return vs.pushLimbs(out);
+    }
     const out = switch (instr.kind) {
         .add => try lower.add(vs, la, lb),
         .sub => try lower.sub(vs, la, lb),
@@ -123,6 +142,33 @@ pub fn emitClz(cg: *Codegen) Error!void {
     const limbs = try vs.toRegs(a);
     const out = try lower.clz(vs, limbs);
     vs.release(limbs);
+    try vs.pushLimbs(out);
+}
+
+/// BYTE(index, value) inline: constant index is 1 `ubfx`, dynamic index is branchless.
+pub fn emitByte(cg: *Codegen) Error!void {
+    const vs = &cg.vs;
+    const index = try cg.popVal();
+    const value = try cg.popVal();
+    if (index == .const_u256 and value == .const_u256) {
+        const folded = lower.fold(0x1A, index.const_u256, value.const_u256) orelse return error.UnsupportedOpcode;
+        return vs.pushConst(folded);
+    }
+    if (index == .const_u256) {
+        if (index.const_u256 >= 32) {
+            vs.releaseVal(value);
+            return vs.pushConst(0);
+        }
+        const limbs = try vs.toRegs(value);
+        const out = try lower.byteConst(vs, limbs, @intCast(index.const_u256));
+        vs.release(limbs);
+        return vs.pushLimbs(out);
+    }
+    const li = try vs.toRegs(index);
+    const lv = try vs.toRegs(value);
+    const out = try lower.byte(vs, li, lv);
+    vs.release(li);
+    vs.release(lv);
     try vs.pushLimbs(out);
 }
 
@@ -182,6 +228,16 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
         return instr.next();
     }
     const la = try vs.toRegs(a);
+    if (unary) {
+        if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
+            if (vs.len() <= codegen.max_edge_window) {
+                const combined = try fast_paths.orLimbs(cg, &la);
+                vs.release(la);
+                try cg.branchZero(combined, !fused.inverted, fused.target);
+                return fused.next_pc;
+            }
+        }
+    }
     const lb = try vs.toRegs(b_val);
     var cond: a64.Cond = .eq;
     if (unary) try lower.testZero(vs, la) else cond = try lower.compare(vs, instr.kind, la, lb);
@@ -202,6 +258,7 @@ pub fn pureHelper(cg: *Codegen, instr: Instr) Error!void {
     const e = &cg.e;
     const shape = instr.shape();
     try cg.vs.flush();
+    cg.checked_growth = 0;
     switch (instr.kind) {
         .binary_helper => {
             try e.mov(0, R.sp);

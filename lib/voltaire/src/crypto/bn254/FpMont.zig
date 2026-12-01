@@ -1,5 +1,6 @@
 const std = @import("std");
 const curve_parameters = @import("curve_parameters.zig");
+const modinv = @import("../secp256k1_modinv.zig");
 
 //
 // Base field: F_p where p is the BN254 prime modulus
@@ -128,10 +129,7 @@ const MINUS_P_INV_MOD_LIMB: u64 = @truncate(curve_parameters.MONTGOMERY_MINUS_P_
 
 /// Montgomery multiplication: (a*R) * (b*R) * R^-1 mod p = (a*b*R) mod p.
 ///
-/// Both operands must be below p. This is the coarsely integrated operand
-/// scanning (CIOS) form on four 64-bit limbs. It multiplies by one limb of
-/// `other` and reduces by one limb per round. Because p is below 2^254, each
-/// round's two carries sum without overflowing a limb, so no fifth limb is kept.
+/// Both operands must be below p. 4-limb CIOS (p < 2^254 avoids a fifth limb).
 /// Reference: https://eprint.iacr.org/2022/1400 (section 2.3.2).
 pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
     const a = toLimbs(self.value);
@@ -161,7 +159,7 @@ pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
 
 /// The unreduced 512-bit product of two 256-bit integers. Extension fields
 /// add and subtract these products and reduce the sums once with `redcWide`.
-pub fn mulWide(lhs: u256, rhs: u256) u512 {
+pub inline fn mulWide(lhs: u256, rhs: u256) u512 {
     return @as(u512, lhs) * rhs;
 }
 
@@ -177,33 +175,28 @@ pub fn subWide(lhs: u512, rhs: u512) u512 {
     return difference[0] +% (FP_MOD_WIDE & mask);
 }
 
-fn mulHigh(lhs: u64, rhs: u64) u64 {
-    return @truncate((@as(u128, lhs) * rhs) >> 64);
-}
-
-/// `p * digit` as a 320-bit integer. The four low and the four high product
-/// halves form two rows, so their sum is a single carry chain.
-fn modulusTimes(digit: u64) u320 {
-    const p = FP_MOD_LIMBS;
-    const low = fromLimbs(.{ p[0] *% digit, p[1] *% digit, p[2] *% digit, p[3] *% digit });
-    const high = fromLimbs(.{ mulHigh(p[0], digit), mulHigh(p[1], digit), mulHigh(p[2], digit), mulHigh(p[3], digit) });
-    return @as(u320, low) +% (@as(u320, high) << 64);
-}
-
-/// One Montgomery round: adds the multiple of p that clears the low limb,
-/// then drops that limb.
-fn redcRound(wide: u576) u576 {
-    const factor = @as(u64, @truncate(wide)) *% MINUS_P_INV_MOD_LIMB;
-    return (wide +% modulusTimes(factor)) >> 64;
-}
-
 /// Montgomery reduction of a wide value: returns `wide * 2^-256 mod p`,
 /// fully reduced.
 ///
-/// `wide` must be below `p * 2^256`. Four rounds add less than `p * 2^256`
-/// in total, so the quotient is below 2p and one subtraction of p finishes.
+/// `wide` must be below `p * 2^256`. Uses 4-limb CIOS reduction without `u576`.
 pub inline fn redcWide(wide: u512) u256 {
-    const quotient: u256 = @truncate(redcRound(redcRound(redcRound(redcRound(wide)))));
+    var t: [8]u64 = undefined;
+    inline for (0..8) |i| t[i] = @truncate(wide >> (64 * i));
+    var carry_top: u64 = 0;
+    inline for (0..4) |i| {
+        const factor = t[i] *% MINUS_P_INV_MOD_LIMB;
+        const p0: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + t[i];
+        var carry: u64 = @truncate(p0 >> 64);
+        inline for (1..4) |j| {
+            const prod: u128 = @as(u128, factor) * FP_MOD_LIMBS[j] + t[i + j] + carry;
+            t[i + j] = @truncate(prod);
+            carry = @truncate(prod >> 64);
+        }
+        const hi: u128 = @as(u128, t[i + 4]) + carry + carry_top;
+        t[i + 4] = @truncate(hi);
+        carry_top = @truncate(hi >> 64);
+    }
+    const quotient = fromLimbs(.{ t[4], t[5], t[6], t[7] });
     const reduced = @subWithOverflow(quotient, FP_MOD);
     return if (reduced[1] == 0) reduced[0] else quotient;
 }
@@ -247,45 +240,13 @@ pub fn squareAssign(self: *FpMont) void {
     self.* = self.square();
 }
 
-// we get (aR)^(-1) mod P = a^-1 * R^-1 mod P with extended euclidean algorithm
-// the we use montgomery multiplication by precomputed R^3 mod P to get a^-1 * R mod P
+/// Modular inverse in Montgomery form via Bernstein-Yang safegcd:
+/// `(aR)^-1 mod p = a^-1 * R^-1 mod p`, then Montgomery-multiplied by `R^3 mod p`
+/// to yield `a^-1 * R mod p`.
 pub fn inv(self: *const FpMont) !FpMont {
-    if (self.value == 0) {
-        return error.DivisionByZero;
-    }
-
-    var old_r: u256 = self.value;
-    var r: u256 = curve_parameters.FP_MOD;
-    var old_s: u256 = 1;
-    var s: u256 = 0;
-    var old_t: u256 = 0;
-    var t: u256 = 1;
-    var i: u256 = 0;
-    while (r != 0) {
-        const quotient: u256 = old_r / r;
-
-        // Update remainders: (old_r, r) := (r, old_r - quotient * r)
-        const temp_r = r;
-        r = old_r -% (quotient *% r);
-        old_r = temp_r;
-
-        // Update s coefficients: (old_s, s) := (s, old_s - quotient * s)
-        const temp_s = s;
-        s = old_s -% (quotient *% s);
-        old_s = temp_s;
-
-        // Update t coefficients: (old_t, t) := (t, old_t - quotient * t)
-        const temp_t = t;
-        t = old_t -% (quotient *% t);
-        old_t = temp_t;
-        i += 1;
-    }
-    const first_bit = old_s & (1 << 255);
-    const x = FpMont{
-        .value = if (first_bit == 0) old_s else old_s +% curve_parameters.FP_MOD,
-    };
-
-    return x.mul(&FpMont{ .value = curve_parameters.MONTGOMERY_R3_MOD_P });
+    if (self.value == 0) return error.DivisionByZero;
+    const inv_val = modinv.inverse(self.value, FP_MOD) orelse return error.DivisionByZero;
+    return (FpMont{ .value = inv_val }).mul(&FpMont{ .value = curve_parameters.MONTGOMERY_R3_MOD_P });
 }
 
 pub fn invAssign(self: *FpMont) !void {

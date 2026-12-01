@@ -240,6 +240,7 @@ test {
     _ = @import("stack/stack_config.zig");
     _ = @import("stack/stack_bench.zig");
     _ = @import("internal/safety_counter.zig");
+    _ = @import("internal/slab_pool.zig");
     _ = @import("core/verified_ops.zig");
     _ = @import("evm_arena_allocator.zig");
     _ = @import("stack/stack.zig");

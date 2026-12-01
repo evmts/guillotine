@@ -103,11 +103,20 @@ pub fn toChecksumHex(address: Address) [42]u8 {
 }
 
 pub fn isZero(address: Address) bool {
-    return std.mem.eql(u8, &address.bytes, &ZERO_ADDRESS.bytes);
+    const lo = std.mem.readInt(u64, address.bytes[0..8], .little);
+    const mid = std.mem.readInt(u64, address.bytes[8..16], .little);
+    const hi: u64 = std.mem.readInt(u32, address.bytes[16..20], .little);
+    return (lo | mid | hi) == 0;
 }
 
 pub fn equals(a: Address, b: Address) bool {
-    return std.mem.eql(u8, &a.bytes, &b.bytes);
+    const a0 = std.mem.readInt(u64, a.bytes[0..8], .little);
+    const b0 = std.mem.readInt(u64, b.bytes[0..8], .little);
+    const a1 = std.mem.readInt(u64, a.bytes[8..16], .little);
+    const b1 = std.mem.readInt(u64, b.bytes[8..16], .little);
+    const a2 = std.mem.readInt(u32, a.bytes[16..20], .little);
+    const b2 = std.mem.readInt(u32, b.bytes[16..20], .little);
+    return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2)) == 0;
 }
 
 pub fn eql(self: Address, other: Address) bool {

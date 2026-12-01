@@ -18,6 +18,18 @@ pub const MontgomeryPointLine = struct {
     line: Fp12Mont,
 };
 
+/// Compact sparse line evaluation (3 non-zero Fp2 coefficients instead of 6 in Fp12).
+const LineEval = struct {
+    w0_v0: Fp2Mont,
+    w1_v0: Fp2Mont,
+    w1_v1: Fp2Mont,
+};
+
+const CompactPointLine = struct {
+    point: G2,
+    line: LineEval,
+};
+
 pub fn pairing(g1: *const G1, g2: *const G2) !Fp12Mont {
     const f = try millerLoop(g1, g2);
     return try finalExponentiation(&f);
@@ -52,23 +64,43 @@ pub fn multiPairing(pairs: []const Pair) !bool {
 /// loop bit per chunk instead of once per bit per pair.
 pub fn multiMillerLoop(pairs: []const Pair) !Fp12Mont {
     var result = Fp12Mont.ONE;
+    var has_result = false;
     var start: usize = 0;
     while (start < pairs.len) {
         const end = @min(start + MULTI_MILLER_CHUNK, pairs.len);
-        const chunk = try multiMillerLoopChunk(pairs[start..end]);
-        result.mulAssign(&chunk);
+        const chunk = try multiMillerLoopChunk(pairs[start..end], false);
+        result = if (has_result) result.mul(&chunk) else chunk;
+        has_result = true;
         start = end;
     }
     return result;
 }
 
-fn multiMillerLoopChunk(pairs: []const Pair) !Fp12Mont {
+/// Like `multiMillerLoop`, but also verifies G2 subgroup membership for every
+/// non-infinity on-curve pair directly from the Miller-loop accumulator `[6t + 2]Q`
+/// (avoiding a separate `[t]Q` scalar multiplication per pair).
+pub fn multiMillerLoopChecked(pairs: []const Pair) !Fp12Mont {
+    var result = Fp12Mont.ONE;
+    var has_result = false;
+    var start: usize = 0;
+    while (start < pairs.len) {
+        const end = @min(start + MULTI_MILLER_CHUNK, pairs.len);
+        const chunk = try multiMillerLoopChunk(pairs[start..end], true);
+        result = if (has_result) result.mul(&chunk) else chunk;
+        has_result = true;
+        start = end;
+    }
+    return result;
+}
+
+fn multiMillerLoopChunk(pairs: []const Pair, comptime verify_subgroup: bool) !Fp12Mont {
     if (pairs.len > MULTI_MILLER_CHUNK) return error.TooManyPairs;
 
     var p_affine: [MULTI_MILLER_CHUNK]G1 = undefined;
     var q_affine: [MULTI_MILLER_CHUNK]G2 = undefined;
     var q_negated: [MULTI_MILLER_CHUNK]G2 = undefined;
     var t: [MULTI_MILLER_CHUNK]G2 = undefined;
+    var degenerate: [MULTI_MILLER_CHUNK]bool = @splat(false);
     var n: usize = 0;
     for (pairs) |pair| {
         if (pair.g1.isInfinity() or pair.g2.isInfinity()) continue;
@@ -82,44 +114,95 @@ fn multiMillerLoopChunk(pairs: []const Pair) !Fp12Mont {
     var f = Fp12Mont.ONE;
     if (n == 0) return f;
 
+    var lines: [MULTI_MILLER_CHUNK]LineEval = undefined;
+    var first_step = true;
     for (1..miller_loop_iterations + 1) |j| {
         const i = miller_loop_iterations - j;
         const signed_bit = miller_loop_constant_signed[i];
-        f.squareAssign();
-        for (0..n) |k| {
-            const double_point_line = pointDoubleLineEvaluation(&p_affine[k], &t[k]);
-            t[k] = double_point_line.point;
-            f = mulByLine(&f, &double_point_line.line);
+        if (!first_step) f.squareAssign();
 
-            if (signed_bit == 1) {
-                const add_point_line = pointAddLineEvaluation(&p_affine[k], &q_affine[k], &t[k]);
-                t[k] = add_point_line.point;
-                f = mulByLine(&f, &add_point_line.line);
-            } else if (signed_bit == -1) {
-                const add_point_line = pointAddLineEvaluation(&p_affine[k], &q_negated[k], &t[k]);
-                t[k] = add_point_line.point;
-                f = mulByLine(&f, &add_point_line.line);
+        for (0..n) |k| {
+            const double_step = pointDoubleLineCompact(&p_affine[k], &t[k]);
+            t[k] = double_step.point;
+            lines[k] = double_step.line;
+            if (comptime verify_subgroup) {
+                if (t[k].isInfinity()) degenerate[k] = true;
             }
+        }
+        applyLines(&f, lines[0..n], &first_step);
+
+        if (signed_bit != 0) {
+            const src = if (signed_bit == 1) &q_affine else &q_negated;
+            for (0..n) |k| {
+                const add_step = pointAddLineCompactChecked(&p_affine[k], &src[k], &t[k]);
+                t[k] = add_step.point;
+                lines[k] = add_step.line;
+                if (comptime verify_subgroup) {
+                    if (add_step.degenerate) degenerate[k] = true;
+                }
+            }
+            applyLines(&f, lines[0..n], &first_step);
+        }
+    }
+
+    if (comptime verify_subgroup) {
+        for (0..n) |k| {
+            const valid = if (degenerate[k])
+                q_affine[k].isInSubgroupOnCurve()
+            else
+                q_affine[k].isInSubgroupFromSixTPlusTwo(&t[k]);
+            if (!valid) return error.NotInSubgroup;
         }
     }
 
     for (0..n) |k| {
         const q1 = q_affine[k].frobenius();
-        const q1_point_line = pointAddLineEvaluation(&p_affine[k], &q1, &t[k]);
-        t[k] = q1_point_line.point;
-        f = mulByLine(&f, &q1_point_line.line);
-
-        const q2 = q1.frobenius().neg();
-        const q2_point_line = pointAddLineEvaluation(&p_affine[k], &q2, &t[k]);
-        f = mulByLine(&f, &q2_point_line.line);
+        const q1_step = pointAddLineCompact(&p_affine[k], &q1, &t[k]);
+        t[k] = q1_step.point;
+        lines[k] = q1_step.line;
     }
+    applyLines(&f, lines[0..n], &first_step);
+
+    for (0..n) |k| {
+        const q2 = q_affine[k].frobenius2().neg();
+        const q2_step = pointAddLineCompact(&p_affine[k], &q2, &t[k]);
+        lines[k] = q2_step.line;
+    }
+    applyLines(&f, lines[0..n], &first_step);
     return f;
 }
 
-/// Multiplies `f` by a line function from `pointDoubleLineEvaluation` or
-/// `pointAddLineEvaluation`, using the three coefficients those set.
-fn mulByLine(f: *const Fp12Mont, line: *const Fp12Mont) Fp12Mont {
-    return f.mulByLine(&line.w0.v0, &line.w1.v0, &line.w1.v1);
+/// Multiplies `f` by `lines`, combining adjacent pairs via `mulLines` + `mulByLinePair`
+/// (23 Fp2 muls per pair instead of 26) and initializing `f` directly on the first step.
+fn applyLines(f: *Fp12Mont, lines: []const LineEval, first_step: *bool) void {
+    var k: usize = 0;
+    while (k + 1 < lines.len) : (k += 2) {
+        const pair = Fp12Mont.mulLines(
+            &lines[k].w0_v0,
+            &lines[k].w1_v0,
+            &lines[k].w1_v1,
+            &lines[k + 1].w0_v0,
+            &lines[k + 1].w1_v0,
+            &lines[k + 1].w1_v1,
+        );
+        if (first_step.*) {
+            f.* = pair;
+            first_step.* = false;
+        } else {
+            f.* = f.mulByLinePair(&pair);
+        }
+    }
+    if (k < lines.len) {
+        if (first_step.*) {
+            f.* = .{
+                .w0 = .{ .v0 = lines[k].w0_v0, .v1 = Fp2Mont.ZERO, .v2 = Fp2Mont.ZERO },
+                .w1 = .{ .v0 = lines[k].w1_v0, .v1 = lines[k].w1_v1, .v2 = Fp2Mont.ZERO },
+            };
+            first_step.* = false;
+        } else {
+            f.* = f.mulByLine(&lines[k].w0_v0, &lines[k].w1_v0, &lines[k].w1_v1);
+        }
+    }
 }
 
 pub fn millerLoop(p: *const G1, q: *const G2) !Fp12Mont {
@@ -129,38 +212,34 @@ pub fn millerLoop(p: *const G1, q: *const G2) !Fp12Mont {
     }
     const p_affine = try p.toAffine();
     const q_affine = q.toAffine();
+    const q_negated = q_affine.neg();
     var t = q_affine;
     for (1..miller_loop_iterations + 1) |j| {
         const i = miller_loop_iterations - j;
         const signed_bit = miller_loop_constant_signed[i];
-        const double_point_line = pointDoubleLineEvaluation(&p_affine, &t);
-        t = double_point_line.point;
-        const double_line: Fp12Mont = double_point_line.line;
-        result = result.square().mul(&double_line);
+        const double_step = pointDoubleLineCompact(&p_affine, &t);
+        t = double_step.point;
+        result = result.square().mulByLine(&double_step.line.w0_v0, &double_step.line.w1_v0, &double_step.line.w1_v1);
 
         if (signed_bit == 1) {
-            const add_point_line = pointAddLineEvaluation(&p_affine, &q_affine, &t);
-            t = add_point_line.point;
-            const add_line: Fp12Mont = add_point_line.line;
-            result.mulAssign(&add_line);
+            const add_step = pointAddLineCompact(&p_affine, &q_affine, &t);
+            t = add_step.point;
+            result = result.mulByLine(&add_step.line.w0_v0, &add_step.line.w1_v0, &add_step.line.w1_v1);
         } else if (signed_bit == -1) {
-            const add_point_line = pointAddLineEvaluation(&p_affine, &q_affine.neg(), &t);
-            t = add_point_line.point;
-            const add_line: Fp12Mont = add_point_line.line;
-            result.mulAssign(&add_line);
+            const add_step = pointAddLineCompact(&p_affine, &q_negated, &t);
+            t = add_step.point;
+            result = result.mulByLine(&add_step.line.w0_v0, &add_step.line.w1_v0, &add_step.line.w1_v1);
         }
     }
 
     const q1 = q_affine.frobenius();
-    const q1_point_line = pointAddLineEvaluation(&p_affine, &q1, &t);
-    t = q1_point_line.point;
-    const q1_line: Fp12Mont = q1_point_line.line;
-    result.mulAssign(&q1_line);
+    const q1_step = pointAddLineCompact(&p_affine, &q1, &t);
+    t = q1_step.point;
+    result = result.mulByLine(&q1_step.line.w0_v0, &q1_step.line.w1_v0, &q1_step.line.w1_v1);
 
     const q2 = q1.frobenius().neg();
-    const q2_point_line = pointAddLineEvaluation(&p_affine, &q2, &t);
-    const q2_line: Fp12Mont = q2_point_line.line;
-    result.mulAssign(&q2_line);
+    const q2_step = pointAddLineCompact(&p_affine, &q2, &t);
+    result = result.mulByLine(&q2_step.line.w0_v0, &q2_step.line.w1_v0, &q2_step.line.w1_v1);
     return result;
 }
 
@@ -176,7 +255,7 @@ pub fn finalExponentiationEasyPart(f: *const Fp12Mont) !Fp12Mont {
     // If inv() fails, return error instead of panicking
     const f_inv = try f.inv();
     result.mulAssign(&f_inv);
-    result.mulAssign(&result.frobeniusMap().frobeniusMap());
+    result.mulAssign(&result.frobeniusMap2());
     return result;
 }
 
@@ -214,13 +293,13 @@ pub fn finalExponentiationHardPart(f: *const Fp12Mont) Fp12Mont {
     t2 = t3.frobeniusMap();
 
     t0.mulAssign(&t2);
-    t2 = t4.frobeniusMap().frobeniusMap();
+    t2 = t4.frobeniusMap2();
 
     t0.mulAssign(&t2);
     t2 = f.unaryInverse();
 
     t2.mulAssign(&t3);
-    t2 = t2.frobeniusMap().frobeniusMap().frobeniusMap();
+    t2 = t2.frobeniusMap3();
 
     t0.mulAssign(&t2);
 
@@ -228,7 +307,7 @@ pub fn finalExponentiationHardPart(f: *const Fp12Mont) Fp12Mont {
 }
 
 // p needs to be in affine form
-pub fn pointDoubleLineEvaluation(p: *const G1, q: *const G2) MontgomeryPointLine {
+fn pointDoubleLineCompact(p: *const G1, q: *const G2) CompactPointLine {
     const z_squared = q.z.square();
     var t0 = q.x.square();
     const t1 = q.y.square();
@@ -251,7 +330,6 @@ pub fn pointDoubleLineEvaluation(p: *const G1, q: *const G2) MontgomeryPointLine
         .sub(&z_squared);
 
     t3 = t4.mul(&z_squared).double().neg();
-
     t3.scalarMulAssign(&p.x);
     t6 = t6.square()
         .sub(&t0)
@@ -261,33 +339,35 @@ pub fn pointDoubleLineEvaluation(p: *const G1, q: *const G2) MontgomeryPointLine
     t0 = result_z.mul(&z_squared).double();
     t0.scalarMulAssign(&p.y);
 
-    const a0 = Fp6Mont{
-        .v0 = t0,
-        .v1 = Fp2Mont.ZERO,
-        .v2 = Fp2Mont.ZERO,
+    return .{
+        .point = .{ .x = result_x, .y = result_y, .z = result_z },
+        .line = .{ .w0_v0 = t0, .w1_v0 = t3, .w1_v1 = t6 },
     };
-
-    const a1 = Fp6Mont{
-        .v0 = t3,
-        .v1 = t6,
-        .v2 = Fp2Mont.ZERO,
-    };
-
-    const line = Fp12Mont{
-        .w0 = a0,
-        .w1 = a1,
-    };
-
-    const point = G2{
-        .x = result_x,
-        .y = result_y,
-        .z = result_z,
-    };
-
-    return MontgomeryPointLine{ .point = point, .line = line };
 }
 
-pub fn pointAddLineEvaluation(p: *const G1, q: *const G2, r: *const G2) MontgomeryPointLine {
+pub fn pointDoubleLineEvaluation(p: *const G1, q: *const G2) MontgomeryPointLine {
+    const step = pointDoubleLineCompact(p, q);
+    return .{
+        .point = step.point,
+        .line = .{
+            .w0 = .{ .v0 = step.line.w0_v0, .v1 = Fp2Mont.ZERO, .v2 = Fp2Mont.ZERO },
+            .w1 = .{ .v0 = step.line.w1_v0, .v1 = step.line.w1_v1, .v2 = Fp2Mont.ZERO },
+        },
+    };
+}
+
+const CheckedPointLine = struct {
+    point: G2,
+    line: LineEval,
+    degenerate: bool,
+};
+
+fn pointAddLineCompact(p: *const G1, q: *const G2, r: *const G2) CompactPointLine {
+    const res = pointAddLineCompactChecked(p, q, r);
+    return .{ .point = res.point, .line = res.line };
+}
+
+fn pointAddLineCompactChecked(p: *const G1, q: *const G2, r: *const G2) CheckedPointLine {
     // Miller-loop callers pass affine Q; skip the Fp2 inversion in that case.
     const q_affine = if (q.z.equal(&Fp2Mont.ONE)) q.* else q.toAffine();
 
@@ -300,6 +380,7 @@ pub fn pointAddLineEvaluation(p: *const G1, q: *const G2, r: *const G2) Montgome
     t1.mulAssign(&z_squared);
 
     const t2 = t0.sub(&r.x);
+    const t2_zero = t2.u0.value == 0 and t2.u1.value == 0;
     const t3 = t2.square();
     const t4 = t3.double().double();
     const t5 = t4.mul(&t2);
@@ -327,30 +408,23 @@ pub fn pointAddLineEvaluation(p: *const G1, q: *const G2, r: *const G2) Montgome
     t6.negAssign();
     t1 = t6.scalarMul(&p.x.double());
 
-    const a0 = Fp6Mont{
-        .v0 = t10,
-        .v1 = Fp2Mont.ZERO,
-        .v2 = Fp2Mont.ZERO,
+    const res_point = G2{ .x = result_x, .y = result_y, .z = result_z };
+    return .{
+        .point = res_point,
+        .line = .{ .w0_v0 = t10, .w1_v0 = t1, .w1_v1 = t9 },
+        .degenerate = t2_zero or res_point.isInfinity(),
     };
+}
 
-    const a1 = Fp6Mont{
-        .v0 = t1,
-        .v1 = t9,
-        .v2 = Fp2Mont.ZERO,
+pub fn pointAddLineEvaluation(p: *const G1, q: *const G2, r: *const G2) MontgomeryPointLine {
+    const step = pointAddLineCompact(p, q, r);
+    return .{
+        .point = step.point,
+        .line = .{
+            .w0 = .{ .v0 = step.line.w0_v0, .v1 = Fp2Mont.ZERO, .v2 = Fp2Mont.ZERO },
+            .w1 = .{ .v0 = step.line.w1_v0, .v1 = step.line.w1_v1, .v2 = Fp2Mont.ZERO },
+        },
     };
-
-    const line = Fp12Mont{
-        .w0 = a0,
-        .w1 = a1,
-    };
-
-    const point = G2{
-        .x = result_x,
-        .y = result_y,
-        .z = result_z,
-    };
-
-    return MontgomeryPointLine{ .point = point, .line = line };
 }
 
 test "finalExponentiation" {

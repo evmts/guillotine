@@ -12,18 +12,30 @@ const handler_abi = @import("../preprocessor/handler_abi.zig");
 const wide_arith = @import("../core/wide_arith.zig");
 const verified_ops = @import("../core/verified_ops.zig");
 const memory_mod = @import("../memory/memory.zig");
+const fork_gas = @import("fork_gas.zig");
+const slot_hash = @import("../storage/slot_hash.zig");
+const baseline_mod = @import("baseline_interpreter.zig");
+const GasConstants = @import("voltaire").GasConstants;
+const keccak_fast = @import("crypto").keccak_fast;
 
 /// Build the `preserve_none` TCO Tier 0 interpreter specialized for `Baseline`.
-pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
+/// When `single_block` is true, yields at basic-block boundaries back to
+/// `executeWithSchedule` instead of running whole frames or promoting.
+pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime single_block: bool) type {
     return struct {
         const Word = FrameType.WordType;
         const Gas = FrameType.GasType;
         const Item = FrameType.Dispatch.Item;
         const ExitCode = handler_abi.ExitCode;
         const ColdJumpState = Baseline.ColdJumpState;
+        const hardfork = FrameType.config.hardfork;
         const op_table = Baseline.op_table;
         const hashed_storage = @hasDecl(FrameType.Evm, "access_storage_slot_hashed") and
             @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed");
+        const hashed_sstore = hashed_storage and
+            @hasDecl(FrameType.Evm, "get_original_storage_hashed") and
+            @hasDecl(FrameType.Evm, "record_storage_change_hashed") and
+            @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed");
         const jumpdest_gas: Gas = @intCast(op_table[0x5B].gas);
 
         /// Per-frame execution context passed in register 0. Hot read-only bounds
@@ -37,13 +49,17 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             code_ptr: [*]const u8,
             code_len: usize,
             jd_bits: ?[*]const u8 = null,
+            shared_jd: if (single_block) void else ?*baseline_mod.JumpDests = if (single_block) {} else null,
+            schedule_jd: if (single_block) *baseline_mod.JumpDests else void = if (single_block) undefined else {},
             scratch: std.mem.Allocator,
-            allow_promote: bool,
+            allow_promote: bool = false,
             promoted: bool = false,
             promote_pc: usize = 0,
-            cold_jumps: ColdJumpState = .{},
+            yielded: bool = false,
+            next_pc: usize = 0,
+            cold_jumps: if (single_block) void else ColdJumpState = if (single_block) {} else .{},
             bridge: [2]Item,
-            inline_bits: [Baseline.inline_bitmap_bytes + 1]u8 = undefined,
+            inline_bits: if (single_block) void else [Baseline.inline_bitmap_bytes + 1]u8 = if (single_block) {} else undefined,
         };
 
         const Handler = *const fn (
@@ -76,6 +92,21 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             handler_abi.spill(Word, &sp[0], tos);
             ctx.frame.stack.stack_ptr = sp;
             ctx.frame.gas_remaining = gas;
+        }
+
+        inline fn yieldBlock(ctx: *Context, next_pc: usize, sp: [*]Word, gas: Gas, tos: Word) ExitCode {
+            flush(ctx, sp, gas, tos);
+            ctx.yielded = true;
+            ctx.next_pc = next_pc;
+            return .stop;
+        }
+
+        inline fn nextAfterBlockOp(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, tos: Word) ExitCode {
+            if (comptime single_block) {
+                const next_off = @intFromPtr(pc + 1) - @intFromPtr(ctx.code_ptr);
+                return yieldBlock(ctx, next_off, sp, gas, tos);
+            }
+            return next(ctx, pc + 1, sp, gas, tos);
         }
 
         fn makeExit(comptime code: ExitCode, comptime zero_gas: bool) Handler {
@@ -138,11 +169,18 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
         /// were already checked: delegates to the Tier 1 handler and resumes at `pc + 1`.
         fn delegateCharged(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
             @branchHint(.cold);
+            const op = pc[0];
             var cur_sp = sp;
             var cur_gas = gas;
             handler_abi.spill(Word, &cur_sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
-            if (Baseline.delegateOp(ctx.frame, &ctx.bridge, pc[0], &cur_sp, &cur_gas)) |code_exit| {
+            if (Baseline.delegateOp(ctx.frame, &ctx.bridge, op, &cur_sp, &cur_gas)) |code_exit| {
                 return code_exit;
+            }
+            if (comptime single_block) {
+                if (op_table[op].ends_block) {
+                    const next_off = @intFromPtr(pc + 1) - @intFromPtr(ctx.code_ptr);
+                    return yieldBlock(ctx, next_off, cur_sp, cur_gas, cur_sp[0]);
+                }
             }
             return next(ctx, pc + 1, cur_sp, cur_gas, cur_sp[0]);
         }
@@ -184,6 +222,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             handler_abi.spill(Word, &cur_sp[0], tos);
             if (Baseline.delegateOp(ctx.frame, &ctx.bridge, op, &cur_sp, &cur_gas)) |code_exit| {
                 return code_exit;
+            }
+            if (comptime single_block) {
+                if (info.ends_block) {
+                    const next_off = @intFromPtr(pc + 1) - @intFromPtr(ctx.code_ptr);
+                    return yieldBlock(ctx, next_off, cur_sp, cur_gas, cur_sp[0]);
+                }
             }
             return next(ctx, pc + 1, cur_sp, cur_gas, cur_sp[0]);
         }
@@ -348,6 +392,41 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             return nextLimbs(ctx, pc + 1, sp, gas, ~t0, ~t1, ~t2, ~t3);
         }
 
+        fn opKeccak(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x20, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x20, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime FrameType.Memory.is_flat) {
+                const size = sp[1];
+                if (size == 0) {
+                    @branchHint(.unlikely);
+                    return next(ctx, pc + 1, sp + 1, gas, keccak_fast.EMPTY_HASH_WORD);
+                }
+                const sl = handler_abi.toLimbs(Word, size);
+                if ((t1 | t2 | t3 | (t0 >> 32) | sl[1] | sl[2] | sl[3] | (sl[0] >> 32)) == 0) {
+                    const off: usize = @intCast(t0);
+                    const len: usize = @intCast(sl[0]);
+                    if (off + len <= ctx.frame.memory.flat.len) {
+                        @branchHint(.likely);
+                        const word_gas: u64 = ((@as(u64, len) + 31) >> 5) * 6;
+                        const gas_after = verified_ops.chargeGasChecked(Gas, gas, word_gas) orelse {
+                            @branchHint(.cold);
+                            return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                        };
+                        const hash = keccak_fast.keccak256Word(ctx.frame.memory.flat.data[off .. off + len]);
+                        return next(ctx, pc + 1, sp + 1, gas_after, hash);
+                    }
+                }
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
         fn opAddress(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
             const gas = checkGas(0x30, gas_in);
             if (gas < 0) {
@@ -484,6 +563,44 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.code_len, 0, 0, 0);
         }
 
+        fn opCodecopy(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x39, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x39, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const len_word = sp[2];
+            if (len_word == 0) {
+                const new_sp = sp + 3;
+                return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            }
+            if (comptime FrameType.Memory.is_flat) {
+                const ol = handler_abi.toLimbs(Word, sp[1]);
+                const ll = handler_abi.toLimbs(Word, len_word);
+                if ((t1 | t2 | t3 | (t0 >> 32) | ol[1] | ol[2] | ol[3] | (ol[0] >> 32) | ll[1] | ll[2] | ll[3] | (ll[0] >> 32)) == 0) {
+                    const dst: usize = @intCast(t0);
+                    const src: usize = @intCast(ol[0]);
+                    const len: usize = @intCast(ll[0]);
+                    if (dst + len <= ctx.frame.memory.flat.len and src + len <= ctx.code_len) {
+                        @branchHint(.likely);
+                        const copy_gas: u64 = ((@as(u64, len) + 31) >> 5) * 3;
+                        const gas_after = verified_ops.chargeGasChecked(Gas, gas, copy_gas) orelse {
+                            @branchHint(.cold);
+                            return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                        };
+                        @memcpy(ctx.frame.memory.flat.data[dst .. dst + len], ctx.code_ptr[src .. src + len]);
+                        const new_sp = sp + 3;
+                        return next(ctx, pc + 1, new_sp, gas_after, new_sp[0]);
+                    }
+                }
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
         fn opReturndatasize(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
             const gas = checkGas(0x3D, gas_in);
             if (gas < 0) {
@@ -563,6 +680,20 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             }
             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
             return next(ctx, pc + 1, sp - 1, gas, ctx.evm.get_chain_id());
+        }
+
+        fn opSelfbalance(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x47, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x47, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, ctx.evm.get_balance(ctx.frame.contract_address));
         }
 
         fn opBasefee(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
@@ -714,6 +845,119 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
         }
 
+        fn opSstore(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            if (underflows(0x55, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
+            }
+            if (comptime hashed_sstore and fork_gas.sstoreHasSentry(hardfork)) {
+                if (gas_in <= @as(Gas, @intCast(fork_gas.sstore_sentry_gas))) {
+                    @branchHint(.cold);
+                    return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
+                }
+                const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                const value = sp[1];
+                const new_sp = sp + 2;
+                const addr = ctx.frame.contract_address;
+                const db = ctx.frame.getDatabase();
+                const hash = slot_hash.hash(addr.bytes, slot);
+                const current = db.read_storage_hashed(addr.bytes, slot, hash);
+                const access_cost = ctx.evm.access_storage_slot_hashed(addr, slot, hash) catch {
+                    @branchHint(.cold);
+                    flush(ctx, new_sp, gas_in, new_sp[0]);
+                    return .allocation_error;
+                };
+                const original_opt = ctx.evm.get_original_storage_hashed(addr, slot, hash);
+                const original = original_opt orelse current;
+                const cost = fork_gas.sstoreCostFor(hardfork, .{
+                    .original = original,
+                    .current = current,
+                    .new = value,
+                    .is_cold = access_cost == GasConstants.ColdSloadCost,
+                });
+                const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
+                    @branchHint(.cold);
+                    flush(ctx, new_sp, 0, new_sp[0]);
+                    return .out_of_gas;
+                };
+                if (ctx.evm.is_static_context()) {
+                    @branchHint(.cold);
+                    flush(ctx, new_sp, gas_after, new_sp[0]);
+                    return .write_protection;
+                }
+                if (original_opt == null) {
+                    ctx.evm.record_storage_change_hashed(addr, slot, hash, original) catch {
+                        @branchHint(.cold);
+                        flush(ctx, new_sp, gas_after, new_sp[0]);
+                        return .allocation_error;
+                    };
+                }
+                db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
+                    @branchHint(.cold);
+                    flush(ctx, new_sp, gas_after, new_sp[0]);
+                    return if (err == error.WriteProtection) .write_protection else .allocation_error;
+                };
+                if (cost.refund > 0) {
+                    ctx.evm.add_gas_refund(@intCast(cost.refund));
+                } else if (cost.refund < 0) {
+                    const taken: u64 = @intCast(-cost.refund);
+                    if (taken > ctx.evm.gas_refund_counter) {
+                        @branchHint(.cold);
+                        flush(ctx, new_sp, gas_after, new_sp[0]);
+                        return .gas_overflow;
+                    }
+                    ctx.evm.gas_refund_counter -= taken;
+                }
+                return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
+            }
+            return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
+        }
+
+        fn opTload(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x5C, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x5C, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            const value = ctx.frame.getDatabase().get_transient_storage(ctx.frame.contract_address.bytes, slot) catch {
+                @branchHint(.cold);
+                flush(ctx, sp, gas, slot);
+                return .allocation_error;
+            };
+            return next(ctx, pc + 1, sp, gas, value);
+        }
+
+        fn opTstore(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x5D, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x5D, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            const value = sp[1];
+            const new_sp = sp + 2;
+            if (ctx.evm.is_static_context()) {
+                @branchHint(.cold);
+                flush(ctx, new_sp, gas, new_sp[0]);
+                return .write_protection;
+            }
+            ctx.frame.getDatabase().set_transient_storage(ctx.frame.contract_address.bytes, slot, value) catch |err| {
+                @branchHint(.cold);
+                flush(ctx, new_sp, gas, new_sp[0]);
+                return if (err == error.WriteProtection) .write_protection else .allocation_error;
+            };
+            return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+        }
+
         /// Outlined cold jump validator + loop promoter. Called only on first visit to
         /// a JUMPDEST, before bitmap spill, on promotion, or on invalid targets.
         fn makeJumpSlow(comptime pop_count: usize) Handler {
@@ -728,21 +972,36 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
                         return .invalid_jump;
                     }
                     const target: usize = @intCast(dest);
-                    const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
-                    var looping = false;
-                    switch (ctx.cold_jumps.validate(ctx.code_ptr[0..ctx.code_len], target, cur_pc, &ctx.inline_bits, ctx.scratch, &looping)) {
-                        .valid => {},
-                        .invalid => {
+                    if (comptime single_block) {
+                        if (!ctx.schedule_jd.contains(ctx.code_ptr[0..ctx.code_len], target)) {
                             flush(ctx, new_sp, gas, new_tos);
                             return .invalid_jump;
-                        },
-                        .allocation_error => {
-                            flush(ctx, new_sp, gas, new_tos);
-                            return .allocation_error;
-                        },
+                        }
+                        return yieldBlock(ctx, target, new_sp, gas, new_tos);
                     }
-                    if (ctx.jd_bits == null) {
-                        if (ctx.cold_jumps.own_jumpdests) |jd| ctx.jd_bits = jd.bits.ptr;
+                    const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+                    var looping = false;
+                    if (ctx.shared_jd) |jd| {
+                        if (!jd.contains(ctx.code_ptr[0..ctx.code_len], target)) {
+                            flush(ctx, new_sp, gas, new_tos);
+                            return .invalid_jump;
+                        }
+                        if (target <= cur_pc) ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
+                    } else {
+                        switch (ctx.cold_jumps.validate(ctx.code_ptr[0..ctx.code_len], target, cur_pc, &ctx.inline_bits, ctx.scratch, &looping)) {
+                            .valid => {},
+                            .invalid => {
+                                flush(ctx, new_sp, gas, new_tos);
+                                return .invalid_jump;
+                            },
+                            .allocation_error => {
+                                flush(ctx, new_sp, gas, new_tos);
+                                return .allocation_error;
+                            },
+                        }
+                        if (ctx.jd_bits == null) {
+                            if (ctx.cold_jumps.own_jumpdests) |jd| ctx.jd_bits = jd.bits.ptr;
+                        }
                     }
                     if (looping and ctx.allow_promote) {
                         ctx.promoted = true;
@@ -772,22 +1031,33 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             t2: u64,
             t3: u64,
         ) ExitCode {
+            if (comptime single_block) {
+                if ((t1 | t2 | t3) == 0 and t0 < ctx.code_len) {
+                    const target: usize = @intCast(t0);
+                    if (ctx.schedule_jd.contains(ctx.code_ptr[0..ctx.code_len], target)) {
+                        return yieldBlock(ctx, target, new_sp, gas, new_sp[0]);
+                    }
+                }
+                flush(ctx, new_sp, gas, new_sp[0]);
+                return .invalid_jump;
+            }
             if ((t1 | t2 | t3) == 0 and t0 < ctx.code_len) {
                 if (ctx.jd_bits) |bits| {
                     const target: usize = @intCast(t0);
                     if (ctx.code_ptr[target] == 0x5B and (bits[target >> 3] & (@as(u8, 1) << @as(u3, @truncate(target)))) != 0) {
                         const target_ptr = ctx.code_ptr + target;
-                        if (@intFromPtr(target_ptr) > @intFromPtr(pc)) {
-                            @branchHint(.likely);
-                            const limbs = handler_abi.toLimbs(Word, new_sp[0]);
-                            return @call(handler_abi.tail_mod, opJumpdest, .{ ctx, target_ptr, new_sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
-                        }
-                        var looping = false;
-                        const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
-                        ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
-                        if (!looping or !ctx.allow_promote) {
-                            const limbs = handler_abi.toLimbs(Word, new_sp[0]);
-                            return @call(handler_abi.tail_mod, opJumpdest, .{ ctx, target_ptr, new_sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+                        const gas_after_jd = checkGas(0x5B, gas);
+                        if (gas_after_jd >= 0) {
+                            if (@intFromPtr(target_ptr) > @intFromPtr(pc)) {
+                                @branchHint(.likely);
+                                return next(ctx, target_ptr + 1, new_sp, gas_after_jd, new_sp[0]);
+                            }
+                            var looping = false;
+                            const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+                            ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
+                            if (!looping or !ctx.allow_promote) {
+                                return next(ctx, target_ptr + 1, new_sp, gas_after_jd, new_sp[0]);
+                            }
                         }
                     }
                 }
@@ -819,7 +1089,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
                 return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             const new_sp = sp + 2;
-            if (sp[1] == 0) return next(ctx, pc + 1, new_sp, gas, new_sp[0]);
+            if (sp[1] == 0) return nextAfterBlockOp(ctx, pc, new_sp, gas, new_sp[0]);
             return fastBitmapJump(jumpiSlow, ctx, pc, sp, new_sp, gas, t0, t1, t2, t3);
         }
 
@@ -863,10 +1133,19 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
-            return nextLimbs(ctx, pc + 1, sp - 1, gas, @as(u64, @intCast(gas)), 0, 0, 0);
+            const val: u64 = @intCast(gas);
+            if (comptime single_block) {
+                const next_off = @intFromPtr(pc + 1) - @intFromPtr(ctx.code_ptr);
+                return yieldBlock(ctx, next_off, sp - 1, gas, val);
+            }
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, val, 0, 0, 0);
         }
 
         fn opJumpdest(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            if (comptime single_block) {
+                const cur_off = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
+                return yieldBlock(ctx, cur_off, sp, gas_in, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            }
             const gas = gas_in - jumpdest_gas;
             if (gas < 0) {
                 @branchHint(.cold);
@@ -926,6 +1205,64 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             return next(ctx, pc + (1 + size), sp - 1, gas, val);
         }
 
+        /// Check whether `imm` is a bitmap-cached JUMPDEST that does not trigger OSR promotion.
+        inline fn canTakeCachedJump(ctx: *Context, jump_pc: [*]const u8, imm: usize) ?[*]const u8 {
+            if (imm >= ctx.code_len) return null;
+            const bits = ctx.jd_bits orelse return null;
+            if (ctx.code_ptr[imm] != 0x5B or (bits[imm >> 3] & (@as(u8, 1) << @as(u3, @truncate(imm)))) == 0) return null;
+            const target_ptr = ctx.code_ptr + imm;
+            if (@intFromPtr(target_ptr) > @intFromPtr(jump_pc)) return target_ptr;
+            var looping = false;
+            const cur_pc = @intFromPtr(jump_pc) - @intFromPtr(ctx.code_ptr);
+            ctx.cold_jumps.noteBackJump(cur_pc, imm, ctx.code_len, &looping);
+            if (looping and ctx.allow_promote) return null;
+            return target_ptr;
+        }
+
+        /// Fast-path `PUSH1/PUSH2 + JUMP/JUMPI` directly in Tier 0 without spilling
+        /// or adjusting the stack. Falls through to normal `PUSH` on any cold/error case.
+        inline fn pushImmWithJumpFusion(
+            ctx: *Context,
+            next_pc: [*]const u8,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+            imm: u64,
+        ) ExitCode {
+            const next_op = next_pc[0];
+            if (comptime !single_block) {
+                if (next_op == 0x56) {
+                    const g_after = checkGas(0x5B, checkGas(0x56, gas));
+                    if (g_after >= 0) {
+                        if (canTakeCachedJump(ctx, next_pc, @intCast(imm))) |target_ptr| {
+                            return nextLimbs(ctx, target_ptr + 1, sp, g_after, t0, t1, t2, t3);
+                        }
+                    }
+                } else if (next_op == 0x57 and @intFromPtr(sp) < @intFromPtr(ctx.stack_base)) {
+                    const g_jumpi = checkGas(0x57, gas);
+                    if ((t0 | t1 | t2 | t3) == 0) {
+                        if (g_jumpi >= 0) {
+                            const new_sp = sp + 1;
+                            return next(ctx, next_pc + 1, new_sp, g_jumpi, new_sp[0]);
+                        }
+                    } else {
+                        const g_after = checkGas(0x5B, g_jumpi);
+                        if (g_after >= 0) {
+                            if (canTakeCachedJump(ctx, next_pc, @intCast(imm))) |target_ptr| {
+                                const new_sp = sp + 1;
+                                return next(ctx, target_ptr + 1, new_sp, g_after, new_sp[0]);
+                            }
+                        }
+                    }
+                }
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return @call(handler_abi.tail_mod, table[next_op], .{ ctx, next_pc, sp - 1, gas, imm, 0, 0, 0 });
+        }
+
         fn makePush(comptime size: usize) Handler {
             const op: u8 = @intCast(0x5F + size);
             return &struct {
@@ -942,12 +1279,14 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
                     const next_pc = pc + (1 + size);
                     if (@intFromPtr(next_pc) < @intFromPtr(ctx.code_end)) {
                         @branchHint(.likely);
-                        handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
                         if (comptime size == 1) {
-                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, pc[1], 0, 0, 0 });
+                            return pushImmWithJumpFusion(ctx, next_pc, sp, gas, t0, t1, t2, t3, pc[1]);
                         } else if (comptime size == 2) {
-                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, std.mem.bigToNative(u16, @bitCast(pc[1..][0..2].*)), 0, 0, 0 });
-                        } else if (comptime size == 4) {
+                            const imm: u64 = std.mem.bigToNative(u16, @bitCast(pc[1..][0..2].*));
+                            return pushImmWithJumpFusion(ctx, next_pc, sp, gas, t0, t1, t2, t3, imm);
+                        }
+                        handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                        if (comptime size == 4) {
                             return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, std.mem.bigToNative(u32, @bitCast(pc[1..][0..4].*)), 0, 0, 0 });
                         } else if (comptime size == 20) {
                             const limbs = handler_abi.toLimbs(Word, loadU160BigEndian(pc[1..][0..20]));
@@ -1090,6 +1429,54 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
             return next(ctx, pc + 1, sp, gas, tmp);
         }
 
+        fn makeLog(comptime topic_count: u8) Handler {
+            const op: u8 = 0xA0 + topic_count;
+            return &struct {
+                fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+                    const gas = checkGas(op, gas_in);
+                    if (gas < 0) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (underflows(op, ctx, sp)) {
+                        @branchHint(.cold);
+                        return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    }
+                    if (comptime FrameType.Memory.is_flat) {
+                        if (!ctx.evm.is_static_context()) {
+                            const length = sp[1];
+                            const ll = handler_abi.toLimbs(Word, length);
+                            const empty = length == 0;
+                            const in_bounds = empty or
+                                ((t1 | t2 | t3 | (t0 >> 32) | ll[1] | ll[2] | ll[3] | (ll[0] >> 32)) == 0 and
+                                    @as(usize, @intCast(t0)) + @as(usize, @intCast(ll[0])) <= ctx.frame.memory.flat.len);
+                            if (in_bounds) {
+                                @branchHint(.likely);
+                                const len_usize: usize = if (empty) 0 else @intCast(ll[0]);
+                                const data_gas: u64 = @as(u64, len_usize) * GasConstants.LogDataGas;
+                                const gas_after = verified_ops.chargeGasChecked(Gas, gas, data_gas) orelse {
+                                    @branchHint(.cold);
+                                    return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                                };
+                                const off_usize: usize = if (empty) 0 else @intCast(t0);
+                                var topics: [4]u256 = undefined;
+                                inline for (0..topic_count) |j| topics[j] = sp[2 + j];
+                                const new_sp = sp + (2 + topic_count);
+                                const data: []const u8 = if (empty) &.{} else ctx.frame.memory.flat.data[off_usize .. off_usize + len_usize];
+                                ctx.evm.emit_log(ctx.frame.contract_address, topics[0..topic_count], data) catch {
+                                    @branchHint(.cold);
+                                    flush(ctx, new_sp, gas_after, new_sp[0]);
+                                    return .allocation_error;
+                                };
+                                return next(ctx, pc + 1, new_sp, gas_after, new_sp[0]);
+                            }
+                        }
+                    }
+                    return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                }
+            }.run;
+        }
+
         fn makeHalt(comptime op: u8, comptime code: ExitCode) Handler {
             return &struct {
                 fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
@@ -1149,6 +1536,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
                     0x1B => makeBinary(0x1B, opShlFn),
                     0x1C => makeBinary(0x1C, opShrFn),
                     0x1D => makeBinary(0x1D, opSarFn),
+                    0x20 => &opKeccak,
                     0x30 => &opAddress,
                     0x32 => &opOrigin,
                     0x33 => &opCaller,
@@ -1157,23 +1545,28 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
                     0x36 => &opCalldatasize,
                     0x37 => &opCalldatacopy,
                     0x38 => &opCodesize,
+                    0x39 => &opCodecopy,
                     0x3D => &opReturndatasize,
                     0x3E => &opReturndatacopy,
                     0x42 => &opTimestamp,
                     0x43 => &opNumber,
                     0x46 => &opChainid,
+                    0x47 => &opSelfbalance,
                     0x48 => &opBasefee,
                     0x50 => &opPop,
                     0x51 => &opMload,
                     0x52 => &opMstore,
                     0x53 => &opMstore8,
                     0x54 => &opSload,
+                    0x55 => &opSstore,
                     0x56 => &opJump,
                     0x57 => &opJumpi,
                     0x58 => &opPc,
                     0x59 => &opMsize,
                     0x5A => &opGas,
                     0x5B => &opJumpdest,
+                    0x5C => &opTload,
+                    0x5D => &opTstore,
                     0x5E => &opMcopy,
                     0x5F => &opPush0,
                     0x60 => makePush(1),
@@ -1189,6 +1582,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
                     0x84...0x8F => &opDupN,
                     0x90...0x93 => makeSwap(op - 0x8F),
                     0x94...0x9F => &opSwapN,
+                    0xA0...0xA4 => makeLog(op - 0xA0),
                     0xF3 => makeHalt(0xF3, .@"return"),
                     0xFD => makeHalt(0xFD, .revert),
                     else => &opDelegate,
@@ -1206,6 +1600,32 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type) type {
                 .never_inline,
                 table[ctx.code_ptr[0]],
                 .{ ctx, ctx.code_ptr, sp, ctx.frame.gas_remaining, tos[0], tos[1], tos[2], tos[3] },
+            );
+        }
+
+        /// Execute one Visit #1 basic block starting at `start_pc` in `single_block` mode.
+        pub fn runBlock(ctx: *Context, start_pc: usize) ExitCode {
+            ctx.yielded = false;
+            var pc_off = start_pc;
+            var gas = ctx.frame.gas_remaining;
+            if (ctx.code_ptr[pc_off] == 0x5B) {
+                gas -= jumpdest_gas;
+                if (gas < 0) {
+                    ctx.frame.gas_remaining = 0;
+                    return .out_of_gas;
+                }
+                pc_off += 1;
+            }
+            if (pc_off >= ctx.code_len) {
+                ctx.frame.gas_remaining = gas;
+                return .stop;
+            }
+            const sp = ctx.frame.stack.stack_ptr;
+            const tos = handler_abi.toLimbs(Word, sp[0]);
+            return @call(
+                .never_inline,
+                table[ctx.code_ptr[pc_off]],
+                .{ ctx, ctx.code_ptr + pc_off, sp, gas, tos[0], tos[1], tos[2], tos[3] },
             );
         }
     };

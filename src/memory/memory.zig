@@ -74,11 +74,18 @@ pub fn Memory(config: MemoryConfig) type {
 
         /// Inline buffer and upgrade slot for frames that stay small (<= 4 KiB).
         /// A frame whose memory stays within `inline_buffer_bytes` touches neither
-        /// the reservation pool nor `mmap`/`mprotect`; exceeding it upgrades cleanly.
+        /// the reservation pool nor `mmap`/`mprotect`; exceeding it upgrades cleanly
+        /// into a pooled `Reservation` when `pool_ops` is set.
         pub const inline_buffer_bytes: usize = 4096;
+        pub const PoolOps = struct {
+            acquire: *const fn (*anyopaque) MemoryError!*std.ArrayList(u8),
+            release: *const fn (*anyopaque, *std.ArrayList(u8)) void,
+        };
         pub const InlineBacking = struct {
             list: std.ArrayList(u8),
             reservation: Reservation,
+            pool_ctx: ?*anyopaque = null,
+            pool_ops: ?*const PoolOps = null,
             buf: [inline_buffer_bytes]u8 align(32),
         };
 
@@ -174,6 +181,28 @@ pub fn Memory(config: MemoryConfig) type {
         pub fn init_inline(backing: *InlineBacking) Self {
             backing.list = std.ArrayList(u8).initBuffer(&backing.buf);
             backing.reservation = .{ .list = .empty, .reserved = 0 };
+            backing.pool_ctx = null;
+            backing.pool_ops = null;
+            return Self{
+                .flat = if (comptime is_flat) .{ .data = &backing.buf, .len = 0 } else .{},
+                .checkpoint = 0,
+                .owns_buffer = false,
+                .reserved = false,
+                .inline_small = true,
+                .buffer_ptr = &backing.list,
+            };
+        }
+
+        /// Like `init_inline`, but exceeding `inline_buffer_bytes` acquires a reusable
+        /// `Reservation` from `pool_ops` instead of mapping a fresh one per frame.
+        pub fn init_inline_pooled(
+            backing: *InlineBacking,
+            pool_ctx: *anyopaque,
+            pool_ops: *const PoolOps,
+        ) Self {
+            backing.list = std.ArrayList(u8).initBuffer(&backing.buf);
+            backing.pool_ctx = pool_ctx;
+            backing.pool_ops = pool_ops;
             return Self{
                 .flat = if (comptime is_flat) .{ .data = &backing.buf, .len = 0 } else .{},
                 .checkpoint = 0,
@@ -264,7 +293,16 @@ pub fn Memory(config: MemoryConfig) type {
             const old_len = self.flat.len;
             if (new_len > old_len) {
                 const data = self.flat.data;
-                if (offset > old_len) @memset(data[old_len..offset], 0);
+                if (offset > old_len) {
+                    const gap = offset - old_len;
+                    if (gap == 32) {
+                        @memset(data[old_len..][0..32], 0);
+                    } else if (gap == 64) {
+                        @memset(data[old_len..][0..64], 0);
+                    } else {
+                        @memset(data[old_len..offset], 0);
+                    }
+                }
                 if (end < new_len) @memset(data[end..new_len], 0);
                 self.buffer_ptr.items.len = new_len;
                 self.flat.len = new_len;
@@ -391,6 +429,18 @@ pub fn Memory(config: MemoryConfig) type {
         fn upgradeInline(self: *Self, allocator: std.mem.Allocator, required_total: usize) !void {
             const backing: *InlineBacking = @alignCast(@fieldParentPtr("list", self.buffer_ptr));
             const old_len = backing.list.items.len;
+            if (backing.pool_ops) |ops| {
+                const ctx = backing.pool_ctx.?;
+                const pooled = try ops.acquire(ctx);
+                errdefer ops.release(ctx, pooled);
+                try Reservation.commit(pooled, required_total);
+                if (old_len > 0) @memcpy(pooled.items.ptr[0..old_len], backing.buf[0..old_len]);
+                pooled.items.len = old_len;
+                self.buffer_ptr = pooled;
+                self.inline_small = false;
+                self.reserved = true;
+                return;
+            }
             const use_reservation = comptime (Reservation.supported and MEMORY_LIMIT <= 64 * 1024 * 1024);
             if (comptime use_reservation) {
                 const reserve_size = std.mem.alignForward(usize, MEMORY_LIMIT + 1, Reservation.granule);

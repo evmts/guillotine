@@ -140,17 +140,25 @@ pub const UndoLog = struct {
         }
     }
 
-    /// True when the newest record in the current snapshot (`len > min_len`) is
-    /// already a live entry for the exact same `(kind, layer, key)` slot. In that
-    /// case a subsequent overwrite to the same slot within the same snapshot does
-    /// not need another undo record because rolling back to `min_len` will still
-    /// restore the earlier original value.
+    /// True when one of the newest live slot records in the current snapshot
+    /// (`len > min_len`, up to 4 back across consecutive slot records) already
+    /// records the exact same `(kind, layer, key)` slot. In that case a later
+    /// overwrite within the same snapshot needs no duplicate undo record because
+    /// rolling back to `min_len` still restores the earlier original value.
     pub inline fn isTopLiveSlot(self: *const UndoLog, min_len: usize, comptime kind: Kind, layer: Layer, key: SlotKey) bool {
-        if (self.tags.items.len <= min_len) return false;
-        const tag = self.tags.items[self.tags.items.len - 1];
-        if (!tag.live or tag.kind != kind or tag.layer != layer) return false;
-        const entry = self.slots.items[self.slots.items.len - 1];
-        return entry.key.eql(key);
+        var tag_idx = self.tags.items.len;
+        var slot_idx = self.slots.items.len;
+        var checked: usize = 0;
+        while (tag_idx > min_len and checked < 4) : (checked += 1) {
+            tag_idx -= 1;
+            const tag = self.tags.items[tag_idx];
+            if (tag.kind != kind) return false;
+            slot_idx -= 1;
+            if (tag.live and tag.kind == kind and tag.layer == layer and self.slots.items[slot_idx].key.eql(key)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Record an account write in space reserved by `reserve(.account)`.

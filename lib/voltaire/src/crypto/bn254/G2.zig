@@ -15,6 +15,19 @@ pub const GENERATOR = curve_parameters.G2_GENERATOR;
 pub const FROBENIUS_X_COEFF = curve_parameters.FROBENIUS_G2_X_COEFF;
 pub const FROBENIUS_Y_COEFF = curve_parameters.FROBENIUS_G2_Y_COEFF;
 
+const FROB2_X_SCALAR: FpMont = blk: {
+    const c = FROBENIUS_X_COEFF.frobeniusMap().mul(&FROBENIUS_X_COEFF);
+    if (c.u1.value != 0) @compileError("expected scalar G2 frobenius2 X coeff");
+    break :blk c.u0;
+};
+const FROB2_Y_SCALAR: FpMont = blk: {
+    const c = FROBENIUS_Y_COEFF.frobeniusMap().mul(&FROBENIUS_Y_COEFF);
+    if (c.u1.value != 0) @compileError("expected scalar G2 frobenius2 Y coeff");
+    break :blk c.u0;
+};
+const FROB3_X_COEFF: Fp2Mont = FROBENIUS_X_COEFF.scalarMul(&FROB2_X_SCALAR);
+const FROB3_Y_COEFF: Fp2Mont = FROBENIUS_Y_COEFF.scalarMul(&FROB2_Y_SCALAR);
+
 pub fn isInfinity(self: *const G2) bool {
     return self.z.u0.value == 0 and self.z.u1.value == 0;
 }
@@ -30,7 +43,7 @@ pub fn init(x: *const Fp2Mont, y: *const Fp2Mont, z: *const Fp2Mont) !G2 {
         return error.InvalidPoint;
     }
     // CRITICAL: Check subgroup membership to prevent wrong-subgroup attacks
-    if (!point.isInSubgroup()) {
+    if (!point.isInSubgroupOnCurve()) {
         return error.NotInSubgroup;
     }
     return point;
@@ -97,19 +110,15 @@ pub fn mulByCurveParamT(self: *const G2) G2 {
 }
 
 pub fn isInSubgroup(self: *const G2) bool {
-    // For BN254, G2 points are in the correct subgroup if [r]P = O
-    // where r is the order of the scalar field (FR_MOD) and O is infinity
-    // you can reduce this to a smaller exponent check by using the frobenius map
-    // we use the shortest vector as given by https://eprint.iacr.org/2022/348.pdf
+    if (self.isInfinity()) return true;
+    if (!self.isOnCurve()) return false;
+    return self.isInSubgroupOnCurve();
+}
 
-    // If point is infinity, it's in the subgroup
-    if (self.isInfinity()) {
-        return true;
-    }
-
-    if (!self.isOnCurve()) {
-        return false;
-    }
+/// Shortest-vector subgroup check (https://eprint.iacr.org/2022/348.pdf)
+/// for a point already verified to lie on the twist curve.
+pub fn isInSubgroupOnCurve(self: *const G2) bool {
+    if (self.isInfinity()) return true;
 
     const point_times_t = self.mulByCurveParamT();
     const point_times_2t = point_times_t.double();
@@ -117,9 +126,26 @@ pub fn isInSubgroup(self: *const G2) bool {
 
     const lhs = point_times_tp1
         .add(&point_times_t.frobenius())
-        .add(&point_times_t.frobenius().frobenius());
-    const rhs = point_times_2t.frobenius().frobenius().frobenius();
+        .add(&point_times_t.frobenius2());
+    const rhs = point_times_2t.frobenius3();
 
+    return lhs.equal(&rhs);
+}
+
+/// Verifies G2 subgroup membership for an on-curve point `self` given `t_6tp2 = [6t + 2]self`
+/// already computed by the Miller loop. Because `#E'(Fp2) = r * (2p - r)` satisfies
+/// `gcd(6, #E'(Fp2)) == 1`, multiplying the shortest-vector check by 6 is an exact equivalence:
+/// `[6t + 6]Q + psi([6t]Q) + psi^2([6t]Q) == psi^3([12t]Q)`.
+pub fn isInSubgroupFromSixTPlusTwo(self: *const G2, t_6tp2: *const G2) bool {
+    const q2 = self.double();
+    const q4 = q2.double();
+    const q_6t = t_6tp2.add(&q2.neg());
+    const q_6tp6 = t_6tp2.add(&q4);
+    const q_12t = q_6t.double();
+    const lhs = q_6tp6
+        .add(&q_6t.frobenius())
+        .add(&q_6t.frobenius2());
+    const rhs = q_12t.frobenius3();
     return lhs.equal(&rhs);
 }
 
@@ -361,6 +387,24 @@ pub fn frobenius(self: *const G2) G2 {
     return G2{
         .x = self.x.frobeniusMap().mul(&FROBENIUS_X_COEFF),
         .y = self.y.frobeniusMap().mul(&FROBENIUS_Y_COEFF),
+        .z = self.z.frobeniusMap(),
+    };
+}
+
+/// Applies the G2 Frobenius endomorphism twice using scalar Fp coefficients.
+pub fn frobenius2(self: *const G2) G2 {
+    return G2{
+        .x = self.x.scalarMul(&FROB2_X_SCALAR),
+        .y = self.y.scalarMul(&FROB2_Y_SCALAR),
+        .z = self.z,
+    };
+}
+
+/// Applies the G2 Frobenius endomorphism three times in one pass.
+pub fn frobenius3(self: *const G2) G2 {
+    return G2{
+        .x = self.x.frobeniusMap().mul(&FROB3_X_COEFF),
+        .y = self.y.frobeniusMap().mul(&FROB3_Y_COEFF),
         .z = self.z.frobeniusMap(),
     };
 }

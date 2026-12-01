@@ -393,11 +393,10 @@ fn readG1(bytes: *const [64]u8) !G1 {
     return G1.init(&x, &y, &FpMont.ONE);
 }
 
-/// Decodes an EIP-197 G2 point. Each Fp2 element `c0 + c1*u` is encoded
-/// imaginary part first: `x_c1 || x_c0 || y_c1 || y_c0`.
-/// All zeros is the point at infinity. Every coordinate must be canonical
-/// (< p) and the point must be on the twist and in the order-r subgroup.
-fn readG2(bytes: *const [128]u8) !G2 {
+/// Decodes an EIP-197 G2 point checking canonical coordinates and the twist
+/// curve equation only; caller is responsible for verifying order-r subgroup
+/// membership (either via `isInSubgroupOnCurve` or `multiMillerLoopChecked`).
+fn readG2OnCurve(bytes: *const [128]u8) !G2 {
     const x_imag = try readFp(bytes[0..32]);
     const x_real = try readFp(bytes[32..64]);
     const y_imag = try readFp(bytes[64..96]);
@@ -405,7 +404,9 @@ fn readG2(bytes: *const [128]u8) !G2 {
     const x = Fp2Mont.init(&x_real, &x_imag);
     const y = Fp2Mont.init(&y_real, &y_imag);
     if (x.equal(&Fp2Mont.ZERO) and y.equal(&Fp2Mont.ZERO)) return G2.INFINITY;
-    return G2.init(&x, &y, &Fp2Mont.ONE);
+    const point = G2.initUnchecked(&x, &y, &Fp2Mont.ONE);
+    if (!point.isOnCurve()) return error.InvalidPoint;
+    return point;
 }
 
 /// Writes an affine G1 point as `x || y`; infinity is 64 zero bytes.
@@ -452,26 +453,33 @@ pub fn bn254Pairing(input: []const u8) !bool {
     var chunk: [pairing_mod.MULTI_MILLER_CHUNK]Pair = undefined;
     var n: usize = 0;
     var active: usize = 0;
+    var has_f = false;
     var f = Fp12Mont.ONE;
 
     var offset: usize = 0;
     while (offset < input.len) : (offset += 192) {
         const g1 = try readG1(input[offset..][0..64]);
-        const g2 = try readG2(input[offset + 64 ..][0..128]);
-        if (g1.isInfinity() or g2.isInfinity()) continue;
+        const g2 = try readG2OnCurve(input[offset + 64 ..][0..128]);
+        if (g2.isInfinity()) continue;
+        if (g1.isInfinity()) {
+            // EIP-197 requires G2 subgroup validation even when G1 is infinity.
+            if (!g2.isInSubgroupOnCurve()) return error.NotInSubgroup;
+            continue;
+        }
         chunk[n] = .{ .g1 = g1, .g2 = g2 };
         n += 1;
         active += 1;
         if (n == chunk.len) {
-            const partial = try multiMillerLoop(chunk[0..n]);
-            f.mulAssign(&partial);
+            const partial = try pairing_mod.multiMillerLoopChecked(chunk[0..n]);
+            f = if (has_f) f.mul(&partial) else partial;
+            has_f = true;
             n = 0;
         }
     }
     if (active == 0) return true;
     if (n > 0) {
-        const partial = try multiMillerLoop(chunk[0..n]);
-        f.mulAssign(&partial);
+        const partial = try pairing_mod.multiMillerLoopChecked(chunk[0..n]);
+        f = if (has_f) f.mul(&partial) else partial;
     }
     const result = try pairing_mod.finalExponentiation(&f);
     return result.equal(&Fp12Mont.ONE);

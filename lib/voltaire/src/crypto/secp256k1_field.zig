@@ -8,7 +8,13 @@
 //! signature recovery inputs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const modinv = @import("secp256k1_modinv.zig");
+
+const use_x86_adx = builtin.cpu.arch == .x86_64 and
+    (builtin.os.tag == .linux or builtin.os.tag == .macos) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .adx) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .bmi2);
 
 pub const P: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F;
 
@@ -21,21 +27,15 @@ pub const beta: u256 = 0x7AE96A2B657C07106E64479EAC3434E99CF0497512F58995C1396C2
 
 /// Adds canonical field elements.
 pub inline fn feAdd(a: u256, b: u256) u256 {
-    return reduceOnce(@addWithOverflow(a, b));
-}
-
-// Reduces a 257-bit value below 2p, given as its low 256 bits and bit 256.
-// With p = 2^256 - fold, the value is at least p exactly when adding fold
-// reaches 2^256, and then the wrapped sum is the value minus p.
-inline fn reduceOnce(value: struct { u256, u1 }) u256 {
-    const shifted = @addWithOverflow(value[0], @as(u256, fold));
-    return if (value[1] | shifted[1] != 0) shifted[0] else value[0];
+    const sum: u256 = a +% b;
+    const shifted: u320 = @as(u320, a) + @as(u320, b) + fold;
+    return if ((shifted >> 256) != 0) @truncate(shifted) else sum;
 }
 
 /// Subtracts canonical field elements.
 pub inline fn feSub(a: u256, b: u256) u256 {
     const diff = @subWithOverflow(a, b);
-    return if (diff[1] != 0) diff[0] +% P else diff[0];
+    return if (diff[1] != 0) diff[0] -% fold else diff[0];
 }
 
 /// Halves a canonical field element: (a + p) / 2 when a is odd.
@@ -59,48 +59,6 @@ inline fn limbs(a: u256) [4]u64 {
     };
 }
 
-inline fn pack(l: [4]u64) u256 {
-    return @as(u256, l[0]) | (@as(u256, l[1]) << 64) | (@as(u256, l[2]) << 128) | (@as(u256, l[3]) << 192);
-}
-
-// a * b for a 256-bit a and a 64-bit b, as five limbs.
-inline fn mulLimb(a: [4]u64, b: u64) [5]u64 {
-    var low: [4]u64 = undefined;
-    var high: [4]u64 = undefined;
-    inline for (0..4) |i| {
-        const wide = @as(u128, a[i]) * b;
-        low[i] = @truncate(wide);
-        high[i] = @truncate(wide >> 64);
-    }
-    // The product is low[0] + upper * 2^64. It is below 2^320, so the sum
-    // of the two staggered limb rows fits in four limbs.
-    const upper = limbs(pack(.{ low[1], low[2], low[3], high[3] }) + pack(.{ high[0], high[1], high[2], 0 }));
-    return .{ low[0], upper[0], upper[1], upper[2], upper[3] };
-}
-
-// Reduces a 512-bit product (little-endian limbs) to a canonical element.
-inline fn reduceWide(t: [8]u64) u256 {
-    // The high half carries a factor of 2^256 ≡ fold. The fold is 33 bits,
-    // so the fifth limb of high * fold is below 2^33.
-    const folded = mulLimb(.{ t[4], t[5], t[6], t[7] }, fold);
-    const first = @addWithOverflow(pack(.{ t[0], t[1], t[2], t[3] }), pack(.{ folded[0], folded[1], folded[2], folded[3] }));
-    // The fifth limb folds again. Its product with fold is below 2^66 and is
-    // added without waiting for the carry of the first sum.
-    const second = @addWithOverflow(first[0], @as(u256, @as(u128, folded[4]) * fold));
-    const s = limbs(second[0]);
-
-    // Each carry out is one more 2^256 ≡ fold, at most 2^34 in total. Adding
-    // it almost never carries past the low limb, and the result is at least
-    // p only when the top limb is all ones, so the common case ends here.
-    const carries = @as(u64, first[1]) + second[1];
-    const low = @addWithOverflow(s[0], carries * fold);
-    if (low[1] != 0 or s[3] == std.math.maxInt(u64)) {
-        @branchHint(.unlikely);
-        return reduceCarries(second[0], carries);
-    }
-    return pack(.{ low[0], s[1], s[2], s[3] });
-}
-
 // Canonical value of low + carries * 2^256 for carries of at most 2.
 fn reduceCarries(low: u256, carries: u64) u256 {
     const first = @addWithOverflow(low, @as(u256, carries * fold));
@@ -109,37 +67,158 @@ fn reduceCarries(low: u256, carries: u64) u256 {
     return if (second >= P) second - P else second;
 }
 
-/// Reduces a 512-bit value modulo p.
-pub fn reduce512(value: u512) u256 {
-    var t: [8]u64 = undefined;
-    inline for (0..8) |i| t[i] = @truncate(value >> (64 * i));
-    return reduceWide(t);
+/// Reduces a 512-bit value modulo p using the Solinas identity `2^256 ≡ fold (mod p)`.
+pub inline fn reduce512(value: u512) u256 {
+    const lo: u256 = @truncate(value);
+    const hi: u256 = @truncate(value >> 256);
+    const sum: u320 = if (comptime builtin.cpu.arch == .aarch64)
+        @as(u320, lo) + (@as(u320, hi) << 32) + @as(u320, hi) * 977
+    else
+        @as(u320, lo) + @as(u320, hi) * fold;
+    const sum_lo: u256 = @truncate(sum);
+    const sum_hi: u64 = @intCast(sum >> 256);
+    const folded: u320 = @as(u320, sum_lo) + @as(u128, sum_hi) * fold;
+    const body: u256 = @truncate(folded);
+    const carry: u64 = @intCast(folded >> 256);
+    const s3: u64 = @truncate(body >> 192);
+    if (carry != 0 or s3 == std.math.maxInt(u64)) {
+        @branchHint(.unlikely);
+        return reduceCarries(body, carry);
+    }
+    return body;
+}
+
+const fe_sqr_n_adx_asm =
+    \\push %rbp
+    \\push %rbx
+    \\push %r12
+    \\push %r13
+    \\push %r14
+    \\push %r15
+    \\push %rsi
+    \\mov %rdi, %rsi
+    \\1:
+    \\mov 0(%rsi), %rdx
+    \\mulx 8(%rsi), %r9, %r10
+    \\mulx 16(%rsi), %rax, %r11
+    \\add %rax, %r10
+    \\mulx 24(%rsi), %rax, %r12
+    \\adc %rax, %r11
+    \\adc $0, %r12
+    \\xor %ebp, %ebp
+    \\mov 8(%rsi), %rdx
+    \\mulx 16(%rsi), %rax, %rbx
+    \\adcx %rax, %r11
+    \\adox %rbx, %r12
+    \\mulx 24(%rsi), %rax, %r13
+    \\adcx %rax, %r12
+    \\adox %rbp, %r13
+    \\adcx %rbp, %r13
+    \\mov 16(%rsi), %rdx
+    \\mulx 24(%rsi), %rax, %r14
+    \\add %rax, %r13
+    \\adc $0, %r14
+    \\xor %r15d, %r15d
+    \\add %r9, %r9
+    \\adc %r10, %r10
+    \\adc %r11, %r11
+    \\adc %r12, %r12
+    \\adc %r13, %r13
+    \\adc %r14, %r14
+    \\adc $0, %r15
+    \\mov 0(%rsi), %rdx
+    \\mulx %rdx, %r8, %rax
+    \\add %rax, %r9
+    \\mov 8(%rsi), %rdx
+    \\mulx %rdx, %rax, %rbx
+    \\adc %rax, %r10
+    \\adc %rbx, %r11
+    \\mov 16(%rsi), %rdx
+    \\mulx %rdx, %rax, %rbx
+    \\adc %rax, %r12
+    \\adc %rbx, %r13
+    \\mov 24(%rsi), %rdx
+    \\mulx %rdx, %rax, %rbx
+    \\adc %rax, %r14
+    \\adc %rbx, %r15
+    \\movabs $0x1000003D1, %rdx
+    \\xor %ecx, %ecx
+    \\mulx %r12, %rax, %rbx
+    \\adcx %rax, %r8
+    \\adox %rbx, %r9
+    \\mulx %r13, %rax, %rbx
+    \\adcx %rax, %r9
+    \\adox %rbx, %r10
+    \\mulx %r14, %rax, %rbx
+    \\adcx %rax, %r10
+    \\adox %rbx, %r11
+    \\mulx %r15, %rax, %rbx
+    \\adcx %rax, %r11
+    \\adox %rcx, %rbx
+    \\adcx %rcx, %rbx
+    \\mulx %rbx, %rax, %rcx
+    \\add %rax, %r8
+    \\adc %rcx, %r9
+    \\adc $0, %r10
+    \\adc $0, %r11
+    \\sbb %rax, %rax
+    \\and %rdx, %rax
+    \\add %rax, %r8
+    \\adc $0, %r9
+    \\adc $0, %r10
+    \\adc $0, %r11
+    \\mov %r8, %rax
+    \\mov %r9, %rbx
+    \\mov %r10, %rcx
+    \\mov %r11, %rdi
+    \\add %rdx, %rax
+    \\adc $0, %rbx
+    \\adc $0, %rcx
+    \\adc $0, %rdi
+    \\cmovc %rax, %r8
+    \\cmovc %rbx, %r9
+    \\cmovc %rcx, %r10
+    \\cmovc %rdi, %r11
+    \\mov %r8, 0(%rsi)
+    \\mov %r9, 8(%rsi)
+    \\mov %r10, 16(%rsi)
+    \\mov %r11, 24(%rsi)
+    \\subq $1, (%rsp)
+    \\jnz 1b
+    \\add $8, %rsp
+    \\pop %r15
+    \\pop %r14
+    \\pop %r13
+    \\pop %r12
+    \\pop %rbx
+    \\pop %rbp
+    \\ret
+;
+
+/// Zero-spill SysV x86_64 ADX+BMI2 repeated modular squaring (`n >= 1`) mod secp256k1 P.
+fn feSqrNAdxImpl() callconv(.naked) void {
+    asm volatile (fe_sqr_n_adx_asm);
+}
+
+const FeSqrNFn = *const fn (*[4]u64, usize) callconv(.c) void;
+
+inline fn feSqrNAdx(inout: *[4]u64, n: usize) void {
+    @as(FeSqrNFn, @ptrCast(&feSqrNAdxImpl))(inout, n);
+}
+
+inline fn pack(l: [4]u64) u256 {
+    return @as(u256, l[0]) | (@as(u256, l[1]) << 64) | (@as(u256, l[2]) << 128) | (@as(u256, l[3]) << 192);
 }
 
 /// Multiplies two 256-bit values modulo p. Inputs need not be canonical;
 /// the result is.
-pub fn feMul(a: u256, b: u256) u256 {
-    const x = limbs(a);
-    const y = limbs(b);
-    var t: [8]u64 = undefined;
-    // Limbs i..i+3 of the partial product after row i-1.
-    var window: [4]u64 = @splat(0);
-    inline for (0..4) |i| {
-        const row = mulLimb(x, y[i]);
-        const sum = @addWithOverflow(pack(window), pack(.{ row[0], row[1], row[2], row[3] }));
-        const s = limbs(sum[0]);
-        t[i] = s[0];
-        // The partial product x * y[0..i] is below 2^(64*(i+5)), so its top
-        // limb absorbs the carry without wrapping.
-        window = .{ s[1], s[2], s[3], row[4] + sum[1] };
-    }
-    inline for (0..4) |i| t[4 + i] = window[i];
-    return reduceWide(t);
+pub inline fn feMul(a: u256, b: u256) u256 {
+    return reduce512(@as(u512, a) * b);
 }
 
 /// Squares a 256-bit value modulo p. The six cross products are computed
 /// once and doubled, so squaring takes ten limb products instead of sixteen.
-pub fn feSqr(a: u256) u256 {
+pub inline fn feSqr(a: u256) u256 {
     const x = limbs(a);
 
     // Cross products x[i]*x[j] for i < j, as rows at limbs 1, 3 and 5:
@@ -160,14 +239,17 @@ pub fn feSqr(a: u256) u256 {
     inline for (0..4) |i| diagonal |= @as(u512, @as(u128, x[i]) * x[i]) << (128 * i);
 
     // a^2 = diagonal + 2 * cross * 2^64, which is below 2^512.
-    const square = diagonal + (@as(u512, cross) << 65);
-    var t: [8]u64 = undefined;
-    inline for (0..8) |i| t[i] = @truncate(square >> (64 * i));
-    return reduceWide(t);
+    return reduce512(diagonal + (@as(u512, cross) << 65));
 }
 
 /// Squares `a` `n` times.
 pub fn feSqrN(a: u256, n: usize) u256 {
+    if (n == 0) return a;
+    if (comptime use_x86_adx) {
+        var cur = limbs(a);
+        feSqrNAdx(&cur, n);
+        return pack(cur);
+    }
     var result = a;
     for (0..n) |_| result = feSqr(result);
     return result;

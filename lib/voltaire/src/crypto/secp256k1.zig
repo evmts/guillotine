@@ -155,22 +155,27 @@ const JacobianPoint = struct {
         return .{ .x = point.x, .y = point.y, .z = 1 };
     }
 
-    fn double(self: JacobianPoint) JacobianPoint {
-        if (self.z == 0 or self.y == 0) return infinity;
-
+    inline fn doubleInPlace(self: *JacobianPoint) void {
+        if (self.z == 0 or self.y == 0) {
+            self.* = infinity;
+            return;
+        }
         // For a=0, with L = (3/2)X² and T = XY², the double is
-        // (L² - 2T, L(T - X') - Y⁴, YZ): the textbook (X', Y', Z') scaled by
-        // (1/4, 1/8, 1/2), which names the same point (3M + 4S).
+        // (L² - 2T, L(T - X') - Y⁴, YZ) (3M + 4S).
         const xx = feSqr(self.x);
         const yy = feSqr(self.y);
         const l = feAdd(xx, feHalf(xx));
         const t = feMul(self.x, yy);
         const x = feSub(feSub(feSqr(l), t), t);
-        return .{
-            .x = x,
-            .y = feSub(feMul(l, feSub(t, x)), feSqr(yy)),
-            .z = feMul(self.y, self.z),
-        };
+        self.x = x;
+        self.z = feMul(self.y, self.z);
+        self.y = feSub(feMul(l, feSub(t, x)), feSqr(yy));
+    }
+
+    fn double(self: JacobianPoint) JacobianPoint {
+        var out = self;
+        out.doubleInPlace();
+        return out;
     }
 
     fn addAffine(self: JacobianPoint, rhs: AffinePoint) JacobianPoint {
@@ -178,35 +183,39 @@ const JacobianPoint = struct {
         return self.addXY(rhs.x, rhs.y);
     }
 
-    // Mixed addition of the finite affine point (x, y) (8M + 3S).
-    fn addXY(self: JacobianPoint, x: u256, y: u256) JacobianPoint {
-        if (self.z == 0) return .{ .x = x, .y = y, .z = 1 };
-
-        // y*Z does not wait for Z², which shortens the dependency chain.
+    // Mixed addition of the finite affine point (x, y) in place (8M + 3S).
+    inline fn addXYInPlace(self: *JacobianPoint, x: u256, y: u256) void {
+        if (self.z == 0) {
+            self.* = .{ .x = x, .y = y, .z = 1 };
+            return;
+        }
         const zz = feSqr(self.z);
         const x2 = feMul(x, zz);
         const s2 = feMul(feMul(y, self.z), zz);
-        return self.addScaled(self.x, self.y, x2, s2, self.z);
+        self.addScaledInPlace(self.x, self.y, x2, s2, self.z);
     }
 
-    // Addition of a Jacobian point whose Z² and Z³ are cached (11M + 3S).
-    // `negate` adds the inverse of `rhs` instead.
-    fn addCached(self: JacobianPoint, rhs: CachedPoint, negate: bool) JacobianPoint {
-        if (rhs.z == 0) return self;
-        const y = if (negate) feNeg(rhs.y) else rhs.y;
-        if (self.z == 0) return .{ .x = rhs.x, .y = y, .z = rhs.z };
-
-        const zz = feSqr(self.z);
-        const x1 = feMul(self.x, rhs.zz);
-        const x2 = feMul(rhs.x, zz);
-        const s1 = feMul(self.y, rhs.zzz);
-        const s2 = feMul(feMul(y, self.z), zz);
-        return self.addScaled(x1, s1, x2, s2, feMul(self.z, rhs.z));
+    // Mixed addition of the finite affine point (x, y) (8M + 3S).
+    fn addXY(self: JacobianPoint, x: u256, y: u256) JacobianPoint {
+        var out = self;
+        out.addXYInPlace(x, y);
+        return out;
     }
 
-    fn cached(self: JacobianPoint) CachedPoint {
-        const zz = feSqr(self.z);
-        return .{ .x = self.x, .y = self.y, .z = self.z, .zz = zz, .zzz = feMul(zz, self.z) };
+    // Mixed addition of the finite affine point (x, y) (Z=1) into `self`, whose
+    // true Jacobian Z is `self.z * global_z` (9M + 3S). Preserves the `global_z`
+    // factor in the returned point's Z coordinate.
+    fn addXYGlobalZInPlace(self: *JacobianPoint, x: u256, y: u256, global_z: u256) void {
+        if (self.z == 0) {
+            const gz2 = feSqr(global_z);
+            self.* = .{ .x = feMul(x, gz2), .y = feMul(y, feMul(gz2, global_z)), .z = 1 };
+            return;
+        }
+        const z_eff = feMul(self.z, global_z);
+        const zz = feSqr(z_eff);
+        const x2 = feMul(x, zz);
+        const s2 = feMul(feMul(y, z_eff), zz);
+        self.addScaledInPlace(self.x, self.y, x2, s2, self.z);
     }
 
     fn add(self: JacobianPoint, rhs: JacobianPoint) JacobianPoint {
@@ -219,23 +228,25 @@ const JacobianPoint = struct {
         const x2 = feMul(rhs.x, zz1);
         const s1 = feMul(feMul(self.y, zz2), rhs.z);
         const s2 = feMul(feMul(rhs.y, zz1), self.z);
-        return self.addScaled(x1, s1, x2, s2, feMul(self.z, rhs.z));
+        var out = self;
+        out.addScaledInPlace(x1, s1, x2, s2, feMul(self.z, rhs.z));
+        return out;
     }
 
-    fn addScaled(self: JacobianPoint, x1: u256, s1: u256, x2: u256, s2: u256, z: u256) JacobianPoint {
+    inline fn addScaledInPlace(self: *JacobianPoint, x1: u256, s1: u256, x2: u256, s2: u256, z: u256) void {
         const h = feSub(x2, x1);
         const r = feSub(s2, s1);
-        if (h == 0) return if (r == 0) self.double() else infinity;
-
+        if (h == 0) {
+            if (r == 0) self.doubleInPlace() else self.* = infinity;
+            return;
+        }
         const hh = feSqr(h);
         const hhh = feMul(h, hh);
         const v = feMul(x1, hh);
         const x = feSub(feSub(feSqr(r), hhh), feAdd(v, v));
-        return .{
-            .x = x,
-            .y = feSub(feMul(r, feSub(v, x)), feMul(s1, hhh)),
-            .z = feMul(z, h),
-        };
+        self.x = x;
+        self.y = feSub(feMul(r, feSub(v, x)), feMul(s1, hhh));
+        self.z = feMul(z, h);
     }
 
     fn toAffine(self: JacobianPoint) AffinePoint {
@@ -251,15 +262,6 @@ const JacobianPoint = struct {
     }
 };
 
-// A Jacobian point with Z² and Z³ kept for repeated additions.
-const CachedPoint = struct {
-    x: u256,
-    y: u256,
-    z: u256,
-    zz: u256,
-    zzz: u256,
-};
-
 // A finite affine point in a precomputed table.
 const TablePoint = struct {
     x: u256,
@@ -267,8 +269,9 @@ const TablePoint = struct {
 };
 
 // wNAF widths. A width-w recoding uses the odd multiples 1, 3, ..., 2^(w-1)-1,
-// so its table holds 2^(w-2) points.
-const generator_window = 8;
+// so its table holds 2^(w-2) points. Width 14 (4,096 points, 256 KiB) cuts
+// generator additions to ~17 per 256-bit recovery while fitting in L2 cache.
+const generator_window = 14;
 const generator_table_len = 1 << (generator_window - 2);
 const point_window = 5;
 const point_table_len = 1 << (point_window - 2);
@@ -292,108 +295,168 @@ fn comptimeInverse(comptime value: comptime_int) comptime_int {
     return @mod(t0, p);
 }
 
-// Odd multiples (2i+1)·G in affine coordinates, computed at compile time
-// with arbitrary-precision integers, independently of the runtime field code.
+// Odd multiples (2i+1)·G in affine coordinates, computed at compile time via
+// Co-Z Jacobian stepping and a single modular inversion (Montgomery batch).
 fn buildGeneratorTable() [generator_table_len]TablePoint {
-    @setEvalBranchQuota(1_000_000);
+    @setEvalBranchQuota(50_000_000);
     const p: comptime_int = SECP256K1_P;
     const gx: comptime_int = SECP256K1_GX;
     const gy: comptime_int = SECP256K1_GY;
 
-    // 2G by the affine tangent rule.
-    const tangent = @mod(3 * gx * gx * comptimeInverse(2 * gy), p);
-    const dx = @mod(tangent * tangent - 2 * gx, p);
-    const dy = @mod(tangent * (gx - dx) - gy, p);
+    // 2G at Z = gy, with G rescaled to the same Z = gy: (gx*gy^2, gy^4).
+    const xx = @mod(gx * gx, p);
+    const yy = @mod(gy * gy, p);
+    const l = @mod(3 * xx * comptimeInverse(2), p);
+    const t = @mod(gx * yy, p);
+    const yyyy = @mod(yy * yy, p);
+    var step_x = @mod(l * l - 2 * t, p);
+    var step_y = @mod(l * (t - step_x) - yyyy, p);
 
     var table: [generator_table_len]TablePoint = undefined;
-    var x = gx;
-    var y = gy;
-    for (&table) |*entry| {
-        entry.* = .{ .x = x, .y = y };
-        // Odd multiples below n never share an x coordinate with 2G.
-        const slope = @mod((dy - y) * comptimeInverse(dx - x), p);
-        const next = @mod(slope * slope - x - dx, p);
-        y = @mod(slope * (x - next) - y, p);
-        x = next;
+    var zr: [generator_table_len]u256 = undefined;
+    var cur_x = t;
+    var cur_y = yyyy;
+    var global_z = gy;
+    table[0] = .{ .x = cur_x, .y = cur_y };
+    zr[0] = 1;
+
+    for (1..generator_table_len) |idx| {
+        const h = @mod(step_x - cur_x, p);
+        const r = @mod(step_y - cur_y, p);
+        const hh = @mod(h * h, p);
+        const hhh = @mod(h * hh, p);
+        const v = @mod(cur_x * hh, p);
+        const nx = @mod(r * r - hhh - 2 * v, p);
+        const ny = @mod(r * (v - nx) - cur_y * hhh, p);
+        step_x = @mod(v + hhh, p);
+        step_y = @mod(step_y * hhh, p);
+        global_z = @mod(global_z * h, p);
+        cur_x = nx;
+        cur_y = ny;
+        table[idx] = .{ .x = nx, .y = ny };
+        zr[idx] = h;
     }
+
+    var inv_z = comptimeInverse(global_z);
+    var k: usize = generator_table_len;
+    while (k > 0) {
+        k -= 1;
+        const inv2 = @mod(inv_z * inv_z, p);
+        const inv3 = @mod(inv2 * inv_z, p);
+        table[k] = .{
+            .x = @mod(@as(comptime_int, table[k].x) * inv2, p),
+            .y = @mod(@as(comptime_int, table[k].y) * inv3, p),
+        };
+        if (k > 0) inv_z = @mod(inv_z * @as(comptime_int, zr[k]), p);
+    }
+    if (table[0].x != gx or table[0].y != gy) @compileError("generator table mismatch at G");
     return table;
 }
 
-// The endomorphism image of each generator multiple: lambda·(x, y) = (beta·x, y).
-fn buildEndomorphismTable(comptime table: [generator_table_len]TablePoint) [generator_table_len]TablePoint {
-    @setEvalBranchQuota(100_000);
-    const p: comptime_int = SECP256K1_P;
-    const beta: comptime_int = secp_field.beta;
-    var images: [generator_table_len]TablePoint = undefined;
-    for (&images, table) |*image, entry| {
-        const x: comptime_int = entry.x;
-        image.* = .{ .x = @mod(x * beta, p), .y = entry.y };
-    }
-    return images;
-}
-
 const generator_table = buildGeneratorTable();
-const generator_endo_table = buildEndomorphismTable(generator_table);
 
 // Computes scalar_g·G + scalar_p·P for scalars below n and a finite point P
 // of the curve with canonical coordinates.
-//
-// Both scalars are split with the GLV endomorphism into halves of at most
-// 129 bits, so the sum becomes k1·G + k2·λG + k3·P + k4·λP. The four halves
-// are recoded in wNAF and consumed by one shared doubling chain of about 129
-// steps. Every group operation is complete (it handles infinity, doubling
-// and inverse operands), so the result does not depend on the digits avoiding
-// special cases.
 fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) JacobianPoint {
     const generator = AffinePoint.generator();
     if (point.infinity) return mulDoubleBase(scalar_g, generator, 0, point);
 
     const split_g = secp_scalar.splitLambda(scalar_g);
     const split_p = secp_scalar.splitLambda(scalar_p);
-    var digits: [4][secp_scalar.wnaf_len]i8 = undefined;
+    var digits_g: [2][secp_scalar.wnaf_len]i16 = undefined;
+    var digits_p: [2][secp_scalar.wnaf_len]i8 = undefined;
     const lens = [4]?usize{
-        secp_scalar.wnaf(&digits[0], split_g.k1.magnitude, split_g.k1.negative, generator_window),
-        secp_scalar.wnaf(&digits[1], split_g.k2.magnitude, split_g.k2.negative, generator_window),
-        secp_scalar.wnaf(&digits[2], split_p.k1.magnitude, split_p.k1.negative, point_window),
-        secp_scalar.wnaf(&digits[3], split_p.k2.magnitude, split_p.k2.negative, point_window),
+        secp_scalar.wnafWide(i16, &digits_g[0], split_g.k1.magnitude, split_g.k1.negative, generator_window),
+        secp_scalar.wnafWide(i16, &digits_g[1], split_g.k2.magnitude, split_g.k2.negative, generator_window),
+        secp_scalar.wnaf(&digits_p[0], split_p.k1.magnitude, split_p.k1.negative, point_window),
+        secp_scalar.wnaf(&digits_p[1], split_p.k2.magnitude, split_p.k2.negative, point_window),
     };
     var len: usize = 0;
     for (lens) |half_len| {
-        // A half that does not fit is still a correct split, so the plain
-        // joint multiplication gives the same result.
         len = @max(len, half_len orelse return mulDoubleBase(scalar_g, generator, scalar_p, point));
     }
 
-    // Odd multiples (2i+1)·P and their endomorphism images (beta·X, Y, Z).
-    var table: [point_table_len]CachedPoint = undefined;
-    var endo_table: [point_table_len]CachedPoint = undefined;
-    var current = JacobianPoint.fromAffine(point);
-    const twice = current.double().cached();
-    for (&table, &endo_table, 0..) |*entry, *image, i| {
-        if (i != 0) current = current.addCached(twice, false);
-        entry.* = current.cached();
-        image.* = entry.*;
-        image.x = feMul(entry.x, secp_field.beta);
+    if (point.y == 0) return mulDoubleBase(scalar_g, generator, scalar_p, point);
+    var table: [point_table_len]TablePoint = undefined;
+    var endo_table: [point_table_len]TablePoint = undefined;
+    const global_z = buildOddMultiplesGlobalZ(point, &table) orelse
+        return mulDoubleBase(scalar_g, generator, scalar_p, point);
+    for (0..point_table_len) |idx| {
+        endo_table[idx] = .{ .x = feMul(table[idx].x, secp_field.beta), .y = table[idx].y };
     }
 
     var result = JacobianPoint.infinity;
     var i = len;
     while (i != 0) {
         i -= 1;
-        result = result.double();
-        inline for (.{ generator_table, generator_endo_table }, 0..) |fixed, half| {
-            const digit = digits[half][i];
+        result.doubleInPlace();
+        const dg0 = digits_g[0][i];
+        if (dg0 != 0) {
+            const entry = generator_table[@as(usize, @abs(dg0)) >> 1];
+            result.addXYGlobalZInPlace(entry.x, if (dg0 < 0) feNeg(entry.y) else entry.y, global_z);
+        }
+        const dg1 = digits_g[1][i];
+        if (dg1 != 0) {
+            const entry = generator_table[@as(usize, @abs(dg1)) >> 1];
+            result.addXYGlobalZInPlace(feMul(entry.x, secp_field.beta), if (dg1 < 0) feNeg(entry.y) else entry.y, global_z);
+        }
+        inline for (.{ &table, &endo_table }, 0..) |multiples, half| {
+            const digit = digits_p[half][i];
             if (digit != 0) {
-                const entry = fixed[@abs(digit) >> 1];
-                result = result.addXY(entry.x, if (digit < 0) feNeg(entry.y) else entry.y);
+                const entry = multiples[@as(usize, @abs(digit)) >> 1];
+                result.addXYInPlace(entry.x, if (digit < 0) feNeg(entry.y) else entry.y);
             }
         }
-        inline for (.{ &table, &endo_table }, 2..) |multiples, half| {
-            const digit = digits[half][i];
-            if (digit != 0) result = result.addCached(multiples[@abs(digit) >> 1], digit < 0);
-        }
     }
+    if (result.z != 0) result.z = feMul(result.z, global_z);
     return result;
+}
+
+/// Builds odd multiples `(2i+1)·P` in `table` sharing a single common Z factor
+/// returned to the caller, using Co-Z Jacobian stepping (5M + 2S per point)
+/// and zero field inversions.
+fn buildOddMultiplesGlobalZ(point: AffinePoint, table: *[point_table_len]TablePoint) ?u256 {
+    const xx = feSqr(point.x);
+    const yy = feSqr(point.y);
+    const l = feAdd(xx, feHalf(xx));
+    const t = feMul(point.x, yy);
+    const yyyy = feSqr(yy);
+    var step_x = feSub(feSub(feSqr(l), t), t);
+    var step_y = feSub(feMul(l, feSub(t, step_x)), yyyy);
+
+    table[0] = .{ .x = t, .y = yyyy };
+    var cur_x = t;
+    var cur_y = yyyy;
+    var zr: [point_table_len]u256 = undefined;
+    for (1..point_table_len) |idx| {
+        const h = feSub(step_x, cur_x);
+        if (h == 0) return null;
+        const r = feSub(step_y, cur_y);
+        const hh = feSqr(h);
+        const hhh = feMul(h, hh);
+        const v = feMul(cur_x, hh);
+        const nx = feSub(feSub(feSqr(r), hhh), feAdd(v, v));
+        const ny = feSub(feMul(r, feSub(v, nx)), feMul(cur_y, hhh));
+        if (idx + 1 < point_table_len) {
+            step_x = feAdd(v, hhh);
+            step_y = feMul(step_y, hhh);
+        }
+        cur_x = nx;
+        cur_y = ny;
+        table[idx] = .{ .x = nx, .y = ny };
+        zr[idx] = h;
+    }
+
+    var zs: u256 = 1;
+    var k: usize = point_table_len - 1;
+    while (k > 0) {
+        k -= 1;
+        zs = feMul(zs, zr[k + 1]);
+        const zs2 = feSqr(zs);
+        const zs3 = feMul(zs2, zs);
+        table[k] = .{ .x = feMul(table[k].x, zs2), .y = feMul(table[k].y, zs3) };
+    }
+    return feMul(point.y, zs);
 }
 
 fn mulDoubleBase(scalar1: u256, p1: AffinePoint, scalar2: u256, p2: AffinePoint) JacobianPoint {
@@ -501,7 +564,6 @@ fn recoverFromScalars(hash: *const [32]u8, r: u256, s: u256, recovery_id: u1) er
         .y = if (parity == recovery_id) y else feNeg(y),
         .infinity = false,
     };
-    if (!point.isOnCurve()) return error.InvalidSignature;
 
     const e = secp_scalar.reduce(std.mem.readInt(u256, hash, .big));
     const r_inv = secp_scalar.inv(r) orelse return error.InvalidSignature;
@@ -510,7 +572,7 @@ fn recoverFromScalars(hash: *const [32]u8, r: u256, s: u256, recovery_id: u1) er
     const scalar_g = secp_scalar.mul(secp_scalar.neg(e), r_inv);
     const scalar_r = secp_scalar.mul(s, r_inv);
     const key = mulGeneratorAndPoint(scalar_g, scalar_r, point).toAffine();
-    if (key.infinity or !key.isOnCurve()) return error.InvalidSignature;
+    if (key.infinity) return error.InvalidSignature;
 
     var pubkey: [64]u8 = undefined;
     std.mem.writeInt(u256, pubkey[0..32], key.x, .big);
@@ -732,9 +794,9 @@ test "Jacobian operations and joint multiplication agree with affine arithmetic"
 
 test "generator tables hold the odd multiples of G and their endomorphism images" {
     const g = AffinePoint.generator();
-    try std.testing.expectEqual(@as(usize, 64), generator_table.len);
+    try std.testing.expectEqual(@as(usize, generator_table_len), generator_table.len);
     try std.testing.expectEqual(@as(usize, 8), point_table_len);
-    for (generator_table, generator_endo_table, 0..) |entry, image, i| {
+    for (generator_table, 0..) |entry, i| {
         const multiple: u256 = 2 * i + 1;
         const expected = mulDoubleBase(multiple, g, 0, AffinePoint.zero()).toAffine();
         try std.testing.expectEqual(expected.x, entry.x);
@@ -743,8 +805,8 @@ test "generator tables hold the odd multiples of G and their endomorphism images
 
         const scaled = unauditedMulmod(multiple, secp_scalar.lambda, SECP256K1_N);
         const endo = mulDoubleBase(scaled, g, 0, AffinePoint.zero()).toAffine();
-        try std.testing.expectEqual(endo.x, image.x);
-        try std.testing.expectEqual(endo.y, image.y);
+        try std.testing.expectEqual(endo.x, feMul(entry.x, secp_field.beta));
+        try std.testing.expectEqual(endo.y, entry.y);
     }
 
     // The first entries also match the affine group law built on generic

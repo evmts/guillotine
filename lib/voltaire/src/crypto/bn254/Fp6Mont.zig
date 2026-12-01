@@ -246,27 +246,23 @@ pub fn mulByFp2Assign(self: *Fp6Mont, fp2_val: *const Fp2Mont) void {
 }
 
 pub fn inv(self: *const Fp6Mont) !Fp6Mont {
-    const xi = curve_parameters.XI;
-
-    // Calculate squares and basic products
-    const v0_sq = self.v0.mul(&self.v0);
-    const v1_sq = self.v1.mul(&self.v1);
-    const v2_sq = self.v2.mul(&self.v2);
-    const v2_xi = self.v2.mul(&xi);
+    const v0_sq = self.v0.square();
+    const v1_sq = self.v1.square();
+    const v2_sq = self.v2.square();
+    const v2_xi = self.v2.mulByXi();
     const v1_v0 = self.v1.mul(&self.v0);
 
-    // Calculate norm factor components
-    const D1 = v2_sq.mul(&v2_xi).mul(&xi);
-    const D2 = v1_v0.mul(&v2_xi).mulBySmallInt(3);
-    const D3 = v1_sq.mul(&self.v1).mul(&xi);
-    const D4 = v0_sq.mul(&self.v0);
+    const d1 = v2_sq.mul(&v2_xi).mulByXi();
+    const d2_base = v1_v0.mul(&v2_xi);
+    const d2 = d2_base.double().add(&d2_base);
+    const d3 = v1_sq.mul(&self.v1).mulByXi();
+    const d4 = v0_sq.mul(&self.v0);
 
-    const norm_factor = D1.sub(&D2).add(&D3).add(&D4);
+    const norm_factor = d1.sub(&d2).add(&d3).add(&d4);
     const norm_factor_inv = try norm_factor.inv();
 
-    // Calculate result components
     const result_v0 = v0_sq.sub(&v2_xi.mul(&self.v1));
-    const result_v1 = v2_sq.mul(&xi).sub(&v1_v0);
+    const result_v1 = v2_sq.mulByXi().sub(&v1_v0);
     const result_v2 = v1_sq.sub(&self.v0.mul(&self.v2));
 
     return Fp6Mont{

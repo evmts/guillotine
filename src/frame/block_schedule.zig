@@ -72,10 +72,12 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         /// One ready block: its entry PC and the cursor of its head. A null cursor
         /// is a block without a head of its own: it was folded into the static
         /// conditional jump before it and is entered only through that jump.
+        /// `jump_pc` equals `pc` iff the block starts with a JUMPDEST and has a
+        /// non-null head cursor; otherwise `empty_pc`. That lets dynamic JUMP/JUMPI
+        /// validate and dispatch in one 32-bit compare on probe 0.
         pub const Bucket = struct {
             pc: u32,
-            /// The block starts with a JUMPDEST: only such a block is a jump target.
-            jumpdest: bool,
+            jump_pc: u32,
             cursor: ?[*]const Item,
         };
         const empty_pc: u32 = std.math.maxInt(u32);
@@ -88,7 +90,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         const stub_items = 2;
         /// Items of a static stub: handler, target PC, the jump item to patch.
         const static_stub_items = 3;
-        const first_chunk_items = 64;
+        const first_chunk_items = 128;
         const max_chunk_items = 2048;
         const stub_chunk_stubs = 16;
 
@@ -138,19 +140,22 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             fold: ?*Item,
         };
 
-        allocator: std.mem.Allocator,
-        code_len: usize,
-        /// One bit per code byte, set when the block entered at that PC was visited.
-        seen: []u8,
-        /// The code's JUMPDESTs, validated lazily and kept for every frame.
-        jumpdests: baseline.JumpDests,
-        /// Head of the block at PC 0 once it is ready: every call starts there.
-        start: ?[*]const Item = null,
         /// Ready blocks by entry PC: open addressing, linear probing, a power of
-        /// two of buckets of which at most two thirds are used.
+        /// two of buckets at <= 50% load. Kept at the top of the struct (cache line 0)
+        /// alongside `code_len` and `shift` for dynamic JUMP/JUMPI 1-probe dispatch.
         buckets: []Bucket = &.{},
+        code_len: usize,
         shift: u5 = 0,
         ready: u32 = 0,
+        /// Head of the block at PC 0 once it is ready: every call starts there.
+        start: ?[*]const Item = null,
+        allocator: std.mem.Allocator,
+        /// One bit per code byte, set when the block entered at that PC was visited.
+        /// Allocated lazily on first Tier 1 `visit` so Tier 0 cached-JumpDests calls
+        /// pay for only a single bitmap.
+        seen: []u8 = &.{},
+        /// The code's JUMPDESTs, validated lazily and kept for every frame.
+        jumpdests: baseline.JumpDests,
         /// Every chunk of published blocks. Chunks never move or shrink.
         chunks: std.ArrayListAligned([]Item, null) = .empty,
         /// Items used of the newest chunk.
@@ -171,14 +176,13 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         pub fn init(allocator: std.mem.Allocator, code_len: usize) Error!Self {
             if (code_len >= empty_pc) return error.AnalysisInvariant;
             const bitmap = baseline.JumpDests.bitmapLen(code_len);
-            const bits = allocator.alloc(u8, 2 * bitmap) catch return error.AllocationError;
-            @memset(bits, 0);
+            const jd_bits = allocator.alloc(u8, bitmap) catch return error.AllocationError;
+            @memset(jd_bits, 0);
             return .{
                 .allocator = allocator,
                 .code_len = code_len,
-                .seen = bits[0..bitmap],
-                .jumpdests = .{ .bits = bits[bitmap..] },
-                .retained = bits.len,
+                .jumpdests = .{ .bits = jd_bits },
+                .retained = jd_bits.len,
             };
         }
 
@@ -188,8 +192,8 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             for (self.stub_chunks.items) |chunk| self.allocator.free(chunk);
             self.stub_chunks.deinit(self.allocator);
             self.allocator.free(self.buckets);
-            const bits: []u8 = self.seen.ptr[0 .. 2 * self.seen.len];
-            self.allocator.free(bits);
+            if (self.seen.len != 0) self.allocator.free(self.seen);
+            self.allocator.free(self.jumpdests.bits);
             self.* = undefined;
         }
 
@@ -228,7 +232,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         /// through is not a jump target, whatever PC it starts at.
         pub inline fn readyJumpTarget(self: *const Self, pc: usize) ?[*]const Item {
             const bucket = self.find(pc) orelse return null;
-            if (!bucket.jumpdest) return null;
+            if (bucket.jump_pc == empty_pc) return null;
             return bucket.cursor;
         }
 
@@ -241,7 +245,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             const key: u32 = @intCast(pc);
             const mask = self.buckets.len - 1;
             var index = self.slot(key);
-            // Ends at an unused bucket: `reserveBucket` keeps a third of them unused.
+            // Ends at an unused bucket: `reserveBucket` keeps half of them unused.
             while (true) : (index = (index + 1) & mask) {
                 const bucket = &self.buckets[index];
                 if (bucket.pc == key) return bucket;
@@ -252,24 +256,46 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         fn insertAssumeCapacity(buckets: []Bucket, shift: u5, entry: Bucket) void {
             const mask = buckets.len - 1;
             var index: usize = @intCast((entry.pc *% hash_mult) >> shift);
+            var placing = entry;
+            // Prioritize JUMPDEST blocks for their home slot by pushing any
+            // non-JUMPDEST block occupying it forward along the probe chain.
+            if (placing.jump_pc != empty_pc and buckets[index].pc != empty_pc and buckets[index].jump_pc == empty_pc) {
+                const displaced = buckets[index];
+                buckets[index] = placing;
+                placing = displaced;
+                index = (index + 1) & mask;
+            }
             while (buckets[index].pc != empty_pc) index = (index + 1) & mask;
-            buckets[index] = entry;
+            buckets[index] = placing;
         }
 
-        /// Make room for one more ready block.
+        /// Make room for one more ready block at <= 50% load factor.
         fn reserveBucket(self: *Self) Error!void {
-            if ((@as(usize, self.ready) + 1) * 3 <= self.buckets.len * 2) return;
-            const capacity = @max(8, self.buckets.len * 2);
+            if ((@as(usize, self.ready) + 1) * 2 <= self.buckets.len) return;
+            const initial: usize = if (self.code_len >= 4096) 64 else if (self.code_len >= 1024) 32 else 16;
+            const capacity = @max(initial, self.buckets.len * 2);
             const grown = self.allocator.alloc(Bucket, capacity) catch return error.AllocationError;
-            @memset(grown, .{ .pc = empty_pc, .jumpdest = false, .cursor = null });
+            @memset(grown, .{ .pc = empty_pc, .jump_pc = empty_pc, .cursor = null });
             const shift: u5 = @intCast(32 - @as(u6, @intCast(@ctz(capacity))));
+            // Insert JUMPDEST blocks first so they claim their home slots cleanly.
             for (self.buckets) |bucket| {
-                if (bucket.pc != empty_pc) insertAssumeCapacity(grown, shift, bucket);
+                if (bucket.pc != empty_pc and bucket.jump_pc != empty_pc) insertAssumeCapacity(grown, shift, bucket);
+            }
+            for (self.buckets) |bucket| {
+                if (bucket.pc != empty_pc and bucket.jump_pc == empty_pc) insertAssumeCapacity(grown, shift, bucket);
             }
             self.retained += std.mem.sliceAsBytes(grown).len - std.mem.sliceAsBytes(self.buckets).len;
             self.allocator.free(self.buckets);
             self.buckets = grown;
             self.shift = shift;
+        }
+
+        noinline fn ensureSeen(self: *Self) Error!void {
+            const bitmap = baseline.JumpDests.bitmapLen(self.code_len);
+            const bits = self.allocator.alloc(u8, bitmap) catch return error.AllocationError;
+            @memset(bits, 0);
+            self.seen = bits;
+            self.retained += bits.len;
         }
 
         /// Count a visit of the block entered at `pc`, which is below the code
@@ -278,6 +304,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         /// the first, or the second (the block was published just now), or the
         /// block has no head of its own.
         pub inline fn visit(self: *Self, scratch: *Scratch, code: []const u8, pc: usize) Error!?[*]const Item {
+            if (self.seen.len == 0) try self.ensureSeen();
             const byte = &self.seen[pc >> 3];
             const mask = @as(u8, 1) << @as(u3, @intCast(pc & 7));
             if (byte.* & mask == 0) {
@@ -289,6 +316,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
 
         /// Publish `pc` immediately (used after OSR promotion from a loop already hot in Tier 0).
         pub inline fn visitEager(self: *Self, scratch: *Scratch, code: []const u8, pc: usize) Error!?[*]const Item {
+            if (self.seen.len == 0) try self.ensureSeen();
             const byte = &self.seen[pc >> 3];
             const mask = @as(u8, 1) << @as(u3, @intCast(pc & 7));
             byte.* |= mask;
@@ -364,7 +392,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             // Tier 0 there; past the end of the code that instruction is a STOP.
             var next: ?TipStub = null;
             const covered = switch (exit) {
-                .closed => closedLength(code, pc),
+                .closed => |end_pc| end_pc - pc,
                 .fallthrough => |follow| follow.pc - pc,
             };
             switch (exit) {
@@ -419,7 +447,8 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
 
             const head: ?[*]const Item = if (fold == null) placed else null;
             const starts_with_jumpdest = code[pc] == @backingInt(opcode_data.Opcode.JUMPDEST);
-            insertAssumeCapacity(self.buckets, self.shift, .{ .pc = @intCast(pc), .jumpdest = starts_with_jumpdest, .cursor = head });
+            const jump_pc: u32 = if (starts_with_jumpdest and head != null) @intCast(pc) else empty_pc;
+            insertAssumeCapacity(self.buckets, self.shift, .{ .pc = @intCast(pc), .jump_pc = jump_pc, .cursor = head });
             self.ready += 1;
             if (pc == 0) self.start = head;
 
@@ -447,21 +476,6 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                 .fold = if (exit.fallthrough.folded) &placed[source.len - stub_items - 1] else null,
             } else null;
             return head;
-        }
-
-        /// Bytes of code a block that starts at `pc` and does not fall through
-        /// covers: up to and including its last instruction.
-        fn closedLength(code: []const u8, pc: usize) usize {
-            const Iterator = BytecodeType.Iterator;
-            var end = pc;
-            if (code[end] == @backingInt(opcode_data.Opcode.JUMPDEST)) end += 1;
-            while (end < code.len) {
-                const opcode = code[end];
-                if (opcode == @backingInt(opcode_data.Opcode.JUMPDEST)) break;
-                end = @min(end + Iterator.instructionLen(opcode), code.len);
-                if (Iterator.halts_as_invalid[opcode] or Iterator.endsBlockWithoutFallthrough(opcode)) break;
-            }
-            return end - pc;
         }
 
         /// Point the static jump whose `jump_static` item is `site` at the block
@@ -528,47 +542,134 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             return .stop;
         }
 
-        /// Linked fall-through stub: continue at the head in `cursor[1]`.
+        /// Linked fall-through stub: enter the target block directly, skipping the
+        /// block-head handler dispatch when block entry succeeds.
         fn goto(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
-            const target: [*]const Item = @ptrCast(@alignCast(cursor[1].jump_static.dispatch));
-            return @call(handler_abi.tail_mod, target[0].opcode_handler, .{ frame, target, sp, gas, t0, t1, t2, t3 });
+            const head: [*]const Item = @ptrCast(@alignCast(cursor[1].jump_static.dispatch));
+            if (comptime !N.traced) {
+                const s = N.StackView.init(sp, t0, t1, t2, t3);
+                switch (FrameType.JumpHandlers.checkBlock(frame, head[1].jump_dest, s, gas)) {
+                    .ok => |next_gas| {
+                        const target = head + Dispatch.jumpdest_items;
+                        return @call(handler_abi.tail_mod, target[0].opcode_handler, .{ frame, target, sp, next_gas, t0, t1, t2, t3 });
+                    },
+                    .halt => {},
+                }
+            }
+            return @call(handler_abi.tail_mod, head[0].opcode_handler, .{ frame, head, sp, gas, t0, t1, t2, t3 });
         }
 
-        /// Continue a dynamic jump to `dest`: at the target block's head when it
-        /// is ready, otherwise in Tier 0, which validates the target.
-        inline fn jumpTo(frame: *FrameType, s: N.StackView, gas: Gas, dest: Word) ExitCode {
+        /// Slow path when the 1-probe bucket lookup misses on a dynamic JUMP.
+        fn jumpToMiss(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            _ = cursor;
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            const dest = s.pop_unsafe();
+            return jumpToSlow(frame, s, gas, dest);
+        }
+
+        fn jumpiToMiss(
+            frame: *FrameType,
+            cursor: [*]const Item,
+            sp: [*]Word,
+            gas: Gas,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            _ = cursor;
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            const dest = s.pop_unsafe();
+            _ = s.pop_unsafe();
+            return jumpToSlow(frame, s, gas, dest);
+        }
+
+        inline fn jumpToSlow(
+            frame: *FrameType,
+            s: N.StackView,
+            gas: Gas,
+            dest: Word,
+        ) ExitCode {
             const self = of(frame);
             if (dest >= self.code_len) {
                 N.flush(frame, s, gas);
                 return .invalid_jump;
             }
-            const target = self.readyJumpTarget(@intCast(dest)) orelse {
+            const dest_usize: usize = @intCast(dest);
+            const target = self.readyJumpTarget(dest_usize) orelse {
                 N.flush(frame, s, gas);
-                self.exit = .{ .kind = .dynamic, .pc = @intCast(dest), .stub = null };
+                self.exit = .{ .kind = .dynamic, .pc = dest_usize, .stub = null };
                 return .stop;
             };
             const tos = handler_abi.toLimbs(Word, s.tos);
             return @call(handler_abi.tail_mod, target[0].opcode_handler, .{ frame, target, s.sp, gas, tos[0], tos[1], tos[2], tos[3] });
         }
 
-        /// JUMP in a published block. Block entry validated its stack input.
-        fn jump(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
-            _ = cursor;
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            const dest = s.pop_unsafe();
-            return jumpTo(frame, s, gas, dest);
+        inline fn dispatchJumpHead(frame: *FrameType, head: [*]const Item, next_sp: [*]Word, gas: Gas) ExitCode {
+            const next_tos = next_sp[0];
+            const tos = handler_abi.toLimbs(Word, next_tos);
+            if (comptime !N.traced) {
+                const s = N.StackView{ .sp = next_sp, .tos = next_tos };
+                switch (FrameType.JumpHandlers.checkBlock(frame, head[1].jump_dest, s, gas)) {
+                    .ok => |next_gas| {
+                        const target = head + Dispatch.jumpdest_items;
+                        return @call(handler_abi.tail_mod, target[0].opcode_handler, .{ frame, target, next_sp, next_gas, tos[0], tos[1], tos[2], tos[3] });
+                    },
+                    .halt => {},
+                }
+            }
+            return @call(handler_abi.tail_mod, head[0].opcode_handler, .{ frame, head, next_sp, gas, tos[0], tos[1], tos[2], tos[3] });
         }
 
-        /// JUMPI in a published block. Not taken, it continues at the next item,
-        /// the block's fall-through exit.
+        /// Dynamic JUMP in a published block: 1-probe `buckets` lookup handles
+        /// arbitrary polymorphic return sites without dirty writes to the schedule.
+        /// Block entry validated its stack input. Since `code_len < empty_pc` and
+        /// `publish` always allocates `buckets`, `bucket.jump_pc == key` proves
+        /// `t0 < code_len` and `bucket.cursor != null` without loading `code_len`.
+        fn jump(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            if ((t1 | t2 | t3) == 0 and t0 < empty_pc) {
+                const self = of(frame);
+                const key: u32 = @truncate(t0);
+                const bucket = &self.buckets.ptr[(key *% hash_mult) >> self.shift];
+                if (bucket.jump_pc == key) {
+                    @branchHint(.likely);
+                    if (bucket.cursor) |head| return dispatchJumpHead(frame, head, sp + 1, gas);
+                }
+            }
+            return @call(handler_abi.tail_mod, N.outlined(&jumpToMiss), .{ frame, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// Dynamic JUMPI in a published block: not taken continues at `cursor + 1`;
+        /// taken does a 1-probe `buckets` lookup.
         fn jumpi(frame: *FrameType, cursor: [*]const Item, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            const dest = s.pop_unsafe();
-            const condition = s.pop_unsafe();
-            if (condition != 0) return jumpTo(frame, s, gas, dest);
-            const next = cursor + 1;
-            const tos = handler_abi.toLimbs(Word, s.tos);
-            return @call(handler_abi.tail_mod, next[0].opcode_handler, .{ frame, next, s.sp, gas, tos[0], tos[1], tos[2], tos[3] });
+            const cond = sp[1];
+            const next_sp = sp + 2;
+            if (cond == 0) {
+                const next = cursor + 1;
+                const tos = handler_abi.toLimbs(Word, next_sp[0]);
+                return @call(handler_abi.tail_mod, next[0].opcode_handler, .{ frame, next, next_sp, gas, tos[0], tos[1], tos[2], tos[3] });
+            }
+            if ((t1 | t2 | t3) == 0 and t0 < empty_pc) {
+                const self = of(frame);
+                const key: u32 = @truncate(t0);
+                const bucket = &self.buckets.ptr[(key *% hash_mult) >> self.shift];
+                if (bucket.jump_pc == key) {
+                    @branchHint(.likely);
+                    if (bucket.cursor) |head| return dispatchJumpHead(frame, head, next_sp, gas);
+                }
+            }
+            return @call(handler_abi.tail_mod, N.outlined(&jumpiToMiss), .{ frame, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
         /// What an item of a published block is, for tests that walk blocks.

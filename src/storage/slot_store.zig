@@ -70,7 +70,7 @@ pub const SlotStore = struct {
             return std.hash_map.hashString(&address);
         }
         pub fn eql(_: @This(), a: [20]u8, b: [20]u8) bool {
-            return std.mem.eql(u8, &a, &b);
+            return slot_key.bytesEqual(20, &a, &b);
         }
     };
 
@@ -122,6 +122,11 @@ pub const SlotStore = struct {
     /// `get` for a caller that already has `key.hash()`.
     pub fn getHashed(self: *const SlotStore, key: SlotKey, hash: u64) ?u256 {
         return self.slots.getAdapted(key, PrehashedSlot{ .value = hash });
+    }
+
+    /// Mutable pointer to an existing slot entry when present in this store.
+    pub inline fn getPtrHashed(self: *SlotStore, key: SlotKey, hash: u64) ?*u256 {
+        return self.slots.getPtrAdapted(key, PrehashedSlot{ .value = hash });
     }
 
     /// True when the store has an entry for `key`, zero-valued or not.

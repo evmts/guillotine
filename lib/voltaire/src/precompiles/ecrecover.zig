@@ -15,6 +15,22 @@ pub const GAS: u64 = 3000;
 /// - v must be exactly 27 or 28 as a 32-byte big-endian word (high 31 bytes zero)
 /// - r and s must be in [1, n-1]; EIP-2 low-s applies to transactions only, not here
 /// - recovery must yield a valid public key
+/// Executes ECRECOVER into a caller-provided 32-byte buffer, returning either
+/// `out_buf[0..32]` on valid recovery or an empty slice on invalid signature.
+pub fn executeInto(input: []const u8, out_buf: *[32]u8) []const u8 {
+    var input_buf: [128]u8 = @as([128]u8, @splat(0));
+    const n = @min(input.len, 128);
+    @memcpy(input_buf[0..n], input[0..n]);
+
+    const pubkey = recover(&input_buf) orelse return &.{};
+    var hash_output: [32]u8 = undefined;
+    crypto.keccak_fast.keccak256Bytes(&pubkey, &hash_output);
+
+    @memset(out_buf[0..12], 0);
+    @memcpy(out_buf[12..32], hash_output[12..32]);
+    return out_buf[0..32];
+}
+
 pub fn execute(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -24,22 +40,17 @@ pub fn execute(
         return error.OutOfGas;
     }
 
-    var input_buf: [128]u8 = @as([128]u8, @splat(0));
-    const n = @min(input.len, 128);
-    @memcpy(input_buf[0..n], input[0..n]);
-
-    const pubkey = recover(&input_buf) orelse return PrecompileResult{
-        .output = try allocator.alloc(u8, 0),
-        .gas_used = GAS,
-    };
-
-    var hash_output: [32]u8 = undefined;
-    try crypto.keccak_asm.keccak256(&pubkey, &hash_output);
+    var out_buf: [32]u8 = undefined;
+    const recovered = executeInto(input, &out_buf);
+    if (recovered.len == 0) {
+        return PrecompileResult{
+            .output = try allocator.alloc(u8, 0),
+            .gas_used = GAS,
+        };
+    }
 
     const output = try allocator.alloc(u8, 32);
-    @memset(output[0..12], 0);
-    @memcpy(output[12..32], hash_output[12..32]);
-
+    @memcpy(output, recovered);
     return PrecompileResult{
         .output = output,
         .gas_used = GAS,

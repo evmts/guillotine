@@ -62,6 +62,9 @@ pub const Slow = struct {
     dest: Limbs,
     /// Offset from `R.sp` of the slot the top operand occupies.
     top_home: i32,
+    /// Optional label in the fast path right before the word store (`MSTORE`),
+    /// so inline within-capacity growth can rejoin without parking registers.
+    rejoin_store: ?Label = null,
 };
 
 /// Constant offsets up to this are bounds-checked at compile time against
@@ -73,8 +76,14 @@ fn helperOffset(comptime name: []const u8) u32 {
 }
 
 /// A register holding the OR of `regs`, or `zr` when all are `zr`. Clobbers
-/// `T.a` when more than one is not.
+/// `T.a` (and `T.b` for 4-way tree reduction) when more than one is not.
 pub fn orLimbs(cg: *Codegen, regs: []const Reg) Error!Reg {
+    if (regs.len == 4 and regs[0] != zr and regs[1] != zr and regs[2] != zr and regs[3] != zr) {
+        try cg.e.orr(T.a, regs[0], regs[1]);
+        try cg.e.orr(T.b, regs[2], regs[3]);
+        try cg.e.orr(T.a, T.a, T.b);
+        return T.a;
+    }
     var acc: Reg = zr;
     for (regs) |reg| {
         if (reg == zr) continue;
@@ -206,7 +215,9 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
     const value = try operandOf(cg, try cg.popVal());
     const slow = try cg.newLabel();
     const done = try cg.newLabel();
+    const do_store: ?Label = if (word and offset == .limbs) try cg.newLabel() else null;
     try boundsCheck(cg, offset, if (word) 32 else 1, ctxOffset("memory_len"), slow);
+    if (do_store) |lbl| cg.bind(lbl);
     try address(cg, offset, ctxOffset("memory_ptr"));
     if (word) {
         for (0..2) |half| {
@@ -237,6 +248,7 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
         .operands = .{ offset, value, .{ .constant = 0 } },
         .dest = vstack.zero_limbs,
         .top_home = vs.home(vs.len() + 1),
+        .rejoin_store = do_store,
     });
     cg.bind(done);
 }
@@ -287,8 +299,100 @@ pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
     cg.bind(done);
 }
 
-/// DIV and MOD: constant divisors fold to shifts and masks, 64-bit operands
-/// divide inline, and wider ones take the helper on the slow path.
+/// One branchless Möller-Granlund `udiv_qrnnd_preinv` step in AArch64 registers.
+fn emitPreinvStep(
+    e: *a64.Emitter,
+    rem_reg: Reg,
+    ui_reg: Reg,
+    d_reg: Reg,
+    d_inv_reg: Reg,
+    q_out: ?Reg,
+) Error!void {
+    try e.umulh(T.a, rem_reg, d_inv_reg);
+    try e.mul(T.b, rem_reg, d_inv_reg);
+    try e.adds(T.b, T.b, ui_reg);
+    try e.adc(T.a, T.a, rem_reg);
+    try e.addImm(T.a, T.a, 1);
+    try e.msub(T.c, T.a, d_reg, ui_reg);
+    try e.cmp(T.c, T.b);
+    if (q_out != null) {
+        try e.subImm(T.d, T.a, 1);
+        try e.csel(T.a, T.d, T.a, .hi);
+    }
+    try e.add(T.d, T.c, d_reg);
+    try e.csel(T.c, T.d, T.c, .hi);
+    try e.cmp(T.c, d_reg);
+    if (q_out) |q| {
+        try e.addImm(T.d, T.a, 1);
+        try e.csel(q, T.d, T.a, .hs);
+    }
+    try e.sub(T.d, T.c, d_reg);
+    try e.csel(rem_reg, T.d, T.c, .hs);
+}
+
+/// Inline 256-bit ÷ constant `u64` (DIV or MOD) using precomputed `recip_2by1`:
+/// zero helper calls, zero register parks, zero hardware divisions.
+fn divModConstU64(cg: *Codegen, dividend: VVal, constant: u64, modulo: bool) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const a = try vs.toRegs(dividend);
+    errdefer vs.release(a);
+    const s: u6 = @intCast(@clz(constant));
+    const d: u64 = constant << s;
+    const d_inv: u64 = @intCast(((@as(u128, ~d) << 64) | std.math.maxInt(u64)) / d);
+
+    const d_reg = try vs.alloc();
+    errdefer vs.releaseReg(d_reg);
+    const d_inv_reg = try vs.alloc();
+    errdefer vs.releaseReg(d_inv_reg);
+    const rem_reg = try vs.alloc();
+    errdefer vs.releaseReg(rem_reg);
+    const ui_reg: Reg = if (s > 0) try vs.alloc() else zr;
+    errdefer if (ui_reg != zr) vs.releaseReg(ui_reg);
+
+    try e.movImm64(d_reg, d);
+    try e.movImm64(d_inv_reg, d_inv);
+    if (s == 0 or a[3] == zr) {
+        try e.movz(rem_reg, 0, 0);
+    } else {
+        try e.lsrImm(rem_reg, a[3], @intCast(64 - @as(u7, s)));
+    }
+
+    var dest: Limbs = vstack.zero_limbs;
+    errdefer vs.release(dest);
+    if (!modulo) dest = try vs.alloc4();
+
+    var step: usize = 4;
+    while (step > 0) {
+        step -= 1;
+        const ui: Reg = if (s == 0)
+            a[step]
+        else if (step == 0) blk: {
+            if (a[0] == zr) break :blk zr;
+            try e.lslImm(ui_reg, a[0], s);
+            break :blk ui_reg;
+        } else blk: {
+            if (a[step] == zr and a[step - 1] == zr) break :blk zr;
+            try e.extr(ui_reg, a[step], a[step - 1], @intCast(64 - @as(u7, s)));
+            break :blk ui_reg;
+        };
+        try emitPreinvStep(e, rem_reg, ui, d_reg, d_inv_reg, if (modulo) null else dest[step]);
+    }
+
+    vs.release(a);
+    vs.releaseReg(d_reg);
+    vs.releaseReg(d_inv_reg);
+    if (ui_reg != zr) vs.releaseReg(ui_reg);
+    if (modulo) {
+        if (s > 0) try e.lsrImm(rem_reg, rem_reg, s);
+        return vs.push(.{ .reg64 = rem_reg });
+    }
+    vs.releaseReg(rem_reg);
+    return vs.pushLimbs(dest);
+}
+
+/// DIV and MOD: constant divisors fold to shifts/masks or inline reciprocal
+/// division, 64-bit operands divide inline, and wider ones take the helper.
 pub fn divMod(cg: *Codegen, instr: analysis.Instr) Error!void {
     const vs = &cg.vs;
     const modulo = instr.op == 0x06;
@@ -312,6 +416,9 @@ pub fn divMod(cg: *Codegen, instr: analysis.Instr) Error!void {
                 try lower.shrConst(vs, limbs, shift);
             vs.release(limbs);
             return vs.pushLimbs(out);
+        }
+        if (constant <= std.math.maxInt(u64) and !dividend.isNarrow()) {
+            return divModConstU64(cg, dividend, @intCast(constant), modulo);
         }
     }
     const nonzero = divisor == .const_u256;
@@ -503,9 +610,67 @@ pub fn emitRoutine(cg: *Codegen, routine: Routine) Error!void {
     try e.ret();
 }
 
+/// Inline within-capacity MSTORE growth for sequential bump allocations
+/// (`offset == memory_len` or `offset == memory_len + 32`), avoiding register
+/// parking and helper calls while charging exact quadratic expansion gas.
+fn emitMstoreFastGrow(cg: *Codegen, off_limbs: Limbs, rejoin_store: Label) Error!void {
+    const off_reg = off_limbs[0];
+    if (off_reg == zr) return;
+    const e = &cg.e;
+    const fallback = try cg.newLabel();
+    const gap_ok = try cg.newLabel();
+    const high = try orLimbs(cg, &.{ off_limbs[1], off_limbs[2], off_limbs[3] });
+    if (high != zr) try cg.cbnz(high, fallback);
+    // Custom memory_resize hooks must always be notified via the helper.
+    try e.ldr(T.a, R.helpers, helperOffset("memory_resize"));
+    try cg.cbnz(T.a, fallback);
+    try e.ldr(T.a, R.ctx, ctxOffset("memory_len"));
+    try e.subs(T.d, off_reg, T.a);
+    try cg.cbz(T.d, gap_ok);
+    try e.cmpImm(T.d, 32);
+    try cg.bcond(.ne, fallback);
+    cg.bind(gap_ok);
+    // `memory_len` is a multiple of 32 and `gap` is 0 or 32, so `off + 32` is word-aligned.
+    try e.addsImm(T.b, off_reg, 32);
+    try cg.bcond(.hs, fallback);
+    try e.ldr(T.c, R.ctx, ctxOffset("memory_cap"));
+    try e.cmp(T.b, T.c);
+    try cg.bcond(.hi, fallback);
+    try e.ldr(T.c, R.ctx, ctxOffset("memory_limit"));
+    try e.cmp(T.b, T.c);
+    try cg.bcond(.hi, fallback);
+    try e.ldr(T.a, R.ctx, ctxOffset("memory_ptr"));
+    try cg.cbz(T.a, fallback);
+    // Charge exact quadratic memory expansion gas: (3*nw + (nw*nw >> 9)) - memory_cost.
+    try e.lsrImm(T.c, T.b, 5);
+    try e.mul(T.a, T.c, T.c);
+    try e.lsrImm(T.a, T.a, 9);
+    try e.add(T.a, T.a, T.c);
+    try e.lslImm(T.c, T.c, 1);
+    try e.add(T.c, T.a, T.c);
+    try e.ldr(T.a, R.ctx, ctxOffset("memory_cost"));
+    try e.sub(T.a, T.c, T.a);
+    try e.subs(R.gas, R.gas, T.a);
+    try cg.bcond(.lt, Codegen.exit_oog);
+    try e.str(T.c, R.ctx, ctxOffset("memory_cost"));
+    try e.str(T.b, R.ctx, ctxOffset("memory_len"));
+    try cg.cbz(T.d, rejoin_store);
+    try e.ldr(T.a, R.ctx, ctxOffset("memory_ptr"));
+    try e.add(T.a, T.a, off_reg);
+    try e.stp(zr, zr, T.a, -32, .offset);
+    try e.stp(zr, zr, T.a, -16, .offset);
+    try cg.b(rejoin_store);
+    cg.bind(fallback);
+}
+
 pub fn emitSlow(cg: *Codegen, slow: Slow) Error!void {
     const vs = &cg.vs;
     cg.bind(slow.entry);
+    if (slow.rejoin_store) |rejoin| {
+        if (slow.kind == .mstore and slow.operands[0] == .limbs) {
+            try emitMstoreFastGrow(cg, slow.operands[0].limbs, rejoin);
+        }
+    }
     for (slow.operands[0..slow.count], 0..) |operand, index| {
         const at = slow.top_home + 32 * @as(i32, @intCast(index));
         switch (operand) {

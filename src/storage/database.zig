@@ -98,6 +98,7 @@ const EMPTY_STORAGE_ROOT = [_]u8{
 
 const slot_store = @import("slot_store.zig");
 const slot_hash = @import("slot_hash.zig");
+const slot_key = @import("slot_key.zig");
 const undo = @import("undo_log.zig");
 const SlotKey = slot_store.SlotKey;
 pub const SlotStore = slot_store.SlotStore;
@@ -247,6 +248,8 @@ pub const Database = struct {
         }
         pub fn eql(self: @This(), a: anytype, b: anytype) bool {
             _ = self;
+            if (@TypeOf(a) == [20]u8) return slot_key.bytesEqual(20, &a, &b);
+            if (@TypeOf(a) == [32]u8) return slot_key.bytesEqual(32, &a, &b);
             return std.mem.eql(u8, &a, &b);
         }
     };
@@ -259,7 +262,7 @@ pub const Database = struct {
             return std.mem.readInt(u64, key[0..8], .little);
         }
         pub fn eql(_: @This(), a: [32]u8, b: [32]u8) bool {
-            return std.mem.eql(u8, &a, &b);
+            return slot_key.bytesEqual(32, &a, &b);
         }
     };
 
@@ -272,12 +275,12 @@ pub const Database = struct {
 
     pub fn cachedCode(self: *const Database, address: [20]u8) ?CachedCode {
         const entry = self.hot_code[codeIndex(address)] orelse return null;
-        return if (std.mem.eql(u8, &entry.address, &address)) entry else null;
+        return if (slot_key.bytesEqual(20, &entry.address, &address)) entry else null;
     }
 
     inline fn getOverlayAccount(self: *const Database, address: [20]u8) ??Account {
         if (!self.overlay_single_spilled) {
-            if (self.overlay_single_active and std.mem.eql(u8, &self.overlay_single_addr, &address)) {
+            if (self.overlay_single_active and slot_key.bytesEqual(20, &self.overlay_single_addr, &address)) {
                 return self.overlay_single_val;
             }
             return null;
@@ -503,7 +506,7 @@ pub const Database = struct {
                 self.recordAccountUndo(.overlay, address, .absent);
                 return;
             }
-            if (std.mem.eql(u8, &self.overlay_single_addr, &address)) {
+            if (slot_key.bytesEqual(20, &self.overlay_single_addr, &address)) {
                 const previous: PreviousAccount = if (self.overlay_single_val) |acc| .{ .present = acc } else .deleted;
                 self.overlay_single_val = value;
                 self.recordAccountUndo(.overlay, address, previous);
@@ -756,13 +759,63 @@ pub const Database = struct {
         return self.read_storage_hashed(address, key, slot_hash.hash(address, key));
     }
 
+    pub const StorageReadEntry = struct {
+        value: u256,
+        /// Non-null when the slot already lives in the active write layer so a
+        /// subsequent SSTORE can overwrite it in place without a second hash probe.
+        slot_ptr: ?*u256,
+    };
+
+    /// Read a slot and return a pointer into the active write layer if already present.
+    pub inline fn read_storage_entry_hashed(self: *Database, address: [20]u8, key: u256, hash: u64) StorageReadEntry {
+        const storage_key = StorageKey{ .address = address, .key = key };
+        if (self.overlay_active) {
+            if (self.overlay_dirty.storage) {
+                if (self.overlay_storage.getPtrHashed(storage_key, hash)) |ptr| {
+                    return .{ .value = ptr.*, .slot_ptr = ptr };
+                }
+            }
+            return .{ .value = self.storage.getHashed(storage_key, hash) orelse 0, .slot_ptr = null };
+        }
+        if (self.storage.getPtrHashed(storage_key, hash)) |ptr| {
+            return .{ .value = ptr.*, .slot_ptr = ptr };
+        }
+        return .{ .value = 0, .slot_ptr = null };
+    }
+
+    /// Update an existing active-layer slot pointer in place when its zero-ness does
+    /// not change, recording an undo entry when required without re-probing the slot
+    /// map. Returns false to fall back to `set_storage_hashed` (including on OOM).
+    pub inline fn try_update_slot_fast(
+        self: *Database,
+        address: [20]u8,
+        key: u256,
+        slot_ptr: *u256,
+        current: u256,
+        value: u256,
+    ) bool {
+        if ((current == 0) != (value == 0)) return false;
+        if (self.snapshots.items.len != 0) {
+            const storage_key = StorageKey{ .address = address, .key = key };
+            const layer: Layer = if (self.overlay_active) .overlay else .base;
+            const min_len = self.snapshots.items[self.snapshots.items.len - 1].undo_len;
+            if (!self.undo_log.isTopLiveSlot(min_len, .storage, layer, storage_key)) {
+                self.undo_log.reserve(self.allocator, .storage) catch return false;
+                self.undo_log.pushSlot(.storage, layer, storage_key, current);
+            }
+        }
+        slot_ptr.* = value;
+        return true;
+    }
+
     /// `read_storage` for a caller that already has the slot's `slot_hash`.
     pub fn read_storage_hashed(self: *Database, address: [20]u8, key: u256, hash: u64) u256 {
         const storage_key = StorageKey{ .address = address, .key = key };
         if (self.overlay_active and self.overlay_dirty.storage) {
-            if (self.overlay_storage.getHashed(storage_key, hash)) |v| return v;
+            if (self.overlay_storage.getPtrHashed(storage_key, hash)) |ptr| return ptr.*;
         }
-        return self.storage.getHashed(storage_key, hash) orelse 0;
+        if (self.storage.getPtrHashed(storage_key, hash)) |ptr| return ptr.*;
+        return 0;
     }
 
     /// Set storage value for the given address and key

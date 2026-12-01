@@ -324,9 +324,9 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         }
 
         /// Initialize `self` in place on a caller-owned stack buffer and inline memory
-        /// backing. Uses a pre-mapped pooled reservation only if one is already free;
-        /// otherwise starts on `inline_backing` with zero syscalls and zero heap
-        /// allocations until memory exceeds 4 KiB.
+        /// backing. Starts on `inline_backing` with zero syscalls, zero heap allocs,
+        /// and zero pool traffic while memory stays <= 4 KiB; exceeding 4 KiB acquires
+        /// a reusable pooled reservation on demand.
         pub fn initBorrowedInPlace(
             self: *Self,
             stack_buffer: StackBuffer,
@@ -343,12 +343,10 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             self.gas_remaining = gas_checked;
             self.evm_ptr = evm_ptr;
             self.database = @as(*anyopaque, @ptrCast(evm.database));
-            self.memory = if (comptime pooled_memory) blk: {
-                if (evm.frame_memory.hasFree()) {
-                    break :blk Memory.init_reserved(evm.frame_memory.acquire() catch return Error.AllocationError);
-                }
-                break :blk Memory.init_inline(inline_backing);
-            } else Memory.init_inline(inline_backing);
+            self.memory = if (comptime pooled_memory)
+                Memory.init_inline_pooled(inline_backing, @ptrCast(&evm.frame_memory), &frame_pool_ops)
+            else
+                Memory.init_inline(inline_backing);
             self.contract_address = Address.ZERO_ADDRESS;
             self.caller = caller;
             self.value = value;
@@ -363,6 +361,21 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
 
         /// True when frame memory comes from the EVM's buffer pool instead of `allocator`.
         const pooled_memory = @hasDecl(EvmType, "FrameMemory") and EvmType.FrameMemory.enabled;
+
+        const frame_pool_ops: Memory.PoolOps = .{
+            .acquire = acquirePooledMemory,
+            .release = releasePooledMemory,
+        };
+
+        fn acquirePooledMemory(ctx: *anyopaque) memory_mod.MemoryError!*std.ArrayList(u8) {
+            const pool: *EvmType.FrameMemory = @ptrCast(@alignCast(ctx));
+            return pool.acquire() catch return memory_mod.MemoryError.OutOfMemory;
+        }
+
+        fn releasePooledMemory(ctx: *anyopaque, buffer: *std.ArrayList(u8)) void {
+            const pool: *EvmType.FrameMemory = @ptrCast(@alignCast(ctx));
+            _ = pool.release(buffer);
+        }
 
         /// Give the frame's memory back: to the pool when it came from there, otherwise
         /// (a copied frame, or a target without the pool) to `allocator`.

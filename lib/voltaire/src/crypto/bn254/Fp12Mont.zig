@@ -94,6 +94,45 @@ pub fn mulByLine(self: *const Fp12Mont, w0_v0: *const Fp2Mont, w1_v0: *const Fp2
     };
 }
 
+/// Product of two Miller-loop line functions `(a0, a1, a2)` and `(b0, b1, b2)`.
+/// The result has `w1.v2 == 0` and takes 6 Fp2 multiplications.
+pub fn mulLines(
+    a0: *const Fp2Mont,
+    a1: *const Fp2Mont,
+    a2: *const Fp2Mont,
+    b0: *const Fp2Mont,
+    b1: *const Fp2Mont,
+    b2: *const Fp2Mont,
+) Fp12Mont {
+    const m00 = a0.mul(b0);
+    const m11 = a1.mul(b1);
+    const m22 = a2.mul(b2);
+    const m12 = a1.add(a2).mul(&b1.add(b2)).sub(&m11).sub(&m22);
+    const m01 = a0.add(a1).mul(&b0.add(b1)).sub(&m00).sub(&m11);
+    const m02 = a0.add(a2).mul(&b0.add(b2)).sub(&m00).sub(&m22);
+    return .{
+        .w0 = .{ .v0 = m00.add(&m22.mulByXi()), .v1 = m11, .v2 = m12 },
+        .w1 = .{ .v0 = m01, .v1 = m02, .v2 = Fp2Mont.ZERO },
+    };
+}
+
+/// Multiplies `self` by a product of two lines (`other.w1.v2 == 0`) in 17 Fp2
+/// multiplications (6 + 17 = 23 vs 26 for two separate `mulByLine` calls).
+pub fn mulByLinePair(self: *const Fp12Mont, pair: *const Fp12Mont) Fp12Mont {
+    const a0_b0 = self.w0.mul(&pair.w0);
+    const a1_b1 = self.w1.mulBySparse01(&pair.w1.v0, &pair.w1.v1);
+    const b_sum = Fp6Mont{
+        .v0 = pair.w0.v0.add(&pair.w1.v0),
+        .v1 = pair.w0.v1.add(&pair.w1.v1),
+        .v2 = pair.w0.v2,
+    };
+    const cross = self.w0.add(&self.w1).mul(&b_sum);
+    return .{
+        .w0 = a0_b0.add(&a1_b1.mulByV()),
+        .w1 = cross.sub(&a0_b0).sub(&a1_b1),
+    };
+}
+
 pub fn mulAssign(self: *Fp12Mont, other: *const Fp12Mont) void {
     self.* = self.mul(other);
 }
@@ -194,10 +233,77 @@ pub fn equal(self: *const Fp12Mont, other: *const Fp12Mont) bool {
     return self.w0.equal(&other.w0) and self.w1.equal(&other.w1);
 }
 
+const FROB1_W1_V1: Fp2Mont = curve_parameters.FROBENIUS_COEFF_FP6_V1.mul(&curve_parameters.FROBENIUS_COEFF_FP12);
+const FROB1_W1_V2: Fp2Mont = curve_parameters.FROBENIUS_COEFF_FP6_V2.mul(&curve_parameters.FROBENIUS_COEFF_FP12);
+
+const FROB2_W0_V1: FpMont = blk: {
+    const c = curve_parameters.FROBENIUS_COEFF_FP6_V1.frobeniusMap().mul(&curve_parameters.FROBENIUS_COEFF_FP6_V1);
+    if (c.u1.value != 0) @compileError("expected scalar p^2 frobenius coeff");
+    break :blk c.u0;
+};
+const FROB2_W0_V2: FpMont = blk: {
+    const c = curve_parameters.FROBENIUS_COEFF_FP6_V2.frobeniusMap().mul(&curve_parameters.FROBENIUS_COEFF_FP6_V2);
+    if (c.u1.value != 0) @compileError("expected scalar p^2 frobenius coeff");
+    break :blk c.u0;
+};
+const FROB2_W1_V0: FpMont = blk: {
+    const c = curve_parameters.FROBENIUS_COEFF_FP12.frobeniusMap().mul(&curve_parameters.FROBENIUS_COEFF_FP12);
+    if (c.u1.value != 0) @compileError("expected scalar p^2 frobenius coeff");
+    break :blk c.u0;
+};
+const FROB2_W1_V2: FpMont = blk: {
+    const c = FROB1_W1_V2.frobeniusMap().mul(&FROB1_W1_V2);
+    if (c.u1.value != 0) @compileError("expected scalar p^2 frobenius coeff");
+    break :blk c.u0;
+};
+
+const FROB3_W0_V1: Fp2Mont = curve_parameters.FROBENIUS_COEFF_FP6_V1.scalarMul(&FROB2_W0_V1);
+const FROB3_W0_V2: Fp2Mont = curve_parameters.FROBENIUS_COEFF_FP6_V2.scalarMul(&FROB2_W0_V2);
+const FROB3_W1_V0: Fp2Mont = curve_parameters.FROBENIUS_COEFF_FP12.scalarMul(&FROB2_W1_V0);
+const FROB3_W1_V1: Fp2Mont = FROB1_W1_V1.neg();
+const FROB3_W1_V2: Fp2Mont = FROB1_W1_V2.scalarMul(&FROB2_W1_V2);
+
 pub fn frobeniusMap(self: *const Fp12Mont) Fp12Mont {
     return Fp12Mont{
         .w0 = self.w0.frobeniusMap(),
-        .w1 = self.w1.frobeniusMap().mulByFp2(&curve_parameters.FROBENIUS_COEFF_FP12),
+        .w1 = .{
+            .v0 = self.w1.v0.frobeniusMap().mul(&curve_parameters.FROBENIUS_COEFF_FP12),
+            .v1 = self.w1.v1.frobeniusMap().mul(&FROB1_W1_V1),
+            .v2 = self.w1.v2.frobeniusMap().mul(&FROB1_W1_V2),
+        },
+    };
+}
+
+/// Applies the Frobenius endomorphism twice (`x^(p^2)`). Every BN254 p^2
+/// coefficient lies in Fp, so this needs only 4 Fp2 scalar muls and 1 neg.
+pub fn frobeniusMap2(self: *const Fp12Mont) Fp12Mont {
+    return Fp12Mont{
+        .w0 = .{
+            .v0 = self.w0.v0,
+            .v1 = self.w0.v1.scalarMul(&FROB2_W0_V1),
+            .v2 = self.w0.v2.scalarMul(&FROB2_W0_V2),
+        },
+        .w1 = .{
+            .v0 = self.w1.v0.scalarMul(&FROB2_W1_V0),
+            .v1 = self.w1.v1.neg(),
+            .v2 = self.w1.v2.scalarMul(&FROB2_W1_V2),
+        },
+    };
+}
+
+/// Applies the Frobenius endomorphism three times (`x^(p^3)`).
+pub fn frobeniusMap3(self: *const Fp12Mont) Fp12Mont {
+    return Fp12Mont{
+        .w0 = .{
+            .v0 = self.w0.v0.frobeniusMap(),
+            .v1 = self.w0.v1.frobeniusMap().mul(&FROB3_W0_V1),
+            .v2 = self.w0.v2.frobeniusMap().mul(&FROB3_W0_V2),
+        },
+        .w1 = .{
+            .v0 = self.w1.v0.frobeniusMap().mul(&FROB3_W1_V0),
+            .v1 = self.w1.v1.frobeniusMap().mul(&FROB3_W1_V1),
+            .v2 = self.w1.v2.frobeniusMap().mul(&FROB3_W1_V2),
+        },
     };
 }
 

@@ -4,8 +4,10 @@ const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
 const memory_mod = @import("../memory/memory.zig");
 const keccak_asm = @import("crypto").keccak_asm;
+const keccak_fast = @import("crypto").keccak_fast;
 const Opcode = @import("../opcodes/opcode_data.zig").Opcode;
 const GasConstants = @import("voltaire").GasConstants;
+const handler_abi = @import("../preprocessor/handler_abi.zig");
 
 /// Keccak hash opcode handler for the EVM stack frame.
 /// This is a generic struct that returns a static handler for a given FrameType.
@@ -21,6 +23,60 @@ pub fn Handlers(FrameType: type) type {
         pub const Dispatch = FrameType.Dispatch;
         pub const WordType = FrameType.WordType;
         const dispatch_next = @import("dispatch_next.zig");
+        const N = handler_abi.Native(FrameType);
+        const keccak_general_handler = handler_abi.wrap(FrameType, keccak_general);
+
+        /// Native `preserve_none` KECCAK256 (0x20): handles empty and in-bounds flat
+        /// memory directly via `keccak_fast.keccak256Word` with zero FFI or wrap overhead.
+        pub fn keccak(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime @bitSizeOf(WordType) == 256 and FrameType.Memory.is_flat) {
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                const size = sp[1];
+                if (size == 0) {
+                    @branchHint(.unlikely);
+                    N.before(self, .KECCAK256, cursor, s, gas);
+                    s.sp += 1;
+                    s.tos = keccak_fast.EMPTY_HASH_WORD;
+                    return N.next(self, .KECCAK256, cursor, s, gas);
+                }
+                const mem_len = self.memory.flat.len;
+                const size_limbs = handler_abi.toLimbs(WordType, size);
+                if ((t1 | t2 | t3 | (t0 >> 32) | size_limbs[1] | size_limbs[2] | size_limbs[3] | (size_limbs[0] >> 32)) == 0) {
+                    const off: usize = @intCast(t0);
+                    const len: usize = @intCast(size_limbs[0]);
+                    if (off + len <= mem_len) {
+                        @branchHint(.likely);
+                        const words: u64 = (@as(u64, len) + 31) >> 5;
+                        const word_gas: u64 = words * GasConstants.Keccak256WordGas;
+                        const gas_after = if (comptime FrameType.gas_checks_disabled)
+                            gas
+                        else
+                            verified_ops.chargeGasChecked(FrameType.GasType, gas, word_gas) orelse {
+                                @branchHint(.cold);
+                                N.before(self, .KECCAK256, cursor, s, gas);
+                                _ = s.pop_unsafe();
+                                _ = s.pop_unsafe();
+                                return N.exit(self, .KECCAK256, s, gas, .out_of_gas);
+                            };
+                        N.before(self, .KECCAK256, cursor, s, gas);
+                        const hash = keccak_fast.keccak256Word(self.memory.flat.data[off .. off + len]);
+                        s.sp += 1;
+                        s.tos = hash;
+                        return N.next(self, .KECCAK256, cursor, s, gas_after);
+                    }
+                }
+            }
+            return @call(handler_abi.tail_mod, N.outlined(keccak_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
 
         /// KECCAK256 opcode (0x20) - Compute keccak hash
         inline fn emptyKeccakWord() WordType {
@@ -70,7 +126,7 @@ pub fn Handlers(FrameType: type) type {
 
         /// Pops offset and size from stack, reads data from memory, and pushes hash.
         /// Stack: [offset, size] → [hash]
-        pub fn keccak(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        pub fn keccak_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.KECCAK256, cursor);
             self.validateOpcodeHandler(.KECCAK256, cursor);
             const offset = self.stack.pop_unsafe();

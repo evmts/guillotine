@@ -928,8 +928,9 @@ pub fn Preprocessor(FrameType: type) type {
         pub const BlockExit = union(enum) {
             /// Nothing follows the block's last item: STOP, RETURN, REVERT,
             /// SELFDESTRUCT, JUMP, an opcode that halts as invalid, or the end of
-            /// the code (an implicit STOP, which `emitBlock` appended).
-            closed,
+            /// the code (an implicit STOP, which `emitBlock` appended). Carries
+            /// the bytecode PC immediately past the block's last instruction.
+            closed: usize,
             /// Execution continues at `pc`, which starts another block: after a
             /// JUMPI that was not taken, after a gas-observing instruction, or at a
             /// JUMPDEST. `pc` may be the end of the code.
@@ -970,28 +971,31 @@ pub fn Preprocessor(FrameType: type) type {
             const frame_handlers = @import("../frame/frame_handlers.zig");
             if (start_pc >= code.len) return error.BlockStartOutOfRange;
 
+            // Reserve generously up front so typical blocks never call the allocator inside the loop.
+            try items.ensureUnusedCapacity(allocator, 64);
             var acc = verified_ops.BlockAccumulator{};
             var pc = start_pc;
             const header = items.items.len + 1;
             if (code[pc] == @backingInt(Opcode.JUMPDEST)) {
-                try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[code[pc]] });
+                items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[code[pc]] });
                 acc.gas = 1;
                 pc += 1;
             } else {
-                try items.append(allocator, .{ .opcode_handler = frame_handlers.getSyntheticHandler(FrameType, .BLOCK_BEGIN) });
+                items.appendAssumeCapacity(.{ .opcode_handler = frame_handlers.getSyntheticHandler(FrameType, .BLOCK_BEGIN) });
             }
-            try items.append(allocator, .{ .jump_dest = zero_block });
+            items.appendAssumeCapacity(.{ .jump_dest = zero_block });
 
             // Every iteration consumes at least one byte of code or ends the block.
             const plain = comptime plainOpcodes(BytecodeType);
             const exit: BlockExit = exit: while (true) {
-                // One reservation covers everything an instruction appends, so
-                // the appends below never grow the list.
-                try items.ensureUnusedCapacity(allocator, max_instruction_items);
+                if (items.capacity - items.items.len < max_instruction_items) {
+                    @branchHint(.cold);
+                    try items.ensureUnusedCapacity(allocator, 64);
+                }
                 if (pc >= code.len) {
                     // Code that runs off its end executes an implicit STOP.
-                    try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
-                    break :exit .closed;
+                    items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[@backingInt(Opcode.STOP)] });
+                    break :exit .{ .closed = pc };
                 }
                 const opcode = code[pc];
                 if (plain[opcode]) {
@@ -1014,7 +1018,7 @@ pub fn Preprocessor(FrameType: type) type {
                     // A fusion holds neither a JUMPDEST nor an undefined opcode.
                     while (pc < end) : (pc += Iterator.instructionLen(code[pc])) Iterator.accumulate(&acc, code[pc]);
                     switch (fused) {
-                        .push_jump_fusion => break :exit .closed,
+                        .push_jump_fusion => break :exit .{ .closed = pc },
                         .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi => {
                             try items.append(allocator, .{ .jump_dest = zero_block });
                             break :exit .{ .fallthrough = .{ .pc = pc, .folded = true } };
@@ -1025,34 +1029,34 @@ pub fn Preprocessor(FrameType: type) type {
 
                 // An opcode that halts as invalid ends the block without joining it.
                 if (Iterator.halts_as_invalid[opcode]) {
-                    try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
-                    break :exit .closed;
+                    items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
+                    break :exit .{ .closed = pc + 1 };
                 }
                 Iterator.accumulate(&acc, opcode);
                 switch (opcode) {
                     0x60...0x7F => { // PUSH1-PUSH32
                         const push_size = opcode - 0x5F;
-                        try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                        items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
                         try appendLimbs(items, allocator, BytecodeType.pushValueIn(code, pc, push_size), pushLimbCount(push_size));
                         pc = @min(pc + 1 + push_size, code.len);
                     },
                     0x58 => { // PC
-                        try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
-                        try items.append(allocator, .{ .pc = .{ .value = @intCast(pc) } });
+                        items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
+                        items.appendAssumeCapacity(.{ .pc = .{ .value = @intCast(pc) } });
                         pc += 1;
                     },
-                    0x56 => { // JUMP
-                        try items.append(allocator, .{ .opcode_handler = jump_handlers.jump });
-                        break :exit .closed;
+                    0x56 => { // Dynamic JUMP: looks up target in BlockSchedule.buckets
+                        items.appendAssumeCapacity(.{ .opcode_handler = jump_handlers.jump });
+                        break :exit .{ .closed = pc + 1 };
                     },
-                    0x57 => { // JUMPI
-                        try items.append(allocator, .{ .opcode_handler = jump_handlers.jumpi });
+                    0x57 => { // Dynamic JUMPI: falls through at cursor + 1 when cond == 0
+                        items.appendAssumeCapacity(.{ .opcode_handler = jump_handlers.jumpi });
                         break :exit .{ .fallthrough = .{ .pc = pc + 1, .folded = false } };
                     },
                     else => {
-                        try items.append(allocator, .{ .opcode_handler = opcode_handlers.*[opcode] });
+                        items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
                         pc += 1;
-                        if (Iterator.endsBlockWithoutFallthrough(opcode)) break :exit .closed;
+                        if (Iterator.endsBlockWithoutFallthrough(opcode)) break :exit .{ .closed = pc };
                         if (Iterator.endsBlockWithFallthrough(opcode)) break :exit .{ .fallthrough = .{ .pc = pc, .folded = false } };
                     },
                 }

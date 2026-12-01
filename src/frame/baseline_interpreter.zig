@@ -15,7 +15,6 @@ const Opcode = opcode_data.Opcode;
 const fork_gas = @import("fork_gas.zig");
 const handler_abi = @import("../preprocessor/handler_abi.zig");
 const block_schedule = @import("block_schedule.zig");
-const wide_arith = @import("../core/wide_arith.zig");
 const verified_ops = @import("../core/verified_ops.zig");
 const memory_mod = @import("../memory/memory.zig");
 const slot_hash = @import("../storage/slot_hash.zig");
@@ -75,23 +74,60 @@ pub const JumpDests = struct {
         break :table span;
     };
 
-    /// True when `pc` starts an instruction whatever the code before it is.
-    pub fn provablyStartsInstruction(code: []const u8, pc: usize) bool {
+    /// Returns 0 when `pc` provably starts an instruction; otherwise returns the
+    /// distance (>= 1) to the rightmost PUSH byte before `pc` that covers `pc`.
+    /// No position strictly between `pc - dist` and `pc` can provably start an
+    /// instruction, because that same PUSH byte covers every one of them.
+    inline fn coverBackstep(code: []const u8, pc: usize) usize {
         if (pc >= 32) {
             const window: Window = code[pc - 32 ..][0..32].*;
-            return !@reduce(.Or, (window -% cover_first) <= cover_span);
+            const cover_mask: u32 = @bitCast((window -% cover_first) <= cover_span);
+            if (cover_mask == 0) return 0;
+            const rightmost: usize = 31 - @clz(cover_mask);
+            return 32 - rightmost;
         }
         var distance: usize = 1;
         while (distance <= pc) : (distance += 1) {
             const byte = code[pc - distance];
-            if (byte >= 0x5F + distance and byte <= 0x7F) return false;
+            if (byte >= 0x5F + distance and byte <= 0x7F) return distance;
         }
-        return true;
+        return 0;
+    }
+
+    /// True when `pc` starts an instruction whatever the code before it is.
+    pub fn provablyStartsInstruction(code: []const u8, pc: usize) bool {
+        return coverBackstep(code, pc) == 0;
     }
 
     /// Decode instructions until the boundary is past `target`, recording every JUMPDEST.
+    /// Exhausts all PUSH/JUMPDEST bits from each 32-byte SIMD mask before advancing.
     fn scanThrough(self: *JumpDests, code: []const u8, target: usize) void {
         var pc = self.scanned;
+        const special_base: Window = @splat(0x5B);
+        const special_span: Window = @splat(0x7F - 0x5B);
+        while (pc <= target and pc + 32 <= code.len) {
+            const chunk: Window = code[pc..][0..32].*;
+            var mask: u32 = @bitCast((chunk -% special_base) <= special_span);
+            if (mask == 0) {
+                pc += 32;
+                continue;
+            }
+            var pos: usize = 0;
+            while (mask != 0) {
+                const bit: u5 = @intCast(@ctz(mask));
+                const cur = pc + bit;
+                if (cur > target) {
+                    self.scanned = cur;
+                    return;
+                }
+                const opcode = code[cur];
+                if (opcode == 0x5B) self.mark(cur);
+                pos = @as(usize, bit) + instruction_len[opcode];
+                if (pos >= 32) break;
+                mask &= (~@as(u32, 0)) << @as(u5, @intCast(pos));
+            }
+            pc += if (mask == 0) 32 else pos;
+        }
         while (pc <= target and pc < code.len) {
             const opcode = code[pc];
             if (opcode == 0x5B) self.mark(pc);
@@ -106,10 +142,13 @@ pub const JumpDests = struct {
     pub fn validateLocal(code: []const u8, target: usize) LocalResult {
         if (target >= code.len or code[target] != 0x5B) return .invalid;
         var boundary = target;
-        var tries: usize = 0;
-        while (!provablyStartsInstruction(code, boundary)) : (boundary -= 1) {
-            if (tries == sync_search_limit) return .need_scan;
-            tries += 1;
+        var steps: usize = 0;
+        while (true) {
+            const back = coverBackstep(code, boundary);
+            if (back == 0) break;
+            if (steps == sync_search_limit) return .need_scan;
+            boundary -= back;
+            steps += 1;
         }
         var pc = boundary;
         while (pc < target) pc += instruction_len[code[pc]];
@@ -117,23 +156,37 @@ pub const JumpDests = struct {
     }
 
     /// True when `target` is a JUMPDEST instruction of `code` (not a 0x5B byte of PUSH data).
-    pub fn contains(self: *JumpDests, code: []const u8, target: usize) bool {
-        if (target >= code.len) return false;
-        if (code[target] != 0x5B) return false;
+    pub inline fn contains(self: *JumpDests, code: []const u8, target: usize) bool {
+        if (target >= code.len or code[target] != 0x5B) return false;
         if (self.isMarked(target)) return true;
         if (target < self.scanned) return false;
+        return self.containsSlow(code, target);
+    }
 
-        switch (validateLocal(code, target)) {
-            .valid => {
-                self.mark(target);
-                return true;
-            },
-            .invalid => return false,
-            .need_scan => {
+    noinline fn containsSlow(self: *JumpDests, code: []const u8, target: usize) bool {
+        var boundary = target;
+        var steps: usize = 0;
+        while (true) {
+            const back = coverBackstep(code, boundary);
+            if (back == 0) break;
+            if (steps == sync_search_limit) {
                 self.scanThrough(code, target);
                 return self.isMarked(target);
-            },
+            }
+            boundary -= back;
+            steps += 1;
         }
+        var pc = boundary;
+        while (pc < target) {
+            const op = code[pc];
+            if (op == 0x5B) self.mark(pc);
+            pc += instruction_len[op];
+        }
+        if (pc == target) {
+            self.mark(target);
+            return true;
+        }
+        return false;
     }
 };
 
@@ -152,7 +205,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
 
         /// The Tier 1 schedule this interpreter builds block by block.
         pub const Blocks = block_schedule.BlockSchedule(FrameType, BytecodeType);
-        const Tco = tco_tier0.TcoTier0(FrameType, Self);
+        const Tco = tco_tier0.TcoTier0(FrameType, Self, false);
+        const TcoBlock = tco_tier0.TcoTier0(FrameType, Self, true);
 
         /// True when this frame configuration can run in Tier 0.
         pub const supported = Word == u256 and !FrameType.gas_checks_disabled;
@@ -234,8 +288,6 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                 }
             }
         }
-
-        const jumpdest_gas: Gas = @intCast(op_table[0x5B].gas);
 
         fn landing(
             frame: *FrameType,
@@ -443,6 +495,45 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             return executePureTier0(frame, code, target, emit, scratch);
         }
 
+        /// Run pure `preserve_none` TCO Tier 0 reusing an already-cached schedule's
+        /// persistent `JumpDests` bitmap so repeated calls validate each JUMPDEST at most
+        /// once, while deferring Tier 1 block emission until the contract is truly hot
+        /// or hits an OSR loop.
+        pub fn executeColdWithSchedule(
+            frame: *FrameType,
+            code: []const u8,
+            schedule: *Blocks,
+            emit: *Blocks.Scratch,
+            scratch: std.mem.Allocator,
+        ) Outcome {
+            comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
+            const evm = frame.getEvm();
+            frame.database = @ptrCast(evm.database);
+            frame.code = code;
+            frame.blocks = @ptrCast(schedule);
+
+            var ctx = Tco.Context{
+                .code_end = code.ptr + code.len,
+                .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
+                .stack_limit = frame.stack.buf_ptr,
+                .frame = frame,
+                .evm = evm,
+                .code_ptr = code.ptr,
+                .code_len = code.len,
+                .jd_bits = schedule.jumpdests.bits.ptr,
+                .shared_jd = &schedule.jumpdests,
+                .scratch = scratch,
+                .allow_promote = true,
+                .bridge = .{ .{ .opcode_handler = &landing }, .{ .opcode_handler = &landing } },
+            };
+            const exit = Tco.run(&ctx);
+            if (ctx.promoted) {
+                @branchHint(.unlikely);
+                return executeWithSchedule(frame, code, schedule, emit, scratch, null, ctx.promote_pc, true);
+            }
+            return .{ .exit = exit };
+        }
+
         pub fn executeFrom(
             frame: *FrameType,
             code: []const u8,
@@ -462,14 +553,17 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             const BackSlot = struct { edge: u64 = 0, hits: u8 = 0 };
             inline_jd: [4]u32 = undefined,
             inline_jd_len: u8 = 0,
-            back_hits: [4]BackSlot = @splat(.{}),
+            back_hits: [8]BackSlot = @splat(.{}),
             own_jumpdests: ?JumpDests = null,
+
+            const large_cache = @hasDecl(FrameType.Evm, "DispatchCache") and
+                FrameType.Evm.DispatchCache.max_entries >= 1024;
 
             pub inline fn noteBackJump(self: *ColdJumpState, pc: usize, target: usize, code_len: usize, looping: *bool) void {
                 const edge: u64 = (@as(u64, @as(u32, @truncate(pc))) << 32) | @as(u32, @truncate(target));
-                const idx: usize = ((target >> 2) ^ (pc >> 2)) & 3;
+                const idx: usize = ((target >> 2) ^ (pc >> 2)) & 7;
                 const slot = &self.back_hits[idx];
-                const threshold: u8 = if (code_len >= 8192) 16 else 2;
+                const threshold: u8 = if (code_len >= 8192) 16 else if (large_cache) 8 else 2;
                 if (slot.edge == edge) {
                     slot.hits +|= 1;
                     if (slot.hits >= threshold) looping.* = true;
@@ -515,7 +609,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                         .invalid => return .invalid,
                         .valid => {
                             if (target <= pc) self.noteBackJump(pc, target, code.len, looping);
-                            if (code.len > 4096 and self.inline_jd_len < self.inline_jd.len and target <= std.math.maxInt(u32)) {
+                            if (self.inline_jd_len < self.inline_jd.len and target <= std.math.maxInt(u32)) {
                                 self.inline_jd[self.inline_jd_len] = @intCast(target);
                                 self.inline_jd_len += 1;
                                 return .valid;
@@ -604,9 +698,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         }
 
         /// Tier 0 + Tier 1 block-schedule driver. Published blocks run in Tier 1;
-        /// Visit #1 of any unpublished block runs once in this compact loop before
-        /// Visit #2 publishes and links it into Tier 1 (or publishes immediately
-        /// when `eager_publish` is set after OSR promotion from a hot Tier 0 loop).
+        /// Visit #1 of any unpublished block runs once in `TcoBlock` (`preserve_none`
+        /// single-block Tier 0) before Visit #2 publishes and links it into Tier 1.
         fn executeWithSchedule(
             frame: *FrameType,
             code: []const u8,
@@ -617,7 +710,6 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             start_pc: usize,
             eager_publish: bool,
         ) Outcome {
-            _ = scratch;
             comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
             const evm = frame.getEvm();
             frame.database = @ptrCast(evm.database);
@@ -625,14 +717,22 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             frame.blocks = @ptrCast(schedule);
 
             const code_len = code.len;
-            const base: [*]Word = @as([*]Word, frame.stack.buf_ptr) + stack_capacity;
-            const limit: [*]Word = frame.stack.buf_ptr;
-            var sp: [*]Word = frame.stack.stack_ptr;
-            var gas: Gas = frame.gas_remaining;
-            var pc: usize = start_pc;
+            var block_ctx = TcoBlock.Context{
+                .code_end = code.ptr + code_len,
+                .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
+                .stack_limit = frame.stack.buf_ptr,
+                .frame = frame,
+                .evm = evm,
+                .code_ptr = code.ptr,
+                .code_len = code_len,
+                .schedule_jd = &schedule.jumpdests,
+                .scratch = scratch,
+                .bridge = .{ .{ .opcode_handler = &landing }, .{ .opcode_handler = &landing } },
+            };
 
-            var bridge: [2]Item = .{ .{ .opcode_handler = &landing }, .{ .opcode_handler = &landing } };
+            var pc: usize = start_pc;
             var pending_exit = initial_exit;
+            var eager = eager_publish;
 
             entry: while (true) {
                 var ready: ?[*]const Item = null;
@@ -640,249 +740,38 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                     pending_exit = null;
                     if (left.kind != .fall) {
                         const target = std.math.cast(usize, left.pc) orelse code_len;
-                        if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
+                        if (!schedule.jumpdests.contains(code, target)) return .{ .exit = .invalid_jump };
                     }
                     pc = @intCast(left.pc);
-                    if (pc >= code_len) return finish(frame, sp, gas, .stop);
-                    ready = (if (eager_publish) schedule.visitEager(emit, code, pc) else schedule.visit(emit, code, pc)) catch |err| return .{ .fault = err };
+                    if (pc >= code_len) return .{ .exit = .stop };
+                    ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
                     if (ready) |target_head| schedule.link(left, target_head);
                 } else {
-                    if (pc >= code_len) return finish(frame, sp, gas, .stop);
-                    ready = (if (eager_publish) schedule.visitEager(emit, code, pc) else schedule.visit(emit, code, pc)) catch |err| return .{ .fault = err };
+                    if (pc >= code_len) return .{ .exit = .stop };
+                    if (eager) {
+                        eager = false;
+                        ready = schedule.visitEager(emit, code, pc) catch |err| return .{ .fault = err };
+                    } else {
+                        ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
+                    }
                 }
                 while (ready) |head| {
-                    frame.stack.stack_ptr = sp;
-                    frame.gas_remaining = gas;
                     const code_exit = handler_abi.enter(FrameType, frame, head);
                     const left = schedule.takeExit() orelse return .{ .exit = code_exit };
-                    sp = frame.stack.stack_ptr;
-                    gas = frame.gas_remaining;
                     if (left.kind != .fall) {
                         const target = std.math.cast(usize, left.pc) orelse code_len;
-                        if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
+                        if (!schedule.jumpdests.contains(code, target)) return .{ .exit = .invalid_jump };
                     }
                     pc = @intCast(left.pc);
-                    if (pc >= code_len) return finish(frame, sp, gas, .stop);
-                    ready = (if (eager_publish) schedule.visitEager(emit, code, pc) else schedule.visit(emit, code, pc)) catch |err| return .{ .fault = err };
+                    if (pc >= code_len) return .{ .exit = .stop };
+                    ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
                     if (ready) |target_head| schedule.link(left, target_head);
                 }
 
-                if (code[pc] == 0x5B) {
-                    gas -= jumpdest_gas;
-                    if (gas < 0) return finish(frame, sp, 0, .out_of_gas);
-                    pc += 1;
-                }
-                while (pc < code_len) {
-                    const op = code[pc];
-                    const info = op_table[op];
-                    if (info.boundary) {
-                        if (info.invalid) return finish(frame, sp, 0, .invalid_opcode);
-                        continue :entry;
-                    }
-                    gas -= @as(Gas, @intCast(info.gas));
-                    if (gas < 0) return finish(frame, sp, 0, .out_of_gas);
-                    if (@intFromPtr(base) - @intFromPtr(sp) < @as(usize, info.need) * @sizeOf(Word)) {
-                        return finish(frame, sp, gas, .stack_underflow);
-                    }
-                    if (info.grow != 0 and @intFromPtr(sp) <= @intFromPtr(limit)) {
-                        return finish(frame, sp, gas, .stack_overflow);
-                    }
-                    switch (op) {
-                        0x00 => return finish(frame, sp, gas, .stop),
-                        0x01 => {
-                            sp[1] = sp[0] +% sp[1];
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x02 => {
-                            sp[1] = sp[0] *% sp[1];
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x03 => {
-                            sp[1] = sp[0] -% sp[1];
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x04 => {
-                            sp[1] = if (wide_arith.fitsU64(sp[0] | sp[1]))
-                                wide_arith.div64(@truncate(sp[0]), @truncate(sp[1]))
-                            else
-                                wide_arith.div(sp[0], sp[1]);
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x06 => {
-                            sp[1] = if (wide_arith.fitsU64(sp[0] | sp[1]))
-                                wide_arith.rem64(@truncate(sp[0]), @truncate(sp[1]))
-                            else
-                                wide_arith.rem(sp[0], sp[1]);
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x10 => {
-                            sp[1] = @intFromBool(sp[0] < sp[1]);
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x11 => {
-                            sp[1] = @intFromBool(sp[0] > sp[1]);
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x14 => {
-                            sp[1] = @intFromBool(sp[0] == sp[1]);
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x15 => {
-                            sp[0] = @intFromBool(sp[0] == 0);
-                            pc += 1;
-                        },
-                        0x16 => {
-                            sp[1] = sp[0] & sp[1];
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x17 => {
-                            sp[1] = sp[0] | sp[1];
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x18 => {
-                            sp[1] = sp[0] ^ sp[1];
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x19 => {
-                            sp[0] = ~sp[0];
-                            pc += 1;
-                        },
-                        0x1B => {
-                            const shift = sp[0];
-                            sp[1] = if (shift >= 256) 0 else sp[1] << @as(u8, @intCast(shift));
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x1C => {
-                            const shift = sp[0];
-                            sp[1] = if (shift >= 256) 0 else sp[1] >> @as(u8, @intCast(shift));
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x50 => {
-                            sp += 1;
-                            pc += 1;
-                        },
-                        0x51 => {
-                            if (frame.memory.word_in_bounds(sp[0])) {
-                                sp[0] = memory_mod.loadWordBigEndian(frame.memory.word_ptr_unchecked(sp[0]));
-                            } else if (delegateOp(frame, &bridge, 0x51, &sp, &gas)) |code_exit| {
-                                return .{ .exit = code_exit };
-                            }
-                            pc += 1;
-                        },
-                        0x52 => {
-                            if (mstoreInline(frame, &gas, sp[0], sp[1])) {
-                                sp += 2;
-                            } else if (delegateOp(frame, &bridge, 0x52, &sp, &gas)) |code_exit| {
-                                return .{ .exit = code_exit };
-                            }
-                            pc += 1;
-                        },
-                        0x54 => {
-                            if (comptime hashed_storage) {
-                                if (sloadInline(frame, evm, &gas, &sp[0])) |halt| return finish(frame, sp, gas, halt);
-                            } else if (delegateOp(frame, &bridge, 0x54, &sp, &gas)) |code_exit| {
-                                return .{ .exit = code_exit };
-                            }
-                            pc += 1;
-                        },
-                        0x56 => {
-                            const dest = sp[0];
-                            sp += 1;
-                            if (dest >= code_len) return finish(frame, sp, gas, .invalid_jump);
-                            const target: usize = @intCast(dest);
-                            if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
-                            pc = target;
-                            continue :entry;
-                        },
-                        0x57 => {
-                            const dest = sp[0];
-                            const condition = sp[1];
-                            sp += 2;
-                            if (condition == 0) {
-                                pc += 1;
-                                continue :entry;
-                            }
-                            if (dest >= code_len) return finish(frame, sp, gas, .invalid_jump);
-                            const target: usize = @intCast(dest);
-                            if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
-                            pc = target;
-                            continue :entry;
-                        },
-                        0x58 => {
-                            sp -= 1;
-                            sp[0] = pc;
-                            pc += 1;
-                        },
-                        0x5A => {
-                            sp -= 1;
-                            sp[0] = @as(u64, @intCast(gas));
-                            pc += 1;
-                            continue :entry;
-                        },
-                        0x5F => {
-                            sp -= 1;
-                            sp[0] = 0;
-                            pc += 1;
-                        },
-                        0x60 => {
-                            sp -= 1;
-                            sp[0] = if (pc + 1 < code_len) code[pc + 1] else 0;
-                            pc += 2;
-                        },
-                        0x61...0x7F => {
-                            const push_size: usize = op - 0x5F;
-                            sp -= 1;
-                            sp[0] = pushValue(code, pc, push_size);
-                            pc += 1 + push_size;
-                        },
-                        0x80...0x8F => {
-                            const value = sp[op - 0x80];
-                            sp -= 1;
-                            sp[0] = value;
-                            pc += 1;
-                        },
-                        0x90...0x9F => {
-                            const depth: usize = op - 0x90 + 1;
-                            const top = sp[0];
-                            sp[0] = sp[depth];
-                            sp[depth] = top;
-                            pc += 1;
-                        },
-                        0xF3 => {
-                            if (haltInline(frame, sp[0], sp[1], .@"return")) |code_exit| {
-                                return finish(frame, sp + 2, gas, code_exit);
-                            }
-                            if (delegateOp(frame, &bridge, 0xF3, &sp, &gas)) |code_exit| return .{ .exit = code_exit };
-                            return finish(frame, sp, gas, .@"return");
-                        },
-                        0xFD => {
-                            if (haltInline(frame, sp[0], sp[1], .revert)) |code_exit| {
-                                return finish(frame, sp + 2, gas, code_exit);
-                            }
-                            if (delegateOp(frame, &bridge, 0xFD, &sp, &gas)) |code_exit| return .{ .exit = code_exit };
-                            return finish(frame, sp, gas, .revert);
-                        },
-                        else => {
-                            if (delegateOp(frame, &bridge, op, &sp, &gas)) |code_exit| return .{ .exit = code_exit };
-                            pc += 1;
-                            if (info.ends_block) continue :entry;
-                        },
-                    }
-                }
-                return finish(frame, sp, gas, .stop);
+                const block_exit = TcoBlock.runBlock(&block_ctx, pc);
+                if (!block_ctx.yielded) return .{ .exit = block_exit };
+                pc = block_ctx.next_pc;
+                continue :entry;
             }
         }
     };

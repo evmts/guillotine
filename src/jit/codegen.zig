@@ -86,7 +86,7 @@ const max_continued_window = 64;
 
 /// Keep branch stubs small. Larger windows are materialized once before
 /// the conditional branch so both successors share that writeback.
-const max_edge_window = 8;
+pub const max_edge_window = 8;
 
 /// Bytes of the native frame, and where the register save area starts in it.
 pub const frame_size = 224;
@@ -121,6 +121,8 @@ pub const Codegen = struct {
     edges: std.ArrayList(Edge) = .empty,
     saved: std.ArrayList(vstack.Entry) = .empty,
     headers: std.ArrayList(HeaderEntry) = .empty,
+    /// Stack headroom (items above current `R.sp`) already proven since `R.sp` last changed.
+    checked_growth: i64 = 0,
 
     // Fixed labels, allocated first in this order.
     pub const epilogue: Label = 0;
@@ -178,6 +180,12 @@ pub const Codegen = struct {
         return @intCast(fixed_labels + self.an.blocks.items.len + index);
     }
 
+    /// Loop header `index` after its stack-overflow check (for backedges that
+    /// already proved enough headroom at the same or deeper `R.sp`).
+    fn carryCheckedLabel(self: *const Codegen, index: usize) Label {
+        return @intCast(fixed_labels + 2 * self.an.blocks.items.len + index);
+    }
+
     pub fn newLabel(self: *Codegen) error{OutOfMemory}!Label {
         try self.labels.append(self.allocator, unbound);
         return @intCast(self.labels.items.len - 1);
@@ -208,7 +216,7 @@ pub const Codegen = struct {
         try self.e.bcondPlaceholder(cond);
     }
 
-    fn cbz(self: *Codegen, reg: Reg, label: Label) Error!void {
+    pub fn cbz(self: *Codegen, reg: Reg, label: Label) Error!void {
         try self.fixup(label, .imm19);
         try self.e.cbzPlaceholder(reg);
     }
@@ -319,6 +327,7 @@ pub const Codegen = struct {
     pub fn ctxCall(self: *Codegen, offset: u32, arg: ?u16, pops: usize, pushes: usize) Error!void {
         const e = &self.e;
         try self.vs.flush();
+        self.checked_growth = 0;
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.str(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.mov(0, R.ctx);
@@ -336,6 +345,7 @@ pub const Codegen = struct {
         const e = &self.e;
         const shape = instr.shape();
         try self.vs.flush();
+        self.checked_growth = 0;
         try e.ldr(R.call, R.helpers, shape.helper);
         try self.cbz(R.call, exit_budget);
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
@@ -385,13 +395,45 @@ pub const Codegen = struct {
     /// when `adjacent` is set.
     fn leaveTo(self: *Codegen, index: usize, adjacent: bool) Error!void {
         const carry = self.carryTo(index);
+        const sp_growth: i64 = @as(i64, @intCast(self.vs.len())) - @as(i64, self.vs.depth);
+        const skip_overflow = carry > 0 and !adjacent and
+            self.checked_growth - sp_growth >= @as(i64, self.an.blocks.items[index].max_growth);
         try self.vs.transfer(carry);
+        self.checked_growth = 0;
         if (carry > 0) {
             // A loop header starts with its register entry.
-            if (!adjacent) try self.b(self.carryLabel(index));
+            if (!adjacent) try self.b(if (skip_overflow) self.carryCheckedLabel(index) else self.carryLabel(index));
             return;
         }
         if (!adjacent or self.an.blocks.items[index].carry > 0) try self.b(blockLabel(index));
+    }
+
+    /// Branches to `target` when `reg == 0` (`zero`) or `reg != 0` (`!zero`)
+    /// using `cbz`/`cbnz` without clobbering condition flags. Requires
+    /// `self.vs.len() <= max_edge_window`.
+    pub fn branchZero(self: *Codegen, reg: Reg, zero: bool, target: u256) Error!void {
+        const vs = &self.vs;
+        const dest: Label = blk: {
+            const index = self.an.destBlock(target) orelse break :blk exit_invalid_jump;
+            const carry = self.carryTo(index);
+            if (carry == 0 and vs.isFlushed()) break :blk blockLabel(index);
+            const entry = try self.newLabel();
+            try self.edges.append(self.allocator, .{
+                .entry = entry,
+                .target = if (carry > 0) self.carryLabel(index) else blockLabel(index),
+                .start = @intCast(self.saved.items.len),
+                .len = @intCast(vs.len()),
+                .depth = vs.depth,
+                .carry = carry,
+            });
+            try self.saved.appendSlice(self.allocator, vs.items.items);
+            break :blk entry;
+        };
+        if (reg == zr) {
+            if (zero) try self.b(dest);
+            return;
+        }
+        if (zero) try self.cbz(reg, dest) else try self.cbnz(reg, dest);
     }
 
     /// Branches to the JUMPDEST at `target` when `cond` holds, and otherwise
@@ -403,6 +445,7 @@ pub const Codegen = struct {
         const index = self.an.destBlock(target) orelse return self.bcond(cond, exit_invalid_jump);
         if (vs.len() > max_edge_window) {
             try vs.flush(); // Keeps the condition flags for b.cond intact.
+            self.checked_growth = 0;
             return self.bcond(cond, blockLabel(index));
         }
         const carry = self.carryTo(index);
@@ -482,8 +525,17 @@ pub const Codegen = struct {
         if (block.carry > 0) {
             // Carried items exist: the edge that passes them had them in its
             // window. Only deeper items still need the underflow check.
+            // Check overflow first so backedges with proven headroom can jump
+            // directly to `carryCheckedLabel`.
             self.bind(self.carryLabel(index));
-            try self.blockChecks(block, if (block.min_stack > block.carry) block.min_stack else 0, block.max_growth);
+            if (block.max_growth > 0) {
+                try self.e.sub(T.a, R.sp, R.limit);
+                try self.cmpConst(T.a, @as(u64, block.max_growth) * 32);
+                try self.bcond(.lo, exit_overflow);
+            }
+            self.bind(self.carryCheckedLabel(index));
+            try self.blockChecks(block, if (block.min_stack > block.carry) block.min_stack else 0, 0);
+            self.checked_growth = block.max_growth;
             const body = try self.newLabel();
             self.bind(body);
             try self.headers.append(self.allocator, .{ .index = @intCast(index), .body = body });
@@ -494,6 +546,7 @@ pub const Codegen = struct {
         if (!continues or vs.len() > max_continued_window) {
             if (continues) try vs.flush();
             try self.blockChecks(block, block.min_stack, block.max_growth);
+            self.checked_growth = block.max_growth;
             return vs.begin(block.min_stack);
         }
         // The window covers `depth` items at and below `R.sp` and its top is
@@ -501,7 +554,10 @@ pub const Codegen = struct {
         const len: i64 = @intCast(vs.len());
         const extra: u64 = @intCast(@max(0, @as(i64, block.min_stack) - len));
         const items = if (extra > 0) @as(u64, @intCast(vs.depth)) + extra else 0;
-        try self.blockChecks(block, items, @as(i64, block.max_growth) + len - vs.depth);
+        const needed: i64 = @as(i64, block.max_growth) + len - vs.depth;
+        const growth: i64 = if (needed <= self.checked_growth) 0 else needed;
+        try self.blockChecks(block, items, growth);
+        if (needed > self.checked_growth) self.checked_growth = needed;
         try vs.extend(extra);
     }
 
@@ -552,6 +608,7 @@ pub const Codegen = struct {
             .binary_helper => switch (instr.op) {
                 0x04, 0x06 => try fast_paths.divMod(self, instr),
                 0x05, 0x07 => try fast_paths.signedDivMod(self, instr),
+                0x1A => try ops.emitByte(self),
                 0x1B, 0x1C => try ops.emitShift(self, instr),
                 else => try ops.pureHelper(self, instr),
             },
@@ -601,6 +658,7 @@ pub const Codegen = struct {
                 const limbs = target orelse return self.branchTo(.ne, dest.const_u256);
                 // The flush changes no flag and no register `target` owns.
                 try vs.flush();
+                self.checked_growth = 0;
                 const skip = try self.newLabel();
                 try self.bcond(.eq, skip);
                 try self.dynamicJump(limbs);
@@ -631,9 +689,9 @@ pub const Codegen = struct {
         const blocks = self.an.blocks.items;
         // Typical code needs four to five instructions per bytecode byte.
         try self.e.words.ensureTotalCapacity(self.allocator, self.code.len * 5 + 256);
-        try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 2 + 64);
+        try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 3 + 64);
         try self.fixups.ensureTotalCapacity(self.allocator, blocks.len * 8 + 64);
-        try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 2 * blocks.len);
+        try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 3 * blocks.len);
         try self.prologue();
         for (0..blocks.len) |index| try self.emitBlock(index);
         // After the last block, where no block can fall into them.

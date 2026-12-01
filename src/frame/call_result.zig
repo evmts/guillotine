@@ -224,32 +224,65 @@ pub fn cloneLog(allocator: std.mem.Allocator, log: Log) std.mem.Allocator.Error!
     return .{ .address = log.address, .topics = topics, .data = data };
 }
 
-/// Deep copy of `logs`. Only the logs copied so far are ever freed on error: the
-/// rest of the new slice is uninitialized and is never read.
-pub fn cloneLogs(allocator: std.mem.Allocator, logs: []const Log) std.mem.Allocator.Error![]Log {
-    const copies = try allocator.alloc(Log, logs.len);
-    var copied_logs: usize = 0;
-    errdefer {
-        for (copies[0..copied_logs]) |copy| {
-            allocator.free(copy.topics);
-            allocator.free(copy.data);
-        }
-        allocator.free(copies);
+const log_slab_align: usize = @max(@alignOf(Log), @alignOf(u256));
+
+const LogSlabLayout = struct {
+    topics_off: usize,
+    data_off: usize,
+    total_bytes: usize,
+};
+
+fn logSlabLayout(logs: []const Log) LogSlabLayout {
+    var total_topics: usize = 0;
+    var total_data: usize = 0;
+    for (logs) |entry| {
+        total_topics += entry.topics.len;
+        total_data += entry.data.len;
     }
-    for (logs) |log| {
-        copies[copied_logs] = try cloneLog(allocator, log);
-        copied_logs += 1;
+    const logs_bytes = logs.len * @sizeOf(Log);
+    const topics_off = std.mem.alignForward(usize, logs_bytes, @alignOf(u256));
+    const data_off = topics_off + total_topics * @sizeOf(u256);
+    return .{
+        .topics_off = topics_off,
+        .data_off = data_off,
+        .total_bytes = data_off + total_data,
+    };
+}
+
+/// Deep copy of `logs` packed into one aligned slab so callers pay a single
+/// allocation and a single free regardless of how many logs were emitted.
+pub fn cloneLogs(allocator: std.mem.Allocator, logs: []const Log) std.mem.Allocator.Error![]Log {
+    if (logs.len == 0) return &.{};
+    const layout = logSlabLayout(logs);
+    const raw = try allocator.alignedAlloc(u8, .fromByteUnits(log_slab_align), layout.total_bytes);
+    const copies: []Log = @as([*]Log, @ptrCast(@alignCast(raw.ptr)))[0..logs.len];
+    const topics_base: [*]u256 = @ptrCast(@alignCast(raw.ptr + layout.topics_off));
+    var topics_cursor: usize = 0;
+    var data_cursor: usize = layout.data_off;
+    for (logs, 0..) |entry, i| {
+        const topics_slice: []const u256 = if (entry.topics.len == 0) &.{} else blk: {
+            const dst = topics_base[topics_cursor .. topics_cursor + entry.topics.len];
+            @memcpy(dst, entry.topics);
+            topics_cursor += entry.topics.len;
+            break :blk dst;
+        };
+        const data_slice: []const u8 = if (entry.data.len == 0) &.{} else blk: {
+            const dst = raw[data_cursor .. data_cursor + entry.data.len];
+            @memcpy(dst, entry.data);
+            data_cursor += entry.data.len;
+            break :blk dst;
+        };
+        copies[i] = .{ .address = entry.address, .topics = topics_slice, .data = data_slice };
     }
     return copies;
 }
 
 /// Free logs made by `cloneLogs`, with the allocator that made them.
 pub fn freeLogs(allocator: std.mem.Allocator, logs: []const Log) void {
-    for (logs) |log| {
-        allocator.free(log.topics);
-        allocator.free(log.data);
-    }
-    allocator.free(logs);
+    if (logs.len == 0) return;
+    const layout = logSlabLayout(logs);
+    const raw: [*]align(log_slab_align) u8 = @ptrCast(@alignCast(@constCast(logs.ptr)));
+    allocator.free(raw[0..layout.total_bytes]);
 }
 
 /// Record of a self-destruct operation
@@ -1046,9 +1079,9 @@ test "toOwnedResult frees every partial copy at each failing allocation" {
         try testing.expectEqualSlices(u8, "error text", owned.error_info.?);
         break;
     }
-    // output, logs slice, 2 x (topics, data), 3 lists, error info, steps slice and
-    // the fields of two steps: every one of them was made to fail once.
-    try testing.expect(failures >= 20);
+    // output, packed logs slab, 3 lists, error info, steps slice and the fields
+    // of two steps: every one of them was made to fail once.
+    try testing.expect(failures >= 15);
 }
 
 test "success_with_logs frees every partial copy at each failing allocation" {
@@ -1072,8 +1105,8 @@ test "success_with_logs frees every partial copy at each failing allocation" {
         try testing.expectEqualSlices(u8, "two", result.logs[1].data);
         break;
     }
-    // output, logs slice and two logs of two buffers each.
-    try testing.expectEqual(@as(usize, 6), failures);
+    // output and packed logs slab.
+    try testing.expectEqual(@as(usize, 2), failures);
 }
 
 test "failure_with_error and the other constructors leave nothing behind on a failed allocation" {
