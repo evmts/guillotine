@@ -59,7 +59,13 @@ pub fn Handlers(FrameType: type) type {
 
         /// The address a delegated EOA (EIP-7702) runs the code of, or null.
         fn delegateOf(self: *FrameType, addr: Address) Error!?Address {
-            const account = self.getEvm().database.get_account(addr.bytes) catch return Error.AllocationError;
+            const db = self.getEvm().database;
+            // Base-layer cached code only stores non-delegated deployed contracts and is
+            // invalidated on any account mutation, so a hit proves there is no delegation.
+            if (comptime @hasDecl(@TypeOf(db.*), "cachedCode")) {
+                if (db.cachedCode(addr.bytes) != null) return null;
+            }
+            const account = db.get_account(addr.bytes) catch return Error.AllocationError;
             const existing = account orelse return null;
             return existing.get_effective_code_address();
         }

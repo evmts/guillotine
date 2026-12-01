@@ -22,6 +22,9 @@ pub const AccessListConfig = struct {
     warm_sload_cost: u64 = 100,
     /// The type used for storage slot indices. Defaults to u256 for standard EVM compatibility
     SlotType: type = u256,
+    /// When true, hold up to 8 warm addresses inline before spilling to the hash map.
+    /// Safe when nothing reads `AccessList.addresses` directly (state dump and tracer off).
+    inline_fast_addresses: bool = false,
 
     pub fn validate(comptime self: Self) void {
         // Ensure gas costs are reasonable

@@ -72,6 +72,16 @@ pub fn Memory(config: MemoryConfig) type {
         /// bytes past the checkpoint. Empty unless `is_flat`. `sync` refreshes it.
         const Flat = if (is_flat) struct { data: [*]u8, len: usize } else struct {};
 
+        /// Inline buffer and upgrade slot for frames that stay small (<= 4 KiB).
+        /// A frame whose memory stays within `inline_buffer_bytes` touches neither
+        /// the reservation pool nor `mmap`/`mprotect`; exceeding it upgrades cleanly.
+        pub const inline_buffer_bytes: usize = 4096;
+        pub const InlineBacking = struct {
+            list: std.ArrayList(u8),
+            reservation: Reservation,
+            buf: [inline_buffer_bytes]u8 align(32),
+        };
+
         flat: Flat,
         checkpoint: u32,
         /// True only for a value made by `init`, which allocated `buffer_ptr` and
@@ -83,6 +93,9 @@ pub fn Memory(config: MemoryConfig) type {
         /// of a `Reservation`, which grows in place by committing pages and never
         /// through an allocator. The flag sits in the padding after `checkpoint`.
         reserved: bool,
+        /// True while `buffer_ptr` points into a frame's `InlineBacking.list`.
+        /// Fits in the padding after `checkpoint` without growing `Memory`.
+        inline_small: bool = false,
         buffer_ptr: *std.ArrayList(u8),
 
         /// Words a `Memory` value takes: on 64-bit, `checkpoint` (u32) and the two flags
@@ -153,6 +166,22 @@ pub fn Memory(config: MemoryConfig) type {
         /// refuses is `MemoryError.OutOfMemory`.
         pub fn init_reserved(buffer_ptr: *std.ArrayList(u8)) Self {
             return view(buffer_ptr, 0, false, true);
+        }
+
+        /// A view of a frame's `InlineBacking` buffer (zero syscalls, zero heap allocs
+        /// while memory stays within `inline_buffer_bytes`). Exceeding the inline buffer
+        /// upgrades in place to a `Reservation` (where supported) or `allocator`.
+        pub fn init_inline(backing: *InlineBacking) Self {
+            backing.list = std.ArrayList(u8).initBuffer(&backing.buf);
+            backing.reservation = .{ .list = .empty, .reserved = 0 };
+            return Self{
+                .flat = if (comptime is_flat) .{ .data = &backing.buf, .len = 0 } else .{},
+                .checkpoint = 0,
+                .owns_buffer = false,
+                .reserved = false,
+                .inline_small = true,
+                .buffer_ptr = &backing.list,
+            };
         }
 
         /// True when `deinit` frees this value's buffer.
@@ -321,10 +350,42 @@ pub fn Memory(config: MemoryConfig) type {
         }
 
         /// Make the buffer's capacity at least `required_total`: by committing pages
-        /// in place for a reservation, through `allocator` otherwise.
+        /// in place for a reservation, upgrading an inline buffer, or through `allocator`.
         inline fn reserveTotal(self: *Self, allocator: std.mem.Allocator, required_total: usize) !void {
+            if (required_total <= self.buffer_ptr.*.capacity) return;
             if (self.reserved) return Reservation.commit(self.buffer_ptr, required_total);
+            if (self.inline_small) {
+                @branchHint(.cold);
+                return self.upgradeInline(allocator, required_total);
+            }
             return self.buffer_ptr.*.ensureTotalCapacity(allocator, required_total);
+        }
+
+        /// Move an inline frame memory buffer to a full backing once it exceeds
+        /// `inline_buffer_bytes`. Uses a `Reservation` where `FrameMemoryPool` is
+        /// supported and `MEMORY_LIMIT <= 64 MiB`, otherwise `allocator`.
+        fn upgradeInline(self: *Self, allocator: std.mem.Allocator, required_total: usize) !void {
+            const backing: *InlineBacking = @alignCast(@fieldParentPtr("list", self.buffer_ptr));
+            const old_len = backing.list.items.len;
+            const use_reservation = comptime (Reservation.supported and MEMORY_LIMIT <= 64 * 1024 * 1024);
+            if (comptime use_reservation) {
+                const reserve_size = std.mem.alignForward(usize, MEMORY_LIMIT + 1, Reservation.granule);
+                var res = try Reservation.map(reserve_size);
+                errdefer res.unmap();
+                try Reservation.commit(&res.list, required_total);
+                if (old_len > 0) @memcpy(res.list.items.ptr[0..old_len], backing.buf[0..old_len]);
+                res.list.items.len = old_len;
+                backing.reservation = res;
+                self.buffer_ptr = &backing.reservation.list;
+                self.inline_small = false;
+                self.reserved = true;
+                return;
+            }
+            const grown = try allocator.alloc(u8, @max(required_total, inline_buffer_bytes * 2));
+            if (old_len > 0) @memcpy(grown[0..old_len], backing.buf[0..old_len]);
+            backing.list = std.ArrayList(u8).initBuffer(grown);
+            backing.list.items.len = old_len;
+            self.inline_small = false;
         }
 
         // EVM-compliant memory operations that expand to word boundaries
@@ -1407,4 +1468,33 @@ test "reserved memory reports a refused commit as OutOfMemory and stays intact" 
     try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), memory.size());
     try std.testing.expectEqual(@as(u256, 7), try memory.get_u256(0));
     try std.testing.expect(pool.release(memory.buffer_ptr));
+}
+
+test "inline frame memory stays inline up to 4 KiB and upgrades past 4 KiB" {
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    var backing: Mem.InlineBacking = undefined;
+    var memory = Mem.init_inline(&backing);
+    defer {
+        if (memory.reserved) {
+            backing.reservation.unmap();
+        } else if (!memory.inline_small) {
+            backing.list.deinit(std.testing.allocator);
+        }
+    }
+
+    // Within 4 KiB: zero allocator calls.
+    try memory.set_u256_evm(std.testing.failing_allocator, 0, 0x1234);
+    try memory.set_u256_evm(std.testing.failing_allocator, Mem.inline_buffer_bytes - 32, 0x5678);
+    try std.testing.expect(memory.inline_small);
+    try std.testing.expectEqual(@as(usize, Mem.inline_buffer_bytes), memory.size());
+    try std.testing.expectEqual(@as(u256, 0x1234), try memory.get_u256(0));
+    try std.testing.expectEqual(@as(u256, 0x5678), try memory.get_u256(Mem.inline_buffer_bytes - 32));
+
+    // Past 4 KiB: upgrades transparently preserving existing bytes.
+    try memory.set_u256_evm(std.testing.allocator, Mem.inline_buffer_bytes, 0x9ABC);
+    try std.testing.expect(!memory.inline_small);
+    try std.testing.expectEqual(@as(usize, Mem.inline_buffer_bytes + 32), memory.size());
+    try std.testing.expectEqual(@as(u256, 0x1234), try memory.get_u256(0));
+    try std.testing.expectEqual(@as(u256, 0x5678), try memory.get_u256(Mem.inline_buffer_bytes - 32));
+    try std.testing.expectEqual(@as(u256, 0x9ABC), try memory.get_u256(Mem.inline_buffer_bytes));
 }

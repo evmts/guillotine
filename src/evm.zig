@@ -9,7 +9,7 @@ const Database = @import("storage/database.zig").Database;
 const Account = @import("storage/database_interface_account.zig").Account;
 const SelfDestruct = @import("storage/self_destruct.zig").SelfDestruct;
 const CreatedContracts = @import("storage/created_contracts.zig").CreatedContracts;
-const AccessList = @import("storage/access_list.zig").AccessList;
+const access_list_mod = @import("storage/access_list.zig");
 const slot_hash = @import("storage/slot_hash.zig");
 const verified_ops = @import("core/verified_ops.zig");
 const Hardfork = @import("eips_and_hardforks/eips.zig").Hardfork;
@@ -88,6 +88,10 @@ pub fn Evm(config: EvmConfig) type {
         };
         /// True when calls record what they touch for `dumpState`.
         pub const state_dump_enabled = config.track_state_dump;
+        /// True when `access_list` can use its zero-allocation inline address fast path
+        /// and static precompile warmth (nothing inspects `access_list.addresses` directly).
+        pub const fast_access_list = !state_dump_enabled and !tracing_enabled;
+        pub const AccessList = access_list_mod.createAccessList(.{ .inline_fast_addresses = fast_access_list });
         /// Largest `return_buffer` kept after the data it held is cleared.
         pub const max_retained_return_data: usize = 64 * 1024;
         const CallStackEntry = struct {
@@ -95,6 +99,7 @@ pub fn Evm(config: EvmConfig) type {
             value: config.WordType,
             is_static: bool, // EIP-214: Track static context per call level
         };
+        const inline_call_stack_len: usize = @min(config.max_call_depth + 1, 16);
 
         pub const Success = enum {
             Stop,
@@ -139,10 +144,11 @@ pub fn Evm(config: EvmConfig) type {
         /// Number of active frames, 0..max_call_depth + 1.
         depth: u11, // Supports up to 2047 active frames, more than the EVM's 1025
 
-        /// Call stack - tracks caller and value for each call depth
-        /// One entry per active frame. Frames run at 0-based depths 0..max_call_depth
-        /// inclusive (execution-specs STACK_DEPTH_LIMIT), hence the extra slot.
-        call_stack: [config.max_call_depth + 1]CallStackEntry,
+        /// Call stack - tracks caller and value for each call depth.
+        /// First `inline_call_stack_len` frames live inline; deeper chains lazily
+        /// allocate `call_stack_overflow`, keeping `Evm` compact (~3 KiB).
+        call_stack: [inline_call_stack_len]CallStackEntry,
+        call_stack_overflow: ?[]CallStackEntry = null,
         /// Current return data from last call (null if no return data available).
         /// A view of the inline storage or the retained heap buffer.
         return_data: ?[]const u8, // 24 bytes (optional adds 8 bytes for tag)
@@ -293,7 +299,7 @@ pub fn Evm(config: EvmConfig) type {
             errdefer access_list.deinit();
 
             const initial_arena_capacity = @min(initial_call_arena_capacity, config.arena_capacity_limit);
-            var arena = try GrowingArenaAllocator.initWithMaxCapacity(
+            var arena = try GrowingArenaAllocator.initLazyWithMaxCapacity(
                 allocator,
                 initial_arena_capacity,
                 config.arena_capacity_limit,
@@ -304,10 +310,7 @@ pub fn Evm(config: EvmConfig) type {
             errdefer journal.deinit();
 
             self.depth = 0;
-            // Every read of `call_stack` is guarded by `depth > 0`, and
-            // `execute_frame` writes `call_stack[depth - 1]` right after
-            // incrementing `depth`. Leaving it undefined avoids a 65 KiB
-            // memset/copy on every cold `Evm` initialization.
+            self.call_stack_overflow = null;
             self.return_data = null;
             self.return_buffer = &.{};
             self.suppress_dump = false;
@@ -352,10 +355,10 @@ pub fn Evm(config: EvmConfig) type {
             self.tracer.onEvmInit(effective_gas_price, origin, @tagName(config.eips.hardfork));
         }
 
-        /// Arena capacity reserved by `init`. Calls that need more grow the arena; the
-        /// grown capacity is kept for later calls while it is within
-        /// `config.arena_capacity_limit`, and trimmed back to this size when it is not.
-        const initial_call_arena_capacity = 4 * 1024;
+        /// Target retained capacity when an oversized call arena is trimmed back.
+        /// Allocation itself is lazy (`initLazyWithMaxCapacity`), so a cold call that
+        /// needs no arena memory performs zero heap allocations for the arena.
+        const initial_call_arena_capacity = 4096;
 
         /// True when this EVM has the point evaluation precompile (EIP-4844) and the
         /// target can load its trusted setup. The KZG library is not built for
@@ -385,47 +388,48 @@ pub fn Evm(config: EvmConfig) type {
             const max_retained = 16;
 
             allocator: std.mem.Allocator,
-            /// One stack per call depth. `stacks[0]` is `first`; the rest are owned
-            /// heap buffers.
+            /// Heap-allocated stacks for nested frames (or depth 0 when no native-stack
+            /// root buffer is installed).
             stacks: std.ArrayList(Buffer) = .empty,
             in_use: usize = 0,
-            /// The outermost frame's stack. It lives in the `Evm`, so a transaction
-            /// without nested calls allocates no stack, and a host that reuses the
-            /// storage of an `Evm` reuses these pages too.
-            first: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined,
+            /// Optional caller-owned stack buffer for the outermost frame (`depth == 0`),
+            /// installed on the native stack of `callImpl` so `Evm` stays compact and a
+            /// single-frame call allocates zero heap stacks.
+            root: ?Buffer = null,
 
-            /// Initialize in place: `first` stays undefined and is never copied.
             fn initInPlace(self: *FrameStackPool, allocator: std.mem.Allocator) void {
                 self.allocator = allocator;
                 self.stacks = .empty;
                 self.in_use = 0;
+                self.root = null;
             }
 
             fn deinit(self: *FrameStackPool) void {
-                if (self.stacks.items.len > 1) {
-                    for (self.stacks.items[1..]) |buffer| self.allocator.free(buffer);
-                }
+                for (self.stacks.items) |buffer| self.allocator.free(buffer);
                 self.stacks.deinit(self.allocator);
                 self.in_use = 0;
+                self.root = null;
             }
 
-            /// Take the next stack, allocating one when every stack is in use.
+            /// Take the next stack, using `root` for depth 0 when available and
+            /// allocating a heap stack only when every retained stack is in use.
             fn acquire(self: *FrameStackPool) error{OutOfMemory}!Buffer {
-                if (self.in_use == self.stacks.items.len) {
-                    @branchHint(.unlikely);
-                    try self.stacks.ensureUnusedCapacity(self.allocator, 1);
-                    if (self.in_use == 0) {
-                        self.stacks.appendAssumeCapacity(&self.first);
-                    } else {
-                        const words = try self.allocator.alignedAlloc(Frame.WordType, .@"64", Frame.Stack.buffer_len);
-                        self.stacks.appendAssumeCapacity(words[0..Frame.Stack.buffer_len]);
+                const depth = self.in_use;
+                if (depth == 0) {
+                    if (self.root) |buf| {
+                        self.in_use = 1;
+                        return buf;
                     }
                 }
-                // An idle `Evm` may have moved since the last transaction (`init`
-                // returns it by value), so the address of `first` is taken anew.
-                if (self.in_use == 0) self.stacks.items[0] = &self.first;
-                const buffer = self.stacks.items[self.in_use];
-                self.in_use += 1;
+                const heap_index = if (self.root != null) depth - 1 else depth;
+                if (heap_index == self.stacks.items.len) {
+                    @branchHint(.unlikely);
+                    try self.stacks.ensureUnusedCapacity(self.allocator, 1);
+                    const words = try self.allocator.alignedAlloc(Frame.WordType, .@"64", Frame.Stack.buffer_len);
+                    self.stacks.appendAssumeCapacity(words[0..Frame.Stack.buffer_len]);
+                }
+                const buffer = self.stacks.items[heap_index];
+                self.in_use = depth + 1;
                 return buffer;
             }
 
@@ -435,10 +439,10 @@ pub fn Evm(config: EvmConfig) type {
                 self.in_use -|= 1;
             }
 
-            /// Free the stacks beyond `max_retained` that no frame uses. `first` is
-            /// at index 0 and `max_retained` is positive, so it is never freed.
+            /// Free the heap stacks beyond `max_retained` that no frame uses.
             fn trim(self: *FrameStackPool) void {
-                while (self.stacks.items.len > @max(self.in_use, max_retained)) {
+                const live_heap = if (self.root != null) self.in_use -| 1 else self.in_use;
+                while (self.stacks.items.len > @max(live_heap, max_retained)) {
                     const buffer = self.stacks.items[self.stacks.items.len - 1];
                     self.stacks.items.len -= 1;
                     self.allocator.free(buffer);
@@ -574,6 +578,33 @@ pub fn Evm(config: EvmConfig) type {
             self.frame_memory.deinit();
             self.frame_stacks.deinit();
             self.call_arena.deinit();
+            if (self.call_stack_overflow) |overflow| self.allocator.free(overflow);
+        }
+
+        inline fn callStackAt(self: *const Self, index: usize) ?*const CallStackEntry {
+            if (index < inline_call_stack_len) return &self.call_stack[index];
+            const overflow = self.call_stack_overflow orelse return null;
+            const offset = index - inline_call_stack_len;
+            if (offset >= overflow.len) return null;
+            return &overflow[offset];
+        }
+
+        inline fn setCallStackAt(self: *Self, index: usize, entry: CallStackEntry) !void {
+            if (index < inline_call_stack_len) {
+                self.call_stack[index] = entry;
+            } else {
+                @branchHint(.cold);
+                if (self.call_stack_overflow == null) {
+                    const extra = (config.max_call_depth + 1) - inline_call_stack_len;
+                    const buf = self.allocator.alloc(CallStackEntry, extra) catch return error.AllocationError;
+                    @memset(buf, .{ .caller = self.origin, .value = 0, .is_static = false });
+                    self.call_stack_overflow = buf;
+                }
+                const overflow = self.call_stack_overflow orelse return error.AllocationError;
+                const offset = index - inline_call_stack_len;
+                if (offset >= overflow.len) return error.CallDepthExceeded;
+                overflow[offset] = entry;
+            }
         }
 
         /// Transfer value between accounts with proper balance checks and error handling.
@@ -1211,10 +1242,28 @@ pub fn Evm(config: EvmConfig) type {
             break :blk final;
         };
 
+        /// O(1) static check for EIP-2929 always-warm precompiles when `fast_access_list`
+        /// avoids inserting all 18-19 precompile addresses into `access_list.addresses`.
+        inline fn isWarmPrecompile(address: primitives.Address) bool {
+            if (comptime !config.eips.is_eip_active(2929)) return false;
+            const hi = std.mem.readInt(u128, address.bytes[0..16], .big) | @as(u128, std.mem.readInt(u16, address.bytes[16..18], .big));
+            if (hi == 0) {
+                @branchHint(.unlikely);
+                if (precompiles.isPrecompile(address, config.eips.hardfork)) return true;
+            }
+            if (comptime config.enable_precompiles and config.precompile_overrides.len > 0) {
+                inline for (config.precompile_overrides) |override| {
+                    if (address.equals(override.address)) return true;
+                }
+            }
+            return false;
+        }
+
         /// Number of leading access-list addresses that are exactly
         /// `warm_precompiles`: all of them, or none. The access list is a public
         /// field, so this is read from its content each time, not remembered.
         fn keptWarmPrecompiles(self: *const Self) usize {
+            if (comptime fast_access_list) return 0;
             const keys = self.access_list.addresses.keys();
             if (warm_precompiles.len == 0 or keys.len < warm_precompiles.len) return 0;
             if (!std.mem.eql(u8, std.mem.sliceAsBytes(warm_precompiles), std.mem.sliceAsBytes(keys[0..warm_precompiles.len]))) return 0;
@@ -1224,6 +1273,7 @@ pub fn Evm(config: EvmConfig) type {
         /// Warm `warm_precompiles`. A transaction that finds them kept from the one
         /// before (`AccessList.clearKeepingAddresses`) inserts nothing.
         pub fn warmPrecompiles(self: *Self) !void {
+            if (comptime fast_access_list) return;
             if (self.keptWarmPrecompiles() == warm_precompiles.len) return;
             try self.access_list.pre_warm_addresses(warm_precompiles);
         }
@@ -1580,25 +1630,27 @@ pub fn Evm(config: EvmConfig) type {
             self.allocator.free(result.selfdestructs);
             result.selfdestructs = records;
 
-            const accessed_addresses = self.allocator.dupe(primitives.Address, self.access_list.addresses.keys()) catch |err| {
-                @branchHint(.cold);
-                result.deinit(self.allocator);
-                return self.abortTransaction(preflight.tx_snapshot_depth, err);
-            };
-            self.allocator.free(result.accessed_addresses);
-            result.accessed_addresses = accessed_addresses;
+            if (comptime state_dump_enabled) {
+                const accessed_addresses = self.allocator.dupe(primitives.Address, self.access_list.addresses.keys()) catch |err| {
+                    @branchHint(.cold);
+                    result.deinit(self.allocator);
+                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                };
+                self.allocator.free(result.accessed_addresses);
+                result.accessed_addresses = accessed_addresses;
 
-            const storage_keys = self.access_list.storage_slots.keys();
-            const storage_access = self.allocator.alloc(call_result_module.StorageAccess, storage_keys.len) catch |err| {
-                @branchHint(.cold);
-                result.deinit(self.allocator);
-                return self.abortTransaction(preflight.tx_snapshot_depth, err);
-            };
-            for (storage_keys, 0..) |key, i| {
-                storage_access[i] = .{ .address = key.address, .slot = key.slot };
+                const storage_keys = self.access_list.storage_slots.keys();
+                const storage_access = self.allocator.alloc(call_result_module.StorageAccess, storage_keys.len) catch |err| {
+                    @branchHint(.cold);
+                    result.deinit(self.allocator);
+                    return self.abortTransaction(preflight.tx_snapshot_depth, err);
+                };
+                for (storage_keys, 0..) |key, i| {
+                    storage_access[i] = .{ .address = key.address, .slot = key.slot };
+                }
+                self.allocator.free(result.accessed_storage);
+                result.accessed_storage = storage_access;
             }
-            self.allocator.free(result.accessed_storage);
-            result.accessed_storage = storage_access;
 
             self.database.commit_snapshot(preflight.tx_snapshot) catch |err| {
                 @branchHint(.cold);
@@ -1610,6 +1662,10 @@ pub fn Evm(config: EvmConfig) type {
 
         fn callImpl(self: *Self, params: CallParams) CallResult {
             self.tracer.assert(self.depth == 0, "call() should only be called at top level");
+            var root_stack: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
+            const prev_root = self.frame_stacks.root;
+            self.frame_stacks.root = &root_stack;
+            defer self.frame_stacks.root = prev_root;
             self.call_arena.tracer = @as(*anyopaque, @ptrCast(&self.tracer));
             defer self.call_arena.tracer = null;
             // A trace belongs to the transaction that produced it and stays readable
@@ -2208,7 +2264,7 @@ pub fn Evm(config: EvmConfig) type {
                     return CallResult.succeeded_empty(gas);
                 },
                 .execute_with_code => |code| {
-                    const current_value = if (self.depth > 0) self.call_stack[self.depth - 1].value else 0;
+                    const current_value = if (self.depth > 0) (if (self.callStackAt(self.depth - 1)) |e| e.value else 0) else 0;
                     const result = self.execute_frame(
                         code,
                         params.input,
@@ -2271,9 +2327,21 @@ pub fn Evm(config: EvmConfig) type {
                 .callcode => caller,
                 else => to,
             };
-            if (params == .staticcall or params == .call) try self.touchForPruning(to);
-            const value = if (params == .delegatecall and self.depth > 0) self.call_stack[self.depth - 1].value else 0;
-            return self.runStaticCode(to, address, caller, value, params.getInput(), params.getGas(), self.current_snapshot_id);
+            const value = if (params == .delegatecall and self.depth > 0) (if (self.callStackAt(self.depth - 1)) |e| e.value else 0) else 0;
+            const should_touch = params == .staticcall or params == .call;
+            return switch (try self.performCallPreflight(to, params.getInput(), params.getGas(), true, self.current_snapshot_id)) {
+                .precompile_result => |result| blk: {
+                    if (should_touch) try self.touchForPruning(to);
+                    break :blk result;
+                },
+                .empty_account => |remaining| blk: {
+                    if (should_touch) try self.touchForPruning(to);
+                    break :blk CallResult.succeeded_empty(remaining);
+                },
+                // Non-empty deployed code executed in a readonly frame cannot become empty
+                // for EIP-161 pruning, so skipping `touchForPruning` preserves exact state.
+                .execute_with_code => |code| try self.execute_frame(code, params.getInput(), params.getGas(), address, caller, value, true, self.current_snapshot_id),
+            };
         }
 
         fn runStaticCode(self: *Self, to: primitives.Address, address: primitives.Address, caller: primitives.Address, value: u256, input: []const u8, gas: u64, snapshot: Journal.SnapshotIdType) !CallResult {
@@ -2888,8 +2956,9 @@ pub fn Evm(config: EvmConfig) type {
             /// Cached entries by code hash. The key is a keccak256 digest, so its
             /// first eight bytes serve as the table hash (`CodeHashContext`).
             entries: std.HashMapUnmanaged([32]u8, *Entry, CodeHashContext, std.hash_map.default_max_load_percentage),
-            /// Every cached entry, at the index its `slot` names.
-            slots: [max_entries]?*Entry,
+            /// Every cached entry, at the index its `slot` names. Lazily allocated on
+            /// first admission so cold `Evm` construction stays small and skips zeroing it.
+            slots: []?*Entry,
             /// One bit per slot, set while the slot is free. Admission takes the
             /// lowest set bit instead of scanning `slots`.
             free_slots: FreeSlots,
@@ -2910,7 +2979,7 @@ pub fn Evm(config: EvmConfig) type {
             pub fn init(allocator: std.mem.Allocator) DispatchCache {
                 return .{
                     .entries = .empty,
-                    .slots = @splat(null),
+                    .slots = &.{},
                     .free_slots = FreeSlots.initFull(),
                     .bytes = 0,
                     .random_state = 0x9E3779B97F4A7C15,
@@ -2926,6 +2995,14 @@ pub fn Evm(config: EvmConfig) type {
                 var it = self.entries.valueIterator();
                 while (it.next()) |entry| self.destroyEntry(entry.*);
                 self.entries.deinit(self.allocator);
+                if (self.slots.len > 0) self.allocator.free(self.slots);
+            }
+
+            fn ensureSlots(self: *DispatchCache) AnalysisError!void {
+                if (self.slots.len > 0) return;
+                const table = self.allocator.alloc(?*Entry, max_entries) catch return error.AllocationError;
+                @memset(table, null);
+                self.slots = table;
             }
 
             fn destroyEntry(self: *DispatchCache, entry: *Entry) void {
@@ -3037,6 +3114,7 @@ pub fn Evm(config: EvmConfig) type {
                 // One entry makes room for one entry. Evict before analyzing, so that
                 // a cache full of entries in use costs no analysis here.
                 if (self.entries.count() >= max_entries and !self.evictOne()) return null;
+                try self.ensureSlots();
                 const slot = self.freeSlot() orelse return null;
 
                 const entry = self.allocator.create(Entry) catch return error.AllocationError;
@@ -3109,16 +3187,20 @@ pub fn Evm(config: EvmConfig) type {
             /// Unpin an entry returned by `acquire`.
             fn release(self: *DispatchCache, entry: *Entry) void {
                 entry.pins -= 1;
-                if (entry.pins == 0 and entry.slot == null) return self.destroyEntry(entry);
+                if (entry.pins == 0 and entry.slot == null) {
+                    @branchHint(.cold);
+                    return self.destroyEntry(entry);
+                }
                 if (comptime !cold_tier0_enabled) return;
-                // The frame may have published blocks. Account for them, then keep
-                // the cache within its byte budget: other entries go first, and
-                // this one too once no frame runs it.
+                // The frame may have published blocks. Account for them only on growth.
                 const bytes = @sizeOf(Entry) + entry.blocks.byteSize();
-                self.bytes = self.bytes - entry.bytes + bytes;
-                entry.bytes = bytes;
-                while (self.bytes > max_bytes) {
-                    if (!self.evictOne()) break;
+                if (bytes != entry.bytes) {
+                    @branchHint(.unlikely);
+                    self.bytes = self.bytes - entry.bytes + bytes;
+                    entry.bytes = bytes;
+                    while (self.bytes > max_bytes) {
+                        if (!self.evictOne()) break;
+                    }
                 }
             }
 
@@ -3274,7 +3356,7 @@ pub fn Evm(config: EvmConfig) type {
             defer if (self.depth > 0) {
                 self.depth -= 1;
             };
-            self.call_stack[self.depth - 1] = CallStackEntry{ .caller = caller, .value = value, .is_static = is_static };
+            try self.setCallStackAt(self.depth - 1, CallStackEntry{ .caller = caller, .value = value, .is_static = is_static });
             self.clear_return_data();
 
             const gas_cast = std.math.cast(Frame.GasType, gas) orelse return error.GasExceedsFrameCapacity;
@@ -3285,9 +3367,11 @@ pub fn Evm(config: EvmConfig) type {
             };
             defer self.frame_stacks.release();
             const evm_ptr: *anyopaque = @ptrCast(self);
-            var frame = try Frame.initBorrowed(stack_buffer, arena_allocator, gas_cast, caller, value, input, evm_ptr);
+            var inline_backing: Frame.Memory.InlineBacking = undefined;
+            var frame: Frame = undefined;
+            try frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, value, input, evm_ptr);
             frame.contract_address = address;
-            defer frame.deinitBorrowed(arena_allocator);
+            defer frame.deinitBorrowedInPlace(&inline_backing, arena_allocator);
 
             // The transaction's entry frame warms its own address. A nested frame's
             // address is warm already: CALL-family opcodes access their target before
@@ -3347,6 +3431,26 @@ pub fn Evm(config: EvmConfig) type {
 
             var termination_reason: ?FrameTermination = null;
             const status: ?Frame.Error = if (comptime cold_tier0_enabled) blocks: {
+                // Warm fast path: when PC 0 is already published in the cached block
+                // schedule, jump straight into Tier 1 without setting up `Baseline`'s
+                // 3 KiB stack frame or `visit(0)` dispatch.
+                if (cached) |entry| {
+                    if (entry.blocks.start) |head| {
+                        @branchHint(.likely);
+                        frame.database = @ptrCast(self.database);
+                        frame.code = code.bytes;
+                        frame.blocks = @ptrCast(&entry.blocks);
+                        const code_exit = handler_abi.enter(Frame, &frame, head);
+                        if (entry.blocks.takeExit()) |left| {
+                            @branchHint(.cold);
+                            switch (Baseline.executeFrom(&frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator, left)) {
+                                .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
+                                .fault => |err| return err,
+                            }
+                        }
+                        break :blocks handler_abi.errorFromExit(Frame.Error, code_exit);
+                    }
+                }
                 // Code exceeding Tier 1's PC width runs purely in Tier 0 without a
                 // block schedule; otherwise code the cache does not hold counts its
                 // block visits for this frame alone.
@@ -3707,6 +3811,11 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         fn accessAddressUnnoted(self: *Self, address: primitives.Address) !u64 {
+            if (comptime fast_access_list) {
+                if (comptime !config.eips.is_eip_active(2929)) return primitives.GasConstants.WarmStorageReadCost;
+                if (isWarmPrecompile(address)) return AccessList.WARM_ACCOUNT_ACCESS_COST;
+                return self.access_list.access_address(address);
+            }
             const access = try self.access_list.accessAddressEntry(address);
             const cost = access.cost;
             // Track address for state dump. The access list entry remembers that the
@@ -3827,19 +3936,19 @@ pub fn Evm(config: EvmConfig) type {
         /// Get current caller address
         pub fn get_caller(self: *Self) primitives.Address {
             if (self.depth == 0) return self.origin;
-            return self.call_stack[self.depth - 1].caller;
+            return (self.callStackAt(self.depth - 1) orelse return self.origin).caller;
         }
 
         /// Get current call value
         pub fn get_call_value(self: *Self) u256 {
             if (self.depth == 0) return 0;
-            return self.call_stack[self.depth - 1].value;
+            return (self.callStackAt(self.depth - 1) orelse return 0).value;
         }
 
         /// Check if current context is static (EIP-214)
         pub fn is_static_context(self: *Self) bool {
             if (self.depth == 0) return false;
-            return self.call_stack[self.depth - 1].is_static;
+            return (self.callStackAt(self.depth - 1) orelse return false).is_static;
         }
 
         /// Get storage value
@@ -4063,20 +4172,18 @@ test "outermost frame stack lives in the Evm and follows it when it moves" {
     var first_result = first.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 100_000 } });
     defer first_result.deinit(allocator);
     try std.testing.expect(first_result.success);
-    // One frame ran: its stack is the inline one, and no stack was allocated.
+    // One frame ran: its stack came from the native-stack root buffer, so no heap stack was allocated.
     try std.testing.expectEqual(@as(usize, 0), first.frame_stacks.in_use);
-    try std.testing.expectEqual(@as(usize, 1), first.frame_stacks.stacks.items.len);
-    try std.testing.expect(first.frame_stacks.stacks.items[0] == &first.frame_stacks.first);
+    try std.testing.expectEqual(@as(usize, 0), first.frame_stacks.stacks.items.len);
 
-    // An idle Evm may move. The next frame must use the stack at the new address.
+    // An idle Evm may move and continue running cleanly without allocating a heap stack.
     var moved = first;
     defer moved.deinit();
     var moved_result = moved.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 100_000 } });
     defer moved_result.deinit(allocator);
     try std.testing.expect(moved_result.success);
     try std.testing.expectEqual(first_result.gas_left, moved_result.gas_left);
-    try std.testing.expectEqual(@as(usize, 1), moved.frame_stacks.stacks.items.len);
-    try std.testing.expect(moved.frame_stacks.stacks.items[0] == &moved.frame_stacks.first);
+    try std.testing.expectEqual(@as(usize, 0), moved.frame_stacks.stacks.items.len);
 }
 
 test "EVM call() method routes to different handlers" {

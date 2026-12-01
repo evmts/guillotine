@@ -60,6 +60,28 @@ pub const GrowingArenaAllocator = struct {
         return initWithMaxCapacityAndTracer(base_allocator, initial_capacity, max_capacity, null);
     }
 
+    /// Initialize lazily without pre-allocating a backing block while keeping
+    /// `trim_capacity` as the warm target that oversized arenas trim back to.
+    pub fn initLazyWithMaxCapacity(base_allocator: std.mem.Allocator, trim_capacity: usize, max_capacity: usize) !Self {
+        if (max_capacity > MAX_ABSOLUTE_CAPACITY) {
+            log.warn("max_capacity={d} exceeds MAX_ABSOLUTE_CAPACITY={d}", .{ max_capacity, MAX_ABSOLUTE_CAPACITY });
+            return Error.MaxCapacityExceeded;
+        }
+        if (max_capacity < trim_capacity) {
+            log.warn("max_capacity={d} must be >= initial_capacity={d}", .{ max_capacity, trim_capacity });
+            return Error.InvalidCapacity;
+        }
+        return .{
+            .arena = std.heap.ArenaAllocator.init(base_allocator),
+            .base_allocator = base_allocator,
+            .current_capacity = 0,
+            .used = 0,
+            .initial_capacity = trim_capacity,
+            .max_capacity = max_capacity,
+            .tracer = null,
+        };
+    }
+
     /// Initialize with separate initial and max (retained) capacities and optional tracer
     pub fn initWithMaxCapacityAndTracer(
         base_allocator: std.mem.Allocator,
@@ -168,6 +190,7 @@ pub const GrowingArenaAllocator = struct {
     /// block is reserved again. The arena stays usable in every case; the next
     /// call allocates what it needs.
     pub fn resetRetainCapacity(self: *Self) void {
+        if (self.current_capacity == 0 and self.used == 0 and self.tracer == null) return;
         const capacity_before = self.arena.queryCapacity();
         self.used = 0;
         if (capacity_before <= self.max_capacity) {

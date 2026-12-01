@@ -310,7 +310,7 @@ pub const Eips = struct {
     /// Warms tx.origin, target address, and coinbase (EIP-3651 for Shanghai+)
     pub fn pre_warm_transaction_addresses(
         self: Self,
-        access_list: *AccessList,
+        access_list: anytype,
         origin: primitives.Address,
         target: ?primitives.Address,
         coinbase: primitives.Address,

@@ -106,6 +106,34 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
             self.destroy(slot);
         }
 
+        /// True when a pre-mapped reservation sits free in the pool and can be reused
+        /// without any system call.
+        pub inline fn hasFree(self: *const Self) bool {
+            return self.in_use < self.buffers.items.len;
+        }
+
+        /// Adopt a reservation that a frame upgraded into past its inline buffer.
+        /// Keeps it for reuse when the pool has room and the frame did not overshoot
+        /// the nested retention limit; otherwise unmaps it immediately.
+        pub fn adopt(self: *Self, reservation: Reservation, touched: usize, nested: bool) void {
+            var owned = reservation;
+            if ((nested and touched > nested_retain_limit) or (self.buffers.items.len - self.in_use >= max_retained_buffers)) {
+                owned.unmap();
+                return;
+            }
+            self.buffers.ensureUnusedCapacity(self.allocator, 1) catch {
+                owned.unmap();
+                return;
+            };
+            const slot = self.allocator.create(Slot) catch {
+                owned.unmap();
+                return;
+            };
+            owned.list.items.len = 0;
+            slot.* = .{ .reservation = owned, .dirty = touched, .recent = touched };
+            self.buffers.appendAssumeCapacity(slot);
+        }
+
         /// Take an empty buffer that can grow in place to the whole memory limit.
         /// Grow it with `Reservation.commit` before writing past its capacity.
         pub fn acquire(self: *Self) error{OutOfMemory}!*std.ArrayList(u8) {

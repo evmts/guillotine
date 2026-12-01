@@ -331,6 +331,30 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             emit: *Blocks.Scratch,
             scratch: std.mem.Allocator,
         ) Outcome {
+            return executeInternal(frame, code, blocks, emit, scratch, null);
+        }
+
+        /// Resume a frame that entered Tier 1 directly on a warm block schedule and
+        /// left at an unlinked exit `left`.
+        pub fn executeFrom(
+            frame: *FrameType,
+            code: []const u8,
+            blocks: *Blocks,
+            emit: *Blocks.Scratch,
+            scratch: std.mem.Allocator,
+            left: Blocks.Exit,
+        ) Outcome {
+            return executeInternal(frame, code, blocks, emit, scratch, left);
+        }
+
+        fn executeInternal(
+            frame: *FrameType,
+            code: []const u8,
+            blocks: ?*Blocks,
+            emit: *Blocks.Scratch,
+            scratch: std.mem.Allocator,
+            initial_exit: ?Blocks.Exit,
+        ) Outcome {
             comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
             const evm = frame.getEvm();
             frame.database = @ptrCast(evm.database);
@@ -349,13 +373,28 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             var inline_bits: [inline_bitmap_bytes + 1]u8 = undefined;
             var own_jumpdests: ?JumpDests = null;
 
+            var pending_exit = initial_exit;
+
             // Every pass starts at a block entry: PC 0, a validated jump target, a
             // JUMPDEST reached from the instruction before it, or the instruction
             // after one that ends its block by falling through.
             entry: while (true) {
-                if (pc >= code.len) return finish(frame, sp, gas, .stop);
                 if (blocks) |schedule| {
-                    var ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
+                    var ready: ?[*]const Item = null;
+                    if (pending_exit) |left| {
+                        pending_exit = null;
+                        if (left.kind != .fall) {
+                            const target = std.math.cast(usize, left.pc) orelse code.len;
+                            if (!schedule.jumpdests.contains(code, target)) return finish(frame, sp, gas, .invalid_jump);
+                        }
+                        pc = @intCast(left.pc);
+                        if (pc >= code.len) return finish(frame, sp, gas, .stop);
+                        ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
+                        if (ready) |target_head| schedule.link(left, target_head);
+                    } else {
+                        if (pc >= code.len) return finish(frame, sp, gas, .stop);
+                        ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
+                    }
                     // Tier 1: run published blocks until the frame ends or the
                     // chain leaves at a block that is not ready.
                     while (ready) |head| {
@@ -374,6 +413,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                         ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
                         if (ready) |target_head| schedule.link(left, target_head);
                     }
+                } else {
+                    if (pc >= code.len) return finish(frame, sp, gas, .stop);
                 }
 
                 // Tier 0 interprets the block that starts at `pc`. A JUMPDEST there

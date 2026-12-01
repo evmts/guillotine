@@ -25,6 +25,21 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         /// without reading their keys, and neither growth nor `revert` hashes a
         /// key again.
         storage_slots: std.array_hash_map.Custom(StorageKey, bool, StorageKeyContext, true),
+        /// Last warm address found in `addresses` (`no_last_warm` when empty/invalidated).
+        last_warm_addr: Address = Address.ZERO_ADDRESS,
+        last_warm_index: u32 = no_last_warm,
+        /// Inline warm-address buffer when `config.inline_fast_addresses` is enabled.
+        inline_state: InlineState = if (inline_fast) .{} else {},
+
+        const no_last_warm: u32 = std.math.maxInt(u32);
+        const inline_fast = config.inline_fast_addresses;
+        const inline_capacity: usize = 8;
+        const InlineState = if (inline_fast) struct {
+            addrs: [inline_capacity]Address = undefined,
+            len: u8 = 0,
+            spilled: bool = false,
+            dummy_recorded: bool = false,
+        } else void;
 
         // Gas costs from configuration
         pub const COLD_ACCOUNT_ACCESS_COST: u64 = config.cold_account_access_cost;
@@ -90,8 +105,17 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
 
         /// Clear all access lists for a new transaction
         pub fn clear(self: *Self) void {
-            self.addresses.clearRetainingCapacity();
-            self.storage_slots.clearRetainingCapacity();
+            self.last_warm_index = no_last_warm;
+            if (comptime inline_fast) {
+                self.inline_state.len = 0;
+                if (self.inline_state.spilled) {
+                    self.addresses.clearRetainingCapacity();
+                    self.inline_state.spilled = false;
+                }
+            } else {
+                self.addresses.clearRetainingCapacity();
+            }
+            if (self.storage_slots.count() != 0) self.storage_slots.clearRetainingCapacity();
         }
 
         /// Most addresses `clearKeepingAddresses` removes one by one. Past this a
@@ -106,14 +130,44 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         /// them, one hash-map insertion each, at the start of every transaction.
         /// When fewer than `keep` addresses are present, everything is cleared.
         pub fn clearKeepingAddresses(self: *Self, keep: usize) void {
-            self.storage_slots.clearRetainingCapacity();
+            self.last_warm_index = no_last_warm;
+            if (self.storage_slots.count() != 0) self.storage_slots.clearRetainingCapacity();
+            if (comptime inline_fast) {
+                if (keep == 0) {
+                    self.inline_state.len = 0;
+                    if (self.inline_state.spilled) {
+                        self.addresses.clearRetainingCapacity();
+                        self.inline_state.spilled = false;
+                    }
+                    return;
+                }
+                if (!self.inline_state.spilled) {
+                    if (keep > self.inline_state.len) self.inline_state.len = 0 else self.inline_state.len = @intCast(keep);
+                    return;
+                }
+            }
             const count = self.addresses.count();
             if (keep == 0 or keep > count or count - keep > max_incremental_clear) {
                 self.addresses.clearRetainingCapacity();
+                if (comptime inline_fast) {
+                    self.inline_state.len = 0;
+                    self.inline_state.spilled = false;
+                }
                 return;
             }
             self.addresses.shrinkRetainingCapacity(keep);
             @memset(self.addresses.values(), false);
+        }
+
+        fn spillInline(self: *Self, extra: usize) !void {
+            const existing = self.inline_state.addrs[0..self.inline_state.len];
+            try self.addresses.ensureUnusedCapacity(self.allocator, existing.len + extra);
+            for (existing) |addr| {
+                const res = self.addresses.getOrPutAssumeCapacity(addr);
+                if (!res.found_existing) res.value_ptr.* = false;
+            }
+            self.inline_state.spilled = true;
+            self.inline_state.len = 0;
         }
 
         /// Mark an address as accessed and return the gas cost
@@ -124,7 +178,28 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
 
         /// `access_address` that also returns the entry's mark.
         pub fn accessAddressEntry(self: *Self, address: Address) !Access {
+            if (comptime inline_fast) {
+                if (!self.inline_state.spilled) {
+                    const count: usize = self.inline_state.len;
+                    for (self.inline_state.addrs[0..count]) |existing| {
+                        if (existing.equals(address)) {
+                            return .{ .cost = WARM_ACCOUNT_ACCESS_COST, .recorded = &self.inline_state.dummy_recorded };
+                        }
+                    }
+                    if (count < inline_capacity) {
+                        self.inline_state.addrs[count] = address;
+                        self.inline_state.len = @intCast(count + 1);
+                        return .{ .cost = COLD_ACCOUNT_ACCESS_COST, .recorded = &self.inline_state.dummy_recorded };
+                    }
+                    try self.spillInline(1);
+                }
+            }
+            if (self.last_warm_index != no_last_warm and self.last_warm_addr.equals(address)) {
+                return .{ .cost = WARM_ACCOUNT_ACCESS_COST, .recorded = &self.addresses.values()[self.last_warm_index] };
+            }
             const result = try self.addresses.getOrPut(self.allocator, address);
+            self.last_warm_addr = address;
+            self.last_warm_index = @intCast(result.index);
             if (result.found_existing) {
                 return .{ .cost = WARM_ACCOUNT_ACCESS_COST, .recorded = result.value_ptr };
             }
@@ -153,12 +228,21 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
 
         /// Clear the mark of every entry.
         pub fn clearRecorded(self: *Self) void {
-            @memset(self.addresses.values(), false);
-            @memset(self.storage_slots.values(), false);
+            if (comptime !inline_fast) @memset(self.addresses.values(), false);
+            if (self.storage_slots.count() != 0) @memset(self.storage_slots.values(), false);
         }
 
         /// Check if an address is warm (has been accessed)
         pub fn is_address_warm(self: *Self, address: Address) bool {
+            if (comptime inline_fast) {
+                if (!self.inline_state.spilled) {
+                    for (self.inline_state.addrs[0..self.inline_state.len]) |existing| {
+                        if (existing.equals(address)) return true;
+                    }
+                    return false;
+                }
+            }
+            if (self.last_warm_index != no_last_warm and self.last_warm_addr.equals(address)) return true;
             return self.addresses.contains(address);
         }
 
@@ -174,6 +258,32 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         /// Room for all of them is reserved first: warming a fork's precompiles
         /// into an empty list then allocates once instead of at every doubling.
         pub fn pre_warm_addresses(self: *Self, addresses: []const Address) !void {
+            if (comptime inline_fast) {
+                if (!self.inline_state.spilled) {
+                    for (addresses, 0..) |address, idx| {
+                        var found = false;
+                        for (self.inline_state.addrs[0..self.inline_state.len]) |existing| {
+                            if (existing.equals(address)) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (found) continue;
+                        if (self.inline_state.len < inline_capacity) {
+                            self.inline_state.addrs[self.inline_state.len] = address;
+                            self.inline_state.len += 1;
+                            continue;
+                        }
+                        try self.spillInline(addresses.len - idx);
+                        for (addresses[idx..]) |rem| {
+                            const res = self.addresses.getOrPutAssumeCapacity(rem);
+                            if (!res.found_existing) res.value_ptr.* = false;
+                        }
+                        return;
+                    }
+                    return;
+                }
+            }
             try self.addresses.ensureUnusedCapacity(self.allocator, addresses.len);
             for (addresses) |address| {
                 const result = self.addresses.getOrPutAssumeCapacity(address);
@@ -189,15 +299,30 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         };
 
         pub fn checkpoint(self: *const Self) Checkpoint {
-            return .{ .addresses = self.addresses.count(), .storage_slots = self.storage_slots.count() };
+            const addr_count = if (comptime inline_fast)
+                (if (!self.inline_state.spilled) @as(usize, self.inline_state.len) else self.addresses.count())
+            else
+                self.addresses.count();
+            return .{ .addresses = addr_count, .storage_slots = self.storage_slots.count() };
         }
 
         /// Forget every address and storage slot warmed since `mark`. execution-specs
         /// merges a child frame's accessed addresses and storage keys into its parent
         /// only when the child succeeds.
         pub fn revert(self: *Self, mark: Checkpoint) void {
-            self.addresses.shrinkRetainingCapacity(mark.addresses);
-            self.storage_slots.shrinkRetainingCapacity(mark.storage_slots);
+            self.last_warm_index = no_last_warm;
+            if (comptime inline_fast) {
+                if (!self.inline_state.spilled) {
+                    self.inline_state.len = @intCast(mark.addresses);
+                } else {
+                    self.addresses.shrinkRetainingCapacity(mark.addresses);
+                }
+            } else {
+                self.addresses.shrinkRetainingCapacity(mark.addresses);
+            }
+            if (self.storage_slots.count() > mark.storage_slots) {
+                self.storage_slots.shrinkRetainingCapacity(mark.storage_slots);
+            }
         }
 
         /// Clone the access list
@@ -660,4 +785,45 @@ test "AccessList - warm slots survive growth and a revert drops exactly the late
         const slot = @as(u256, index) << @intCast(64 * (index % 4));
         try testing.expectEqual(index < 1000, access_list.is_storage_slot_warm(address, slot));
     }
+}
+
+test "AccessList - inline_fast_addresses matches map semantics before and after spill" {
+    const FastList = createAccessList(.{ .inline_fast_addresses = true });
+    var list = FastList.init(testing.allocator);
+    defer list.deinit();
+
+    var addrs: [12]Address = undefined;
+    for (&addrs, 0..) |*a, i| a.* = .{ .bytes = @as([20]u8, @splat(@intCast(i + 1))) };
+
+    // Warm first 4 addresses inline (zero heap allocations).
+    try list.pre_warm_addresses(addrs[0..4]);
+    try testing.expect(!list.inline_state.spilled);
+    try testing.expectEqual(@as(u8, 4), list.inline_state.len);
+    try testing.expectEqual(FastList.WARM_ACCOUNT_ACCESS_COST, try list.access_address(addrs[2]));
+    try testing.expectEqual(FastList.COLD_ACCOUNT_ACCESS_COST, try list.access_address(addrs[4]));
+
+    // Checkpoint and revert while inline.
+    const mark_inline = list.checkpoint();
+    try testing.expectEqual(FastList.COLD_ACCOUNT_ACCESS_COST, try list.access_address(addrs[5]));
+    try testing.expect(list.is_address_warm(addrs[5]));
+    list.revert(mark_inline);
+    try testing.expect(!list.is_address_warm(addrs[5]));
+    try testing.expect(list.is_address_warm(addrs[4]));
+
+    // Spill past inline capacity (8) into the hash map and test revert across spill.
+    for (addrs[5..9]) |a| try testing.expectEqual(FastList.COLD_ACCOUNT_ACCESS_COST, try list.access_address(a));
+    try testing.expect(list.inline_state.spilled);
+    const mark_spilled = list.checkpoint();
+    try testing.expectEqual(FastList.COLD_ACCOUNT_ACCESS_COST, try list.access_address(addrs[9]));
+    try testing.expectEqual(FastList.WARM_ACCOUNT_ACCESS_COST, try list.access_address(addrs[9]));
+    list.revert(mark_spilled);
+    try testing.expect(!list.is_address_warm(addrs[9]));
+    try testing.expect(list.is_address_warm(addrs[0]));
+    try testing.expect(list.is_address_warm(addrs[8]));
+
+    // clearKeepingAddresses(0) returns to inline mode cleanly.
+    list.clearKeepingAddresses(0);
+    try testing.expect(!list.inline_state.spilled);
+    try testing.expectEqual(@as(u8, 0), list.inline_state.len);
+    try testing.expect(!list.is_address_warm(addrs[0]));
 }

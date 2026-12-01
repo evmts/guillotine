@@ -323,12 +323,51 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             };
         }
 
+        /// Initialize `self` in place on a caller-owned stack buffer and inline memory
+        /// backing. Uses a pre-mapped pooled reservation only if one is already free;
+        /// otherwise starts on `inline_backing` with zero syscalls and zero heap
+        /// allocations until memory exceeds 4 KiB.
+        pub fn initBorrowedInPlace(
+            self: *Self,
+            stack_buffer: StackBuffer,
+            inline_backing: *Memory.InlineBacking,
+            gas_remaining: GasType,
+            caller: Address,
+            value: WordType,
+            calldata_input: []const u8,
+            evm_ptr: *anyopaque,
+        ) Error!void {
+            const evm = @as(*EvmType, @ptrCast(@alignCast(evm_ptr)));
+            const gas_checked = std.math.cast(GasType, @max(gas_remaining, 0)) orelse return Error.InvalidAmount;
+            self.stack = Stack.initBorrowed(stack_buffer);
+            self.gas_remaining = gas_checked;
+            self.evm_ptr = evm_ptr;
+            self.database = @as(*anyopaque, @ptrCast(evm.database));
+            self.memory = if (comptime pooled_memory) blk: {
+                if (evm.frame_memory.hasFree()) {
+                    break :blk Memory.init_reserved(evm.frame_memory.acquire() catch return Error.AllocationError);
+                }
+                break :blk Memory.init_inline(inline_backing);
+            } else Memory.init_inline(inline_backing);
+            self.contract_address = Address.ZERO_ADDRESS;
+            self.caller = caller;
+            self.value = value;
+            self.calldata_slice = calldata_input;
+            self.code = &[_]u8{};
+            self.jump_table = &Dispatch.JumpTable.empty;
+            self.dispatch = Dispatch{ .cursor = undefined };
+            self.instruction_counter = config.createLoopSafetyCounter().init(config.loop_quota orelse 0);
+            self.output_data = &[_]u8{};
+            self.blocks = null;
+        }
+
         /// True when frame memory comes from the EVM's buffer pool instead of `allocator`.
         const pooled_memory = @hasDecl(EvmType, "FrameMemory") and EvmType.FrameMemory.enabled;
 
         /// Give the frame's memory back: to the pool when it came from there, otherwise
         /// (a copied frame, or a target without the pool) to `allocator`.
         fn releaseMemory(evm: *EvmType, memory: *Memory, allocator: std.mem.Allocator) void {
+            if (memory.inline_small) return;
             if (comptime pooled_memory) {
                 // Only a pooled buffer is a reservation; a copied frame owns its own.
                 if (memory.reserved) {
@@ -352,6 +391,22 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
         /// from and its stack buffer stays with the caller.
         pub fn deinitBorrowed(self: *Self, allocator: std.mem.Allocator) void {
             releaseMemory(self.getEvm(), &self.memory, allocator);
+        }
+
+        /// Clean up a frame made by `initBorrowedInPlace`: adopts any upgraded
+        /// reservation from `inline_backing` into the pool, or returns pooled memory.
+        pub fn deinitBorrowedInPlace(self: *Self, inline_backing: *Memory.InlineBacking, allocator: std.mem.Allocator) void {
+            if (self.memory.inline_small) return;
+            const evm = self.getEvm();
+            if (comptime pooled_memory) {
+                if (self.memory.reserved and self.memory.buffer_ptr == &inline_backing.reservation.list) {
+                    const touched = inline_backing.reservation.list.items.len;
+                    evm.frame_memory.adopt(inline_backing.reservation, touched, evm.depth > 1);
+                    inline_backing.reservation = .{ .list = .empty, .reserved = 0 };
+                    return;
+                }
+            }
+            releaseMemory(evm, &self.memory, allocator);
         }
 
         /// Execute bytecode using the preprocessed dispatch schedule.
