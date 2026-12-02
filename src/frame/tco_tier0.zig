@@ -1276,9 +1276,9 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                         @branchHint(.cold);
                         return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
                     }
-                    const next_pc = pc + (1 + size);
-                    if (@intFromPtr(next_pc) < @intFromPtr(ctx.code_end)) {
+                    if (@intFromPtr(ctx.code_end) - @intFromPtr(pc) > 1 + size) {
                         @branchHint(.likely);
+                        const next_pc = pc + (1 + size);
                         if (comptime size == 1) {
                             return pushImmWithJumpFusion(ctx, next_pc, sp, gas, t0, t1, t2, t3, pc[1]);
                         } else if (comptime size == 2) {
@@ -1313,7 +1313,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             const size: usize = pc[0] - 0x5F;
-            if (@intFromPtr(pc + 9) <= @intFromPtr(ctx.code_end)) {
+            if (@intFromPtr(ctx.code_end) - @intFromPtr(pc) > 9) {
                 @branchHint(.likely);
                 handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
                 const next_pc = pc + (1 + size);
@@ -1335,7 +1335,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             const size: usize = pc[0] - 0x5F;
-            if (@intFromPtr(pc + 33) <= @intFromPtr(ctx.code_end)) {
+            if (@intFromPtr(ctx.code_end) - @intFromPtr(pc) >= 33) {
                 @branchHint(.likely);
                 handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
                 const next_pc = pc + (1 + size);

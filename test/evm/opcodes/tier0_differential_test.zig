@@ -894,3 +894,23 @@ test "tiers agree: generated programs" {
         run.deinit(allocator);
     }
 }
+
+test "tiers agree: trailing PUSH1..PUSH32 at exact end of bytecode" {
+    const allocator = std.testing.allocator;
+    // Place a non-zero sentinel right after the sliced bytecode so any
+    // out-of-bounds read at `code_end[0]` executes INVALID (0xFE) instead of STOP.
+    var buf: [64]u8 = @splat(0xFE);
+    for (1..33) |size| {
+        const len = 1 + size;
+        buf[0] = @intCast(0x5F + size);
+        for (1..len) |i| buf[i] = @intCast(i);
+        buf[len] = 0xFE;
+        var run = try expectTiersAgree(
+            allocator,
+            &.{.{ .address = addr(0x10), .code = buf[0..len] }},
+            .{ .to = addr(0x10) },
+        );
+        defer run.deinit(allocator);
+        try std.testing.expect(run.first.success);
+    }
+}
