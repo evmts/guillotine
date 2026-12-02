@@ -858,9 +858,9 @@ test "R2A R2-03: 100,000 returning STATICCALLs keep the call arena below 64 MiB"
     // The arena keeps its grown capacity (up to its 64 MiB limit) after a call,
     // so this is the most the transaction needed.
     try std.testing.expect(vm.call_arena.queryCapacity() < 64 * 1024 * 1024);
-    // Two frames were ever live at once: the outermost frame runs on `callImpl`'s
-    // native-stack root buffer and the child reuses one pooled heap stack.
-    try std.testing.expectEqual(@as(usize, 1), vm.frame_stacks.stacks.items.len);
+    // Two frames were ever live at once: both depths run on `callImpl`'s
+    // `inline_depths = 2` native-stack root buffers, so zero heap stacks are allocated.
+    try std.testing.expectEqual(@as(usize, 0), vm.frame_stacks.stacks.items.len);
     try std.testing.expectEqual(@as(usize, 0), vm.frame_stacks.in_use);
 }
 

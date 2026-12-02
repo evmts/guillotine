@@ -74,18 +74,18 @@ test "Frame.getEvm should return correct EVM type" {
 
 // Test 3: Memory layout safety - verify that casting between EVM types is unsafe
 test "different EVM configs should have different memory layouts" {
-    // Create EVM with different call_stack size (affects struct layout)
-    const SmallStackEvm = evm_mod.Evm(.{ .max_call_depth = 16 });
+    // Create EVM with different inline call_stack sizes (first `@min(max_call_depth + 1, 16)`
+    // entries live inline in `Evm`; deeper frames overflow lazily to the heap).
+    const SmallStackEvm = evm_mod.Evm(.{ .max_call_depth = 4 });
     const LargeStackEvm = evm_mod.Evm(.{ .max_call_depth = 1024 });
 
-    // The call_stack array size is part of the EVM struct, so different
-    // max_call_depth values create different struct sizes
+    // The inline call_stack array size is part of the EVM struct ([5] vs [16] entries),
+    // so these configs produce different struct sizes.
     const small_size = @sizeOf(SmallStackEvm);
     const large_size = @sizeOf(LargeStackEvm);
 
-    // Different configs = different struct sizes (usually)
-    // If call_stack is [config.max_call_depth]CallStackEntry, sizes will differ
-    // This proves that blindly casting between EVM types is unsafe
+    // Different configs = different struct sizes.
+    // This proves that blindly casting between EVM types is unsafe.
     try testing.expect(small_size != large_size);
 }
 
