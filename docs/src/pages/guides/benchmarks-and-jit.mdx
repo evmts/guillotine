@@ -357,7 +357,18 @@ Enable it at comptime via `EvmConfig.enable_jit = true` (with configurable
   handlers.
 - **Zero double-execution:** Once a frame begins executing natively via `EvmBridge`,
   it completes natively without re-executing side effects.
-- **Verification (`zig build test-jit`, 177/177 tests):** Both AArch64 and x86_64
-  instruction simulators verify emitted code on every host, native code runs on
-  host CPUs (including Rosetta 2 x86_64 verification on Apple Silicon), and
-  differential suites check bit-exact equivalence against `Frame` and `MinimalEvm`.
+
+### What the JIT tests and proofs cover
+
+`zig build test-jit` runs instruction-level tests and differential tests.
+Seeded generators exercise straight-line programs, jumps and exceptional halts
+under several hardforks. The suites compare generated code with the dispatch
+engine and the reference interpreter, including exit status, remaining gas
+and return bytes. Fixed seeds make a failing program reproducible.
+
+The SMT suite checks selected properties, including carry and borrow for narrow
+arithmetic, stack bounds when a loop carries values in registers, and cache
+index bounds. The proofs describe mathematical models linked to particular Zig
+functions by source fingerprints. Correctness of the entire native compiler,
+including both instruction encoders and every interaction with the host, remains
+outside their scope. See [Testing, fuzzing, and formal verification](/guides/testing-and-verification).

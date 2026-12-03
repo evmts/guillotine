@@ -15,7 +15,7 @@ suite.
 
 ## Verification matrix at a glance
 
-| Layer | What it verifies | Recorded result (`v0.1.1`) | Command | CI / schedule |
+| Layer | What it verifies | Recorded development result (see [status](/status)) | Command | CI / schedule |
 | --- | --- | --- | --- | --- |
 | **Official EEST state tests** | Full Ethereum mainnet compliance (Frontier → Osaka), post-state MPT root & RLP logs hash, fusions ON & OFF | **66,652 / 66,652** (100.00%, 0 crashes) | `zig build state-tests -Doptimize=ReleaseSafe` | Every push & PR (`ci.yml`) |
 | **Zean direct Zig AIR → Lean `4.35.0`** | Machine-checked Lean 4 proofs directly over compiler-captured Zig `0.17.1` AIR (`src/core/verified_ops.zig`), with kernel-checked `Captured.decode` certificates & `#audit_proof` axiom audits | **24 functions / 55 audited theorems** (0 `sorry`) | `zig build verify-zean` | On-demand (`zig build verify`) |
@@ -157,11 +157,11 @@ ZEAN_BIN=/path/to/zean ZEAN_TOOLCHAIN=/path/to/report.json zig build verify-zean
 
 ### 2.2 SMT-LIB2 bitvector proofs (`zig build verify-smt`)
 
-`verify/smt/run_smt_suite.py` generates **78 self-contained `.smt2` theorems**
+`verify/smt/run_smt_suite.py` generates self-contained SMT-LIB theorems
 into `verify/smt/proofs/` and discharges them using **Bitwuzla** (primary)
-and/or **Z3** over the full 256-bit input space:
+and/or **Z3**. The 0.1.2 source tree defines 82 theorems. Run `python3 verify/smt/run_smt_suite.py --list` to see the inventory for your checkout.
 
-- Each theorem asserts its hypotheses and the **negation** of its claim; `unsat` proves zero counterexamples exist across all $2^{256}$ inputs.
+- Each theorem asserts its hypotheses and the **negation** of its claim; `unsat` proves zero counterexamples exist within the modeled domain.
 - Every theorem with hypotheses also generates a **vacuity check** asserting only the hypotheses (`sat`), proving the hypotheses are consistent rather than vacuously true.
 - **Model drift guard (`verify/smt/model_pins.json`):** the script hashes the exact Zig source text of every modeled function in `src/` and fails closed if any function changed without a human reviewing the SMT model and running `python3 verify/smt/run_smt_suite.py --update-pins`.
 
@@ -169,6 +169,7 @@ Proved proof families include:
 - **Arithmetic & bitwise fast paths:** branchless `SDIV`, `SMOD`, `SAR`, `SIGNEXTEND` (including Yellow Paper equivalence and `u8` overflow safety), `BYTE`, `CLZ`, and `EXP` gas byte-length calculation.
 - **Memory & gas safety:** 32-byte alignment (`memory_align_up_32_equiv`), word count, dynamic/32-byte/1-byte bounds checks across arbitrary limits, and quadratic memory gas monotonicity & overflow-freedom.
 - **Dispatch & jump tables:** basic-block stack guard equivalence (1,024-word and arbitrary capacities) and dense jump-table bounds (`u8`, `u12`, `u16`, `u32`).
+- **Native JIT:** eight models cover selected arithmetic, stack guards, EXP gas, executable-page rounding and cache indexing. The release workflow and PR checks validate their source fingerprints. See [JIT test and proof coverage](/guides/benchmarks-and-jit#what-the-jit-tests-and-proofs-cover).
 - **Opcode fusions:** `PUSH+ADD`, `PUSH+SUB`, `PUSH+MUL`, `PUSH+AND`, `PUSH+OR`, `PUSH+XOR`, `PUSH+ADD+DUP1`, `ISZERO+PUSH+JUMPI`, and constant folding (`ADD`/`SUB`/`MUL`).
 
 Any theorem can be replayed directly by hand:
