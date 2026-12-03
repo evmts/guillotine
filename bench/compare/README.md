@@ -96,3 +96,11 @@ node bench/evm2-publish.mjs --check
 - **`evmone`:** `evmone::state::TransactionReceipt` does not expose top-level return data bytes on the receipt struct, so `evmone` is verified on `EVMC_SUCCESS` and exact `gas_used`. `evmone` also performs single-pass analysis per `evmc_execute` call without cross-call caching.
 - **Guillotine JIT (`guillotine-jit`):** Zero-dependency AArch64 + x86_64 direct native JIT (`src/jit/`), wired into `Evm` via `EvmConfig.enable_jit = true` (opt-in `--jit` in `bench/compare/` and `bench/blocks/`). Compiles in `4–909 µs` (`1,000×–13,000×` faster than LLVM) and ranks `#1` on all `25 / 25` Apple M3 Max workloads against `evm2-jit` (LLVM 23) and `revmc` (LLVM 22).
 - **Zig version:** Requires stock Zig `0.17.1` (native `preserve_none` tail-call dispatch).
+
+## Running Guillotine inside `alloy-rs/evm2`'s Own Criterion Suite
+
+In addition to Guillotine's in-repo cross-EVM runner above, Guillotine can be benchmarked directly inside **`alloy-rs/evm2`'s unmodified Criterion harness** (`crates/cli/benches/evm.rs`, fork at [`evmts/evm2`](https://github.com/evmts/evm2)):
+
+- **Full results (all 31 contracts, Paradigm Chart 1 & Chart 6 JIT, 10-block mainnet replay `mainnet_25347446_25347455`, and isolated Peak RSS `ru_maxrss`)**: [EVM2_CRITERION.md](EVM2_CRITERION.md)
+- **C-ABI bridge**: `bench/evm2_criterion_bridge.zig` (`zig build bench-evm2-bridge -Dcpu=native`)
+- **One-command repro**: `./bench/run-evm2-criterion.sh` (or `--parity-only` to verify 0 mismatches across all 42 benchmarks)

@@ -95,6 +95,27 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     blocks_step.dependOn(&blocks_run.step);
     const blocks_build = b.step("bench-blocks-build", "Build the 100-block Ethereum mainnet replay benchmark");
     blocks_build.dependOn(&b.addInstallArtifact(blocks_exe, .{}).step);
+
+    // C-ABI shared library for embedding Guillotine into alloy-rs/evm2 Criterion benchmarks
+    const evm2_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "evm2_criterion_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    evm2_bridge_mod.addImport("guillotine", evm);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        evm2_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const evm2_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_evm2bench",
+        .linkage = .dynamic,
+        .root_module = evm2_bridge_mod,
+        .use_llvm = true,
+    });
+    evm2_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) evm2_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const evm2_bridge_step = b.step("bench-evm2-bridge", "Build libguillotine_evm2bench.so (ReleaseFast)");
+    evm2_bridge_step.dependOn(&b.addInstallArtifact(evm2_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

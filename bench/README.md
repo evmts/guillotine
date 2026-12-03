@@ -119,3 +119,9 @@ into the Zig build cache; the standalone `bench/build.zig` entry point also uses
 `bench/native/Cargo.toml` + lockfile when invoked directly. Cargo, a native C
 toolchain, and the vendored submodules are needed at build time. Cross compilation
 is explicitly rejected by the standalone benchmark entry point.
+
+## Upstream `alloy-rs/evm2` Criterion Harness Integration
+
+- Build the C-ABI bridge (`zig-out/lib/libguillotine_evm2bench.{so,dylib}`): `zig build bench-evm2-bridge -Dcpu=native`
+- Run Guillotine inside [`evmts/evm2`](https://github.com/evmts/evm2) (`alloy-rs/evm2`'s own Criterion suite, including nightly `--cfg tco`, LLVM 23.1.7 JIT, 10-block mainnet replay, and Peak RSS): `./bench/run-evm2-criterion.sh`
+- Verified results: [bench/compare/EVM2_CRITERION.md](compare/EVM2_CRITERION.md)
