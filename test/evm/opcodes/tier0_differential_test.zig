@@ -914,3 +914,81 @@ test "tiers agree: trailing PUSH1..PUSH32 at exact end of bytecode" {
         try std.testing.expect(run.first.success);
     }
 }
+
+test "fast delegatecall and staticcall halt OOG on cold address gas shortage" {
+    const allocator = std.testing.allocator;
+    // Matches EEST test_value_transfer_gas_calculation[gas_shortage_1-callee_opcode_DELEGATECALL]
+    // and the analogous STATICCALL cold-target case with track_state_dump=false so the
+    // native register-ABI fast path is active.
+    const FastEvm = evm.Evm(.{
+        .eips = .{ .hardfork = .OSAKA },
+        .track_state_dump = false,
+        .enable_cold_tier0 = false,
+    });
+    const caller = primitives.Address.fromU256(0x1001);
+    const outer = primitives.Address.fromU256(0x2002);
+    const mid = primitives.Address.fromU256(0x3003);
+    const cold_empty = primitives.Address.fromU256(0xc0f6dc9e5836f54caadbf59cc69346c508e1992b);
+    const cold_code = primitives.Address.fromU256(0xd0f6dc9e5836f54caadbf59cc69346c508e1992b);
+
+    // Sub-callee: PUSH0 PUSH0 PUSH0 PUSH0 PUSH20 <target> GAS <DELEGATECALL|STATICCALL>
+    // Static cost of pushes+GAS+opcode = 4*2 + 3 + 2 + 100 = 113; cold surcharge = 2500 -> needs 2613.
+    // Forwarding 2612 (0x0a34) is 1 gas short of the cold surcharge and MUST OOG (subcall returns 0).
+    for ([_]struct { op: u8, target: primitives.Address }{
+        .{ .op = 0xF4, .target = cold_empty },
+        .{ .op = 0xFA, .target = cold_code },
+    }) |tc| {
+        var mid_asm = Asm{};
+        mid_asm.ops(&.{ 0x5F, 0x5F, 0x5F, 0x5F });
+        mid_asm.push(tc.target.toU256());
+        mid_asm.ops(&.{ 0x5A, tc.op });
+
+        // Outer: CALL(gas=2612, mid, value=0, 0, 0, 0, 0); SSTORE(0, result)
+        var outer_asm = Asm{};
+        outer_asm.ops(&.{ 0x5F, 0x5F, 0x5F, 0x5F, 0x5F });
+        outer_asm.push(mid.toU256());
+        outer_asm.push(2612);
+        outer_asm.op(0xF1);
+        outer_asm.ops(&.{ 0x5F, 0x55 });
+
+        var db = evm.Database.init(allocator);
+        defer db.deinit();
+        const zero_hash: [32]u8 = @splat(0);
+        try db.set_account(caller.bytes, .{ .balance = 10_000_000_000, .nonce = 0, .code_hash = zero_hash, .storage_root = zero_hash });
+        const outer_hash = try db.set_code(outer_asm.code());
+        try db.set_account(outer.bytes, .{ .balance = 0, .nonce = 1, .code_hash = outer_hash, .storage_root = zero_hash });
+        const mid_hash = try db.set_code(mid_asm.code());
+        try db.set_account(mid.bytes, .{ .balance = 0, .nonce = 1, .code_hash = mid_hash, .storage_root = zero_hash });
+        const target_hash = try db.set_code(&.{0x00});
+        try db.set_account(cold_code.bytes, .{ .balance = 0, .nonce = 1, .code_hash = target_hash, .storage_root = zero_hash });
+
+        var vm: FastEvm = undefined;
+        try vm.initInPlace(allocator, &db, .{
+            .number = 1,
+            .timestamp = 1000,
+            .gas_limit = 30_000_000,
+            .coinbase = primitives.ZERO_ADDRESS,
+            .base_fee = 7,
+            .prev_randao = zero_hash,
+            .chain_id = 1,
+            .difficulty = 0,
+            .blob_base_fee = 1,
+            .blob_versioned_hashes = &.{},
+        }, .{ .gas_limit = 500_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 10, caller);
+        defer vm.deinit();
+
+        var res = vm.call(.{ .call = .{
+            .caller = caller,
+            .to = outer,
+            .value = 0,
+            .input = &.{},
+            .gas = 500_000,
+        } });
+        defer res.deinit(allocator);
+
+        try std.testing.expect(res.success);
+        // Sub-call MUST have run out of gas and returned 0 (stored in slot 0 of outer).
+        const stored = try db.get_storage(outer.bytes, 0);
+        try std.testing.expectEqual(@as(u256, 0), stored);
+    }
+}

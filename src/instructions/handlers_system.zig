@@ -359,11 +359,19 @@ pub fn Handlers(FrameType: type) type {
                 if (acc) |existing| {
                     if (existing.has_code() or existing.get_effective_code_address() != null) break :fast;
                 }
-                const access_cost = evm.accessNonPrecompileAddress(addr) catch break :fast;
+                const access_cost = evm.accessNonPrecompileAddress(addr) catch {
+                    @branchHint(.cold);
+                    const s = N.StackView.init(sp, t0, t1, t2, t3);
+                    return N.exit(self, .DELEGATECALL, s, gas, .allocation_error);
+                };
                 const extra_gas = access_cost -| fork_gas.warm_access_cost;
                 var rem_gas = gas;
                 if (extra_gas > 0) {
-                    rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, extra_gas) orelse break :fast;
+                    rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, extra_gas) orelse {
+                        @branchHint(.cold);
+                        const s = N.StackView.init(sp, t0, t1, t2, t3);
+                        return N.exit(self, .DELEGATECALL, s, gas, .out_of_gas);
+                    };
                 }
                 evm.clear_return_data();
                 const next = cursor + 1;
@@ -419,11 +427,19 @@ pub fn Handlers(FrameType: type) type {
                 const addr = address_utils.fromWord(WordType, sp[1]);
                 if (isZeroHighAddressBytes(addr)) break :fast;
                 const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
-                const access_cost = evm.accessNonPrecompileAddress(addr) catch break :fast;
+                const access_cost = evm.accessNonPrecompileAddress(addr) catch {
+                    @branchHint(.cold);
+                    const s = N.StackView.init(sp, t0, t1, t2, t3);
+                    return N.exit(self, .STATICCALL, s, gas, .allocation_error);
+                };
                 const extra_gas = access_cost -| fork_gas.warm_access_cost;
                 var rem_gas = gas;
                 if (extra_gas > 0) {
-                    rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, extra_gas) orelse break :fast;
+                    rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, extra_gas) orelse {
+                        @branchHint(.cold);
+                        const s = N.StackView.init(sp, t0, t1, t2, t3);
+                        return N.exit(self, .STATICCALL, s, gas, .out_of_gas);
+                    };
                 }
                 const available: u64 = @intCast(rem_gas);
                 const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
