@@ -10,7 +10,7 @@ One semver tag publishes four surfaces:
 | Surface | Artifact | Trigger |
 | --- | --- | --- |
 | GitHub Releases | `libguillotine_ffi.so`, `libguillotine_ffi.dylib`, `guillotine.h`, `SHA256SUMS.txt` | Push tag `v*` |
-| npm (`@tevm/guillotine`) | ESM package with `darwin-arm64` and `linux-x64` prebuilds, signed with npm provenance | Push tag `v*`, once the `NPM_TOKEN` secret exists |
+| npm (`@tevm/guillotine`) | ESM package with `darwin-arm64` and `linux-x64` prebuilds, signed with npm provenance | Versioned release after tarball verification |
 | Zig package | Source archive `refs/tags/v<version>.tar.gz` for `zig fetch --save` | Push tag `v*` |
 | Docs (`guillotine.tevm.sh`) | Vocs site built from `docs/` | Vercel deploys every push to `main` |
 
@@ -41,8 +41,7 @@ it alone.
 2. Add a `## [<version>] - <date>` section to `CHANGELOG.md`. The release
    workflow uses that section as the GitHub Release notes; without it, GitHub
    generates notes.
-3. Land the change on `main`, then tag that commit `v<version>` and push the
-   tag.
+3. Maintainers land the change on `main`. An untagged version with a changelog entry starts the release automatically. A matching `v*` tag can also trigger it.
 
 Run `workflow_dispatch` on the Release workflow to rehearse: it runs every build
 and test, packs the npm tarball, uploads the release assets as a workflow
@@ -64,14 +63,14 @@ and the tag name agree.
 
 | Runner | Platform | Build command | Library |
 | --- | --- | --- | --- |
-| `macos-latest` (arm64) | `darwin-arm64` | `zig build shared -Doptimize=ReleaseFast -Dstrip=true` | `libguillotine_ffi.dylib` |
-| `ubuntu-latest` (x86_64) | `linux-x64` | `zig build shared -Doptimize=ReleaseFast -Dstrip=true -Dtarget=x86_64-linux-gnu.2.28` | `libguillotine_ffi.so` |
+| `macos-latest` (arm64) | `darwin-arm64` | `zig build shared napi -Doptimize=ReleaseFast -Dstrip=true` | `libguillotine_ffi.dylib` |
+| `ubuntu-latest` (x86_64) | `linux-x64` | `zig build shared napi -Doptimize=ReleaseFast -Dstrip=true -Dtarget=x86_64-linux-gnu.2.28` | `libguillotine_ffi.so` |
 
 The Linux leg targets glibc 2.28 so the library loads on older distributions,
 then checks with `objdump -T` that no symbol needs a newer glibc. The macOS leg
 first runs the same Xcode SDK probe as `.github/workflows/ci.yml`. Each leg runs
 the C SDK tests and the TypeScript SDK tests against the library it built, then
-uploads the library as a workflow artifact.
+uploads the shared library and `guillotine.node` together.
 
 ### 3. `github-release`
 
@@ -80,22 +79,11 @@ both libraries, copies `sdks/c/include/guillotine.h`, writes `SHA256SUMS.txt`
 with `sha256sum`, extracts the version's `CHANGELOG.md` section, and on a tag
 runs `gh release create --verify-tag` with the four assets.
 
-### 4. `npm`
+### Verifying and publishing the npm tarball
 
-`contents: read` and `id-token: write`; the OIDC token signs
-[npm provenance](https://docs.npmjs.com/generating-provenance-statements).
+The pack job combines both platforms’ binaries and runs the SDK build, type checks, tests, package lint, and JIT proof checks. It creates one npm tarball. On macOS arm64 and Linux x64, separate jobs install that tarball in an empty project and run the same contract under Node and Bun. The checks exercise the Node addon, the Bun FFI library, the returned value, and the JIT frame counters.
 
-1. Combines both prebuilds into `sdks/typescript/prebuilds/`.
-2. Runs `bun run build`, `bun run typecheck`, `bun test` and
-   `bun run lint:package`, then `npm pack --dry-run`.
-3. On a tag, runs `npm publish --provenance --access public --ignore-scripts`.
-   `--ignore-scripts` skips `prepublishOnly`, which would rebuild only the host
-   platform's library.
-
-`NODE_AUTH_TOKEN` comes from `secrets.NPM_TOKEN` in the publish step's `env:`
-only. The job exposes `HAS_NPM_TOKEN` (`true` or `false`) instead of the token,
-and gates the publish step on it. Until the secret exists, the step is skipped
-with a notice and the GitHub Release still publishes.
+Both the GitHub release and npm publication depend on these checks. The publish job passes the tested tarball directly to npm with provenance. The GitHub release notes link to the exact commit and workflow run. A manual release rehearsal runs the same checks with publication disabled.
 
 ## Zig package
 

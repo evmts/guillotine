@@ -14,7 +14,7 @@ opaque-handle C interface, declared in `sdks/c/include/guillotine.h`.
 | Zig | `src/root.zig` | Beta | Zig package; import `dep.module("evm")` (`voltaire`, `crypto`, `precompiles`, `layer2`) |
 | EVMC v12 | `src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h` | Beta | Standard EVMC ABI v12 (`evmc_create_guillotine`) |
 | C | `sdks/c/` | Beta | C ABI v2 directly (`guillotine.h`, `GuillotineHostVTable`, `execute_tx`) |
-| TypeScript, `@tevm/guillotine` | `sdks/typescript/` | Beta; Node.js ≥ 20 & Bun ≥ 1.1; 341 / 341 tests pass on both backends | Zero-`node-gyp` Node-API (`guillotine.node`) and Bun FFI (`libguillotine_ffi`) |
+| TypeScript, `@tevm/guillotine` | `sdks/typescript/` | 0.1.1 ships Bun FFI. Node-API prebuilds and SDK JIT controls require 0.1.2. | Zero-`node-gyp` Node-API (`guillotine.node`) and Bun FFI (`libguillotine_ffi`) |
 
 Python, Go, Rust, Swift, Kotlin/JNI, and native Bun integrations are custom
 SDKs you build on the C ABI; the repository does not maintain them. Start with
@@ -139,7 +139,12 @@ repository builds its own WASM module with its own C exports.
 
 ## npm packaging
 
-The TypeScript SDK is `@tevm/guillotine` (`sdks/typescript/package.json`). It
+| npm package | macOS arm64 and Linux x64 |
+| --- | --- |
+| `@tevm/guillotine@0.1.1` | Bun FFI. Node.js requires a separately built compatible addon. |
+| `@tevm/guillotine@0.1.2` | Node-API addon, Bun FFI library, and SDK JIT controls. |
+
+Check the [published package versions](https://www.npmjs.com/package/@tevm/guillotine?activeTab=versions) before pinning a dependency. The 0.1.2 SDK
 runs natively in **Node.js ≥ 20** (via the zero-`node-gyp` Node-API addon
 `guillotine.node`) and **Bun ≥ 1.1** (via either `guillotine.node` or Bun FFI
 over `libguillotine_ffi`). `bun run build:native` builds both artifacts in

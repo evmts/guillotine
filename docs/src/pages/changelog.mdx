@@ -10,16 +10,13 @@ This page summarizes each release. The full Keep a Changelog ledger is
 the repository root. Release binaries and checksums are on
 [GitHub Releases](https://github.com/evmts/guillotine/releases).
 
+## `0.1.2`
+
+Adds the packaged Node-API addon and TypeScript JIT controls. Both supported platforms install the same npm tarball and run a contract call through Node and Bun before publication. Check the [release list](https://github.com/evmts/guillotine/releases) for publication status and the exact source revision.
+
 ## `0.1.1` (2026-11-27)
 
-Wave 1–4 consensus, safety, C ABI, Node-API, EVMC v12, and DOD performance milestone.
-
-### Highlights
-
-- **Consensus & safety hardening:** EIP-161 state clearing, EIP-3607 transaction admission, thread-safe monotonic C FFI handle borrow registry, `ReleaseFast` CI test gates, and **78 / 78** fail-closed SMT proofs.
-- **DOD superinstructions & Wave 2–4 performance:** Inline multi-limb `PUSH_*_LIMBS2..4`, `AND_MASK160`, `PUSH_SHL/SHR_INLINE`, `EQ/LT/GT_JUMPI`, O(1) bucket-table jump tables, single-hash `SlotStore`, flat inline frame memory, `EvmConfig.track_state_dump`, and `EvmConfig.InspectorType` — lifting cross-EVM warm geomean on M3 Max to **`1.37×` vs `revm`** (**`1.65×` non-precompile**).
-- **New native surfaces:** Zero-`node-gyp` Node-API addon (`guillotine.node`, Node.js ≥ 20 & Bun ≥ 1.1, `341 / 341` tests), EVMC ABI v12 (`zig build evmc`), and npm OIDC Trusted Publishing with Sigstore provenance.
-- **100-block mainnet replay suite (`bench/blocks/`):** Offline, 0-tolerance receipt-verified replay of 100 contiguous Osaka mainnet blocks (`26,498,000`–`26,498,099`, `29,560 / 29,560` parity).
+This release fixed EIP-161 state clearing, EIP-3607 transaction admission, and C ABI handle safety. Its npm tarball includes the Bun FFI libraries for macOS arm64 and Linux x64. npm publication uses OIDC provenance. See the [tagged release notes](https://github.com/evmts/guillotine/releases/tag/v0.1.1).
 
 ## `0.1.0` (2026-11-25)
 

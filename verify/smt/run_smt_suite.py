@@ -2344,7 +2344,7 @@ modulus = 2^256 - 1 and sums a + b >= 2^256: wide_arith.addmod, which the ADDMOD
 handler runs, returns
   0                       if modulus = 0,
   (a + b) mod modulus     otherwise (exact integer sum, Euclidean remainder),
-GIVEN that its general path (Knuth algorithm D over the five-limb sum) returns that
+GIVEN that its remainder-only divRemOpts(5, 4, false, true) over the five-limb sum returns that
 same value. The theorem is about the dispatch: the compare-subtract path is taken
 only where it is exact, and never for modulus = 0.""",
         logic="QF_NIA",
@@ -2607,10 +2607,10 @@ so capping changes no outcome, and the u64 products by 32 cannot wrap.""",
 ; analysis.zig Open.close: @min(-self.lowest, cap) and @min(self.highest, cap)
 (define-fun minStack () (_ BitVec 32) (let ((need (bvneg lowest))) (ite (bvslt need cap) need cap)))
 (define-fun maxGrowth () (_ BitVec 32) (ite (bvslt highest cap) highest cap))
-; codegen.zig emitBlock: sub x9, base, sp ; cmp x9, #(min_stack * 32) ; b.lo underflow
+; codegen.zig blockChecks on materialized entry: compare base - sp with min_stack * 32
 (define-fun nativeUnderflow () Bool
   (bvult (bvmul depth {bv(32, 64)}) (bvmul ((_ zero_extend 32) minStack) {bv(32, 64)})))
-; codegen.zig emitBlock: sub x9, sp, limit ; cmp x9, #(max_growth * 32) ; b.lo overflow
+; codegen.zig blockChecks on materialized entry: compare sp - limit with max_growth * 32
 (define-fun free () (_ BitVec 64) (bvsub {bv(JIT_STACK_CAPACITY, 64)} depth))
 (define-fun nativeOverflow () Bool
   (bvult (bvmul free {bv(32, 64)}) (bvmul ((_ zero_extend 32) maxGrowth) {bv(32, 64)})))""",
@@ -2628,7 +2628,52 @@ so capping changes no outcome, and the u64 products by 32 cannot wrap.""",
      (bvsge maxGrowth {bv(0, 32)}) (bvule maxGrowth #x0000ffff)
      (= nativeUnderflow (bvult depth ((_ zero_extend 32) (bvneg lowest))))
      (= nativeOverflow (bvult free ((_ zero_extend 32) highest))))""",
-        sources=src(JIT_ANALYSIS, "close", "add") + src(JIT_CODEGEN, "emitBlock"),
+        sources=src(JIT_ANALYSIS, "close", "add") + src(JIT_CODEGEN, "emitBlock", "enterBlock", "blockChecks", "emitHeaderEntry"),
+        notes="""This models capped requirements at a materialized stack entry. enterBlock and
+emitHeaderEntry pass those requirements to blockChecks. Continued virtual windows
+and carried loop edges can reuse prior checks; their adjustment is modeled separately.""",
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_virtual_stack_entry_guards",
+        claim="""For a valid incoming virtual stack window and previously checked free space,
+the continued-window underflow and overflow checks decide exactly like checking the
+logical stack. A carried edge can skip the overflow check only if the new block fits.
+A carried header can omit its underflow check when its carried values meet the need.""",
+        logic="QF_LIA",
+        solver="z3",
+        decls="""(declare-const physical Int)
+(declare-const depth Int)
+(declare-const len Int)
+(declare-const checked Int)
+(declare-const itemsMin Int)
+(declare-const growthMax Int)
+(declare-const carry Int)
+(define-fun delta () Int (- len depth))
+(define-fun logical () Int (+ physical delta))
+(define-fun extra () Int (- itemsMin len))
+(define-fun items () Int (ite (> extra 0) (+ depth extra) 0))
+(define-fun needed () Int (+ growthMax delta))
+(define-fun growth () Int (ite (<= needed checked) 0 needed))
+(define-fun free () Int (- 1024 physical))
+(define-fun skipOverflow () Bool (>= (- checked delta) growthMax))""",
+        hyps=[
+            ("physical stack is in bounds", "(<= 0 physical 1024)"),
+            ("the window covers existing stack items", "(and (<= 0 depth physical) (<= 0 len 1024))"),
+            ("logical stack is in bounds", "(<= 0 logical 1024)"),
+            ("known headroom was checked at this physical top", "(<= 0 checked free)"),
+            ("requirements are capped", "(and (<= 0 itemsMin 1025) (<= 0 growthMax 1025))"),
+            ("the edge supplies its carried values", "(<= 0 carry len)"),
+        ],
+        goal="""(and (= (< physical items) (< logical itemsMin))
+     (= (< free growth) (> (+ logical growthMax) 1024))
+     (=> skipOverflow (<= (+ logical growthMax) 1024))
+     (= (< logical (ite (> itemsMin carry) itemsMin 0)) (< logical itemsMin)))""",
+        sources=src(JIT_CODEGEN, "enterBlock", "carryTo", "leaveTo", "blockChecks"),
+        notes="""The model assumes the incoming window and checked headroom invariants.
+It checks the guard arithmetic, not register transfers or the complete code generator.""",
     )
 )
 
@@ -3029,7 +3074,7 @@ Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-opera
 (declare-const b0 (_ BitVec 64))
 (define-fun a256 () Word ((_ zero_extend 192) a0))
 (define-fun b256 () Word ((_ zero_extend 192) b0))
-; lower.zig add on narrow operands: adds out0, a0, b0 ; adc out1, xzr, xzr
+; lower.zig addWith, small == 0, on narrow operands: adds out0, a0, b0 ; adc out1, xzr, xzr
 (define-fun out0 () (_ BitVec 64) (bvadd a0 b0))
 (define-fun carry () Bool (bvult out0 a0))
 (define-fun out1 () (_ BitVec 64) (ite carry #x0000000000000001 #x0000000000000000))
@@ -3039,7 +3084,7 @@ Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-opera
      (= carry (= ((_ extract 64 64) (bvadd ((_ zero_extend 1) a0) ((_ zero_extend 1) b0))) #b1))
      (=> (= b0 #x0000000000000000) (= jitResult a256))
      (=> (= a0 #x0000000000000000) (= jitResult b256)))""",
-        sources=src(JIT_LOWER, "add"),
+        sources=src(JIT_LOWER, "add", "addWith"),
     )
 )
 
@@ -3053,7 +3098,7 @@ Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-opera
 (declare-const b0 (_ BitVec 64))
 (define-fun a256 () Word ((_ zero_extend 192) a0))
 (define-fun b256 () Word ((_ zero_extend 192) b0))
-; lower.zig sub on narrow operands: subs out0, a0, b0 ; sbcs fill, xzr, xzr
+; lower.zig subWith, small == 0, on narrow operands: subs out0, a0, b0 ; sbcs fill, xzr, xzr
 (define-fun out0 () (_ BitVec 64) (bvsub a0 b0))
 (define-fun borrow () Bool (bvult a0 b0))
 (define-fun fill () (_ BitVec 64) (ite borrow #xffffffffffffffff #x0000000000000000))
@@ -3063,7 +3108,7 @@ Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-opera
      (= (= fill #xffffffffffffffff) (bvult a256 b256))
      (= (= fill #x0000000000000000) (bvuge a256 b256))
      (=> (= b0 #x0000000000000000) (= jitResult a256)))""",
-        sources=src(JIT_LOWER, "sub"),
+        sources=src(JIT_LOWER, "sub", "subWith"),
     )
 )
 

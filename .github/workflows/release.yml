@@ -109,11 +109,13 @@ jobs:
             fi
           fi
 
-          echo "version=$zon" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "should_release=$should_release" >> "$GITHUB_OUTPUT"
-          echo "publish_release=$publish_release" >> "$GITHUB_OUTPUT"
-          echo "should_publish_docs=$should_publish_docs" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$zon"
+            echo "tag=$tag"
+            echo "should_release=$should_release"
+            echo "publish_release=$publish_release"
+            echo "should_publish_docs=$should_publish_docs"
+          } >> "$GITHUB_OUTPUT"
           echo "Plan: version=$zon tag=$tag should_release=$should_release publish_release=$publish_release should_publish_docs=$should_publish_docs"
 
   build:
@@ -180,23 +182,27 @@ jobs:
           cargo --version
           uname -sm
           test "$(uname -m)" = "${{ matrix.machine }}"
-      - name: Build the FFI shared library (ReleaseFast, debug info stripped)
+      - name: Build the C shared library and Node addon
         shell: bash
         run: |
           set -euo pipefail
           if [ -n "$ZIG_TARGET" ]; then
-            zig build shared -Doptimize=ReleaseFast -Dstrip=true -Dtarget="$ZIG_TARGET"
+            zig build shared napi -Doptimize=ReleaseFast -Dstrip=true -Dtarget="$ZIG_TARGET"
           else
-            zig build shared -Doptimize=ReleaseFast -Dstrip=true
+            zig build shared napi -Doptimize=ReleaseFast -Dstrip=true
           fi
       - name: glibc symbol versions stay at or below 2.28
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          newest="$(objdump -T zig-out/lib/libguillotine_ffi.so | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)"
-          echo "newest GLIBC symbol version: $newest"
-          test "$(printf '%s\n2.28\n' "$newest" | sort -V | tail -n 1)" = "2.28"
+          for binary in "zig-out/lib/$SHARED" zig-out/lib/guillotine.node; do
+            newest="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)"
+            echo "$binary: newest GLIBC symbol version $newest"
+            test "$(printf '%s\n2.28\n' "$newest" | sort -V | tail -n 1)" = "2.28"
+          done
+        env:
+          SHARED: ${{ matrix.shared }}
       - name: C SDK tests
         run: make -f sdks/c/Makefile -o build-core test
       - name: Setup Bun
@@ -210,16 +216,16 @@ jobs:
           bun scripts/copy-native.ts
           test -f "prebuilds/${{ matrix.platform }}/${{ matrix.shared }}"
           GUILLOTINE_LIB_PATH="$PWD/prebuilds/${{ matrix.platform }}/${{ matrix.shared }}" bun test
-      - name: Upload the ${{ matrix.platform }} shared library
+      - name: Upload the ${{ matrix.platform }} native prebuilds
         uses: actions/upload-artifact@v4
         with:
           name: prebuild-${{ matrix.platform }}
-          path: zig-out/lib/${{ matrix.shared }}
+          path: sdks/typescript/prebuilds/${{ matrix.platform }}/
           if-no-files-found: error
 
   github-release:
     name: GitHub Release
-    needs: [plan, build]
+    needs: [plan, smoke]
     if: ${{ needs.plan.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -288,32 +294,26 @@ jobs:
             echo "Release $TAG already exists. Skipping duplicate release creation."
             exit 0
           fi
-          notes=(--generate-notes)
-          if [ -s notes.md ]; then notes=(--notes-file notes.md); fi
+          printf '\nBuilt from [%s](https://github.com/%s/commit/%s). [Release verification run](https://github.com/%s/actions/runs/%s).\n' "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> notes.md
           target_args=(--target "$GITHUB_SHA")
           if [ "$IS_TAG" = "true" ]; then target_args=(--verify-tag); fi
           gh release create "$TAG" \
             "${target_args[@]}" \
             --title "Guillotine $TAG" \
-            "${notes[@]}" \
+            --notes-file notes.md \
             release/libguillotine_ffi.so \
             release/libguillotine_ffi.dylib \
             release/guillotine.h \
             release/SHA256SUMS.txt
 
-  npm:
-    name: Publish @tevm/guillotine
+  pack:
+    name: Pack @tevm/guillotine
     needs: [plan, build]
     if: ${{ needs.plan.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-      PUBLISH_RELEASE: ${{ needs.plan.outputs.publish_release }}
-      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Download npm prebuilds
@@ -328,6 +328,7 @@ jobs:
           for platform in darwin-arm64 linux-x64; do
             mkdir -p "sdks/typescript/prebuilds/$platform"
             cp "artifacts/prebuilds/prebuild-$platform/"* "sdks/typescript/prebuilds/$platform/"
+            test -s "sdks/typescript/prebuilds/$platform/guillotine.node"
           done
           test -f sdks/typescript/prebuilds/darwin-arm64/libguillotine_ffi.dylib
           test -f sdks/typescript/prebuilds/linux-x64/libguillotine_ffi.so
@@ -346,23 +347,72 @@ jobs:
           bun run typecheck
           GUILLOTINE_LIB_PATH="$PWD/prebuilds/linux-x64/libguillotine_ffi.so" bun test
           bun run lint:package
-      - name: Pack (dry run)
+      - name: Verify JIT models and checked-in source fingerprints
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y z3
+          python3 verify/smt/run_smt_suite.py --only '^jit_|^addmod_fast_path_dispatch_total$' --solver z3
+      - name: Pack the release tarball
         working-directory: sdks/typescript
-        run: npm pack --dry-run --ignore-scripts
+        run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: ${{ runner.temp }}/tevm-guillotine-*.tgz
+          if-no-files-found: error
+
+  smoke:
+    name: Install release tarball (${{ matrix.os }})
+    needs: pack
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: ${{ runner.temp }}/packed
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: oven-sh/setup-bun@v2
+      - name: Exercise both runtimes from an empty consumer project
+        run: bash sdks/typescript/scripts/test-tarball.sh "$RUNNER_TEMP"/packed/*.tgz
+
+  npm:
+    name: Publish tested tarball
+    needs: [plan, smoke]
+    if: ${{ needs.plan.outputs.publish_release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: ${{ runner.temp }}/packed
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Publish @tevm/guillotine to npm
-        if: ${{ env.PUBLISH_RELEASE == 'true' }}
         working-directory: sdks/typescript
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
           if [ -n "${NPM_TOKEN:-}" ]; then
-            npm_config_//registry.npmjs.org/:_authToken="$NPM_TOKEN" \
-              npm publish --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
+            env "npm_config_//registry.npmjs.org/:_authToken=$NPM_TOKEN" \
+              npm publish "$RUNNER_TEMP"/packed/*.tgz --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
           else
             # Pure npm OIDC Trusted Publishing (requires Node 24 / npm >= 11.5.1 and no blank _authToken in .npmrc).
             NPM_CONFIG_USERCONFIG=/dev/null env -u NODE_AUTH_TOKEN -u NPM_TOKEN \
-              npm publish --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
+              npm publish "$RUNNER_TEMP"/packed/*.tgz --registry=https://registry.npmjs.org --provenance --access public --ignore-scripts
           fi
 
   docs-publish:

@@ -213,7 +213,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: zig build test-unit
       - name: Opcode differential tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: zig build test-opcodes
       - name: MODEXP arithmetic and gas tests
         if: ${{ !cancelled() }}
@@ -264,7 +264,11 @@ jobs:
   # code generation; the Debug and ReleaseSafe jobs cannot see a fault that only
   # the optimizer exposes.
   release-fast:
-    name: ReleaseFast opcode, fusion and fuzz tests
+    name: Linux EVM tests (${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [Debug, ReleaseFast]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -296,9 +300,9 @@ jobs:
           path: |
             .smithers/cache/tools/zig/global
             .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-releasefast-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-evm-${{ matrix.mode }}-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-releasefast-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-evm-${{ matrix.mode }}-
       - name: Cache Cargo
         uses: actions/cache@v4
         with:
@@ -309,13 +313,27 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-
-      - name: Opcode differential tests (ReleaseFast)
-        run: zig build test-opcodes -Doptimize=ReleaseFast
+      - name: Opcode differential tests
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          # Debug links several large binaries. Keep only one build step live and
+          # leave resource samples in the job log if the runner is interrupted.
+          (while true; do
+            date -u
+            free -h
+            df -h .
+            ps -eo comm,rss --sort=-rss | head -6 || true
+            sleep 60
+          done) &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
+          /usr/bin/time -v zig build test-opcodes -j1 -Doptimize="$MODE" --summary all
       - name: Fusion tests (ReleaseFast)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.mode == 'ReleaseFast' }}
         run: zig build test-fusions -Doptimize=ReleaseFast
       - name: Fuzz corpus replay (ReleaseFast)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.mode == 'ReleaseFast' }}
         run: zig build test-fuzz -Doptimize=ReleaseFast
 
   state-tests:

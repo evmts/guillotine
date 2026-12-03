@@ -18,7 +18,7 @@ const readiness = CiJob.make("readiness", {
 const packageCheck = CiJob.make("package-check", {
   needs: ["readiness"],
   steps: [
-    { name: "ffi-release", run: "zig build shared -Doptimize=ReleaseFast -Dstrip=true", timeoutSeconds: 600 },
+    { name: "ffi-release", run: "zig build shared napi -Doptimize=ReleaseFast -Dstrip=true", timeoutSeconds: 600 },
     { name: "c-sdk", run: "make -f sdks/c/Makefile -o build-core test", timeoutSeconds: 300 },
     { name: "ts-pack-dry-run", run: "cd sdks/typescript && bun install --frozen-lockfile && bun scripts/copy-native.ts && bun run build && bun run typecheck && bun test && bun run lint:package && npm pack --dry-run --ignore-scripts", timeoutSeconds: 300 }
   ]

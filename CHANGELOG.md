@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2]
+
+- The npm release includes both the Node-API addon and the Bun FFI library for macOS arm64 and Linux x64. The release checks the actual npm tarball under Node and Bun before publication.
+- The SDK exposes execution-tier selection, `GuillotineEvm.jitSupported()`, and per-handle JIT counters. Version 0.1.1 shipped the Bun FFI libraries only.
+- SMT checks track the current arithmetic lowering and the adjusted stack bounds used at JIT block entries.
+
 ### Performance & Architecture (Three-Tier Adaptive Execution)
 
 Measured at commit `e2a19f64` (`ReleaseFast`, 3 interleaved alternating rounds, 0-tolerance gas + byte-for-byte output differential parity, `66,652 / 66,652` EEST across all 14 forks with fusions on and off, and `29,560 / 29,560` 100-block receipt parity — beating every competing EVM by `>= 5%` across all `129 / 129` comparable rows on Apple M3 Max and Linux x86_64):
@@ -186,5 +192,7 @@ The static archive (`zig build static`) is not shipped: it does not bundle
 - Fresh-clone builds: `zig build` now builds Voltaire's Rust archive itself on
   macOS and Linux.
 
-[Unreleased]: https://github.com/evmts/guillotine/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/evmts/guillotine/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/evmts/guillotine/releases/tag/v0.1.2
+[0.1.1]: https://github.com/evmts/guillotine/releases/tag/v0.1.1
 [0.1.0]: https://github.com/evmts/guillotine/releases/tag/v0.1.0

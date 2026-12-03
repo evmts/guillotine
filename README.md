@@ -6,7 +6,9 @@
 
 An Ethereum Virtual Machine written in Zig, built around a register-passing tailcall dispatch engine.
 
-**Status**: `v0.1.1` (Beta). Passes 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `55` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (24 real Zig kernels), `78 / 78` SMT proofs, and `19 / 19` LLVM IR proofs.
+**Beta releases.** The `0.1.1` npm tarball supports Bun FFI on macOS arm64 and Linux x64. The `0.1.2` package adds the Node addon and SDK JIT controls. Check the [published npm versions](https://www.npmjs.com/package/@tevm/guillotine?activeTab=versions) before choosing a version. Each [GitHub release](https://github.com/evmts/guillotine/releases) identifies its source revision.
+
+**Development verification.** Recorded results include 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `55` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (24 real Zig kernels), `78 / 78` SMT proofs, and `19 / 19` LLVM IR proofs.
 
 ## How does it work?
 

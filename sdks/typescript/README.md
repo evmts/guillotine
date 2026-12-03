@@ -8,6 +8,10 @@ TypeScript bindings for the [Guillotine](https://github.com/evmts/guillotine) EV
 | Bun ≥ 1.1 | Supported | Node-API (`guillotine.node`) or Bun FFI (`libguillotine_ffi`) |
 | Browsers | Not supported | Use `evmts/guillotine-mini` for WASM browser execution |
 
+## Package versions
+
+The `0.1.1` npm tarball ships the Bun FFI libraries for macOS arm64 and Linux x64. The Node addon and the JIT APIs documented here require `0.1.2` or a source build from the corresponding revision. See the [published versions](https://www.npmjs.com/package/@tevm/guillotine?activeTab=versions).
+
 ## Install
 
 ```bash

@@ -7,8 +7,12 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/lower.zig:65 (sub)
+;; --- src/jit/lower.zig:91 (sub)
 ;;   | pub fn sub(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
+;;   |     return subWith(vs, a, b, 0);
+;;   | }
+;; --- src/jit/lower.zig:96 (subWith)
+;;   | fn subWith(vs: *VStack, a: Limbs, b: Limbs, small: u32) Error!Limbs {
 ;;   |     var out: Limbs = vstack.zero_limbs;
 ;;   |     errdefer vs.release(out);
 ;;   |     var borrow = false;
@@ -17,12 +21,18 @@
 ;;   |     for (0..4) |k| {
 ;;   |         const x = a[k];
 ;;   |         const y = b[k];
+;;   |         if (k == 0 and small != 0) {
+;;   |             out[0] = try vs.allocOver(x, zr);
+;;   |             try vs.e.subsImm(out[0], x, small);
+;;   |             borrow = true;
+;;   |             continue;
+;;   |         }
 ;;   |         if (!borrow) {
 ;;   |             if (y == zr) {
 ;;   |                 out[k] = vs.retain(x);
 ;;   |                 continue;
 ;;   |             }
-;;   |             out[k] = try vs.alloc();
+;;   |             out[k] = try vs.allocOver(x, y);
 ;;   |             try vs.e.subs(out[k], x, y);
 ;;   |             borrow = true;
 ;;   |             continue;
@@ -38,7 +48,7 @@
 ;;   |             continue;
 ;;   |         }
 ;;   |         fill = zr;
-;;   |         out[k] = try vs.alloc();
+;;   |         out[k] = try vs.allocOver(x, y);
 ;;   |         try vs.e.sbcs(out[k], x, y);
 ;;   |     }
 ;;   |     return out;
@@ -53,7 +63,7 @@
 (declare-const b0 (_ BitVec 64))
 (define-fun a256 () Word ((_ zero_extend 192) a0))
 (define-fun b256 () Word ((_ zero_extend 192) b0))
-; lower.zig sub on narrow operands: subs out0, a0, b0 ; sbcs fill, xzr, xzr
+; lower.zig subWith, small == 0, on narrow operands: subs out0, a0, b0 ; sbcs fill, xzr, xzr
 (define-fun out0 () (_ BitVec 64) (bvsub a0 b0))
 (define-fun borrow () Bool (bvult a0 b0))
 (define-fun fill () (_ BitVec 64) (ite borrow #xffffffffffffffff #x0000000000000000))

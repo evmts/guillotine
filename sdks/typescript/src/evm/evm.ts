@@ -299,7 +299,7 @@ interface NativeTransaction {
 function toNativeTransaction(params: TransactionParams): NativeTransaction {
 	const txType = params.txType ?? (params.maxFeePerGas !== undefined ? 2 : 0)
 	if (!Number.isInteger(txType) || txType < 0 || txType > 4) {
-		throw GuillotineError.invalidParameters(`txType must be an integer between 0 and 4, got ${txType}`)
+		throw GuillotineError.invalidValue(`txType must be an integer between 0 and 4, got ${txType}`)
 	}
 	return {
 		txType,
