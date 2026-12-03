@@ -230,3 +230,47 @@ test "EVMC v12: factory metadata, options, storage flush, log forwarding, and re
     const unchanged = host.storage.get(.{ .addr = recipient.bytes, .key = slot0.bytes }).?;
     try testing.expectEqual(@as(u8, 42), unchanged.bytes[31]);
 }
+
+test "EVMC cached code observes each host's storage and the selected fork" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    var first = MockHost.init(testing.allocator);
+    defer first.deinit();
+    var second = MockHost.init(testing.allocator);
+    defer second.deinit();
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xc0;
+    const slot = MockHost.SlotKey{ .addr = recipient.bytes, .key = @splat(0) };
+    var word: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+    word.bytes[31] = 7;
+    try first.storage.put(slot, word);
+    word.bytes[31] = 23;
+    try second.storage.put(slot, word);
+    const msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 100_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+    // PUSH0, SLOAD, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN.
+    const code = [_]u8{ 0x5f, 0x54, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3 };
+    for ([_]*MockHost{ &first, &first, &second, &first }, [_]u8{ 7, 7, 23, 7 }) |host, value| {
+        const result = vm.execute(vm, &MockHost.vtable, @ptrCast(host), .osaka, &msg, &code, code.len);
+        defer if (result.release) |release| release(&result);
+        try testing.expectEqual(evmc.EvmcStatusCode.success, result.status_code);
+        try testing.expectEqual(@as(usize, 32), result.output_size);
+        try testing.expectEqual(value, result.output_data.?[31]);
+    }
+    const earlier = vm.execute(vm, &MockHost.vtable, @ptrCast(&first), .london, &msg, &code, code.len);
+    defer if (earlier.release) |release| release(&earlier);
+    try testing.expect(earlier.status_code != .success);
+}

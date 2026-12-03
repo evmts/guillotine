@@ -31,18 +31,41 @@ pub const EvmcResult = types.EvmcResult;
 pub const EvmcHostInterface = types.EvmcHostInterface;
 pub const EvmcVm = types.EvmcVm;
 
-/// Execution tiers of `execute`. It builds a fresh EVM for every message, so the
-/// dispatch cache is always cold: code starts in the Tier 0 baseline interpreter and
-/// a hot loop promotes its frame to the Tier 1 schedule (fused or not, the `fusion`
-/// option). Tier 0 is always on: building a schedule for every message is the cost
-/// it exists to avoid, and an off switch would compile every revision twice more.
-/// Native code (Tier 2) needs an EVM that outlives one message and is not offered.
+/// Each EVMC message gets fresh host-backed execution state. A VM instance can
+/// retain one bounded dispatch cache for a particular hardfork and fusion mode.
 const cold_tier0 = true;
 const jit = false;
 
 const GuillotineEvmcInstance = struct {
     vm: EvmcVm,
     enable_fusion: bool = true,
+    lock: std.atomic.Mutex = .unlocked,
+    cache: ?Cache = null,
+
+    const Cache = struct {
+        fork: evm.Hardfork,
+        fusion: bool,
+        data: *anyopaque,
+        destroy: *const fn (*anyopaque) void,
+    };
+
+    fn acquire(self: *GuillotineEvmcInstance, comptime Vm: type, comptime fork: evm.Hardfork, comptime fusion: bool) !*Vm.DispatchCache {
+        if (self.cache) |cached| {
+            if (cached.fork == fork and cached.fusion == fusion) return @ptrCast(@alignCast(cached.data));
+            cached.destroy(cached.data);
+            self.cache = null;
+        }
+        const saved = try c_alloc.create(Vm.DispatchCache);
+        saved.initInPlace(c_alloc);
+        self.cache = .{ .fork = fork, .fusion = fusion, .data = saved, .destroy = struct {
+            fn destroy(data: *anyopaque) void {
+                const cache: *Vm.DispatchCache = @ptrCast(@alignCast(data));
+                cache.deinit();
+                c_alloc.destroy(cache);
+            }
+        }.destroy };
+        return saved;
+    }
 };
 
 const host_db = @import("evmc_host_db.zig");
@@ -154,9 +177,22 @@ fn packEvmcResult(call_res: anytype, gas_refund: u64) EvmcResult {
     };
 }
 
+fn MessageVm(comptime hardfork: evm.Hardfork, comptime enable_fusion: bool) type {
+    return evm.Evm(.{
+        .eips = .{ .hardfork = hardfork },
+        .enable_fusion = enable_fusion,
+        .enable_cold_tier0 = cold_tier0,
+        .DatabaseType = EvmcHostDb,
+        .borrow_dispatch_cache = true,
+        .enable_beacon_roots = false,
+        .enable_historical_block_hashes = false,
+    });
+}
+
 fn executeForFork(
     comptime hardfork: evm.Hardfork,
     comptime enable_fusion: bool,
+    inst: *GuillotineEvmcInstance,
     host: ?*const EvmcHostInterface,
     ctx: ?*EvmcHostContext,
     msg: *const EvmcMessage,
@@ -171,14 +207,7 @@ fn executeForFork(
         else => return emptyResult(.rejected, msg.gas),
     }
 
-    const EvmType = evm.Evm(.{
-        .eips = .{ .hardfork = hardfork },
-        .enable_fusion = enable_fusion,
-        .enable_cold_tier0 = cold_tier0,
-        .DatabaseType = EvmcHostDb,
-        .enable_beacon_roots = false,
-        .enable_historical_block_hashes = false,
-    });
+    const EvmType = MessageVm(hardfork, enable_fusion);
 
     var db = EvmcHostDb.init(c_alloc, host, ctx);
     defer db.deinit();
@@ -187,10 +216,12 @@ fn executeForFork(
     const input_slice: []const u8 = if (msg.input_data) |p| p[0..msg.input_size] else &.{};
     const target_addr = if (msg.kind == .delegatecall or msg.kind == .callcode) msg.code_address else msg.recipient;
 
+    var code_hash: ?[32]u8 = null;
     if (code_slice.len > 0 and msg.kind != .create and msg.kind != .create2) {
         const hash = db.set_code(code_slice) catch return emptyResult(.out_of_memory, 0);
         const existing = db.get_account(target_addr.bytes) catch return emptyResult(.out_of_memory, 0);
         var acc = existing orelse evm.Account.zero();
+        code_hash = hash;
         acc.code_hash = hash;
         db.set_account(target_addr.bytes, acc) catch return emptyResult(.out_of_memory, 0);
     }
@@ -200,11 +231,16 @@ fn executeForFork(
         return emptyResult(.internal_error, 0);
     };
     defer vm.deinit();
+    // Host callbacks may reenter this instance. Contending executions use
+    // their own bounded cache and never wait on an outer message.
+    const locked = inst.lock.tryLock();
+    defer if (locked) inst.lock.unlock();
+    if (locked) vm.borrowed_dispatch = inst.acquire(EvmType, hardfork, enable_fusion) catch return emptyResult(.out_of_memory, 0);
 
     const is_static = (msg.flags & EVMC_STATIC) != 0;
     const call_res = switch (msg.kind) {
-        .call, .delegatecall, .callcode => vm.executePreFundedFrame(
-            code_slice,
+        .call, .delegatecall, .callcode => vm.executePreFundedCode(
+            .{ .bytes = code_slice, .hash = code_hash },
             input_slice,
             @intCast(msg.gas),
             primitives.Address{ .bytes = msg.recipient.bytes },
@@ -259,6 +295,7 @@ fn forwardHostSideEffects(
 
 fn dispatchRevision(
     comptime enable_fusion: bool,
+    inst: *GuillotineEvmcInstance,
     host: ?*const EvmcHostInterface,
     ctx: ?*EvmcHostContext,
     rev: EvmcRevision,
@@ -267,27 +304,28 @@ fn dispatchRevision(
     code_size: usize,
 ) EvmcResult {
     return switch (rev) {
-        .frontier => executeForFork(.FRONTIER, enable_fusion, host, ctx, msg, code, code_size),
-        .homestead => executeForFork(.HOMESTEAD, enable_fusion, host, ctx, msg, code, code_size),
-        .tangerine_whistle => executeForFork(.TANGERINE_WHISTLE, enable_fusion, host, ctx, msg, code, code_size),
-        .spurious_dragon => executeForFork(.SPURIOUS_DRAGON, enable_fusion, host, ctx, msg, code, code_size),
-        .byzantium => executeForFork(.BYZANTIUM, enable_fusion, host, ctx, msg, code, code_size),
-        .constantinople => executeForFork(.CONSTANTINOPLE, enable_fusion, host, ctx, msg, code, code_size),
-        .petersburg => executeForFork(.PETERSBURG, enable_fusion, host, ctx, msg, code, code_size),
-        .istanbul => executeForFork(.ISTANBUL, enable_fusion, host, ctx, msg, code, code_size),
-        .berlin => executeForFork(.BERLIN, enable_fusion, host, ctx, msg, code, code_size),
-        .london => executeForFork(.LONDON, enable_fusion, host, ctx, msg, code, code_size),
-        .paris => executeForFork(.MERGE, enable_fusion, host, ctx, msg, code, code_size),
-        .shanghai => executeForFork(.SHANGHAI, enable_fusion, host, ctx, msg, code, code_size),
-        .cancun => executeForFork(.CANCUN, enable_fusion, host, ctx, msg, code, code_size),
-        .prague => executeForFork(.PRAGUE, enable_fusion, host, ctx, msg, code, code_size),
-        .osaka => executeForFork(.OSAKA, enable_fusion, host, ctx, msg, code, code_size),
+        .frontier => executeForFork(.FRONTIER, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .homestead => executeForFork(.HOMESTEAD, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .tangerine_whistle => executeForFork(.TANGERINE_WHISTLE, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .spurious_dragon => executeForFork(.SPURIOUS_DRAGON, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .byzantium => executeForFork(.BYZANTIUM, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .constantinople => executeForFork(.CONSTANTINOPLE, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .petersburg => executeForFork(.PETERSBURG, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .istanbul => executeForFork(.ISTANBUL, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .berlin => executeForFork(.BERLIN, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .london => executeForFork(.LONDON, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .paris => executeForFork(.MERGE, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .shanghai => executeForFork(.SHANGHAI, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .cancun => executeForFork(.CANCUN, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .prague => executeForFork(.PRAGUE, enable_fusion, inst, host, ctx, msg, code, code_size),
+        .osaka => executeForFork(.OSAKA, enable_fusion, inst, host, ctx, msg, code, code_size),
         _ => emptyResult(.rejected, msg.gas),
     };
 }
 
 fn evmcDestroy(vm_ptr: *EvmcVm) callconv(.c) void {
     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
+    if (inst.cache) |cache| cache.destroy(cache.data);
     c_alloc.destroy(inst);
 }
 
@@ -300,7 +338,7 @@ fn evmcSetOption(vm_ptr: *EvmcVm, name_z: [*:0]const u8, value_z: [*:0]const u8)
     const name = std.mem.span(name_z);
     const value = std.mem.span(value_z);
     if (std.mem.eql(u8, name, "fusion")) {
-        inst.enable_fusion = parseSwitch(value) orelse return .invalid_value;
+        @atomicStore(bool, &inst.enable_fusion, parseSwitch(value) orelse return .invalid_value, .monotonic);
         return .success;
     }
     // The fixed tiers accept the value they have, so a host can assert its setup.
@@ -332,13 +370,18 @@ fn evmcExecute(
     code_size: usize,
 ) callconv(.c) EvmcResult {
     const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm_ptr);
-    if (inst.enable_fusion) {
-        return dispatchRevision(true, host, ctx, rev, msg, code, code_size);
+    if (@atomicLoad(bool, &inst.enable_fusion, .monotonic)) {
+        return dispatchRevision(true, inst, host, ctx, rev, msg, code, code_size);
     }
-    return dispatchRevision(false, host, ctx, rev, msg, code, code_size);
+    return dispatchRevision(false, inst, host, ctx, rev, msg, code, code_size);
 }
 
-/// Official EVMC factory entry point (`evmc_create_guillotine`).
+/// EVMC loaders derive this symbol from the installed libguillotine_evmc filename.
+pub export fn evmc_create_guillotine_evmc() callconv(.c) ?*EvmcVm {
+    return evmc_create_guillotine();
+}
+
+/// Factory for clients linking Guillotine directly.
 pub export fn evmc_create_guillotine() callconv(.c) ?*EvmcVm {
     const inst = c_alloc.create(GuillotineEvmcInstance) catch return null;
     inst.* = .{
@@ -420,6 +463,62 @@ test "EVMC execute promotes a hot Tier 0 loop and charges exact gas with and wit
         // first memory word (3).
         try std.testing.expectEqual(@as(i64, 500_000 - 3 - 4096 * 26 - 12 - 6), res.gas_left);
     }
+}
+
+test "EVMC repeated messages reuse analysis and read the current calldata" {
+    const vm = evmc_create_guillotine_evmc() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+    const inst: *GuillotineEvmcInstance = @fieldParentPtr("vm", vm);
+    // Return CALLDATALOAD(0) from a different message on each invocation.
+    var code = [_]u8{ 0x60, 0, 0x35, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3 };
+    var recipient: EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xc0;
+    var msg = EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 500_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    var input: [32]u8 = @splat(0);
+    msg.input_data = &input;
+    msg.input_size = input.len;
+    for (1..4) |n| {
+        input[31] = @intCast(n);
+        const res = vm.execute(vm, null, null, .osaka, &msg, &code, code.len);
+        defer if (res.release) |release| release(&res);
+        try std.testing.expectEqual(EvmcStatusCode.success, res.status_code);
+        try std.testing.expectEqualSlices(u8, &input, res.output_data.?[0..res.output_size]);
+        try std.testing.expectEqual(msg.gas - 21, res.gas_left);
+    }
+    const cached: *MessageVm(.OSAKA, true).DispatchCache = @ptrCast(@alignCast(inst.cache.?.data));
+    try std.testing.expectEqual(@as(u64, 1), cached.hits);
+    // A host callback can execute another revision while its caller owns the cache.
+    {
+        try std.testing.expect(inst.lock.tryLock());
+        defer inst.lock.unlock();
+        const nested = vm.execute(vm, null, null, .london, &msg, &code, code.len);
+        defer if (nested.release) |release| release(&nested);
+        try std.testing.expectEqual(EvmcStatusCode.success, nested.status_code);
+        try std.testing.expectEqualSlices(u8, &input, nested.output_data.?[0..nested.output_size]);
+        try std.testing.expectEqual(@as(u64, 1), cached.hits);
+        try std.testing.expectEqual(evm.Hardfork.OSAKA, inst.cache.?.fork);
+    }
+    // Same recipient and buffer address, different bytecode contents.
+    code[2] = 0x15; // ISZERO(0)
+    const changed = vm.execute(vm, null, null, .osaka, &msg, &code, code.len);
+    defer if (changed.release) |release| release(&changed);
+    try std.testing.expectEqual(EvmcStatusCode.success, changed.status_code);
+    try std.testing.expectEqual(@as(u8, 1), changed.output_data.?[31]);
 }
 
 test "evmc_c_api bytes32 u256 roundtrip" {
