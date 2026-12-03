@@ -326,11 +326,14 @@ pub fn build(b: *std.Build) void {
     const lib_test_step = b.step("test-lib", "Run library tests from lib/**/*.zig");
     lib_test_step.dependOn(&run_lib_tests.step);
 
-    // Integration tests from test/root.zig
+    // The ordinary integration gate includes the opcode tests. CI runs those in
+    // their own jobs so its integration binary can fit on a hosted runner.
+    const separate_opcodes = b.option(bool, "separate-opcode-tests", "Run the integration suite with opcode tests supplied by a separate test-opcodes gate") orelse false;
     const integration_tests = b.addTest(.{
         .name = "integration-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/root.zig"),
+            .root_source_file = b.path(if (separate_opcodes) "test/integration.zig" else "test/root.zig"),
+            .strip = if (separate_opcodes and target.result.os.tag == .linux) true else null,
             .target = target,
             .optimize = optimize,
         }),

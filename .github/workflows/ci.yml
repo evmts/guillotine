@@ -237,7 +237,7 @@ jobs:
         run: zig build test-fusions
       - name: Integration tests
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: zig build test-integration
+        run: /usr/bin/time -v zig build test-integration -j1 -Dseparate-opcode-tests=true --summary all
       - name: Fuzz campaign smoke run (5 s)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=5
