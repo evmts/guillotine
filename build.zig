@@ -602,13 +602,21 @@ pub fn build(b: *std.Build) void {
     // Per-opcode differential tests discovered in test/evm/opcodes
     // We dynamically scan the directory and add a test target for each file matching *_test.zig
     const opcode_tests_step = b.step("test-opcodes", "Run all per-opcode differential tests");
-    opcode_tests_step.dependOn(modexp_tests_step);
-    // Compile the engine once for the complete gate. Linking a separate copy
-    // for every opcode consumes gigabytes of cache and repeats LLVM work.
+    const OpcodeSuite = enum { all, core, stack_system, forks, gas, regressions };
+    const opcode_suite = b.option(OpcodeSuite, "opcode-suite", "Select a group of opcode tests (default: all)") orelse .all;
+    // Run the companion suites once when CI splits the full gate across runners.
+    const include_opcode_companions = opcode_suite == .all or opcode_suite == .core;
+    if (include_opcode_companions) opcode_tests_step.dependOn(modexp_tests_step);
+    const opcode_root = if (opcode_suite == .all)
+        "test/evm/opcodes/all_opcodes.zig"
+    else
+        b.fmt("test/evm/opcodes/suite_{s}.zig", .{@tagName(opcode_suite)});
     const all_opcode_tests = b.addTest(.{
-        .name = "all-opcodes",
+        .name = b.fmt("opcodes-{s}", .{@tagName(opcode_suite)}),
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/evm/opcodes/all_opcodes.zig"),
+            .root_source_file = b.path(opcode_root),
+            // Omit DWARF from the sharded Linux binaries while retaining Debug checks.
+            .strip = if (target.result.os.tag == .linux and opcode_suite != .all) true else null,
             .target = target,
             .optimize = .debug,
         }),
@@ -933,7 +941,7 @@ pub fn build(b: *std.Build) void {
     if (bn254_lib) |bn254| evm_fusion_off_tests.root_module.linkLibrary(bn254);
     evm_fusion_off_tests.root_module.link_libc = true;
     if (target.result.os.tag == .linux) evm_fusion_off_tests.root_module.linkSystemLibrary("unwind", .{});
-    opcode_tests_step.dependOn(&b.addRunArtifact(evm_fusion_off_tests).step);
+    if (include_opcode_companions) opcode_tests_step.dependOn(&b.addRunArtifact(evm_fusion_off_tests).step);
     const eest_exe = b.addExecutable(.{
         .name = "eest-runner",
         .root_module = eest_mod,

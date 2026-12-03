@@ -269,11 +269,15 @@ jobs:
   # code generation; the Debug and ReleaseSafe jobs cannot see a fault that only
   # the optimizer exposes.
   release-fast:
-    name: Linux EVM tests (${{ matrix.mode }})
+    name: Linux EVM tests (${{ matrix.mode }}, ${{ matrix.suite }})
     strategy:
       fail-fast: false
       matrix:
-        mode: [Debug, ReleaseFast]
+        mode: [Debug]
+        suite: [core, stack_system, forks, gas, regressions]
+        include:
+          - mode: ReleaseFast
+            suite: all
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -305,9 +309,9 @@ jobs:
           path: |
             .smithers/cache/tools/zig/global
             .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-evm-${{ matrix.mode }}-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-evm-${{ matrix.mode }}-${{ matrix.suite }}-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-evm-${{ matrix.mode }}-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-evm-${{ matrix.mode }}-${{ matrix.suite }}-
       - name: Cache Cargo
         uses: actions/cache@v4
         with:
@@ -321,6 +325,7 @@ jobs:
       - name: Opcode differential tests
         env:
           MODE: ${{ matrix.mode }}
+          SUITE: ${{ matrix.suite }}
         run: |
           # Debug links several large binaries. Keep only one build step live and
           # leave resource samples in the job log if the runner is interrupted.
@@ -333,7 +338,7 @@ jobs:
           done) &
           sampler=$!
           trap 'kill "$sampler" 2>/dev/null || true' EXIT
-          /usr/bin/time -v zig build test-opcodes -j1 -Doptimize="$MODE" --summary all
+          /usr/bin/time -v zig build test-opcodes -j1 -Doptimize="$MODE" -Dopcode-suite="$SUITE" --summary all
       - name: Fusion tests (ReleaseFast)
         if: ${{ !cancelled() && matrix.mode == 'ReleaseFast' }}
         run: zig build test-fusions -Doptimize=ReleaseFast
