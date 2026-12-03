@@ -2,25 +2,44 @@
 
 Replays 100 contiguous Ethereum mainnet blocks (pinned to `26,498,000`–`26,498,099`, Osaka / BPO2; see [manifest.json](manifest.json)) offline against cached pre-state, executing EIP-4788 and EIP-2935 pre-block system calls, all legacy / EIP-2930 / EIP-1559 / EIP-4844 / EIP-7702 transactions, EIP-7002 and EIP-7251 post-block system calls, and EIP-4895 withdrawals, and verifying per-transaction status and gas against mainnet receipts (`29,560 / 29,560` exact match, `0` gas diff across `2,973,053,521` gas).
 
-## Results (Apple M3 Max, 100% receipt parity `29,560 / 29,560`)
+## Results (commit `e2a19f64`, 100% receipt parity `29,560 / 29,560`, 3 interleaved rounds)
 
-### Apple M3 Max single-threaded leaderboard (`node bench/blocks/run-all.mjs --iterations 5 --warmup 1`)
+### Apple M3 Max single-threaded leaderboard (`1t`)
 
 | Engine | Exact receipts | Cold (ms) | Warm median (ms) | Warm ms/block | Warm MGas/s | Warm tx/s | vs `revm` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Guillotine** | `29,560 / 29,560` | `1,806.16` | **`1,242.49`** | **`12.42`** | **`2,392.81`** | **`23,791`** | **`1.33×`** |
-| `evm2` | `29,560 / 29,560` | `1,330.30` | `1,331.19` | `13.31` | `2,233.38` | `22,206` | `1.25×` |
-| `revm` | `29,560 / 29,560` | `1,677.20` | `1,657.64` | `16.58` | `1,793.55` | `17,833` | `1.00×` |
-| `gevm` | `29,560 / 29,560` | `1,847.92` | `1,842.00` | `18.42` | `1,614.04` | `16,048` | `0.90×` |
-| `ethrex` | `29,560 / 29,560` | `1,993.08` | `1,974.24` | `19.74` | `1,505.92` | `14,973` | `0.84×` |
-| `geth` | `29,560 / 29,560` | `2,446.92` | `2,365.67` | `23.66` | `1,256.75` | `12,495` | `0.70×` |
+| **Guillotine** | `29,560 / 29,560` | **`1,137.68`** | **`1,061.43`** | **`10.61`** | **`2,800.99`** | **`27,849`** | **`1.56×`** |
+| `evm2` (stable packed) | `29,560 / 29,560` | `1,360.67` | `1,331.29` | `13.31` | `2,233.21` | `22,204` | `1.24×` |
+| `revm` | `29,560 / 29,560` | `1,670.62` | `1,652.22` | `16.52` | `1,799.43` | `17,891` | `1.00×` |
+| `gevm` | `29,560 / 29,560` | `1,893.02` | `1,859.61` | `18.60` | `1,598.75` | `15,896` | `0.89×` |
+| `ethrex` | `29,560 / 29,560` | `2,001.88` | `1,975.16` | `19.75` | `1,505.22` | `14,966` | `0.84×` |
+| `geth` | `29,560 / 29,560` | `2,470.34` | `2,389.72` | `23.90` | `1,244.10` | `12,370` | `0.69×` |
 
-### Opt-In Multi-Threaded Block-STM (`src/block/parallel_executor.zig`, bit-exact post-state verified)
+### Linux x86_64 single-threaded leaderboard (`AMD EPYC 7443P`, pinned CPU 28)
 
-| Engine & Threads | Exact receipts | Post-state parity | Cold (ms) | Warm median (ms) | Warm ms/block | Warm MGas/s | Warm tx/s |
+| Engine | Exact receipts | Cold (ms) | Warm median (ms) | Warm ms/block | Warm MGas/s | Warm tx/s | vs `revm` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Guillotine** | `29,560 / 29,560` | **`1,190.00`** | **`1,107.71`** | **`11.08`** | **`2,683.96`** | **`26,686`** | **`1.63×`** |
+| `evm2-nightly-tco` (`--cfg tco`) | `29,560 / 29,560` | `1,298.93` | `1,287.52` | `12.88` | `2,309.12` | `22,959` | `1.41×` |
+| `evm2-nightly-packed` | `29,560 / 29,560` | `1,392.65` | `1,389.73` | `13.90` | `2,139.31` | `21,270` | `1.30×` |
+| `evm2-stable-packed` | `29,560 / 29,560` | `1,406.77` | `1,398.71` | `13.99` | `2,125.57` | `21,134` | `1.29×` |
+| `revm` | `29,560 / 29,560` | `1,845.58` | `1,809.51` | `18.10` | `1,643.02` | `16,336` | `1.00×` |
+| `ethrex` | `29,560 / 29,560` | `2,055.69` | `1,987.16` | `19.87` | `1,496.13` | `14,876` | `0.91×` |
+| `gevm` | `29,560 / 29,560` | `2,140.61` | `2,110.63` | `21.11` | `1,408.61` | `14,005` | `0.86×` |
+| `geth` | `29,560 / 29,560` | `2,797.67` | `2,725.39` | `27.25` | `1,090.87` | `10,846` | `0.66×` |
+
+### Opt-In Single-Threaded JIT & Multi-Threaded Block-STM (`src/block/parallel_executor.zig`)
+
+Reported separately (no competitor block runner accepts `--jit` or `--threads`):
+
+| Platform & Mode | Exact receipts | Post-state parity | Cold (ms) | Warm median (ms) | Warm ms/block | Warm MGas/s | Warm tx/s |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Guillotine (`--threads 4`)** | `29,560 / 29,560` | Bit-exact vs 1T | `966.64` | **`728.50`** | `7.29` | **`4,081.06`** | `40,577` |
-| **Guillotine (`--threads 8`)** | `29,560 / 29,560` | Bit-exact vs 1T | `931.46` | **`664.82`** | `6.65` | **`4,471.94`** | `44,463` |
+| Apple M3 Max — **Guillotine (`1T --jit`)** | `29,560 / 29,560` | Exact receipts | `2,403.39` | **`784.15`** | `7.84` | **`3,791.43`** | `37,697` |
+| Apple M3 Max — **Guillotine (`--threads 4`)** | `29,560 / 29,560` | Bit-exact vs 1T | `663.82` | **`620.46`** | `6.20` | **`4,791.69`** | `47,642` |
+| Apple M3 Max — **Guillotine (`--threads 8`)** | `29,560 / 29,560` | Bit-exact vs 1T | `597.48` | **`557.49`** | `5.57` | **`5,332.93`** | `53,023` |
+| Linux x86_64 — **Guillotine (`1T --jit`)** | `29,560 / 29,560` | Exact receipts | `3,476.69` | **`1,004.03`** | `10.04` | **`2,961.12`** | `29,441` |
+| Linux x86_64 — **Guillotine (`--threads 4`)** | `29,560 / 29,560` | Bit-exact vs 1T | `806.98` | **`747.01`** | `7.47` | **`3,979.94`** | `39,571` |
+| Linux x86_64 — **Guillotine (`--threads 8`)** | `29,560 / 29,560` | Bit-exact vs 1T | `803.63` | **`707.91`** | `7.08` | **`4,199.76`** | `41,757` |
 
 See the [Linux evm2 results](../../docs/public/benchmarks/evm2-linux.md#100-block-mainnet-replay) for the paired cold and warm replay timings.
 

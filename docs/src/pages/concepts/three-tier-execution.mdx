@@ -11,7 +11,7 @@ Every EVM implementation today forces a painful tradeoff between **cold-start la
 | --- | --- | --- | --- | --- |
 | **Bytecode interpreters** | `revm`, `evm2`, `evmone`, `gevm`, `geth` | Fast (`2–25 µs` JUMPDEST scan) | Capped (~`1–1.8 GGas/s`) | Leaves `2–6×` throughput on the table on compute and hot DeFi loops |
 | **LLVM AOT / JIT compilers** | `evm2-jit` (LLVM 23), `revmc` (LLVM 22) | **Slow (`20 ms – 8.5 s` per contract)** | Fast (`3–8×` over interpreters) | `seaport` takes `2.4–8.5 s` to compile — unusable on unseen live contracts without offline pre-compilation |
-| **Guillotine 3-tier engine** | Tier 0 → Tier 1 → Tier 2 | **Fast (`8.3 µs` cold `seaport`, `32.5 ms` cold `snailtracer`)** | **#1 (`1.78×` vs `revm`, `1.24 s` 100-block 1T, `4.29 µs` JIT `uniswap_v3_pool`)** | Adapts automatically to cold 1-shot txs, warm DeFi routers, and hot loops |
+| **Guillotine 3-tier engine** | Tier 0 → Tier 1 → Tier 2 | **#1 cold (`1.04 µs` cold `seaport`, `28.9 ms` cold `snailtracer`, `1.14 s` cold 100-block 1T)** | **#1 warm & JIT (`2.38×` vs `revm`, `1.06 s` 100-block 1T, `2.25 µs` JIT `uniswap_v3_pool`)** | Adapts automatically to cold 1-shot txs, warm DeFi routers, and hot loops |
 
 Real Ethereum mainnet blocks are a mixture of all three regimes: across 100 contiguous Osaka mainnet blocks (`26,498,000`–`26,498,099`, `29,560` transactions), **28.2%** of transactions are plain 21k-gas ETH transfers, **64.1%** use ≤ 50k gas, **4,906 unique contracts** (`43.9 MiB` of bytecode) are touched, and a handful of hot contracts consume the bulk of execution gas.
 
@@ -46,17 +46,19 @@ When a contract is seen for the first time and is not yet in `DispatchCache`, ea
 - **Local provable-boundary JUMPDEST validation:** Instead of scanning 24 KiB of bytecode up front, each jump target is validated locally from a provable instruction boundary just below the target, with a bounded prefix scan fallback — zero upfront scan cost on cold calls.
 - **Static-gas backward-jump OSR (`cold_tier0_osr_gas = 50_000`):** Counts only static instruction gas (ignoring storage/cold-access/callee gas so ordinary Solidity function returns never trigger spurious promotion). When a cold contract runs a real compute loop on call #1 (`snailtracer`, `burntpix`), hitting the threshold at a backward jump compiles Tier 1 and resumes mid-call at the target `JUMPDEST` with zero double gas charging.
 
-## Measured impact (Apple M3 Max, `100%` differential & EEST parity)
+## Measured impact (Apple M3 Max & Linux x86_64, commit `e2a19f64`, `100%` differential & EEST parity)
 
-| Benchmark | Before 3-Tier | After 3-Tier | Reference (`revm` / `evm2` / LLVM JITs) |
+| Benchmark | Before 3-Tier | Current (`e2a19f64`) | Reference (`revm` / `evm2` / LLVM JITs) |
 | :--- | ---: | ---: | :--- |
-| **Warm cross-EVM geomean (25 workloads)** | `1.00×` vs `revm` | **`1.78×` vs `revm` / `1.61×` vs `evm2`** | #1 on 21/25 workloads (19/20 non-precompiles) |
-| **Cold `seaport` / `fiat_token`** | `800 µs` / `1,070 µs` | **`8.31 µs` / `8.56 µs`** (**96×–125×**) | `revm` `7.83 µs` / `6.71 µs`, `evmone-base` `16.96 µs` / `13.88 µs` |
-| **Cold `snailtracer` / `burntpix`** | `56.9 ms` / `38.8 ms` | **`32.53 ms` / `19.15 ms`** (**#1 cold!**) | `evm2` `64.4 ms` / `53.0 ms`, `revm` `81.9 ms` / `68.2 ms` |
-| **Tier 2 JIT `uniswap_v3_pool`** | `interp fallback` | **`4.29 µs`** (`848 µs` compile) | **Beats** `evm2-jit` (`5.75 µs` / `3.09 s`) & `revmc` (`5.63 µs` / `1.43 s`) |
-| **Tier 2 JIT `snailtracer` / `burntpix`** | `interp fallback` | **`20.43 ms` / `8.39 ms`** (`348 / 886 µs` compile) | Matches/beats LLVM 22–23 while compiling **2,400×–17,000× faster** |
-| **100-block mainnet replay (1T)** | `3.93 s` cold / `2.32 s` warm | **`1.81 s` cold / `1.24 s` warm (`2,393 MGas/s`)** | **#1 single-threaded** ahead of `evm2` (`1.33 s`), `revm` (`1.66 s`), `gevm` (`1.84 s`), `ethrex` (`1.97 s`), `geth` (`2.37 s`) |
-| **100-block mainnet replay (Block-STM 8T)** | — | **`665 ms` warm (`4,472 MGas/s`, `44.5k tx/s`)** | `2.49×` faster than `revm`, `29,560 / 29,560` receipts + bit-exact post-state |
+| **Warm cross-EVM geomean (25 workloads, M3 Max)** | `1.00×` vs `revm` | **`2.38×` vs `revm` / `2.12×` vs `evm2`** | **#1 on 25 / 25** workloads (Linux: **`2.33×`** vs `revm` / **`1.68×`** vs `evm2-nightly-tco`) |
+| **Cold cross-EVM geomean (25 workloads, M3 Max)** | `0.27×` vs `revm` | **`2.68×` vs `revm` / `2.19×` vs `evm2`** | **#1 on 25 / 25** workloads (Linux: **`2.50×`** vs `revm` / **`1.68×`** vs `evm2-nightly-tco`) |
+| **Cold `seaport` / `fiat_token` (M3 Max)** | `800 µs` / `1,070 µs` | **`1.04 µs` / `875 ns`** (**770×–1,220×**) | `gevm` `1.62 µs` / `1.21 µs`, `evm2` `6.81 µs` / `5.96 µs`, `revm` `7.83 µs` / `6.67 µs` |
+| **Cold `snailtracer` / `burntpix` (M3 Max)** | `56.9 ms` / `38.8 ms` | **`28.90 ms` / `18.07 ms`** (**#1 cold!**) | `evm2` `64.9 ms` / `53.4 ms`, `revm` `82.6 ms` / `66.8 ms` |
+| **Tier 2 JIT `uniswap_v3_pool` (M3 Max)** | `interp fallback` | **`2.25 µs`** (`896 µs` compile) | **Beats** `evm2-jit` (`5.71 µs` / `3.18 s`) & `revmc` (`5.54 µs` / `1.44 s`) |
+| **Tier 2 JIT `snailtracer` / `burntpix` (M3 Max)** | `interp fallback` | **`11.54 ms` / `6.53 ms`** (`461 / 909 µs` compile) | **#1 on 25 / 25** vs LLVM 22–23 while compiling **1,000×–13,000× faster** |
+| **100-block mainnet replay (`1T`, M3 Max)** | `3.93 s` cold / `2.32 s` warm | **`1.14 s` cold / `1.06 s` warm (`2,801 MGas/s`)** | **#1 cold & warm** ahead of `evm2` (`1.36 s` / `1.33 s`), `revm` (`1.67 s` / `1.65 s`) |
+| **100-block mainnet replay (`1T`, Linux x86_64)** | `2.00 s` cold / `1.32 s` warm | **`1.19 s` cold / `1.11 s` warm (`2,684 MGas/s`)** | **#1 cold & warm** ahead of `evm2-nightly-tco` (`1.30 s` / `1.29 s`) & `evm2-stable` (`1.41 s` / `1.40 s`) |
+| **100-block mainnet replay (Block-STM `8T`, M3 Max)** | — | **`557 ms` warm (`5,333 MGas/s`, `53.0k tx/s`)** | `2.96×` faster than `revm`, `29,560 / 29,560` receipts + bit-exact post-state |
 
 ## Tier 1 — Single-pass fused `preserve_none` tailcall engine
 

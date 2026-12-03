@@ -7,7 +7,7 @@ description: What actually works today, measured rather than claimed.
 
 Guillotine is in **beta**, preparing for production release.
 
-This page records the measured results for `v0.1.1` (`main` `50ea8e23`). Each number names its
+This page records the measured results for `v0.1.1` (`main` `e2a19f64`). Each number names its
 source. The runs used stock Zig 0.17.1 with native
 `preserve_none` tail-call dispatch; no compiler fork is required.
 
@@ -84,27 +84,27 @@ supersede it.
 ### Apples-to-apples cross-EVM suite (`bench/compare/`)
 
 In-process, differentially verified comparison across 25 canonical workloads
-(21 verbatim from `alloy-rs/evm2` + 4 hot loops) on Apple M3 Max (macOS arm64,
-Zig `0.17.1`, Rust `1.100.0`, Apple Clang `17.0.0`, Go `1.26.0`, gas on,
-tracing off, **100% exact gas + output match across all engine configs**):
+(21 verbatim from `alloy-rs/evm2` + 4 hot loops, 3 interleaved rounds, commit `e2a19f64`) on Apple M3 Max (macOS arm64, Zig `0.17.1`, gas on, tracing off, **100% exact gas + output parity; `evmone` verified on status + gas**):
 
-| Warm interpreter metric (`main`) | Guillotine | `evm2` | `revm` | `evmone` (Baseline) | `ethrex` | `gevm` | `geth` |
+| Warm interpreter metric (`main` `e2a19f64`) | Guillotine | `evm2` | `revm` | `evmone` (Baseline) | `ethrex` | `gevm` | `geth` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Overall geomean (25 workloads) vs `revm`** | **1.78×** | 1.11× | 1.00× | 0.77× | 0.76× | 0.98× | 0.33× |
-| **Classic compute geomean (7) vs `revm`** | **2.18×** | 1.08× | 1.00× | 0.95× | 0.80× | 0.94× | 0.39× |
-| **Mainnet DeFi geomean (9) vs `revm`** | **1.92×** | 1.00× | 1.00× | 0.45× | 0.69× | 1.02× | 0.17× |
-| **Hot-Loops geomean (4) vs `revm`** | **1.66×** | 1.19× | 1.00× | 1.13× | 0.80× | 0.81× | 0.42× |
-| **Precompiles geomean (5) vs `revm`** | 1.24× | **1.33×** | 1.00× | 1.10× | 0.80× | 1.14× | 0.72× |
+| **Overall geomean (25 workloads) vs `revm`** | **2.38×** | 1.12× | 1.00× | 0.77× | 0.78× | 0.99× | 0.33× |
+| **Classic compute geomean (7) vs `revm`** | **2.63×** | 1.09× | 1.00× | 0.95× | 0.81× | 0.95× | 0.39× |
+| **Mainnet DeFi geomean (9) vs `revm`** | **2.69×** | 1.01× | 1.00× | 0.45× | 0.70× | 1.03× | 0.17× |
+| **Hot-Loops geomean (4) vs `revm`** | **2.37×** | 1.19× | 1.00× | 1.10× | 0.80× | 0.81× | 0.42× |
+| **Precompiles geomean (5) vs `revm`** | **1.68×** | 1.34× | 1.00× | 1.12× | 0.90× | 1.15× | 0.72× |
+
+- **Cold first-run (`#1` on 25 / 25):** Apple M3 Max **`2.68×`** vs `revm` (`2.19×` vs `evm2`); Linux x86_64 (`AMD EPYC 7443P`, CPU 28) **`2.50×`** vs `revm` (`1.68×` vs `evm2-nightly-tco`, `1.96×` vs `evm2-stable-packed`).
+- **Linux x86_64 warm (`#1` on 25 / 25):** **`2.33×`** vs `revm` (`1.68×` vs `evm2-nightly-tco`, `2.02×` vs `evm2-stable-packed`).
+- **Apple M3 Max Tier 2 JIT (`#1` on 25 / 25 vs `evm2-jit` LLVM 23 and `revmc` LLVM 22):** `0.393×`–`0.944×` execution latency while compiling `1,000×`–`13,000×` faster.
 
 ### 100-block Ethereum mainnet replay (`bench/blocks/`)
 
-Offline replay of blocks `26,498,000`–`26,498,099` (Osaka, `29,560` txs, `2.973B` gas, `29,560 / 29,560` exact receipt parity across all 6 EVMs) on Apple M3 Max:
+Offline in-memory EVM replay of blocks `26,498,000`–`26,498,099` (Osaka, `29,560` txs, `2.973B` gas, `29,560 / 29,560` exact receipt parity across all engines; no disk I/O or MPT state-root hashing):
 
-- **Guillotine (1T, #1 single-threaded):** Warm median **`1,242.49 ms`** (`12.42 ms/block`, **`2,392.81 MGas/s`**, `23,791 tx/s`, **`1.33×` vs `revm`**); Cold `1,806.16 ms`
-- **`evm2` (1T):** Warm `1,331.19 ms` (`2,233 MGas/s`), Cold `1,330.30 ms`
-- **`revm` (1T):** Warm `1,657.64 ms` (`1,794 MGas/s`), Cold `1,677.20 ms`
-- **`gevm` / `ethrex` / `geth` (1T):** Warm `1,842 ms` / `1,974 ms` / `2,366 ms`
-- **Guillotine opt-in Block-STM (`--threads 8`, bit-exact post-state):** Warm median **`664.82 ms`** (`6.65 ms/block`, **`4,471.94 MGas/s`**, `44,463 tx/s`, **`2.49×` vs `revm`**); Cold `931.46 ms`
+- **Apple M3 Max (`1T`, #1 cold & warm):** Cold **`1,137.68 ms`** (`16.4%` faster than `evm2` `1,360.67 ms`); Warm median **`1,061.43 ms`** (`10.61 ms/block`, **`2,801.0 MGas/s`**, `27,849 tx/s`, **`1.56×` vs `revm`** `1,652.22 ms`, **`20.3%` faster than `evm2`** `1,331.29 ms`).
+- **Linux x86_64 (`AMD EPYC 7443P`, CPU 28, `1T`, #1 cold & warm):** Cold **`1,190.00 ms`** (`8.4%` faster than `evm2-nightly-tco` `1,298.93 ms`, `15.4%` faster than `evm2-stable-packed` `1,406.77 ms`); Warm median **`1,107.71 ms`** (`2,684.0 MGas/s`, `14.0%` faster than `evm2-nightly-tco` `1,287.52 ms`, **`1.63×` vs `revm`** `1,809.51 ms`).
+- **Opt-in `1T --jit` & Block-STM (`--threads 8`, bit-exact post-state):** Apple M3 Max `1T --jit` **`784.15 ms`** warm (`3,791 MGas/s`), `8T` **`557.49 ms`** warm (`5,333 MGas/s`, cold `597.48 ms`); Linux `1T --jit` **`1,004.03 ms`** warm (`2,961 MGas/s`), `8T` **`707.91 ms`** warm (`4,200 MGas/s`, cold `803.63 ms`).
 
 See [Three-tier adaptive execution](/concepts/three-tier-execution), [Benchmarks and native JIT](/guides/benchmarks-and-jit), and `bench/compare/RESULTS.md` for full warm, cold, 100-block, and Tier 2 JIT tables.
 

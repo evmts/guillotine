@@ -18,7 +18,7 @@ Each opcode handler is a `preserve_none` tailcall (`@call(.always_tail, ...)`, n
 
 - **Full mainnet hardfork coverage**: Frontier through Prague/Pectra and Osaka/Fusaka (EIP-7702, EIP-7623, EIP-4844, EIP-2537 BLS12-381, EIP-2935, EIP-7951 P256VERIFY, EIP-7610, Osaka CLZ & ModExp).
 - **Base & OP Stack L2 execution**: Bedrock through Jovian (`src/layer2/`) running on fork-configured Guillotine `Evm` instances, including EIP-2930 access lists, EIP-7702 authorization lists on Isthmus/Jovian, L1 data fees, operator fees, and deposit transactions.
-- **Fast native precompiles**: Pure-Zig GLV + batch-Safegcd secp256k1 `ECRECOVER` (`28.9 µs`), hardware-accelerated `SHA256` (`1.25 µs`), CIOS-squaring `MODEXP`, BN254 multi-Miller loop, all 7 EIP-2537 BLS12-381 ops directly on `blst` (`4.04 µs`), KZG 4844 via `c-kzg-4844`, and SIMD calldata token counting.
+- **Fast native precompiles**: Pure-Zig GLV + 5×62-bit Safegcd secp256k1 `ECRECOVER` (`26.6 µs`), hardware-accelerated `SHA256` (`0.96 µs`), CIOS-squaring `MODEXP` (`945 µs`), pure-Zig BN254 multi-Miller loop (`459 µs`), all 7 EIP-2537 BLS12-381 ops directly on `blst` (`3.67 µs`), KZG 4844 via `c-kzg-4844`, ARMv8.2 SHA3 Keccak, and SIMD calldata token counting.
 - **Dual Lean `4.35.0` formal verification (Zean + Lean 4) + SMT + LLVM IR**: Direct Zig `0.17.1` AIR → Lean 4 proofs via **Zean** (`verify/zean/`, `verify/lean/GuillotineZean/`, 24 real functions / 55 `#audit_proof`-audited theorems), hand-authored Lean 4 models & executable spec (`verify/lean/GuillotineVerify/`, `GuillotineSpec/`), 116,384-vector Zig↔Lean differential fuzzer, 78 fail-closed SMT theorems (`verify/smt/`), and `ReleaseFast` LLVM IR equivalence & poison/UB checking (`verify/llvm/`).
 - **Four supported surfaces**: Native Zig package (`dep.module("evm")`), C ABI (`libguillotine_ffi` + `sdks/c/include/guillotine.h`), EVMC v12 (`zig build evmc`), and TypeScript SDK (`@tevm/guillotine`, Node.js ≥ 20 Node-API + Bun ≥ 1.1 FFI, `341 / 341` tests).
 - **Three-Tier Adaptive Execution & Deterministic Block-STM**: Tier 0 zero-allocation cold baseline interpreter with backward-jump OSR (`src/frame/baseline_interpreter.zig`), Tier 1 single-pass `preserve_none` fused dispatch (`src/preprocessor/dispatch.zig`), Tier 2 zero-LLVM native AArch64 + x86_64 JIT (`src/jit/`), and opt-in deterministic Block-STM parallel block execution (`src/block/`). See [`docs/performance/THREE-TIER-EXECUTION.md`](docs/performance/THREE-TIER-EXECUTION.md).
@@ -29,23 +29,24 @@ See [evm2 stable and nightly on Linux](https://guillotine.tevm.sh/guides/evm2-st
 
 ### Cross-EVM apples-to-apples suite (`bench/compare/`)
 
-Reproducible, **in-process** comparison (zero CLI startup overhead, 0-tolerance gas + byte-for-byte output differential gate across all 25 workloads and 12 engine configs; 21 fixtures verbatim from `alloy-rs/evm2` + 4 hot loops) on Apple M3 Max (macOS arm64, Zig `0.17.1` `preserve_none` + fusions, Rust `1.100.0`, Apple Clang `17.0.0`, Go `1.26.0`):
+Reproducible, **in-process** comparison (zero CLI startup overhead, 3 interleaved alternating rounds, 0-tolerance gas + byte-for-byte output differential gate across all 25 workloads; `evmone` verified on status + gas; 21 fixtures verbatim from `alloy-rs/evm2` + 4 hot loops) on **Apple M3 Max** (macOS arm64, Zig `0.17.1` `-OReleaseFast`, commit `e2a19f64`):
 
-| Warm Interpreter | Lang | Overall vs `revm` | Overall vs `evm2` | Classic (7) vs `revm` | Mainnet DeFi (9) vs `revm` | `snailtracer` | `burntpix` | `uniswap_v3_pool` | `fibonacci` |
+| Warm Interpreter (Apple M3 Max) | Lang | Overall vs `revm` | Overall vs `evm2` | Classic (7) vs `revm` | Mainnet DeFi (9) vs `revm` | `snailtracer` | `burntpix` | `uniswap_v3_pool` | `fibonacci` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Guillotine** | Zig | **1.78×** | **1.61×** | **2.18×** | **1.92×** | **31.53 ms** | **17.53 ms** | **8.17 µs** | **12.21 µs** |
-| **Guillotine (no fusion)** | Zig | **1.64×** | 1.47× | 1.89× | 1.70× | 35.87 ms | 20.66 ms | 9.54 µs | 15.67 µs |
-| **evm2** | Rust | 1.11× | 1.00× | 1.08× | 1.00× | 64.03 ms | 53.09 ms | 16.67 µs | 51.00 µs |
-| **revm** | Rust | 1.00× | 0.90× | 1.00× | 1.00× | 81.23 ms | 67.21 ms | 19.77 µs | 56.83 µs |
-| **gevm** | Go | 0.98× | 0.88× | 0.94× | 1.02× | 91.31 ms | 76.29 ms | 23.27 µs | 60.17 µs |
-| **evmone (Baseline)** | C++ | 0.77× | 0.69× | 0.95× | 0.45× | 69.98 ms | 63.18 ms | 33.46 µs | 55.46 µs |
-| **ethrex (LEVM)** | Rust | 0.76× | 0.68× | 0.80× | 0.69× | 81.05 ms | 67.62 ms | 21.79 µs | 61.42 µs |
-| **evmone (Advanced)** | C++ | 0.50× | 0.45× | 0.79× | 0.18× | 99.48 ms | 79.04 ms | 92.88 µs | 53.33 µs |
-| **geth** | Go | 0.33× | 0.30× | 0.39× | 0.17× | 137.53 ms | 119.38 ms | 69.58 µs | 86.31 µs |
+| **Guillotine (#1 on 25 / 25)** | Zig | **2.38×** | **2.12×** | **2.63×** | **2.69×** | **27.89 ms** | **17.17 ms** | **7.58 µs** | **11.96 µs** |
+| **evm2** | Rust | 1.12× | 1.00× | 1.09× | 1.01× | 64.69 ms | 53.42 ms | 16.75 µs | 51.00 µs |
+| **revm** | Rust | 1.00× | 0.89× | 1.00× | 1.00× | 82.26 ms | 64.61 ms | 19.46 µs | 57.38 µs |
+| **gevm** | Go | 0.99× | 0.88× | 0.95× | 1.03× | 92.03 ms | 76.79 ms | 22.83 µs | 59.54 µs |
+| **ethrex (LEVM)** | Rust | 0.78× | 0.70× | 0.81× | 0.70× | 80.97 ms | 67.61 ms | 21.71 µs | 58.42 µs |
+| **evmone (Baseline)** | C++ | 0.77× | 0.69× | 0.95× | 0.45× | 70.45 ms | 63.65 ms | 33.42 µs | 55.46 µs |
+| **evmone (Advanced)** | C++ | 0.51× | 0.45× | 0.79× | 0.19× | 100.20 ms | 78.30 ms | 92.29 µs | 53.67 µs |
+| **geth** | Go | 0.33× | 0.30× | 0.39× | 0.17× | 138.57 ms | 120.01 ms | 69.02 µs | 89.42 µs |
 
-**Tier 2 Native JIT (`guillotine-jit`, zero LLVM, 20 / 20 contracts compiled natively):** `uniswap_v3_pool` **`4.29 µs`** (`848 µs` compile vs `evm2-jit` `5.75 µs` / `3.09 s` and `revmc` `5.63 µs` / `1.43 s`), `curve_stableswap` **`23.13 µs`** (`103 µs` compile vs `23.96 µs` / `333 ms`), `burntpix` **`8.39 ms`** (`886 µs` compile vs `revmc` `8.61 ms` / `3.61 s`), `snailtracer` **`20.43 ms`** (`348 µs` compile vs `evm2-jit` `19.94 ms` / `1.81 s` — **5,200× faster compile**).
+- **Cold first-run (`#1` on 25 / 25 workloads on both Apple M3 Max and Linux x86_64):** Apple M3 Max **`2.68×`** geomean vs `revm` / **`2.19×`** vs `evm2` (`seaport` **`1.04 µs`**, `fiat_token` **`875 ns`**, `uniswap_v3_pool` **`13.50 µs`**, `snailtracer` **`28.90 ms`**); Linux x86_64 (`AMD EPYC 7443P`, pinned CPU 28) **`2.50×`** vs `revm` / **`1.68×`** vs `evm2-nightly-tco` (`--cfg tco`) / **`1.96×`** vs `evm2-stable-packed`.
+- **Linux x86_64 warm interpreter (`#1` on 25 / 25 workloads):** **`2.33×`** geomean vs `revm` / **`1.68×`** vs `evm2-nightly-tco` / **`2.02×`** vs `evm2-stable-packed` (`loop_staticcall` **`22.49 µs`** vs `evmone-baseline` `44.66 µs` and `evm2-nightly-tco` `50.71 µs`).
+- **Tier 2 Native JIT on Apple M3 Max (`guillotine-jit`, zero LLVM, `#1` on 25 / 25 vs `evm2-jit` LLVM 23 & `revmc` LLVM 22):** `snailtracer` **`11.54 ms`** (`461 µs` compile vs `revmc` `19.29 ms` / `6.18 s` and `evm2-jit` `20.10 ms` / `1.72 s`), `burntpix` **`6.53 ms`** (`909 µs` compile vs `evm2-jit` `7.57 ms` / `2.11 s`), `uniswap_v3_pool` **`2.25 µs`** (`896 µs` compile vs `revmc` `5.54 µs` / `1.44 s`), `curve_stableswap` **`16.96 µs`** (`108 µs` compile vs `revmc` `23.54 µs` / `337 ms`), `erc20_transfer` **`3.49 ms`** (`101 µs` compile vs `revmc` `3.70 ms` / `263 ms`) — compiling **1,000×–13,000× faster** than LLVM. *(Linux x86_64 JIT competitor binaries require LLVM 22/23 and are not built on the Linux host.)*
 
-Full warm, cold first-run (`0.85×` vs `revm`, `#1` cold on `snailtracer`/`burntpix`/`erc20_transfer`/`hash_10k`/`loop_memory`/`loop_storage`), Tier 2 JIT, and differential audit tables: [bench/compare/RESULTS.md](bench/compare/RESULTS.md) · [bench/compare/report.html](bench/compare/report.html) · [bench/compare/README.md](bench/compare/README.md).
+Full warm, cold, Linux x86_64, Tier 2 JIT, and differential audit tables: [bench/compare/RESULTS.md](bench/compare/RESULTS.md) · [bench/compare/report.html](bench/compare/report.html) · [bench/compare/README.md](bench/compare/README.md).
 
 ### In-repo ReleaseFast runner (`zig build bench`)
 
@@ -65,18 +66,37 @@ Measured with `zig build bench -- --iterations 100 --warmup 10` in `ReleaseFast`
 
 ### 100-Block Mainnet Replay (`26,498,000`–`26,498,099`)
 
-Offline replay of 100 contiguous Ethereum mainnet blocks against cached pre-state (Osaka / BPO2, `29,560` transactions, `2,973,053,521` gas, `23,932` true pre-start accounts, `64,755` storage slots, `5,030` unique contracts, pinned in [`bench/blocks/manifest.json`](bench/blocks/manifest.json)) on Apple M3 Max (`node bench/blocks/run-all.mjs --iterations 5 --warmup 1`), executing EIP-4788/2935/7002/7251 system calls, legacy/2930/1559/4844/7702 transactions, and EIP-4895 withdrawals:
+Offline in-memory EVM execution of 100 contiguous Ethereum mainnet blocks against cached pre-state (Osaka / BPO2, `29,560` transactions, `2,973,053,521` gas, `23,932` true pre-start accounts, `64,755` storage slots, `5,030` unique contracts, pinned in [`bench/blocks/manifest.json`](bench/blocks/manifest.json); no disk I/O or MPT state-root hashing), executing EIP-4788/2935/7002/7251 system calls, legacy/2930/1559/4844/7702 transactions, and EIP-4895 withdrawals across 3 interleaved rounds (commit `e2a19f64`):
+
+#### Apple M3 Max (macOS arm64)
 
 | Engine & Mode | Cold (100 blocks) | Warm median (100 blocks) | Warm ms/block | Throughput | Tx rate | vs `revm` | Receipt parity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Guillotine (1T, #1 single-threaded)** | `1,806.16 ms` | **`1,242.49 ms`** | **`12.42 ms`** | **`2,392.8 MGas/s`** | **`23,791 tx/s`** | **`1.33×`** | `29,560 / 29,560` (`100.00%`) |
-| `evm2` (1T) | `1,330.30 ms` | `1,331.19 ms` | `13.31 ms` | `2,233.4 MGas/s` | `22,206 tx/s` | `1.25×` | `29,560 / 29,560` (`100.00%`) |
-| `revm` (1T) | `1,677.20 ms` | `1,657.64 ms` | `16.58 ms` | `1,793.6 MGas/s` | `17,833 tx/s` | `1.00×` | `29,560 / 29,560` (`100.00%`) |
-| `gevm` (1T) | `1,847.92 ms` | `1,842.00 ms` | `18.42 ms` | `1,614.0 MGas/s` | `16,048 tx/s` | `0.90×` | `29,560 / 29,560` (`100.00%`) |
-| `ethrex` (1T) | `1,993.08 ms` | `1,974.24 ms` | `19.74 ms` | `1,505.9 MGas/s` | `14,973 tx/s` | `0.84×` | `29,560 / 29,560` (`100.00%`) |
-| `geth` (1T) | `2,446.92 ms` | `2,365.67 ms` | `23.66 ms` | `1,256.8 MGas/s` | `12,495 tx/s` | `0.70×` | `29,560 / 29,560` (`100.00%`) |
-| **Guillotine Block-STM (`--threads 4`, opt-in)** | `966.64 ms` | **`728.50 ms`** | **`7.29 ms`** | **`4,081.1 MGas/s`** | **`40,577 tx/s`** | `2.28×` | `29,560 / 29,560` (bit-exact vs 1T) |
-| **Guillotine Block-STM (`--threads 8`, opt-in)** | `931.46 ms` | **`664.82 ms`** | **`6.65 ms`** | **`4,471.9 MGas/s`** | **`44,463 tx/s`** | `2.49×` | `29,560 / 29,560` (bit-exact vs 1T) |
+| **Guillotine (1T, #1 cold & warm)** | **`1,137.68 ms`** | **`1,061.43 ms`** | **`10.61 ms`** | **`2,801.0 MGas/s`** | **`27,849 tx/s`** | **`1.56×`** | `29,560 / 29,560` (`100.00%`) |
+| `evm2` (1T, stable packed) | `1,360.67 ms` | `1,331.29 ms` | `13.31 ms` | `2,233.2 MGas/s` | `22,204 tx/s` | `1.24×` | `29,560 / 29,560` (`100.00%`) |
+| `revm` (1T) | `1,670.62 ms` | `1,652.22 ms` | `16.52 ms` | `1,799.4 MGas/s` | `17,891 tx/s` | `1.00×` | `29,560 / 29,560` (`100.00%`) |
+| `gevm` (1T) | `1,893.02 ms` | `1,859.61 ms` | `18.60 ms` | `1,598.8 MGas/s` | `15,896 tx/s` | `0.89×` | `29,560 / 29,560` (`100.00%`) |
+| `ethrex` (1T) | `2,001.88 ms` | `1,975.16 ms` | `19.75 ms` | `1,505.2 MGas/s` | `14,966 tx/s` | `0.84×` | `29,560 / 29,560` (`100.00%`) |
+| `geth` (1T) | `2,470.34 ms` | `2,389.72 ms` | `23.90 ms` | `1,244.1 MGas/s` | `12,370 tx/s` | `0.69×` | `29,560 / 29,560` (`100.00%`) |
+| **Guillotine (`1T --jit`, opt-in)** | `2,403.39 ms` | **`784.15 ms`** | **`7.84 ms`** | **`3,791.4 MGas/s`** | **`37,697 tx/s`** | `2.11×` | `29,560 / 29,560` (`100.00%`) |
+| **Guillotine Block-STM (`--threads 4`, opt-in)** | `663.82 ms` | **`620.46 ms`** | **`6.20 ms`** | **`4,791.7 MGas/s`** | **`47,642 tx/s`** | `2.66×` | `29,560 / 29,560` (bit-exact vs 1T) |
+| **Guillotine Block-STM (`--threads 8`, opt-in)** | `597.48 ms` | **`557.49 ms`** | **`5.57 ms`** | **`5,332.9 MGas/s`** | **`53,023 tx/s`** | `2.96×` | `29,560 / 29,560` (bit-exact vs 1T) |
+
+#### Linux x86_64 (AMD EPYC 7443P Zen 3, pinned CPU 28, separate `evm2` stable & nightly)
+
+| Engine & Mode | Cold (100 blocks) | Warm median (100 blocks) | Warm ms/block | Throughput | Tx rate | vs `revm` | Receipt parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Guillotine (1T, #1 cold & warm)** | **`1,190.00 ms`** | **`1,107.71 ms`** | **`11.08 ms`** | **`2,684.0 MGas/s`** | **`26,686 tx/s`** | **`1.63×`** | `29,560 / 29,560` (`100.00%`) |
+| `evm2-nightly-tco` (1T, `--cfg tco`) | `1,298.93 ms` | `1,287.52 ms` | `12.88 ms` | `2,309.1 MGas/s` | `22,959 tx/s` | `1.41×` | `29,560 / 29,560` (`100.00%`) |
+| `evm2-nightly-packed` (1T) | `1,392.65 ms` | `1,389.73 ms` | `13.90 ms` | `2,139.3 MGas/s` | `21,270 tx/s` | `1.30×` | `29,560 / 29,560` (`100.00%`) |
+| `evm2-stable-packed` (1T) | `1,406.77 ms` | `1,398.71 ms` | `13.99 ms` | `2,125.6 MGas/s` | `21,134 tx/s` | `1.29×` | `29,560 / 29,560` (`100.00%`) |
+| `revm` (1T) | `1,845.58 ms` | `1,809.51 ms` | `18.10 ms` | `1,643.0 MGas/s` | `16,336 tx/s` | `1.00×` | `29,560 / 29,560` (`100.00%`) |
+| `ethrex` (1T) | `2,055.69 ms` | `1,987.16 ms` | `19.87 ms` | `1,496.1 MGas/s` | `14,876 tx/s` | `0.91×` | `29,560 / 29,560` (`100.00%`) |
+| `gevm` (1T) | `2,140.61 ms` | `2,110.63 ms` | `21.11 ms` | `1,408.6 MGas/s` | `14,005 tx/s` | `0.86×` | `29,560 / 29,560` (`100.00%`) |
+| `geth` (1T) | `2,797.67 ms` | `2,725.39 ms` | `27.25 ms` | `1,090.9 MGas/s` | `10,846 tx/s` | `0.66×` | `29,560 / 29,560` (`100.00%`) |
+| **Guillotine (`1T --jit`, opt-in)** | `3,476.69 ms` | **`1,004.03 ms`** | **`10.04 ms`** | **`2,961.1 MGas/s`** | **`29,441 tx/s`** | `1.80×` | `29,560 / 29,560` (`100.00%`) |
+| **Guillotine Block-STM (`--threads 4`, opt-in)** | `806.98 ms` | **`747.01 ms`** | **`7.47 ms`** | **`3,979.9 MGas/s`** | **`39,571 tx/s`** | `2.42×` | `29,560 / 29,560` (bit-exact vs 1T) |
+| **Guillotine Block-STM (`--threads 8`, opt-in)** | `803.63 ms` | **`707.91 ms`** | **`7.08 ms`** | **`4,199.8 MGas/s`** | **`41,757 tx/s`** | `2.56×` | `29,560 / 29,560` (bit-exact vs 1T) |
 
 Reproduce locally:
 

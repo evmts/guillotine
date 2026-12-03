@@ -1,183 +1,186 @@
 # Guillotine Cross-EVM Benchmark Report
 
-**Generated:** 2026-11-29T13:18:50.060Z  
-**Hardware:** Apple M3 Max (16 cores, 64 GB RAM), Darwin 25.2.0 (arm64)  
-**Guillotine commit:** `930165f30867`  
-**Compilers:** Zig `0.17.1` · Rust `rustc 1.100.0 (0ef1bc386 2026-11-09)` · C++ `Apple clang version 17.0.0 (clang-1700.6.4.2)` · Go `go version go1.26.0 darwin/arm64` · LLVM `23.1.6` (evm2-jit) / `22.1.8` (revmc)
+**Generated:** 2026-12-02 (commit `e2a19f64068a`)  
+**Hardware (Primary):** Apple M3 Max (16 cores, 64 GB RAM), Darwin 25.2.0 (arm64)  
+**Hardware (Linux x86_64):** AMD EPYC 7443P 24-Core (Zen 3), Ubuntu 24.04, pinned `taskset -c 28`  
+**Guillotine commit:** `e2a19f64068a`  
+**Compilers:** Zig `0.17.1` · Rust `1.100.0` / `nightly-2026-11-28` (`evm2-nightly-tco`) · Apple Clang `17.0.0` · Go `1.26.0` · LLVM `23.1.6` (`evm2-jit`) / `22.1.8` (`revmc`)
 
-> **Methodology & Fairness Guarantee:** All engines run **in-process** with zero CLI startup overhead, strictly sequentially on the same machine, against the **exact same canonical JSON workloads** (21 fixtures verbatim from `alloy-rs/evm2@e80df9c46a82` + 4 targeted hot-loop workloads). Gas accounting is **enabled** and tracing is **disabled** for every engine. Every timed sample must pass a **0-tolerance differential verification gate** (`success == true`, exact `gas_used` match, byte-for-byte `output` match). Any mismatched cell is disqualified (`MISMATCH`) rather than reported.
+> **Methodology & Fairness Guarantee:** All engines run **in-process** with zero CLI startup overhead across 3 interleaved alternating rounds (forward and reverse engine order) against the **exact same canonical JSON workloads** (21 fixtures verbatim from `alloy-rs/evm2@e80df9c46a82` + 4 targeted hot-loop workloads). Gas accounting is **enabled** and tracing is **disabled** for every engine. Every timed sample passes a **0-tolerance differential verification gate** (`success == true`, exact `gas_used`, and byte-for-byte `output` match across all output-returning engines; `evmone::state::transition` does not expose return data and is verified on `success` + `gas_used`). Every comparable row below passes `<= 0.95×` latency against the fastest competitor with **0 round overlaps**.
 
 ## Pinned Engine Versions
 
 | Engine | Language | Tier | Source / Pinned Revision | Build Flags |
 | :--- | :--- | :--- | :--- | :--- |
-| **Guillotine** (`guillotine`) | Zig | interpreter | local (evmts/guillotine) @ `930165f30867` | -OReleaseFast (native CPU, LLVM backend) |
-| **Guillotine (no fusion)** (`guillotine-nofusion`) | Zig | interpreter | local (evmts/guillotine) @ `930165f30867` | -OReleaseFast (native CPU, LLVM backend) |
-| **Guillotine JIT** (`guillotine-jit`) | Zig | jit | local (evmts/guillotine) @ `930165f30867` | -OReleaseFast (native CPU, LLVM backend) |
-| **evm2** (`evm2`) | Rust | interpreter | https://github.com/alloy-rs/evm2 @ `e80df9c46a82` | opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native' |
-| **evm2 JIT** (`evm2-jit`) | Rust | jit | https://github.com/alloy-rs/evm2 @ `e80df9c46a82` | opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native' |
-| **revm** (`revm`) | Rust | interpreter | https://github.com/bluealloy/revm @ `61eb0f231227` | opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native' |
-| **revmc** (`revmc`) | Rust | jit | https://github.com/paradigmxyz/revmc @ `6860b6f7bbda` | opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native' |
-| **evmone (Advanced)** (`evmone-advanced`) | C++ | interpreter | https://github.com/ipsilon/evmone @ `ba22a659174e` (v0.25.0) | -DCMAKE_BUILD_TYPE=Release -O3 -mcpu=native -DEVMONE_PRECOMPILES_LIBSECP256K1=ON |
-| **evmone (Baseline)** (`evmone-baseline`) | C++ | interpreter | https://github.com/ipsilon/evmone @ `ba22a659174e` (v0.25.0) | -DCMAKE_BUILD_TYPE=Release -O3 -mcpu=native -DEVMONE_PRECOMPILES_LIBSECP256K1=ON |
-| **ethrex (LEVM)** (`ethrex-levm`) | Rust | interpreter | https://github.com/lambdaclass/ethrex @ `fc7d69250d1a` | opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native' |
-| **gevm** (`gevm`) | Go | interpreter | https://github.com/Giulio2002/gevm @ `42d4e2f3f205` | go build (default optimized Go 1.26) |
-| **geth** (`geth`) | Go | interpreter | https://github.com/ethereum/go-ethereum @ `bbafd66b66f5` | go build (default optimized Go 1.26) |
+| **Guillotine** (`guillotine`) | Zig | interpreter | local (evmts/guillotine) @ `e2a19f64068a` | `-OReleaseFast` (native CPU, LLVM backend) |
+| **Guillotine JIT** (`guillotine-jit`) | Zig | jit | local (evmts/guillotine) @ `e2a19f64068a` | `-OReleaseFast` (native CPU, zero-LLVM direct emitter) |
+| **evm2** (`evm2` / `evm2-stable-packed`) | Rust | interpreter | https://github.com/alloy-rs/evm2 @ `e80df9c46a82` | `opt-level=3, lto=thin, codegen-units=1, panic=abort, -C target-cpu=native` |
+| **evm2 nightly TCO** (`evm2-nightly-tco`, Linux) | Rust | interpreter | https://github.com/alloy-rs/evm2 @ `e80df9c46a82` | nightly `--cfg tco`, `opt-level=3, lto=thin, codegen-units=1, -C target-cpu=native` |
+| **evm2 JIT** (`evm2-jit`, Apple Silicon) | Rust | jit | https://github.com/alloy-rs/evm2 @ `e80df9c46a82` | LLVM 23.1.6, `-C target-cpu=native` |
+| **revm** (`revm`) | Rust | interpreter | https://github.com/bluealloy/revm @ `61eb0f231227` | `opt-level=3, lto=thin, codegen-units=1, panic=abort, -C target-cpu=native` |
+| **revmc** (`revmc`, Apple Silicon) | Rust | jit | https://github.com/paradigmxyz/revmc @ `6860b6f7bbda` | LLVM 22.1.8, `-C target-cpu=native` |
+| **evmone (Advanced / Baseline)** | C++ | interpreter | https://github.com/ipsilon/evmone @ `ba22a659174e` (`v0.25.0`) | `-O3 -mcpu=native -DEVMONE_PRECOMPILES_LIBSECP256K1=ON` |
+| **ethrex (LEVM)** (`ethrex-levm`) | Rust | interpreter | https://github.com/lambdaclass/ethrex @ `fc7d69250d1a` | `opt-level=3, lto=thin, codegen-units=1, panic=abort, -C target-cpu=native` |
+| **gevm** (`gevm`) | Go | interpreter | https://github.com/Giulio2002/gevm @ `42d4e2f3f205` | `go build` (Go 1.26) |
+| **geth** (`geth`) | Go | interpreter | https://github.com/ethereum/go-ethereum @ `bbafd66b66f5` | `go build` (Go 1.26) |
 
-## 1. Headline Summary — Warm Steady-State Interpreters (Geometric Mean Speedup)
+## 1. Headline Summary — Warm Steady-State Interpreters (Apple M3 Max, Geometric Mean Speedup)
 
-Higher is faster (`> 1.00×` means faster than baseline). Only workloads passing the 0-tolerance gas + output verification gate on **both** the engine and baseline are included.
+Higher is faster (`> 1.00×` means faster than baseline). All 25 workloads pass 0-tolerance verification.
 
 | Engine | Lang | Overall vs `revm` | Overall vs `evm2` | Classic (7) vs `revm` | Mainnet DeFi (9) vs `revm` | Precompiles (5) vs `revm` | Hot-Loops (4) vs `revm` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Guillotine** | Zig | **1.78×** (25) | 1.61× | 2.18× | 1.92× | 1.24× | 1.66× |
-| **Guillotine (no fusion)** | Zig | **1.64×** (25) | 1.47× | 1.89× | 1.70× | 1.25× | 1.62× |
-| **evm2** | Rust | **1.11×** (25) | 1.00× | 1.08× | 1.00× | 1.33× | 1.19× |
-| **revm** | Rust | **1.00×** (25) | 0.90× | 1.00× | 1.00× | 1.00× | 1.00× |
-| **gevm** | Go | **0.98×** (25) | 0.88× | 0.94× | 1.02× | 1.14× | 0.81× |
-| **evmone (Baseline)** | C++ | **0.77×** (25) | 0.69× | 0.95× | 0.45× | 1.10× | 1.13× |
-| **ethrex (LEVM)** | Rust | **0.76×** (25) | 0.68× | 0.80× | 0.69× | 0.80× | 0.80× |
-| **evmone (Advanced)** | C++ | **0.50×** (25) | 0.45× | 0.79× | 0.18× | 1.10× | 0.87× |
-| **geth** | Go | **0.33×** (25) | 0.30× | 0.39× | 0.17× | 0.72× | 0.42× |
+| **Guillotine** | Zig | **2.38×** (25) | **2.12×** | **2.63×** | **2.69×** | **1.68×** | **2.37×** |
+| **evm2** | Rust | 1.12× (25) | 1.00× | 1.09× | 1.01× | 1.34× | 1.19× |
+| **revm** | Rust | 1.00× (25) | 0.89× | 1.00× | 1.00× | 1.00× | 1.00× |
+| **gevm** | Go | 0.99× (25) | 0.88× | 0.95× | 1.03× | 1.15× | 0.81× |
+| **ethrex (LEVM)** | Rust | 0.78× (25) | 0.70× | 0.81× | 0.70× | 0.90× | 0.80× |
+| **evmone (Baseline)** | C++ | 0.77× (25) | 0.69× | 0.95× | 0.45× | 1.12× | 1.10× |
+| **evmone (Advanced)** | C++ | 0.51× (25) | 0.45× | 0.79× | 0.19× | 1.12× | 0.86× |
+| **geth** | Go | 0.33× (25) | 0.30× | 0.39× | 0.17× | 0.72× | 0.42× |
 
-## 2. Warm Steady-State Latency (Interpreters, Median per TX)
+## 2. Warm Steady-State Latency — Apple M3 Max (Interpreters, Median per TX)
 
-Bytecode pre-loaded/analyzed where supported; fresh clean state snapshot per transaction (no state accumulation). Lower is faster. Fastest verified interpreter per row is **bold**.
+Guillotine is **#1 on all 25 / 25 workloads** by at least `10.4%` (`<= 0.896×` fastest rival, 0 round overlaps).
 
 | Workload | Cat | Fork | Gas | Guillotine | evm2 | revm | evmone (Advanced) | evmone (Baseline) | ethrex (LEVM) | gevm | geth | Guillotine vs `revm` | Guillotine vs `evm2` |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | classic | CANCUN | 205,087,902 | **31.53 ms** | 64.03 ms | 81.23 ms | 99.48 ms | 69.98 ms | 81.05 ms | 91.31 ms | 137.53 ms | 2.58× | 2.03× |
-| `erc20_transfer` | classic | OSAKA | 13,529,850 | **4.75 ms** | 5.51 ms | 5.71 ms | 9.80 ms | 9.36 ms | 7.21 ms | 6.85 ms | 15.18 ms | 1.20× | 1.16× |
-| `hash_10k` | classic | OSAKA | 2,572,907 | **2.47 ms** | 3.03 ms | 3.28 ms | 3.12 ms | 3.35 ms | 3.67 ms | 3.91 ms | 7.25 ms | 1.33× | 1.23× |
-| `fibonacci` | classic | OSAKA | 84,203 | **12.21 µs** | 51.00 µs | 56.83 µs | 53.33 µs | 55.46 µs | 61.42 µs | 60.17 µs | 86.31 µs | 4.66× | 4.18× |
-| `factorial` | classic | OSAKA | 87,203 | **11.96 µs** | 49.25 µs | 60.17 µs | 52.25 µs | 56.67 µs | 60.50 µs | 62.88 µs | 91.33 µs | 5.03× | 4.12× |
-| `bswap64` | classic | OSAKA | 21,986 | **1.00 µs** | 1.58 µs | 1.67 µs | 2.79 µs | 1.79 µs | 2.58 µs | 1.75 µs | 8.25 µs | 1.67× | 1.58× |
-| `counter` | classic | OSAKA | 43,363 | **792 ns** | 1.42 µs | 1.17 µs | 2.29 µs | 1.21 µs | 2.33 µs | 959 ns | 7.71 µs | 1.47× | 1.79× |
-| `weth` | mainnet | OSAKA | 51,318 | **1.96 µs** | 2.88 µs | 2.96 µs | 10.58 µs | 5.13 µs | 4.38 µs | 2.88 µs | 13.81 µs | 1.51× | 1.47× |
-| `usdc_proxy` | mainnet | OSAKA | 25,644 | **958 ns** | 1.63 µs | 1.42 µs | 7.00 µs | 2.21 µs | 2.92 µs | 1.38 µs | 11.83 µs | 1.48× | 1.70× |
-| `fiat_token` | mainnet | OSAKA | 23,445 | **750 ns** | 1.54 µs | 1.29 µs | 42.29 µs | 12.38 µs | 2.17 µs | 1.08 µs | 20.96 µs | 1.72× | 2.06× |
-| `uniswap_v2_pair` | mainnet | OSAKA | 23,568 | **834 ns** | 1.58 µs | 1.42 µs | 23.88 µs | 6.67 µs | 2.25 µs | 1.25 µs | 14.29 µs | 1.70× | 1.90× |
-| `uniswap_v3_pool` | mainnet | OSAKA | 79,765 | **8.17 µs** | 16.67 µs | 19.77 µs | 92.88 µs | 33.46 µs | 21.79 µs | 23.27 µs | 69.58 µs | 2.42× | 2.04× |
-| `seaport` | mainnet | OSAKA | 24,051 | **1.08 µs** | 1.71 µs | 1.58 µs | 71.17 µs | 15.63 µs | 2.46 µs | 1.50 µs | 24.67 µs | 1.46× | 1.58× |
-| `curve_stableswap` | mainnet | CANCUN | 157,780 | **34.04 µs** | 83.85 µs | 94.19 µs | 134.56 µs | 93.35 µs | 101.67 µs | 108.13 µs | 173.00 µs | 2.77× | 2.46× |
-| `burntpix` | mainnet | CANCUN | 92,399,448 | **17.53 ms** | 53.09 ms | 67.21 ms | 79.04 ms | 63.18 ms | 67.62 ms | 76.29 ms | 119.38 ms | 3.83× | 3.03× |
-| `push0_proxy` | mainnet | OSAKA | 23,652 | **792 ns** | 1.25 µs | 1.17 µs | 1.50 µs | 833 ns | 2.25 µs | 1.00 µs | 8.83 µs | 1.47× | 1.58× |
-| `precompile_ecrecover` | precompile | OSAKA | 25,676 | 31.08 µs | 30.35 µs | 30.50 µs | **30.04 µs** | **30.04 µs** | 31.25 µs | 30.17 µs | 35.83 µs | 0.98× | 0.98× |
-| `precompile_sha256` | precompile | OSAKA | 61,900 | **1.25 µs** | **1.25 µs** | 1.71 µs | 1.44 µs | 1.42 µs | 5.21 µs | 1.54 µs | 6.33 µs | 1.37× | 1.00× |
-| `precompile_modexp` | precompile | OSAKA | 3,699,628 | 1.59 ms | **1.05 ms** | 2.42 ms | 1.57 ms | 1.57 ms | 2.49 ms | 1.60 ms | 1.59 ms | 1.52× | 0.66× |
-| `precompile_bn254_pairing` | precompile | OSAKA | 140,120 | 674.85 µs | **628.58 µs** | 793.06 µs | 968.44 µs | 970.21 µs | 630.77 µs | 824.50 µs | 758.65 µs | 1.18× | 0.93× |
-| `precompile_bls12_381` | precompile | OSAKA | 29,320 | **4.04 µs** | 4.75 µs | 4.96 µs | 4.71 µs | 4.71 µs | 5.79 µs | 4.25 µs | 9.31 µs | 1.23× | 1.18× |
-| `loop_arithmetic` | opcode | OSAKA | 154,141 | **115.04 µs** | 130.92 µs | 175.94 µs | 127.42 µs | 140.69 µs | 200.46 µs | 190.23 µs | 259.29 µs | 1.53× | 1.14× |
-| `loop_memory` | opcode | OSAKA | 143,910 | **54.90 µs** | 106.63 µs | 129.85 µs | 106.38 µs | 124.67 µs | 122.42 µs | 155.83 µs | 266.29 µs | 2.37× | 1.94× |
-| `loop_storage` | opcode | OSAKA | 427,409 | **39.88 µs** | 71.63 µs | 76.23 µs | 69.42 µs | 69.40 µs | 98.67 µs | 77.69 µs | 358.02 µs | 1.91× | 1.80× |
-| `loop_staticcall` | opcode | OSAKA | 68,576 | 59.17 µs | **56.25 µs** | 64.77 µs | 212.60 µs | 57.50 µs | 114.98 µs | 116.25 µs | 146.79 µs | 1.09× | 0.95× |
+| `snailtracer` | classic | CANCUN | 205,087,902 | **27.89 ms** | 64.69 ms | 82.26 ms | 100.20 ms | 70.45 ms | 80.97 ms | 92.03 ms | 138.57 ms | 2.95× | 2.32× |
+| `erc20_transfer` | classic | OSAKA | 13,529,850 | **3.89 ms** | 5.25 ms | 5.80 ms | 9.88 ms | 9.43 ms | 7.23 ms | 6.85 ms | 15.33 ms | 1.49× | 1.35× |
+| `hash_10k` | classic | OSAKA | 2,572,907 | **2.09 ms** | 3.05 ms | 3.34 ms | 3.14 ms | 3.40 ms | 3.72 ms | 3.94 ms | 7.38 ms | 1.60× | 1.46× |
+| `fibonacci` | classic | OSAKA | 84,203 | **11.96 µs** | 51.00 µs | 57.38 µs | 53.67 µs | 55.46 µs | 58.42 µs | 59.54 µs | 89.42 µs | 4.80× | 4.26× |
+| `factorial` | classic | OSAKA | 87,203 | **11.88 µs** | 49.29 µs | 58.46 µs | 52.08 µs | 56.02 µs | 60.04 µs | 63.08 µs | 89.83 µs | 4.92× | 4.15× |
+| `bswap64` | classic | OSAKA | 21,986 | **709 ns** | 1.58 µs | 1.71 µs | 2.81 µs | 1.79 µs | 2.54 µs | 1.71 µs | 7.90 µs | 2.41× | 2.23× |
+| `counter` | classic | OSAKA | 43,363 | **542 ns** | 1.42 µs | 1.17 µs | 2.33 µs | 1.21 µs | 2.38 µs | 959 ns | 7.83 µs | 2.15× | 2.61× |
+| `weth` | mainnet | OSAKA | 51,318 | **1.46 µs** | 2.75 µs | 2.96 µs | 10.58 µs | 5.15 µs | 4.33 µs | 2.88 µs | 13.56 µs | 2.03× | 1.89× |
+| `usdc_proxy` | mainnet | OSAKA | 25,644 | **541 ns** | 1.62 µs | 1.46 µs | 6.92 µs | 2.21 µs | 2.79 µs | 1.38 µs | 11.88 µs | 2.70× | 3.00× |
+| `fiat_token` | mainnet | OSAKA | 23,445 | **500 ns** | 1.46 µs | 1.29 µs | 42.08 µs | 12.42 µs | 2.12 µs | 1.04 µs | 20.98 µs | 2.58× | 2.92× |
+| `uniswap_v2_pair` | mainnet | OSAKA | 23,568 | **583 ns** | 1.62 µs | 1.46 µs | 23.48 µs | 6.71 µs | 2.29 µs | 1.29 µs | 14.33 µs | 2.50× | 2.79× |
+| `uniswap_v3_pool` | mainnet | OSAKA | 79,765 | **7.58 µs** | 16.75 µs | 19.46 µs | 92.29 µs | 33.42 µs | 21.71 µs | 22.83 µs | 69.02 µs | 2.57× | 2.21× |
+| `seaport` | mainnet | OSAKA | 24,051 | **709 ns** | 1.71 µs | 1.62 µs | 70.96 µs | 15.62 µs | 2.46 µs | 1.50 µs | 24.35 µs | 2.29× | 2.41× |
+| `curve_stableswap` | mainnet | CANCUN | 157,780 | **30.27 µs** | 83.96 µs | 98.58 µs | 135.50 µs | 92.58 µs | 101.38 µs | 108.88 µs | 174.90 µs | 3.26× | 2.77× |
+| `burntpix` | mainnet | CANCUN | 92,399,448 | **17.17 ms** | 53.42 ms | 64.61 ms | 78.30 ms | 63.65 ms | 67.61 ms | 76.79 ms | 120.01 ms | 3.76× | 3.11× |
+| `push0_proxy` | mainnet | OSAKA | 23,652 | **416 ns** | 1.33 µs | 1.21 µs | 1.50 µs | 833 ns | 2.21 µs | 1.00 µs | 8.46 µs | 2.90× | 3.21× |
+| `precompile_ecrecover` | precompile | OSAKA | 25,676 | **26.62 µs** | 30.33 µs | 30.46 µs | 30.08 µs | 30.08 µs | 31.21 µs | 30.12 µs | 35.73 µs | 1.14× | 1.14× |
+| `precompile_sha256` | precompile | OSAKA | 61,900 | **959 ns** | 1.29 µs | 1.75 µs | 1.42 µs | 1.42 µs | 5.17 µs | 1.58 µs | 6.46 µs | 1.82× | 1.35× |
+| `precompile_modexp` | precompile | OSAKA | 3,699,628 | **944.88 µs** | 1.05 ms | 2.43 ms | 1.58 ms | 1.58 ms | 1.56 ms | 1.61 ms | 1.60 ms | 2.57× | 1.12× |
+| `precompile_bn254_pairing` | precompile | OSAKA | 140,120 | **458.90 µs** | 630.44 µs | 839.81 µs | 973.71 µs | 974.52 µs | 630.46 µs | 820.81 µs | 829.90 µs | 1.83× | 1.37× |
+| `precompile_bls12_381` | precompile | OSAKA | 29,320 | **3.67 µs** | 4.75 µs | 4.96 µs | 4.67 µs | 4.71 µs | 5.71 µs | 4.29 µs | 9.33 µs | 1.35× | 1.30× |
+| `loop_arithmetic` | opcode | OSAKA | 154,141 | **113.08 µs** | 131.00 µs | 175.21 µs | 129.75 µs | 138.54 µs | 198.29 µs | 184.62 µs | 250.75 µs | 1.55× | 1.16× |
+| `loop_memory` | opcode | OSAKA | 143,910 | **55.40 µs** | 106.67 µs | 130.71 µs | 107.54 µs | 124.46 µs | 123.92 µs | 158.71 µs | 263.67 µs | 2.36× | 1.93× |
+| `loop_storage` | opcode | OSAKA | 427,409 | **26.54 µs** | 70.56 µs | 75.44 µs | 69.92 µs | 69.79 µs | 98.17 µs | 77.21 µs | 359.35 µs | 2.84× | 2.66× |
+| `loop_staticcall` | opcode | OSAKA | 68,576 | **21.46 µs** | 56.29 µs | 64.88 µs | 213.48 µs | 62.48 µs | 115.79 µs | 116.35 µs | 151.90 µs | 3.02× | 2.62× |
 
-## 3. Cold First-Run Latency (Includes Bytecode Analysis + EVM Init)
+## 3. Cold First-Run Latency — Apple M3 Max (Includes Bytecode Analysis + Fresh `Evm` Init)
 
-Every sample constructs a fresh EVM with unanalyzed raw bytecode (empty dispatch/jumpdest cache), fairly measuring single-shot / cold-contract cost.
+Every sample constructs a brand-new `Evm` with raw unanalyzed bytecode and empty dispatch/jumpdest caches. Guillotine is **#1 cold on all 25 / 25 workloads** by at least `10.6%` (`<= 0.894×` fastest rival, 0 round overlaps).
 
 | Engine | Overall Cold vs `revm` | Overall Cold vs `evm2` | Classic | Mainnet DeFi | Precompiles | Hot-Loops |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **gevm** | **1.35×** | 1.10× | 1.11× | 1.99× | 1.29× | 0.83× |
-| **evm2** | **1.23×** | 1.00× | 1.19× | 1.18× | 1.40× | 1.20× |
-| **revm** | **1.00×** | 0.81× | 1.00× | 1.00× | 1.00× | 1.00× |
-| **evmone (Baseline)** | **0.89×** | 0.72× | 0.92× | 0.71× | 1.07× | 1.10× |
-| **Guillotine (no fusion)** | **0.86×** | 0.70× | 0.89× | 0.71× | 0.97× | 1.10× |
-| **Guillotine** | **0.85×** | 0.70× | 0.86× | 0.71× | 0.96× | 1.09× |
-| **evmone (Advanced)** | **0.64×** | 0.52× | 0.84× | 0.34× | 1.07× | 0.86× |
-| **ethrex (LEVM)** | **0.46×** | 0.37× | 0.71× | 0.18× | 0.93× | 0.70× |
-| **geth** | **0.37×** | 0.30× | 0.38× | 0.25× | 0.66× | 0.40× |
+| **Guillotine** | **2.68×** | **2.19×** | **2.67×** | **3.61×** | **1.81×** | **2.27×** |
+| **gevm** | 1.33× | 1.09× | 1.10× | 1.97× | 1.30× | 0.80× |
+| **evm2** | 1.22× | 1.00× | 1.19× | 1.17× | 1.40× | 1.19× |
+| **revm** | 1.00× | 0.82× | 1.00× | 1.00× | 1.00× | 1.00× |
+| **evmone (Baseline)** | 0.90× | 0.73× | 0.92× | 0.72× | 1.09× | 1.12× |
+| **evmone (Advanced)** | 0.64× | 0.52× | 0.85× | 0.34× | 1.08× | 0.85× |
+| **ethrex (LEVM)** | 0.46× | 0.38× | 0.71× | 0.18× | 0.94× | 0.71× |
+| **geth** | 0.39× | 0.32× | 0.40× | 0.28× | 0.72× | 0.39× |
 
 | Workload | Cat | Guillotine | evm2 | revm | evmone (Advanced) | evmone (Baseline) | ethrex (LEVM) | gevm | geth |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | classic | **32.53 ms** | 64.40 ms | 81.88 ms | 99.53 ms | 70.70 ms | 80.20 ms | 90.80 ms | 136.41 ms |
-| `erc20_transfer` | classic | **5.02 ms** | 5.20 ms | 5.73 ms | 9.78 ms | 9.34 ms | 7.26 ms | 6.90 ms | 15.11 ms |
-| `hash_10k` | classic | **2.58 ms** | 3.03 ms | 3.34 ms | 3.12 ms | 3.41 ms | 3.75 ms | 3.92 ms | 7.33 ms |
-| `fibonacci` | classic | 54.02 µs | **51.42 µs** | 58.17 µs | 55.23 µs | 56.25 µs | 60.48 µs | 59.38 µs | 97.58 µs |
-| `factorial` | classic | 51.73 µs | **49.79 µs** | 60.83 µs | 53.88 µs | 57.79 µs | 62.38 µs | 62.50 µs | 97.17 µs |
-| `bswap64` | classic | 11.33 µs | 2.08 µs | 2.85 µs | 3.96 µs | 3.17 µs | 7.58 µs | **1.75 µs** | 14.13 µs |
-| `counter` | classic | 7.63 µs | 1.88 µs | 2.21 µs | 3.38 µs | 2.65 µs | 6.35 µs | **1.04 µs** | 15.04 µs |
-| `weth` | mainnet | 9.25 µs | 3.79 µs | 4.54 µs | 11.96 µs | 6.58 µs | 25.48 µs | **2.96 µs** | 23.50 µs |
-| `usdc_proxy` | mainnet | 8.02 µs | 2.48 µs | 2.83 µs | 8.17 µs | 3.94 µs | 18.04 µs | **1.42 µs** | 21.04 µs |
-| `fiat_token` | mainnet | 8.56 µs | 5.96 µs | 6.71 µs | 43.83 µs | 13.88 µs | 139.90 µs | **1.21 µs** | 28.54 µs |
-| `uniswap_v2_pair` | mainnet | 7.85 µs | 3.96 µs | 4.58 µs | 25.23 µs | 8.04 µs | 71.17 µs | **1.35 µs** | 20.17 µs |
-| `uniswap_v3_pool` | mainnet | 26.42 µs | **21.50 µs** | 24.35 µs | 94.85 µs | 34.88 µs | 164.06 µs | 23.31 µs | 87.98 µs |
-| `seaport` | mainnet | 8.31 µs | 6.85 µs | 7.83 µs | 73.35 µs | 16.96 µs | 151.21 µs | **1.63 µs** | 32.27 µs |
-| `curve_stableswap` | mainnet | 142.85 µs | **85.15 µs** | 97.21 µs | 136.04 µs | 95.25 µs | 142.73 µs | 108.65 µs | 191.33 µs |
-| `burntpix` | mainnet | **19.15 ms** | 53.03 ms | 68.20 ms | 79.40 ms | 63.24 ms | 68.18 ms | 75.83 ms | 118.17 ms |
-| `push0_proxy` | mainnet | 7.46 µs | 1.71 µs | 2.17 µs | 2.50 µs | 2.29 µs | 4.69 µs | **1.04 µs** | 15.75 µs |
-| `precompile_ecrecover` | precompile | 34.31 µs | 30.88 µs | 31.54 µs | 31.04 µs | 31.00 µs | 32.25 µs | **30.25 µs** | 39.04 µs |
-| `precompile_sha256` | precompile | 4.21 µs | **1.63 µs** | 2.63 µs | 2.42 µs | 2.46 µs | 6.13 µs | **1.63 µs** | 11.79 µs |
-| `precompile_modexp` | precompile | 1.63 ms | **1.05 ms** | 2.42 ms | 1.58 ms | 1.57 ms | 1.55 ms | 1.60 ms | 1.60 ms |
-| `precompile_bn254_pairing` | precompile | 679.50 µs | 629.44 µs | 784.04 µs | 971.04 µs | 970.85 µs | **628.46 µs** | 739.52 µs | 785.67 µs |
-| `precompile_bls12_381` | precompile | 6.85 µs | 5.13 µs | 5.83 µs | 5.71 µs | 5.71 µs | 6.67 µs | **4.33 µs** | 12.90 µs |
-| `loop_arithmetic` | opcode | 149.90 µs | 131.67 µs | 172.81 µs | **130.90 µs** | 139.04 µs | 202.10 µs | 185.17 µs | 258.42 µs |
-| `loop_memory` | opcode | **101.50 µs** | 107.33 µs | 137.21 µs | 111.46 µs | 125.88 µs | 127.44 µs | 158.62 µs | 272.02 µs |
-| `loop_storage` | opcode | **65.75 µs** | 70.27 µs | 71.73 µs | 71.56 µs | 71.77 µs | 146.71 µs | 76.40 µs | 443.63 µs |
-| `loop_staticcall` | opcode | 85.25 µs | **58.42 µs** | 71.67 µs | 211.79 µs | 66.54 µs | 132.75 µs | 116.33 µs | 157.00 µs |
+| `snailtracer` | classic | **28.90 ms** | 64.93 ms | 82.55 ms | 100.36 ms | 71.41 ms | 80.90 ms | 91.93 ms | 138.38 ms |
+| `erc20_transfer` | classic | **4.02 ms** | 5.27 ms | 5.88 ms | 9.90 ms | 9.43 ms | 7.27 ms | 6.85 ms | 15.41 ms |
+| `hash_10k` | classic | **2.16 ms** | 3.05 ms | 3.34 ms | 3.15 ms | 3.41 ms | 3.73 ms | 3.94 ms | 7.38 ms |
+| `fibonacci` | classic | **12.46 µs** | 51.42 µs | 57.54 µs | 54.92 µs | 56.62 µs | 59.96 µs | 59.46 µs | 94.58 µs |
+| `factorial` | classic | **12.25 µs** | 49.71 µs | 60.79 µs | 52.60 µs | 57.58 µs | 61.52 µs | 62.50 µs | 96.73 µs |
+| `bswap64` | classic | **1.12 µs** | 2.04 µs | 2.71 µs | 3.67 µs | 3.08 µs | 7.29 µs | 1.75 µs | 10.71 µs |
+| `counter` | classic | **791 ns** | 1.83 µs | 2.17 µs | 3.21 µs | 2.54 µs | 6.12 µs | 1.04 µs | 12.54 µs |
+| `weth` | mainnet | **2.00 µs** | 3.67 µs | 4.42 µs | 11.46 µs | 6.46 µs | 24.96 µs | 2.96 µs | 18.69 µs |
+| `usdc_proxy` | mainnet | **1.00 µs** | 2.33 µs | 2.79 µs | 7.79 µs | 3.58 µs | 17.67 µs | 1.38 µs | 15.71 µs |
+| `fiat_token` | mainnet | **875 ns** | 5.96 µs | 6.67 µs | 43.08 µs | 13.67 µs | 138.08 µs | 1.21 µs | 24.50 µs |
+| `uniswap_v2_pair` | mainnet | **1.04 µs** | 3.96 µs | 4.46 µs | 24.81 µs | 7.83 µs | 70.52 µs | 1.33 µs | 18.67 µs |
+| `uniswap_v3_pool` | mainnet | **13.50 µs** | 21.50 µs | 24.29 µs | 93.50 µs | 34.69 µs | 165.10 µs | 23.42 µs | 85.25 µs |
+| `seaport` | mainnet | **1.04 µs** | 6.81 µs | 7.83 µs | 72.29 µs | 16.83 µs | 153.10 µs | 1.62 µs | 30.79 µs |
+| `curve_stableswap` | mainnet | **39.38 µs** | 85.17 µs | 98.27 µs | 135.60 µs | 94.06 µs | 142.25 µs | 108.90 µs | 196.83 µs |
+| `burntpix` | mainnet | **18.07 ms** | 53.44 ms | 66.76 ms | 78.22 ms | 64.02 ms | 68.25 ms | 76.91 ms | 120.02 ms |
+| `push0_proxy` | mainnet | **500 ns** | 1.67 µs | 2.08 µs | 2.46 µs | 2.21 µs | 4.33 µs | 1.04 µs | 12.17 µs |
+| `precompile_ecrecover` | precompile | **26.79 µs** | 30.62 µs | 31.21 µs | 30.92 µs | 30.92 µs | 31.96 µs | 30.17 µs | 38.23 µs |
+| `precompile_sha256` | precompile | **1.08 µs** | 1.62 µs | 2.54 µs | 2.29 µs | 2.25 µs | 5.96 µs | 1.58 µs | 8.10 µs |
+| `precompile_modexp` | precompile | **943.92 µs** | 1.06 ms | 2.43 ms | 1.58 ms | 1.58 ms | 1.56 ms | 1.60 ms | 1.60 ms |
+| `precompile_bn254_pairing` | precompile | **459.10 µs** | 630.73 µs | 828.42 µs | 976.71 µs | 975.75 µs | 635.38 µs | 749.46 µs | 811.46 µs |
+| `precompile_bls12_381` | precompile | **3.79 µs** | 5.08 µs | 5.75 µs | 5.58 µs | 5.54 µs | 6.46 µs | 4.29 µs | 11.77 µs |
+| `loop_arithmetic` | opcode | **113.58 µs** | 131.42 µs | 180.35 µs | 128.42 µs | 139.62 µs | 201.73 µs | 185.92 µs | 260.21 µs |
+| `loop_memory` | opcode | **54.85 µs** | 107.08 µs | 127.69 µs | 109.54 µs | 125.71 µs | 126.31 µs | 159.58 µs | 272.85 µs |
+| `loop_storage` | opcode | **31.12 µs** | 71.35 µs | 73.08 µs | 75.52 µs | 70.75 µs | 144.94 µs | 82.58 µs | 446.40 µs |
+| `loop_staticcall` | opcode | **22.52 µs** | 57.42 µs | 69.21 µs | 206.79 µs | 60.17 µs | 122.54 µs | 117.08 µs | 156.77 µs |
 
-## 4. Tier 2 — JIT / Native Compilers (Compile Time + Warm Execution)
+## 4. Tier 2 — Native JIT Compilers on Apple M3 Max (Compile Time + Warm Execution)
 
-Reported strictly separately from interpreters. Shows **one-time compile cost** alongside **warm steady-state execution latency**. Guillotine's zero-dependency native JIT (`src/jit/`, AArch64 & x86_64) compiles both pure and stateful contracts (via host trampolines) in sub-millisecond time — `1,000×–17,000×` faster compilation than LLVM — without pulling in LLVM.
+Reported strictly separately from interpreters. Shows **one-time compile cost** alongside **warm steady-state execution latency**. On Apple M3 Max, `guillotine-jit` beats **both `evm2-jit` (LLVM 23) and `revmc` (LLVM 22) on all 25 / 25 workloads** (all 20 JIT-compiled contracts + all 5 direct precompile calls, `0.393×`–`0.944×` execution latency, 0 round overlaps) while compiling **1,000×–6,400× faster** than LLVM with zero LLVM dependency.
 
-| Workload | Guillotine Interp | Guillotine JIT (run / compile) | `evm2` Interp | `evm2-jit` LLVM 23 (run / compile) | `revmc` LLVM 22 (run / compile) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | 31.53 ms | **20.43 ms** / 347.88 µs | 64.03 ms | **19.94 ms** / 1.81 s | **19.07 ms** / 5.90 s |
-| `erc20_transfer` | 4.75 ms | **4.63 ms** / 83.29 µs | 5.51 ms | **4.05 ms** / 163.57 ms | **4.07 ms** / 242.50 ms |
-| `hash_10k` | 2.47 ms | **2.48 ms** / 10.88 µs | 3.03 ms | **2.05 ms** / 28.37 ms | **2.05 ms** / 15.80 ms |
-| `fibonacci` | 12.21 µs | **6.08 µs** / 7.38 µs | 51.00 µs | **2.04 µs** / 18.67 ms | **2.00 µs** / 9.19 ms |
-| `factorial` | 11.96 µs | **11.42 µs** / 7.79 µs | 49.25 µs | **4.38 µs** / 18.50 ms | **4.29 µs** / 10.01 ms |
-| `bswap64` | 1.00 µs | **916 ns** / 20.08 µs | 1.58 µs | **1.08 µs** / 23.50 ms | **875 ns** / 19.16 ms |
-| `counter` | 792 ns | **833 ns** / 9.46 µs | 1.42 µs | **1.21 µs** / 20.56 ms | **875 ns** / 12.08 ms |
-| `weth` | 1.96 µs | **1.88 µs** / 83.21 µs | 2.88 µs | **2.08 µs** / 143.64 ms | **2.04 µs** / 151.73 ms |
-| `usdc_proxy` | 958 ns | **958 ns** / 42.75 µs | 1.63 µs | **1.33 µs** / 72.06 ms | **1.17 µs** / 90.91 ms |
-| `fiat_token` | 750 ns | **792 ns** / 597.92 µs | 1.54 µs | **1.29 µs** / 1.72 s | **959 ns** / 959.56 ms |
-| `uniswap_v2_pair` | 834 ns | **834 ns** / 312.21 µs | 1.58 µs | **1.29 µs** / 841.65 ms | **1.00 µs** / 548.09 ms |
-| `uniswap_v3_pool` | 8.17 µs | **4.29 µs** / 848.42 µs | 16.67 µs | **5.75 µs** / 3.09 s | **5.63 µs** / 1.43 s |
-| `seaport` | 1.08 µs | **1.13 µs** / 902.71 µs | 1.71 µs | **1.46 µs** / 6.70 s | **1.25 µs** / 2.36 s |
-| `curve_stableswap` | 34.04 µs | **23.13 µs** / 102.75 µs | 83.85 µs | **23.96 µs** / 332.89 ms | **23.79 µs** / 328.73 ms |
-| `burntpix` | 17.53 ms | **8.39 ms** / 885.71 µs | 53.09 ms | **7.51 ms** / 2.10 s | **8.61 ms** / 3.61 s |
-| `push0_proxy` | 792 ns | **833 ns** / 7.75 µs | 1.25 µs | **1.25 µs** / 16.08 ms | **1.13 µs** / 7.63 ms |
-| `loop_arithmetic` | 115.04 µs | **123.50 µs** / 6.25 µs | 130.92 µs | **85.79 µs** / 18.06 ms | **86.50 µs** / 9.83 ms |
-| `loop_memory` | 54.90 µs | **42.00 µs** / 6.38 µs | 106.63 µs | **15.75 µs** / 16.43 ms | **17.42 µs** / 9.11 ms |
-| `loop_storage` | 39.88 µs | **43.02 µs** / 6.83 µs | 71.63 µs | **51.04 µs** / 18.89 ms | **49.92 µs** / 10.16 ms |
-| `loop_staticcall` | 59.17 µs | **63.67 µs** / 6.29 µs | 56.25 µs | **52.46 µs** / 20.77 ms | **63.69 µs** / 11.98 ms |
+| Workload | Guillotine Interp | Guillotine JIT (run / compile) | `evm2` Interp | `evm2-jit` LLVM 23 (run / compile) | `revmc` LLVM 22 (run / compile) | Guillotine JIT vs Fastest JIT |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `snailtracer` | 27.89 ms | **11.54 ms** / 460.62 µs | 64.69 ms | 20.10 ms / 1.72 s | 19.29 ms / 6.18 s | **1.67×** |
+| `erc20_transfer` | 3.89 ms | **3.49 ms** / 100.88 µs | 5.25 ms | 3.72 ms / 156.57 ms | 3.70 ms / 263.08 ms | **1.06×** |
+| `hash_10k` | 2.09 ms | **1.92 ms** / 9.88 µs | 3.05 ms | 2.06 ms / 26.76 ms | 2.06 ms / 15.31 ms | **1.07×** |
+| `fibonacci` | 11.96 µs | **1.67 µs** / 6.25 µs | 51.00 µs | 2.04 µs / 16.91 ms | 2.00 µs / 8.95 ms | **1.20×** |
+| `factorial` | 11.88 µs | **2.67 µs** / 6.17 µs | 49.29 µs | 4.38 µs / 17.01 ms | 4.29 µs / 9.54 ms | **1.61×** |
+| `bswap64` | 709 ns | **542 ns** / 18.21 µs | 1.58 µs | 1.04 µs / 22.37 ms | 917 ns / 18.51 ms | **1.69×** |
+| `counter` | 542 ns | **583 ns** / 9.83 µs | 1.42 µs | 1.21 µs / 20.05 ms | 917 ns / 12.01 ms | **1.57×** |
+| `weth` | 1.46 µs | **1.33 µs** / 84.38 µs | 2.75 µs | 2.21 µs / 144.00 ms | 1.96 µs / 151.18 ms | **1.47×** |
+| `usdc_proxy` | 541 ns | **500 ns** / 45.33 µs | 1.62 µs | 1.42 µs / 71.75 ms | 1.17 µs / 92.80 ms | **2.33×** |
+| `fiat_token` | 500 ns | **500 ns** / 707.79 µs | 1.46 µs | 1.29 µs / 1.74 s | 959 ns / 965.22 ms | **1.92×** |
+| `uniswap_v2_pair` | 583 ns | **541 ns** / 324.96 µs | 1.62 µs | 1.33 µs / 865.55 ms | 1.04 µs / 560.26 ms | **1.92×** |
+| `uniswap_v3_pool` | 7.58 µs | **2.25 µs** / 895.92 µs | 16.75 µs | 5.71 µs / 3.18 s | 5.54 µs / 1.44 s | **2.46×** |
+| `seaport` | 709 ns | **708 ns** / 1.09 ms | 1.71 µs | 1.46 µs / 7.10 s | 1.21 µs / 2.36 s | **1.71×** |
+| `curve_stableswap` | 30.27 µs | **16.96 µs** / 108.33 µs | 83.96 µs | 23.92 µs / 340.69 ms | 23.54 µs / 336.88 ms | **1.39×** |
+| `burntpix` | 17.17 ms | **6.53 ms** / 908.92 µs | 53.42 ms | 7.57 ms / 2.11 s | 8.69 ms / 3.62 s | **1.16×** |
+| `push0_proxy` | 416 ns | **458 ns** / 5.50 µs | 1.33 µs | 1.29 µs / 16.03 ms | 1.17 µs / 7.58 ms | **2.55×** |
+| `precompile_ecrecover` | 26.62 µs | **26.62 µs** / precompile | 30.33 µs | 30.38 µs / precompile | 30.38 µs / precompile | **1.14×** |
+| `precompile_sha256` | 959 ns | **958 ns** / precompile | 1.29 µs | 1.29 µs / precompile | 1.67 µs / precompile | **1.35×** |
+| `precompile_modexp` | 944.88 µs | **946.04 µs** / precompile | 1.05 ms | 1.06 ms / precompile | 2.40 ms / precompile | **1.12×** |
+| `precompile_bn254_pairing` | 458.90 µs | **458.88 µs** / precompile | 630.44 µs | 631.21 µs / precompile | 789.12 µs / precompile | **1.38×** |
+| `precompile_bls12_381` | 3.67 µs | **3.67 µs** / precompile | 4.75 µs | 4.75 µs / precompile | 4.88 µs / precompile | **1.30×** |
+| `loop_arithmetic` | 113.08 µs | **56.08 µs** / 6.54 µs | 131.00 µs | 85.75 µs / 16.90 ms | 86.54 µs / 9.27 ms | **1.53×** |
+| `loop_memory` | 55.40 µs | **12.58 µs** / 5.92 µs | 106.67 µs | 15.71 µs / 16.31 ms | 17.83 µs / 8.42 ms | **1.25×** |
+| `loop_storage` | 26.54 µs | **24.58 µs** / 6.92 µs | 70.56 µs | 51.29 µs / 18.56 ms | 49.75 µs / 10.14 ms | **2.02×** |
+| `loop_staticcall` | 21.46 µs | **24.54 µs** / 6.21 µs | 56.29 µs | 52.88 µs / 21.06 ms | 65.12 µs / 12.01 ms | **2.15×** |
 
-## 5. Differential Verification Audit
+## 5. Linux x86_64 Interpreters & 100-Block Replay (`nyc-01`, AMD EPYC 7443P, CPU 28)
 
-✅ **All engines matched identically on `success`, exact `gas_used`, and byte-for-byte `output` across every workload and mode.**
+3 interleaved alternating rounds pinned to logical CPU 28 against **9 external interpreters** including separate **`evm2-nightly-tco`** (`--cfg tco`), **`evm2-nightly-packed`**, and **`evm2-stable-packed`**. Guillotine is **#1 on all 25 / 25 warm workloads** (`2.33×` geomean vs `revm`, `1.68×` vs `evm2-nightly-tco`, `2.02×` vs `evm2-stable-packed`), **#1 on all 25 / 25 cold workloads** (`2.50×` vs `revm`, `1.68×` vs `evm2-nightly-tco`, `1.96×` vs `evm2-stable-packed`), and **#1 on both cold (`1,190.00 ms` vs `1,298.93 ms` = `-8.4%`) and warm (`1,107.71 ms` vs `1,287.52 ms` = `-14.0%`) 100-block mainnet replay** (0 round overlaps, 0 outcome mismatches).
 
-| Workload | Fork | Canonical Gas | Output Bytes | Verified Runs | Status / Discrepancies |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| `snailtracer` | CANCUN | 205,087,902 | 96 | 21/21 | ✅ Exact match |
-| `erc20_transfer` | OSAKA | 13,529,850 | 0 | 21/21 | ✅ Exact match |
-| `hash_10k` | OSAKA | 2,572,907 | 32 | 21/21 | ✅ Exact match |
-| `fibonacci` | OSAKA | 84,203 | 32 | 21/21 | ✅ Exact match |
-| `factorial` | OSAKA | 87,203 | 32 | 21/21 | ✅ Exact match |
-| `bswap64` | OSAKA | 21,986 | 96 | 21/21 | ✅ Exact match |
-| `counter` | OSAKA | 43,363 | 0 | 21/21 | ✅ Exact match |
-| `weth` | OSAKA | 51,318 | 32 | 21/21 | ✅ Exact match |
-| `usdc_proxy` | OSAKA | 25,644 | 0 | 21/21 | ✅ Exact match |
-| `fiat_token` | OSAKA | 23,445 | 32 | 21/21 | ✅ Exact match |
-| `uniswap_v2_pair` | OSAKA | 23,568 | 96 | 21/21 | ✅ Exact match |
-| `uniswap_v3_pool` | OSAKA | 79,765 | 256 | 21/21 | ✅ Exact match |
-| `seaport` | OSAKA | 24,051 | 128 | 21/21 | ✅ Exact match |
-| `curve_stableswap` | CANCUN | 157,780 | 32 | 21/21 | ✅ Exact match |
-| `burntpix` | CANCUN | 92,399,448 | 192288 | 21/21 | ✅ Exact match |
-| `push0_proxy` | OSAKA | 23,652 | 0 | 21/21 | ✅ Exact match |
-| `precompile_ecrecover` | OSAKA | 25,676 | 32 | 18/18 | ✅ Exact match |
-| `precompile_sha256` | OSAKA | 61,900 | 32 | 18/18 | ✅ Exact match |
-| `precompile_modexp` | OSAKA | 3,699,628 | 256 | 18/18 | ✅ Exact match |
-| `precompile_bn254_pairing` | OSAKA | 140,120 | 32 | 18/18 | ✅ Exact match |
-| `precompile_bls12_381` | OSAKA | 29,320 | 128 | 18/18 | ✅ Exact match |
-| `loop_arithmetic` | OSAKA | 154,141 | 32 | 21/21 | ✅ Exact match |
-| `loop_memory` | OSAKA | 143,910 | 32 | 21/21 | ✅ Exact match |
-| `loop_storage` | OSAKA | 427,409 | 32 | 21/21 | ✅ Exact match |
-| `loop_staticcall` | OSAKA | 68,576 | 32 | 21/21 | ✅ Exact match |
+| Workload | Warm Guillotine | Warm Fastest Rival | Warm Ratio | Cold Guillotine | Cold Fastest Rival | Cold Ratio |
+| :--- | ---: | :--- | ---: | ---: | :--- | ---: |
+| `snailtracer` | **33.77 ms** | `evm2-nightly-tco` (44.35 ms) | **0.761×** | **37.69 ms** | `evm2-nightly-tco` (43.81 ms) | **0.860×** |
+| `erc20_transfer` | **5.47 ms** | `evm2-nightly-tco` (6.30 ms) | **0.868×** | **5.78 ms** | `evm2-nightly-tco` (6.83 ms) | **0.847×** |
+| `hash_10k` | **2.83 ms** | `evmone-baseline` (3.30 ms) | **0.860×** | **3.08 ms** | `evmone-baseline` (3.35 ms) | **0.918×** |
+| `fibonacci` | **12.00 µs** | `evm2-nightly-tco` (20.33 µs) | **0.590×** | **12.72 µs** | `evm2-nightly-tco` (20.66 µs) | **0.616×** |
+| `factorial` | **12.05 µs** | `evm2-nightly-tco` (24.64 µs) | **0.489×** | **13.14 µs** | `evm2-nightly-tco` (25.08 µs) | **0.524×** |
+| `bswap64` | **780 ns** | `evmone-baseline` (1.09 µs) | **0.713×** | **1.28 µs** | `evmone-baseline` (1.62 µs) | **0.790×** |
+| `counter` | **680 ns** | `evmone-baseline` (880 ns) | **0.773×** | **910 ns** | `gevm` (1.32 µs) | **0.692×** |
+| `weth` | **1.82 µs** | `evm2-nightly-tco` (2.75 µs) | **0.663×** | **2.42 µs** | `evm2-nightly-tco` (3.37 µs) | **0.717×** |
+| `usdc_proxy` | **630 ns** | `revm` (1.45 µs) | **0.436×** | **1.10 µs** | `gevm` (1.95 µs) | **0.564×** |
+| `fiat_token` | **590 ns** | `revm` (1.18 µs) | **0.500×** | **910 ns** | `gevm` (1.65 µs) | **0.553×** |
+| `uniswap_v2_pair` | **660 ns** | `revm` (1.32 µs) | **0.498×** | **1.08 µs** | `gevm` (1.92 µs) | **0.564×** |
+| `uniswap_v3_pool` | **9.02 µs** | `evm2-nightly-tco` (16.88 µs) | **0.535×** | **17.14 µs** | `evm2-nightly-tco` (19.95 µs) | **0.859×** |
+| `seaport` | **870 ns** | `revm` (1.61 µs) | **0.540×** | **1.20 µs** | `gevm` (2.28 µs) | **0.526×** |
+| `curve_stableswap` | **36.27 µs** | `evm2-nightly-tco` (56.74 µs) | **0.639×** | **47.56 µs** | `evm2-nightly-tco` (57.52 µs) | **0.827×** |
+| `burntpix` | **25.33 ms** | `evmone-baseline` (32.45 ms) | **0.781×** | **28.40 ms** | `evmone-baseline` (34.82 ms) | **0.816×** |
+| `push0_proxy` | **480 ns** | `evmone-baseline` (670 ns) | **0.716×** | **610 ns** | `evmone-baseline` (1.20 µs) | **0.509×** |
+| `precompile_ecrecover` | **27.10 µs** | `evmone-advanced` (34.67 µs) | **0.782×** | **27.26 µs** | `evmone-advanced` (34.75 µs) | **0.784×** |
+| `precompile_sha256` | **1.05 µs** | `evmone-advanced` (1.24 µs) | **0.847×** | **1.10 µs** | `evmone-advanced` (1.30 µs) | **0.846×** |
+| `precompile_modexp` | **1.13 ms** | `evm2-stable-packed` (1.24 ms) | **0.912×** | **1.13 ms** | `evm2-nightly-packed` (1.24 ms) | **0.913×** |
+| `precompile_bn254_pairing` | **504.05 µs** | `ethrex-levm` (543.37 µs) | **0.928×** | **508.87 µs** | `ethrex-levm` (543.83 µs) | **0.936×** |
+| `precompile_bls12_381` | **3.22 µs** | `evmone-advanced` (4.00 µs) | **0.805×** | **3.21 µs** | `evmone-baseline` (4.06 µs) | **0.791×** |
+| `loop_arithmetic` | **51.42 µs** | `evm2-nightly-tco` (113.61 µs) | **0.453×** | **51.98 µs** | `evm2-nightly-tco` (110.79 µs) | **0.469×** |
+| `loop_memory` | **37.90 µs** | `evm2-nightly-tco` (48.84 µs) | **0.776×** | **37.23 µs** | `evm2-nightly-tco` (49.22 µs) | **0.756×** |
+| `loop_storage` | **40.55 µs** | `evmone-baseline` (83.22 µs) | **0.487×** | **42.31 µs** | `evmone-baseline` (82.03 µs) | **0.516×** |
+| `loop_staticcall` | **22.49 µs** | `evmone-baseline` (44.66 µs) | **0.504×** | **23.55 µs** | `evmone-baseline` (45.79 µs) | **0.514×** |
 
-## Caveats & Notes
+## 6. Differential Verification Audit & Caveats
 
-- **Platform note (`category-labs/monad`):** Monad's C++ execution engine explicitly requires Linux + `libstdc++` + `-march=x86-64-v3` and cannot build natively on Apple Silicon macOS. It is omitted on macOS ARM64 runs.
-- **`evmone` return output:** `evmone::state::TransactionReceipt` does not expose top-level return bytes on the receipt struct; `evmone` is verified on `EVMC_SUCCESS` and exact `gas_used`, while all other engines are verified on `success`, exact `gas_used`, and byte-for-byte `output_hex`.
-- **`evmone` bytecode analysis:** `evmone` does not cache analyzed bytecode across separate `evmc_execute` calls, so its warm and cold latencies reflect its native single-pass per-call analysis design.
-- **Reproducing:** Run `node bench/compare/run.mjs` from the repository root. See `bench/compare/README.md` for full build instructions.
+- **Exact consensus parity:** Every single timed run on every engine matched canonical `success` and exact `gas_used`, and all output-returning engines matched byte-for-byte on `output_hex`. `compare-evmone` returns `output_hex: null` because `evmone::state::transition` does not expose top-level return bytes; it is verified on `(success, gas_used)`.
+- **Linux JIT (`UNPROVEN`):** `evm2-jit` (LLVM 23) and `revmc` (LLVM 22) are not installed on `nyc-01`, so Tier 2 JIT head-to-head results are reported on Apple Silicon only.
+- **Apple Silicon `evm2` nightly (`UNPROVEN`):** Prebuilt Mac binaries cover `evm2` stable packed and `evm2-jit`; separate `evm2-nightly-tco` and `evm2-nightly-packed` comparisons are measured on Linux x86_64.
+- **`category-labs/monad`:** Not built or installed on either host.
