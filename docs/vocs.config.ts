@@ -61,6 +61,7 @@ export default defineConfig({
       items: [
         { text: 'Architecture', link: '/concepts/architecture' },
         { text: 'Three-tier adaptive execution', link: '/concepts/three-tier-execution' },
+        { text: 'How the native JIT works', link: '/concepts/native-jit' },
         { text: 'Dispatch', link: '/concepts/dispatch' },
         { text: 'Synthetic opcodes', link: '/concepts/synthetic-opcodes' },
       ],
