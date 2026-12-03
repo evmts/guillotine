@@ -3,9 +3,9 @@
   "producer": "maintainer review gated by .smithers/docs/arbitrum-networks.mjs",
   "output": {
     "path": "docs/src/pages/status.mdx",
-    "digest": "a061c3ef85e079ad4f5f921ef725e1636f31330953b4ea273d94379779b64315"
+    "digest": "3789a68f451ac9948f6df65ffe6939f698c6044e0b9ef2669c7e5c5690a25629"
   },
-  "closure": "1a2354af3a9ac95b5590b119cb5adfaaeada908a220e9f5a30ebbe418405fe3c",
+  "closure": "0a13632cb88117ee577e22412a74c471c085fa14617b8625078978474a8bc114",
   "inputs": [
     {
       "path": "src/layer2/README.md",
@@ -17,11 +17,11 @@
     },
     {
       "path": "src/layer2/arbitrum/gas_model.zig",
-      "digest": "2cffd876adf4fc5bab402488455ad90f3e756ab4de14e0f97c9ed5710219a0ec"
+      "digest": "cd651404a481527dba599ab0bbdcf9bdf358d1027cad24c4d6502ea56e441c98"
     },
     {
       "path": "src/layer2/arbitrum/precompiles_sys.zig",
-      "digest": "bc743fe53364015e8a10e2421e67acb5584b381bf0b81d5c0b2f44f5b9c55d71"
+      "digest": "94d71e6b12abc6cd7f77c4467a830172c23c9d46c91391ed8b8f0742f8f28310"
     }
   ]
 }

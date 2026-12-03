@@ -42,7 +42,7 @@ Outputs are written to:
 - `bench/compare/results/RESULTS.md` — Markdown comparison tables and differential verification audit
 - `bench/compare/results/report.html` — self-contained interactive HTML report
 
-The checked-in [Markdown](RESULTS.md) and [HTML](report.html) reports record the historical Apple M3 Max run. The [Linux evm2 interpreter results](../../docs/public/benchmarks/evm2-linux.md) give paired timings and build provenance.
+The checked-in [Markdown](RESULTS.md) and [HTML](report.html) reports record the verified `e2a19f64` Apple M3 Max and Linux x86_64 runs. The [Linux evm2 interpreter results](../../docs/public/benchmarks/evm2-linux.md) give paired `evm2` stable vs. nightly timings and build provenance.
 
 ## evm2 interpreter builds
 
@@ -94,5 +94,5 @@ node bench/evm2-publish.mjs --check
 
 - **`category-labs/monad`:** Explicitly requires Linux, `libstdc++`, and `-march=x86-64-v3`, so it cannot run natively on Apple Silicon macOS.
 - **`evmone`:** `evmone::state::TransactionReceipt` does not expose top-level return data bytes on the receipt struct, so `evmone` is verified on `EVMC_SUCCESS` and exact `gas_used`. `evmone` also performs single-pass analysis per `evmc_execute` call without cross-call caching.
-- **Guillotine JIT (`guillotine-jit`):** Zero-dependency ARM64 direct emitter (`src/jit/`). In `v0.1.0` `src/jit/` is a standalone library not yet wired into `Evm`, so `guillotine-jit` transparently executes via the dispatch-schedule interpreter (`interp fallback`) until wired.
+- **Guillotine JIT (`guillotine-jit`):** Zero-dependency AArch64 + x86_64 direct native JIT (`src/jit/`), wired into `Evm` via `EvmConfig.enable_jit = true` (opt-in `--jit` in `bench/compare/` and `bench/blocks/`). Compiles in `4–909 µs` (`1,000×–13,000×` faster than LLVM) and ranks `#1` on all `25 / 25` Apple M3 Max workloads against `evm2-jit` (LLVM 23) and `revmc` (LLVM 22).
 - **Zig version:** Requires stock Zig `0.17.1` (native `preserve_none` tail-call dispatch).

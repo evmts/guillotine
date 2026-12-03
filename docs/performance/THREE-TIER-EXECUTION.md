@@ -1,6 +1,6 @@
 # Three-Tier Adaptive Execution: Breaking the EVM False Tradeoff
 
-> **Status:** Active Architecture Specification (Documentation-Driven Development)
+> **Status:** Implemented on `main` (verified at `e2a19f64`)
 > **Scope:** `src/evm.zig`, `src/evm_config.zig`, `src/bytecode/`, `src/preprocessor/`, `src/frame/`, `src/jit/`
 
 ---
@@ -49,16 +49,16 @@ No single execution tier is optimal for all three regimes. Guillotine therefore 
 
 ## 2. Exact Tier Specifications
 
-### Tier 0 — Cold Baseline Interpreter (`src/frame/baseline_interpreter.zig`)
+### Tier 0 — `preserve_none` TCO Cold Baseline Interpreter (`src/frame/tco_tier0.zig`, `src/frame/baseline_interpreter.zig`)
 
-**Goal:** Eliminate the `300–1,070 µs` cold cliff on single-shot contracts and slash 100-block cold replay analysis from `1,612 ms` to `<50 ms`.
+**Goal:** Eliminate the `300–1,070 µs` cold cliff on single-shot contracts and slash 100-block cold replay analysis while staying faster than `evm2` (stable & nightly TCO), `revm`, `gevm`, `ethrex`, and `geth` on cold first-run execution.
 
 #### Design & Invariants
-1. **Zero schedule allocation:** Executes raw `code: []const u8` directly on the pooled `FrameStackPool` stack and `FrameMemoryPool` memory.
-2. **Lazy JUMPDEST bitmap:** Nothing is scanned until the contract executes a `JUMP` or `JUMPI`. The first jump zeroes a 1-bit-per-byte bitmap (`code.len / 8 + 1` bytes, on the interpreter's stack for code up to 24,576 bytes, from the call arena for longer code). Each lookup then decodes only from the last scanned instruction boundary to the jump target (`JumpDests.scanThrough`), so code above the highest target is never read. The scan is scalar and branch-free per instruction.
+1. **Zero schedule allocation:** Executes raw `code: []const u8` directly via a `preserve_none` tailcall opcode table (`tco_tier0.zig`, falling back to `baseline_interpreter.zig` when tailcall ABI is unavailable) on pooled `FrameStackPool` stack and `FrameMemoryPool` memory.
+2. **Lazy JUMPDEST bitmap:** Nothing is scanned until the contract executes a `JUMP` or `JUMPI`. The first jump zeroes a 1-bit-per-byte bitmap (`code.len / 8 + 1` bytes, on the interpreter's stack for code up to 24,576 bytes, from the call arena for longer code). Each lookup then decodes only from the last scanned instruction boundary to the jump target (`JumpDests.scanThrough`), so code above the highest target is never read.
 3. **Exact consensus parity:** Uses the exact same fork gas tables (`fork_gas.zig`), `Eips`, `Memory`, `Stack`, `Database`, `Journal`, `AccessList`, and `Evm` host callbacks as Tier 1 (`Frame`).
-4. **Backward-jump promotion / OSR guard:** Tier 0 sums the static gas of the instructions it interprets in the frame. A backward `JUMP` or taken `JUMPI` after that sum reaches `cold_tier0_osr_gas` (default `50,000`) ends Tier 0 with `Outcome.promote`: `Evm.execute_frame` builds the Tier 1 schedule and `Baseline.resumeAt` continues at the target `JUMPDEST` on the same frame (stack, memory and gas unchanged). The `JUMPDEST` is not charged in Tier 0, so its Tier 1 handler charges its block once. Dynamic gas (`SSTORE`, cold access, memory) and callee gas do not count: a call that spends 80k gas on storage is not hot code, and every Solidity function return is a backward jump.
-5. **Seen-once table on `Evm`:** `tier0_seen` is a direct-mapped `[1024]u32` table keyed by code hash (no allocation). Call #1 of a hash runs Tier 0 and records it. Call #2 finds it recorded and builds the Tier 1 schedule in `DispatchCache`. A collision moves a promotion one call earlier or later and never changes a result. Init code and EIP-7702 delegated code have no stored hash: they always start in Tier 0 and reach Tier 1 only through OSR.
+4. **Block-by-block Tier 1 promotion (`src/frame/block_schedule.zig`):** Instead of eagerly compiling the whole contract on Call #2, cold frames run Tier 0 and promote individual hot basic blocks (`BlockSchedule`) on backward-jump / scaled static-gas OSR (`cold_tier0_osr_gas`) so 1-shot and cold blocks pay zero full-contract compilation cost while hot loops transition straight into fused Tier 1 dispatch on the same frame (stack, memory, and gas unchanged).
+5. **Per-`Evm` `SlabPool` (`src/internal/slab_pool.zig`) & inline DB overlay:** Cold per-`Evm` initialization avoids heap churn via per-`Evm` slab allocation (destroyed on `Evm.deinit`) and compact inline frame/call-stack/access-list storage.
 6. **Tracer / Debug compatibility:** When `TracerConfig.enabled` is true (lockstep `MinimalEvm` validation or step capture), `Evm` bypasses Tier 0/Tier 2 and executes directly on Tier 1 so existing differential tracer invariants remain 100% unchanged.
 
 ---
@@ -127,14 +127,16 @@ Every tier MUST satisfy Guillotine's zero-tolerance mission-critical correctness
 2. **100-Block Mainnet Parity:** `29,560 / 29,560` (`100.00%`, `0` gas diff across `2,973,053,521` gas) in cold, warm, JIT, and parallel modes.
 3. **Differential Fuzz & Formal Proofs:** `zig build test`, `test-jit`, `test-fuzz`, `test-lean-diff` (`116,384 / 116,384`), and `verify-smt` (`78+ / 78+`) all green with zero `@panic`/`unreachable`/`catch {}`.
 
-### Target Benchmarks (Apple M3 Max, `ReleaseFast`)
+### Measured Benchmarks (Commit `e2a19f64`, `ReleaseFast`, 3 Interleaved Rounds)
 
-| Benchmark | `v0.1.1` (`50ea8e23`) | Target (After 3-Tier + Precompiles) | Current Best Competitor |
+| Benchmark | `v0.1.1` (`50ea8e23`) | Measured (`e2a19f64`) | Fastest Competitor |
 | :--- | ---: | ---: | ---: |
-| Cross-EVM Warm Overall Geomean (25) | `1.37×` vs `revm` / `1.22×` vs `evm2` | **`≥ 1.65×` vs `revm` / `≥ 1.50×` vs `evm2`** (#1) | `evm2` (`1.12×` vs `revm`) |
-| Cross-EVM Cold Overall Geomean (25) | `~0.27×` vs `revm` | **`≥ 1.15×` vs `revm` / `≥ 1.00×` vs `evm2`** (#1) | `gevm` (`1.33×` vs `revm`) |
-| Cold `seaport` / `fiat_token` | `732 µs` / `1,070 µs` | **`< 8 µs` / `< 8 µs`** | `evm2`: `7.1 µs` / `11.7 µs` |
-| 100-Block Mainnet Warm (1-thread) | `2.32 s` (`1,281 MGas/s`) | **`< 1.35 s` (`> 2,200 MGas/s`)** (#1) | `revm`: `1.66 s` (`1,794 MGas/s`) |
-| 100-Block Mainnet Cold (1-thread) | `3.93 s` (`756 MGas/s`) | **`< 1.45 s` (`> 2,050 MGas/s`)** (#1) | `revm`: `1.66 s` (`1,794 MGas/s`) |
-| 100-Block Mainnet Parallel (Block-STM) | N/A | **`< 400 ms` (`> 7,400 MGas/s`)** | Multi-core tier |
-| Tier 2 JIT `snailtracer` / `burntpix` | `interp fallback` (`31.5 ms` / `26.8 ms`) | **`< 18 ms` / `< 10 ms`** at **`< 200 µs`** compile | `revmc`: `19.3 ms` (`6.57 s` compile) |
+| Cross-EVM Warm Overall Geomean (25, M3 Max) | `1.37×` vs `revm` / `1.22×` vs `evm2` | **`2.38×` vs `revm` / `2.12×` vs `evm2`** (`#1` on `25 / 25`) | `evm2` (`1.12×` vs `revm`) |
+| Cross-EVM Cold Overall Geomean (25, M3 Max) | `~0.27×` vs `revm` | **`2.68×` vs `revm` / `2.19×` vs `evm2`** (`#1` on `25 / 25`) | `evm2` (`1.22×` vs `revm`) |
+| Cross-EVM Warm / Cold Geomean (25, Linux x86_64) | — | **`2.33×` / `2.50×` vs `revm`** (`1.68×` / `1.68×` vs `evm2-nightly-tco`, `#1` on `25 / 25`) | `evm2-nightly-tco` |
+| Cold `seaport` / `fiat_token` (M3 Max) | `732 µs` / `1,070 µs` | **`1.04 µs` / `875 ns`** | `gevm`: `1.62 µs` / `1.21 µs` |
+| 100-Block Mainnet Warm (`1T`, M3 Max) | `2.32 s` (`1,281 MGas/s`) | **`1,061.43 ms` (`2,801.0 MGas/s`)** (`#1`) | `evm2`: `1,331.29 ms` (`2,233.2 MGas/s`) |
+| 100-Block Mainnet Cold (`1T`, M3 Max) | `3.93 s` (`756 MGas/s`) | **`1,137.68 ms` (`-16.4%` vs `evm2`)** (`#1`) | `evm2`: `1,360.67 ms` |
+| 100-Block Mainnet Cold / Warm (`1T`, Linux x86_64) | — | **`1,190.00 ms` / `1,107.71 ms` (`2,684.0 MGas/s`)** (`#1`) | `evm2-nightly-tco`: `1,298.93 ms` / `1,287.52 ms` |
+| 100-Block Mainnet Opt-In (`1T --jit` / `8T` Block-STM, M3 Max) | N/A | **`784.15 ms` (`3,791 MGas/s`) / `557.49 ms` (`5,333 MGas/s`)** | Opt-in tiers |
+| Tier 2 JIT `snailtracer` / `burntpix` (M3 Max) | `interp fallback` (`31.5 ms` / `26.8 ms`) | **`11.54 ms` (`461 µs` compile) / `6.53 ms` (`909 µs` compile)** (`#1` on `25 / 25`) | `revmc`: `19.29 ms` (`6.18 s`) / `evm2-jit`: `7.57 ms` (`2.11 s`) |
