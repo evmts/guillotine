@@ -68,8 +68,7 @@ rules, and RLP.
 
 `zig build verify-smt` checks the SMT-LIB2 equivalence proofs under
 `verify/smt/proofs` (fast paths against reference definitions, for example
-`BYTE`, `CLZ`, `EXP` gas and dense jump-table bounds). All 78 theorems are
-proved. `zig build verify-ir` checks 19/19 compiled `ReleaseFast` LLVM SSA IR
+`BYTE`, `CLZ`, `EXP` gas and dense jump-table bounds). The historical run above covered 78 theorems. For the current inventory run `python3 verify/smt/run_smt_suite.py --list`. The 0.1.2 release workflow separately checks the JIT models and ADDMOD dispatch against their source fingerprints. `zig build verify-ir` checks 19/19 compiled `ReleaseFast` LLVM SSA IR
 pairs for equivalence and poison/UB freedom. `zig build verify` runs LLVM IR,
 SMT, hand-authored Lean 4, and Zean direct Zig AIR suites together.
 

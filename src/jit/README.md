@@ -54,9 +54,9 @@ calls: materialize the window before context helpers and host trampolines
 
 ## `Evm` integration
 
-`EvmConfig.enable_jit` (default `false`) adds `Evm.jit_bridge`. `jit_hot_threshold` (default 2) is the number of calls of one code hash before it compiles; `jit_cache_capacity` (default 64) bounds the cache. The bridge runs only on AArch64 hosts with 256-bit words, the 1024-item stack, gas checks on, and no tracer or inspector; every other configuration interprets.
+`EvmConfig.enable_jit` (default `false`) adds `Evm.jit_bridge`. `jit_hot_threshold` (default 2) is the number of calls of one code hash before it compiles; `jit_cache_capacity` (default 64) bounds the cache. The bridge supports AArch64 and x86-64 on macOS and Linux. It requires 256-bit words, the standard 1,024-item stack, flat frame memory, gas checks, and execution without an instruction tracer or inspector.
 
-`Evm.execute_frame` builds its `Frame` and offers it to `JitBridge.tryExecute`. Native code runs on that frame's stack buffer and memory. Each trampoline runs the interpreter's handler for its opcode on the frame, after charging the opcode's static gas, so storage, logs, calls, creates and memory expansion have one implementation and one gas schedule in both tiers. A frame that starts natively finishes natively: no trampoline returns `fallback`, so no side effect runs twice.
+`Evm.execute_frame` builds its `Frame` and offers it to `JitBridge.tryExecute`. Native code runs on that frame's stack buffer and memory. The bridge provides dedicated helpers for storage and logs. Other host operations, including calls and creates, can invoke the frame's opcode handlers. A frame that starts natively finishes natively: no trampoline returns `fallback`, so no side effect runs twice.
 
 ## Fallback contract
 
@@ -81,8 +81,8 @@ When `run` returns `.fallback`, `gas_remaining`, `stack_ptr`, `memory_len` and `
 
 The differential suite also runs arbitrary byte strings mapped onto the opcode subset, so jumps land in PUSH data, on truncated PUSHes and past the end of the code.
 
-`verify/smt/run_smt_suite.py` proves four `jit_*` theorems over the pinned sources: the EXP byte count equals the interpreter's and its gas cannot overflow, the capped block stack bounds decide exactly like the uncapped ones, `mappedLen` rounds without overflow, and the first cache probe slot is in range.
+The SMT suite checks eight JIT models. They cover EXP gas, capped block stack requirements, adjusted entry checks when stack values stay in registers, executable-page rounding, cache indexing, and narrow ADD, SUB and comparisons. The virtual-stack proof assumes valid incoming stack depth and previously checked headroom. Source fingerprints cover the Zig functions represented by each model. See [the proof definitions](../../verify/smt/run_smt_suite.py).
 
 `zig build bench-jit -Doptimize=ReleaseFast` prints emitted size, compile time, peak temporary allocation and cache lookup cost.
 
-AArch64 execution on other hosts is simulated, not native: the simulator decodes exactly the instruction subset the compiler emits and rejects everything else. Native execution is covered only where the test host is AArch64.
+AArch64 execution on other hosts is simulated, not native: the simulator decodes exactly the instruction subset the compiler emits and rejects everything else. Each native backend can also run its emitted code on a supported host of the matching architecture.

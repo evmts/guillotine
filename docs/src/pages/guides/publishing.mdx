@@ -43,9 +43,7 @@ it alone.
    generates notes.
 3. Maintainers land the change on `main`. An untagged version with a changelog entry starts the release automatically. A matching `v*` tag can also trigger it.
 
-Run `workflow_dispatch` on the Release workflow to rehearse: it runs every build
-and test, packs the npm tarball, uploads the release assets as a workflow
-artifact, and publishes nothing.
+For a release rehearsal, dispatch the Release workflow with `run_release_build=true` and `force_docs_deploy=false`. It runs the native builds, tests the tarball, and uploads the release assets for inspection.
 
 ## Release workflow (`.github/workflows/release.yml`)
 

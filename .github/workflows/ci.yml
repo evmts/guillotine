@@ -32,6 +32,11 @@ jobs:
           test "$failed" -eq 0
       - name: Canonical Zig formatting (zig fmt --check src/)
         run: zig fmt --check src/
+      - name: Verify JIT source fingerprints and SMT models
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y z3
+          python3 verify/smt/run_smt_suite.py --only '^jit_|^addmod_fast_path_dispatch_total$' --solver z3
       - name: Unit test inventory (every src test file is imported or accounted for)
         run: python3 scripts/check-unit-test-inventory.py
       - name: TigerStyle hygiene check (no prod debug prints or empty catches)
