@@ -959,6 +959,16 @@ fn runStateful(allocator: std.mem.Allocator, loaded: anytype, mock: *MockHost, g
     frame.ctx.address = .{ 0xA1, 0xA2, 0xA3, 0 };
     frame.ctx.caller = .{ 0xC1, 0xC2, 0xC3, 0 };
     frame.ctx.callvalue = .{ 1, 2, 3, 4 };
+    frame.ctx.timestamp = 1_700_000_000;
+    frame.ctx.number = 19_000_000;
+    frame.ctx.gaslimit = 30_000_000;
+    frame.ctx.chainid = 1;
+    frame.ctx.origin = .{ 0xE1, 0xE2, 0xE3, 0 };
+    frame.ctx.coinbase = .{ 0xB1, 0xB2, 0xB3, 0 };
+    frame.ctx.gasprice = .{ 20_000_000_000, 0, 0, 0 };
+    frame.ctx.prevrandao = .{ 0x11, 0x22, 0x33, 0x44 };
+    frame.ctx.basefee = .{ 15_000_000_000, 0, 0, 0 };
+    frame.ctx.blobbasefee = .{ 7, 0, 0, 0 };
     const exit = try loaded.run(&frame.ctx);
     return Outcome.capture(allocator, frame, exit);
 }
@@ -1019,6 +1029,41 @@ test "x86_64 stateful: storage, transient storage, logs and environment through 
     try testing.expectEqual(ExitCode.out_of_gas, short.code);
     try testing.expectEqual(@as(i64, 0), short.gas);
     try testing.expectEqual(@as(u256, 0), poor.storage[1]);
+}
+
+test "x86_64 stateful: all inline environment opcodes match AArch64" {
+    const allocator = testing.allocator;
+    var program = support.Asm{ .allocator = allocator };
+    defer program.deinit();
+    // ORIGIN, GASPRICE, COINBASE, TIMESTAMP, NUMBER, PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, BLOBBASEFEE
+    const ops = [_]u8{ 0x32, 0x3A, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x4A };
+    for (ops, 0..) |op, i| {
+        const off: u16 = @intCast(i * 32);
+        try program.op(&.{op});
+        try program.op(&.{ 0x61, @intCast(off >> 8), @intCast(off & 0xFF), 0x52 });
+    }
+    try program.op(&.{ 0x61, 0x01, 0x40, 0x5F, 0xF3 }); // RETURN(0, 320)
+    const code = try program.finish();
+
+    var mock: MockHost = .{};
+    var out = try expectStateful(allocator, code, &mock, 100_000, &.{});
+    defer out.deinit(allocator);
+    try testing.expectEqual(ExitCode.return_ok, out.code);
+    const want = [_]u256{
+        @as(u256, 0xE3) << 128 | @as(u256, 0xE2) << 64 | 0xE1,
+        20_000_000_000,
+        @as(u256, 0xB3) << 128 | @as(u256, 0xB2) << 64 | 0xB1,
+        1_700_000_000,
+        19_000_000,
+        @as(u256, 0x44) << 192 | @as(u256, 0x33) << 128 | @as(u256, 0x22) << 64 | 0x11,
+        30_000_000,
+        1,
+        15_000_000_000,
+        7,
+    };
+    for (want, 0..) |expected, i| {
+        try testing.expectEqual(expected, std.mem.readInt(u256, out.output[i * 32 ..][0..32], .big));
+    }
 }
 
 test "x86_64 stateful: STATICCALL operands, is_static rejection, SELFDESTRUCT and null trampolines" {

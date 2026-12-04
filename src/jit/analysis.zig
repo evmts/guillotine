@@ -53,10 +53,12 @@ pub const Kind = enum(u8) {
     swap,
     ret,
     revert,
-    /// A 160-bit frame constant read from the context: ADDRESS, CALLER.
+    /// A 160-bit frame constant read from the context: ADDRESS, CALLER, ORIGIN, COINBASE.
     env_address,
-    /// A 256-bit frame constant read from the context: CALLVALUE.
+    /// A 256-bit frame constant read from the context: CALLVALUE, GASPRICE, PREVRANDAO, BASEFEE, BLOBBASEFEE.
     env_word,
+    /// A 64-bit frame/block constant read from the context: TIMESTAMP, NUMBER, GASLIMIT, CHAINID.
+    env_u64,
     /// CODESIZE: the length of the code being compiled.
     codesize,
     /// A stateful opcode that calls its host trampoline and continues.
@@ -127,9 +129,19 @@ fn shapeOf(comptime op: u8) Shape {
     // that drive the helpers table directly.
     switch (op) {
         0x30 => return envShape(.env_address, "address"),
+        0x32 => return envShape(.env_address, "origin"),
         0x33 => return envShape(.env_address, "caller"),
         0x34 => return envShape(.env_word, "callvalue"),
         0x38 => return .{ .kind = .codesize, .pops = 0, .pushes = 1, .gas = 2 },
+        0x3A => return envShape(.env_word, "gasprice"),
+        0x41 => return envShape(.env_address, "coinbase"),
+        0x42 => return envShape(.env_u64, "timestamp"),
+        0x43 => return envShape(.env_u64, "number"),
+        0x44 => return envShape(.env_word, "prevrandao"),
+        0x45 => return envShape(.env_u64, "gaslimit"),
+        0x46 => return envShape(.env_u64, "chainid"),
+        0x48 => return envShape(.env_word, "basefee"),
+        0x4A => return envShape(.env_word, "blobbasefee"),
         else => {},
     }
     if (host_trampolines.find(op)) |entry| return hostShape(entry);
@@ -223,7 +235,7 @@ pub fn kindTable(options: Options) KindTable {
         .unsupported => if (options.stateful) {
             kind.* = .invalid;
         },
-        .host, .host_exit, .env_address, .env_word, .codesize => if (!options.stateful) {
+        .host, .host_exit, .env_address, .env_word, .env_u64, .codesize => if (!options.stateful) {
             kind.* = .unsupported;
         },
         else => {},

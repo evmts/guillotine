@@ -112,7 +112,27 @@ pub const JitContext = extern struct {
     address: [4]u64 = @splat(0),
     caller: [4]u64 = @splat(0),
     callvalue: [4]u64 = @splat(0),
+    /// Frame and block constants loaded inline by stateful native code.
+    /// `timestamp`, `number`, `gaslimit` and `chainid` are 64-bit scalars;
+    /// addresses (`origin`, `coinbase`) have limb 3 = 0.
+    timestamp: u64 = 0,
+    number: u64 = 0,
+    gaslimit: u64 = 0,
+    chainid: u64 = 0,
+    origin: [4]u64 = @splat(0),
+    coinbase: [4]u64 = @splat(0),
+    gasprice: [4]u64 = @splat(0),
+    prevrandao: [4]u64 = @splat(0),
+    basefee: [4]u64 = @splat(0),
+    blobbasefee: [4]u64 = @splat(0),
 };
+
+comptime {
+    // AArch64 `ldp` signed 7-bit scaled-by-8 immediate caps at +504 bytes.
+    if (@offsetOf(JitContext, "blobbasefee") + 16 > 504) {
+        @compileError("JitContext inline env fields exceed AArch64 LDP immediate range");
+    }
+}
 
 /// `out = op(a, b)` where `a` is the top of stack. `out` may alias `b`.
 pub const BinaryFn = *const fn (a: *const u256, b: *const u256, out: *u256) callconv(.c) void;

@@ -288,8 +288,8 @@ pub fn assembleX86_64(allocator: std.mem.Allocator, code: []const u8, options: O
 }
 
 /// Maps finished machine code and wraps it as a `Program`.
-fn mapProgram(machine_code: []const u8, built: Built, options: Options) CompileError!Program {
-    var mem = try jit_mem.ExecMemory.create(machine_code);
+fn mapProgram(machine_code: []const u8, built: Built, options: Options, pool: ?*jit_mem.ExecPool) CompileError!Program {
+    var mem = if (pool) |p| try p.create(machine_code) else try jit_mem.ExecMemory.create(machine_code);
     errdefer mem.deinit();
     return .{
         .mem = mem,
@@ -300,7 +300,7 @@ fn mapProgram(machine_code: []const u8, built: Built, options: Options) CompileE
     };
 }
 
-fn compileAarch64(allocator: std.mem.Allocator, code: []const u8, options: Options) CompileError!?Program {
+fn compileAarch64(allocator: std.mem.Allocator, code: []const u8, options: Options, pool: ?*jit_mem.ExecPool) CompileError!?Program {
     const kinds = analysis.kindTable(options);
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
@@ -308,10 +308,10 @@ fn compileAarch64(allocator: std.mem.Allocator, code: []const u8, options: Optio
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     const built = (try build(code, &an, &cg)) orelse return null;
-    return try mapProgram(cg.e.bytes(), built, options);
+    return try mapProgram(cg.e.bytes(), built, options, pool);
 }
 
-fn compileX86_64(allocator: std.mem.Allocator, code: []const u8, options: Options) CompileError!?Program {
+fn compileX86_64(allocator: std.mem.Allocator, code: []const u8, options: Options, pool: ?*jit_mem.ExecPool) CompileError!?Program {
     const kinds = analysis.kindTable(options);
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
@@ -319,17 +319,22 @@ fn compileX86_64(allocator: std.mem.Allocator, code: []const u8, options: Option
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
-    return try mapProgram(cg.e.bytes(), built, options);
+    return try mapProgram(cg.e.bytes(), built, options, pool);
 }
 
 /// Compiles `code` with the target CPU's backend and maps it for execution.
 /// Returns null when the target has no native backend or the backend's
 /// assembler would return null.
 pub fn compile(allocator: std.mem.Allocator, code: []const u8, options: Options) CompileError!?Program {
+    return compileInPool(allocator, code, options, null);
+}
+
+/// Compiles `code` and places its executable machine code into `pool` when provided.
+pub fn compileInPool(allocator: std.mem.Allocator, code: []const u8, options: Options, pool: ?*jit_mem.ExecPool) CompileError!?Program {
     if (comptime !native_supported) return null;
     return switch (comptime builtin.cpu.arch) {
-        .aarch64 => compileAarch64(allocator, code, options),
-        .x86_64 => compileX86_64(allocator, code, options),
+        .aarch64 => compileAarch64(allocator, code, options, pool),
+        .x86_64 => compileX86_64(allocator, code, options, pool),
         else => null,
     };
 }

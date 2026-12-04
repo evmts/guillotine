@@ -598,6 +598,7 @@ pub const Codegen = struct {
             .calldatasize => try self.pushField(ctxOffset("calldata_len")),
             .codesize => try st.pushConst(self.code.len),
             .env_address, .env_word => try self.pushEnv(instr),
+            .env_u64 => try self.pushField(instr.shape().helper),
             .msize => try self.pushField(ctxOffset("memory_len")),
             .gas => {
                 if (self.seg_remaining_gas == 0) {

@@ -652,6 +652,7 @@ pub const Codegen = struct {
             .calldatasize => try ops.pushField(self, ctxOffset("calldata_len")),
             .codesize => try vs.pushConst(self.code.len),
             .env_address, .env_word => try ops.pushEnv(self, instr),
+            .env_u64 => try ops.pushField(self, instr.shape().helper),
             .msize => try ops.pushField(self, ctxOffset("memory_len")),
             .gas => {
                 const reg = try vs.alloc();

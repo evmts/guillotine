@@ -837,6 +837,12 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             const buffer: [*]align(32) u256 = frame.stack.buf_ptr;
             const init_len = frame.memory.flat.len;
             const init_words: u64 = init_len >> 5;
+            const evm = frame.getEvm();
+            const block_info = evm.get_block_info();
+            const randao_word: u256 = if (comptime hardfork.isAtLeast(.MERGE))
+                std.mem.readInt(u256, &block_info.prev_randao, .big)
+            else
+                block_info.difficulty;
             var ctx = JitContext{
                 .stack_ptr = @ptrCast(@alignCast(frame.stack.stack_ptr)),
                 .stack_base = buffer + root.stack_capacity,
@@ -858,6 +864,16 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 .address = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.contract_address.bytes, .big)),
                 .caller = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.caller.bytes, .big)),
                 .callvalue = handler_abi.toLimbs(u256, frame.value),
+                .timestamp = @intCast(block_info.timestamp),
+                .number = @intCast(block_info.number),
+                .gaslimit = @intCast(block_info.gas_limit),
+                .chainid = @intCast(evm.get_chain_id()),
+                .origin = handler_abi.toLimbs(u256, std.mem.readInt(u160, &evm.get_tx_origin().bytes, .big)),
+                .coinbase = handler_abi.toLimbs(u256, std.mem.readInt(u160, &block_info.coinbase.bytes, .big)),
+                .gasprice = handler_abi.toLimbs(u256, evm.get_gas_price()),
+                .prevrandao = handler_abi.toLimbs(u256, randao_word),
+                .basefee = handler_abi.toLimbs(u256, block_info.base_fee),
+                .blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee),
             };
             const rc = compiled.entry(&ctx);
             syncMemoryFromCtx(frame, &ctx);

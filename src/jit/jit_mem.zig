@@ -46,10 +46,103 @@ fn mappedLen(code_len: usize, page: usize) error{OutOfMemory}!usize {
     return padded - padded % page;
 }
 
-/// A sealed, executable copy of machine code. Owns its pages.
-pub const ExecMemory = struct {
+/// Slab size for `MAP_JIT` executable sub-allocation on macOS AArch64.
+const slab_size: usize = 256 * 1024;
+/// Every JIT program starts at a 4 KiB boundary so AArch64 ADRP page deltas match.
+const slab_slot_align: usize = 4096;
+/// Programs larger than this map their own pages directly.
+const max_slab_code: usize = 64 * 1024;
+
+/// A reference-counted `MAP_JIT` slab shared by small compiled programs.
+pub const ExecSlab = struct {
+    allocator: std.mem.Allocator,
     bytes: []align(std.heap.page_size_min) u8,
+    used: usize = 0,
+    live: usize = 0,
+    retired: bool = false,
+
+    fn destroy(self: *ExecSlab) void {
+        std.posix.munmap(self.bytes);
+        const alloc = self.allocator;
+        alloc.destroy(self);
+    }
+
+    fn release(self: *ExecSlab) void {
+        self.live -= 1;
+        if (self.live == 0 and self.retired) self.destroy();
+    }
+
+    fn retire(self: *ExecSlab) void {
+        self.retired = true;
+        if (self.live == 0) self.destroy();
+    }
+};
+
+/// Bump pool of 4 KiB-aligned slots inside 256 KiB `MAP_JIT` slabs (macOS AArch64).
+/// Avoids a per-program `mmap` syscall and 16 KiB page rounding waste; on other
+/// targets falls back cleanly to standalone `ExecMemory.create` (strict W^X).
+pub const ExecPool = struct {
+    allocator: std.mem.Allocator,
+    active: ?*ExecSlab = null,
+
+    pub fn init(allocator: std.mem.Allocator) ExecPool {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ExecPool) void {
+        if (self.active) |slab| {
+            slab.retire();
+            self.active = null;
+        }
+    }
+
+    pub fn create(self: *ExecPool, code: []const u8) Error!ExecMemory {
+        if (comptime !supported) return error.UnsupportedPlatform;
+        if (code.len == 0) return error.EmptyCode;
+        if (comptime !use_map_jit) return ExecMemory.create(code);
+        if (code.len > max_slab_code) return ExecMemory.create(code);
+
+        const slot_len = (code.len + slab_slot_align - 1) & ~@as(usize, slab_slot_align - 1);
+        const slab = blk: {
+            if (self.active) |cur| {
+                if (cur.used + slot_len <= cur.bytes.len) break :blk cur;
+                cur.retire();
+                self.active = null;
+            }
+            const page = std.heap.pageSize();
+            const len = try mappedLen(slab_size, page);
+            const raw = try std.posix.mmap(
+                null,
+                len,
+                .{ .READ = true, .WRITE = true, .EXEC = true },
+                .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true },
+                -1,
+                0,
+            );
+            errdefer std.posix.munmap(raw);
+            const fresh = self.allocator.create(ExecSlab) catch return error.OutOfMemory;
+            fresh.* = .{ .allocator = self.allocator, .bytes = raw };
+            self.active = fresh;
+            break :blk fresh;
+        };
+
+        const offset = slab.used;
+        slab.used += slot_len;
+        slab.live += 1;
+        const dst: []align(slab_slot_align) u8 = @alignCast(slab.bytes[offset .. offset + slot_len]);
+        pthread_jit_write_protect_np(0);
+        @memcpy(dst[0..code.len], code);
+        pthread_jit_write_protect_np(1);
+        sys_icache_invalidate(dst.ptr, code.len);
+        return .{ .bytes = dst, .code_len = code.len, .slab = slab };
+    }
+};
+
+/// A sealed, executable copy of machine code. Owns its pages (or a refcounted slab slot).
+pub const ExecMemory = struct {
+    bytes: []align(slab_slot_align) u8,
     code_len: usize,
+    slab: ?*ExecSlab = null,
 
     /// Maps executable pages, copies `code` into them, and seals them.
     pub fn create(code: []const u8) Error!ExecMemory {
@@ -89,11 +182,17 @@ pub const ExecMemory = struct {
         return .{ .bytes = bytes, .code_len = code.len };
     }
 
-    /// Unmaps the pages. Calling it again is a no-op.
+    /// Unmaps the pages or releases the slab slot. Calling it again is a no-op.
     pub fn deinit(self: *ExecMemory) void {
         if (comptime !supported) return;
         if (self.bytes.len == 0) return;
-        std.posix.munmap(self.bytes);
+        if (self.slab) |slab| {
+            slab.release();
+            self.slab = null;
+        } else {
+            const aligned: []align(std.heap.page_size_min) u8 = @alignCast(self.bytes);
+            std.posix.munmap(aligned);
+        }
         self.bytes = &.{};
         self.code_len = 0;
     }
@@ -183,4 +282,25 @@ test "ExecMemory.deinit twice unmaps once" {
     try std.testing.expectEqual(@as(usize, 0), mem.code_len);
     mem.deinit();
     try std.testing.expectEqual(@as(usize, 0), mem.bytes.len);
+}
+
+test "ExecPool sub-allocates 4 KiB-aligned executable slots and releases cleanly" {
+    if (comptime !supported) return;
+    var pool = ExecPool.init(std.testing.allocator);
+    const code1 = if (is_aarch64) std.mem.sliceAsBytes(&[_]u32{ 0x52800540, 0xD65F03C0 }) else &[_]u8{ 0xB8, 42, 0, 0, 0, 0xC3 };
+    const code2 = if (is_aarch64) std.mem.sliceAsBytes(&[_]u32{ 0x528000E0, 0xD65F03C0 }) else &[_]u8{ 0xB8, 7, 0, 0, 0, 0xC3 };
+    var m1 = try pool.create(code1);
+    var m2 = try pool.create(code2);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(m1.ptr()) % slab_slot_align);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(m2.ptr()) % slab_slot_align);
+    const f1: *const fn () callconv(.c) u32 = @ptrFromInt(@intFromPtr(m1.ptr()));
+    const f2: *const fn () callconv(.c) u32 = @ptrFromInt(@intFromPtr(m2.ptr()));
+    try std.testing.expectEqual(@as(u32, 42), f1());
+    try std.testing.expectEqual(@as(u32, 7), f2());
+    // Pool deinit before last ExecMemory deinit must keep slab alive until both release.
+    pool.deinit();
+    try std.testing.expectEqual(@as(u32, 42), f1());
+    m1.deinit();
+    try std.testing.expectEqual(@as(u32, 7), f2());
+    m2.deinit();
 }

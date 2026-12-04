@@ -25,6 +25,7 @@
 
 const std = @import("std");
 const compiler = @import("compiler.zig");
+const jit_mem = @import("jit_mem.zig");
 const options_mod = @import("options.zig");
 
 const Options = options_mod.Options;
@@ -100,6 +101,8 @@ pub fn Cache(comptime Backend: type) type {
         /// Temporary buffers of one compilation. Reset, with its memory kept,
         /// after each one, so later compilations allocate nothing.
         scratch: std.heap.ArenaAllocator,
+        /// Shared executable slab pool for native code allocations.
+        exec_pool: jit_mem.ExecPool,
         count: u32 = 0,
         newest: u32 = none,
         oldest: u32 = none,
@@ -144,12 +147,14 @@ pub fn Cache(comptime Backend: type) type {
                 .entries = entries,
                 .links = links,
                 .scratch = std.heap.ArenaAllocator.init(allocator),
+                .exec_pool = jit_mem.ExecPool.init(allocator),
                 .home_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, slot_count))),
             };
         }
 
         pub fn deinit(self: *Self) void {
             for (self.entries[0..self.count]) |*entry| self.release(entry);
+            self.exec_pool.deinit();
             self.scratch.deinit();
             self.allocator.free(self.tags);
             self.allocator.free(self.slots);
@@ -333,6 +338,9 @@ pub fn Cache(comptime Backend: type) type {
         fn compile(self: *Self, code: []const u8, options: Options) Backend.Error!?Backend.Program {
             if (comptime !Backend.scratch_compiles) return Backend.compile(self.allocator, code, options);
             defer _ = self.scratch.reset(.retain_capacity);
+            if (comptime Backend == NativeBackend) {
+                return compiler.compileInPool(self.scratch.allocator(), code, options, &self.exec_pool);
+            }
             return Backend.compile(self.scratch.allocator(), code, options);
         }
 
