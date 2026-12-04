@@ -7,7 +7,7 @@ This fork adds [Guillotine](https://github.com/evmts/guillotine) directly into `
 | Category | Winner | Headline Numbers |
 |---|---|---|
 | **Full 31-Contract Interpreter Suite** | **Guillotine (26/31, 84%)** | **1.16× geomean** faster than `evm2` nightly `--cfg tco`; **2.05× geomean** faster than `revm` v43 (29/31 wins) |
-| **Paradigm Chart 1 (9 Headline Workloads)** | **Guillotine (6/9)** | Wins `factorial` (**1.82×**), `onchain_lm_v2` (**1.63×** warm / **1.54×** 100% cold), `fibonacci-calldata` (**1.31×**), `curve_stableswap` (**1.31×**), `burntpix` (**1.14×** / **1.10×** cold), `snailtracer` (**1.12×** / **1.02×** cold); `evm2` wins `weth` (1.25×), `hash_10k` (2.09×), `erc20_transfer` (4.01×) |
+| **Paradigm Chart 1 (9 Headline Workloads)** | **Guillotine (6/9 default; 7/9 w/o global keccak cache)** | Wins `factorial` (**1.82×**), `onchain_lm_v2` (**1.63×** / **1.54×** cold), `fibonacci-calldata` (**1.31×**), `curve_stableswap` (**1.31×**), `burntpix` (**1.14×** / **1.10×** cold), `snailtracer` (**1.12×** / **1.02×** cold); with `evm2`'s 16 MiB `keccak-cache-global` OFF, Guillotine also wins `hash_10k` (**1.33×**: 2.85 ms vs 3.79 ms) and `mainnet` gap drops to **2.6%** (144.8 ms vs 148.6 ms cold) |
 | **10-Block Mainnet Replay (`25347446..25347455`, 2,279 txs)** | **`evm2` (by 11%)** | `evm2` nightly TCO **135.26 ms** (`evm2` stable 138.00 ms) vs Guillotine 100% cold **150.77 ms** (**1.20× faster than `revm`** at 180.70 ms) |
 | **JIT: Warm Execution (`jit/run`)** | **`evm2` LLVM 23.1.7** | **2.1×–8.5× faster** steady-state warm execution (`onchain_lm_v2` 67.1 ms vs 222.9 ms, `burntpix` 8.4 ms vs 22.7 ms) |
 | **JIT: Compile Time & Coverage** | **Guillotine (zero-LLVM)** | **24×–396× faster** compilation (10 µs–2.1 ms vs LLVM 3.5–324 ms), **31/31** contracts pure native x86_64 (`interp=0, fail=0`) |
@@ -65,6 +65,20 @@ Every critique raised against earlier comparisons is addressed directly in the h
 | `hash_10k` | evm2 2.09× faster | 1.36 ms | 1.30 ms | 2.05 ms | 2.84 ms | 3.17 ms |
 | `erc20_transfer` | evm2 4.01× faster | 1.82 ms | 1.98 ms | 3.12 ms | 7.29 ms | 7.62 ms |
 | `mainnet_25347446_25347455` (10 blocks, 2,279 txs) | evm2 1.11× faster (Guillotine 1.20× faster than revm) | 135.26 ms | 138.00 ms | 180.70 ms | — | 150.77 ms (cold) |
+
+### Impact of `alloy-primitives/keccak-cache-global` (16 MiB Process-Global Memoization Cache)
+
+`alloy-rs/evm2/crates/cli/Cargo.toml` enables `alloy-primitives` with `features = ["keccak-cache-global"]`, which installs a **131,072-entry (16 MiB) process-global static cache** (`alloy-primitives/src/utils/keccak_cache.rs`) memoizing all `KECCAK256` inputs ≤ 87 bytes. Because Criterion runs each benchmark hundreds to thousands of times in the same process, `evm2` and `revm` warm this cache on iteration 1 and serve subsequent iterations from RAM rather than computing Keccak-256 — while Guillotine computes every Keccak-256 from scratch (via inlined `keccak_fast.zig`).
+
+Removing `keccak-cache-global` from `crates/cli/Cargo.toml` (so all three engines actually compute Keccak-256 on every iteration, pinned on `taskset -c 28`):
+
+| Workload | Result (real Keccak, no global cache) | `evm2` TCO (default, cache ON) | `evm2` TCO (cache OFF) | `revm` v43 (cache OFF) | `guillotine` (no cache) |
+|---|---|---:|---:|---:|---:|
+| `hash_10k` | **Guillotine 1.33× faster** (1.59× vs revm) | 1.28 ms | 3.79 ms (+195%) | 4.52 ms (+126%) | **2.85 ms** |
+| `erc20_transfer` | evm2 1.17× faster (Guillotine beats revm) | 1.80 ms | 6.28 ms (+251%) | 7.37 ms (+140%) | 7.34 ms |
+| `mainnet_25347446_25347455` (10 blocks, 2,279 txs) | evm2 1.03× faster (Guillotine 1.30× faster than revm) | 135.30 ms | 144.81 ms (+7.0%) | 192.81 ms (+5.8%) | 148.58 ms (cold) |
+
+With `keccak-cache-global` disabled so both engines actually compute Keccak-256, Guillotine wins **7/9** Paradigm Chart 1 workloads and **27/31 (87%)** total contracts, and is within **2.6%** of `evm2` on 10-block mainnet replay despite running 100% cold bytecode analysis inside the timer. All headline tables above and below preserve `evm2`'s unmodified upstream `keccak-cache-global` default for strict transparency.
 
 ## 2. JIT Comparison (`evm2` LLVM 23.1.7 JIT vs Guillotine Zero-LLVM x86_64 JIT)
 
