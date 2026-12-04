@@ -279,3 +279,18 @@ pub fn pureHelper(cg: *Codegen, instr: Instr) Error!void {
     }
     if (!try cg.vs.afterCall(shape.pops, shape.pushes)) return error.UnsupportedOpcode;
 }
+
+test "powerOfTwo recognizes all 256 powers of two and rejects zero and non-powers" {
+    try std.testing.expectEqual(@as(?u8, null), powerOfTwo(0));
+    try std.testing.expectEqual(@as(?u8, null), powerOfTwo(3));
+    try std.testing.expectEqual(@as(?u8, null), powerOfTwo(6));
+    try std.testing.expectEqual(@as(?u8, null), powerOfTwo(std.math.maxInt(u256)));
+    try std.testing.expectEqual(@as(?u8, null), powerOfTwo((@as(u256, 1) << 128) | 1));
+    for (0..256) |bit| {
+        const val = @as(u256, 1) << @intCast(bit);
+        try std.testing.expectEqual(@as(?u8, @intCast(bit)), powerOfTwo(val));
+        if (bit >= 2) {
+            try std.testing.expectEqual(@as(?u8, null), powerOfTwo(val | 1));
+        }
+    }
+}

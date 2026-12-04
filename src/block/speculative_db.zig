@@ -503,3 +503,177 @@ pub const SpeculativeDb = struct {
         return settle.apply(self, base);
     }
 };
+
+test "SpeculativeDb reset clears state while retaining capacity" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(4);
+
+    const cb: Addr = @splat(0xc0);
+    const addr: Addr = @splat(0x11);
+    var db = SpeculativeDb.start(allocator, &memory, &base, 0, cb);
+    defer db.deinit();
+
+    try db.set_storage(addr, 7, 99);
+    try db.set_transient_storage(addr, 3, 55);
+    try db.deferReward(123);
+    _ = try db.create_snapshot();
+    try db.begin_ephemeral_view();
+    try std.testing.expectEqual(@as(usize, 1), db.ephemeral_view_depth());
+
+    db.reset(&memory, &base, 2, cb);
+    try std.testing.expectEqual(@as(u32, 2), db.tx_idx);
+    try std.testing.expectEqual(@as(u256, 0), db.coinbase_reward);
+    try std.testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+    try std.testing.expectEqual(@as(usize, 0), db.ephemeral_view_depth());
+    try std.testing.expectEqual(@as(?anyerror, null), db.failure);
+    try std.testing.expectEqual(@as(?u32, null), db.dependency);
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 7));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_transient_storage(addr, 3));
+}
+
+test "SpeculativeDb heed alarm triggers stale abort only on real conflict" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(4);
+
+    const addr: Addr = @splat(0x22);
+    var alarm: std.atomic.Value(u64) = .init(0);
+    var tx1 = SpeculativeDb.start(allocator, &memory, &base, 1, @splat(0));
+    defer tx1.deinit();
+    tx1.alarm = &alarm;
+
+    try std.testing.expectEqual(@as(u256, 0), try tx1.get_storage(addr, 1));
+
+    // False-positive alarm bit: read set is still valid, so reads proceed.
+    alarm.store(@as(u64, 1) << 1, .seq_cst);
+    try std.testing.expectEqual(@as(u256, 0), try tx1.get_storage(addr, 2));
+    try std.testing.expectEqual(@as(?anyerror, null), tx1.failure);
+
+    // Lower tx 0 publishes a conflicting write to slot 1 and raises alarm bit 1.
+    var tx0 = SpeculativeDb.start(allocator, &memory, &base, 0, @splat(0));
+    defer tx0.deinit();
+    try tx0.set_storage(addr, 1, 777);
+    var affected: [1]u64 = .{0};
+    try tx0.publish(0, 0, null, &affected);
+    alarm.store(@as(u64, 1) << 1, .seq_cst);
+
+    try std.testing.expectError(error.DatabaseCorrupted, tx1.get_storage(addr, 3));
+    try std.testing.expectEqual(@as(?anyerror, error.Stale), tx1.failure);
+}
+
+test "SpeculativeDb beneficiaryNonEmpty reflects balance, nonce, and deferred reward" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(2);
+
+    const cb: Addr = @splat(0xcb);
+    var db = SpeculativeDb.start(allocator, &memory, &base, 0, cb);
+    defer db.deinit();
+
+    try std.testing.expect(!try db.beneficiaryNonEmpty());
+    try db.deferReward(1);
+    try std.testing.expect(try db.beneficiaryNonEmpty());
+
+    db.reset(&memory, &base, 0, cb);
+    try db.set_nonce(cb, 1);
+    try std.testing.expect(try db.beneficiaryNonEmpty());
+}
+
+test "SpeculativeDb clear_account_storage and delete_account hide prior writes and base storage" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    const addr: Addr = @splat(0x33);
+    try base.set_balance(addr, 500);
+    try base.set_storage(addr, 10, 111);
+    try base.set_storage(addr, 20, 222);
+
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(2);
+
+    var db = SpeculativeDb.start(allocator, &memory, &base, 0, @splat(0));
+    defer db.deinit();
+
+    try std.testing.expectEqual(@as(u256, 111), try db.get_storage(addr, 10));
+    try db.set_storage(addr, 30, 333);
+    try db.clear_account_storage(addr);
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 10));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 20));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 30));
+
+    // A write after clear_account_storage is visible again.
+    try db.set_storage(addr, 10, 444);
+    try std.testing.expectEqual(@as(u256, 444), try db.get_storage(addr, 10));
+
+    // delete_account removes both account and storage.
+    try db.delete_account(addr);
+    try std.testing.expect(!db.account_exists(addr));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_balance(addr));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 10));
+}
+
+test "SpeculativeDb delegation lifecycle and code-bearing rejection" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(2);
+
+    const eoa: Addr = @splat(0x44);
+    const target: Addr = @splat(0x55);
+    const contract: Addr = @splat(0x66);
+    var db = SpeculativeDb.start(allocator, &memory, &base, 0, @splat(0));
+    defer db.deinit();
+
+    try std.testing.expect(!try db.has_delegation(eoa));
+    try db.set_delegation(eoa, target);
+    try std.testing.expect(try db.has_delegation(eoa));
+    try db.clear_delegation(eoa);
+    try std.testing.expect(!try db.has_delegation(eoa));
+
+    // Account with code cannot be delegated.
+    var acc = Account.zero();
+    acc.code_hash = try db.set_code(&.{ 0x60, 0x00, 0x00 });
+    try db.set_account(contract, acc);
+    try std.testing.expectError(error.InvalidAddress, db.set_delegation(contract, target));
+}
+
+test "SpeculativeDb nested snapshots, commit, revert, and transaction helpers" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(2);
+
+    const addr: Addr = @splat(0x77);
+    var db = SpeculativeDb.start(allocator, &memory, &base, 0, @splat(0));
+    defer db.deinit();
+
+    const tx_id = try db.begin_transaction();
+    try db.set_storage(addr, 1, 10);
+    const inner = try db.create_snapshot();
+    try db.set_storage(addr, 1, 20);
+    try db.set_transient_storage(addr, 1, 99);
+    try db.revert_to_snapshot(inner);
+
+    try std.testing.expectEqual(@as(u256, 10), try db.get_storage(addr, 1));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_transient_storage(addr, 1));
+    try std.testing.expectError(error.SnapshotNotFound, db.revert_to_snapshot(inner));
+
+    try db.rollback_transaction(tx_id);
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 1));
+    try std.testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+}

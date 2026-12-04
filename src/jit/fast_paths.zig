@@ -689,3 +689,16 @@ pub fn emitSlow(cg: *Codegen, slow: Slow) Error!void {
     }
     try cg.b(slow.done);
 }
+
+test "Routine.label and routineOf map every SlowKind to a distinct routine label" {
+    try std.testing.expect(Routine.ctx.label() != Routine.ctx_void.label());
+    try std.testing.expect(Routine.ctx.label() != Routine.binary.label());
+    try std.testing.expect(Routine.ctx_void.label() != Routine.binary.label());
+
+    try std.testing.expectEqual(Routine.ctx, routineOf(.mload));
+    try std.testing.expectEqual(Routine.ctx, routineOf(.mstore));
+    try std.testing.expectEqual(Routine.ctx, routineOf(.mstore8));
+    try std.testing.expectEqual(Routine.ctx, routineOf(.mcopy));
+    try std.testing.expectEqual(Routine.ctx_void, routineOf(.calldataload));
+    try std.testing.expectEqual(Routine.binary, routineOf(.binary));
+}

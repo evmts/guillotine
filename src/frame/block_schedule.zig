@@ -685,3 +685,54 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         }
     };
 }
+
+test "BlockSchedule init, visit, visitEager, jump target lookup, and exit clearing" {
+    const allocator = std.testing.allocator;
+    const EvmType = @import("../evm.zig").Evm(.{});
+    const Schedule = EvmType.Baseline.Blocks;
+
+    // Reject impossible code lengths >= empty_pc.
+    try std.testing.expectError(error.AnalysisInvariant, Schedule.init(allocator, std.math.maxInt(u32)));
+
+    // Bytecode: PUSH1 0x05 JUMP INVALID JUMPDEST STOP
+    const code = [_]u8{ 0x60, 0x04, 0x56, 0xfe, 0x5b, 0x00 };
+    var sched = try Schedule.init(allocator, code.len);
+    defer sched.deinit();
+    var scratch = Schedule.Scratch.init(allocator);
+    defer scratch.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), sched.seenCount());
+    try std.testing.expectEqual(@as(u32, 0), sched.readyCount());
+    try std.testing.expect(!sched.isReady(0));
+    try std.testing.expect(sched.readyHead(0) == null);
+    try std.testing.expect(sched.readyJumpTarget(4) == null);
+    try std.testing.expect(sched.takeExit() == null);
+    try std.testing.expect(sched.byteSize() > 0);
+
+    // First visit marks PC 0 seen without publishing yet; second visit publishes block 0.
+    try std.testing.expect(try sched.visit(&scratch, &code, 0) == null);
+    try std.testing.expectEqual(@as(usize, 1), sched.seenCount());
+    try std.testing.expectEqual(@as(u32, 0), sched.readyCount());
+
+    const head0 = try sched.visit(&scratch, &code, 0);
+    try std.testing.expect(head0 != null);
+    try std.testing.expect(sched.isReady(0));
+    try std.testing.expectEqual(head0, sched.readyHead(0));
+    // PC 0 does not start with JUMPDEST so readyJumpTarget(0) must be null.
+    try std.testing.expect(sched.readyJumpTarget(0) == null);
+
+    // Eagerly publish the JUMPDEST block at PC 4 and verify readyJumpTarget hits it.
+    const head4 = try sched.visitEager(&scratch, &code, 4);
+    try std.testing.expect(head4 != null);
+    try std.testing.expectEqual(head4, sched.readyHead(4));
+    try std.testing.expectEqual(head4, sched.readyJumpTarget(4));
+    try std.testing.expectEqual(@as(u32, 2), sched.readyCount());
+
+    // takeExit returns a pending exit once and resets it to .none.
+    sched.exit = .{ .kind = .fall, .pc = 4 };
+    const taken = sched.takeExit();
+    try std.testing.expect(taken != null);
+    try std.testing.expectEqual(Schedule.Exit.Kind.fall, taken.?.kind);
+    try std.testing.expectEqual(@as(u64, 4), taken.?.pc);
+    try std.testing.expect(sched.takeExit() == null);
+}

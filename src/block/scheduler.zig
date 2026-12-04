@@ -461,3 +461,89 @@ pub fn Scheduler(comptime Context: type) type {
         }
     };
 }
+
+test "Receipt.withLogs deep copies topics and data without aliasing" {
+    const allocator = std.testing.allocator;
+    var topics = [_]u256{ 0x11, 0x22 };
+    var data = [_]u8{ 0xaa, 0xbb, 0xcc };
+    const src_logs = [_]call.Log{.{
+        .address = .{ .bytes = @splat(0x55) },
+        .topics = &topics,
+        .data = &data,
+    }};
+    var receipt = try Receipt.withLogs(allocator, true, 21_500, &src_logs);
+    defer receipt.deinit(allocator);
+
+    topics[0] = 0xff;
+    data[0] = 0x00;
+    try std.testing.expect(receipt.success);
+    try std.testing.expectEqual(@as(u64, 21_500), receipt.gas_used);
+    try std.testing.expectEqual(@as(usize, 1), receipt.logs.len);
+    try std.testing.expectEqual(@as(u256, 0x11), receipt.logs[0].topics[0]);
+    try std.testing.expectEqual(@as(u8, 0xaa), receipt.logs[0].data[0]);
+}
+
+test "Retained.begin reuses row and scratch capacity across growing and shrinking blocks" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var retained = Retained.init(allocator);
+    defer retained.deinit();
+
+    const cb: [20]u8 = @splat(0xc0);
+    try retained.begin(&base, cb, 6, 3);
+    try std.testing.expect(retained.rows.items.len >= 6);
+    try std.testing.expect(retained.scratch.items.len >= 3);
+
+    retained.rows.items[0].published = true;
+    try retained.begin(&base, cb, 2, 2);
+    try std.testing.expect(!retained.rows.items[0].published);
+    try std.testing.expect(retained.rows.items.len >= 6);
+
+    try retained.begin(&base, cb, 10, 4);
+    try std.testing.expect(retained.rows.items.len >= 10);
+    try std.testing.expect(retained.scratch.items.len >= 4);
+}
+
+test "Scheduler.seed parks hinted dependents and ignores out-of-range hints" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var retained = Retained.init(allocator);
+    defer retained.deinit();
+    try retained.begin(&base, @splat(0), 4, 1);
+
+    const HintCtx = struct {
+        pub fn hint(_: @This(), index: u32) ?u32 {
+            return switch (index) {
+                0 => 0,
+                1 => 2,
+                2 => 0,
+                3 => 0,
+                else => null,
+            };
+        }
+    };
+    var sched: Scheduler(HintCtx) = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .base = &base,
+        .memory = &retained.memory,
+        .coinbase = @splat(0),
+        .rows = retained.rows.items[0..4],
+        .scratch = retained.scratch.items[0..1],
+        .dirty = @ptrCast(retained.bits.items[0..retained.memory.stride]),
+        .alarms = @ptrCast(retained.bits.items[retained.memory.stride..][0..retained.memory.stride]),
+        .masks = retained.bits.items[2 * retained.memory.stride ..],
+        .ctx = .{},
+    };
+    sched.seed();
+
+    try std.testing.expectEqual(Status.ready, sched.rows[0].status.load(.seq_cst));
+    try std.testing.expectEqual(Status.ready, sched.rows[1].status.load(.seq_cst));
+    try std.testing.expectEqual(Status.aborting, sched.rows[2].status.load(.seq_cst));
+    try std.testing.expectEqual(Status.aborting, sched.rows[3].status.load(.seq_cst));
+    try std.testing.expectEqual(@as(?u32, 3), sched.rows[0].dependents);
+    try std.testing.expectEqual(@as(?u32, 2), sched.rows[3].next_waiter);
+    try std.testing.expectEqual(@as(?u32, null), sched.rows[2].next_waiter);
+}

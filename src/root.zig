@@ -253,6 +253,7 @@ test {
     _ = @import("block/block_info.zig");
     _ = @import("block/transaction_context.zig");
     _ = @import("frame/call_result.zig");
+    _ = @import("frame/block_schedule.zig");
     _ = @import("bytecode/bytecode_config.zig");
     _ = @import("bytecode/bytecode_analyze.zig");
     _ = @import("frame/block_info_config.zig");
