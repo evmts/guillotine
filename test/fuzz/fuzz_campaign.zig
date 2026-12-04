@@ -35,6 +35,8 @@ const trie_fuzz = @import("trie_fuzz.zig");
 const eip_hardfork_fuzz = @import("eip_hardfork_fuzz.zig");
 const c_api_fuzz = @import("c_api_fuzz.zig");
 const limb_fast_paths_fuzz = @import("limb_fast_paths_fuzz.zig");
+const block_stm_fuzz = @import("block_stm_fuzz.zig");
+const jump_table_undo_fuzz = @import("jump_table_undo_fuzz.zig");
 
 const TargetFn = *const fn (void, []const u8) anyerror!void;
 
@@ -93,6 +95,11 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "limb_calldataload", .weight = 4, .max_len = 96, .func = limb_fast_paths_fuzz.fuzzCalldataLoadBoundaries },
     .{ .name = "limb_addmod", .weight = 4, .max_len = 104, .func = limb_fast_paths_fuzz.fuzzAddmodModulusEdges },
     .{ .name = "limb_exp", .weight = 4, .max_len = 72, .func = limb_fast_paths_fuzz.fuzzExpLimbBoundaries },
+    .{ .name = "block_stm_mv_memory", .weight = 6, .max_len = 192, .func = block_stm_fuzz.fuzzMvMemoryWriteSetModel },
+    .{ .name = "block_stm_parallel_vs_serial", .weight = 6, .max_len = 96, .func = block_stm_fuzz.fuzzBlockStmParallelVsSerial },
+    .{ .name = "jump_table_open_addressed", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzJumpTableOpenAddressed },
+    .{ .name = "undo_log_model", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzUndoLogModel },
+    .{ .name = "inline_access_list_spill", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzInlineAccessListSpillAndRevert },
 };
 
 const INTERESTING_BYTES = [_]u8{

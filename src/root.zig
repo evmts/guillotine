@@ -189,9 +189,11 @@ pub const Database = @import("storage/database.zig").Database;
 pub const SlotStore = @import("storage/slot_store.zig").SlotStore;
 pub const SlotKey = @import("storage/slot_key.zig").SlotKey;
 pub const slot_hash = @import("storage/slot_hash.zig");
-pub const UndoLog = @import("storage/undo_log.zig").UndoLog;
+pub const undo_log = @import("storage/undo_log.zig");
+pub const UndoLog = undo_log.UndoLog;
 pub const Account = @import("storage/database_interface_account.zig").Account;
-pub const AccessList = @import("storage/access_list.zig").AccessList;
+pub const access_list = @import("storage/access_list.zig");
+pub const AccessList = access_list.AccessList;
 pub const Hardfork = @import("eips_and_hardforks/eips.zig").Hardfork;
 pub const Eips = @import("eips_and_hardforks/eips.zig").Eips;
 /// EIP constants and validators (EIP-7825, EIP-7934, EIP-7918, EIP-7892, EIP-7685).

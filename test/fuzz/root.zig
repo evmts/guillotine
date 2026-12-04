@@ -35,6 +35,8 @@ pub const eip_hardfork_fuzz = @import("eip_hardfork_fuzz.zig");
 pub const c_api_fuzz = @import("c_api_fuzz.zig");
 pub const superinstruction_fuzz = @import("superinstruction_fuzz.zig");
 pub const limb_fast_paths_fuzz = @import("limb_fast_paths_fuzz.zig");
+pub const block_stm_fuzz = @import("block_stm_fuzz.zig");
+pub const jump_table_undo_fuzz = @import("jump_table_undo_fuzz.zig");
 
 test {
     _ = bytecode_fuzz;
@@ -49,4 +51,6 @@ test {
     _ = c_api_fuzz;
     _ = superinstruction_fuzz;
     _ = limb_fast_paths_fuzz;
+    _ = block_stm_fuzz;
+    _ = jump_table_undo_fuzz;
 }
