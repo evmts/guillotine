@@ -89,52 +89,53 @@ We are committed to providing a welcoming and inclusive environment. All contrib
 ```
 src/
 ├── _test_utils/         # Testing utilities and fixtures
-├── block/               # Block data structures and validation
-├── bytecode/            # Bytecode analysis and optimization
-├── cli/                 # Command-line interface
-├── crypto/              # Cryptographic operations (Keccak, BN254, etc.)
-│   └── bn254/          # BN254 elliptic curve operations
-├── devtool/            # Development tools and web UI
-├── eips_and_hardforks/ # EIP implementations and hardfork configurations
-├── frame/              # Execution frame and context management
-├── instructions/       # EVM opcode implementations
-├── internal/           # Internal utilities (safety counters, etc.)
-├── kzg/                # KZG commitment scheme support
-├── memory/             # EVM memory management
-├── opcodes/            # Opcode definitions and tables
-├── precompiles/        # Precompiled contract implementations
-├── preprocessor/       # Bytecode preprocessing and optimization
-├── primitives/         # Core types (Address, U256, Bytes32, etc.)
-├── provider/           # RPC provider interfaces
-├── solidity/           # Solidity compiler integration
-├── stack/              # EVM stack implementation
-├── storage/            # State storage and database interfaces
-├── tracer/             # Transaction tracing and debugging
-│   ├── MinimalEvm.zig  # Standalone 65KB EVM for testing
-│   └── pc_tracker.zig  # Execution flow tracking
-└── trie/               # Merkle Patricia Trie implementation
+├── block/               # Block/tx context & Block-STM parallel executor
+├── bytecode/            # Bytecode parsing, validation, and analysis
+├── core/                # Formally verified arithmetic & memory kernels (verified_ops)
+├── eips_and_hardforks/  # EIP implementations and hardfork configurations
+├── frame/               # Execution frame, Tier 0 baseline/TCO, block-by-block Tier 1
+├── instructions/        # EVM opcode & synthetic fusion handlers + KeccakCache
+├── internal/            # Internal utilities (SafetyCounter, SlabPool)
+├── jit/                 # Zero-LLVM native AArch64 & x86_64 Tier 2 JIT compiler
+├── kzg/                 # KZG commitment scheme support
+├── layer2/              # OP Stack, Base, and experimental Arbitrum Nitro hosts
+├── memory/              # EVM memory management & FrameMemoryPool
+├── opcodes/             # Opcode definitions and metadata tables
+├── preprocessor/        # Single-pass dispatch schedule & jump-table compiler
+├── provider/            # RPC provider interfaces
+├── solidity/            # Solidity compiler integration
+├── stack/               # EVM stack implementation
+├── storage/             # Database, SlotStore, UndoLog, Journal, AccessList
+├── tracer/              # Lockstep differential tracer & MinimalEvm
+│   ├── minimal_evm.zig  # Standalone readable reference interpreter for testing
+│   └── pc_tracker.zig   # Execution flow tracking
+├── trie/                # Iterative Merkle Patricia Trie implementation
+├── evm.zig              # Core comptime-specialized Evm engine
+├── tx_runner.zig        # Full transaction admission, fees, execution, settlement
+├── evm_c_api.zig        # C ABI v1–v4 FFI exports (libguillotine_ffi)
+├── evm_c_api_block.zig  # C ABI v4 parallel Block-STM FFI exports
+└── evmc_c_api.zig       # EVMC ABI v12 shared library (libguillotine_evmc)
 ```
+
+Ethereum primitives, cryptography (`secp256k1`, `blst`, `c-kzg`, `aws-lc-rs`, `ark-bn254`), and precompiles (`0x01`–`0x11`, `0x100`) live in the vendored `lib/voltaire/` package.
 
 ### Build System
 
-```
-build/
-├── bindings/           # Language bindings generation
-├── config.zig          # Build configuration
-├── executables/        # Executable targets
-├── libraries/          # Library dependencies (BN254, REVM)
-├── modules.zig         # Module definitions
-└── steps/              # Build step definitions
-```
+- `build.zig` & `build.zig.zon` — Root Zig `0.17.1` build graph, public modules (`evm`, `voltaire`, `crypto`, `precompiles`, `layer2`), and test/verification targets
+- `src/modules.build.zig` — Internal module wiring
+- `bench/bench_step.zig` — ReleaseFast benchmark targets (`bench`, `bench-micro`, `bench-blocks`, `bench-compare-build`, `bench-evm2-bridge`)
+- `.smithers/PACKAGE.ts` — Incremental Smithers build and doc-freshness targets
 
 ### Key Files
 
 - `src/evm.zig` - Core EVM implementation
-- `src/frame/frame.zig` - The most important datastructure in the evm
-- `src/instructions/*.zig` - Individual opcode handlers for the evm
+- `src/tx_runner.zig` - Transaction lifecycle (admission, EIP-1559/4844/7702, gas refunds, settlement)
+- `src/frame/frame.zig` - Execution frame and hot register-ABI dispatch context
+- `src/instructions/*.zig` - Individual opcode and synthetic fusion handlers
+- `src/jit/` - Zero-LLVM AArch64 & x86_64 native JIT compiler
 - `src/tracer/tracer.zig` - Execution tracing and debugging infrastructure
-- `src/tracer/MinimalEvm.zig` - Standalone EVM for differential testing
-- `src/preprocessor/dispatch.zig` - Bytecode dispatch optimization
+- `src/tracer/minimal_evm.zig` - Standalone reference EVM for differential testing
+- `src/preprocessor/dispatch.zig` - Single-pass bytecode dispatch schedule compiler
 - `src/root.zig` - Module root exports
 - `build.zig` - Main build configuration
 
@@ -149,12 +150,9 @@ build/
 
 ### Documentation
 
-- Each module should have a CLAUDE.md file documenting:
-  - Mission-critical aspects
-  - Implementation details
-  - Safety requirements
-  - Testing guidelines
-- Keep documentation close to code for maintainability
+- Every production subsystem directory under `src/` must maintain a concise `README.md` (checked by Uphill)
+- Keep subsystem documentation close to code and keep relative Markdown links valid
+- See `docs/dev/CONTRIBUTING.md` and `docs/src/pages/contributing.mdx` for full contributor guidance
 
 ### Performance Considerations
 
@@ -184,16 +182,16 @@ build/
 
 ### Prerequisites
 
-- **Zig 0.17.1** (exactly; 0.15.x and 0.16.x fail to parse or build this tree)
+- **Zig 0.17.1** (stock toolchain; 0.15.x and 0.16.x fail to parse or build this tree)
 - Git
-- Rust toolchain 1.75+ (required for ark and foundry-compilers dependencies)
-- Golang and Node.js if working with the CLI and native app
+- Rust toolchain (stable; automatically invoked by `zig build` for Voltaire's crypto wrappers, `lib/ark`, and `lib/foundry-compilers`)
+- Bun ≥ 1.1 and/or Node.js ≥ 20 if working on `sdks/typescript`, `docs/`, or `bench/`
 
 ### Building the Project
 
 #### First-time Setup (Fresh Machine)
 
-When building on a fresh machine or after a fresh clone, you need to initialize submodules:
+When building on a fresh machine or after a fresh clone, initialize submodules:
 
 ```bash
 # Initialize and update git submodules
@@ -202,7 +200,7 @@ git submodule update --init --recursive
 # Build the project (Zig automatically runs cargo build for Rust dependencies)
 zig build
 
-# Run tests (use test-opcodes to avoid hanging issues)
+# Run the opcode differential test suite
 zig build test-opcodes
 ```
 
@@ -263,7 +261,8 @@ zig build test -Dtest-filter='get_balance'
 
 4. **Test against MinimalEvm** for correctness verification:
    ```bash
-   zig build test-snailtracer  # Differential testing
+   zig build test-fixtures-differential  # Differential fixture tests
+   zig build test-integration -Dtest-filter='differential'
    ```
 
 ## Troubleshooting
@@ -319,6 +318,5 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 ### Test Failures
 
-- **ecmul tests failing**: Known issue with BN254 elliptic curve implementation
 - **Memory leak detected**: Check that all allocations have corresponding `defer` cleanup
 - **No output from tests**: This is normal - Zig tests only output on failure

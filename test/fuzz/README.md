@@ -25,6 +25,10 @@ Guillotine's fuzzing architecture is designed to guarantee **correctness** (not 
 8. **`trie_fuzz.zig`** — Stateful `MerkleTrie` model checker + cryptographic permutation/order-independence of 32-byte Merkle root + canonical empty trie root.
 9. **`eip_hardfork_fuzz.zig`** — EIP-4844 blob gas monotonicity & excess update, EIP-1559 effective gas price, EIP-3529 refund caps, EIP-2200/2929 SSTORE gas across all 14 hardforks, EIP-2028/3860/7623 calldata/initcode gas, and EIP-7702 `AuthorizationProcessor`.
 10. **`c_api_fuzz.zig`** — Direct `extern "C"` ABI fuzzing of `libguillotine_ffi` (`guillotine_evm_create`, state roundtrips, invalid `call_type`s `6..255`, `guillotine_simulate` isolation & parity, `evm_bytecode_*`).
+11. **`superinstruction_fuzz.zig`** — Three-way differential fuzzer (`fusion ON` vs `fusion OFF` vs `MinimalEvm` tracer) targeting `AND_MASK160`, `PUSH_SHL/SHR_INLINE`, `EQ/LT/GT_JUMPI`, `PUSH0` fusions, `PUSH_*_LIMBS2..4`, and `PUSH_MEMORY_OUT_OF_BOUNDS`.
+12. **`limb_fast_paths_fuzz.zig`** — Three-way differential + BigInt/byte-loop oracle fuzzer around 64-bit/256-bit limb boundaries for `CALLDATALOAD`, `ADDMOD`, and `EXP`.
+13. **`block_stm_fuzz.zig`** — Stateful `MVMemory`/`WriteSet` model checker plus multi-worker (1/2/4 threads) Block-STM vs serial EVM parity fuzzer across conflicting storage writes, transfers, reverts, and coinbase reads.
+14. **`jump_table_undo_fuzz.zig`** — Model checkers for `JumpTable` (Fibonacci open-addressed hash table), `UndoLog` (tagged multi-stream journal log), and inline-to-spilled `AccessList` checkpoint/revert boundaries.
 
 ## Running Locally (macOS or Linux)
 
@@ -49,7 +53,7 @@ zig build shared -Doptimize=ReleaseFast
 
 ## Running Native LLVM Coverage-Guided `--fuzz` on Ubuntu / Latitude (`nyc-01`)
 
-Zig 0.15.x's `--fuzz` flag requires Linux ELF debug info. Use the remote runner script to execute native coverage-guided fuzzing on our 48-core bare-metal Ubuntu Latitude server (`nyc-01`):
+Zig's `--fuzz` flag requires Linux ELF debug info. Use the remote runner script to execute native coverage-guided fuzzing on our 48-core bare-metal Ubuntu Latitude server (`nyc-01`):
 
 ```bash
 # Run full suite (Zig corpus + multi-threaded campaign + LLVM --fuzz + Rust + TypeScript)

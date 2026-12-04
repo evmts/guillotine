@@ -7,7 +7,7 @@ description: Apples-to-apples cross-EVM benchmarks, 100-block mainnet replay, th
 
 [evm2 stable and nightly on Linux](/guides/evm2-stable-nightly) gives side-by-side `evm2` stable (`dispatch_match`) vs. nightly (`tco`) times across all 45 canonical workloads (evm2 `v1.0.0`) and the 100-block replay with compiler, dispatch, CPU affinity, and receipt provenance. The Apple M3 Max and Linux x86_64 25-workload cross-EVM and 100-block leaderboards below were verified at commit `e2a19f64`. See [Parallel block execution (Block-STM)](/guides/parallel-execution) for the Zig, C ABI v4, and TypeScript multi-threaded block APIs.
 
-Guillotine ships **three benchmark suites** directly inside `bench/`:
+Guillotine ships **four benchmark suites** directly inside `bench/`:
 
 1. **100-block Ethereum mainnet replay (`bench/blocks/`)**: offline,
    pre-state-cached replay of **100 contiguous real Ethereum mainnet blocks**
@@ -16,16 +16,21 @@ Guillotine ships **three benchmark suites** directly inside `bench/`:
    diff)** against mainnet receipts across **6 EVMs** (`Guillotine`, `evm2`,
    `revm`, `gevm`, `ethrex`, `geth`) plus Guillotine's opt-in deterministic
    Block-STM parallel executor (`--threads 4/8`).
-2. **Cross-EVM apples-to-apples suite (`bench/compare/`)**: in-process,
+2. **Cross-EVM apples-to-apples suite (`bench/compare/`) & `evm2` Criterion bridge**: in-process,
    differentially verified comparison against **`alloy-rs/evm2`**,
    **`bluealloy/revm`**, **`ipsilon/evmone`** (Advanced & Baseline),
    **`lambdaclass/ethrex`** (LEVM), **`Giulio2002/gevm`**,
    **`ethereum/go-ethereum`** (`geth`), and Tier 2 native JIT compilers
    (**`guillotine-jit`** AArch64/x86_64 zero-LLVM, **`evm2-jit`** LLVM 23,
-   **`revmc`** LLVM 22).
+   **`revmc`** LLVM 22) across 45 canonical workloads with Peak RSS (`ru_maxrss`),
+   plus direct integration inside `alloy-rs/evm2` v1.0.0's Criterion harness
+   (`bench/compare/EVM2_CRITERION.md`, `./bench/run-evm2-criterion.sh`).
 3. **In-repo ReleaseFast runner (`zig build bench`)**: self-contained micro- and
    contract-benchmark suite for tracking opcode, precompile, and contract
    regressions without external checkouts.
+4. **Component microbenchmarks (`zig build bench-micro`)**: isolates hot internal
+   subsystems (bytecode analysis, storage, dispatch, pools) without full
+   transaction harness overhead.
 
 Guillotine also ships a zero-dependency native JIT compiler targeting both
 **AArch64** and **x86_64** under `src/jit/`, wired directly into `Evm` via
@@ -342,13 +347,13 @@ Enable it at comptime via `EvmConfig.enable_jit = true` (with configurable
 | --- | --- |
 | `src/jit/root.zig` | Public types (`JitContext`, `ExitCode`, `RuntimeHelpers`, `Frame`) and the unit-test root |
 | `src/jit/options.zig` | `Options` and `Options.forFork` (fork-gated opcodes, EXP byte gas) |
-| `src/jit/analysis.zig` | Opcode shapes, on-demand decoding, basic blocks |
-| `src/jit/vstack.zig`, `src/jit/ops.zig`, `src/jit/fast_paths.zig` | Intra-block virtual register stack, constant folding, 64-bit narrow-word fast paths, inline `MLOAD`/`MSTORE`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ` |
-| `src/jit/codegen.zig`, `src/jit/lower.zig`, `src/jit/arm64_emitter.zig` | Native AArch64 register-allocated code generator & encoder |
-| `src/jit/x86_64_codegen.zig`, `src/jit/x86_64_lower.zig`, `src/jit/x86_64_emitter.zig` | Native x86_64 System V ABI code generator & encoder |
+| `src/jit/analysis.zig` | Opcode shapes, on-demand decoding, basic blocks, static `PUSH;JUMP` & loop register-carry analysis |
+| `src/jit/vstack.zig`, `src/jit/ops.zig`, `src/jit/fast_paths.zig` | Intra-block virtual register stack, constant folding, 64-bit narrow-word & const signed `SDIV` magic lowering, fused `LDP` ptr+len bounds checks, inline `MLOAD`/`MSTORE`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ` |
+| `src/jit/codegen.zig`, `src/jit/lower.zig`, `src/jit/arm64_emitter.zig` | Native AArch64 register-allocated code generator & encoder (incl. all 10 env opcodes inlined from `JitContext`) |
+| `src/jit/x86_64_codegen.zig`, `src/jit/x86_64_lower.zig`, `src/jit/x86_64_emitter.zig` | Native x86_64 System V ABI GPR register-allocated code generator & encoder (incl. all 10 env opcodes & inline SSE `MCOPY`) |
 | `src/jit/host_trampolines.zig`, `src/jit/evm_bridge.zig` | Full stateful host trampolines (`SLOAD`/`SSTORE`/`TLOAD`/`TSTORE`/`CALL*`/`LOG*`/`CREATE*`/env) & `Evm` integration bridge |
 | `src/jit/compiler.zig` | `assemble`, `assembleX86_64`, per-arch `compile` (`.aarch64` & `.x86_64`), `Program`, `RunGuard` |
-| `src/jit/jit_mem.zig` | W^X executable page mapping (`MAP_JIT` + per-thread `pthread_jit_write_protect_np` on macOS, `mmap`/`mprotect` on Linux) |
+| `src/jit/jit_mem.zig` | W^X executable page mapping (`MAP_JIT` + refcounted 4 KiB-aligned 256 KiB `ExecPool` + per-thread `pthread_jit_write_protect_np` on macOS, `mmap`/`mprotect` on Linux) |
 | `src/jit/jit_cache.zig` | Bounded pinned-LRU cache (`capacity = 64`, `hot_threshold = 2`) keyed by code hash and fork options; running frames pin their program against nested eviction |
 
 ### Eligibility and safety

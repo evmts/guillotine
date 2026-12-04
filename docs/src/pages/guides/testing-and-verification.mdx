@@ -19,11 +19,11 @@ suite.
 | --- | --- | --- | --- | --- |
 | **Official EEST state tests** | Full Ethereum mainnet compliance (Frontier → Osaka), post-state MPT root & RLP logs hash, fusions ON & OFF | **66,652 / 66,652** (100.00%, 0 crashes) | `zig build state-tests -Doptimize=ReleaseSafe` | Every push & PR (`ci.yml`) |
 | **Zean direct Zig AIR → Lean `4.35.0`** | Machine-checked Lean 4 proofs directly over compiler-captured Zig `0.17.1` AIR (`src/core/verified_ops.zig`), with kernel-checked `Captured.decode` certificates & `#audit_proof` axiom audits | **24 functions / 55 audited theorems** (0 `sorry`) | `zig build verify-zean` | On-demand (`zig build verify`) |
-| **Lean `4.35.0` models & differential fuzzer** | Hand-authored Lean 4 proofs (`GuillotineVerify`, 54 theorems across 5 modules) + Guillotine vs. executable Lean `4.35.0` spec (`GuillotineSpec`, 9 modules) across words, gas, bytecode, EVM, OP Stack/Base, RLP | **54 theorems** + **116,384 / 116,384** (0 mismatches) | `zig build verify-lean` / `FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` | On-demand (`zig build verify`) & release gate |
+| **Lean `4.35.0` models & differential fuzzer** | Hand-authored Lean 4 proofs (`GuillotineVerify`, 129 theorems/lemmas across 9 modules) + Guillotine vs. executable Lean `4.35.0` spec (`GuillotineSpec`, 9 modules) across words, gas, bytecode, EVM, OP Stack/Base, RLP | **129 theorems** + **116,384 / 116,384** (0 mismatches) | `zig build verify-lean` / `FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` | On-demand (`zig build verify`) & release gate |
 | **SMT bitvector proofs** | Bit-precise equivalence & overflow-freedom of fast paths, fusions, jump tables, storage, and JIT models via Bitwuzla + Z3 (`132` source-pinned functions) | **101 / 101** theorems (`unsat`) + vacuity (`sat`) | `zig build verify-smt` | On-demand (`zig build verify`) |
 | **LLVM IR equivalence & UB** | Direct `ReleaseFast` LLVM SSA IR equivalence & poison/UB-freedom for `<op>_ref` vs `<op>_fast` | **23 / 23** exported pairs proved | `zig build verify-ir` | On-demand (`zig build verify`) |
 | **Core Zig test suites** | Unit, opcode differential (vs `MinimalEvm`), fusions, ModExp, precompiles, Layer 2 (OP Stack, Base, Arbitrum), integration, JIT (AArch64 + x86_64), bench harness | 100% passing | `zig build test` | Every push & PR (`ci.yml`) |
-| **Multi-layer fuzzing** | 10 Zig fuzz targets, multi-threaded havoc campaign, Linux LLVM `--fuzz`, Rust FFI fuzz, TS SDK shrinking fuzzer | 0 open crashes | `zig build test-fuzz` / `zig build fuzz-campaign` | Every push, PR & nightly (`fuzz.yml`) |
+| **Multi-layer fuzzing** | 14 Zig fuzz targets, multi-threaded havoc campaign, Linux LLVM `--fuzz`, Rust FFI fuzz, TS SDK shrinking fuzzer | 0 open crashes | `zig build test-fuzz` / `zig build fuzz-campaign` | Every push, PR & nightly (`fuzz.yml`) |
 | **SDK & binding E2E** | C ABI v4 (`libguillotine_ffi`), EVMC v12 (`libguillotine_evmc`), C SDK tests (`simple`, `basic`, `v2`, `v4`, `safety`), Rust workspace tests, TypeScript SDK (`353` Bun tests + Node.js E2E + N-API parity) | 100% passing | `make -f sdks/c/Makefile test`, `zig build test-evmc`, `cd sdks/typescript && bun test` | Every push & PR (`ci.yml`) |
 | **Cross-EVM & 100-block benchmarks** | In-process comparison vs `evm2`, `revm`, `evmone`, `ethrex`, `gevm`, `geth`, JITs (`bench/compare/`) + 100-block mainnet replay (`bench/blocks/`, `29,560 / 29,560` receipts) | 100% differential & receipt parity | `node bench/compare/run.mjs` / `zig build bench-blocks` | Local / release validation |
 
@@ -198,7 +198,7 @@ zig build verify-ir
 Under `verify/lean/` (pinned to `leanprover/lean4:v4.35.0`), complementing the
 direct Zig AIR proofs in `GuillotineZean`:
 
-1. **Kernel-checked specification & interpreter proofs (`verify/lean/GuillotineVerify/` — 8 modules):**
+1. **Kernel-checked specification & interpreter proofs (`verify/lean/GuillotineVerify/` — 9 modules, 129 theorems/lemmas):**
    - `Arithmetic.lean` — `expGasByteLenFast_eq_ref`, `signextendFast_eq_ref`, `sarFast_eq_ref`, `byteFast_eq_ref`, `clzFast_eq_ref`, `absTwoComp_eq_abs`, `sdivFast_eq_ref`, `smodFast_eq_ref`, plus edge-case theorems (`sdivFast_min_neg_one`, `smodFast_min_neg_one`, division by zero).
    - `BasicBlock.lean` — `block_sound`, `block_sound_of_unsaturated_gas`, `blockStackGuardFast_eq_ref`, `clampedMinMax_sound`, and explicit `saturated_gas_counterexample`.
    - `Bitwise.lean` — 256-bit `SHL`/`SHR`/`ISZERO`/`EQ`/`LT`/`GT` and narrow-limb `mask160Limbs_eq_and` / idempotence proofs.
@@ -207,6 +207,7 @@ direct Zig AIR proofs in `GuillotineZean`:
    - `JumpTable.lean` — `denseLookup_eq_bsearch` and `denseJumpInBoundsFast_eq_ref`.
    - `Memory.lean` — `checkMemoryBoundsFast_eq_ref` (`dyn`/32/1), `alignUp32_no_overflow`, `alignUp32_eq_ceil_mult32`, `memoryWordCountFast_eq_ref`, `memoryGasCost_mono`, `memoryGasCost_no_overflow`.
    - `Storage.lean` — Fibonacci hash jump-table slot bounds (`jumpTableSlot_lt_cap`) and `SlotStore` non-zero counter invariants (`adjustNonZero_*`).
+   - `Superinstructions.lean` — `execExtFused_eq_execExtSeq` and soundness proofs for extended superinstructions (`eq_push_jumpi_sound`, `lt_push_jumpi_sound`, `gt_push_jumpi_sound`, `push_div_sound`, `eq_iszero_sound`).
 2. **Executable reference specification (`verify/lean/GuillotineSpec/`):**
    - Complete executable Lean 4 oracle (`lake exe guillotine-lean-ref`) covering `Word256`, `Gas`, `Bytecode`, `Evm`, `Keccak`, `Rlp`, and `Layer2` (Base / OP Stack).
 3. **Zig ↔ Lean 4 differential fuzzer (`test/fuzz/lean_differential_fuzz.zig`):**
@@ -277,6 +278,10 @@ every push, pull request, and nightly at 03:00 UTC.
 | `trie_fuzz.zig` | Stateful MPT model checker + key-insertion order-independence of 32-byte state root |
 | `eip_hardfork_fuzz.zig` | EIP-4844 blob gas, EIP-1559 fees, EIP-3529 refunds, EIP-2200/2929 SSTORE across 14 forks, EIP-7623 calldata, EIP-7702 authorizations |
 | `c_api_fuzz.zig` | Direct `extern "C"` ABI fuzzing of `libguillotine_ffi` (invalid call types, state roundtrips, `guillotine_simulate` parity) |
+| `superinstruction_fuzz.zig` | Three-way differential fuzzer (`fusion ON` vs `fusion OFF` vs `MinimalEvm` tracer) targeting `AND_MASK160`, `PUSH_SHL/SHR_INLINE`, `EQ/LT/GT_JUMPI`, `PUSH_*_LIMBS2..4`, and `PUSH_MEMORY_OUT_OF_BOUNDS` |
+| `limb_fast_paths_fuzz.zig` | Three-way differential + BigInt/byte-loop oracle fuzzer around 64-bit/256-bit limb boundaries for `CALLDATALOAD`, `ADDMOD`, and `EXP` |
+| `block_stm_fuzz.zig` | Stateful `MVMemory`/`WriteSet` model checker + multi-worker (1/2/4 threads) Block-STM vs serial EVM parity fuzzer across conflicting txs, reverts, and coinbase reads |
+| `jump_table_undo_fuzz.zig` | Model checkers for `JumpTable` (Fibonacci open-addressed hash table), `UndoLog` (tagged multi-stream journal), and inline-to-spilled `AccessList` checkpoint/revert boundaries |
 
 ### Running fuzzers locally
 
@@ -325,11 +330,12 @@ cargo test --locked
 
 ## 6. Performance benchmarking
 
-Guillotine maintains **three complementary benchmark suites**, all checked into `bench/`:
+Guillotine maintains **four complementary benchmark suites**, all checked into `bench/`:
 
 1. **100-block Ethereum mainnet replay (`bench/blocks/`):** offline replay of 100 contiguous Osaka mainnet blocks (`26,498,000`–`26,498,099`, `29,560` txs, `2.973B` gas) verified `29,560 / 29,560` against mainnet receipts.
-2. **Cross-EVM apples-to-apples suite (`bench/compare/`):** pits Guillotine in-process against `alloy-rs/evm2`, `bluealloy/revm`, `ipsilon/evmone` (Advanced & Baseline), `lambdaclass/ethrex` (LEVM), `Giulio2002/gevm`, `ethereum/go-ethereum` (`geth`), and the JIT tier (`guillotine-jit`, `evm2-jit`, `revmc`) across canonical workloads with a **0-tolerance gas + output verification gate**.
+2. **Cross-EVM apples-to-apples suite (`bench/compare/`) & `evm2` Criterion bridge:** pits Guillotine in-process against `alloy-rs/evm2`, `bluealloy/revm`, `ipsilon/evmone` (Advanced & Baseline), `lambdaclass/ethrex` (LEVM), `Giulio2002/gevm`, `ethereum/go-ethereum` (`geth`), and the JIT tier (`guillotine-jit`, `evm2-jit`, `revmc`) across 45 canonical workloads with Peak RSS (`ru_maxrss`) and a **0-tolerance gas + output verification gate**, plus direct integration inside `alloy-rs/evm2` v1.0.0's Criterion suite (`bench/compare/EVM2_CRITERION.md`).
 3. **In-repo ReleaseFast EVM & subsystem suite (`zig build bench`):** measures Guillotine's opcodes, contracts, precompiles, and internal subsystems in isolation against committed regression baselines.
+4. **Component microbenchmarks (`zig build bench-micro`):** isolates hot internal subsystems (bytecode analysis, storage, dispatch, pools) without full transaction harness overhead.
 
 See [Benchmarks and native JIT](/guides/benchmarks-and-jit) for full methodology,
 reproduction commands, and measured numbers.

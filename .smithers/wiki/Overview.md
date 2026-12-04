@@ -38,7 +38,7 @@ Guillotine is a formally verified, register-passing Ethereum Virtual Machine wri
 |  - O(1) undo-log snapshots      |  |  - 66,652/66,652 EEST (100%)     |
 |  - Pooled stack/memory buffers  |  |  - 55 Zean Lean 4.35 proofs      |
 |  - Voltaire native precompiles  |  |  - 116,384 Zig-Lean diff vectors |
-|  - AArch64 + x86_64 JIT + Block-STM |  |  - 78 SMT + 19 LLVM IR proofs    |
+|  - AArch64 + x86_64 JIT + Block-STM |  |  - 101 SMT + 23 LLVM IR proofs   |
 +---------------------------------+  +----------------------------------+
 ```
 

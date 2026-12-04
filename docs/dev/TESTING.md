@@ -42,7 +42,7 @@ zig build test-unit -Dtest-filter='stack'
 │   ├── test-precompiles    SHA256..KZG & BLS12-381 integration vectors      │
 │   ├── test-layer2         OP Stack, Base & Arbitrum L2 suites              │
 │   ├── test-integration    test/**/*.zig (aggregated via test/root.zig)     │
-│   ├── test-fuzz           10 Zig fuzz target corpora                       │
+│   ├── test-fuzz           14 Zig fuzz target corpora                       │
 │   └── test-jit            Native AArch64 & x86_64 JIT library (src/jit/)   │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
@@ -65,7 +65,9 @@ zig build test-unit -Dtest-filter='stack'
 | `zig build test-opcodes` | Per-opcode differential tests (`+ test-modexp`) | Opcode correctness |
 | `zig build test-fusions` | Fusion optimization tests (unit + dispatch + differential) | Fusion changes |
 | `zig build test-precompiles` | Precompile integration vectors (`0x01`–`0x11`, `0x100`) | Precompile changes |
-| `zig build test-layer2` | Base & OP Stack L2 unit tests (`154 / 154`) | Layer 2 changes |
+| `zig build test-layer2` | OP Stack, Base & Arbitrum L2 unit tests | Layer 2 changes |
+| `zig build test-jit` | Native AArch64 & x86_64 JIT unit, simulator & differential tests | JIT changes |
+| `zig build test-evmc` | EVMC ABI v12 integration tests | EVMC binding changes |
 | `zig build test-bench` | Benchmark harness statistics & CLI tests | Benchmark changes |
 | `zig build specs` | Legacy filler specs under `specs/cases/` (superseded by `state-tests`) | Legacy reference |
 

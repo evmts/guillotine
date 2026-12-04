@@ -49,13 +49,45 @@ and 2.4x on cold SSTORE.
 
 ### Added
 
+- `EvmConfig.enable_keccak_cache` (default `false`): opt-in 131,072-entry thread-local Keccak-256
+  cache for inputs ≤ 128 bytes (`src/instructions/keccak_cache.zig`), matching
+  `alloy-primitives/keccak-cache-global`.
 - `EvmConfig.track_state_dump` (default `true`): `false` compiles state-dump tracking out and makes
   `Evm.dumpState` return `error.StateDumpDisabled`.
+- **Component microbenchmark suite (`zig build bench-micro` / `bench-micro-build`):** isolates
+  bytecode analysis, storage, dispatch, and pool hot paths without full transaction harness overhead.
+- **`alloy-rs/evm2` v1.0.0 Criterion bridge & expanded 45-workload comparison (`bench/compare/`):**
+  C-ABI bridge (`zig build bench-evm2-bridge`, `./bench/run-evm2-criterion.sh`,
+  `bench/compare/EVM2_CRITERION.md`), 20 new mainnet/precompile/stress workloads (45 total), and
+  isolated Peak RSS (`ru_maxrss`) tracking.
+- **Expanded formal verification & fuzzing:**
+  - 4 new hand-authored Lean 4 proof modules in `verify/lean/GuillotineVerify/` (`Bitwise`, `Gas`,
+    `Storage`, `Superinstructions`), bringing `GuillotineVerify` to 9 modules / 129 theorems.
+  - 20+ new source-pinned SMT-LIB2 proofs (`101 / 101` theorems proved across `132` source pins in
+    `verify/smt/model_pins.json`) and `23 / 23` LLVM IR equivalence pairs.
+  - 4 new Zig fuzz targets (`superinstruction_fuzz`, `limb_fast_paths_fuzz`, `block_stm_fuzz`,
+    `jump_table_undo_fuzz`, 14 targets total) plus inline unit tests for 5 core modules
+    (`scheduler`, `speculative_db`, `block_schedule`, `fast_paths`, `ops`).
 - `verified_ops`: `mulmodDirect`, `mulmodRef`, `mulmodU64`, `pushDivU64`, `pushDivRef` and the
   free-slot bitmap helpers, with new SMT theorems.
+- **Core, precompile, and Tier 0/1/2 optimizations (Waves 1–4):**
+  - Lazy `kzg_setup.initPointEval()` in `Evm` and `MinimalEvm` (~425× faster cold CLI startup),
+    custom `<0.3 ms` `blst` KZG point-evaluation verifier, and pluggable assembly-backed
+    `aws-lc-rs` `P256VERIFY` (`0x100`) with pure-Zig fallback.
+  - `WarmSlotCache` SLOAD/SSTORE parity, `SlotStore` index cache, contiguous 16-stack
+    `FrameStackPool` chunks (`max_retained = 64`), O(1) tail-pop on `AccessList.revert`, STOP-sentinel
+    code storage in `Database.CodeMap`, native register-ABI fast paths for warm nested
+    `CALL(value=0)` and `DELEGATECALL`, and smaller cold footprints (`arena_capacity_limit`
+    64 → 4 MiB, `initial_slab_size` 64 → 32 KiB).
+  - ARM64 & x86_64 Tier 2 JIT: all 10 environment opcodes inlined directly from `JitContext`,
+    refcounted 4 KiB-aligned 256 KiB `MAP_JIT` `ExecPool`, forward static `PUSH;JUMP`
+    register-carry, fused `LDP` ptr+len bounds checks, Hacker's Delight const signed `SDIV` magic,
+    x86_64 GPR register allocator, loop-carried GPRs, and inline SSE `MCOPY`.
 
 ### Changed
 
+- `EvmConfig.arena_capacity_limit` default reduced from `64 MiB` to `4 MiB` (per-call growth still
+  unbounded up to `GrowingArenaAllocator.MAX_ABSOLUTE_CAPACITY`, trimmed back after the call).
 - `DispatchSchedule.jump_table` replaces `Dispatch.createJumpTable` and `DispatchSchedule.jumpdests`.
 - `GrowingArenaAllocator.resetRetainCapacity` returns `void`: it can no longer fail.
 - `Database.storage_slot_counts` is gone; use `Database.storage.nonZeroCount(address)`.

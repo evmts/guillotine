@@ -1,6 +1,6 @@
 # Guillotine C FFI & EVMC v12
 
-The native C ABI v2 is implemented in `src/evm_c_api.zig` and declared in
+The native C ABI (v1–v4) is implemented in `src/evm_c_api.zig` and `src/evm_c_api_block.zig`, and declared in
 [`include/guillotine.h`](include/guillotine.h). The standard EVMC ABI v12 shared
 library (`evmc_create_guillotine`) is implemented in `src/evmc_c_api.zig` and
 declared in [`include/evmc_guillotine.h`](include/evmc_guillotine.h).

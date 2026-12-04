@@ -1,10 +1,11 @@
 # Guillotine benchmarks
 
-Guillotine ships **three complementary benchmark suites** under `bench/`:
+Guillotine ships **four complementary benchmark suites** under `bench/`:
 
 1. **In-repo ReleaseFast runner (`zig build bench`, this directory)** — native, self-contained micro- and contract-benchmark runner for the public `src/root.zig` EVM.
-2. **Cross-EVM apples-to-apples suite (`bench/compare/README.md`)** — in-process differentially verified comparison against `evm2`, `revm`, `evmone`, `ethrex`, `gevm`, `geth`, and Tier 2 JITs (`node bench/compare/run.mjs`).
-3. **100-block Ethereum mainnet replay (`bench/blocks/README.md`)** — offline replay of 100 contiguous Osaka mainnet blocks (`26,498,000`–`26,498,099`, `29,560` txs, `2.973B` gas, `zig build bench-blocks`).
+2. **Component microbenchmarks (`zig build bench-micro`)** — isolates hot internal subsystems (bytecode analysis, storage, dispatch, pools) without full transaction harness overhead.
+3. **Cross-EVM apples-to-apples suite (`bench/compare/README.md`) & `evm2` Criterion bridge** — in-process differentially verified comparison against `evm2`, `revm`, `evmone`, `ethrex`, `gevm`, `geth`, and Tier 2 JITs (`node bench/compare/run.mjs`), plus direct `alloy-rs/evm2` v1.0.0 Criterion integration ([`bench/compare/EVM2_CRITERION.md`](compare/EVM2_CRITERION.md)).
+4. **100-block Ethereum mainnet replay (`bench/blocks/README.md`)** — offline replay of 100 contiguous Osaka mainnet blocks (`26,498,000`–`26,498,099`, `29,560` txs, `2.973B` gas, `zig build bench-blocks`).
 
 No external `evmts/evm-benchmarks` checkout, runtime compiler, zbench, or RPC is needed for `zig build bench`.
 Run all commands from the repository root with Zig 0.17.1:
@@ -34,8 +35,9 @@ fork is recorded in JSON; there is no automatic fork substitution.
 
 ## Root build integration
 
-The root `build.zig` already wires `bench`, `bench-build`, `test-bench`,
-`bench-compare-build`, and `bench-blocks`. `bench/bench_step.zig` copies the EVM
+The root `build.zig` already wires `bench`, `bench-build`, `bench-micro`,
+`bench-micro-build`, `test-bench`, `bench-compare-build`, `bench-blocks`,
+`bench-blocks-build`, `bench-evm2-bridge`, and `bench-jit`. `bench/bench_step.zig` copies the EVM
 import graph into ReleaseFast modules without changing modules shared with tests
 or bindings and reuses the root build's generated Voltaire crypto archive.
 

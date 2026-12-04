@@ -34,10 +34,10 @@ Guillotine strictly separates two failure classes across **all** build modes:
 
 Unlike TigerBeetle, **Guillotine does not eagerly pre-allocate worst-case static memory inside `Evm.init` unless the consumer supplies a static/bounded allocator**.
 
-EVM worst-case limits are large (e.g., `arena_capacity_limit = 64 MiB`, `memory_limit = 16 MiB` per call depth up to 1,024). Eagerly committing that memory inside `Evm.init` would make lightweight or multi-instance hosts pay tens of megabytes per idle EVM handle. Instead, Guillotine starts small (`initial_call_arena_capacity = 64 KiB`) and stabilizes resident memory through reusable pools:
+EVM worst-case limits are large (e.g., `arena_capacity_limit = 4 MiB`, `memory_limit = 16 MiB` per call depth up to 1,024). Eagerly committing that memory inside `Evm.init` would make lightweight or multi-instance hosts pay tens of megabytes per idle EVM handle. Instead, Guillotine starts small (`initial_call_arena_capacity = 4 KiB`, `SlabPool.initial_slab_size = 32 KiB`) and stabilizes resident memory through reusable pools:
 
 - **`FrameMemoryPool`** (`src/memory/frame_memory_pool.zig`): reserves one address range per live call depth and grows memory inside it without copying. On Linux the range is `PROT_NONE` and pages are committed with `mprotect` as memory grows (`src/memory/reservation.zig`), so a 1,024-deep call chain is charged for what it writes (64 KiB per frame that touches memory) instead of 1,025 × 16 MiB, and runs under `vm.overcommit_memory=2` or `RLIMIT_DATA`; a refused commit is a host failure, never a crash. The pool retains up to `max_retained_buffers = 8` and decommits the unused tail of an oversized buffer at transaction end.
-- **`FrameStackPool`** (`src/evm.zig`): pools 64-byte-aligned 32 KiB stacks across nested frames (retaining up to 16). `execute_frame` takes and returns them in call order, so neither direction searches or calls an allocator.
+- **`FrameStackPool`** (`src/evm.zig`): pools 64-byte-aligned 32 KiB stacks across nested frames (2 inline root depths plus contiguous 16-stack heap chunks retaining up to `max_retained = 64`). `execute_frame` takes and returns them in call order, so neither direction searches or calls an allocator.
 - **`GrowingArenaAllocator`** (`src/evm_arena_allocator.zig`): grows on demand, retains up to `arena_capacity_limit` across transactions, and trims an arena that one call grew past that limit back to its initial size. The hard per-call limit is `MAX_ABSOLUTE_CAPACITY`.
 - **`DispatchCache`** (`src/evm.zig`): caches preprocessed bytecode schedules by code hash.
 
@@ -119,9 +119,9 @@ Guillotine's opcode handlers run on a `preserve_none` + `.always_tail` register-
 
 ---
 
-## 5. 70-Line Functions & 100-Column Lines Without Hurting Performance
+## 5. 70-Line Functions & 120-Column Lines Without Hurting Performance
 
-Guillotine adopts TigerStyle's **≤70-line function limit** and **≤100-column line limit** for new and refactored code because they can be achieved with **zero performance regression** (and often better L1 instruction-cache locality):
+Guillotine adopts TigerStyle's **≤70-line function limit** and **≤120-column line limit** (enforced by Uphill) for new and refactored code because they can be achieved with **zero performance regression** (and often better L1 instruction-cache locality):
 
 - **Hot-path helpers**: Mark small extracted helpers called from opcode handlers `inline` so LLVM produces identical register-allocated machine code.
 - **Cold / error paths**: Extract slow validation, logging, and error-formatting paths out of hot functions and annotate branches with `@branchHint(.cold)` or `@branchHint(.unlikely)`. Keeping cold code out-of-line shrinks the hot function's instruction footprint.
@@ -136,9 +136,9 @@ TigerStyle promotes zero external dependencies. Guillotine keeps its core EVM de
 | Dependency | Location | Language | Purpose | Why Not Pure Zig From Scratch? |
 |---|---|---|---|---|
 | **Zig Standard Library** | Zig `0.17.1` toolchain | Zig | Core runtime, allocators, hashing, build system | Core toolchain |
-| **`voltaire` (vendored)** | `lib/voltaire` | Zig + Rust | EVM primitives (`Address`, `U256`, RLP, gas constants) and Rust crypto wrappers (`keccak-asm`, `secp256k1`, pairing glue) | Shared Tevm primitives + assembly-accelerated Keccak & secp256k1 |
+| **`voltaire` (vendored)** | `lib/voltaire` | Zig + Rust | EVM primitives (`Address`, `U256`, RLP, gas constants) and Rust crypto wrappers (`keccak-asm`, `aws-lc-rs` P256VERIFY, pairing glue) | Shared Tevm primitives + assembly-accelerated Keccak & P256VERIFY |
 | **`ark` (`ark-bn254`, `ark-bls12-381`, `ark-ec`, `ark-ff`, `ark-serialize`)** | `lib/ark`, `Cargo.toml` | Rust | Elliptic-curve arithmetic & pairing precompiles (`0x06–0x08`, `0x0B–0x11`) | Audited constant-time / assembly-backed pairing cryptography |
-| **`blst` & `c-kzg`** | `lib/blst.zig`, `lib/c-kzg.zig` (via `lib/voltaire`) | C / Asm | EIP-4844 KZG point evaluation (`0x0A`) and BLS12-381 | Ethereum consensus-standard reference libraries |
+| **`blst` & `c-kzg`** | `lib/voltaire/lib/blst.zig`, `lib/voltaire/lib/c-kzg.zig` | C / Asm | EIP-4844 KZG point evaluation (`0x0A`, custom `<0.3 ms` `blst` verifier with lazy setup) and EIP-2537 BLS12-381 | Ethereum consensus-standard reference libraries |
 | **`foundry-compilers`** | `lib/foundry-compilers` | Rust | Compiling Solidity contracts in test suites (`lib/foundry.zig`) | Test/benchmark fixture compilation only; not linked into production EVM binaries |
 | **`zbench`, `clap`** | `build.zig.zon` (`.lazy = true`) | Zig | Optional CLI/benchmark helpers | Lazy dependencies—never fetched by library consumers |
 

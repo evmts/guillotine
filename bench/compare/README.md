@@ -1,11 +1,11 @@
 # Cross-EVM Apples-to-Apples Benchmarks
 
-Reproducible, in-process cross-EVM benchmark harness comparing **Guillotine** against the fastest modern EVM implementations, including the revm/alloy team's new **`alloy-rs/evm2`**, **`bluealloy/revm`**, **`ipsilon/evmone`** (Advanced & Baseline), **`lambdaclass/ethrex` (LEVM)**, **`Giulio2002/gevm`**, **`ethereum/go-ethereum` (geth)**, and the native JIT tier (**Guillotine ARM64 JIT**, **`evm2-jit`**, **`revmc`**).
+Reproducible, in-process cross-EVM benchmark harness comparing **Guillotine** against the fastest modern EVM implementations, including the revm/alloy team's **`alloy-rs/evm2`** (`v1.0.0`), **`bluealloy/revm`**, **`ipsilon/evmone`** (Advanced & Baseline), **`lambdaclass/ethrex` (LEVM)**, **`Giulio2002/gevm`**, **`ethereum/go-ethereum` (geth)**, and the native JIT tier (**Guillotine AArch64 + x86_64 JIT**, **`evm2-jit`**, **`revmc`**).
 
 ## Design Principles for Legitimacy
 
 1. **Zero CLI startup overhead:** Every engine runs **in-process** with a high-resolution monotonic clock wrapping only the EVM transaction execution. No `hyperfine` per-tx process-spawn inflation.
-2. **Non-cherry-picked public fixtures:** 21 of 25 workloads are pulled verbatim from [`alloy-rs/evm2`](https://github.com/alloy-rs/evm2) (`data/*.json`, pinned SHA in `versions.json`), spanning classic compute benchmarks (`snailtracer`, `erc20_transfer`, `hash_10k`, `fibonacci`, `factorial`, `bswap64`, `counter`), real Mainnet DeFi contracts (`weth`, `usdc_proxy`, `fiat_token`, `uniswap_v2_pair`, `uniswap_v3_pool`, `seaport`, `curve_stableswap`, `burntpix`, `push0_proxy`), and precompiles (`ecrecover`, `sha256`, `modexp`, `bn254_pairing`, `bls12_381`), plus 4 targeted hot-loop workloads (`loop_arithmetic`, `loop_memory`, `loop_storage`, `loop_staticcall`).
+2. **Non-cherry-picked public fixtures:** 45 canonical workloads combining real Mainnet DeFi contracts, classic compute benchmarks, and precompile fixtures pulled verbatim from [`alloy-rs/evm2`](https://github.com/alloy-rs/evm2) (`v1.0.0`, pinned SHA `3f3238d4ec87` in `versions.json`) with targeted hot-loop (`loop_arithmetic`, `loop_memory`, `loop_storage`, `loop_staticcall`) and stress/critique workloads (`cold_large_contract`, `loop_keccak_unique`, `loop_transient_storage`, `deep_call_revert`, `loop_create2_deploy`), plus per-process Peak RSS (`ru_maxrss`) tracking.
 3. **0-tolerance differential verification gate:** Every timed sample on every engine is verified against canonical consensus for `success == true`, **exact `gas_used`** (0-gas tolerance), and **byte-for-byte `output_hex`** (where exposed). Any engine that diverges or fails on a workload is explicitly marked `MISMATCH` / `FAILED`, excluded from geometric means, and reported in the audit table.
 4. **Warm vs. Cold separation:**
    - **Warm steady-state:** Bytecode is pre-loaded/analyzed where supported; every measured transaction starts from an identical clean pre-state snapshot (zero state accumulation).
@@ -42,16 +42,16 @@ Outputs are written to:
 - `bench/compare/results/RESULTS.md` — Markdown comparison tables and differential verification audit
 - `bench/compare/results/report.html` — self-contained interactive HTML report
 
-The checked-in [Markdown](RESULTS.md) and [HTML](report.html) reports record the verified `e2a19f64` Apple M3 Max and Linux x86_64 runs. The [Linux evm2 interpreter results](../../docs/public/benchmarks/evm2-linux.md) give paired `evm2` stable vs. nightly timings and build provenance.
+The checked-in [Markdown](RESULTS.md) and [HTML](report.html) reports record the verified 45-workload Linux x86_64 run (with `evm2` v1.0.0 and Peak RSS), and [EVM2_CRITERION.md](EVM2_CRITERION.md) records the direct `alloy-rs/evm2` Criterion harness comparison. The [Linux evm2 interpreter results](../../docs/public/benchmarks/evm2-linux.md) give paired `evm2` stable vs. nightly timings and build provenance.
 
 ## evm2 interpreter builds
 
-Both runners use evm2 `e80df9c46a8240b056a076ab930b1c5ecf7f1e47`, locked dependencies and the same native release flags. The build checks Cargo's active evm2 cfg before writing a receipt for each executable.
+Both runners use pinned `alloy-rs/evm2` (`3f3238d4ec87`, v1.0.0 in `versions.json`), locked dependencies and the same native release flags. The build checks Cargo's active evm2 cfg before writing a receipt for each executable.
 
 | Compiler and interpreter | Dispatch cfg | Executable |
 | --- | --- | --- |
-| evm2 stable (Rust 1.100.1, native 64-bit auto selection) | `dispatch_packed` | `bench/compare/bin/compare-evm2-stable` |
-| evm2 nightly (nightly-2026-11-28, explicit tail-call selection) | `tco` | `bench/compare/bin/compare-evm2-nightly` |
+| evm2 stable (Rust 1.100.1, v1.0.0 default) | `dispatch_match` | `bench/compare/bin/compare-evm2-stable` |
+| evm2 nightly (dated nightly, explicit tail-call selection) | `tco` | `bench/compare/bin/compare-evm2-nightly` |
 
 The report checks exit status, gas and complete return bytes across both variants for each workload and mode. The stable results keep the `evm2` key and remain the `*_vs_evm2` baseline. LLVM JIT uses its own `compare-evm2-jit` executable and the `evm2-jit` key.
 

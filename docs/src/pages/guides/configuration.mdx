@@ -59,7 +59,7 @@ Verified against `src/evm_config.zig`.
 | `stack_size` | `1024` | Stack slots. Smaller stacks shrink the frame. |
 | `memory_initial_capacity` | `4096` | Bytes pre-allocated per frame's memory. |
 | `memory_limit` | `0xFFFFFF` | 16 MiB per-frame memory ceiling. |
-| `arena_capacity_limit` | `64 * 1024 * 1024` | Most scratch-arena capacity kept between calls. One call may use more; the arena is trimmed afterwards. |
+| `arena_capacity_limit` | `4 * 1024 * 1024` | Most scratch-arena capacity kept between calls (`4 MiB`). One call may use more; the arena is trimmed afterwards. |
 | `loop_quota` | `1_000_000` in Debug/ReleaseSafe, `null` otherwise | Analysis-loop safety bound. |
 | `WordType` | `u256` | EVM word type. |
 

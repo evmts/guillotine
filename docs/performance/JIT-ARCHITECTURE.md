@@ -25,11 +25,11 @@ See [Benchmarks and native JIT](../src/pages/guides/benchmarks-and-jit.mdx) for 
 ## 2. Core JIT Upgrades
 
 ### 2.1 Wire `src/jit/` into `Evm` (`src/jit/evm_bridge.zig` + `src/evm.zig`)
-- Add comptime `enable_jit: bool = false` and `jit_hot_threshold: u16 = 2` to `EvmConfig`. When `enable_jit == false`, zero bytes and zero instructions are added to `Evm`.
-- Add `jit_bridge: JitBridge(Self)` field on `Evm` when `enable_jit == true` (matching `bench/compare/runners/guillotine/main.zig`'s existing `@hasField(EvmType, "jit_bridge")` hook!).
-- `JitBridge` owns a fork-keyed `JitCache` (`capacity = 256`, `hot_threshold = config.jit_hot_threshold`) and constructs `JitContext` directly over the `Evm`'s pooled `FrameStackPool` buffer and `FrameMemoryPool` reservation (zero per-call heap allocation!).
-- On `ExitCode.fallback`, `Evm` seamlessly replays the frame on Tier 1 (`Frame`) with identical entry state (guaranteed by `RunGuard` for pure calls, and by disabling fallback once any host side-effect has executed!).
-- Wire `bench/compare/runners/guillotine/main.zig` so `guillotine-jit` compiles with `.enable_jit = true` and reports genuine native JIT compile + execution timings!
+- Comptime `enable_jit: bool = false`, `jit_hot_threshold: u32 = 2`, and `jit_cache_capacity: usize = 64` live on `EvmConfig`. When `enable_jit == false`, zero bytes and zero instructions are added to `Evm`.
+- `jit_bridge: JitBridge(Self)` field on `Evm` when `enable_jit == true` (matching `bench/compare/runners/guillotine/main.zig`'s `@hasField(EvmType, "jit_bridge")` hook).
+- `JitBridge` owns a fork-keyed `JitCache` (`capacity = config.jit_cache_capacity`, default `64`, backed by a refcounted 4 KiB-aligned 256 KiB `MAP_JIT` `ExecPool` in `src/jit/jit_mem.zig`) and constructs `JitContext` directly over the `Evm`'s pooled `FrameStackPool` buffer and `FrameMemoryPool` reservation (zero per-call heap allocation).
+- On `ExitCode.fallback`, `Evm` seamlessly replays the frame on Tier 1 (`Frame`) with identical entry state (guaranteed by `RunGuard` for pure calls, and by disabling fallback once any host side-effect has executed).
+- `bench/compare/runners/guillotine/main.zig` compiles `guillotine-jit` with `.enable_jit = true` and reports genuine native JIT compile + execution timings.
 
 ### 2.2 High-Speed AArch64 Codegen Upgrades (`src/jit/lower.zig`, `src/jit/codegen.zig`, `src/jit/analysis.zig`)
 
@@ -41,8 +41,8 @@ See [Benchmarks and native JIT](../src/pages/guides/benchmarks-and-jit.mdx) for 
    - `PUSH target + JUMP`: direct unconditional `b target`.
    - Constant folding of `PUSH a; PUSH b; ADD/SUB/MUL/SHL` directly at compile time.
 
-2. **Intra-Block Register Stack Window + 64-Bit Narrow-Word Specialization (`src/jit/vstack.zig`):**
-   - Maintain a compile-time **virtual stack** across straight-line fallthrough and static loop entries. Static loop edges may carry up to three stack items in registers. Other control transfers materialize stack values as needed:
+2. **Intra-Block Register Stack Window + Static-Jump Carry + 64-Bit Narrow-Word Specialization (`src/jit/vstack.zig`):**
+   - Maintain a compile-time **virtual stack** across straight-line fallthrough, static loop entries, and forward unconditional static `PUSH;JUMP` targets (`block.carry` in `analysis.zig`), carrying up to three stack items directly in registers without store/reload roundtrips. Other control transfers materialize stack values as needed:
      - Each virtual slot is one of:
        - `.const_u256(val)` — deferred constant (never written to memory unless spilled or consumed by a non-specialized op!)
        - `.reg_u64(reg)` — **known 64-bit narrow value** (upper 3 limbs are statically guaranteed zero!) held in a single ARM64 general-purpose register (`x0–x13` and callee-saved `x26–x28`)!
@@ -57,16 +57,12 @@ See [Benchmarks and native JIT](../src/pages/guides/benchmarks-and-jit.mdx) for 
        - `DUP1..DUP16` / `SWAP1..SWAP16` on virtual stack entries → **ZERO emitted instructions** (pure compile-time slot permutation!!).
 
 3. **Inline Fast-Path Memory & Calldata Lowering:**
-   - **`MLOAD` / `MSTORE` / `MSTORE8`:** When offset is `.const_u256(off)` or `.reg_u64(off)` and `off + 32 <= ctx.memory_len` (one compare against `x_mem_len`!), load/store directly with ARM64 `ldp`/`rev` or `rev`/`stp` in **6 instructions — zero C helper call, zero gas recalculation!** Only branch to the slow-path C helper when `off + 32 > memory_len` (memory expansion).
-   - **`CALLDATALOAD`:** Inline bounds check `off + 32 <= ctx.calldata_len` → direct `ldp` + `rev` from `ctx.calldata_ptr + off`; slow path only for truncated tail/OOB!
-   - **Pin `memory_ptr` and `memory_len` in registers** (or reload only after `memory_grow` helper returns).
+   - **`MLOAD` / `MSTORE` / `MSTORE8`:** Fused `LDP` ptr+len bounds checks in `fast_paths.zig` (`boundsCheckWithPtr`) test `off + 32 <= ctx.memory_len` and load/store directly with ARM64 `ldp`/`rev` or `rev`/`stp` (zero C helper call, zero gas recalculation; `known_mem_bound` and `seg_remaining_gas` coalesce across consecutive memory/gas ops). Only branch to the slow-path C helper when `off + 32 > memory_len` (memory expansion).
+   - **`CALLDATALOAD`:** Fused `LDP` ptr+len bounds check `off + 32 <= ctx.calldata_len` → direct `ldp` + `rev` from `ctx.calldata_ptr + off`; slow path only for truncated tail/OOB.
+   - **`DIV` / `MOD` / `SDIV` / `SMOD` / `SHL` / `SHR` / `SAR` / `BYTE` / `CLZ`:** Constant `DIV`/`MOD`/`SDIV`/`SMOD`/`SAR`/`SIGNEXTEND`/`EXP` folding & Hacker's Delight `signedMagic64` / power-of-2 shift lowering for const signed `SDIV`, plus dynamic `hi_limbs == 0` 64-bit hardware `udiv`/`sdiv` fast paths and inline `CLZ`.
 
-4. **Inline Fast-Path `DIV` / `MOD` / `SHL` / `SHR` / `SAR` / `BYTE` / `CLZ`:**
-   - Even for dynamic 256-bit inputs, check `hi_limbs == 0` → single ARM64 `udiv` (`~3 ns` vs C helper call + 256-bit division `~40 ns`)!
-   - Inline `CLZ` (Osaka EIP-7939) directly with ARM64 `clz` instruction chain (zero helper call!).
-
-### 2.3 Full Stateful Host Trampolines (`src/jit/host_helpers.zig`)
-Extend `RuntimeHelpers` and `JitContext` with optional host trampoline function pointers (when `ctx.host_ctx != null`), enabling **ALL mainnet DeFi contracts** (`erc20_transfer`, `uniswap_v3_pool`, `curve_stableswap`, `weth`, `seaport`, `fiat_token`, `usdc_proxy`, `loop_storage`, `loop_staticcall`) to JIT-compile and run natively!
+### 2.3 Inline Environment Opcodes & Full Stateful Host Trampolines (`src/jit/host_trampolines.zig`)
+All 10 environment opcodes (`ORIGIN`, `GASPRICE`, `COINBASE`, `TIMESTAMP`, `NUMBER`, `PREVRANDAO`, `GASLIMIT`, `CHAINID`, `BASEFEE`, `BLOBBASEFEE`) inline directly from `JitContext` on both AArch64 and x86_64 (64-bit scalars stay narrow in `.reg64`). `RuntimeHelpers` and `JitContext` additionally provide stateful host trampolines (when `ctx.host_ctx != null`), enabling **ALL mainnet DeFi contracts** (`erc20_transfer`, `uniswap_v3_pool`, `curve_stableswap`, `weth`, `seaport`, `fiat_token`, `usdc_proxy`, `loop_storage`, `loop_staticcall`) to JIT-compile and run natively!
 
 Host trampolines (using C calling convention, updating `ctx.gas_remaining` and `ctx.stack_ptr`, returning `0` or `ExitCode`):
 - **Environment/Context (cheap inline or tiny helper):** `ADDRESS`, `ORIGIN`, `CALLER`, `CALLVALUE`, `GASPRICE`, `COINBASE`, `TIMESTAMP`, `NUMBER`, `PREVRANDAO`, `GASLIMIT`, `CHAINID`, `BASEFEE`, `BLOBBASEFEE`, `SELFBALANCE`, `BALANCE`, `BLOCKHASH`, `BLOBHASH`, `CODESIZE`, `CODECOPY`, `CALLDATACOPY`, `EXTCODESIZE`, `EXTCODEHASH`, `EXTCODECOPY`, `RETURNDATASIZE`, `RETURNDATACOPY`.

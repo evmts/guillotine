@@ -6,18 +6,19 @@ Compiler from EVM bytecode to AArch64 and x86-64 machine code, with no dependenc
 
 - **`root.zig`**: public API (`compile`, `assemble`, `Program`, `Assembly`, `RunGuard`, `Options`, `Fork`, `JitCache`, `ExitCode`, `JitContext`, `RuntimeHelpers`, `HostHelpers`, `Frame`) and limits (`stack_capacity = 1024`, `instruction_limit = 300_000_000`).
 - **`options.zig`**: `Options` (fork-gated opcodes, EXP byte gas, `stateful`, `instruction_budget`) and `Options.forFork`.
-- **`analysis.zig`**: opcode shapes, on-demand instruction decoding (`Instr`, 4 bytes), basic blocks (`Block`, 14 bytes).
+- **`analysis.zig`**: opcode shapes, on-demand instruction decoding (`Instr`, 4 bytes), basic blocks (`Block`, 14 bytes), loop-header and forward static `PUSH;JUMP` register-carry analysis.
 - **`vstack.zig`**: the per-block virtual stack and register allocator (`VVal`: constant, 64-bit register, four-limb registers, memory slot).
-- **`lower.zig`**: arithmetic on register limbs. A limb known to be zero costs no register and no instruction.
-- **`ops.zig`**: per-opcode emission on the virtual stack: constant folding, comparisons fused with `JUMPI`, constant shifts, `CLZ`.
-- **`fast_paths.zig`**: inline `MLOAD`, `MSTORE`, `MSTORE8`, short constant-size `MCOPY`, `CALLDATALOAD`, `DIV`, `MOD`, `SDIV`, `SMOD` with shared out-of-line slow paths.
-- **`codegen.zig`**: blocks, gas segments, control flow, helper and host calls, the optional jump table, branch patching.
-- **`compiler.zig`**: `assemble` and `assembleX86_64` (emit machine code on any host), `compile` (maps code for a supported native host), `RunGuard` (context checks and the fallback contract).
+- **`lower.zig`**: AArch64 arithmetic on register limbs (including Hacker's Delight const signed `SDIV` magic). A limb known to be zero costs no register and no instruction.
+- **`ops.zig`**: per-opcode emission on the virtual stack: constant folding, comparisons fused with `JUMPI`, constant shifts, `CLZ`, and all 10 inlined environment opcodes.
+- **`fast_paths.zig`**: inline `MLOAD`, `MSTORE`, `MSTORE8` (with fused `LDP` ptr+len bounds checks), short constant-size `MCOPY`, `CALLDATALOAD`, `DIV`, `MOD`, `SDIV`, `SMOD` with shared out-of-line slow paths.
+- **`codegen.zig`**: AArch64 blocks, gas segments, control flow, helper and host calls, the optional jump table, branch patching.
+- **`x86_64_codegen.zig`** / **`x86_64_lower.zig`**: x86-64 System V ABI GPR register-allocated code generator, loop-carried GPRs, inline SSE `MCOPY`, and all 10 inlined env opcodes.
+- **`compiler.zig`**: `assemble` and `assembleX86_64` (emit machine code on any host), `compile` (maps code for AArch64 and x86-64 native hosts), `RunGuard` (context checks and the fallback contract).
 - **`runtime_helpers.zig`**: default helpers the native code calls (division, EXP, memory, KECCAK256, RETURN).
 - **`host_trampolines.zig`**: the table of stateful opcodes and their nullable C-ABI trampolines (`HostHelpers`).
 - **`evm_bridge.zig`**: `JitBridge(Evm)`: the compiled-program cache of one `Evm`, and trampolines that run the interpreter's own opcode handlers on the frame. The only file here that imports the EVM.
 - **`arm64_emitter.zig`** / **`x86_64_emitter.zig`**: instruction encoders. Each backend has its own code generator.
-- **`jit_mem.zig`**: executable pages with W^X (`MAP_JIT` on macOS, `mprotect` elsewhere).
+- **`jit_mem.zig`**: executable pages with W^X (`MAP_JIT` + refcounted 4 KiB-aligned 256 KiB `ExecPool` on macOS, `mprotect` elsewhere).
 - **`jit_cache.zig`**: bounded LRU cache of compiled programs with a dense hash index and a reusable compile arena.
 
 ## AArch64 code generation
@@ -54,7 +55,7 @@ calls: materialize the window before context helpers and host trampolines
 
 ## `Evm` integration
 
-`EvmConfig.enable_jit` (default `false`) adds `Evm.jit_bridge`. `jit_hot_threshold` (default 2) is the number of calls of one code hash before it compiles; `jit_cache_capacity` (default 64) bounds the cache. The bridge runs only on AArch64 hosts with 256-bit words, the 1024-item stack, gas checks on, and no tracer or inspector; every other configuration interprets.
+`EvmConfig.enable_jit` (default `false`) adds `Evm.jit_bridge`. `jit_hot_threshold` (default 2) is the number of calls of one code hash before it compiles; `jit_cache_capacity` (default 64) bounds the cache. The bridge runs on AArch64 and x86-64 hosts with 256-bit words, the 1024-item stack, gas checks on, and no tracer or inspector; every other configuration interprets.
 
 `Evm.execute_frame` builds its `Frame` and offers it to `JitBridge.tryExecute`. Native code runs on that frame's stack buffer and memory. Each trampoline runs the interpreter's handler for its opcode on the frame, after charging the opcode's static gas, so storage, logs, calls, creates and memory expansion have one implementation and one gas schedule in both tiers. A frame that starts natively finishes natively: no trampoline returns `fallback`, so no side effect runs twice.
 
@@ -81,7 +82,7 @@ When `run` returns `.fallback`, `gas_remaining`, `stack_ptr`, `memory_len` and `
 
 The differential suite also runs arbitrary byte strings mapped onto the opcode subset, so jumps land in PUSH data, on truncated PUSHes and past the end of the code.
 
-`verify/smt/run_smt_suite.py` proves four `jit_*` theorems over the pinned sources: the EXP byte count equals the interpreter's and its gas cannot overflow, the capped block stack bounds decide exactly like the uncapped ones, `mappedLen` rounds without overflow, and the first cache probe slot is in range.
+`verify/smt/run_smt_suite.py` proves ten `jit_*` theorems over the pinned sources: narrow-word `ADD`/`SUB`/`CMP` and small-constant `ADD`/`SUB` equivalences, power-of-two `MUL` shift equivalence, EXP byte count and overflow-free gas, capped block stack bounds, `mappedLen` page rounding, and first cache probe slot bounds.
 
 `zig build bench-jit -Doptimize=ReleaseFast` prints emitted size, compile time, peak temporary allocation and cache lookup cost.
 

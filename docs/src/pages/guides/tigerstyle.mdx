@@ -25,7 +25,7 @@ Untrusted EVM inputs (adversarial bytecode, calldata, invalid jumps, gas exhaust
 
 Guillotine does **not** perform eager upfront static allocation inside `Evm.init` unless the consumer supplies a static/bounded allocator.
 
-Eagerly allocating worst-case EVM buffers (`64 MiB` arena + per-depth memory) inside every `Evm` instance would make lightweight or multi-instance hosts pay tens of megabytes per idle handle. Instead, Guillotine starts small (`64 KiB` call arena) and stabilizes memory through reusable pools (`FrameMemoryPool`, `FrameStackPool`, `GrowingArenaAllocator`, `DispatchCache`).
+Eagerly allocating worst-case EVM buffers (`4 MiB` retained arena + per-depth memory up to `16 MiB` × `1,024`) inside every `Evm` instance would make lightweight or multi-instance hosts pay tens of megabytes per idle handle. Instead, Guillotine starts small (`4 KiB` call arena, `32 KiB` initial slab) and stabilizes memory through reusable pools (`FrameMemoryPool`, `FrameStackPool`, `GrowingArenaAllocator`, `DispatchCache`).
 
 ### Expected Production Pattern: Pool of `Evm` Instances
 
@@ -94,8 +94,8 @@ Guillotine intentionally uses audited consensus cryptography rather than re-impl
 | Dependency | Location | Purpose |
 | --- | --- | --- |
 | **Zig stdlib (`0.17.1`)** | Toolchain | Core runtime, allocators, HW-accelerated SHA-256, build system |
-| **`voltaire` (vendored)** | `lib/voltaire` | EVM primitives (`Address`, `U256`, RLP), pure-Zig `secp256k1` (`ECRECOVER`), `MODEXP`, `BLAKE2F`, `P256VERIFY`, plus Rust `libcrypto_wrappers` (`keccak-asm`, `ark-bn254`, `ark-bls12-381`) |
-| **`blst` & `c-kzg`** | `lib/voltaire/lib/blst.zig`, `lib/voltaire/lib/c-kzg.zig` | EIP-4844 KZG point evaluation (`0x0A`) and BLS12-381 (`0x0B–0x11`) |
+| **`voltaire` (vendored)** | `lib/voltaire` | EVM primitives (`Address`, `U256`, RLP), pure-Zig `secp256k1` (`ECRECOVER`), `MODEXP`, `BLAKE2F`, pure-Zig fallback `P256VERIFY`, plus Rust `libcrypto_wrappers` (`keccak-asm`, `aws-lc-rs` P256VERIFY, `ark-bn254`, `ark-bls12-381`) |
+| **`blst` & `c-kzg`** | `lib/voltaire/lib/blst.zig`, `lib/voltaire/lib/c-kzg.zig` | EIP-4844 KZG point evaluation (`0x0A`, custom `<0.3 ms` `blst` verifier with lazy setup) and EIP-2537 BLS12-381 (`0x0B–0x11`) |
 | **`foundry-compilers`** | `lib/foundry-compilers` | Solidity compilation for tests/benchmarks only (not linked into production EVM builds) |
 | **`zbench`, `clap`** | `build.zig.zon` (`.lazy = true`) | Optional CLI/benchmark tooling, never fetched by library consumers |
 

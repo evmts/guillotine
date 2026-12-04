@@ -205,15 +205,18 @@ docs/
 | `zig build` | Build the project (requires stock Zig `0.17.1`) |
 | `zig build test` | Run self-contained suites (unit, opcodes, integration, layer2, precompiles, fusions, modexp, fuzz, jit) |
 | `zig build state-tests -Doptimize=ReleaseSafe` | Run official EEST state tests (`66,652 / 66,652` Frontier → Osaka) |
-| `zig build verify` | Run formal verification (`verify-ir`, `verify-smt`, `verify-lean`) |
+| `zig build verify` | Run formal verification (`verify-ir`, `verify-smt`, `verify-lean`, `verify-zean`) |
 | `zig build verify-zean` | Run Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`24` kernels / `55` audited theorems) |
-| `zig build verify-lean` | Run hand-authored Lean `4.35.0` proofs & executable spec |
+| `zig build verify-lean` | Run hand-authored Lean `4.35.0` proofs (`9` modules / `129` theorems) & executable spec |
 | `zig build test-lean-diff -Doptimize=ReleaseSafe` | Run Zig↔Lean `4.35.0` differential fuzzer (`116,384 / 116,384`) |
 | `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` | Run multi-threaded structure-aware + havoc fuzzer |
 | `zig build bench` | Run in-repo ReleaseFast benchmarks |
+| `zig build bench-micro` | Run component microbenchmarks (bytecode, storage, dispatch, pools) |
+| `zig build bench-blocks` | Replay 100 pinned Ethereum mainnet blocks (`--threads N` for Block-STM) |
 | `node bench/compare/run.mjs` | Run cross-EVM apples-to-apples benchmarks (`evm2`, `revm`, `evmone`, `ethrex`, `gevm`, `geth`, JITs) |
 | `zig build test-unit` | Run unit tests |
 | `zig build test-opcodes` | Run opcode differential tests |
+| `zig build test-evmc` | Run EVMC ABI v12 integration tests |
 
 ## Project Conventions
 

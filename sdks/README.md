@@ -6,7 +6,7 @@ Guillotine officially ships four integration surfaces:
 | --- | --- | --- |
 | Zig native bindings | Repository root, `src/root.zig` | Import `evm`, `voltaire`, `crypto`, `precompiles`, and `layer2` directly from Zig. |
 | EVMC ABI v12 | [`c/include/evmc_guillotine.h`](c/include/evmc_guillotine.h), `src/evmc_c_api.zig` | Drop-in EVMC v12 VM (`evmc_create_guillotine`) for Ethereum clients. |
-| C ABI v2 | [`c/`](c/), `src/evm_c_api.zig` | Embed the native EVM with external state callbacks or build custom language SDKs. |
+| C ABI v4 | [`c/`](c/), `src/evm_c_api.zig` | Embed the native EVM with external state callbacks, execution tiers, Block-STM parallel blocks, or build custom language SDKs. |
 | `@tevm/guillotine` TypeScript package | [`typescript/`](typescript/) | Call the native EVM from **Node.js ≥ 20** (Node-API `guillotine.node`) or **Bun ≥ 1.1** (Node-API or `bun:ffi`). |
 
 The C, EVMC, and TypeScript APIs are in beta.
@@ -36,7 +36,7 @@ zig build static
 
 Native artifacts are installed under `zig-out/lib/`:
 
-- C ABI v2 shared: `libguillotine_ffi.dylib` on macOS, `libguillotine_ffi.so` on Linux.
+- C ABI v4 shared: `libguillotine_ffi.dylib` on macOS, `libguillotine_ffi.so` on Linux.
 - Node-API addon: `guillotine.node`.
 - EVMC v12 shared: `libguillotine_evmc.dylib` on macOS, `libguillotine_evmc.so` on Linux.
 - Static: `libguillotine_ffi_static.a`.
@@ -50,7 +50,7 @@ and language templates.
 
 ```sh
 zig build test-evmc                    # EVMC ABI v12 integration tests
-make -f sdks/c/Makefile test           # C ABI v1 + v2, layout, and safety tests
-cd sdks/typescript && bun test         # Bun FFI & Node-API TypeScript tests (341 tests)
+make -f sdks/c/Makefile test           # C ABI v1–v4, layout, and safety tests
+cd sdks/typescript && bun test         # Bun FFI & Node-API TypeScript tests (353 tests)
 cd sdks/typescript && npm run test:node # Node.js native Node-API E2E tests
 ```

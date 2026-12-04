@@ -154,14 +154,17 @@ Use `zig build test` not `zig test`. Common error: "primitives" package requires
 
 ### Key Components
 
-**Core**: evm.zig, frame.zig, stack.zig, memory.zig, dispatch.zig
-**Handlers**: handlers_*.zig (arithmetic, bitwise, comparison, context, jump, keccak, log, memory, stack, storage, system)
-**Synthetic**: handlers_*_synthetic.zig (fused ops)
-**State**: database.zig, journal.zig, access_list.zig, memory_database.zig (`src/storage/`)
-**External**: call_params.zig, call_result.zig (`src/frame/`); precompiles live in the vendored `lib/voltaire/src/precompiles/` and are imported as the `precompiles` module
-**Bytecode**: bytecode.zig, bytecode_analyze.zig, bytecode_stats.zig
-**Infrastructure**: tracer.zig, hardfork.zig, eips.zig
-**Tracer**: minimal_evm.zig (MinimalEvm, the reference interpreter), pc_tracker.zig, minimal_evm_sync.zig (Frame/MinimalEvm sync)
+**Core**: `evm.zig`, `tx_runner.zig`, `evm_config.zig`, `frame.zig`, `tco_tier0.zig`, `baseline_interpreter.zig`, `block_schedule.zig`, `stack.zig`, `memory.zig`, `dispatch.zig`, `core/verified_ops.zig`
+**Handlers**: `handlers_*.zig` (arithmetic, bitwise, comparison, context, jump, keccak + `keccak_cache.zig`, log, memory, stack, storage, system)
+**Synthetic**: `handlers_*_synthetic.zig` (fused ops)
+**Native JIT**: `src/jit/` (zero-LLVM AArch64 + x86_64 register-allocated Tier 2 JIT, `MAP_JIT ExecPool`, host trampolines)
+**Parallel & L2**: `src/block/` (deterministic Block-STM parallel executor), `src/layer2/` (OP Stack, Base, experimental Arbitrum Nitro)
+**State**: `database.zig`, `slot_store.zig`, `undo_log.zig`, `journal.zig`, `access_list.zig`, `memory_database.zig` (`src/storage/`)
+**Bindings**: `evm_c_api.zig` & `evm_c_api_block.zig` (C ABI v1–v4), `evmc_c_api.zig` (EVMC ABI v12)
+**External**: `call_params.zig`, `call_result.zig` (`src/frame/`); precompiles live in the vendored `lib/voltaire/src/precompiles/` and are imported as the `precompiles` module
+**Bytecode**: `bytecode.zig`, `bytecode_analyze.zig`, `bytecode_stats.zig`
+**Infrastructure**: `tracer.zig`, `hardfork.zig`, `eips.zig`, `internal/safety_counter.zig`, `internal/slab_pool.zig`
+**Tracer**: `minimal_evm.zig` (MinimalEvm, the reference interpreter), `pc_tracker.zig`, `minimal_evm_sync.zig` (Frame/MinimalEvm sync)
 
 ### Import Rules
 
@@ -484,15 +487,21 @@ Key Steps:
   test-modexp                  Run vendored ModExp arithmetic and precompile tests
   test-precompiles             Run precompile integration tests (SHA256..KZG point evaluation)
   test-fusions                 Run focused fusion tests (unit + dispatch + differential)
-  test-layer2                  Run Layer 2 (Base & OP Stack) unit tests
-  test-fuzz                    Run all Zig fuzz targets (--fuzz on Linux for coverage-guided fuzzing)
+  test-layer2                  Run Layer 2 (OP Stack, Base & Arbitrum) unit tests
+  test-fuzz                    Run all 14 Zig fuzz targets (--fuzz on Linux for coverage-guided fuzzing)
   fuzz-campaign                Run the multi-threaded fuzz campaign (-- --seconds=N --threads=M)
+  test-jit                     Run native AArch64 & x86_64 JIT tests (src/jit, test/jit)
+  test-evmc                    Run EVMC ABI v12 integration tests
   test-lean-diff               Differential fuzz against the Lean 4 reference specification
   test-fixtures-differential   Run differential tests for benchmark fixtures (ERC20, etc.)
   bench / bench-build          Run / build the self-contained ReleaseFast benchmark runner
+  bench-micro / bench-micro-build  Run / build the component microbenchmark runner
+  bench-blocks / bench-blocks-build  Replay / build the 100-block Ethereum mainnet benchmark
+  bench-compare-build / bench-evm2-bridge  Build cross-EVM compare runner / alloy-rs/evm2 Criterion C-ABI bridge
+  bench-jit                    Run the JIT compile-side benchmark
   test-bench                   Check benchmark statistics, CLI, and workload construction
-  shared / static              Build the C FFI shared / static library
-  verify / verify-smt / verify-ir / verify-lean / verify-zean   Formal verification suite (dual Zean direct Zig AIR + hand-authored Lean 4, SMT, LLVM IR)
+  shared / static / evmc / napi  Build C FFI shared/static, EVMC v12, and Node-API libraries
+  verify / verify-smt / verify-ir / verify-lean / verify-zean   Formal verification suite (24 Zean kernels / 55 audited theorems, 9 GuillotineVerify modules / 129 theorems, 101 SMT proofs / 132 pins, 23 LLVM IR pairs)
 
 Options:
   --release[=mode]             Release mode: fast, safe, small
