@@ -2999,40 +2999,53 @@ pub fn Evm(config: EvmConfig) type {
             }
 
             const tracer_steps = tracer.steps.items;
-            log.debug("convertTracerToExecutionTrace: Converting {d} tracer steps", .{tracer_steps.len});
-            var trace_steps = try allocator.alloc(call_result.TraceStep, tracer_steps.len);
-            errdefer allocator.free(trace_steps);
-
-            var allocated_count: usize = 0;
-            errdefer {
-                for (trace_steps[0..allocated_count]) |*step| step.deinit(allocator);
+            if (tracer_steps.len == 0) {
+                return call_result.ExecutionTrace{
+                    .steps = &[_]call_result.TraceStep{},
+                    .allocator = allocator,
+                };
             }
+            log.debug("convertTracerToExecutionTrace: Converting {d} tracer steps", .{tracer_steps.len});
+
+            const shared_pool = if (@hasField(@TypeOf(tracer.*), "stack_pool")) tracer.stack_pool else null;
+            var owns_steps_slice = true;
+            const trace_steps: []call_result.TraceStep = if (shared_pool) |pool| blk: {
+                if (pool.refcount == 1) {
+                    if (pool.trace_steps_buf.len < tracer_steps.len) {
+                        const new_buf = try allocator.alloc(call_result.TraceStep, tracer_steps.len);
+                        if (pool.trace_steps_buf.len > 0) allocator.free(pool.trace_steps_buf);
+                        pool.trace_steps_buf = new_buf;
+                    }
+                    owns_steps_slice = false;
+                    break :blk pool.trace_steps_buf[0..tracer_steps.len];
+                }
+                break :blk try allocator.alloc(call_result.TraceStep, tracer_steps.len);
+            } else try allocator.alloc(call_result.TraceStep, tracer_steps.len);
 
             for (tracer_steps, 0..) |tracer_step, i| {
-                // A step is counted, and freed by the cleanup above, only once it is
-                // complete. Until then its parts are freed here.
-                const opcode_name = try allocator.dupe(u8, tracer_step.opcode_name);
-                errdefer allocator.free(opcode_name);
-                const stack = try allocator.dupe(u256, tracer_step.stack_before);
                 trace_steps[i] = call_result.TraceStep{
                     .pc = @intCast(tracer_step.pc),
                     .opcode = tracer_step.opcode,
-                    .opcode_name = opcode_name,
+                    .opcode_name = tracer_step.opcode_name,
                     .gas = @intCast(tracer_step.gas_before),
                     .depth = tracer_step.depth,
                     .mem_size = @intCast(tracer_step.memory_size_before),
                     .gas_cost = tracer_step.gas_cost,
-                    .stack = stack,
+                    .stack = tracer_step.stack_before,
                     .memory = &.{}, // Memory capture omitted for performance - add if debugging requires it
                     .storage_reads = &.{},
                     .storage_writes = &.{},
                 };
-                allocated_count += 1;
             }
+
+            if (shared_pool) |pool| pool.retain();
 
             return call_result.ExecutionTrace{
                 .steps = trace_steps,
                 .allocator = allocator,
+                .shared_stack_pool = shared_pool,
+                .flat_backed = true,
+                .owns_steps_slice = owns_steps_slice,
             };
         }
 
@@ -3855,7 +3868,9 @@ pub fn Evm(config: EvmConfig) type {
             // feeds them, away.
             const fits_pc = verified_ops.codeFitsPc(code.bytes.len, std.math.maxInt(Frame.PcType));
             const cached: ?*DispatchCache.Entry = cached: {
-                if (comptime tracing_enabled) break :cached null;
+                if (comptime tracing_enabled) {
+                    if (self.tracer.config.enable_debug_logging) break :cached null;
+                }
                 if (comptime cold_tier0_enabled) {
                     if (!fits_pc) break :cached null;
                 }

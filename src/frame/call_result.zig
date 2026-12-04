@@ -367,10 +367,55 @@ pub const TraceStep = struct {
     }
 };
 
+/// Reference-counted pool of 32 KiB (`1024` word) `u256` stack chunks shared between
+/// `Tracer` and `ExecutionTrace`. Keeps every captured `stack` pointer stable across
+/// appends, lets `Tracer.clearSteps` reuse hot physical pages when sole owner, and lets
+/// `topLevelTrace` hand stack slices to `ExecutionTrace` in O(1) without copying.
+pub const StackPool = struct {
+    /// 1024 * 32B = 32 KiB: matches EVM max stack depth, L1d cache, and stays inside
+    /// SmpAllocator/glibc slab caches without triggering mmap/munmap page faults.
+    pub const chunk_words: usize = 1024;
+
+    refcount: usize = 1,
+    chunks: std.ArrayList([]u256) = .empty,
+    /// Reusable `TraceStep` backing array owned by the pool so repeated transactions
+    /// avoid reallocating/unmapping multi-megabyte trace step arrays.
+    trace_steps_buf: []TraceStep = &.{},
+
+    pub fn create(allocator: std.mem.Allocator) !*StackPool {
+        const pool = try allocator.create(StackPool);
+        pool.* = .{};
+        return pool;
+    }
+
+    pub inline fn retain(self: *StackPool) void {
+        self.refcount += 1;
+    }
+
+    pub fn release(self: *StackPool, allocator: std.mem.Allocator) void {
+        self.refcount -= 1;
+        if (self.refcount == 0) {
+            if (self.trace_steps_buf.len > 0) allocator.free(self.trace_steps_buf);
+            for (self.chunks.items) |chunk| {
+                allocator.free(chunk);
+            }
+            self.chunks.deinit(allocator);
+            allocator.destroy(self);
+        }
+    }
+};
+
 /// Complete execution trace
 pub const ExecutionTrace = struct {
     steps: []TraceStep,
     allocator: std.mem.Allocator,
+    /// Shared stack chunk pool when `flat_backed` is true (null when every step has an empty stack).
+    shared_stack_pool: ?*StackPool = null,
+    /// When true, `step.stack` slices are backed by `shared_stack_pool` and `step.opcode_name`
+    /// slices are static comptime literals, so `deinit` releases the pool in O(1).
+    flat_backed: bool = false,
+    /// When false, `steps` is a slice into `shared_stack_pool.trace_steps_buf` and freed with the pool.
+    owns_steps_slice: bool = true,
 
     pub fn init(allocator: std.mem.Allocator) ExecutionTrace {
         return ExecutionTrace{
@@ -380,10 +425,18 @@ pub const ExecutionTrace = struct {
     }
 
     pub fn deinit(self: *ExecutionTrace) void {
-        for (self.steps) |*step| {
-            step.deinit(self.allocator);
+        if (self.flat_backed) {
+            if (self.owns_steps_slice and self.steps.len > 0) self.allocator.free(self.steps);
+            if (self.shared_stack_pool) |pool| {
+                pool.release(self.allocator);
+                self.shared_stack_pool = null;
+            }
+        } else {
+            for (self.steps) |*step| {
+                step.deinit(self.allocator);
+            }
+            if (self.steps.len > 0) self.allocator.free(self.steps);
         }
-        self.allocator.free(self.steps);
     }
 
     /// Deep copy of the trace, owned by `allocator`. Only the steps copied so far

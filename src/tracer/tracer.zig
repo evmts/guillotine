@@ -20,7 +20,17 @@ pub const TracerConfig = @import("tracer_config.zig").TracerConfig;
 const RingBuffer = @import("ring_buffer.zig").RingBuffer;
 const lifecycle_events = @import("lifecycle_events.zig");
 const fork_gas = @import("../frame/fork_gas.zig");
+const StackPool = @import("../frame/call_result.zig").StackPool;
 const OPCODE_INFO = @import("../opcodes/opcode_data.zig").OPCODE_INFO;
+
+/// Comptime-built opcode name table for O(1) lookup without runtime enum switches.
+const OPCODE_NAMES: [256][]const u8 = blk: {
+    var names: [256][]const u8 = @splat("INVALID");
+    for (std.enums.values(Opcode)) |op| {
+        names[@backingInt(op)] = op.name();
+    }
+    break :blk names;
+};
 const root = @import("root");
 
 /// True when this compilation is a library embedded in a host process: the root source
@@ -123,6 +133,12 @@ pub const Tracer = struct {
     embedded: bool = embedded_build,
     /// Step-capture bookkeeping, one entry per live call frame (index = depth - 1).
     frame_cursors: std.ArrayList(FrameCursor) = .empty,
+    /// Reference-counted pool of 32 KiB (`1024` word) chunks owning all per-step
+    /// `stack_before` slices. Shared zero-copy with `ExecutionTrace`; `clearSteps` rewinds
+    /// in place when sole owner or detaches if an `ExecutionTrace` still holds a reference.
+    stack_pool: ?*StackPool = null,
+    stack_chunk_idx: usize = 0,
+    stack_chunk_pos: usize = 0,
     allocator: std.mem.Allocator,
 
     /// Where a call frame is in its bytecode, and how much of its gas is prepaid.
@@ -249,6 +265,10 @@ pub const Tracer = struct {
 
     pub fn deinit(self: *Tracer) void {
         self.clearSteps();
+        if (self.stack_pool) |pool| {
+            pool.release(self.allocator);
+            self.stack_pool = null;
+        }
         self.steps.deinit(self.allocator);
         self.advanced_steps.deinit(self.allocator);
         self.frame_cursors.deinit(self.allocator);
@@ -395,11 +415,14 @@ pub const Tracer = struct {
     /// Drop all recorded steps and the stack copies and fusion descriptions they own,
     /// keeping list capacity for the next transaction.
     pub fn clearSteps(self: *Tracer) void {
-        for (self.steps.items) |step| {
-            // Empty stacks are static slices; only non-empty copies were allocated.
-            if (step.stack_before.len > 0) self.allocator.free(step.stack_before);
-            if (step.stack_after.len > 0) self.allocator.free(step.stack_after);
+        if (self.stack_pool) |pool| {
+            if (pool.refcount > 1) {
+                pool.release(self.allocator);
+                self.stack_pool = null;
+            }
         }
+        self.stack_chunk_idx = 0;
+        self.stack_chunk_pos = 0;
         self.steps.items.len = 0;
         // Cursors index into `steps`, so they end with it.
         self.frame_cursors.items.len = 0;
@@ -421,77 +444,82 @@ pub const Tracer = struct {
         cursor: [*]const @TypeOf(frame.*).Dispatch.Item,
     ) void {
         if (!self.config.enabled) return;
-        const main_evm = frame.getEvm();
         const opcode_name = comptime @tagName(opcode);
         const opcode_value = @backingInt(opcode);
-
-        const schedule_idx = scheduleIndexOf(frame, cursor);
-
-        self.recent_opcodes.write(RingBuffer.Entry{
-            .step_number = self.instruction_count,
-            .opcode = opcode_value,
-            .opcode_name = opcode_name,
-            .gas_before = frame.gas_remaining,
-            .gas_after = 0, // Will be updated in after_instruction
-            .stack_size = @intCast(frame.stack.size()),
-            .memory_size = @intCast(frame.memory.size()),
-            .schedule_index = schedule_idx,
-            .is_synthetic = opcode_value > 0xFF,
-        });
+        const validate_or_debug = self.config.enable_validation or self.config.enable_debug_logging;
 
         // Steps are recorded from Frame state at every call depth, with fused
         // instructions expanded, so each bytecode instruction appears exactly once.
         if (self.config.enable_step_capture) self.recordSteps(frame, opcode, cursor);
 
-        if (self.minimal_evm) |evm| {
-            const pc = evm.getPC();
-            const bytecode = evm.getBytecode();
-            const byte_at_pc: u8 = if (pc < bytecode.len) bytecode[pc] else 0;
-            self.debug(
-                "beforeInstruction: Frame executing {s}, MinimalEvm PC={d}, bytecode[PC]=0x{x:0>2}",
-                .{ opcode_name, pc, byte_at_pc },
-            );
-        }
-        if (opcode_value <= 0xff) {
-            const expected_handler = @TypeOf(frame.*).opcode_handlers[opcode_value];
-            const actual_handler = cursor[0].opcode_handler;
-            if (actual_handler != expected_handler) {
-                self.failKind(
-                    .handler_mismatch,
-                    "[HANDLER] Handler mismatch for {s}: expected={*}, actual={*}",
-                    .{ opcode_name, expected_handler, actual_handler },
-                );
-            }
-        }
-
         self.instruction_count += 1;
-        if (opcode_value > 0xff) {
+        if (comptime opcode_value > 0xff) {
             self.fused_instruction_count += 1;
         } else {
             self.simple_instruction_count += 1;
         }
 
-        if (self.config.enable_advanced_trace) self.recordAdvancedStep(frame, opcode, schedule_idx);
-
         self.instruction_safety.inc();
 
-        // Nested frames run inside the top-level CALL/CREATE step of the sidecar, so only
-        // top-level instructions advance it.
-        if (main_evm.depth == 1) {
+        if (validate_or_debug or self.config.enable_advanced_trace) {
+            const schedule_idx = scheduleIndexOf(frame, cursor);
+
+            if (validate_or_debug) {
+                self.recent_opcodes.write(RingBuffer.Entry{
+                    .step_number = self.instruction_count - 1,
+                    .opcode = opcode_value,
+                    .opcode_name = opcode_name,
+                    .gas_before = frame.gas_remaining,
+                    .gas_after = 0, // Will be updated in after_instruction
+                    .stack_size = @intCast(frame.stack.size()),
+                    .memory_size = @intCast(frame.memory.size()),
+                    .schedule_index = schedule_idx,
+                    .is_synthetic = opcode_value > 0xFF,
+                });
+
+                if (comptime opcode_value <= 0xff) {
+                    const expected_handler = @TypeOf(frame.*).opcode_handlers[opcode_value];
+                    const actual_handler = cursor[0].opcode_handler;
+                    if (actual_handler != expected_handler) {
+                        self.failKind(
+                            .handler_mismatch,
+                            "[HANDLER] Handler mismatch for {s}: expected={*}, actual={*}",
+                            .{ opcode_name, expected_handler, actual_handler },
+                        );
+                    }
+                }
+            }
+
+            if (self.config.enable_advanced_trace) self.recordAdvancedStep(frame, opcode, schedule_idx);
+
             if (self.minimal_evm) |evm| {
-                minimal_evm_sync.executeMinimalEvmForOpcode(self, evm, opcode);
-                self.reportStateReadErrors();
+                if (self.config.enable_debug_logging) {
+                    const pc = evm.getPC();
+                    const bytecode = evm.getBytecode();
+                    const byte_at_pc: u8 = if (pc < bytecode.len) bytecode[pc] else 0;
+                    self.debug(
+                        "beforeInstruction: Frame executing {s}, MinimalEvm PC={d}, bytecode[PC]=0x{x:0>2}",
+                        .{ opcode_name, pc, byte_at_pc },
+                    );
+                }
+                // Nested frames run inside the top-level CALL/CREATE step of the sidecar, so only
+                // top-level instructions advance it.
+                if (frame.getEvm().depth == 1) {
+                    minimal_evm_sync.executeMinimalEvmForOpcode(self, evm, opcode);
+                    self.reportStateReadErrors();
+                }
+            }
+
+            if (self.config.enable_debug_logging) {
+                self.debug("EXEC[{d}]: {s} | PC={d} stack={d} gas={d}", .{
+                    self.instruction_count,
+                    opcode_name,
+                    self.current_pc,
+                    frame.stack.size(),
+                    frame.gas_remaining,
+                });
             }
         }
-
-        const stack_size = frame.stack.size();
-        self.debug("EXEC[{d}]: {s} | PC={d} stack={d} gas={d}", .{
-            self.instruction_count,
-            opcode_name,
-            self.current_pc,
-            stack_size,
-            frame.gas_remaining,
-        });
     }
 
     pub fn after_instruction(
@@ -502,8 +530,13 @@ pub const Tracer = struct {
         next_cursor: [*]const @TypeOf(frame.*).Dispatch.Item,
     ) void {
         if (!self.config.enabled) return;
-        const opcode_name = comptime @tagName(opcode);
         if (self.config.enable_step_capture) self.finishSteps(frame);
+        self.schedule_index += 1;
+
+        if (self.config.enable_advanced_trace) self.finishAdvancedStep(frame);
+        if (!self.config.enable_validation and !self.config.enable_debug_logging) return;
+
+        const opcode_name = comptime @tagName(opcode);
         if (self.recent_opcodes.count > 0) {
             const last_idx = if (self.recent_opcodes.head == 0)
                 10 - 1 // RingBuffer.CAPACITY = 10
@@ -512,48 +545,32 @@ pub const Tracer = struct {
             self.recent_opcodes.buffer[last_idx].gas_after = frame.gas_remaining;
         }
 
-        self.schedule_index += 1;
-
-        if (self.config.enable_advanced_trace) self.finishAdvancedStep(frame);
-
         if (next_cursor[0] != .opcode_handler or next_cursor[0].opcode_handler != next_handler) {
             self.failKind(.schedule_mismatch, "[SCHEDULE] Next handler mismatch at sched_idx={d}", .{self.schedule_index});
         }
 
-        if (next_cursor[0] == .opcode_handler) {
-            const next_opcode_value = self.getOpcodeFromHandler(@TypeOf(frame.*), next_handler);
-            if (next_opcode_value) |opcode_int| {
-                if (opcode_int <= 0xff) {
-                    const expected_next_handler = @TypeOf(frame.*).opcode_handlers[opcode_int];
-                    if (next_handler != expected_next_handler) {
-                        self.failKind(
-                            .handler_mismatch,
-                            "[HANDLER] Next handler mismatch: opcode=0x{x:0>2}, expected={*}, actual={*}",
-                            .{ opcode_int, expected_next_handler, next_handler },
-                        );
-                    }
+        if (self.config.enable_debug_logging) {
+            self.debug("afterInstruction: Validating state after {s}", .{opcode_name});
+            if (self.minimal_evm) |evm| {
+                if (evm.getCurrentFrame()) |mf| {
+                    self.debug("  MinimalEvm stack={d}, Frame stack={d}", .{
+                        mf.stack.items.len,
+                        frame.stack.size(),
+                    });
                 }
-            }
-        }
-
-        self.debug("afterInstruction: Validating state after {s}", .{opcode_name});
-        if (self.minimal_evm) |evm| {
-            if (evm.getCurrentFrame()) |mf| {
-                self.debug("  MinimalEvm stack={d}, Frame stack={d}", .{
-                    mf.stack.items.len,
-                    frame.stack.size(),
-                });
             }
         }
         self.validateMinimalEvmState(frame, opcode);
 
         if (self.minimal_evm) |evm| self.current_pc = evm.getPC();
 
-        self.debug("DONE[{d}]: {s} | PC={d}", .{
-            self.instruction_count,
-            opcode_name,
-            self.current_pc,
-        });
+        if (self.config.enable_debug_logging) {
+            self.debug("DONE[{d}]: {s} | PC={d}", .{
+                self.instruction_count,
+                opcode_name,
+                self.current_pc,
+            });
+        }
     }
 
     /// Called when a handler ends its frame instead of continuing: a halt (STOP, RETURN,
@@ -746,10 +763,56 @@ pub const Tracer = struct {
         return @sizeOf(ExecutionStep) +| (stack_len *| @sizeOf(u256));
     }
 
-    /// Copy `items` for a step. Empty stacks share a static slice and are never freed.
-    fn dupeStack(self: *Tracer, items: []const u256) ![]u256 {
+    /// Allocate a `u256` slice of length `len` from the reusable `StackPool`.
+    /// Empty slices share a static empty slice. All non-empty slices stay valid until
+    /// `clearSteps` rewinds the pool (when sole owner) or every `ExecutionTrace` releases it.
+    inline fn allocStepStack(self: *Tracer, len: usize) ![]u256 {
+        if (len == 0) return &[_]u256{};
+        if (self.stack_pool) |pool| {
+            if (self.stack_chunk_idx < pool.chunks.items.len) {
+                const chunk = pool.chunks.items[self.stack_chunk_idx];
+                if (len <= chunk.len - self.stack_chunk_pos) {
+                    const start = self.stack_chunk_pos;
+                    self.stack_chunk_pos = start + len;
+                    return chunk[start..][0..len];
+                }
+            }
+        }
+        return self.allocStepStackSlow(len);
+    }
+
+    fn allocStepStackSlow(self: *Tracer, len: usize) ![]u256 {
+        @branchHint(.cold);
+        const pool = self.stack_pool orelse blk: {
+            const created = try StackPool.create(self.allocator);
+            self.stack_pool = created;
+            break :blk created;
+        };
+        if (self.stack_chunk_idx < pool.chunks.items.len) {
+            self.stack_chunk_idx += 1;
+            while (self.stack_chunk_idx < pool.chunks.items.len) : (self.stack_chunk_idx += 1) {
+                const chunk = pool.chunks.items[self.stack_chunk_idx];
+                if (len <= chunk.len) {
+                    self.stack_chunk_pos = len;
+                    return chunk[0..len];
+                }
+            }
+        }
+        const cap = @max(len, StackPool.chunk_words);
+        try pool.chunks.ensureUnusedCapacity(self.allocator, 1);
+        const chunk = try self.allocator.alloc(u256, cap);
+        pool.chunks.appendAssumeCapacity(chunk);
+        self.stack_chunk_idx = pool.chunks.items.len - 1;
+        self.stack_chunk_pos = len;
+        return chunk[0..len];
+    }
+
+    /// Copy `items` for a step into `step_arena`. Empty stacks share a static slice.
+    inline fn dupeStack(self: *Tracer, items: []const u256) ![]u256 {
         if (items.len == 0) return &[_]u256{};
-        return self.allocator.dupe(u256, items);
+        const dst = try self.allocStepStack(items.len);
+        @memcpy(dst, items);
+        return dst;
     }
 
     /// Stack (top first) after a non-final instruction of a fused handler. Fusions only
@@ -758,20 +821,20 @@ pub const Tracer = struct {
     fn stackAfterFusedPrefix(self: *Tracer, op: u8, immediate: u256, before: []const u256) ![]u256 {
         switch (op) {
             0x5f...0x7f => {
-                const after = try self.allocator.alloc(u256, before.len + 1);
+                const after = try self.allocStepStack(before.len + 1);
                 after[0] = immediate;
                 @memcpy(after[1..], before);
                 return after;
             },
             0x15 => { // ISZERO
                 if (before.len < 1) return error.FusedStackUnderflow;
-                const after = try self.allocator.dupe(u256, before);
+                const after = try self.dupeStack(before);
                 after[0] = @intFromBool(before[0] == 0);
                 return after;
             },
             0x01, 0x10, 0x11, 0x14 => { // ADD, LT, GT, EQ: top (op) second
                 if (before.len < 2) return error.FusedStackUnderflow;
-                const after = try self.allocator.alloc(u256, before.len - 1);
+                const after = try self.allocStepStack(before.len - 1);
                 after[0] = switch (op) {
                     0x01 => before[0] +% before[1],
                     0x10 => @intFromBool(before[0] < before[1]),
@@ -787,11 +850,140 @@ pub const Tracer = struct {
 
     /// Record one step per bytecode instruction the handler for `opcode` is about to
     /// execute, from the real Frame: its stack, memory size, call depth and gas.
-    fn recordSteps(
+    inline fn recordSteps(
         self: *Tracer,
         frame: anytype,
         comptime opcode: UnifiedOpcode,
         cursor: [*]const @TypeOf(frame.*).Dispatch.Item,
+    ) void {
+        const covered = comptime minimal_evm_sync.instructionsCovered(opcode);
+        const enters_block = comptime (opcode == .JUMPDEST or opcode == .BLOCK_BEGIN);
+        const block_gas: u64 = if (enters_block) cursor[1].jump_dest.gas else 0;
+        if (covered == 0) {
+            self.recordBlockBegin(frame, block_gas);
+        } else if (covered == 1) {
+            self.recordSingleStep(frame, enters_block, block_gas);
+        } else {
+            self.recordFusedSteps(frame, covered, enters_block, block_gas, comptime @tagName(opcode));
+        }
+    }
+
+    /// Shared helper for 0-instruction synthetic block markers (`BLOCK_BEGIN`, etc.).
+    fn recordBlockBegin(self: *Tracer, frame: anytype, block_gas: u64) void {
+        const depth: usize = frame.getEvm().depth;
+        if (depth == 0 or depth > self.frame_cursors.items.len) return;
+        const fc = &self.frame_cursors.items[depth - 1];
+        fc.pending_count = 0;
+        if (self.truncated) return;
+
+        const gas_now: i64 = frame.gas_remaining;
+        if (fc.entry_gas) |entry| {
+            fc.prepaid = if (entry > gas_now) @intCast(entry - gas_now) else 0;
+            fc.entry_gas = null;
+        }
+        if (fc.prepaid != 0) {
+            self.debug(
+                "Tracer: {d} gas still prepaid at block entry (pc={d}); resynchronizing",
+                .{ fc.prepaid, fc.pc },
+            );
+            fc.prepaid = 0;
+        }
+        fc.prepaid += block_gas;
+    }
+
+    /// Shared non-fused single-instruction capture path (one copy in code, no `pushImmediate`
+    /// or `stackAfterFusedPrefix` overhead).
+    fn recordSingleStep(self: *Tracer, frame: anytype, enters_block: bool, block_gas: u64) void {
+        const main_evm = frame.getEvm();
+        const depth: usize = main_evm.depth;
+        if (depth == 0 or depth > self.frame_cursors.items.len) return;
+        const fc = &self.frame_cursors.items[depth - 1];
+        fc.pending_count = 0;
+        if (self.truncated) return;
+
+        const gas_now: i64 = frame.gas_remaining;
+        if (fc.entry_gas) |entry| {
+            fc.prepaid = if (entry > gas_now) @intCast(entry - gas_now) else 0;
+            fc.entry_gas = null;
+        }
+
+        if (enters_block and fc.prepaid != 0) {
+            self.debug(
+                "Tracer: {d} gas still prepaid at block entry (pc={d}); resynchronizing",
+                .{ fc.prepaid, fc.pc },
+            );
+            fc.prepaid = 0;
+        }
+
+        const bytecode = fc.bytecode;
+        const pc: usize = fc.pc;
+        const prepaid_before = fc.prepaid;
+        if (pc >= bytecode.len) {
+            fc.prepaid = prepaid_before + block_gas;
+            return;
+        }
+
+        const live_stack = frame.stack.get_slice();
+        const step_bytes = stepBytes(live_stack.len);
+        if (!self.reserveCapture(self.steps.items.len, step_bytes)) return;
+
+        self.steps.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+            log.warn("Tracer: step at pc={d} not captured: {}", .{ pc, err });
+            self.markTruncated(.out_of_memory);
+            return;
+        };
+        const stack = self.dupeStack(live_stack) catch |err| {
+            log.warn("Tracer: step at pc={d} not captured: {}", .{ pc, err });
+            self.markTruncated(.out_of_memory);
+            return;
+        };
+
+        const op = bytecode[pc];
+        const width: usize = if (op >= 0x60 and op <= 0x7f) op - 0x5f else 0;
+        const static = fork_gas.staticGas(main_evm.get_hardfork(), op, OPCODE_INFO[op].gas_cost);
+        const gas_before: i64 = gas_now + @as(i64, @intCast(@min(prepaid_before, std.math.maxInt(u32))));
+        const mem_size = frame.memory.size();
+
+        fc.pending_first = self.steps.items.len;
+        fc.pending_gas_before = gas_before;
+        self.steps.appendAssumeCapacity(.{
+            .step_number = self.instruction_count,
+            .pc = @intCast(pc),
+            .opcode = op,
+            .opcode_name = OPCODE_NAMES[op],
+            .gas_before = @max(gas_before, 0),
+            .gas_after = @max(gas_before - @as(i64, @intCast(static)), 0),
+            .gas_cost = static,
+            .stack_before = stack,
+            .stack_after = &[_]u256{},
+            .memory_size_before = mem_size,
+            .memory_size_after = mem_size,
+            .depth = @intCast(depth),
+            .error_occurred = false,
+            .error_msg = null,
+        });
+        self.captured_bytes +|= step_bytes;
+        fc.pending_count = 1;
+
+        var next_pc: usize = pc + 1 + width;
+        if (op == 0x56) {
+            if (stack.len >= 1 and stack[0] <= std.math.maxInt(u32)) next_pc = @intCast(stack[0]);
+        } else if (op == 0x57) {
+            if (stack.len >= 2 and stack[1] != 0 and stack[0] <= std.math.maxInt(u32)) next_pc = @intCast(stack[0]);
+        }
+
+        fc.pc = @intCast(@min(next_pc, std.math.maxInt(u32)));
+        fc.prepaid = (prepaid_before + block_gas) -| static;
+    }
+
+    /// Shared capture path for multi-instruction fused handlers (`covered >= 2`).
+    fn recordFusedSteps(
+        self: *Tracer,
+        frame: anytype,
+        covered: u8,
+        enters_block: bool,
+        block_gas: u64,
+        opcode_name: []const u8,
     ) void {
         const main_evm = frame.getEvm();
         const depth: usize = main_evm.depth;
@@ -806,21 +998,12 @@ pub const Tracer = struct {
             fc.entry_gas = null;
         }
 
-        // Block entry: the handler charges the block's static gas right after this hook.
-        const enters_block = comptime (opcode == .JUMPDEST or opcode == .BLOCK_BEGIN);
-        const block_gas: u64 = if (enters_block) cursor[1].jump_dest.gas else 0;
         if (enters_block and fc.prepaid != 0) {
             self.debug(
                 "Tracer: {d} gas still prepaid at block entry (pc={d}); resynchronizing",
                 .{ fc.prepaid, fc.pc },
             );
             fc.prepaid = 0;
-        }
-
-        const covered = comptime minimal_evm_sync.instructionsCovered(opcode);
-        if (covered == 0) {
-            fc.prepaid += block_gas;
-            return;
         }
 
         const bytecode = fc.bytecode;
@@ -833,8 +1016,6 @@ pub const Tracer = struct {
         var pc: usize = fc.pc;
         var gas: i64 = gas_before;
         var static_total: u64 = 0;
-        // `stack` is the stack before the instruction at `pc`, top first. This function
-        // owns it until a step records it; then `stack` moves on to the next copy.
         const live_stack = frame.stack.get_slice();
         if (!self.reserveCapture(self.steps.items.len, stepBytes(live_stack.len))) return;
         var stack: []u256 = self.dupeStack(live_stack) catch |err| {
@@ -842,54 +1023,50 @@ pub const Tracer = struct {
             self.markTruncated(.out_of_memory);
             return;
         };
-        defer if (stack.len > 0) self.allocator.free(stack);
+        const mem_size = frame.memory.size();
 
         var k: u8 = 0;
         while (k < covered and pc < bytecode.len) : (k += 1) {
             const op = bytecode[pc];
             const width: usize = if (op >= 0x60 and op <= 0x7f) op - 0x5f else 0;
-            const immediate: u256 = if (op >= 0x5f and op <= 0x7f) pushImmediate(bytecode, pc, width) else 0;
             const static = fork_gas.staticGas(hardfork, op, OPCODE_INFO[op].gas_cost);
             const last = k + 1 == covered;
 
             // Compute the next stack first, so a failure leaves no half-recorded handler.
             const next_stack: []u256 = if (last)
                 &[_]u256{}
-            else
-                self.stackAfterFusedPrefix(op, immediate, stack) catch |err| {
+            else blk: {
+                const immediate: u256 = if (op >= 0x5f and op <= 0x7f) pushImmediate(bytecode, pc, width) else 0;
+                break :blk self.stackAfterFusedPrefix(op, immediate, stack) catch |err| {
                     log.warn(
                         "Tracer: fused {s} at pc={d} not captured past opcode 0x{x:0>2}: {}",
-                        .{ @tagName(opcode), pc, op, err },
+                        .{ opcode_name, pc, op, err },
                     );
                     if (err == error.OutOfMemory) self.markTruncated(.out_of_memory);
                     return;
                 };
+            };
             const step_bytes = stepBytes(stack.len);
             // The first step of the handler was admitted above; later ones are checked here.
-            if (k > 0 and !self.reserveCapture(self.steps.items.len, step_bytes)) {
-                if (next_stack.len > 0) self.allocator.free(next_stack);
-                return;
-            }
+            if (k > 0 and !self.reserveCapture(self.steps.items.len, step_bytes)) return;
 
-            const named = std.enums.fromInt(Opcode, op) orelse Opcode.INVALID;
             self.steps.append(self.allocator, .{
                 .step_number = self.instruction_count,
                 .pc = @intCast(pc),
                 .opcode = op,
-                .opcode_name = named.name(),
+                .opcode_name = OPCODE_NAMES[op],
                 .gas_before = @max(gas, 0),
                 .gas_after = @max(gas - @as(i64, @intCast(static)), 0),
                 .gas_cost = static,
                 .stack_before = stack,
                 .stack_after = &[_]u256{},
-                .memory_size_before = frame.memory.size(),
-                .memory_size_after = frame.memory.size(),
+                .memory_size_before = mem_size,
+                .memory_size_after = mem_size,
                 .depth = @intCast(depth),
                 .error_occurred = false,
                 .error_msg = null,
             }) catch |err| {
                 log.warn("Tracer: step at pc={d} not captured: {}", .{ pc, err });
-                if (next_stack.len > 0) self.allocator.free(next_stack);
                 self.markTruncated(.out_of_memory);
                 return;
             };
@@ -925,17 +1102,27 @@ pub const Tracer = struct {
         const depth: usize = frame.getEvm().depth;
         if (depth == 0 or depth > self.frame_cursors.items.len) return;
         const fc = &self.frame_cursors.items[depth - 1];
-        if (fc.pending_count == 0) return;
-        defer fc.pending_count = 0;
-        const end = fc.pending_first + fc.pending_count;
+        const count = fc.pending_count;
+        if (count == 0) return;
+        fc.pending_count = 0;
+        const end = fc.pending_first + count;
         if (end > self.steps.items.len) return;
-        const pending = self.steps.items[fc.pending_first..end];
 
         const clamped_prepaid: i64 = @intCast(@min(fc.prepaid, std.math.maxInt(u32)));
         const gas_after: i64 = @as(i64, frame.gas_remaining) + clamped_prepaid;
+        const spent: u64 = if (fc.pending_gas_before > gas_after) @intCast(fc.pending_gas_before - gas_after) else 0;
+
+        if (count == 1) {
+            const last = &self.steps.items[fc.pending_first];
+            last.gas_cost += spent -| last.gas_cost;
+            last.gas_after = @max(gas_after, 0);
+            last.memory_size_after = frame.memory.size();
+            return;
+        }
+
+        const pending = self.steps.items[fc.pending_first..end];
         var static_total: u64 = 0;
         for (pending) |step| static_total += step.gas_cost;
-        const spent: u64 = if (fc.pending_gas_before > gas_after) @intCast(fc.pending_gas_before - gas_after) else 0;
         const last = &pending[pending.len - 1];
         last.gas_cost += spent -| static_total;
         last.gas_after = @max(gas_after, 0);
@@ -1013,18 +1200,6 @@ pub const Tracer = struct {
         step.gas_cost = if (step.gas_before > gas_after) @intCast(step.gas_before - gas_after) else 0;
         step.stack_size_after = @intCast(frame.stack.size());
         step.memory_size_after = @intCast(frame.memory.size());
-    }
-
-    /// Describe a fusion operation for advanced trace
-    /// Helper to get opcode number from handler pointer by searching opcode_handlers array
-    fn getOpcodeFromHandler(self: *Tracer, comptime FrameType: type, handler: FrameType.OpcodeHandler) ?u8 {
-        _ = self;
-        inline for (0..256) |i| {
-            if (FrameType.opcode_handlers[i] == handler) {
-                return @intCast(i);
-            }
-        }
-        return null;
     }
 
     /// Validate MinimalEvm state against Frame state after an instruction.
@@ -1493,6 +1668,47 @@ test "Tracer: RingBuffer initialization" {
 
     // Verify ring buffer is initialized
     try testing.expect(tracer.recent_opcodes.count == 0);
+}
+
+test "Tracer: StackPool reuses hot chunks and survives clearSteps while ExecutionTrace holds a ref" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const config = TracerConfig{
+        .enabled = true,
+        .enable_validation = false,
+        .enable_step_capture = true,
+        .enable_advanced_trace = false,
+        .enable_pc_tracking = false,
+        .enable_debug_logging = false,
+    };
+
+    var tracer = Tracer.init(allocator, config);
+    defer tracer.deinit();
+
+    const sample = [_]u256{ 0x11, 0x22, 0x33 };
+    const first = try tracer.dupeStack(&sample);
+    try testing.expectEqualSlices(u256, &sample, first);
+    const pool1 = tracer.stack_pool.?;
+    try testing.expectEqual(@as(usize, 1), pool1.refcount);
+
+    // Rewind while sole owner: reuses the exact same chunk and pointer without freeing.
+    tracer.clearSteps();
+    try testing.expectEqual(pool1, tracer.stack_pool.?);
+    const reused = try tracer.dupeStack(&sample);
+    try testing.expectEqual(first.ptr, reused.ptr);
+
+    // Simulate an ExecutionTrace retaining pool1 across clearSteps and tracer.deinit.
+    pool1.retain();
+    try testing.expectEqual(@as(usize, 2), pool1.refcount);
+    tracer.clearSteps();
+    try testing.expect(tracer.stack_pool == null);
+    try testing.expectEqual(@as(usize, 1), pool1.refcount);
+    // Retained slice remains readable and valid even after a new pool is allocated.
+    const second = try tracer.dupeStack(&[_]u256{ 0xaa, 0xbb });
+    try testing.expectEqualSlices(u256, &sample, reused);
+    try testing.expectEqualSlices(u256, &[_]u256{ 0xaa, 0xbb }, second);
+    pool1.release(allocator);
 }
 
 // ============================================================================
