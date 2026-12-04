@@ -179,7 +179,7 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.LOG3)] = LogHandlers.log3;
     h[@backingInt(Opcode.LOG4)] = LogHandlers.log4;
     h[@backingInt(Opcode.CREATE)] = handler_abi.wrap(FrameType, SystemHandlers.create);
-    h[@backingInt(Opcode.CALL)] = handler_abi.wrap(FrameType, SystemHandlers.call);
+    h[@backingInt(Opcode.CALL)] = &SystemHandlers.call;
     h[@backingInt(Opcode.CREATE2)] = handler_abi.wrap(FrameType, SystemHandlers.create2);
     h[@backingInt(Opcode.CALLCODE)] = handler_abi.wrap(FrameType, SystemHandlers.callcode);
     h[@backingInt(Opcode.RETURN)] = &SystemHandlers.@"return";
