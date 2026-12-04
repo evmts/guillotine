@@ -137,6 +137,9 @@ pub const Database = struct {
     /// Monotonic epoch bumped on any storage map structural change, revert, or overlay switch.
     /// `try_update_slot_fast` updates in place without bumping, preserving valid cached `*u256` pointers.
     storage_epoch: u64 = 1,
+    /// Monotonic non-zero epoch bumped on any snapshot or ephemeral-view boundary.
+    /// Allows warm-slot SSTORE fast paths to skip duplicate undo_log entries within the same snapshot.
+    snapshot_epoch: u64 = 1,
     allocator: std.mem.Allocator,
     // Ephemeral overlay state (active only during simulate)
     overlay_active: bool = false,
@@ -380,7 +383,12 @@ pub const Database = struct {
     /// slots, which `clear_transient_storage` drops without an undo record), so
     /// discarding it removes exactly the writes made since, never the outer view's.
     /// Opening the outermost view cannot fail; a nested one allocates its mark.
+    inline fn bumpSnapshotEpoch(self: *Database) void {
+        self.snapshot_epoch = if (self.snapshot_epoch == std.math.maxInt(u64)) 1 else self.snapshot_epoch + 1;
+    }
+
     pub inline fn begin_ephemeral_view(self: *Database) Error!void {
+        self.bumpSnapshotEpoch();
         if (!self.overlay_active) {
             self.clearOverlay();
             self.overlay_active = true;
@@ -404,6 +412,7 @@ pub const Database = struct {
     /// Close the innermost open ephemeral view and drop its writes. Does nothing
     /// when no view is open. Never allocates and cannot fail.
     pub inline fn discard_ephemeral_view(self: *Database) void {
+        self.bumpSnapshotEpoch();
         if (!self.overlay_active) return;
         if (self.nested_views.items.len == 0) {
             self.overlay_active = false;
@@ -548,6 +557,19 @@ pub const Database = struct {
         if (should_record) self.undo_log.pushSlot(.storage, layer, key, previous);
     }
 
+    fn writeSlotPtr(self: *Database, store: *SlotStore, layer: Layer, key: StorageKey, hash: u64, value: u256) Error!*u256 {
+        const should_record = if (self.snapshots.items.len == 0)
+            false
+        else
+            !self.undo_log.isTopLiveSlot(self.snapshots.items[self.snapshots.items.len - 1].undo_len, .storage, layer, key);
+        if (should_record) try self.undo_log.reserve(self.allocator, .storage);
+        if (layer == .overlay) self.overlay_dirty.storage = true;
+        const put = try store.putHashedWithPtr(key, hash, value);
+        if (put.reallocated) self.storage_epoch +%= 1;
+        if (should_record) self.undo_log.pushSlot(.storage, layer, key, put.previous);
+        return put.ptr;
+    }
+
     /// Write a transient slot and record what it replaces.
     fn writeTransientSlot(self: *Database, map: anytype, layer: Layer, key: StorageKey, value: u256) Error!void {
         try self.reserveUndo(.transient);
@@ -672,14 +694,20 @@ pub const Database = struct {
     /// normalized EIP-7702 form (see `normalizeDelegation`).
     pub fn set_account(self: *Database, address: [20]u8, value: Account) Error!void {
         errdefer self.noteAllocationFailure();
-        self.hot_code[codeIndex(address)] = null;
         const account = self.normalizeDelegation(value);
         if (self.overlay_active) {
+            self.hot_code[codeIndex(address)] = null;
             return self.writeOverlayAccount(address, account);
         }
         try self.reserveUndo(.account);
         const slot = try self.accounts.getOrPut(address);
         const previous: PreviousAccount = if (slot.found_existing) .{ .present = slot.value_ptr.* } else .absent;
+        if (!slot.found_existing or
+            !std.mem.eql(u8, &slot.value_ptr.code_hash, &account.code_hash) or
+            !std.meta.eql(slot.value_ptr.delegated_address, account.delegated_address))
+        {
+            self.hot_code[codeIndex(address)] = null;
+        }
         self.recordAccountUndo(.base, address, previous);
         slot.value_ptr.* = account;
     }
@@ -838,6 +866,17 @@ pub const Database = struct {
             return self.writeSlot(&self.overlay_storage, .overlay, storage_key, hash, value);
         }
         try self.writeSlot(&self.storage, .base, storage_key, hash, value);
+    }
+
+    /// Like `set_storage_hashed`, but returns the live `*u256` slot pointer and
+    /// only bumps `storage_epoch` when the underlying map reallocates.
+    pub fn set_storage_hashed_ptr(self: *Database, address: [20]u8, key: u256, hash: u64, value: u256) Error!*u256 {
+        errdefer self.noteAllocationFailure();
+        const storage_key = StorageKey{ .address = address, .key = key };
+        if (self.overlay_active) {
+            return self.writeSlotPtr(&self.overlay_storage, .overlay, storage_key, hash, value);
+        }
+        return self.writeSlotPtr(&self.storage, .base, storage_key, hash, value);
     }
 
     /// Set every storage slot of `address` to zero in the state a read sees.
@@ -1052,6 +1091,7 @@ pub const Database = struct {
     /// Create a state snapshot and return its ID. O(1): the snapshot is the current
     /// length of the undo log.
     pub inline fn create_snapshot(self: *Database) Error!u64 {
+        self.bumpSnapshotEpoch();
         const snapshot_id = self.next_snapshot_id;
         const len = self.snapshots.items.len;
         if (len < self.snapshots.capacity) {
@@ -1091,6 +1131,8 @@ pub const Database = struct {
     /// no more than `depth` snapshots are open. Never allocates and cannot fail.
     pub fn revert_to_depth(self: *Database, depth: usize) void {
         if (self.snapshots.items.len <= depth) return;
+        self.storage_epoch +%= 1;
+        self.bumpSnapshotEpoch();
         const undo_len = self.snapshots.items[depth].undo_len;
         while (self.undo_log.len() > undo_len) {
             if (self.undo_log.pop()) |record| self.applyUndo(record);
@@ -1103,6 +1145,7 @@ pub const Database = struct {
     /// snapshots are open. Never allocates and cannot fail.
     pub inline fn commit_to_depth(self: *Database, depth: usize) void {
         if (self.snapshots.items.len <= depth) return;
+        self.bumpSnapshotEpoch();
         self.snapshots.shrinkRetainingCapacity(depth);
         if (depth == 0 and self.undo_log.len() != 0) self.undo_log.clear();
     }
@@ -1119,6 +1162,7 @@ pub const Database = struct {
     /// Commit a snapshot (discard it without reverting). Its writes stay recorded for
     /// the snapshots that are still open; the undo log empties with the last one.
     pub fn commit_snapshot(self: *Database, snapshot_id: u64) Error!void {
+        self.bumpSnapshotEpoch();
         const index = self.snapshotIndex(snapshot_id) orelse return Error.SnapshotNotFound;
         _ = self.snapshots.orderedRemove(index);
         if (self.snapshots.items.len == 0 and self.undo_log.len() != 0) self.undo_log.clear();

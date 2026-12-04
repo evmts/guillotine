@@ -53,6 +53,11 @@ pub const SlotStore = struct {
     /// cleared. A store that is not dirty holds nothing and has no tombstones,
     /// so clearing it would only rewrite untouched hash-map metadata.
     dirty: bool = false,
+    /// 1-entry cache for the most recently indexed contract address so bursts of
+    /// cold slot insertions in one contract skip hashing and probing `index`.
+    last_index_addr: [20]u8 = @splat(0),
+    last_index_account: ?*AccountSlots = null,
+    last_index_cap: usize = 0,
 
     pub const Map = std.HashMap(SlotKey, u256, SlotKeyContext, std.hash_map.default_max_load_percentage);
 
@@ -110,6 +115,7 @@ pub const SlotStore = struct {
         if (!self.dirty and self.slots.count() == 0 and self.index.count() == 0) return;
         self.slots.clearRetainingCapacity();
         self.freeKeyLists();
+        self.last_index_account = null;
         self.index.clearRetainingCapacity();
         self.dirty = false;
     }
@@ -165,6 +171,56 @@ pub const SlotStore = struct {
     }
 
     /// `put` for a caller that already has `key.hash()`.
+    pub const PutResult = struct {
+        previous: ?u256,
+        ptr: *u256,
+        reallocated: bool,
+    };
+
+    inline fn getOrPutAccountIndex(self: *SlotStore, address: [20]u8) std.mem.Allocator.Error!*AccountSlots {
+        if (self.last_index_account) |acct| {
+            if (self.last_index_cap == self.index.capacity() and slot_key.bytesEqual(20, &self.last_index_addr, &address)) {
+                return acct;
+            }
+        }
+        const entry = try self.index.getOrPut(address);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        self.last_index_addr = address;
+        self.last_index_account = entry.value_ptr;
+        self.last_index_cap = self.index.capacity();
+        return entry.value_ptr;
+    }
+
+    pub fn putHashedWithPtr(self: *SlotStore, key: SlotKey, hash: u64, value: u256) std.mem.Allocator.Error!PutResult {
+        const prehashed = PrehashedSlot{ .value = hash };
+        if (self.slots.getPtrAdapted(key, prehashed)) |held| {
+            const previous = held.*;
+            held.* = value;
+            if ((previous == 0) != (value == 0)) {
+                @branchHint(.cold);
+                @call(.never_inline, adjustNonZero, .{ self, key.address, previous, value });
+            }
+            return .{ .previous = previous, .ptr = held, .reallocated = false };
+        }
+        return @call(.never_inline, putNewHashedWithPtr, .{ self, key, hash, value });
+    }
+
+    fn putNewHashedWithPtr(self: *SlotStore, key: SlotKey, hash: u64, value: u256) std.mem.Allocator.Error!PutResult {
+        @branchHint(.cold);
+        const prehashed = PrehashedSlot{ .value = hash };
+        self.dirty = true;
+        const account = try self.getOrPutAccountIndex(key.address);
+        try account.keys.ensureUnusedCapacity(self.allocator, 1);
+        const old_cap = self.slots.capacity();
+        const slot = try self.slots.getOrPutAdapted(key, prehashed);
+        const reallocated = self.slots.capacity() != old_cap;
+        slot.key_ptr.* = key;
+        slot.value_ptr.* = value;
+        account.keys.appendAssumeCapacity(key.key);
+        if (value != 0) account.non_zero += 1;
+        return .{ .previous = null, .ptr = slot.value_ptr, .reallocated = reallocated };
+    }
+
     pub fn putHashed(self: *SlotStore, key: SlotKey, hash: u64, value: u256) std.mem.Allocator.Error!?u256 {
         const prehashed = PrehashedSlot{ .value = hash };
         if (self.slots.getPtrAdapted(key, prehashed)) |held| {

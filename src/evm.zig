@@ -29,7 +29,7 @@ const handler_abi = @import("preprocessor/handler_abi.zig");
 pub fn Evm(config: EvmConfig) type {
     return struct {
         const Self = @This();
-        pub const warm_slots_len = 128;
+        pub const warm_slots_len = 64;
         pub const WarmSlotEntry = struct {
             journal_ver: u64 = 0,
             access_ver: u64 = 0,
@@ -38,6 +38,8 @@ pub fn Evm(config: EvmConfig) type {
             hash: u64 = 0,
             address: [20]u8 = @splat(0),
             has_original: bool = false,
+            original_recorded: bool = false,
+            undo_snapshot_ver: u64 = 0,
             slot: u256 = 0,
             original_value: u256 = 0,
             slot_ptr: ?*u256 = null,
@@ -581,7 +583,7 @@ pub fn Evm(config: EvmConfig) type {
         pub fn getOrCreateWarmSlots(self: *Self) error{OutOfMemory}!*[warm_slots_len]WarmSlotEntry {
             if (self.warm_slots) |ws| return ws;
             const ws = try self.allocator.create([warm_slots_len]WarmSlotEntry);
-            @memset(std.mem.asBytes(ws), 0);
+            for (ws) |*entry| entry.db_ptr = 0;
             self.warm_slots = ws;
             return ws;
         }
@@ -700,12 +702,16 @@ pub fn Evm(config: EvmConfig) type {
             self.depth = 0;
             self.clear_return_data();
             self.access_list.clearKeepingAddresses(self.keptWarmPrecompiles());
-            self.journal.clear();
+            if (self.journal.entries.items.len != 0 or self.journal.original_storage_dirty or
+                self.journal.next_snapshot_id != 0 or self.journal.original_storage.count() != 0)
+            {
+                self.journal.clear();
+            }
             self.gas_refund_counter = 0;
-            self.logs.clearRetainingCapacity();
-            self.created_contracts.clear();
-            self.self_destruct.clear();
-            self.consensus_touched.clearRetainingCapacity();
+            if (self.logs.items.len != 0) self.logs.clearRetainingCapacity();
+            if (self.created_contracts.count() != 0) self.created_contracts.clear();
+            if (self.self_destruct.count() != 0) self.self_destruct.clear();
+            if (self.consensus_touched.items.len != 0) self.consensus_touched.clearRetainingCapacity();
             self.database.clear_transient_storage();
             self.current_snapshot_id = 0;
             self.tx_sender_nonce_incremented = false;

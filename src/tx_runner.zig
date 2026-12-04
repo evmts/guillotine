@@ -253,8 +253,7 @@ pub fn executeTxWithOptions(
     if (!tx.disable_balance_check) sender.balance -= actual_upfront;
     sender.nonce = next_nonce;
     db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
-    vm.touchAddress(tx.from) catch return error.HostFailure;
-    if (tx.to) |to| vm.touchAddress(to) catch return error.HostFailure;
+    // Sender has nonce >= 1 (cannot be EIP-161 empty), so no touch needed for tx.from.
 
     configureVmContext(EvmType, vm, tx, effective_price);
     const saved_skip = vm.skip_balance_checks;
@@ -265,12 +264,27 @@ pub fn executeTxWithOptions(
     var call_res = message: {
         if (tx.to) |to| {
             if (tx.input.len == 0 and tx.access_list.len == 0 and tx.authorizations.len == 0) {
-                if (vm.plainTransfer(tx.from, to, tx.value, exec_gas) catch return error.HostFailure) |result| break :message result;
+                if (vm.plainTransfer(tx.from, to, tx.value, exec_gas) catch return error.HostFailure) |result| {
+                    if (tx.value == 0) vm.touchAddress(to) catch return error.HostFailure;
+                    break :message result;
+                }
             }
         }
         prewarmTransaction(EvmType, vm, eips, tx) catch return error.HostFailure;
         auth_refund = try processAuthorizations(EvmType, allocator, vm, eips, tx);
-        if (tx.to) |to| vm.warmDelegatedTarget(to) catch return error.HostFailure;
+        if (tx.to) |to| {
+            const to_acc = db.get_account(to.bytes) catch return error.HostFailure;
+            if (to_acc) |acc| {
+                if (acc.delegated_address) |target| {
+                    vm.access_list.pre_warm_addresses(&[_]Address{target}) catch return error.HostFailure;
+                }
+                if (tx.value == 0 and acc.is_empty()) {
+                    vm.touchAddress(to) catch return error.HostFailure;
+                }
+            } else if (tx.value == 0) {
+                vm.touchAddress(to) catch return error.HostFailure;
+            }
+        }
         break :message runInnerMessage(EvmType, vm, tx, exec_gas);
     };
     errdefer if (call_res.trace) |*t| t.deinit();
@@ -380,17 +394,20 @@ fn settlePostExecution(
     const gas_used = @max(raw_used - applied_refund, floor);
 
     if (!tx.disable_balance_check) {
-        var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
-        sender.balance = std.math.add(u256, sender.balance, @as(u256, tx.gas_limit - gas_used) * effective_price) catch return error.HostFailure;
-        db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
+        if (effective_price > 0 and tx.gas_limit > gas_used) {
+            var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
+            sender.balance = std.math.add(u256, sender.balance, @as(u256, tx.gas_limit - gas_used) * effective_price) catch return error.HostFailure;
+            db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
+        }
 
         const tip: u256 = if (eips.eip_1559_is_enabled()) effective_price -| @as(u256, vm.block_info.base_fee) else effective_price;
         if ((tip > 0 and gas_used > 0) or !eips.is_eip_active(161)) {
             var cb = (db.get_account(vm.block_info.coinbase.bytes) catch return error.HostFailure) orelse
                 Account.zero();
-            cb.balance = std.math.add(u256, cb.balance, @as(u256, gas_used) * tip) catch return error.HostFailure;
+            const fee = @as(u256, gas_used) * tip;
+            cb.balance = std.math.add(u256, cb.balance, fee) catch return error.HostFailure;
             db.set_account(vm.block_info.coinbase.bytes, cb) catch return error.HostFailure;
-            vm.touchAddress(vm.block_info.coinbase) catch return error.HostFailure;
+            if (cb.is_empty()) vm.touchAddress(vm.block_info.coinbase) catch return error.HostFailure;
         }
     }
 

@@ -612,12 +612,11 @@ export fn guillotine_bench_tx_cold_run(prepared_ptr: ?*anyopaque, runner_ptr: ?*
                 .chain_id = @intCast(h.block.chain_id),
                 .blob_base_fee = h.block.blob_base_fee,
             };
-            const vm = allocator.create(ColdEvm) catch return -1;
-            defer allocator.destroy(vm);
-            vm.* = ColdEvm.init(allocator, &runner.db, h.block, tx_ctx, h.owned_tx.tx.gas_price, h.owned_tx.tx.from) catch return -1;
+            var vm: ColdEvm = undefined;
+            vm.initInPlace(allocator, &runner.db, h.block, tx_ctx, h.owned_tx.tx.gas_price, h.owned_tx.tx.from) catch return -1;
             defer vm.deinit();
             const want_details = out != null;
-            var res = tx_runner.executeTxWithOptions(ColdEvm, allocator, vm, h.owned_tx.tx, .{
+            var res = tx_runner.executeTxWithOptions(ColdEvm, allocator, &vm, h.owned_tx.tx, .{
                 .clone_output = want_details,
                 .clone_logs = want_details,
             }) catch return -1;
@@ -827,7 +826,7 @@ fn executeReplayFor(
     };
     const vm = allocator.create(EvmType) catch return -1;
     defer allocator.destroy(vm);
-    vm.* = EvmType.init(allocator, &dbh.db, init_bi, tx_ctx, 0, voltaire.ZERO_ADDRESS) catch return -1;
+    vm.initInPlace(allocator, &dbh.db, init_bi, tx_ctx, 0, voltaire.ZERO_ADDRESS) catch return -1;
     defer vm.deinit();
 
     var tx_cursor: usize = 0;
