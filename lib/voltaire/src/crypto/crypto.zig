@@ -235,7 +235,30 @@ pub const SECP256K1_GY: u256 = secp256k1.SECP256K1_GY;
 ///
 /// The operations run on `blst`, which every build already links for KZG.
 pub const bls12_381 = struct {
-    const backend = @import("bls12_381_blst.zig");
+    const backend = if (@import("builtin").target.cpu.arch != .wasm32) @import("bls12_381_blst.zig") else struct {
+        pub const Error = error{ InvalidInput, InvalidPoint, InvalidScalar, ComputationFailed };
+        pub fn g1Add(_: []const u8, _: []u8) @This().Error!void {
+            return @This().Error.ComputationFailed;
+        }
+        pub fn g1Msm(_: @import("std").mem.Allocator, _: []const u8, _: []u8) @This().Error!void {
+            return @This().Error.ComputationFailed;
+        }
+        pub fn g2Add(_: []const u8, _: []u8) @This().Error!void {
+            return @This().Error.ComputationFailed;
+        }
+        pub fn g2Msm(_: @import("std").mem.Allocator, _: []const u8, _: []u8) @This().Error!void {
+            return @This().Error.ComputationFailed;
+        }
+        pub fn pairingCheck(_: []const u8) @This().Error!bool {
+            return @This().Error.ComputationFailed;
+        }
+        pub fn mapFpToG1(_: []const u8, _: []u8) @This().Error!void {
+            return @This().Error.ComputationFailed;
+        }
+        pub fn mapFp2ToG2(_: []const u8, _: []u8) @This().Error!void {
+            return @This().Error.ComputationFailed;
+        }
+    };
 
     pub const Error = backend.Error;
 

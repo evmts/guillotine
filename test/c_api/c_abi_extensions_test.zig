@@ -15,6 +15,7 @@ comptime {
 const EvmHandle = c_api.EvmHandle;
 const BlockInfoFFI = c_api.BlockInfoFFI;
 const CallParams = c_api.CallParams;
+const TxParamsFFI = c_api.TxParamsFFI;
 const EvmResult = c_api.EvmResult;
 const StateDumpFFI = c_api.StateDumpFFI;
 const AccessListEntryFFI = c_api.AccessListEntryFFI;
@@ -26,6 +27,7 @@ extern "c" fn guillotine_evm_create_tracing(block_info: ?*const BlockInfoFFI) ?*
 extern "c" fn guillotine_evm_destroy(handle: ?*EvmHandle) void;
 extern "c" fn guillotine_evm_destroy_tracing(handle: ?*EvmHandle) void;
 extern "c" fn guillotine_set_block_info(handle: ?*EvmHandle, block_info: ?*const BlockInfoFFI) bool;
+extern "c" fn guillotine_set_gas_price(handle: ?*EvmHandle, gas_price: ?*const [32]u8) bool;
 extern "c" fn guillotine_set_blob_base_fee(handle: ?*EvmHandle, blob_base_fee: ?*const [32]u8) bool;
 extern "c" fn guillotine_set_block_hashes(handle: ?*EvmHandle, hashes: ?[*]const [32]u8, count: usize) bool;
 extern "c" fn guillotine_set_block_hash(handle: ?*EvmHandle, block_number: u64, hash: ?*const [32]u8) bool;
@@ -39,6 +41,7 @@ extern "c" fn guillotine_set_authorization_list(
 ) bool;
 extern "c" fn guillotine_reset_touched(handle: ?*EvmHandle) bool;
 extern "c" fn guillotine_set_trace_limits(handle: ?*EvmHandle, max_steps: u64, max_bytes: u64) bool;
+extern "c" fn guillotine_set_balance(handle: ?*EvmHandle, address: ?*const [20]u8, balance: ?*const [32]u8) bool;
 extern "c" fn guillotine_set_code(handle: ?*EvmHandle, address: ?*const [20]u8, code: ?[*]const u8, code_len: usize) bool;
 extern "c" fn guillotine_set_code_tracing(
     handle: ?*EvmHandle,
@@ -56,6 +59,7 @@ extern "c" fn guillotine_get_storage(
 extern "c" fn guillotine_call(handle: ?*EvmHandle, params: ?*const CallParams) ?*EvmResult;
 extern "c" fn guillotine_call_tracing(handle: ?*EvmHandle, params: ?*const CallParams) ?*EvmResult;
 extern "c" fn guillotine_simulate(handle: ?*EvmHandle, params: ?*const CallParams) ?*EvmResult;
+extern "c" fn guillotine_simulate_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI) ?*EvmResult;
 extern "c" fn guillotine_free_result(result: ?*EvmResult) void;
 extern "c" fn guillotine_dump_state(handle: ?*EvmHandle) ?*StateDumpFFI;
 extern "c" fn guillotine_free_state_dump(dump: ?*StateDumpFFI) void;
@@ -585,4 +589,90 @@ test "C ABI tracing: DUP, SWAP and POP steps report the exact stack" {
     try testing.expectEqualStrings("\"0x1\",\"0x3\",\"0x2\",\"0x1\"", try stackOfStep(trace, "SWAP1"));
     try testing.expectEqualStrings("\"0x3\",\"0x1\",\"0x2\",\"0x1\"", try stackOfStep(trace, "POP"));
     try testing.expectEqualStrings("\"0x1\",\"0x2\",\"0x1\"", try stackOfStep(trace, "STOP"));
+}
+
+test "guillotine_set_gas_price sets GASPRICE for guillotine_simulate and guillotine_call" {
+    guillotine_init();
+    var block = blockAt(1000);
+    block.base_fee = 10;
+    const handle = guillotine_evm_create(&block) orelse return error.EvmCreateFailed;
+    defer guillotine_evm_destroy(handle);
+
+    // GASPRICE PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 RETURN
+    const code = [_]u8{ 0x3a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    try testing.expect(guillotine_set_code(handle, &contract, &code, code.len));
+    var balance: [32]u8 = @splat(0);
+    std.mem.writeInt(u256, &balance, 1_000_000_000_000_000_000, .big);
+    try testing.expect(guillotine_set_balance(handle, &caller, &balance));
+
+    // Default gas price is 0.
+    const params = callParams(contract, &.{});
+    const before = guillotine_simulate(handle, &params) orelse return error.SimulateReturnedNull;
+    defer guillotine_free_result(before);
+    try testing.expect(before.success);
+    try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, before.output[0..32], .big));
+
+    // Setting gas_price to 10 makes GASPRICE return 10 in both simulate and call.
+    var price: [32]u8 = @splat(0);
+    std.mem.writeInt(u256, &price, 10, .big);
+    try testing.expect(guillotine_set_gas_price(handle, &price));
+    try testing.expect(!guillotine_set_gas_price(handle, null));
+    try testing.expect(!guillotine_set_gas_price(null, &price));
+
+    const sim = guillotine_simulate(handle, &params) orelse return error.SimulateReturnedNull;
+    defer guillotine_free_result(sim);
+    try testing.expect(sim.success);
+    try testing.expectEqual(@as(u256, 10), std.mem.readInt(u256, sim.output[0..32], .big));
+
+    const called = guillotine_call(handle, &params) orelse return error.CallReturnedNull;
+    defer guillotine_free_result(called);
+    try testing.expect(called.success);
+    try testing.expectEqual(@as(u256, 10), std.mem.readInt(u256, called.output[0..32], .big));
+}
+
+test "guillotine_simulate_tx runs with TxParamsFFI gas_price and leaves state untouched" {
+    guillotine_init();
+    var block = blockAt(1000);
+    block.base_fee = 10;
+    const handle = guillotine_evm_create(&block) orelse return error.EvmCreateFailed;
+    defer guillotine_evm_destroy(handle);
+
+    // GASPRICE DUP1 PUSH1 0 SSTORE PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 RETURN
+    const code = [_]u8{ 0x3a, 0x80, 0x60, 0x00, 0x55, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    try testing.expect(guillotine_set_code(handle, &contract, &code, code.len));
+    var balance: [32]u8 = @splat(0);
+    std.mem.writeInt(u256, &balance, 1_000_000_000_000_000_000, .big);
+    try testing.expect(guillotine_set_balance(handle, &caller, &balance));
+
+    var gas_price: [32]u8 = @splat(0);
+    std.mem.writeInt(u256, &gas_price, 10, .big);
+    const tx = TxParamsFFI{
+        .tx_type = 0,
+        .from = caller,
+        .to = contract,
+        .has_to = true,
+        .nonce = 0,
+        .has_nonce = true,
+        .gas_limit = 100_000,
+        .value = zero_word,
+        .gas_price = gas_price,
+        .max_fee_per_gas = gas_price,
+        .has_max_fee = false,
+        .max_priority_fee_per_gas = zero_word,
+        .input = null,
+        .input_len = 0,
+        .disable_balance_check = false,
+    };
+    const sim = guillotine_simulate_tx(handle, &tx) orelse return error.SimulateTxReturnedNull;
+    defer guillotine_free_result(sim);
+    try testing.expect(sim.success);
+    try testing.expectEqual(@as(u256, 10), std.mem.readInt(u256, sim.output[0..32], .big));
+
+    // Storage and nonce remain untouched after simulate_tx.
+    var slot_val: [32]u8 = @splat(0xff);
+    try testing.expect(guillotine_get_storage(handle, &contract, &zero_word, &slot_val));
+    try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, &slot_val, .big));
+    var nonce: u64 = 99;
+    try testing.expect(guillotine_get_nonce(handle, &caller, &nonce));
+    try testing.expectEqual(@as(u64, 0), nonce);
 }

@@ -39,16 +39,20 @@ threadlocal var cache_state: CacheState = .uninitialized;
 threadlocal var cache_table: ?[*]Entry = null;
 
 noinline fn initTable() ?[*]Entry {
-    if (std.c.getenv("GUILLOTINE_NO_KECCAK_CACHE") != null) {
-        cache_state = .disabled;
-        return null;
+    if (comptime @import("builtin").target.os.tag != .freestanding) {
+        if (std.c.getenv("GUILLOTINE_NO_KECCAK_CACHE") != null) {
+            cache_state = .disabled;
+            return null;
+        }
     }
-    const slice = std.heap.page_allocator.alloc(Entry, num_entries) catch {
+    const alloc = if (comptime @import("builtin").target.cpu.arch == .wasm32) std.heap.wasm_allocator else std.heap.page_allocator;
+    const slice = alloc.alloc(Entry, num_entries) catch {
         cache_state = .disabled;
         return null;
     };
     // POSIX anonymous mmap pages from page_allocator are kernel-zeroed on first
     // touch (entry.len == 0 means empty), avoiding faulting untouched pages.
+    if (comptime @import("builtin").target.cpu.arch == .wasm32) @memset(std.mem.sliceAsBytes(slice), 0);
     cache_table = slice.ptr;
     cache_state = .active;
     return slice.ptr;

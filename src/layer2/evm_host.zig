@@ -30,7 +30,6 @@
 //! During execution BALANCE(origin) reads the balance after the executor's up-front
 //! debit of gas_limit * price and the L1 and operator fees.
 const std = @import("std");
-const builtin = @import("builtin");
 const evm = @import("evm");
 const primitives = @import("voltaire");
 
@@ -68,10 +67,7 @@ pub const Block = struct {
 const MAX_INITCODE_SIZE: usize = 49_152;
 /// Frame gas capacity: `block_gas_limit` sizes `Frame.GasType` (i64 above 2^31-1).
 const EVM_GAS_CAPACITY: u64 = std.math.maxInt(u32);
-/// Native stack for the top-level frame. `inner_call` recurses once per call depth
-/// and, unlike `Evm.call`, does not move deep calls to a larger stack itself; this is
-/// the size of the EVM's own large-stack worker (src/evm.zig `large_stack_size`).
-const FRAME_STACK_SIZE: usize = 64 * 1024 * 1024;
+// Native stack protection for top-level frames is provided by `Evm.runInnerWithRoots`.
 
 /// EIP-2930 and EIP-7702 intrinsic gas. Every listed address, storage key and
 /// authorization tuple is charged, duplicates included. Saturating: a list whose
@@ -86,27 +82,18 @@ fn listIntrinsicGas(tx: executor.Transaction) u128 {
     return gas;
 }
 
-/// Run `instance.inner_call(params)` on a thread whose stack fits the deepest call
-/// chain. The caller blocks until it finishes, so one thread at a time uses the EVM.
+/// Run `instance.inner_call(params)` with the same native-stack protection as
+/// `Evm.call`: directly on the caller's stack when its bounds are known and it has
+/// room (spilling deep call chains to the EVM's reusable large-stack worker), or on
+/// the large-stack worker immediately when stack bounds are unknown or too small.
 pub fn innerCallOnFrameStack(
     allocator: std.mem.Allocator,
     comptime Evm: type,
     instance: *Evm,
     params: anytype,
 ) !@typeInfo(@TypeOf(Evm.inner_call)).@"fn".return_type.? {
-    if (comptime builtin.single_threaded) return error.FrameStackUnavailable;
-    const Job = struct {
-        instance: *Evm,
-        params: @TypeOf(params),
-        result: @typeInfo(@TypeOf(Evm.inner_call)).@"fn".return_type.?,
-        fn run(job: *@This()) void {
-            job.result = job.instance.inner_call(job.params);
-        }
-    };
-    var job = Job{ .instance = instance, .params = params, .result = .failed(0) };
-    const thread = try std.Thread.spawn(.{ .stack_size = FRAME_STACK_SIZE, .allocator = allocator }, Job.run, .{&job});
-    thread.join();
-    return job.result;
+    _ = allocator;
+    return instance.runInnerWithRoots(params);
 }
 
 fn evmConfig(comptime spec: OpSpecId) evm.EvmConfig {

@@ -1012,6 +1012,25 @@ export fn guillotine_set_block_info(handle: ?*EvmHandle, block_info: ?*const Blo
 // BLOCK AND TRANSACTION EXTENSIONS
 // ============================================================================
 
+/// Set the transaction gas price (GASPRICE opcode and upfront fee accounting) for
+/// subsequent `guillotine_call` and `guillotine_simulate` calls on this handle, as a
+/// big-endian u256. A new handle starts at 0. `guillotine_execute_tx` and
+/// `guillotine_simulate_tx` use their own `TxParamsFFI` fee fields and restore this
+/// handle's value afterwards.
+export fn guillotine_set_gas_price(handle: ?*EvmHandle, gas_price: ?*const [32]u8) bool {
+    const box = acquireHandle(handle) orelse return false;
+    defer releaseHandle(box);
+    const bytes = gas_price orelse {
+        setError("gas_price is NULL", .{});
+        return false;
+    };
+    const price = std.mem.readInt(u256, bytes, .big);
+    switch (box.variant) {
+        inline else => |instance| instance.gas_price = price,
+    }
+    return true;
+}
+
 /// Set the block's blob base fee (EIP-4844, the BLOBBASEFEE opcode, EIP-7516) as a
 /// big-endian u256. Lasts until the next `guillotine_set_block_info`, which resets it to 0.
 export fn guillotine_set_blob_base_fee(handle: ?*EvmHandle, blob_base_fee: ?*const [32]u8) bool {
@@ -1757,6 +1776,7 @@ fn executeTxOnInstance(
     instance: anytype,
     p: *const TxParamsFFI,
     input: []const u8,
+    mode: ExecMode,
     call_tracer: ?*evm.CallTracer,
     include_trace: bool,
     ext: *const Extensions,
@@ -1793,35 +1813,81 @@ fn executeTxOnInstance(
         .disable_balance_check = p.disable_balance_check,
     };
     const database = instance.database;
-    const depth = database.snapshot_depth();
-    const snapshot = database.create_snapshot() catch |err| {
-        setError("Failed to open transaction snapshot: {s}", .{@errorName(err)});
-        return null;
-    };
-    var tx_res = evm.tx_runner.executeTx(E, ffi_allocator, instance, tx) catch |err| {
-        database.revert_to_depth(depth);
-        setError("Transaction failed: {s}", .{@errorName(err)});
-        return null;
-    };
-    defer tx_res.deinit(ffi_allocator);
-    const converted = convertTxResult(&tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
-        database.revert_to_depth(depth);
-        setError("Failed to copy transaction result, transaction rolled back: {s}", .{@errorName(err)});
-        return null;
-    };
-    database.commit_snapshot(snapshot) catch |err| {
-        database.revert_to_depth(depth);
-        freeResult(converted);
-        setError("Failed to commit transaction, transaction rolled back: {s}", .{@errorName(err)});
-        return null;
-    };
-    return converted;
+    switch (mode) {
+        .simulate => {
+            const saved_suppress_dump = instance.suppress_dump;
+            const saved_return_data = instance.return_data;
+            const saved_return_buffer = instance.return_buffer;
+            instance.suppress_dump = true;
+            instance.return_data = null;
+            instance.return_buffer = &.{};
+            defer {
+                if (instance.return_buffer.len > 0) instance.allocator.free(instance.return_buffer);
+                instance.return_buffer = saved_return_buffer;
+                instance.return_data = saved_return_data;
+                instance.suppress_dump = saved_suppress_dump;
+            }
+            if (comptime @hasDecl(E.Db, "begin_ephemeral_view") and @hasDecl(E.Db, "discard_ephemeral_view")) {
+                database.begin_ephemeral_view() catch |err| {
+                    setError("Failed to open simulation view: {s}", .{@errorName(err)});
+                    return null;
+                };
+                defer database.discard_ephemeral_view();
+                var tx_res = evm.tx_runner.executeTx(E, ffi_allocator, instance, tx) catch |err| {
+                    setError("Transaction failed: {s}", .{@errorName(err)});
+                    return null;
+                };
+                defer tx_res.deinit(ffi_allocator);
+                return convertTxResult(&tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
+                    setError("Failed to copy transaction result: {s}", .{@errorName(err)});
+                    return null;
+                };
+            }
+            const depth = database.snapshot_depth();
+            _ = database.create_snapshot() catch |err| {
+                setError("Failed to open transaction snapshot: {s}", .{@errorName(err)});
+                return null;
+            };
+            defer database.revert_to_depth(depth);
+            var tx_res = evm.tx_runner.executeTx(E, ffi_allocator, instance, tx) catch |err| {
+                setError("Transaction failed: {s}", .{@errorName(err)});
+                return null;
+            };
+            defer tx_res.deinit(ffi_allocator);
+            return convertTxResult(&tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
+                setError("Failed to copy transaction result: {s}", .{@errorName(err)});
+                return null;
+            };
+        },
+        .call => {
+            const depth = database.snapshot_depth();
+            const snapshot = database.create_snapshot() catch |err| {
+                setError("Failed to open transaction snapshot: {s}", .{@errorName(err)});
+                return null;
+            };
+            var tx_res = evm.tx_runner.executeTx(E, ffi_allocator, instance, tx) catch |err| {
+                database.revert_to_depth(depth);
+                setError("Transaction failed: {s}", .{@errorName(err)});
+                return null;
+            };
+            defer tx_res.deinit(ffi_allocator);
+            const converted = convertTxResult(&tx_res, call_tracer, traceStatus(instance, include_trace)) catch |err| {
+                database.revert_to_depth(depth);
+                setError("Failed to copy transaction result, transaction rolled back: {s}", .{@errorName(err)});
+                return null;
+            };
+            database.commit_snapshot(snapshot) catch |err| {
+                database.revert_to_depth(depth);
+                freeResult(converted);
+                setError("Failed to commit transaction, transaction rolled back: {s}", .{@errorName(err)});
+                return null;
+            };
+            return converted;
+        },
+    }
 }
 
-/// Execute a full Ethereum transaction (intrinsic gas, EIP-1559 fee validation,
-/// EIP-7623 calldata floor, EIP-3529 refund cap, EIP-7825 gas cap, coinbase tip).
-/// Free the result with `guillotine_free_result`.
-export fn guillotine_execute_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI) ?*EvmResult {
+fn runTx(handle: ?*EvmHandle, params: ?*const TxParamsFFI, mode: ExecMode) ?*EvmResult {
     const box = acquireHandle(handle) orelse return null;
     defer releaseHandle(box);
     const p = params orelse {
@@ -1834,10 +1900,24 @@ export fn guillotine_execute_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI
     }
     const input = inputSlice(p.input, p.input_len, "params.input") orelse return null;
     return switch (box.variant) {
-        .call_tracer => |instance| executeTxOnInstance(instance, p, input, box.call_tracer, false, &box.ext),
-        .mainnet_with_tracer => |instance| executeTxOnInstance(instance, p, input, null, true, &box.ext),
-        inline else => |instance| executeTxOnInstance(instance, p, input, null, false, &box.ext),
+        .call_tracer => |instance| executeTxOnInstance(instance, p, input, mode, box.call_tracer, false, &box.ext),
+        .mainnet_with_tracer => |instance| executeTxOnInstance(instance, p, input, mode, null, true, &box.ext),
+        inline else => |instance| executeTxOnInstance(instance, p, input, mode, null, false, &box.ext),
     };
+}
+
+/// Execute a full Ethereum transaction (intrinsic gas, EIP-1559 fee validation,
+/// EIP-7623 calldata floor, EIP-3529 refund cap, EIP-7825 gas cap, coinbase tip).
+/// Free the result with `guillotine_free_result`.
+export fn guillotine_execute_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI) ?*EvmResult {
+    return runTx(handle, params, .call);
+}
+
+/// Simulate a full Ethereum transaction without committing database changes.
+/// Preserves the handle's database, return data, touched sets, origin, gas price,
+/// and transaction context. Free the result with `guillotine_free_result`.
+export fn guillotine_simulate_tx(handle: ?*EvmHandle, params: ?*const TxParamsFFI) ?*EvmResult {
+    return runTx(handle, params, .simulate);
 }
 
 fn executeBlock(instance: anytype, txs: []const BlockTxFFI, threads: u32) ?*BlockResultFFI {

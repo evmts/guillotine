@@ -318,12 +318,20 @@ bool guillotine_get_nonce(EvmHandle * handle, const uint8_t address[20], uint64_
  * access list on tx_type >= 1, blob hashes and the blob fee cap on tx_type 3,
  * the authorization list on tx_type 4. */
 EvmResult * guillotine_execute_tx(EvmHandle * handle, const TxParamsFFI * params);
+/* Simulate a full Ethereum transaction without committing database changes.
+ * Preserves the handle's database, return data, touched sets, origin, gas price,
+ * and transaction context. Free the result with guillotine_free_result. */
+EvmResult * guillotine_simulate_tx(EvmHandle * handle, const TxParamsFFI * params);
 
 /* C ABI v3 additions (backwards-compatible). Every setter returns false with
  * an error for a NULL, unknown or destroyed handle. */
 
 /* Block: blob base fee (EIP-4844; the BLOBBASEFEE opcode of EIP-7516) as a
  * big-endian u256. A new handle has 0. Lasts until guillotine_set_block_info. */
+/* Transaction: gas price (GASPRICE opcode and upfront fee accounting) for
+ * subsequent guillotine_call and guillotine_simulate calls, as a big-endian u256.
+ * A new handle starts at 0. */
+bool guillotine_set_gas_price(EvmHandle * handle, const uint8_t gas_price[32]);
 bool guillotine_set_blob_base_fee(EvmHandle * handle, const uint8_t blob_base_fee[32]);
 /* Block: replace the ancestor hashes BLOCKHASH reads. hashes[i] is the hash of
  * block (number - 1 - i), newest first; count is at most

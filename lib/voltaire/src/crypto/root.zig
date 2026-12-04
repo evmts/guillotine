@@ -61,12 +61,44 @@ pub const keccak_wrapper = @import("keccak_wrapper.rs");
 // KZG commitments for EIP-4844
 const builtin = @import("builtin");
 pub const kzg_trusted_setup = @import("kzg_trusted_setup.zig");
-pub const kzg_setup = @import("kzg_setup.zig");
+pub const kzg_setup = if (builtin.target.cpu.arch != .wasm32)
+    @import("kzg_setup.zig")
+else
+    struct {
+        pub fn init() !void {
+            return error.NotSupported;
+        }
+        pub fn initPointEval() !void {
+            return error.NotSupported;
+        }
+        pub fn initFromFile(_: @import("std").mem.Allocator, _: []const u8) !void {
+            return error.NotSupported;
+        }
+        pub fn deinit(_: @import("std").mem.Allocator) void {}
+        pub fn isInitialized() bool {
+            return false;
+        }
+        pub fn isPointEvalReady() bool {
+            return false;
+        }
+        pub fn deinitGeneration() u64 {
+            return 0;
+        }
+        pub fn verifyKZGProofThreadSafe(
+            _: *const c_kzg.KZGCommitment,
+            _: *const c_kzg.Bytes32,
+            _: *const c_kzg.Bytes32,
+            _: *const c_kzg.KZGProof,
+        ) c_kzg.KZGError!bool {
+            return error.NotSupported;
+        }
+    };
 pub const c_kzg = if (builtin.target.cpu.arch != .wasm32)
     @import("c_kzg")
 else
     struct {
         // Stub for WASM builds - KZG operations not supported
+        pub const KZGError = error{ NotSupported, TrustedSetupNotLoaded };
         pub const KZGCommitment = [48]u8;
         pub const KZGProof = [48]u8;
         pub const Bytes32 = [32]u8;

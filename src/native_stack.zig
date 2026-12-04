@@ -160,7 +160,15 @@ fn queryLinuxThread() ?usize {
 ///   caller: idle -> pending, wake      worker: wait while idle
 ///   worker: run job, pending -> done, wake
 ///   caller: wait while pending, done -> idle
-pub const Worker = struct {
+pub const Worker = if (builtin.target.os.tag == .freestanding) struct {
+    pub fn create(_: std.mem.Allocator, _: usize) !*@This() {
+        return error.ThreadsUnavailable;
+    }
+    pub fn run(_: *@This(), _: *anyopaque, _: *const fn (*anyopaque) void) !void {
+        return error.ThreadsUnavailable;
+    }
+    pub fn destroy(_: *@This()) void {}
+} else struct {
     const State = enum(u32) { idle, pending, done, shutdown };
 
     allocator: std.mem.Allocator,

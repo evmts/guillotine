@@ -969,7 +969,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 const read_entry = database.read_storage_entry_hashed(contract_addr.bytes, slot, hash);
                 if (read_entry.slot_ptr != null or read_entry.value == 0) {
                     const known_original = (surcharge > 0) or !evm.journal.original_storage_dirty;
-                    const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
+                    const entry = &ws[@as(usize, @intCast(hash & (FrameType.Evm.warm_slots_len - 1)))];
                     entry.* = .{
                         .journal_ver = evm.journal.version,
                         .access_ver = evm.access_list.version,
@@ -1011,7 +1011,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     const contract_addr = ctx.frame.contract_address;
                     const database = ctx.frame.getDatabase();
                     const hash = slot_hash.hash(contract_addr.bytes, slot);
-                    const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
+                    const entry = &ws[@as(usize, @intCast(hash & (FrameType.Evm.warm_slots_len - 1)))];
                     if (entry.db_ptr == @intFromPtr(database) and entry.hash == hash and
                         entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
                         entry.db_epoch == database.storage_epoch and entry.slot == slot and
@@ -1099,7 +1099,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                         const contract_addr = ctx.frame.contract_address;
                         const database = ctx.frame.getDatabase();
                         const hash = slot_hash.hash(contract_addr.bytes, slot);
-                        const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
+                        const entry = &ws[@as(usize, @intCast(hash & (FrameType.Evm.warm_slots_len - 1)))];
                         if (entry.db_ptr == @intFromPtr(database) and entry.hash == hash and entry.has_original and
                             entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
                             entry.db_epoch == database.storage_epoch and entry.slot == slot and

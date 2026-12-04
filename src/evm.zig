@@ -752,7 +752,9 @@ pub fn Evm(config: EvmConfig) type {
             }
             self.frame_memory.trim();
             self.frame_stacks.trim();
-            if (comptime state_dump_enabled) self.resetTouched();
+            if (comptime state_dump_enabled) {
+                if (!self.suppress_dump) self.resetTouched();
+            }
             self.call_arena.resetRetainCapacity();
         }
 
@@ -1782,26 +1784,53 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Run a top-level inner message (used by `tx_runner`) with native-stack
         /// root stack buffers and stack-overflow guard installed, matching `call()`.
-        pub fn runInnerWithRoots(self: *Self, params: CallParams) CallResult {
+        noinline fn runInnerWithRootsImpl(self: *Self, params: CallParams) CallResult {
             var root_stack0: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
             var root_stack1: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
             const prev_roots = self.frame_stacks.roots;
             self.frame_stacks.roots = .{ &root_stack0, &root_stack1 };
             defer self.frame_stacks.roots = prev_roots;
+            return self.inner_call(params);
+        }
 
-            const prev_limit = self.native_stack_limit;
-            if (prev_limit == 0) {
-                if (comptime native_stack.supported) {
-                    if (native_stack.lowAddress()) |low| {
-                        const here = @frameAddress();
-                        if (here > low and here - low >= inline_stack_minimum) {
-                            self.native_stack_limit = low + native_stack_reserve;
-                        }
+        /// Execute `inner_call` with root frame stacks on the native stack and the same
+        /// native-stack guard as `call`: runs directly on the caller's stack when its
+        /// bounds are known and it has at least `inline_stack_minimum` free (spilling
+        /// deep nested calls to the reusable large-stack worker), or moves to the
+        /// large-stack worker immediately when stack bounds are unknown or too small.
+        pub fn runInnerWithRoots(self: *Self, params: CallParams) CallResult {
+            if (self.native_stack_limit != 0) {
+                return self.runInnerWithRootsImpl(params);
+            }
+            if (comptime native_stack.supported) {
+                if (native_stack.lowAddress()) |low| {
+                    const here = @frameAddress();
+                    if (here > low and here - low >= inline_stack_minimum) {
+                        self.native_stack_limit = low + native_stack_reserve;
+                        defer self.native_stack_limit = 0;
+                        return self.runInnerWithRootsImpl(params);
                     }
                 }
             }
-            defer self.native_stack_limit = prev_limit;
-            return self.inner_call(params);
+            if (comptime !threads_available) {
+                return self.runInnerWithRootsImpl(params);
+            }
+            const Job = struct {
+                evm: *Self,
+                params: CallParams,
+                result: CallResult,
+                fn run(context: *anyopaque) void {
+                    const job: *@This() = @ptrCast(@alignCast(context));
+                    job.result = job.evm.runInnerWithRootsImpl(job.params);
+                }
+            };
+            var job = Job{ .evm = self, .params = params, .result = CallResult.failed(0) };
+            self.runOnLargeStack(&job, Job.run) catch |err| {
+                log.warn("Cannot run inner call on a large stack: {s}", .{@errorName(err)});
+                self.failHost(err);
+                return CallResult.failed(0);
+            };
+            return job.result;
         }
 
         fn callImpl(self: *Self, params: CallParams) CallResult {
