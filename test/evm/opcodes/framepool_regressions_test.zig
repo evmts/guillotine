@@ -69,7 +69,7 @@ test "a call chain as deep as the depth limit runs the same on pooled and arena 
             gas_left[index] = result.gas_left;
 
             try std.testing.expectEqual(@as(usize, 0), vm.frame_stacks.in_use);
-            try std.testing.expectEqual(@as(usize, 16), vm.frame_stacks.stacks.items.len);
+            try std.testing.expectEqual(@TypeOf(vm.frame_stacks).max_retained, vm.frame_stacks.stacks.items.len);
             try std.testing.expectEqual(@as(usize, 0), vm.frame_memory.in_use);
             if (VmType.FrameMemory.enabled) {
                 try std.testing.expect(vm.frame_memory.buffers.items.len <= VmType.FrameMemory.max_retained_buffers);

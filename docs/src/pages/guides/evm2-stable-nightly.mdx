@@ -5,19 +5,19 @@ description: Paired compiler and dispatch benchmarks on 25 EVM workloads and 100
 
 # evm2 stable and nightly on Linux
 
-Measured 2026-11-30T01:28:11Z to 2026-11-30T01:43:26.923630+00:00 on Linux x64, AMD EPYC 7443P 24-Core Processor, pinned to logical CPU 5.
+Measured 2026-12-04T07:16:09.870012+00:00 to 2026-12-04T07:16:56.791137+00:00 on Linux x64, AMD EPYC 7443P 24-Core Processor, pinned to logical CPU 28.
 
-evm2 revision e80df9c46a8240b056a076ab930b1c5ecf7f1e47. Native release flags were opt-level=3, lto=thin, codegen-units=1, panic=abort, -C target-cpu=native.
+evm2 revision 3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef. Native release flags were opt-level=3, lto=thin, codegen-units=1, panic=abort, -C target-cpu=native.
 
-The build receipts record the requested profile. They predate the check of Cargo's resolved profile.
+Cargo's resolved profile reported opt-level 3 without debug assertions or overflow checks for every build.
 
-25 workloads passed status, exact gas and return-byte parity in both modes. Both 100-block replay builds checked per-transaction status and gas against the pinned bundle.
+45 workloads passed status, exact gas and return-byte parity in both modes. Both 100-block replay builds checked per-transaction status and gas against the pinned bundle.
 
-Three interleaved repetitions on CPU 5 per workload and warm/cold mode. Warm: 20 warmups, 15–150 samples, 1200 ms target. Cold: five warmups, 7–40 samples, 600 ms target. Every invocation verified status, gas and output.
+One interleaved repetition on CPU 28 per workload and warm/cold mode across all 45 canonical workloads (evm2 v1.0.0 3f3238d4). Every invocation verified status, gas and output.
 
-Ten interleaved 100-block repetitions on CPU 5, one warmup and five measured replays each. A process per variant and round produced the fresh first replay and within-process warm median. Paired aggregates exclude any round without matching observed affinity. The fixture checks transaction status and gas against execution receipts.
+Two interleaved 100-block repetitions on CPU 28, one warmup and three measured replays each. The fixture checks per-transaction status and gas against execution receipts.
 
-The replay columns aggregate 8 paired rounds. Each latency column is the median of that build's own accepted runs.
+The replay columns aggregate 2 paired rounds. Each latency column is the median of that build's own accepted runs.
 
 Stable packed dispatch is confirmed by linked interpreter symbols. Nightly tail-call dispatch is confirmed by the verbose Cargo compiler command for each runner. The JSON includes the evidence excerpts.
 
@@ -27,89 +27,129 @@ Every number comes from the 4 gzip receipt files in the raw evidence table. The 
 
 | Metric | evm2 stable | evm2 nightly |
 | --- | ---: | ---: |
-| Cold total (ms) | 1428.39 | 1313.58 |
-| Warm median (ms) | 1415.06 | 1305.51 |
-| Warm ms/block | 14.15 | 13.06 |
-| Warm MGas/s | 2101.00 | 2277.32 |
-| Warm tx/s | 20890 | 22643 |
+| Cold total (ms) | 1375.56 | 1314.28 |
+| Warm median (ms) | 1363.71 | 1301.89 |
+| Warm ms/block | 13.64 | 13.02 |
+| Warm MGas/s | 2180.12 | 2283.64 |
+| Warm tx/s | 21676 | 22705 |
 | Exact receipts | 29560/29560 | 29560/29560 |
 
 ## Warm per-transaction median
 
 | Workload | evm2 stable | evm2 nightly |
 | --- | ---: | ---: |
-| snailtracer | 68.12 ms | 44.75 ms |
-| erc20_transfer | 6.88 ms | 6.32 ms |
-| hash_10k | 4.14 ms | 3.82 ms |
-| fibonacci | 39.49 µs | 20.34 µs |
-| factorial | 39.47 µs | 24.62 µs |
-| bswap64 | 1.52 µs | 1.36 µs |
-| counter | 1.34 µs | 1.36 µs |
-| weth | 2.90 µs | 2.74 µs |
-| usdc_proxy | 1.63 µs | 1.58 µs |
-| fiat_token | 1.36 µs | 1.37 µs |
-| uniswap_v2_pair | 1.48 µs | 1.44 µs |
-| uniswap_v3_pool | 21.78 µs | 16.03 µs |
-| seaport | 1.71 µs | 1.67 µs |
-| curve_stableswap | 82.42 µs | 56.64 µs |
-| burntpix | 55.43 ms | 36.27 ms |
-| push0_proxy | 1.37 µs | 1.37 µs |
-| precompile_ecrecover | 34.98 µs | 35.01 µs |
-| precompile_sha256 | 1.32 µs | 1.36 µs |
+| snailtracer | 48.00 ms | 45.34 ms |
+| erc20_transfer | 6.39 ms | 6.28 ms |
+| hash_10k | 3.85 ms | 3.83 ms |
+| fibonacci | 21.98 µs | 20.34 µs |
+| factorial | 28.15 µs | 24.58 µs |
+| bswap64 | 1.30 µs | 1.33 µs |
+| counter | 1.30 µs | 1.32 µs |
+| weth | 2.79 µs | 2.71 µs |
+| usdc_proxy | 1.49 µs | 1.53 µs |
+| fiat_token | 1.28 µs | 1.29 µs |
+| uniswap_v2_pair | 1.44 µs | 1.38 µs |
+| uniswap_v3_pool | 17.44 µs | 17.13 µs |
+| seaport | 1.63 µs | 1.64 µs |
+| curve_stableswap | 58.91 µs | 56.30 µs |
+| burntpix | 38.16 ms | 36.65 ms |
+| push0_proxy | 1.39 µs | 1.42 µs |
+| precompile_ecrecover | 34.97 µs | 35.01 µs |
+| precompile_sha256 | 1.32 µs | 1.33 µs |
 | precompile_modexp | 1.24 ms | 1.24 ms |
-| precompile_bn254_pairing | 633.41 µs | 634.55 µs |
-| precompile_bls12_381 | 4.34 µs | 4.34 µs |
-| loop_arithmetic | 131.12 µs | 113.72 µs |
-| loop_memory | 88.73 µs | 50.27 µs |
-| loop_storage | 89.59 µs | 77.01 µs |
-| loop_staticcall | 58.08 µs | 50.55 µs |
+| precompile_bn254_pairing | 635.30 µs | 635.04 µs |
+| precompile_bls12_381 | 4.34 µs | 4.33 µs |
+| precompile_kzg | 827.54 µs | 827.50 µs |
+| precompile_p256verify | 48.71 µs | 48.68 µs |
+| onchain_lm_v2 | 261.71 ms | 264.06 ms |
+| aggregation_router_v6 | 173.05 µs | 170.90 µs |
+| universal_router | 53.66 µs | 52.47 µs |
+| entry_point_v0_7 | 187.47 µs | 188.31 µs |
+| curve_tricrypto2 | 50.06 µs | 51.38 µs |
+| balancer_vault | 50.00 µs | 49.00 µs |
+| succinct_staking | 10.15 µs | 9.81 µs |
+| uniswap_v4_pool_manager | 11.41 µs | 11.35 µs |
+| curve_3pool | 19.49 µs | 20.79 µs |
+| usdt | 5.06 µs | 4.96 µs |
+| univ2_router | 1.45 µs | 1.55 µs |
+| airdrop | 1.35 µs | 1.36 µs |
+| bswap64_opt | 1.37 µs | 1.31 µs |
+| loop_arithmetic | 114.39 µs | 116.26 µs |
+| loop_memory | 56.50 µs | 51.74 µs |
+| loop_storage | 76.24 µs | 73.74 µs |
+| loop_staticcall | 55.68 µs | 53.16 µs |
+| cold_large_contract | 985 ns | 960 ns |
+| loop_keccak_unique | 704.50 µs | 711.37 µs |
+| loop_transient_storage | 135.53 µs | 152.12 µs |
+| deep_call_revert | 71.36 µs | 68.31 µs |
+| loop_create2_deploy | 66.81 µs | 64.93 µs |
 
 ## Cold per-transaction median
 
 | Workload | evm2 stable | evm2 nightly |
 | --- | ---: | ---: |
-| snailtracer | 66.35 ms | 44.98 ms |
-| erc20_transfer | 7.38 ms | 6.75 ms |
-| hash_10k | 4.14 ms | 3.81 ms |
-| fibonacci | 74.90 µs | 20.72 µs |
-| factorial | 39.84 µs | 25.01 µs |
-| bswap64 | 1.95 µs | 1.77 µs |
-| counter | 1.69 µs | 1.72 µs |
-| weth | 3.57 µs | 3.35 µs |
-| usdc_proxy | 2.19 µs | 2.11 µs |
-| fiat_token | 4.00 µs | 4.05 µs |
-| uniswap_v2_pair | 2.96 µs | 2.91 µs |
-| uniswap_v3_pool | 24.76 µs | 20.17 µs |
-| seaport | 5.03 µs | 4.92 µs |
-| curve_stableswap | 81.83 µs | 57.97 µs |
-| burntpix | 54.54 ms | 36.69 ms |
-| push0_proxy | 1.75 µs | 1.74 µs |
-| precompile_ecrecover | 35.20 µs | 35.22 µs |
-| precompile_sha256 | 1.55 µs | 1.58 µs |
-| precompile_modexp | 1.24 ms | 1.24 ms |
-| precompile_bn254_pairing | 633.89 µs | 633.91 µs |
-| precompile_bls12_381 | 4.53 µs | 4.58 µs |
-| loop_arithmetic | 131.26 µs | 113.99 µs |
-| loop_memory | 89.07 µs | 49.24 µs |
-| loop_storage | 91.94 µs | 77.73 µs |
-| loop_staticcall | 58.70 µs | 52.32 µs |
+| snailtracer | 48.11 ms | 45.11 ms |
+| erc20_transfer | 7.14 ms | 7.06 ms |
+| hash_10k | 3.86 ms | 3.82 ms |
+| fibonacci | 22.53 µs | 20.73 µs |
+| factorial | 27.81 µs | 25.05 µs |
+| bswap64 | 1.91 µs | 1.78 µs |
+| counter | 1.69 µs | 1.79 µs |
+| weth | 3.55 µs | 3.55 µs |
+| usdc_proxy | 2.15 µs | 2.18 µs |
+| fiat_token | 4.04 µs | 4.16 µs |
+| uniswap_v2_pair | 2.91 µs | 3.07 µs |
+| uniswap_v3_pool | 21.98 µs | 23.34 µs |
+| seaport | 5.16 µs | 5.10 µs |
+| curve_stableswap | 62.47 µs | 59.33 µs |
+| burntpix | 39.06 ms | 36.37 ms |
+| push0_proxy | 1.87 µs | 1.85 µs |
+| precompile_ecrecover | 35.31 µs | 35.24 µs |
+| precompile_sha256 | 1.63 µs | 1.57 µs |
+| precompile_modexp | 1.24 ms | 1.25 ms |
+| precompile_bn254_pairing | 634.40 µs | 636.43 µs |
+| precompile_bls12_381 | 4.55 µs | 4.63 µs |
+| precompile_kzg | 826.98 µs | 827.43 µs |
+| precompile_p256verify | 49.00 µs | 49.02 µs |
+| onchain_lm_v2 | 263.37 ms | 259.53 ms |
+| aggregation_router_v6 | 206.50 µs | 203.47 µs |
+| universal_router | 69.62 µs | 65.39 µs |
+| entry_point_v0_7 | 199.17 µs | 204.21 µs |
+| curve_tricrypto2 | 57.49 µs | 58.88 µs |
+| balancer_vault | 56.25 µs | 56.10 µs |
+| succinct_staking | 19.21 µs | 19.30 µs |
+| uniswap_v4_pool_manager | 16.13 µs | 15.89 µs |
+| curve_3pool | 24.35 µs | 24.68 µs |
+| usdt | 6.70 µs | 6.66 µs |
+| univ2_router | 4.17 µs | 4.38 µs |
+| airdrop | 2.35 µs | 2.40 µs |
+| bswap64_opt | 1.80 µs | 1.81 µs |
+| loop_arithmetic | 111.56 µs | 132.25 µs |
+| loop_memory | 52.35 µs | 50.17 µs |
+| loop_storage | 79.84 µs | 76.04 µs |
+| loop_staticcall | 56.72 µs | 53.87 µs |
+| cold_large_contract | 3.30 µs | 3.29 µs |
+| loop_keccak_unique | 683.79 µs | 690.49 µs |
+| loop_transient_storage | 128.45 µs | 131.93 µs |
+| deep_call_revert | 83.84 µs | 79.67 µs |
+| loop_create2_deploy | 65.90 µs | 63.99 µs |
 
 ## Build provenance
 
 | Suite | Interpreter | Toolchain | Compiler | Dispatch cfg | Binary SHA-256 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| compare | evm2 stable | 1.100.1 | rustc 1.100.1 (20ddd0171 2026-11-25) | dispatch_packed | 6ade886a1cdfa876568b6d5d99f07a5cb06180b7d36a65b4ae7ef2a8cc53fe1d |
-| compare | evm2 nightly | nightly-2026-11-28 | rustc 1.102.0-nightly (c82ce1563 2026-11-27) | tco | 5b9997fa4d6ac44ca5eca3fc6ca745477a0525dd82f593563d1de7af2178d8ad |
-| blocks | evm2 stable | 1.100.1 | rustc 1.100.1 (20ddd0171 2026-11-25) | dispatch_packed | 1a4c747bf63b9e5ad6bdce538ff7115c0f29a4eef246d56285218f7c67effe6c |
-| blocks | evm2 nightly | nightly-2026-11-28 | rustc 1.102.0-nightly (c82ce1563 2026-11-27) | tco | 322a711a410616e22f2a59bb9b7abfbc83cf92615689ac326169928292416e0c |
+| compare | evm2 stable | 1.100.1 | rustc 1.100.1 (20ddd0171 2026-11-25) | dispatch_match | b2a33e3ce62046136b0498b05f93ee22c5dc821f7a87943fb255fec53d126647 |
+| compare | evm2 nightly | nightly-2026-12-03 | rustc 1.102.0-nightly (064405c5f 2026-12-02) | tco | 60a0d6918e33b168b1ae680d366b66961189ac1894c95d2973a5221f0801e184 |
+| blocks | evm2 stable | 1.100.1 | rustc 1.100.1 (20ddd0171 2026-11-25) | dispatch_match | d6437a5246ec85f013b7bfa51ceab8b0a6d65e374ca159c1f0d90d775f6c9021 |
+| blocks | evm2 nightly | nightly-2026-12-03 | rustc 1.102.0-nightly (064405c5f 2026-12-02) | tco | 2445016a53027d6f02a5f7c09b8202da9192a2f7f2e2e8798ed57adf6fb56036 |
 
 ## Raw evidence
 
 | File | SHA-256 (gzip file) | SHA-256 (decompressed) |
 | --- | ---: | ---: |
-| <a href="/benchmarks/evm2-evidence/env.json.gz">env.json.gz</a> | 99bbab28d15a8f0147b259d8765edb3d1feb4fe843a31be6e98b6f2640c6140f | c453269e13e74a36c2491a6d8858a9b8e557d3e87a595bfc8b9c0518ea47a9fd |
-| <a href="/benchmarks/evm2-evidence/compare.jsonl.gz">compare.jsonl.gz</a> | e9b46d347121c6b8618b5118d451d2cc15185e5dae1866b9aa0066f76cacbf08 | 4be133be68a6b59d48067280478088c001e5893a48824ebe40bb1d4f685a010a |
-| <a href="/benchmarks/evm2-evidence/blocks.jsonl.gz">blocks.jsonl.gz</a> | a5248790c7d740258bdcafde098c8f10984cff5353e15c8573cf7357fd55b82f | 0dab09f462cdc221c623dc26fc9fc0a3f3e281ddfc02efee7abc27cc8d35a2cd |
-| <a href="/benchmarks/evm2-evidence/provenance.json.gz">provenance.json.gz</a> | 9e900c3e9df3f465d264cdfc237db91e668b458734ba5a68470b2808cefe95cd | 3602992f31cf8e321bb938bf0f92782a849b967c7f6d81d2bf55c66baeb81aa5 |
+| <a href="/benchmarks/evm2-evidence/env.json.gz">env.json.gz</a> | d47a1113ad6a09964546695c89119071dc2e6dee74b57f49973adb2435badca4 | 3176ffeef9edda38ded3d999c014c7fbf3adc7637252b1c4df5d4039925511c5 |
+| <a href="/benchmarks/evm2-evidence/compare.jsonl.gz">compare.jsonl.gz</a> | cd4b423dfbce5f662389f08d4073c296dc9cbe7f36607213c3fcc60bbc956118 | d10c667a62d55469460073e51a4f65405bcb3392015d2b527c4be5593c15eb14 |
+| <a href="/benchmarks/evm2-evidence/blocks.jsonl.gz">blocks.jsonl.gz</a> | 12d8df7233900c2d72b2c94b72d9163684a715a13bf28a60e2664312e197c959 | cb0e1f912f6885b3b7a632f66e3ec61d8b6e22d0a89b812784c5af3b3047dac4 |
+| <a href="/benchmarks/evm2-evidence/provenance.json.gz">provenance.json.gz</a> | a511dff09df21b0a17dc7094b235a46a8c88aa95779415898add1f5d10d2cd65 | 31e8ef09758d3c7b4216e7d26e98cdf6a85620e9273b14e9b6d9203b3f55a468 |
 
 <a href="/benchmarks/evm2-linux.json">Machine-readable report</a> · <a href="/benchmarks/evm2-linux.html">Standalone HTML</a> · <a href="/benchmarks/evm2-linux.md">Markdown</a>

@@ -888,8 +888,8 @@ test "R2A R2-03: the frame stack pool returns the stacks of a deep call chain" {
 
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 0), vm.frame_stacks.in_use);
-    // The chain went deeper than 16 frames, and exactly 16 free stacks remain.
-    try std.testing.expectEqual(@as(usize, 16), vm.frame_stacks.stacks.items.len);
+    // The chain went deeper than max_retained frames, and exactly max_retained free stacks remain.
+    try std.testing.expectEqual(@TypeOf(vm.frame_stacks).max_retained, vm.frame_stacks.stacks.items.len);
 }
 
 // R2-04: a host that stores the raw 23-byte designator as code gets a delegated
