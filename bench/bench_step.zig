@@ -116,12 +116,45 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) evm2_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const evm2_bridge_step = b.step("bench-evm2-bridge", "Build libguillotine_evm2bench.so (ReleaseFast)");
     evm2_bridge_step.dependOn(&b.addInstallArtifact(evm2_bridge_lib, .{}).step);
+    // Component microbenchmark runner (bench/micro_bench.zig)
+    const micro_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "micro_bench.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    micro_mod.addImport("guillotine", evm);
+    const micro_exe = b.addExecutable(.{ .name = "guillotine-micro-bench", .root_module = micro_mod, .use_llvm = true });
+    micro_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) micro_exe.root_module.linkSystemLibrary("unwind", .{});
+    const micro_run = b.addRunArtifact(micro_exe);
+    micro_run.setCwd(repository);
+    micro_run.has_side_effects = true;
+    micro_run.addPassthruArgs();
+    const micro_step = b.step("bench-micro", "Run component microbenchmarks for hot subsystems (ReleaseFast)");
+    micro_step.dependOn(&micro_run.step);
+    const micro_build = b.step("bench-micro-build", "Build the component microbenchmark runner");
+    micro_build.dependOn(&b.addInstallArtifact(micro_exe, .{}).step);
+
+    const micro_test_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "micro_bench.zig"),
+        .target = options.target,
+        .optimize = .debug,
+    });
+    micro_test_mod.addImport("guillotine", options.evm);
+    const micro_tests = b.addTest(.{
+        .root_module = micro_test_mod,
+        .use_llvm = true,
+    });
+    micro_tests.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) micro_tests.root_module.linkSystemLibrary("unwind", .{});
+
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,
     });
     const test_step = b.step("test-bench", "Check benchmark statistics, CLI, and workload construction");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(micro_tests).step);
     return .{ .exe = exe, .run = run, .bench = bench, .tests = test_step };
 }
 

@@ -165,6 +165,7 @@ pub const bytecode_analyze = @import("bytecode/bytecode_analyze.zig");
 
 // Dispatch module
 pub const dispatch = @import("preprocessor/dispatch.zig");
+pub const dispatch_jump_table = @import("preprocessor/dispatch_jump_table.zig");
 
 // Opcode and instruction data
 pub const Opcode = @import("opcodes/opcode.zig").Opcode;
@@ -185,6 +186,10 @@ pub const CallParams = @import("frame/call_params.zig").CallParams({});
 pub const CallResult = @import("frame/call_result.zig").CallResult({});
 pub const CreatedContracts = @import("storage/created_contracts.zig").CreatedContracts;
 pub const Database = @import("storage/database.zig").Database;
+pub const SlotStore = @import("storage/slot_store.zig").SlotStore;
+pub const SlotKey = @import("storage/slot_key.zig").SlotKey;
+pub const slot_hash = @import("storage/slot_hash.zig");
+pub const UndoLog = @import("storage/undo_log.zig").UndoLog;
 pub const Account = @import("storage/database_interface_account.zig").Account;
 pub const AccessList = @import("storage/access_list.zig").AccessList;
 pub const Hardfork = @import("eips_and_hardforks/eips.zig").Hardfork;
