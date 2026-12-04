@@ -25,6 +25,8 @@ test {
     
     // Minimal EVM differential test
     _ = @import("minimal_evm_revm_differential_test.zig");
+    // Zean-verified EVM differential test against MinimalEvm & DefaultEvm
+    _ = @import("differential/verified_evm_differential_test.zig");
 
     // Differential tests - gradually re-enabling
     // These tests work without hanging:

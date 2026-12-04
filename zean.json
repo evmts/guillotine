@@ -6,11 +6,17 @@
     "verify/zean/stack_ops.json",
     "verify/zean/bytecode_jumpdest.json",
     "verify/zean/jump_bsearch.json",
-    "verify/zean/memory_copy.json"
+    "verify/zean/memory_copy.json",
+    "verify/zean/evm_word_ops.json",
+    "verify/zean/evm_loop_ops.json",
+    "verify/zean/evm_step.json"
   ],
   "leanDir": "verify/lean",
   "sourceMap": {
-    "verify/zean/verified_ops.zig": "src/core/verified_ops.zig"
+    "verify/zean/verified_ops.zig": "src/core/verified_ops.zig",
+    "verify/zean/verified_evm_ops.zig": "src/core/verified_evm_ops.zig",
+    "verify/zean/verified_evm_mem.zig": "src/core/verified_evm_mem.zig",
+    "verify/zean/verified_evm.zig": "src/core/verified_evm.zig"
   },
   "captureTarget": {
     "triple": "aarch64-macos.15.0...15.0",

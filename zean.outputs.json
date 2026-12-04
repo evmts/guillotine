@@ -2,6 +2,9 @@
   "schema": "zean.outputs.v1",
   "outputs": [
     "verify/lean/GuillotineZean/BytecodeJumpdest/Generated.lean",
+    "verify/lean/GuillotineZean/EvmLoopOps/Generated.lean",
+    "verify/lean/GuillotineZean/EvmStep/Generated.lean",
+    "verify/lean/GuillotineZean/EvmWordOps/Generated.lean",
     "verify/lean/GuillotineZean/JumpBsearch/Generated.lean",
     "verify/lean/GuillotineZean/MemoryCopy/Generated.lean",
     "verify/lean/GuillotineZean/ScalarOps/Generated.lean",

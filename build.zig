@@ -1267,10 +1267,18 @@ pub fn build(b: *std.Build) void {
                 "ev=$(mktemp -d) && rmdir \"$ev\" && trap 'rm -rf \"$ev\"' EXIT && " ++
                 "\"$ZEAN_BIN\" . --check --toolchain \"$ZEAN_TOOLCHAIN\" --evidence \"$ev\"; " ++
                 "fi && " ++
-                "cd verify/lean && lake build GuillotineZean",
+                "cd verify/lean && lake build GuillotineZean GuillotineEthLib",
         });
-        const verify_zean_step = b.step("verify-zean", "Build and kernel-check Zean direct Zig 0.17.1 AIR -> Lean 4 proofs (and run zean --check when ZEAN_BIN/ZEAN_TOOLCHAIN are set)");
+        const verify_zean_step = b.step("verify-zean", "Build and kernel-check Zean direct Zig 0.17.1 AIR -> Lean 4 proofs and EthLib refinement (and run zean --check when ZEAN_BIN/ZEAN_TOOLCHAIN are set)");
         verify_zean_step.dependOn(&run_verify_zean.step);
+
+        const run_verify_ethlib = b.addSystemCommand(&.{
+            "bash",
+            "-c",
+            "export PATH=\"$HOME/.elan/bin:$PATH\" && cd verify/lean && lake build GuillotineEthLib",
+        });
+        const verify_ethlib_step = b.step("verify-ethlib", "Build and kernel-audit Zean-lifted Zig -> ethereum/EthLib refinement proofs in verify/lean/");
+        verify_ethlib_step.dependOn(&run_verify_ethlib.step);
 
         const verified_ops_unit = b.addTest(.{
             .name = "verified-ops-unit",
@@ -1283,12 +1291,25 @@ pub fn build(b: *std.Build) void {
         });
         const run_verified_ops_unit = b.addRunArtifact(verified_ops_unit);
 
-        const verify_all_step = b.step("verify", "Run full formal verification suite (LLVM 20 IR + SMT + Lean 4 + Zean direct Zig AIR + unit tests)");
+        const verified_evm_unit = b.addTest(.{
+            .name = "verified-evm-unit",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/core/verified_evm.zig"),
+                .target = target,
+                .optimize = .safe,
+            }),
+            .use_llvm = true,
+        });
+        const run_verified_evm_unit = b.addRunArtifact(verified_evm_unit);
+
+        const verify_all_step = b.step("verify", "Run full formal verification suite (LLVM 20 IR + SMT + Lean 4 + Zean direct Zig AIR -> EthLib + unit tests)");
         verify_all_step.dependOn(&run_verified_ops_unit.step);
+        verify_all_step.dependOn(&run_verified_evm_unit.step);
         verify_all_step.dependOn(verify_ir_step);
         verify_all_step.dependOn(verify_smt_step);
         verify_all_step.dependOn(verify_lean_step);
         verify_all_step.dependOn(verify_zean_step);
+        verify_all_step.dependOn(verify_ethlib_step);
     }
 
     // `test` aggregates the self-contained suites. Each name is a step defined above.

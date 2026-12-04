@@ -5,8 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 Source validity and native refinement require separate evidence.
 -/
 -- Source SHA-256: ba8f6150da31c026399e2515c6de95b5bb42ce87f011a214e7e90911c4f8b8a5
--- Capture report SHA-256: 85f08ea5433563406a2731443457aa177ac97ef2897b58f1b410966ea968aaaa
--- Source closure SHA-256: 948146aa0cc79568e24c0dfcc181729c7d0453978b3439ba4cd3cd7906733b6f
+-- Capture report SHA-256: 91ca7ad2227d45813d382b6f066481231e5c8755a9c0f85e4a00f56f6a727636
+-- Source closure SHA-256: 6b7b9319a719c908ad304882c9854ec36ab1573fb18d8e843e88ade03351141f
 import Compiler.ZigAir.Captured
 import Compiler.ZigAir.MemoryExecution
 

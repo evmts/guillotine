@@ -1,11 +1,17 @@
 name = "GuillotineVerify"
-defaultTargets = ["GuillotineVerify", "GuillotineSpec", "GuillotineZean", "guillotine-lean-ref"]
+defaultTargets = ["GuillotineVerify", "GuillotineSpec", "GuillotineZean", "GuillotineEthLib", "guillotine-lean-ref"]
 
-# Direct Zig 0.17.1 AIR -> Lean 4 formal verification framework (OKcontract Labs).
+# Direct Zig 0.17.1 AIR -> Lean 4 formal verification framework (OKcontract Labs, v0.2.1).
 [[require]]
 name = "zean"
 git = "https://github.com/okcontract/zean"
-rev = "9196cbbc1cdc39dee69a5dc02b8313fca43f6d0e"
+rev = "68f76f88e57704c54c64f8885fbe44f27fe4019f"
+
+# Canonical Ethereum Foundation Lean 4 EVM specification (`EthLib.Execution.Evm`, pinned to Lean v4.35.0).
+[[require]]
+name = "EthLib"
+git = "https://github.com/ethereum/EthLib"
+rev = "a0d55cbc4c108f94db1f32ed014637f362af87bc"
 
 # Machine-checked proofs about Guillotine's verified primitives (hand-authored Lean models).
 [[lean_lib]]
@@ -17,6 +23,12 @@ globs = ["GuillotineVerify.+"]
 [[lean_lib]]
 name = "GuillotineZean"
 globs = ["GuillotineZean.+"]
+
+# Direct Zean-lifted Zig AIR refinement & equivalence proofs against canonical
+# `ethereum/EthLib` (`EthLib.Execution.Evm`) specifications.
+[[lean_lib]]
+name = "GuillotineEthLib"
+globs = ["GuillotineEthLib.+"]
 
 # Executable reference specification of Guillotine (EVM, gas, bytecode analysis,
 # OP Stack / Base, RLP). `GuillotineSpec.Main` is the oracle executable's root.

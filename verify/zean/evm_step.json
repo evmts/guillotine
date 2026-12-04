@@ -1,0 +1,15 @@
+{
+  "schema": "zean.client.v1",
+  "source": "evm_step.zig",
+  "sources": ["verified_ops.zig", "verified_evm_ops.zig", "verified_evm_mem.zig", "verified_evm.zig"],
+  "roots": [
+    "evm_step.evm_step",
+    "evm_step.evm_run"
+  ],
+  "profile": "nested-calls",
+  "executionModel": "call-machine",
+  "generatedModule": "GuillotineZean.EvmStep.Generated",
+  "libraries": ["Compiler.ZigAir.Verify.Machine", "Compiler.ZigAir.Verify.Bytes"],
+  "proofs": [],
+  "theorems": []
+}

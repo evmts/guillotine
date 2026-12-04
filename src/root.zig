@@ -39,6 +39,7 @@ pub const CallbackHostDb = callback_host_db.CallbackHostDb;
 pub const GuillotineHostAccount = callback_host_db.GuillotineHostAccount;
 pub const GuillotineHostVTable = callback_host_db.GuillotineHostVTable;
 pub const layer2 = @import("layer2/mod.zig");
+pub const verified_evm = @import("core/verified_evm.zig");
 
 // Build-configured EVM: `zig build -Devm-hardfork=... -Devm-enable-fusion=...`
 // select the configuration of DefaultEvm. Modules created without these
@@ -249,6 +250,9 @@ test {
     _ = @import("internal/safety_counter.zig");
     _ = @import("internal/slab_pool.zig");
     _ = @import("core/verified_ops.zig");
+    _ = @import("core/verified_evm.zig");
+    _ = @import("core/verified_evm_ops.zig");
+    _ = @import("core/verified_evm_mem.zig");
     _ = @import("evm_arena_allocator.zig");
     _ = @import("stack/stack.zig");
     _ = @import("core/wide_arith.zig");
