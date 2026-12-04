@@ -195,7 +195,7 @@ pub fn Evm(config: EvmConfig) type {
         tx_sender_nonce_incremented: bool,
         /// Gas refund counter for SSTORE operations
         gas_refund_counter: u64,
-        warm_slots: [warm_slots_len]WarmSlotEntry = @splat(.{}),
+        warm_slots: ?*[warm_slots_len]WarmSlotEntry = null,
         // 8 bytes
 
         // Cache line 3+ - STATE TRACKING: Transaction-level state changes
@@ -343,6 +343,7 @@ pub fn Evm(config: EvmConfig) type {
             self.current_snapshot_id = 0;
             self.tx_sender_nonce_incremented = false;
             self.gas_refund_counter = 0;
+            self.warm_slots = null;
             self.journal = journal;
             self.logs = std.ArrayList(@import("frame/call_result.zig").Log).empty;
             self.created_contracts = CreatedContracts.init(allocator);
@@ -577,7 +578,16 @@ pub fn Evm(config: EvmConfig) type {
         ///
         /// MUST be called to prevent memory leaks. The EVM instance
         /// is invalid after calling deinit and must not be used.
+        pub fn getOrCreateWarmSlots(self: *Self) error{OutOfMemory}!*[warm_slots_len]WarmSlotEntry {
+            if (self.warm_slots) |ws| return ws;
+            const ws = try self.allocator.create([warm_slots_len]WarmSlotEntry);
+            @memset(std.mem.asBytes(ws), 0);
+            self.warm_slots = ws;
+            return ws;
+        }
+
         pub fn deinit(self: *Self) void {
+            if (self.warm_slots) |ws| self.allocator.destroy(ws);
             if (self.large_stack_worker) |worker| {
                 worker.destroy();
                 self.large_stack_worker = null;

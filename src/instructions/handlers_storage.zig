@@ -52,13 +52,17 @@ pub fn Handlers(FrameType: type) type {
                 const database = self.getDatabase();
                 const hash = slot_hash.hash(contract_addr.bytes, slot);
                 if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
+                    const ws = evm.getOrCreateWarmSlots() catch {
+                        @branchHint(.cold);
+                        return N.exit(self, .SLOAD, s, gas, .allocation_error);
+                    };
                     const jv = evm.journal.version;
                     const av = evm.access_list.version;
                     const de = database.storage_epoch;
                     const dp = @intFromPtr(database);
-                    const entry = &evm.warm_slots[hash & (FrameType.Evm.warm_slots_len - 1)];
-                    if (entry.hash == hash and entry.journal_ver == jv and entry.access_ver == av and
-                        entry.db_epoch == de and entry.db_ptr == dp and entry.slot == slot and
+                    const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
+                    if (entry.db_ptr == dp and entry.hash == hash and entry.journal_ver == jv and
+                        entry.access_ver == av and entry.db_epoch == de and entry.slot == slot and
                         std.mem.eql(u8, &entry.address, &contract_addr.bytes))
                     {
                         @branchHint(.likely);
@@ -152,11 +156,15 @@ pub fn Handlers(FrameType: type) type {
                 const database = self.getDatabase();
                 const hash = slot_hash.hash(contract_addr.bytes, slot);
                 if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
+                    const ws = evm.getOrCreateWarmSlots() catch {
+                        @branchHint(.cold);
+                        return N.exit(self, .SSTORE, s, gas, .allocation_error);
+                    };
                     const jv = evm.journal.version;
                     const av = evm.access_list.version;
                     const de = database.storage_epoch;
                     const dp = @intFromPtr(database);
-                    const entry = &evm.warm_slots[hash & (FrameType.Evm.warm_slots_len - 1)];
+                    const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
                     if (entry.has_original and entry.slot_ptr != null and entry.hash == hash and
                         entry.journal_ver == jv and entry.access_ver == av and
                         entry.db_epoch == de and entry.db_ptr == dp and entry.slot == slot and
@@ -263,7 +271,11 @@ pub fn Handlers(FrameType: type) type {
                     }
                 }
                 if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
-                    const entry = &evm.warm_slots[hash & (FrameType.Evm.warm_slots_len - 1)];
+                    const ws = evm.getOrCreateWarmSlots() catch {
+                        @branchHint(.cold);
+                        return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
+                    };
+                    const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
                     entry.* = .{
                         .journal_ver = evm.journal.version,
                         .access_ver = evm.access_list.version,

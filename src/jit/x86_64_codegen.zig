@@ -303,7 +303,7 @@ pub const Codegen = struct {
             try self.jcc(.b, exit_overflow);
         }
 
-        try self.st.begin(block.min_stack);
+        try self.st.begin(block.min_stack, block.max_growth);
         var pc: u32 = block.start_pc;
         var segment_ended = false;
         while (pc < block.end_pc) {
@@ -376,8 +376,7 @@ pub const Codegen = struct {
         const e = &self.e;
         const field: i32 = instr.shape().helper;
         const count: i32 = if (instr.kind == .env_address) 3 else 4;
-        try self.st.pushMem();
-        const dest = self.st.disp(0);
+        const dest = try self.st.allocPush();
         var limb: i32 = 0;
         while (limb < count) : (limb += 1) {
             try e.load(.rax, R.ctx, field + 8 * limb);
@@ -430,12 +429,19 @@ pub const Codegen = struct {
                 try self.exitWith(if (revert) .revert else .return_ok);
             },
             .jump => {
-                // An unknown destination is always in its slot.
                 const dest = try st.known(0);
-                try st.drop(1);
-                try st.flush();
-                try st.sync();
-                try self.jumpTo(dest, -32);
+                if (dest) |target| {
+                    try st.drop(1);
+                    try st.flush();
+                    try st.sync();
+                    try self.jmp(self.staticTarget(target));
+                } else {
+                    try st.flush();
+                    try st.sync();
+                    try st.drop(1);
+                    try st.sync();
+                    try self.dynamicJump(-32);
+                }
             },
             .jumpi => try self.emitJumpi(),
             else => return error.UnsupportedOpcode,
@@ -457,8 +463,16 @@ pub const Codegen = struct {
         const e = &self.e;
         const dest = try st.known(0);
         const condition = try st.known(1);
-        try st.drop(2);
+        if (dest != null and condition != null) {
+            try st.drop(2);
+            try st.flush();
+            try st.sync();
+            if (condition.? != 0) try self.jmp(self.staticTarget(dest.?));
+            return;
+        }
         try st.flush();
+        try st.sync();
+        try st.drop(2);
         try st.sync();
         if (condition) |value| {
             if (value != 0) try self.jumpTo(dest, -64);
