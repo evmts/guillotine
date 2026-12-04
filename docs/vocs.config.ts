@@ -24,6 +24,8 @@ export default defineConfig({
   },
   topNav: [
     { text: 'Docs', link: '/', match: '/' },
+    { text: 'Blog', link: '/blog/how-the-fastest-evm-works', match: '/blog' },
+    { text: 'Benchmarks', link: 'https://benchmarks.tevm.sh' },
     { text: 'Factory', link: 'https://smithers.sh/evmts/guillotine' },
     { text: 'Audit', link: 'https://guillotine.tevm.sh/audit.html' },
     { text: 'Wiki', link: 'https://guillotine.tevm.sh/wiki.html' },
@@ -45,6 +47,12 @@ export default defineConfig({
     },
   ],
   sidebar: [
+    {
+      text: 'Blog',
+      items: [
+        { text: 'How the fastest EVM works', link: '/blog/how-the-fastest-evm-works' },
+      ],
+    },
     {
       text: 'Guillotine',
       items: [

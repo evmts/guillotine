@@ -1,0 +1,282 @@
+---
+title: "Guillotine: how the fastest EVM works"
+description: "Inside Guillotine's preserve_none tail-call interpreter, branch-prediction-aware opcode fusions, 64-byte cache-line layout, and zero-LLVM native JIT."
+---
+
+# Guillotine: how the fastest EVM works
+
+Two days ago we launched the [Guillotine beta](https://x.com/tevmtools/status/2128299435373600993). Yesterday Paradigm announced [EVM2 v1.0.0](https://www.paradigm.xyz/writing/evm2-the-fastest-evm) and called it "the fastest EVM."
+
+Credit to Georgios, Dani Popes, and the `evm2` team. Moving the Rust EVM stack off a `switch` loop onto tail calls, better cache layout, and superinstructions is real work, and it is great to see techniques Guillotine helped pioneer (I wrote up the core ideas in [this old tweet](https://x.com/FUCORY/status/1965959039701189012)) spread across Ethereum.
+
+EVM2 is still not the fastest EVM.
+
+![Guillotine sweeps 32/32 inside alloy-rs/evm2's own Criterion harness](/images/how-the-fastest-evm-works/chart-criterion-sweep.png)
+
+![Mainnet 100-block Osaka replay and Reth full-node execution and RAM](/images/how-the-fastest-evm-works/chart-mainnet-and-reth.png)
+
+![Foundry forge test suites and Browser WebAssembly benchmarks](/images/how-the-fastest-evm-works/chart-foundry-and-wasm.png)
+
+![Zero-LLVM Native JIT compile time vs evm2 LLVM 23.1.7 JIT](/images/how-the-fastest-evm-works/chart-jit-compile-cliff.png)
+
+Every chart, commit hash, compiler flag, and live browser runner is up at [benchmarks.tevm.sh](https://benchmarks.tevm.sh), and you can run the same benchmarks locally in [evmts/guillotine](https://github.com/evmts/guillotine).
+
+But we aren't here to litigate benchmarks or talk about [anybody's history of making marketing claims not backed by benchmarks](https://x.com/URozmej/status/2111124156364259509?a=1nGOEDq-QpCrFI7cIGQ&s=20). Here is how Guillotine actually gets its speed.
+
+## 1. How EVMs dispatch opcodes (and how we landed on `preserve_none`)
+
+An EVM interpreter spends most of its life jumping from one opcode to the next. How you write that jump changes how the CPU's branch predictor and register allocator behave.
+
+![Switch loop vs Guillotine tail-call dispatch animation](/images/how-the-fastest-evm-works/anim-switch-vs-tailcall.gif)
+
+We went through several dispatch designs before settling on Guillotine's current engine. Here is how five real EVM implementations handle it.
+
+![Evolution of EVM instruction dispatch](/images/how-the-fastest-evm-works/diagram-dispatch-evolution.png)
+
+### The normal EVM interpreter (`while` + `switch`)
+
+Most EVMs (`revm`, `geth`, `evmone-baseline`) run a loop over raw bytecode:
+
+```zig
+while (pc < code.len) {
+    switch (code[pc]) {
+        0x01 => { // ADD
+            const a = stack.pop();
+            const b = stack.pop();
+            stack.push(a +% b);
+            pc += 1;
+        },
+        0x60 => { /* PUSH1 */ },
+        // ... 256 cases
+    }
+}
+```
+
+Every opcode jumps back to the top of the loop and exits through one indirect jump (`switch`). Modern CPUs predict indirect jumps using the branch's own instruction address plus recent branch history. When all 256 opcodes share that single jump address, their histories collide, the predictor guesses wrong, and the CPU flushes a 15 to 20 stage pipeline.
+
+### Labeled switch (an earlier Guillotine version)
+
+Zig has a labeled `switch` feature (similar to GCC and Clang's computed goto), so we tried that first:
+
+```zig
+sw: switch (code[pc]) {
+    0x01 => { // ADD
+        // ...
+        pc += 1;
+        continue :sw code[pc]; // separate indirect jump per arm
+    },
+    0x60 => { // PUSH1
+        // ...
+        pc += 2;
+        continue :sw code[pc];
+    },
+}
+```
+
+Putting `continue :sw` at the end of every arm gives each opcode its own indirect jump site, while keeping `pc`, `sp`, and `gas` as local variables. The problem is that all 256+ opcodes still live inside one huge function. Heavy cold opcodes like `CALL`, `SSTORE`, `CREATE`, and `KECCAK256` blow up register pressure for the whole function, so LLVM ends up spilling hot registers inside tiny opcodes like `ADD` and `DUP1`.
+
+### Monad's assembly trampoline (`entry.S`)
+
+[Monad's VM](https://github.com/category-labs/monad/tree/main/category/vm/interpreter) splits opcodes into separate `musttail` functions and enters them through a small assembly trampoline (`entry.S`):
+
+```asm
+monad_vm_interpreter_trampoline:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rdi)   # save exit_stack_ptr once
+    pushq %rbp
+    call *%r8           # jump into core_loop -> instruction_table[*instr_ptr](...)
+```
+
+The trampoline saves callee-saved registers once on entry and records `%rsp` so any exit (`STOP`, `RETURN`, `OutOfGas`) can unwind cleanly the same way Monad's JIT does. Inside the interpreter, though, Monad still dispatches off raw bytecode by indexing `instruction_table[*instr_ptr]` on every instruction instead of running a preprocessed schedule.
+
+### How `evmone` works
+
+`evmone`'s Advanced interpreter goes the other way. It preprocesses bytecode into a flat array of instructions (`analysis.instrs`) with basic-block gas and stack checks, and each opcode is its own C++ function. Its core loop in [advanced_execution.cpp](https://github.com/ipsilon/evmone/blob/master/lib/evmone/advanced_execution.cpp) is three lines:
+
+```cpp
+const auto* instr = analysis.instrs.data();
+while (instr != nullptr)
+    instr = instr->fn(instr, state);
+```
+
+Splitting handlers into separate functions fixes register pressure, but every opcode pays a native `CALL` and `RET` and bounces back to that single indirect call site in the `while` loop. Each handler also has to reload `gas_left` and `stack_top` from `state` in memory.
+
+### How Guillotine works
+
+Guillotine combines a preprocessed schedule with guaranteed tail calls (`@call(.always_tail, ...)`):
+
+```zig
+pub fn add(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64, t1: u64, t2: u64, t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    s.binary_op_unsafe(addOp);
+    return N.next(self, .ADD, cursor, s, gas); // bare JMP to cursor[1].opcode_handler
+}
+```
+
+There is no `while` loop, no `CALL`/`RET` pair, and no `table[*pc]` lookup. Each opcode is an isolated function (so cold ops never hurt hot ops' register allocation) ending in a single `jmp reg` (x86_64) or `br reg` (ARM64) straight into the next handler in the schedule.
+
+### Why we forked Zig for `preserve_none` (and how the registers work)
+
+Under standard calling conventions (System V AMD64 and ARM64 AAPCS), half the CPU's general-purpose registers (`rbx, rbp, r12-r15` on x86_64; `x19-x28` on ARM64) are callee-saved. Any function that touches them has to `push` them on entry and `pop` them on exit. Standard ABIs also limit how many arguments stay in registers, which is tight when a single EVM `u256` takes four 64-bit registers by itself.
+
+On February 5, 2024, LLVM added the `preserve_none` calling convention ([LLVM PR #76868](https://github.com/llvm/llvm-project/pull/76868), shipped in LLVM 19). Under `preserve_none`, no general-purpose registers are callee-saved inside the handler chain. The outer caller (`Frame.interpret`) saves registers once on entry and restores them once on exit, and LLVM gives us enough register argument slots to pin the entire hot interpreter state across tail calls.
+
+When we started Guillotine, Zig did not expose `preserve_none`. In November 2025 we [asked about adding it on Ziggit](https://ziggit.dev/t/preserve-none-calling-convention-for-30-faster-interpreter/13076) and forked the Zig compiler to wire LLVM's `preserve_none` through Zig's frontend so we could benchmark it. It sped the interpreter up by roughly 30%. On July 29, 2026, native `preserve_none` support landed in upstream Zig ([commit `bb296ab`](https://codeberg.org/ziglang/zig/commit/bb296ab)), and it now ships in stock Zig `0.17.1` (`x86_64_preserve_none` and `aarch64_preserve_none`).
+
+![Inside the CPU: standard ABI vs Guillotine's preserve_none ABI](/images/how-the-fastest-evm-works/diagram-preserve-none-registers.png)
+
+Every Guillotine handler keeps 8 values pinned in hardware registers (`src/preprocessor/handler_abi.zig`):
+
+```zig
+pub const OpcodeHandler = *const fn (
+    frame: *Self,                       // reg 0: Frame pointer
+    cursor: [*]const Dispatch.Item,     // reg 1: schedule cursor
+    sp: [*]WordType,                    // reg 2: live stack pointer
+    gas: GasType,                       // reg 3: live gas counter
+    t0: u64, t1: u64, t2: u64, t3: u64, // reg 4..7: full 256-bit top of stack
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode;
+```
+
+Handlers return a 1-byte `ExitCode` enum instead of a Zig error union, and cold exits are outlined with `@branchHint(.cold)`, so hot handlers have empty prologues and no register spills.
+
+Paradigm's post highlighted fixing store-to-load forwarding on the EVM stack: `revm` wrote a 32-byte stack word as four 8-byte stores and read it back as one 32-byte load, stalling the load unit; `evm2` switched to one 32-byte store so the next instruction can forward it from the store buffer.
+
+In Guillotine, the top of stack (`t0..t3`) stays in four 64-bit registers between instructions. `ADD` reads `sp[1]`, adds it straight into `t0..t3`, increments `sp`, and jumps to the next handler, which consumes `t0..t3` directly from registers without touching memory. When a `PUSH` has to spill the old top of stack to `sp[0]`, a sentinel slot at depth 0 makes `sp[0]` always writable with no depth branch, and `handler_abi.spill` writes four scalar stores so LLVM does not shuffle GPRs through XMM vector registers.
+
+## 2. Fusions and branch prediction
+
+Most descriptions of opcode fusion stop at "fusing `PUSH 420; ADD` into `PUSH_ADD 420` runs one handler instead of two." Paradigm's post mentioned superinstructions in one sentence as future work.
+
+In a tail-call interpreter, the bigger win from fusion is what it does to branch prediction.
+
+### Deleting polymorphic indirect jumps
+
+In Solidity bytecode, `PUSH1` sits in front of almost everything (`PUSH1 0x20; ADD`, `PUSH1 0x40; MLOAD`, `PUSH1 0x00; MSTORE`, `PUSH1 0xff; AND`, `PUSH1 0x04; SHL`, `PUSH1 0x80; JUMPI`). Without fusion, every one of those runs through the same `push1_handler` and exits through the same indirect jump instruction. That jump has 15 to 30 hot targets in a normal DeFi transaction, so the CPU's indirect branch predictor misses frequently and flushes the pipeline.
+
+When you fuse `PUSH` with the opcode after it, that polymorphic indirect jump disappears. The effect is even bigger on Solidity's `require()` and loop-exit pattern (`ISZERO; PUSH2 target; JUMPI`):
+
+![Why opcode fusion supercharges branch prediction](/images/how-the-fastest-evm-works/diagram-fusion-branch-prediction.png)
+
+`ISZERO_JUMPI` (and `EQ_JUMPI`, `LT_JUMPI`, `GT_JUMPI`) removes two indirect jumps and replaces them with a single native conditional branch (`cbnz` / `jnz`), which the CPU's conditional TAGE predictor gets right over 99% of the time. The remaining indirect jumps leaving specialized handlers like `PUSH_ADD_INLINE` or `AND_MASK160` also have far fewer possible targets than generic `PUSH1`, so BTB pressure drops across the whole loop.
+
+### Skipping stack spills and narrowing 256-bit math
+
+Here is `PUSH_ADD_INLINE` in [handlers_arithmetic_synthetic.zig](https://github.com/evmts/guillotine/blob/main/src/instructions/handlers_arithmetic_synthetic.zig):
+
+```zig
+pub fn push_add_inline(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64, t1: u64, t2: u64, t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    const push_value = cursor[1].push_inline.value;
+    s.set_top_unsafe(push_value +% s.peek_unsafe());
+    return N.next(self, .PUSH_ADD_INLINE, cursor, s, gas);
+}
+```
+
+The immediate sits right next to the handler pointer at `cursor[1]` and adds directly to `t0..t3`. `sp` never moves and stack memory is never touched.
+
+Because the schedule builder checks the constant's actual value rather than the `PUSHn` width (`PUSH32 0x00..01; ADD` still becomes 1-limb `PUSH_ADD_INLINE`), fused handlers also trigger narrow-width fast paths. `PUSH_MUL_INLINE` checks `(t1 | t2 | t3) == 0` and executes one hardware `u64 * u64 -> u128` multiply. `PUSH_DIV_INLINE` returns 0 immediately if the divisor is at least `2^64` and otherwise runs one hardware divide. `AND_MASK160` replaces `PUSH20 (2^160 - 1); AND` (emitted on every Solidity address cast) with one 8-byte handler and zero metadata, shrinking 40 bytes of schedule down to 8 bytes.
+
+### Picked from real mainnet data
+
+Adding too many superinstructions backfires. Every extra synthetic handler adds machine code to L1 instruction cache and branches to the bytecode analyzer. We analyzed real Ethereum mainnet bytecode and execution data, counting opcode bigrams and trigrams across production contracts, to pick only the patterns that actually dominate mainnet traffic: `PUSH` + arithmetic/bitwise, `PUSH` + memory (`MLOAD`/`MSTORE`/`MSTORE8`), `AND_MASK160`, 3-op compare-and-branch (`ISZERO`/`EQ`/`LT`/`GT` + `PUSH` + `JUMPI`), `PUSH + ADD + DUP1`, and static `PUSH` + `JUMP`/`JUMPI`. If a fusion did not win on real mainnet blocks, we cut it.
+
+## 3. Data-oriented design around 64-byte cache lines
+
+CPUs load memory in 64-byte cache lines, and L1 data cache is only 32 to 64 KB. In Guillotine we spent more time on struct layouts and memory access patterns than on algorithms.
+
+![Animated 64-byte L1 cache line streaming 8-byte Dispatch.Items](/images/how-the-fastest-evm-works/anim-cache-line-stream.gif)
+
+In `ReleaseFast`, every entry in Guillotine's dispatch schedule (`Dispatch.Item`) is an untagged 8-byte `extern union` (Debug and `ReleaseSafe` keep runtime tags for validation). Eight items fit in one 64-byte cache line. Even wide pushes (`PUSH9..PUSH32`) store their 64-bit limbs inline right after the handler pointer so `cursor` streams linearly through L1d without chasing pointers into a constant pool.
+
+Basic-block gas and stack checks pack into one 8-byte word (`src/preprocessor/dispatch_metadata.zig`):
+
+```zig
+pub const JumpDestMetadata = packed struct(u64) {
+    gas: u32,        // total static gas for the whole basic block
+    min_stack: u16,  // minimum stack items needed on entry
+    entry_span: u16, // valid height window: 1024 - min_stack - max_growth + 1
+};
+```
+
+Entering a block validates both stack underflow and stack overflow for every instruction in the block with one unsigned subtraction and one compare (`height -% min_stack < entry_span`), and subtracts the block's total static gas once. Every handler inside the block runs unchecked (`_unsafe`), proven sound against the spec (`BLOCK-SOUND`).
+
+For `Frame` itself (`src/frame/frame.zig`), a `comptime` assertion enforces that the five hottest fields (`stack`, `gas_remaining`, `evm_ptr`, `database`, `memory`) stay contiguous inside the first 128 bytes (two cache lines). `Memory.Flat` puts the buffer pointer and length in its first 16 bytes so in-bounds `MLOAD`/`MSTORE` never touches a third cache line. If a PR pushes a hot field past byte 128, the build fails. On top of that, per-`Evm` slab pools (`SlabPool`) and pooled stacks/memory remove per-call `malloc`/`free` churn, and an O(1) undo-log journal handles `REVERT` snapshots without cloning state maps (`deep_call_revert` runs 4.02x faster than `evm2`).
+
+## 4. Three-tier execution and our zero-LLVM JIT
+
+Early versions of Guillotine had one real weak spot: cold single-shot contracts. Building a full dispatch schedule for a 24 KB contract like Seaport took ~700 µs, which hurts when a block calls a contract once for 20 opcodes. LLVM-based EVM JITs (`evm2-jit` on LLVM 23, `revmc` on LLVM 22) have an even bigger cliff, taking 3.5 ms to 8.5 seconds to compile a contract (`seaport` takes up to 8.5 seconds). That is why `evm2` ships its JIT off by default and warns about JIT bombs.
+
+Guillotine handles all three regimes with three tiers.
+
+![Three-tier adaptive execution in Guillotine](/images/how-the-fastest-evm-works/diagram-three-tier-jit.png)
+
+On call #1, Tier 0 (`tco_tier0.zig`) interprets raw bytecode using the same 8-register `preserve_none` ABI with zero schedule allocation. It does not even scan `JUMPDEST`s until the contract executes a jump, and then only scans up to the highest target actually jumped to. Cold `seaport` dropped from `732 µs` to `1.04 µs` on M3 Max (`1.21 µs` on EPYC vs `evm2`'s `4.95 µs`, 4x faster cold).
+
+On basic-block visit #2, Tier 1 (`block_schedule.zig`) compiles only that basic block into fused 8-byte schedule items and patches its exits, running it in Tier 1 from visit #3 onward. Cold branches and unused functions never compile, while hot loops promote mid-call on the first transaction.
+
+### Inside the zero-LLVM native JIT
+
+Tier 2 (`src/jit/`) skips LLVM and lowers EVM bytecode directly to AArch64 and x86_64 machine code in one pass, with zero external compiler dependencies.
+
+Compile times land between `10.5 µs` and `2.63 ms` on Linux x86_64 (17x to 352x faster than `evm2`'s LLVM 23.1.7 JIT) and up to 13,000x faster on Apple M3 Max. Across straight-line blocks and static jumps, `vstack.zig` maintains a compile-time virtual stack whose slots are deferred constants (`.const_u256`), statically known 64-bit values (`.reg_u64`), full register words, or memory slots. `DUP1..DUP16` and `SWAP1..SWAP16` on virtual slots emit zero machine instructions (just compile-time slot permutations). Narrow 64-bit operations lower to 1 or 2 native instructions (`adds`, `mul` + `umulh`, hardware `udiv`), in-bounds `MLOAD`/`MSTORE`/`CALLDATALOAD` inline past a single bounds check, and stateful opcodes (`SLOAD`/`SSTORE`, `TLOAD`/`TSTORE`, `CALL*`, `LOG*`, `CREATE*`) call into `Evm` through C-ABI host trampolines (`host_trampolines.zig`).
+
+All 31/31 Criterion contracts compile and run natively with zero fallbacks. On Linux x86_64 Chart 6, Guillotine wins 6/6 first-shot cold runs (`factorial` 275x, `curve_stableswap` 251x, `onchain_lm_v2` 4.1x). On warm-only x86_64 execution, Guillotine beats LLVM 23 on `factorial` (1.83x), `curve_stableswap` (1.18x), and `fibonacci-calldata` (1.05x), while LLVM's multi-pass optimizer leads on three long compute loops (`burntpix`, `snailtracer`, `onchain_lm_v2`) by 1.30x to 1.58x; on Apple M3 Max, Guillotine's ARM64 JIT wins 25/25. Because compilation takes microseconds instead of hundreds of milliseconds, Guillotine's JIT runs natively inside cold `forge test` processes (1.00x to 1.62x faster than `evm2` TCO across 2,356 tests).
+
+## 5. How the EVM itself could change for speed
+
+Past a certain point, every EVM client is fighting the EVM specification itself. Two design choices in the spec cause most of the remaining friction.
+
+![Where the EVM spec fights the CPU](/images/how-the-fastest-evm-works/diagram-evm-spec-bottlenecks.png)
+
+### Dynamic storage gas breaks pre-analysis
+
+Under EIP-2200, EIP-2929, and EIP-3529, `SSTORE`'s gas cost cannot be computed ahead of time. It depends at runtime on whether the slot is cold or warm, its original value at transaction start, its current value, its new value, and the `2,300` gas stipend check (which requires the exact live gas counter before touching storage). `SLOAD`, `CALL*`, and `GAS` have similar runtime dependencies.
+
+Because of that, every `SSTORE`, `CALL*`, and `GAS` forces Guillotine to split a basic block and emit a `BLOCK_BEGIN` re-check right after it. Neither an interpreter nor a JIT can hoist gas across storage writes. More statically predictable storage pricing, or pre-charged access lists separated from compute blocks, would let EVMs batch much larger basic blocks.
+
+### Stack machine vs. register machine
+
+Real CPUs (x86_64, ARM64, RISC-V) are register machines, while the EVM is a 256-bit stack machine with a 1,024-deep stack. Contracts spend a huge fraction of their instructions on `DUP`, `SWAP`, `POP`, and `PUSH` just to move values into position. Dynamic `JUMP` targets also prevent compilers from assuming fixed stack heights across control-flow joins without runtime checks, and 256-bit words eat four hardware registers even for 64-bit loop counters and memory offsets.
+
+One classic VM technique worth experimenting with in Guillotine is turning the interpreter itself into an internal register machine, lowering stack bytecode (`DUP2; PUSH1 0x20; ADD; SWAP1; MSTORE`) into register instructions (`ADD r3, r1, #0x20; MSTORE r0, r3`) during analysis. Lua 5, LuaJIT, and Dalvik/ART all get big wins from this.
+
+The catch is that a register IR overlaps heavily with what our fusions, register-pinned `t0..t3`, and Tier 2 JIT (`vstack.zig`) already do. In Tier 1, register instructions also carry source and destination register indices, which makes each schedule item wider and cuts how many instructions fit in a 64-byte L1 cache line. It is hard to predict the real net speedup on top of `preserve_none` and fusions without building it and measuring, especially for warm interpreter-only targets like WebAssembly, so it is an experiment we want to run properly.
+
+## 6. Verification and testing
+
+Fast EVM code is useless if it diverges on an edge case. Every tier in Guillotine runs behind the same verification suite:
+
+- `66,652 / 66,652` (100%) official Ethereum Execution Spec Tests (`tests@v21.0.3`, Frontier through Osaka) passing with fusions on, fusions off, Tier 0 forced, and Tier 2 JIT enabled.
+- `29,560 / 29,560` mainnet transactions across 100 Osaka blocks with zero gas diffs, plus post-state MPT root parity inside Reth (`0xc75e878a…6ccf4`).
+- Four formal verification layers: Zean direct Zig `0.17.1` AIR to Lean `4.35.0` proofs (`24` kernels, `55` `#audit_proof` theorems, `0` `sorry`), `129` hand-authored Lean 4 theorems plus `116,384` Zig-to-Lean differential fuzz vectors, `101` Bitwuzla/Z3 SMT bitvector proofs (`132` source pins), and `23` `ReleaseFast` LLVM IR equivalence proofs.
+
+## Try it
+
+Guillotine ships for Zig, C ABI v4, EVMC v12, TypeScript/Bun/Node (`@tevm/guillotine`), and WebAssembly.
+
+Check the live charts (or run benchmarks in your browser) at [benchmarks.tevm.sh](https://benchmarks.tevm.sh), or reproduce everything locally:
+
+```bash
+git clone https://github.com/evmts/guillotine && cd guillotine
+zig build bench                  # ReleaseFast standalone suite
+./bench/run-evm2-criterion.sh    # Guillotine inside alloy-rs/evm2's Criterion harness
+```
+
+The code is open source at [github.com/evmts/guillotine](https://github.com/evmts/guillotine). If you find a benchmark where we aren't #1, open an issue.
