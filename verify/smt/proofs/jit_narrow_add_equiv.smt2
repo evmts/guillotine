@@ -7,35 +7,9 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/lower.zig:34 (add)
+;; --- src/jit/lower.zig:36 (add)
 ;;   | pub fn add(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
-;;   |     var out: Limbs = vstack.zero_limbs;
-;;   |     errdefer vs.release(out);
-;;   |     var carry = false;
-;;   |     for (0..4) |k| {
-;;   |         const x = a[k];
-;;   |         const y = b[k];
-;;   |         if (!carry) {
-;;   |             if (x == zr or y == zr) {
-;;   |                 // Adding zero without a carry in: the limb passes through.
-;;   |                 out[k] = vs.retain(if (x == zr) y else x);
-;;   |                 continue;
-;;   |             }
-;;   |             out[k] = try vs.alloc();
-;;   |             try vs.e.adds(out[k], x, y);
-;;   |             carry = true;
-;;   |             continue;
-;;   |         }
-;;   |         out[k] = try vs.alloc();
-;;   |         if (x == zr and y == zr) {
-;;   |             // 0 + 0 + carry cannot carry out.
-;;   |             try vs.e.adc(out[k], zr, zr);
-;;   |             carry = false;
-;;   |             continue;
-;;   |         }
-;;   |         try vs.e.adcs(out[k], x, y);
-;;   |     }
-;;   |     return out;
+;;   |     return addWith(vs, a, b, 0);
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

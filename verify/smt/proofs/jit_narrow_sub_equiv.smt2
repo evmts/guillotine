@@ -7,41 +7,9 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/lower.zig:65 (sub)
+;; --- src/jit/lower.zig:91 (sub)
 ;;   | pub fn sub(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
-;;   |     var out: Limbs = vstack.zero_limbs;
-;;   |     errdefer vs.release(out);
-;;   |     var borrow = false;
-;;   |     // Register holding 0 - 0 - borrow; every following 0 - 0 limb equals it.
-;;   |     var fill: Reg = zr;
-;;   |     for (0..4) |k| {
-;;   |         const x = a[k];
-;;   |         const y = b[k];
-;;   |         if (!borrow) {
-;;   |             if (y == zr) {
-;;   |                 out[k] = vs.retain(x);
-;;   |                 continue;
-;;   |             }
-;;   |             out[k] = try vs.alloc();
-;;   |             try vs.e.subs(out[k], x, y);
-;;   |             borrow = true;
-;;   |             continue;
-;;   |         }
-;;   |         if (x == zr and y == zr) {
-;;   |             if (fill == zr) {
-;;   |                 fill = try vs.alloc();
-;;   |                 try vs.e.sbcs(fill, zr, zr);
-;;   |                 out[k] = fill;
-;;   |                 continue;
-;;   |             }
-;;   |             out[k] = vs.retain(fill);
-;;   |             continue;
-;;   |         }
-;;   |         fill = zr;
-;;   |         out[k] = try vs.alloc();
-;;   |         try vs.e.sbcs(out[k], x, y);
-;;   |     }
-;;   |     return out;
+;;   |     return subWith(vs, a, b, 0);
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

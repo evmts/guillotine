@@ -3093,6 +3093,497 @@ Assumes the ordinary AArch64 instruction semantics, the lowerer’s narrow-opera
 )
 
 
+
+# ---------------------------------------------------------------------------
+# Extended formal verification suite: JIT small immediates & power-of-two mul,
+# JumpTable Fibonacci hashing & capacity slack, EIP-150/3529/3860/7623
+# gas bounds, verified_ops stack/bitmap invariants, SlotStore non-zero count,
+# and fused limb comparison properties.
+# ---------------------------------------------------------------------------
+
+JIT_OPS = "src/jit/ops.zig"
+JUMP_TABLE = "src/preprocessor/dispatch_jump_table.zig"
+SLOT_STORE = "src/storage/slot_store.zig"
+
+theorem(
+    Theorem(
+        name="jit_add_small_equiv",
+        claim="""For ALL 256-bit words `a` (4 x 64-bit limbs) and ALL 12-bit immediates `small`
+(1 <= small <= 4095, `lower.max_small`): `lower.addSmall` (addsImm on limb 0 followed by
+adcs carry propagation across limbs 1..3) equals 256-bit `bvadd(a, zero_extend(small))`.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 64))
+(declare-const a3 (_ BitVec 64))
+(declare-const small (_ BitVec 12))
+(define-fun s64 () (_ BitVec 64) ((_ zero_extend 52) small))
+(define-fun a256 () Word (concat a3 a2 a1 a0))
+(define-fun s256 () Word ((_ zero_extend 192) s64))
+; Limb 0: addsImm out0, a0, small
+(define-fun sum0 () (_ BitVec 65) (bvadd ((_ zero_extend 1) a0) ((_ zero_extend 1) s64)))
+(define-fun out0 () (_ BitVec 64) ((_ extract 63 0) sum0))
+(define-fun c0 () (_ BitVec 65) ((_ zero_extend 64) ((_ extract 64 64) sum0)))
+; Limb 1: adcs out1, a1, xzr
+(define-fun sum1 () (_ BitVec 65) (bvadd ((_ zero_extend 1) a1) c0))
+(define-fun out1 () (_ BitVec 64) ((_ extract 63 0) sum1))
+(define-fun c1 () (_ BitVec 65) ((_ zero_extend 64) ((_ extract 64 64) sum1)))
+; Limb 2: adcs out2, a2, xzr
+(define-fun sum2 () (_ BitVec 65) (bvadd ((_ zero_extend 1) a2) c1))
+(define-fun out2 () (_ BitVec 64) ((_ extract 63 0) sum2))
+(define-fun c2 () (_ BitVec 65) ((_ zero_extend 64) ((_ extract 64 64) sum2)))
+; Limb 3: adcs out3, a3, xzr
+(define-fun sum3 () (_ BitVec 65) (bvadd ((_ zero_extend 1) a3) c2))
+(define-fun out3 () (_ BitVec 64) ((_ extract 63 0) sum3))
+(define-fun jitResult () Word (concat out3 out2 out1 out0))""",
+        hyps=[("nonzero 12-bit immediate (addSmall precondition)", "(bvugt small #x000)")],
+        goal="(= jitResult (bvadd a256 s256))",
+        sources=src(JIT_LOWER, "addSmall", "addWith"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_sub_small_equiv",
+        claim="""For ALL 256-bit words `a` (4 x 64-bit limbs) and ALL 12-bit immediates `small`
+(1 <= small <= 4095, `lower.max_small`): `lower.subSmall` (subsImm on limb 0 followed by
+sbcs borrow propagation across limbs 1..3) equals 256-bit `bvsub(a, zero_extend(small))`.""",
+        logic="QF_BV",
+        decls="""(declare-const a0 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 64))
+(declare-const a3 (_ BitVec 64))
+(declare-const small (_ BitVec 12))
+(define-fun s64 () (_ BitVec 64) ((_ zero_extend 52) small))
+(define-fun a256 () Word (concat a3 a2 a1 a0))
+(define-fun s256 () Word ((_ zero_extend 192) s64))
+; Limb 0: subsImm out0, a0, small
+(define-fun out0 () (_ BitVec 64) (bvsub a0 s64))
+(define-fun b0 () (_ BitVec 64) (ite (bvult a0 s64) #x0000000000000001 #x0000000000000000))
+; Limb 1: sbcs out1, a1, xzr
+(define-fun out1 () (_ BitVec 64) (bvsub a1 b0))
+(define-fun b1 () (_ BitVec 64) (ite (bvult a1 b0) #x0000000000000001 #x0000000000000000))
+; Limb 2: sbcs out2, a2, xzr
+(define-fun out2 () (_ BitVec 64) (bvsub a2 b1))
+(define-fun b2 () (_ BitVec 64) (ite (bvult a2 b1) #x0000000000000001 #x0000000000000000))
+; Limb 3: sbcs out3, a3, xzr
+(define-fun out3 () (_ BitVec 64) (bvsub a3 b2))
+(define-fun jitResult () Word (concat out3 out2 out1 out0))""",
+        hyps=[("nonzero 12-bit immediate (subSmall precondition)", "(bvugt small #x000)")],
+        goal="(= jitResult (bvsub a256 s256))",
+        sources=src(JIT_LOWER, "subSmall", "subWith"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_power_of_two_mul_shift_equiv",
+        claim="""For ALL 256-bit `x` and shift `k < 256`: `ops.powerOfTwo` recognizes
+`value != 0 and (value & (value - 1)) == 0`, which holds for `1 << k`, and multiplying
+`x * (1 << k)` equals shifting `x << k`.""",
+        logic="QF_BV",
+        decls=f"""(declare-const x Word)
+(declare-const k (_ BitVec 8))
+(define-fun kw () Word ((_ zero_extend 248) k))
+(define-fun p2 () Word (bvshl {w(1)} kw))
+(define-fun isPow2 ((v Word)) Bool (and (not (= v {w(0)})) (= (bvand v (bvsub v {w(1)})) {w(0)})))""",
+        hyps=[],
+        goal="""(and (isPow2 p2)
+     (= (bvmul x p2) (bvshl x kw)))""",
+        sources=src(JIT_OPS, "powerOfTwo"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jump_table_fibonacci_slot_bounds",
+        claim="""For ALL 32-bit PCs `key` and ALL power-of-two bucket capacities 2^k with k in [2..31]:
+JumpTable.slot(key) = (key *% 0x9E3779B1) >> (32 - k) is strictly less than 2^k, and the
+shift amount (32 - k) fits in u5 (<= 31).""",
+        logic="QF_BV",
+        decls="""(declare-const key (_ BitVec 32))
+(declare-const k (_ BitVec 32))
+(define-fun cap () (_ BitVec 32) (bvshl #x00000001 k))
+(define-fun shift () (_ BitVec 32) (bvsub #x00000020 k))
+(define-fun idx () (_ BitVec 32) (bvlshr (bvmul key #x9e3779b1) shift))""",
+        hyps=[
+            ("bucketCapacity returns at least 4 (k >= 2)", "(bvuge k #x00000002)"),
+            ("capacity fits in u32 (k <= 31)", "(bvule k #x0000001f)"),
+        ],
+        goal="""(and (bvult idx cap)
+     (bvule shift #x0000001f))""",
+        sources=src(JUMP_TABLE, "slot"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jump_table_bucket_capacity_slack",
+        claim="""For ALL jumpdest_count n in [1..2^29] and bucket capacity cap = next_pow2(max(n + n/2 + 1, 4)):
+cap is a power of two >= 4, cap > n + 1, and 3*n <= 2*cap (leaving at least one third of buckets
+unused so linear probing always terminates).""",
+        logic="QF_BV",
+        decls="""(declare-const n (_ BitVec 64))
+(declare-const cap (_ BitVec 64))
+(define-fun with_slack () (_ BitVec 64) (bvadd n (bvlshr n #x0000000000000001)))
+(define-fun needed0 () (_ BitVec 64) (bvadd with_slack #x0000000000000001))
+(define-fun needed () (_ BitVec 64) (ite (bvugt needed0 #x0000000000000004) needed0 #x0000000000000004))""",
+        hyps=[
+            ("n >= 1", "(bvuge n #x0000000000000001)"),
+            ("n <= 2^29", "(bvule n #x0000000020000000)"),
+            ("cap is a power of two", "(= (bvand cap (bvsub cap #x0000000000000001)) #x0000000000000000)"),
+            ("cap >= needed", "(bvuge cap needed)"),
+            ("cap < 2 * needed (smallest power of two >= needed)", "(bvult cap (bvshl needed #x0000000000000001))"),
+        ],
+        goal="""(and (bvuge cap #x0000000000000004)
+     (bvugt cap (bvadd n #x0000000000000001))
+     (bvule (bvmul n #x0000000000000003) (bvmul cap #x0000000000000002)))""",
+        sources=src(JUMP_TABLE, "bucketCapacityChecked"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="eip150_all_but_one_64th_bounds",
+        claim="""For ALL non-negative integers g1, g2: EIP-150 63/64th forwarding `g - floor(g / 64)`
+never underflows, is <= g, is strictly < g for g >= 64, and is monotone.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls="""(declare-const g1 Int)
+(declare-const g2 Int)
+(define-fun f ((g Int)) Int (- g (div g 64)))""",
+        hyps=[
+            ("g1 >= 0", "(>= g1 0)"),
+            ("g2 >= 0", "(>= g2 0)"),
+        ],
+        goal="""(and (>= (f g1) 0)
+     (<= (f g1) g1)
+     (=> (>= g1 64) (< (f g1) g1))
+     (=> (<= g1 g2) (<= (f g1) (f g2))))""",
+        sources=[],
+    )
+)
+
+theorem(
+    Theorem(
+        name="eip3529_refund_cap_bounds",
+        claim="""For ALL u64 gas_used and refund: EIP-3529 effective refund `min(refund, gas_used / 5)`
+never exceeds gas_used, never underflows `gas_used - effective`, and leaves strictly positive
+net gas whenever `gas_used > 0`.""",
+        logic="QF_BV",
+        decls="""(declare-const gas_used (_ BitVec 64))
+(declare-const refund (_ BitVec 64))
+(define-fun cap () (_ BitVec 64) (bvudiv gas_used #x0000000000000005))
+(define-fun eff () (_ BitVec 64) (ite (bvult refund cap) refund cap))
+(define-fun net () (_ BitVec 64) (bvsub gas_used eff))""",
+        hyps=[],
+        goal="""(and (bvule eff refund)
+     (bvule eff cap)
+     (bvule eff gas_used)
+     (=> (bvugt gas_used #x0000000000000000) (bvugt net #x0000000000000000)))""",
+        sources=[],
+    )
+)
+
+theorem(
+    Theorem(
+        name="eip3860_initcode_word_gas_equiv",
+        claim="""For ALL initcode byte lengths len1, len2 <= 2^32 - 32: Bytecode.calculateInitcodeGas
+computes `2 * ceil(len / 32)` without u64 overflow, is monotone, and is <= 3072 for EIP-3860
+49152-byte max initcode size.""",
+        logic="QF_BV",
+        decls="""(declare-const l1 (_ BitVec 64))
+(declare-const l2 (_ BitVec 64))
+(define-fun initGas ((n (_ BitVec 64))) (_ BitVec 64)
+  (bvmul (bvudiv (bvadd n #x000000000000001f) #x0000000000000020) #x0000000000000002))
+(define-fun ceilWords ((n (_ BitVec 64))) (_ BitVec 64)
+  (ite (= n #x0000000000000000) #x0000000000000000
+    (bvadd (bvudiv (bvsub n #x0000000000000001) #x0000000000000020) #x0000000000000001)))""",
+        hyps=[
+            ("l1 <= 2^32 - 32", "(bvule l1 #x00000000ffffffe0)"),
+            ("l2 <= 2^32 - 32", "(bvule l2 #x00000000ffffffe0)"),
+        ],
+        goal="""(and (= (initGas l1) (bvmul (ceilWords l1) #x0000000000000002))
+     (=> (bvule l1 l2) (bvule (initGas l1) (initGas l2)))
+     (=> (bvule l1 #x000000000000c000) (bvule (initGas l1) #x0000000000000c00)))""",
+        sources=src(BYTECODE, "calculateInitcodeGas"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="eip7623_calldata_floor_gas_bounds",
+        claim="""For ALL calldata byte counts (z, nz) <= 2^28: EIP-7623 floor gas
+`21000 + 10 * (z + 4 * nz)` never overflows u64, is always >= `21000 + 4*z + 16*nz`,
+and is monotone in both zero and non-zero byte counts.""",
+        logic="QF_BV",
+        decls="""(declare-const z1_28 (_ BitVec 28))
+(declare-const nz1_28 (_ BitVec 28))
+(declare-const z2_28 (_ BitVec 28))
+(declare-const nz2_28 (_ BitVec 28))
+(define-fun z1 () (_ BitVec 64) ((_ zero_extend 36) z1_28))
+(define-fun nz1 () (_ BitVec 64) ((_ zero_extend 36) nz1_28))
+(define-fun z2 () (_ BitVec 64) ((_ zero_extend 36) z2_28))
+(define-fun nz2 () (_ BitVec 64) ((_ zero_extend 36) nz2_28))
+(define-fun mul10 ((x (_ BitVec 64))) (_ BitVec 64)
+  (bvadd (bvshl x #x0000000000000003) (bvshl x #x0000000000000001)))
+(define-fun tokens ((z (_ BitVec 64)) (nz (_ BitVec 64))) (_ BitVec 64)
+  (bvadd z (bvshl nz #x0000000000000002)))
+(define-fun floorGas ((z (_ BitVec 64)) (nz (_ BitVec 64))) (_ BitVec 64)
+  (bvadd #x0000000000005208 (mul10 (tokens z nz))))
+(define-fun stdGas ((z (_ BitVec 64)) (nz (_ BitVec 64))) (_ BitVec 64)
+  (bvadd #x0000000000005208 (bvadd (bvshl z #x0000000000000002) (bvshl nz #x0000000000000004))))""",
+        hyps=[],
+        goal="""(and (bvuge (floorGas z1 nz1) (stdGas z1 nz1))
+     (bvuge (floorGas z1 nz1) #x0000000000005208)
+     (=> (and (bvule z1 z2) (bvule nz1 nz2))
+         (bvule (floorGas z1 nz1) (floorGas z2 nz2))))""",
+        sources=[],
+    )
+)
+
+theorem(
+    Theorem(
+        name="verified_ops_stack_push_add_top",
+        claim="""For ALL 256-bit (top, imm): verified_ops.stackPushAddTop computes `imm +% top`,
+which is commutative with `top +% imm` and cancels with `bvsub(_, imm)`.""",
+        logic="QF_BV",
+        decls="""(declare-const top Word)
+(declare-const imm Word)
+(define-fun res () Word (bvadd imm top))""",
+        hyps=[],
+        goal="""(and (= res (bvadd top imm))
+     (= (bvsub res imm) top))""",
+        sources=src(VERIFIED_OPS, "stackPushAddTop"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="verified_ops_stack_push_sub_top",
+        claim="""For ALL 256-bit (top, imm): verified_ops.stackPushSubTop computes `imm -% top`
+(matching EVM stack order where PUSH puts `imm` on top) and is an involution for fixed `imm`.""",
+        logic="QF_BV",
+        decls="""(declare-const top Word)
+(declare-const imm Word)
+(define-fun subTop ((t Word) (c Word)) Word (bvsub c t))""",
+        hyps=[],
+        goal="""(and (= (subTop (subTop top imm) imm) top)
+     (= (subTop top top) #x0000000000000000000000000000000000000000000000000000000000000000))""",
+        sources=src(VERIFIED_OPS, "stackPushSubTop"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="verified_ops_stack_push_mul_top",
+        claim="""For ALL 256-bit (top, imm): verified_ops.stackPushMulTop computes `imm *% top`
+with identity 1 and annihilator 0.""",
+        logic="QF_BV",
+        decls=f"""(declare-const top Word)
+(declare-const imm Word)
+(define-fun mulTop ((t Word) (c Word)) Word (bvmul c t))""",
+        hyps=[],
+        goal=f"""(and (= (mulTop top imm) (bvmul top imm))
+     (= (mulTop top {w(1)}) top)
+     (= (mulTop top {w(0)}) {w(0)}))""",
+        sources=src(VERIFIED_OPS, "stackPushMulTop"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="verified_ops_stack_push_and_top",
+        claim="""For ALL 256-bit (top, imm): verified_ops.stackPushAndTop is commutative,
+idempotent when applied twice with the same mask, and absorbs 0 and all-ones.""",
+        logic="QF_BV",
+        decls=f"""(declare-const top Word)
+(declare-const imm Word)
+(define-fun andTop ((t Word) (c Word)) Word (bvand c t))""",
+        hyps=[],
+        goal=f"""(and (= (andTop top imm) (bvand top imm))
+     (= (andTop (andTop top imm) imm) (andTop top imm))
+     (= (andTop top {w(0)}) {w(0)})
+     (= (andTop top {ONES256}) top))""",
+        sources=src(VERIFIED_OPS, "stackPushAndTop"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="verified_ops_stack_push_xor_top",
+        claim="""For ALL 256-bit (top, imm): verified_ops.stackPushXorTop is commutative,
+self-inverse (applying twice restores `top`), and cancels `top ^ top == 0`.""",
+        logic="QF_BV",
+        decls=f"""(declare-const top Word)
+(declare-const imm Word)
+(define-fun xorTop ((t Word) (c Word)) Word (bvxor c t))""",
+        hyps=[],
+        goal=f"""(and (= (xorTop top imm) (bvxor top imm))
+     (= (xorTop (xorTop top imm) imm) top)
+     (= (xorTop top top) {w(0)}))""",
+        sources=src(VERIFIED_OPS, "stackPushXorTop"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="verified_ops_stack_swap1_involution",
+        claim="""For ALL 256-bit (a, b): applying verified_ops.stackSwap1Top twice restores
+both stack slots `(a, b)` identically.""",
+        logic="QF_BV",
+        decls="""(declare-const a Word)
+(declare-const b Word)
+(define-fun swap0 ((x Word) (y Word)) Word y)
+(define-fun swap1 ((x Word) (y Word)) Word x)""",
+        hyps=[],
+        goal="""(and (= (swap0 (swap0 a b) (swap1 a b)) a)
+     (= (swap1 (swap0 a b) (swap1 a b)) b))""",
+        sources=src(VERIFIED_OPS, "stackSwap1Top"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="verified_ops_slot_bitmap_full_word_exact",
+        claim="""For ALL u64 slot_count <= 2^58, word_index <= 2^50, and bit index b in [0..63]:
+bit b of `slotBitmapFullWord(slot_count, word_index)` is 1 iff `word_index * 64 + b < slot_count`.""",
+        logic="QF_BV",
+        decls="""(declare-const slot_count (_ BitVec 64))
+(declare-const word_index (_ BitVec 64))
+(declare-const b (_ BitVec 6))
+(define-fun b64 () (_ BitVec 64) ((_ zero_extend 58) b))
+(define-fun first () (_ BitVec 64) (bvmul word_index #x0000000000000040))
+(define-fun in_word () (_ BitVec 64) (bvsub slot_count first))
+(define-fun fullWord () (_ BitVec 64)
+  (ite (bvule slot_count first) #x0000000000000000
+  (ite (bvuge in_word #x0000000000000040) #xffffffffffffffff
+    (bvsub (bvshl #x0000000000000001 in_word) #x0000000000000001))))
+(define-fun bitSet () Bool (not (= (bvand fullWord (bvshl #x0000000000000001 b64)) #x0000000000000000)))""",
+        hyps=[
+            ("word_index * 64 does not overflow", "(bvule word_index #x0003ffffffffffff)"),
+            ("slot_count fits without overflow", "(bvule slot_count #x03ffffffffffffff)"),
+        ],
+        goal="(= bitSet (bvult (bvadd first b64) slot_count))",
+        sources=src(VERIFIED_OPS, "slotBitmapFullWord"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="verified_ops_slot_bitmap_take_release",
+        claim="""For ALL u64 words and slot indices s1, s2: slotBitmapTake clears only bit `s1 % 64`,
+slotBitmapRelease sets only bit `s1 % 64`, distinct bits mod 64 do not interfere, and take/release
+are idempotent.""",
+        logic="QF_BV",
+        decls="""(declare-const word (_ BitVec 64))
+(declare-const s1 (_ BitVec 6))
+(declare-const s2 (_ BitVec 6))
+(define-fun mask ((s (_ BitVec 6))) (_ BitVec 64) (bvshl #x0000000000000001 ((_ zero_extend 58) s)))
+(define-fun take ((w (_ BitVec 64)) (s (_ BitVec 6))) (_ BitVec 64) (bvand w (bvnot (mask s))))
+(define-fun release ((w (_ BitVec 64)) (s (_ BitVec 6))) (_ BitVec 64) (bvor w (mask s)))""",
+        hyps=[],
+        goal="""(and (= (bvand (take word s1) (mask s1)) #x0000000000000000)
+     (= (bvand (release word s1) (mask s1)) (mask s1))
+     (= (take (take word s1) s1) (take word s1))
+     (= (release (release word s1) s1) (release word s1))
+     (=> (not (= s1 s2))
+         (and (= (bvand (take word s1) (mask s2)) (bvand word (mask s2)))
+              (= (bvand (release word s1) (mask s2)) (bvand word (mask s2))))))""",
+        sources=src(VERIFIED_OPS, "slotBitmapMask", "slotBitmapTake", "slotBitmapRelease"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="fused_limb_eq_equiv",
+        claim="""For ALL 256-bit (top, second): fused_limb_ops.eqLimbs equals 256-bit equality,
+is reflexive, and is symmetric.""",
+        logic="QF_BV",
+        decls="""(declare-const t0 (_ BitVec 64))
+(declare-const t1 (_ BitVec 64))
+(declare-const t2 (_ BitVec 64))
+(declare-const t3 (_ BitVec 64))
+(declare-const s0 (_ BitVec 64))
+(declare-const s1 (_ BitVec 64))
+(declare-const s2 (_ BitVec 64))
+(declare-const s3 (_ BitVec 64))
+(define-fun top () Word (concat t3 t2 t1 t0))
+(define-fun sec () Word (concat s3 s2 s1 s0))
+(define-fun eqLimbs ((a0 (_ BitVec 64)) (a1 (_ BitVec 64)) (a2 (_ BitVec 64)) (a3 (_ BitVec 64))
+                     (b0 (_ BitVec 64)) (b1 (_ BitVec 64)) (b2 (_ BitVec 64)) (b3 (_ BitVec 64))) Bool
+  (= (bvor (bvor (bvxor a0 b0) (bvxor a1 b1)) (bvor (bvxor a2 b2) (bvxor a3 b3))) #x0000000000000000))""",
+        hyps=[],
+        goal="""(and (= (eqLimbs t0 t1 t2 t3 s0 s1 s2 s3) (= top sec))
+     (eqLimbs t0 t1 t2 t3 t0 t1 t2 t3)
+     (= (eqLimbs t0 t1 t2 t3 s0 s1 s2 s3) (eqLimbs s0 s1 s2 s3 t0 t1 t2 t3)))""",
+        sources=src(FUSED_LIMB_OPS, "eqLimbs"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="fused_limb_lt_strict_order",
+        claim="""For ALL 256-bit (top, second): fused_limb_ops.ltLimbs equals 256-bit unsigned
+`bvult`, is irreflexive, and is asymmetric (never both lt(a,b) and lt(b,a)).""",
+        logic="QF_BV",
+        decls="""(declare-const t0 (_ BitVec 64))
+(declare-const t1 (_ BitVec 64))
+(declare-const t2 (_ BitVec 64))
+(declare-const t3 (_ BitVec 64))
+(declare-const s0 (_ BitVec 64))
+(declare-const s1 (_ BitVec 64))
+(declare-const s2 (_ BitVec 64))
+(declare-const s3 (_ BitVec 64))
+(define-fun top () Word (concat t3 t2 t1 t0))
+(define-fun sec () Word (concat s3 s2 s1 s0))
+(define-fun subBorrow ((x (_ BitVec 64)) (y (_ BitVec 64)) (bin (_ BitVec 64))) (_ BitVec 64)
+  (let ((d0 (bvsub x y)))
+  (let ((b0 (bvult x y)))
+  (let ((b1 (bvult d0 bin)))
+    (ite (or b0 b1) #x0000000000000001 #x0000000000000000)))))
+(define-fun ltLimbs ((a0 (_ BitVec 64)) (a1 (_ BitVec 64)) (a2 (_ BitVec 64)) (a3 (_ BitVec 64))
+                     (b0 (_ BitVec 64)) (b1 (_ BitVec 64)) (b2 (_ BitVec 64)) (b3 (_ BitVec 64))) Bool
+  (let ((c0 (subBorrow a0 b0 #x0000000000000000)))
+  (let ((c1 (subBorrow a1 b1 c0)))
+  (let ((c2 (subBorrow a2 b2 c1)))
+  (let ((c3 (subBorrow a3 b3 c2)))
+    (= c3 #x0000000000000001))))))""",
+        hyps=[],
+        goal="""(and (= (ltLimbs t0 t1 t2 t3 s0 s1 s2 s3) (bvult top sec))
+     (not (ltLimbs t0 t1 t2 t3 t0 t1 t2 t3))
+     (not (and (ltLimbs t0 t1 t2 t3 s0 s1 s2 s3) (ltLimbs s0 s1 s2 s3 t0 t1 t2 t3))))""",
+        sources=src(FUSED_LIMB_OPS, "ltLimbs"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="slot_store_nonzero_adjust_inverse",
+        claim="""For ALL u64 non_zero counts (< 2^64 - 1) and ALL 256-bit (before, after):
+if `before != 0` implies `non_zero >= 1`, then SlotStore.adjustNonZero transitioning
+`before -> after` never overflows/underflows, and restoring `after -> before` recovers the
+exact original `non_zero` count.""",
+        logic="QF_BV",
+        decls=f"""(declare-const count (_ BitVec 64))
+(declare-const before Word)
+(declare-const after Word)
+(define-fun adjust ((c (_ BitVec 64)) (b Word) (a Word)) (_ BitVec 64)
+  (ite (= (= b {w(0)}) (= a {w(0)})) c
+  (ite (not (= a {w(0)})) (bvadd c #x0000000000000001)
+    (bvsub c #x0000000000000001))))""",
+        hyps=[
+            ("count cannot overflow on +1", "(bvult count #xffffffffffffffff)"),
+            ("invariant: a held non-zero slot means count >= 1", f"(=> (not (= before {w(0)})) (bvuge count #x0000000000000001))"),
+        ],
+        goal="""(and (= (adjust (adjust count before after) after before) count)
+     (=> (not (= after #x0000000000000000000000000000000000000000000000000000000000000000))
+         (bvuge (adjust count before after) #x0000000000000001)))""",
+        sources=src(SLOT_STORE, "adjustNonZero"),
+    )
+)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

@@ -14,20 +14,22 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/analysis.zig:338 (close)
+;; --- src/jit/analysis.zig:362 (close)
 ;;   |     fn close(self: Open, end_pc: usize, falls_through: bool) Block {
 ;;   |         const cap = root.stack_capacity + 1;
+;;   |         const min_stack: u16 = @intCast(@min(-self.lowest, cap));
 ;;   |         return .{
 ;;   |             .start_pc = self.start_pc,
 ;;   |             .end_pc = @intCast(end_pc),
 ;;   |             .count = self.count,
-;;   |             .min_stack = @intCast(@min(-self.lowest, cap)),
+;;   |             .min_stack = min_stack,
 ;;   |             .max_growth = @intCast(@min(self.highest, cap)),
 ;;   |             .is_dest = self.is_dest,
 ;;   |             .falls_through = falls_through,
+;;   |             .carry = if (self.loop) carryOf(min_stack) else 0,
 ;;   |         };
 ;;   |     }
-;; --- src/jit/analysis.zig:330 (add)
+;; --- src/jit/analysis.zig:354 (add)
 ;;   |     fn add(self: *Open, shape: Shape) void {
 ;;   |         self.count += 1;
 ;;   |         self.height -= shape.pops;
@@ -35,29 +37,11 @@
 ;;   |         self.height += shape.pushes;
 ;;   |         self.highest = @max(self.highest, self.height);
 ;;   |     }
-;; --- src/jit/codegen.zig:350 (emitBlock)
+;; --- src/jit/codegen.zig:564 (emitBlock)
 ;;   |     fn emitBlock(self: *Codegen, index: usize) Error!void {
-;;   |         const e = &self.e;
-;;   |         const block = self.an.blocks.items[index];
-;;   |         self.bind(blockLabel(index));
-;;   | 
-;;   |         if (self.count_budget) {
-;;   |             try self.subsConst(R.budget, block.count);
-;;   |             try self.bcond(.lo, exit_budget);
-;;   |         }
-;;   |         try self.chargeGas(self.segmentGas(block.start_pc, block.end_pc));
-;;   |         if (block.min_stack > 0) {
-;;   |             try e.sub(T.a, R.base, R.sp);
-;;   |             try self.cmpConst(T.a, @as(u64, block.min_stack) * 32);
-;;   |             try self.bcond(.lo, exit_underflow);
-;;   |         }
-;;   |         if (block.max_growth > 0) {
-;;   |             try e.sub(T.a, R.sp, R.limit);
-;;   |             try self.cmpConst(T.a, @as(u64, block.max_growth) * 32);
-;;   |             try self.bcond(.lo, exit_overflow);
-;;   |         }
-;;   | 
-;;   |         try self.vs.begin(block.min_stack);
+;;   |         const blocks = self.an.blocks.items;
+;;   |         const block = blocks[index];
+;;   |         try self.enterBlock(index);
 ;;   |         var pc: u32 = block.start_pc;
 ;;   |         var segment_ended = false;
 ;;   |         while (pc < block.end_pc) {
@@ -66,10 +50,13 @@
 ;;   |             segment_ended = instr.kind.endsSegment();
 ;;   |             pc = try self.emitInstr(instr, block.end_pc);
 ;;   |         }
-;;   |         if (block.falls_through) {
+;;   |         if (!block.falls_through) return;
+;;   |         if (index + 1 == blocks.len) {
 ;;   |             try self.vs.flush();
-;;   |             if (index + 1 == self.an.blocks.items.len) try self.exitWith(.stop);
+;;   |             return self.exitWith(.stop);
 ;;   |         }
+;;   |         // A block that is not a JUMPDEST continues with this virtual stack.
+;;   |         if (blocks[index + 1].is_dest) try self.leaveTo(index + 1, true);
 ;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
