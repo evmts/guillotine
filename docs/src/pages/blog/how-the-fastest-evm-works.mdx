@@ -273,6 +273,16 @@ In Debug, `ReleaseSafe`, and `-Denable-tracing` builds, [`Tracer`](https://githu
 
 After every handler, the tracer compares `Frame` and `MinimalEvm` word-for-word on the stack (`stack_divergence`), checks remaining gas at basic-block boundaries (`gas_divergence`), validates schedule item tags (`handler_mismatch`), and checks exit status (`exit_divergence`). Whenever we add a fusion, change `preserve_none` spilling, or touch block stack bounds, any bug surfaces on the exact opcode where it first happened instead of thousands of instructions later. In untraced `ReleaseFast` builds, `N.before` and `Tracer.assert` compile away completely to zero bytes and zero instructions.
 
+### TigerStyle engineering
+
+Guillotine borrows heavily from TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) engineering discipline (see our [TigerStyle guide](/guides/tigerstyle) and [`TIGERSTYLE.md`](https://github.com/evmts/guillotine/blob/main/docs/dev/TIGERSTYLE.md) for the exact trade-offs):
+
+- Every loop has an explicit bound: [`SafetyCounter`](https://github.com/evmts/guillotine/blob/main/src/internal/safety_counter.zig) caps analysis and execution loops (`loop_quota = 1_000_000` by default in Debug and `ReleaseSafe`) and returns `error.SafetyLimitExceeded` rather than hanging or panicking.
+- Untrusted bytecode never crashes the process, and swallowing errors with `catch {}` is forbidden. Even deep EVM call chains (up to depth 1,024) probe the thread's native stack bounds in [`native_stack.zig`](https://github.com/evmts/guillotine/blob/main/src/native_stack.zig) and trampoline onto a reusable large-stack worker when stack space runs low, while the Merkle Patricia Trie ([`src/trie/`](https://github.com/evmts/guillotine/tree/main/src/trie)) is fully iterative.
+- Memory stays bounded through pooled `Evm` instances (and hosts that want zero heap allocations after startup can pass a `FixedBufferAllocator` straight into `Evm.init`).
+- Keeping functions short (targeting 70 lines) and outlining cold error paths with `@branchHint(.cold)` helps both readability and L1 instruction cache.
+- We are explicit about build modes: full TigerStyle runtime assertions (Zig overflow and bounds checks, tagged 16-byte `Dispatch.Item`, active `_unsafe` stack assertions, and `SafetyCounter`) run in `ReleaseSafe` (which is where we run all 66,652 EEST tests and fuzz campaigns), while `ReleaseFast` strips internal checks for maximum throughput.
+
 ### Test suites and formal verification
 
 On top of the lockstep sidecar, every tier in Guillotine runs behind the same verification suite:
