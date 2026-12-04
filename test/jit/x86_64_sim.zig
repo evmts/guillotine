@@ -391,6 +391,14 @@ const Machine = struct {
                 self.r[rdx] = @truncate(product >> 64);
                 self.flags_defined = false;
             },
+            5 => {
+                const a_i: i128 = @as(i64, @bitCast(self.r[rax]));
+                const b_i: i128 = @as(i64, @bitCast(value));
+                const product: u128 = @bitCast(a_i * b_i);
+                self.r[rax] = @truncate(product);
+                self.r[rdx] = @truncate(product >> 64);
+                self.flags_defined = false;
+            },
             6 => {
                 const dividend = @as(u128, self.r[rdx]) << 64 | self.r[rax];
                 if (value == 0 or dividend / value > std.math.maxInt(u64)) return error.DivideError;

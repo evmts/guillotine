@@ -447,6 +447,13 @@ pub const Emitter = struct {
         try self.modrmReg(4, src.low());
     }
 
+    /// IMUL src: rdx:rax = rax * src (signed 64x64 -> 128-bit).
+    pub fn imul1(self: *Emitter, src: Reg) Error!void {
+        try self.rex(true, 0, 0, src.ext());
+        try self.byte(0xF7);
+        try self.modrmReg(5, src.low());
+    }
+
     /// IMUL dst, src (low 64 bits).
     pub fn imulRR(self: *Emitter, dst: Reg, src: Reg) Error!void {
         try self.rex(true, dst.ext(), 0, src.ext());

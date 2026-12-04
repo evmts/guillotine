@@ -64,12 +64,14 @@ const EdgeStub = struct {
     start: u32,
     len: u32,
     synced: usize,
+    carry: u8,
 };
 
 const HeaderCheckStub = struct {
     index: usize,
     body: Label,
     seg_gas: u64,
+    carry: u8,
 };
 
 fn helperOffset(comptime name: []const u8) u16 {
@@ -194,12 +196,12 @@ pub const Codegen = struct {
         const e = &self.e;
         for (saved) |reg| try e.push(reg);
         // Return address + six pushes = 56 bytes; 8 more align rsp to 16.
-        try e.aluRI(.sub, .rsp, 72);
+        try e.aluRI(.sub, .rsp, 120);
         try e.movRR(R.ctx, .rdi);
         try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.load(R.helpers, R.ctx, ctxOffset("helpers"));
-        try e.load(R.budget, R.ctx, ctxOffset("instruction_budget"));
+        if (self.count_budget) try e.load(R.budget, R.ctx, ctxOffset("instruction_budget"));
     }
 
     fn exits(self: *Codegen) Error!void {
@@ -225,7 +227,7 @@ pub const Codegen = struct {
         try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
         try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
         try e.store32(R.ctx, ctxOffset("exit_code"), .rax);
-        try e.aluRI(.add, .rsp, 72);
+        try e.aluRI(.add, .rsp, 120);
         var index = saved.len;
         while (index > 0) : (index -= 1) try e.pop(saved[index - 1]);
         try e.ret();
@@ -309,36 +311,44 @@ pub const Codegen = struct {
         return blockLabel(index);
     }
 
-    /// Picks checkedLabel(index) when current stack bounds already satisfy
-    /// the target block min_stack and max_growth, else blockLabel(index).
-    fn staticTargetSmart(self: *const Codegen, target: u256) Label {
-        const index = self.an.destBlock(target) orelse return exit_invalid_jump;
-        const blk = self.an.blocks.items[index];
-        if ((blk.carry > 0 or (blk.min_stack == 0 and blk.max_growth == 0)) and
-            self.st.availItemsAfterSync() >= @as(i64, blk.min_stack) and
-            self.st.availHeadroomAfterSync() >= @as(i64, blk.max_growth))
-        {
-            return checkedLabel(index);
-        }
-        return blockLabel(index);
+    fn x86Carry(self: *const Codegen, blk: analysis.Block) u8 {
+        if (blk.carry == 0 or blk.min_stack > 3) return 0;
+        return @intCast(@min(blk.carry, lower.maxCarry(self.count_budget)));
     }
 
-    /// Branches conditionally to target using an out-of-line EdgeStub if st
-    /// is not already canonically flushed and synced, preserving st on fallthrough.
+    fn resolveStaticTarget(self: *const Codegen, target: u256) struct { label: Label, carry: u8 } {
+        const index = self.an.destBlock(target) orelse return .{ .label = exit_invalid_jump, .carry = 0 };
+        const blk = self.an.blocks.items[index];
+        const carry = self.x86Carry(blk);
+        const bounds_ok = self.st.availItemsAfterSync() >= @as(i64, blk.min_stack) and
+            self.st.availHeadroomAfterSync() >= @as(i64, blk.max_growth);
+        if (carry > 0) {
+            if (bounds_ok and self.st.slots.items.len >= carry) {
+                return .{ .label = checkedLabel(index), .carry = carry };
+            }
+            return .{ .label = blockLabel(index), .carry = 0 };
+        }
+        if (blk.min_stack == 0 and blk.max_growth == 0 and bounds_ok) {
+            return .{ .label = checkedLabel(index), .carry = 0 };
+        }
+        return .{ .label = blockLabel(index), .carry = 0 };
+    }
+
     fn emitCondBranch(self: *Codegen, cond: x86.Cond, target_pc: u256) Error!void {
-        const target_label = self.staticTargetSmart(target_pc);
-        if (self.st.isFlushedSynced()) {
-            return self.jcc(cond, target_label);
+        const res = self.resolveStaticTarget(target_pc);
+        if (res.carry == 0 and self.st.isFlushedSynced()) {
+            return self.jcc(cond, res.label);
         }
         const entry = try self.newLabel();
         const start: u32 = @intCast(self.saved_slots.items.len);
         try self.saved_slots.appendSlice(self.allocator, self.st.slots.items);
         try self.edges.append(self.allocator, .{
             .entry = entry,
-            .target = target_label,
+            .target = res.label,
             .start = start,
             .len = @intCast(self.st.slots.items.len),
             .synced = self.st.synced,
+            .carry = res.carry,
         });
         try self.jcc(cond, entry);
     }
@@ -364,16 +374,15 @@ pub const Codegen = struct {
         const continues = index > 0 and !block.is_dest and blocks[index - 1].falls_through and
             self.st.slots.items.len <= 32;
 
-        if (!continues and block.carry > 0 and (block.min_stack > 0 or block.max_growth > 0)) {
+        const hdr_carry = self.x86Carry(block);
+        if (!continues and hdr_carry > 0) {
             if (index > 0 and !block.is_dest and blocks[index - 1].falls_through) {
                 try self.st.flush();
                 try self.st.sync();
             }
-            // If previous block fell through into this JUMPDEST loop header, jump to unchecked blockLabel!
             if (index > 0 and blocks[index - 1].falls_through) {
                 try self.jmp(blockLabel(index));
             }
-            // Hot checked entry for loop backedges: budget -> gas -> body (zero stack checks!)
             self.bind(checkedLabel(index));
             if (self.count_budget) {
                 try self.aluConst(.sub, R.budget, block.count);
@@ -382,8 +391,13 @@ pub const Codegen = struct {
             try self.chargeGas(seg_gas);
             const body = try self.newLabel();
             self.bind(body);
-            try self.header_stubs.append(self.allocator, .{ .index = index, .body = body, .seg_gas = seg_gas });
-            try self.st.begin(block.min_stack, block.max_growth);
+            try self.header_stubs.append(self.allocator, .{
+                .index = index,
+                .body = body,
+                .seg_gas = seg_gas,
+                .carry = hdr_carry,
+            });
+            try self.st.beginCarried(block.min_stack, block.max_growth, hdr_carry);
         } else if (!continues) {
             if (index > 0 and !block.is_dest and blocks[index - 1].falls_through) {
                 try self.st.flush();
@@ -573,10 +587,14 @@ pub const Codegen = struct {
                 const dest = try st.known(0);
                 if (dest) |target| {
                     try st.drop(1);
-                    const target_label = self.staticTargetSmart(target);
-                    try st.flush();
-                    try st.sync();
-                    try self.jmp(target_label);
+                    const res = self.resolveStaticTarget(target);
+                    if (res.carry > 0) {
+                        try st.transferCarry(res.carry);
+                    } else {
+                        try st.flush();
+                        try st.sync();
+                    }
+                    try self.jmp(res.label);
                 } else {
                     try st.flush();
                     try st.sync();
@@ -608,19 +626,47 @@ pub const Codegen = struct {
         if (dest != null and condition != null) {
             try st.drop(2);
             if (condition.? != 0) {
-                const target_label = self.staticTargetSmart(dest.?);
-                try st.flush();
-                try st.sync();
-                try self.jmp(target_label);
+                const res = self.resolveStaticTarget(dest.?);
+                if (res.carry > 0) {
+                    try st.transferCarry(res.carry);
+                } else {
+                    try st.flush();
+                    try st.sync();
+                }
+                try self.jmp(res.label);
             }
             return;
         }
         if (dest) |target| {
-            const cond_mem = (try st.operand(1)).mem;
-            try e.load(.rax, R.sp, cond_mem);
-            try e.aluRM(.@"or", .rax, R.sp, cond_mem + 8);
-            try e.aluRM(.@"or", .rax, R.sp, cond_mem + 16);
-            try e.aluRM(.@"or", .rax, R.sp, cond_mem + 24);
+            const cond_op = try st.operand(1);
+            switch (cond_op) {
+                .reg64 => |r| try e.testRR(r, r),
+                .reg256 => |limbs| {
+                    var first = true;
+                    for (limbs) |mr| {
+                        if (mr) |r| {
+                            if (first) {
+                                try e.movRR(.rax, r);
+                                first = false;
+                            } else {
+                                try e.aluRR(.@"or", .rax, r);
+                            }
+                        }
+                    }
+                    if (first) {
+                        try st.drop(2);
+                        return;
+                    }
+                    try e.testRR(.rax, .rax);
+                },
+                .mem => |cond_mem| {
+                    try e.load(.rax, R.sp, cond_mem);
+                    try e.aluRM(.@"or", .rax, R.sp, cond_mem + 8);
+                    try e.aluRM(.@"or", .rax, R.sp, cond_mem + 16);
+                    try e.aluRM(.@"or", .rax, R.sp, cond_mem + 24);
+                },
+                .constant => unreachable,
+            }
             try st.drop(2);
             try self.emitCondBranch(.ne, target);
             return;
@@ -646,13 +692,22 @@ pub const Codegen = struct {
     fn emitEdgeStubs(self: *Codegen) Error!void {
         var tmp = lower.Stack{ .e = &self.e, .allocator = self.allocator };
         defer tmp.deinit();
+        tmp.setBudgetMode(self.count_budget);
         for (self.edges.items) |edge| {
             self.bind(edge.entry);
             tmp.slots.clearRetainingCapacity();
-            try tmp.slots.appendSlice(self.allocator, self.saved_slots.items[edge.start..][0..edge.len]);
+            tmp.refs = @splat(0);
+            tmp.free_mask = tmp.alloc_mask;
+            const slice = self.saved_slots.items[edge.start..][0..edge.len];
+            try tmp.slots.appendSlice(self.allocator, slice);
+            for (slice) |sl| tmp.retainSlot(sl);
             tmp.synced = edge.synced;
-            try tmp.flush();
-            try tmp.sync();
+            if (edge.carry > 0) {
+                try tmp.transferCarry(edge.carry);
+            } else {
+                try tmp.flush();
+                try tmp.sync();
+            }
             try self.jmp(edge.target);
         }
     }
@@ -661,15 +716,12 @@ pub const Codegen = struct {
         const e = &self.e;
         for (self.mem_stubs.items) |stub| {
             self.bind(stub.entry);
-            switch (stub.off_op) {
-                .constant => |v| try lower.Stack.emitConstAtReg(e, .rsp, 0, v),
-                .mem => |at| try lower.copySlotBetween(e, .rsp, 0, R.sp, at),
-            }
+            try lower.Stack.storeSlotTo(e, .rsp, 0, stub.off_op);
             if (stub.kind == .mstore or stub.kind == .mstore8) {
-                switch (stub.val_op) {
-                    .constant => |v| try lower.Stack.emitConstAtReg(e, .rsp, 32, v),
-                    .mem => |at| try lower.copySlotBetween(e, .rsp, 32, R.sp, at),
-                }
+                try lower.Stack.storeSlotTo(e, .rsp, 32, stub.val_op);
+            }
+            for (lower.caller_saved_alloc, 0..) |r, idx| {
+                try e.store(.rsp, @intCast(64 + idx * 8), r);
             }
             try e.store(R.ctx, ctxOffset("stack_ptr"), .rsp);
             if (stub.kind != .calldataload) {
@@ -677,6 +729,9 @@ pub const Codegen = struct {
             }
             try e.movRR(.rdi, R.ctx);
             try e.callMem(R.helpers, stub.helper);
+            for (lower.caller_saved_alloc, 0..) |r, idx| {
+                try e.load(r, .rsp, @intCast(64 + idx * 8));
+            }
             if (stub.kind != .calldataload) {
                 try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
                 try e.testRR32(.rax, .rax);
@@ -711,6 +766,11 @@ pub const Codegen = struct {
                 try self.aluConst(.cmp, .rax, @as(u64, block.max_growth) * 32);
                 try self.jcc(.b, exit_overflow);
             }
+            for (0..stub.carry) |pos| {
+                const regs = lower.carryRegs(pos);
+                const base_d: i32 = @intCast(pos * 32);
+                for (0..4) |limb| try e.load(regs[limb], R.sp, base_d + @as(i32, @intCast(limb * 8)));
+            }
             try self.jmp(stub.body);
         }
     }
@@ -720,13 +780,14 @@ pub const Codegen = struct {
     /// table, if any, follows it.
     pub fn generate(self: *Codegen) Error!usize {
         self.st.e = &self.e;
+        self.st.setBudgetMode(self.count_budget);
         const blocks = self.an.blocks.items;
         try self.e.buf.ensureTotalCapacity(self.allocator, self.code.len * 24 + 256);
         try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 3 + 64);
         try self.fixups.ensureTotalCapacity(self.allocator, blocks.len * 8 + 64);
         try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 2 * blocks.len);
         try self.prologue();
-        if (blocks.len > 0 and blocks[0].carry > 0 and (blocks[0].min_stack > 0 or blocks[0].max_growth > 0)) {
+        if (blocks.len > 0 and self.x86Carry(blocks[0]) > 0) {
             try self.jmp(blockLabel(0));
         }
         for (0..blocks.len) |index| try self.emitBlock(index);
@@ -786,11 +847,11 @@ test "prologue saves the callee-saved registers and aligns the stack" {
     // push rbp, rbx, r12, r13, r14, r15; sub rsp, 8; mov r12, rdi
     try testing.expectEqualSlices(u8, &.{
         0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
-        0x48, 0x83, 0xEC, 0x48, 0x49, 0x89, 0xFC,
+        0x48, 0x83, 0xEC, 0x78, 0x49, 0x89, 0xFC,
     }, bytes.items[0..17]);
     // add rsp, 8; pop r15, r14, r13, r12, rbx, rbp; ret
     try testing.expectEqualSlices(u8, &.{
-        0x48, 0x83, 0xC4, 0x48, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0x5D, 0xC3,
+        0x48, 0x83, 0xC4, 0x78, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0x5D, 0xC3,
     }, bytes.items[bytes.items.len - 15 ..]);
 }
 
