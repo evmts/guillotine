@@ -17,7 +17,7 @@ pub fn Handlers(FrameType: type) type {
         pub const Error = FrameType.Error;
         pub const Dispatch = FrameType.Dispatch;
         pub const WordType = FrameType.WordType;
-        const config = FrameType.frame_config;
+        const config = FrameType.config;
 
         // Use default configuration for CallParams - this maintains backward compatibility
         const CallParams = call_params_mod.CallParams(.{});
@@ -749,6 +749,15 @@ pub fn Handlers(FrameType: type) type {
             const offset = self.stack.pop_unsafe();
             const size = self.stack.pop_unsafe();
 
+            // EIP-3860 (Shanghai+): init code exceeding max_initcode_size (49152 bytes)
+            // halts the creating frame exceptionally with OutOfGas (never pushes 0).
+            if (comptime config.hardfork.isAtLeast(.SHANGHAI)) {
+                if (size > config.max_initcode_size) {
+                    self.afterComplete(.CREATE);
+                    return Error.OutOfGas;
+                }
+            }
+
             // Memory for the init code is charged like any other memory access: a range
             // that cannot be paid for halts this frame out of gas (it does not push 0).
             // A zero-size init code touches no memory, whatever the offset.
@@ -853,6 +862,15 @@ pub fn Handlers(FrameType: type) type {
             const offset = self.stack.pop_unsafe();
             const size = self.stack.pop_unsafe();
             const salt = self.stack.pop_unsafe();
+
+            // EIP-3860 (Shanghai+): init code exceeding max_initcode_size (49152 bytes)
+            // halts the creating frame exceptionally with OutOfGas (never pushes 0).
+            if (comptime config.hardfork.isAtLeast(.SHANGHAI)) {
+                if (size > config.max_initcode_size) {
+                    self.afterComplete(.CREATE2);
+                    return Error.OutOfGas;
+                }
+            }
 
             // Memory for the init code is charged like any other memory access: a range
             // that cannot be paid for halts this frame out of gas (it does not push 0).
