@@ -272,7 +272,7 @@ jobs:
           bun run build
           bun run typecheck
           GUILLOTINE_LIB_PATH="$PWD/prebuilds/linux-x64/libguillotine_ffi.so" bun test
-          npm run test:node
+          GUILLOTINE_NAPI_PATH="$PWD/prebuilds/linux-x64/guillotine.node" npm run test:node
           bun run lint:package
       - name: Pack the release tarball
         working-directory: sdks/typescript

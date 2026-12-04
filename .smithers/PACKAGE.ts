@@ -382,6 +382,7 @@ export const Package = S.Package({
     "verify-ir": step("verify-ir", verifySources, true),
     "verify-lean": step("verify-lean", verifySources, true),
     "verify-zean": step("verify-zean", verifySources, true),
+    "verify-ethlib": step("verify-ethlib", verifySources, true),
     "test-lean-diff": step("test-lean-diff", verifySources, true),
 
     // Factory, wiki, auth, playground, and Lighthouse audit checks
