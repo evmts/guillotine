@@ -430,13 +430,23 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
             if (comptime inline_fast) {
                 if (!self.inline_state.spilled) {
                     self.inline_state.len = @intCast(mark.addresses);
-                } else {
-                    self.addresses.shrinkRetainingCapacity(mark.addresses);
+                } else if (self.addresses.count() > mark.addresses) {
+                    const drop = self.addresses.count() - mark.addresses;
+                    if (drop * 2 <= self.addresses.count()) {
+                        for (0..drop) |_| _ = self.addresses.pop();
+                    } else {
+                        self.addresses.shrinkRetainingCapacity(mark.addresses);
+                    }
                 }
                 if (!self.inline_state.slot_spilled) {
                     self.inline_state.slot_len = @intCast(mark.storage_slots);
                 } else if (self.storage_slots.count() > mark.storage_slots) {
-                    self.storage_slots.shrinkRetainingCapacity(mark.storage_slots);
+                    const drop = self.storage_slots.count() - mark.storage_slots;
+                    if (drop * 2 <= self.storage_slots.count()) {
+                        for (0..drop) |_| _ = self.storage_slots.pop();
+                    } else {
+                        self.storage_slots.shrinkRetainingCapacity(mark.storage_slots);
+                    }
                 }
                 return;
             }
