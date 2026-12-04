@@ -234,6 +234,120 @@ pub const Emitter = struct {
         try self.modrmMem(src.low(), base, disp);
     }
 
+    /// op qword [base + disp], simm32.
+    pub fn aluMI(self: *Emitter, op: Alu, base: Reg, disp: i32, value: i32) Error!void {
+        try self.rex(true, 0, 0, base.ext());
+        if (value >= -128 and value <= 127) {
+            try self.byte(0x83);
+            try self.modrmMem(@backingInt(op), base, disp);
+            try self.byte(@bitCast(@as(i8, @intCast(value))));
+            return;
+        }
+        try self.byte(0x81);
+        try self.modrmMem(@backingInt(op), base, disp);
+        try self.imm32(value);
+    }
+
+    /// MOVZX dst64, byte [base + disp].
+    pub fn loadByteZero(self: *Emitter, dst: Reg, base: Reg, disp: i32) Error!void {
+        try self.rex(true, dst.ext(), 0, base.ext());
+        try self.byte(0x0F);
+        try self.byte(0xB6);
+        try self.modrmMem(dst.low(), base, disp);
+    }
+
+    /// SHL dst, imm8 (64-bit).
+    pub fn shlImm(self: *Emitter, dst: Reg, count: u6) Error!void {
+        try self.rex(true, 0, 0, dst.ext());
+        try self.byte(0xC1);
+        try self.modrmReg(4, dst.low());
+        try self.byte(count);
+    }
+
+    /// SHR dst, imm8 (64-bit).
+    pub fn shrImm(self: *Emitter, dst: Reg, count: u6) Error!void {
+        try self.rex(true, 0, 0, dst.ext());
+        try self.byte(0xC1);
+        try self.modrmReg(5, dst.low());
+        try self.byte(count);
+    }
+
+    /// SAR dst, imm8 (64-bit).
+    pub fn sarImm(self: *Emitter, dst: Reg, count: u6) Error!void {
+        try self.rex(true, 0, 0, dst.ext());
+        try self.byte(0xC1);
+        try self.modrmReg(7, dst.low());
+        try self.byte(count);
+    }
+
+    /// SHL dst, cl (64-bit).
+    pub fn shlCl(self: *Emitter, dst: Reg) Error!void {
+        try self.rex(true, 0, 0, dst.ext());
+        try self.byte(0xD3);
+        try self.modrmReg(4, dst.low());
+    }
+
+    /// SHR dst, cl (64-bit).
+    pub fn shrCl(self: *Emitter, dst: Reg) Error!void {
+        try self.rex(true, 0, 0, dst.ext());
+        try self.byte(0xD3);
+        try self.modrmReg(5, dst.low());
+    }
+
+    /// SAR dst, cl (64-bit).
+    pub fn sarCl(self: *Emitter, dst: Reg) Error!void {
+        try self.rex(true, 0, 0, dst.ext());
+        try self.byte(0xD3);
+        try self.modrmReg(7, dst.low());
+    }
+
+    /// SHLD dst, src, imm8 (64-bit): shift dst left, filling low bits from high bits of src.
+    pub fn shldImm(self: *Emitter, dst: Reg, src: Reg, count: u6) Error!void {
+        try self.rex(true, src.ext(), 0, dst.ext());
+        try self.byte(0x0F);
+        try self.byte(0xA4);
+        try self.modrmReg(src.low(), dst.low());
+        try self.byte(count);
+    }
+
+    /// SHRD dst, src, imm8 (64-bit): shift dst right, filling high bits from low bits of src.
+    pub fn shrdImm(self: *Emitter, dst: Reg, src: Reg, count: u6) Error!void {
+        try self.rex(true, src.ext(), 0, dst.ext());
+        try self.byte(0x0F);
+        try self.byte(0xAC);
+        try self.modrmReg(src.low(), dst.low());
+        try self.byte(count);
+    }
+
+    /// SHLD dst, src, cl (64-bit).
+    pub fn shldCl(self: *Emitter, dst: Reg, src: Reg) Error!void {
+        try self.rex(true, src.ext(), 0, dst.ext());
+        try self.byte(0x0F);
+        try self.byte(0xA5);
+        try self.modrmReg(src.low(), dst.low());
+    }
+
+    /// SHRD dst, src, cl (64-bit).
+    pub fn shrdCl(self: *Emitter, dst: Reg, src: Reg) Error!void {
+        try self.rex(true, src.ext(), 0, dst.ext());
+        try self.byte(0x0F);
+        try self.byte(0xAD);
+        try self.modrmReg(src.low(), dst.low());
+    }
+
+    /// CQO: sign-extend rax into rdx:rax.
+    pub fn cqo(self: *Emitter) Error!void {
+        try self.byte(0x48);
+        try self.byte(0x99);
+    }
+
+    /// IDIV src: rax = rdx:rax / src, rdx = remainder (signed).
+    pub fn idiv(self: *Emitter, src: Reg) Error!void {
+        try self.rex(true, 0, 0, src.ext());
+        try self.byte(0xF7);
+        try self.modrmReg(7, src.low());
+    }
+
     /// MOV qword [base + disp], simm32 (sign-extended to 64 bits).
     pub fn storeImm32(self: *Emitter, base: Reg, disp: i32, value: i32) Error!void {
         try self.rex(true, 0, 0, base.ext());

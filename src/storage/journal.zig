@@ -38,6 +38,7 @@ pub fn Journal(comptime config: JournalConfig) type {
         /// its metadata, so a transaction that wrote no storage skips it.
         original_storage_dirty: bool = false,
         next_snapshot_id: SnapshotIdType,
+        version: u64 = 1,
         allocator: std.mem.Allocator,
 
         /// The padding-free slot key shared with the slot stores (`slot_key.zig`).
@@ -122,6 +123,7 @@ pub fn Journal(comptime config: JournalConfig) type {
         /// the tail of the list and the cost is the number of entries removed. Entries
         /// recorded out of that order are found by a full scan.
         pub fn revert_to_snapshot(self: *Self, snapshot_id: SnapshotIdType) void {
+            self.version +%= 1;
             var new_len = self.entries.items.len;
             while (new_len > 0 and self.entries.items[new_len - 1].snapshot_id >= snapshot_id) new_len -= 1;
 
@@ -304,6 +306,7 @@ pub fn Journal(comptime config: JournalConfig) type {
                 self.original_storage_dirty = false;
             }
             self.next_snapshot_id = 0;
+            self.version +%= 1;
         }
 
         /// Get original storage value from journal: the value the slot held before the

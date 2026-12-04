@@ -17,6 +17,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         /// The value of an entry is a mark its owner may set (`Access.recorded`).
         /// The EVM sets it once it has recorded the entry for the state dump, so a
         /// later warm access needs no further lookup. A new entry starts unmarked.
+        version: u64 = 1,
         allocator: std.mem.Allocator,
         addresses: std.array_hash_map.Auto(Address, bool),
         /// Warm storage slots - storage slots that have been accessed
@@ -117,6 +118,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
 
         /// Clear all access lists for a new transaction
         pub fn clear(self: *Self) void {
+            self.version +%= 1;
             self.last_warm_index = no_last_warm;
             self.last_slot_index = .{ no_last_warm, no_last_warm };
             if (comptime inline_fast) {
@@ -148,6 +150,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         /// them, one hash-map insertion each, at the start of every transaction.
         /// When fewer than `keep` addresses are present, everything is cleared.
         pub fn clearKeepingAddresses(self: *Self, keep: usize) void {
+            self.version +%= 1;
             self.last_warm_index = no_last_warm;
             self.last_slot_index = .{ no_last_warm, no_last_warm };
             if (comptime inline_fast) {
@@ -317,6 +320,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
 
         /// Clear the mark of every entry.
         pub fn clearRecorded(self: *Self) void {
+            self.version +%= 1;
             if (comptime !inline_fast) @memset(self.addresses.values(), false);
             if (comptime inline_fast) {
                 if (!self.inline_state.slot_spilled) {
@@ -420,6 +424,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         /// merges a child frame's accessed addresses and storage keys into its parent
         /// only when the child succeeds.
         pub fn revert(self: *Self, mark: Checkpoint) void {
+            self.version +%= 1;
             self.last_warm_index = no_last_warm;
             self.last_slot_index = .{ no_last_warm, no_last_warm };
             if (comptime inline_fast) {

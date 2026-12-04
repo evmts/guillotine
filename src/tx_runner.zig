@@ -154,6 +154,11 @@ fn cloneLogs(allocator: std.mem.Allocator, logs: []const call_result_mod.Log) ![
     return out;
 }
 
+pub const ExecuteOptions = struct {
+    clone_output: bool = true,
+    clone_logs: bool = true,
+};
+
 /// Validate and execute a full Ethereum transaction on `vm`, committing state changes
 /// and returning an owned `TxResult`. Caller must call `result.deinit(allocator)`.
 pub fn executeTx(
@@ -161,6 +166,18 @@ pub fn executeTx(
     allocator: std.mem.Allocator,
     vm: *EvmType,
     tx: Transaction,
+) TxError!TxResult {
+    return executeTxWithOptions(EvmType, allocator, vm, tx, .{});
+}
+
+/// Validate and execute a full Ethereum transaction with control over whether
+/// return bytes and logs are heap-cloned into the returned `TxResult`.
+pub fn executeTxWithOptions(
+    comptime EvmType: type,
+    allocator: std.mem.Allocator,
+    vm: *EvmType,
+    tx: Transaction,
+    options: ExecuteOptions,
 ) TxError!TxResult {
     const hardfork = EvmType.Frame.config.hardfork;
     const eips = EvmType.eips_config;
@@ -269,9 +286,9 @@ pub fn executeTx(
         call_res.success,
         call_res.gas_left,
     );
-    const owned_output = if (call_res.output.len > 0) try allocator.dupe(u8, call_res.output) else &.{};
+    const owned_output = if (options.clone_output and call_res.output.len > 0) try allocator.dupe(u8, call_res.output) else &.{};
     errdefer if (owned_output.len > 0) allocator.free(owned_output);
-    const owned_logs = if (call_res.success) try cloneLogs(allocator, vm.logs.items) else &.{};
+    const owned_logs = if (options.clone_logs and call_res.success) try cloneLogs(allocator, vm.logs.items) else &.{};
 
     const trace = call_res.trace;
     call_res.trace = null;

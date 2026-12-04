@@ -133,6 +133,7 @@ fn EvmFor(comptime fork: evm.Hardfork, comptime enable_jit: bool, comptime enabl
         .eips = .{ .hardfork = fork },
         .enable_fusion = true,
         .enable_cold_tier0 = enable_cold_tier0,
+        .dispatch_cache_entries = 2048,
         .enable_jit = enable_jit,
         .jit_hot_threshold = 0,
         .track_state_dump = false,
@@ -421,26 +422,34 @@ fn TxBenchHandle(comptime fork: evm.Hardfork, comptime enable_jit: bool) type {
             allocator.destroy(self);
         }
 
-        fn runOn(self: *Self, runner: *TxRunnerHandle, out: *GTxOutcome) i32 {
+        fn runOn(self: *Self, runner: *TxRunnerHandle, out_opt: ?*GTxOutcome) i32 {
             self.vm.database = &runner.db;
             self.vm.setBlockInfo(self.block);
-            const res = tx_runner.executeTx(EvmType, allocator, self.vm, self.owned_tx.tx) catch {
+            const want_details = out_opt != null;
+            var res = tx_runner.executeTxWithOptions(EvmType, allocator, self.vm, self.owned_tx.tx, .{
+                .clone_output = want_details,
+                .clone_logs = want_details,
+            }) catch {
                 self.vm.database = self.dummy_db;
                 return -1;
             };
             self.vm.database = self.dummy_db;
-            runner.result = res;
-            runner.has_result = true;
-            out.success = if (res.success) 1 else 0;
-            out.gas_used = res.gas_used;
-            out.output_ptr = if (res.output.len > 0) res.output.ptr else null;
-            out.output_len = res.output.len;
-            out.logs_count = res.logs.len;
-            if (res.logs.len > 0) {
-                out.logs_digest = computeLogsDigest(res.logs);
+            if (out_opt) |out| {
+                runner.result = res;
+                runner.has_result = true;
+                out.success = if (res.success) 1 else 0;
+                out.gas_used = res.gas_used;
+                out.gas_pre_refund = res.gas_used + res.refund;
+                out.output_ptr = if (res.output.len > 0) res.output.ptr else null;
+                out.output_len = res.output.len;
+                out.logs_count = res.logs.len;
+                if (res.logs.len > 0) {
+                    out.logs_digest = computeLogsDigest(res.logs);
+                } else {
+                    out.logs_digest = .{ 0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0, 0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70 };
+                }
             } else {
-                var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
-                hasher.final(&out.logs_digest);
+                res.deinit(allocator);
             }
             return 0;
         }
@@ -546,7 +555,7 @@ export fn guillotine_bench_tx_runner_new(prepared_ptr: ?*anyopaque) ?*anyopaque 
     return runner;
 }
 
-export fn guillotine_bench_tx_runner_run(prepared_ptr: ?*anyopaque, runner_ptr: ?*anyopaque, out: *GTxOutcome) i32 {
+export fn guillotine_bench_tx_runner_run(prepared_ptr: ?*anyopaque, runner_ptr: ?*anyopaque, out: ?*GTxOutcome) i32 {
     const wrapper: *TxPreparedOpaque = @ptrCast(@alignCast(prepared_ptr orelse return -1));
     const runner: *TxRunnerHandle = @ptrCast(@alignCast(runner_ptr orelse return -1));
     const use_jit = wrapper.enable_jit != 0;
@@ -583,7 +592,7 @@ export fn guillotine_bench_tx_runner_free(runner_ptr: ?*anyopaque) void {
 /// Creates a brand-new `Evm` with an EMPTY `DispatchCache` (using Guillotine's
 /// default Tier 0 + block-by-block Tier 1), executes the full transaction, and
 /// destroys the `Evm` — ALL inside the timed call.
-export fn guillotine_bench_tx_cold_run(prepared_ptr: ?*anyopaque, runner_ptr: ?*anyopaque, out: *GTxOutcome) i32 {
+export fn guillotine_bench_tx_cold_run(prepared_ptr: ?*anyopaque, runner_ptr: ?*anyopaque, out: ?*GTxOutcome) i32 {
     const wrapper: *TxPreparedOpaque = @ptrCast(@alignCast(prepared_ptr orelse return -1));
     const runner: *TxRunnerHandle = @ptrCast(@alignCast(runner_ptr orelse return -1));
     inline for ([_]struct { id: u8, fork: evm.Hardfork }{
@@ -607,19 +616,27 @@ export fn guillotine_bench_tx_cold_run(prepared_ptr: ?*anyopaque, runner_ptr: ?*
             defer allocator.destroy(vm);
             vm.* = ColdEvm.init(allocator, &runner.db, h.block, tx_ctx, h.owned_tx.tx.gas_price, h.owned_tx.tx.from) catch return -1;
             defer vm.deinit();
-            const res = tx_runner.executeTx(ColdEvm, allocator, vm, h.owned_tx.tx) catch return -1;
-            runner.result = res;
-            runner.has_result = true;
-            out.success = if (res.success) 1 else 0;
-            out.gas_used = res.gas_used;
-            out.output_ptr = if (res.output.len > 0) res.output.ptr else null;
-            out.output_len = res.output.len;
-            out.logs_count = res.logs.len;
-            if (res.logs.len > 0) {
-                out.logs_digest = computeLogsDigest(res.logs);
+            const want_details = out != null;
+            var res = tx_runner.executeTxWithOptions(ColdEvm, allocator, vm, h.owned_tx.tx, .{
+                .clone_output = want_details,
+                .clone_logs = want_details,
+            }) catch return -1;
+            if (out) |o| {
+                runner.result = res;
+                runner.has_result = true;
+                o.success = if (res.success) 1 else 0;
+                o.gas_used = res.gas_used;
+                o.gas_pre_refund = res.gas_used + res.refund;
+                o.output_ptr = if (res.output.len > 0) res.output.ptr else null;
+                o.output_len = res.output.len;
+                o.logs_count = res.logs.len;
+                if (res.logs.len > 0) {
+                    o.logs_digest = computeLogsDigest(res.logs);
+                } else {
+                    o.logs_digest = .{ 0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0, 0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70 };
+                }
             } else {
-                var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
-                hasher.final(&out.logs_digest);
+                res.deinit(allocator);
             }
             return 0;
         }
@@ -843,7 +860,11 @@ fn executeReplayFor(
 
         var block_gas: u64 = 0;
         for (blk.txs) |*otx| {
-            var res = tx_runner.executeTx(EvmType, allocator, vm, otx.tx) catch return -4;
+            const want_logs = out_txs_ptr != null;
+            var res = tx_runner.executeTxWithOptions(EvmType, allocator, vm, otx.tx, .{
+                .clone_output = false,
+                .clone_logs = want_logs,
+            }) catch return -4;
             block_gas += res.gas_used;
             if (out_txs_ptr) |out_arr| {
                 if (tx_cursor < out_txs_cap) {

@@ -316,6 +316,25 @@ const Machine = struct {
                 if (m.reg & 7 != 0) return error.UnsupportedInstruction;
                 self.write(m.rm, @bitCast(@as(i64, try self.int(i32))));
             },
+            0x99 => {
+                if (!wide) return error.UnsupportedInstruction;
+                const v: i64 = @bitCast(self.r[rax]);
+                self.r[rdx] = @bitCast(v >> 63);
+            },
+            0xC1, 0xD3 => {
+                const m = try self.operands(rex, true);
+                const raw_count: u8 = if (op == 0xC1) try self.byte() else @truncate(self.r[1]);
+                const shift: u6 = @truncate(raw_count);
+                const val = self.read(m.rm);
+                const res: u64 = switch (m.reg & 7) {
+                    4 => val << shift,
+                    5 => val >> shift,
+                    7 => @bitCast(@as(i64, @bitCast(val)) >> shift),
+                    else => return error.UnsupportedInstruction,
+                };
+                self.write(m.rm, res);
+                self.flags_defined = false;
+            },
             0xF7 => try self.unaryGroup(rex),
             0x50...0x57 => {
                 if (wide) return error.UnsupportedInstruction;
@@ -379,6 +398,17 @@ const Machine = struct {
                 self.r[rdx] = @intCast(dividend % value);
                 self.flags_defined = false;
             },
+            7 => {
+                const dividend: i128 = @bitCast((@as(u128, self.r[rdx]) << 64) | self.r[rax]);
+                const divisor: i128 = @as(i64, @bitCast(value));
+                if (divisor == 0) return error.DivideError;
+                const q = @divTrunc(dividend, divisor);
+                const r = @rem(dividend, divisor);
+                if (q < std.math.minInt(i64) or q > std.math.maxInt(i64)) return error.DivideError;
+                self.r[rax] = @bitCast(@as(i64, @intCast(q)));
+                self.r[rdx] = @bitCast(@as(i64, @intCast(r)));
+                self.flags_defined = false;
+            },
             else => return error.UnsupportedInstruction,
         }
     }
@@ -410,10 +440,25 @@ const Machine = struct {
                 self.r[m.reg] *%= self.read(m.rm);
                 self.flags_defined = false;
             },
+            0xA4, 0xA5, 0xAC, 0xAD => {
+                const m = try self.operands(rex, true);
+                const raw_count: u8 = if (op == 0xA4 or op == 0xAC) try self.byte() else @truncate(self.r[1]);
+                const shift: u6 = @truncate(raw_count);
+                const dst = self.read(m.rm);
+                const src = self.r[m.reg];
+                const res: u64 = if (shift == 0) dst else if (op == 0xA4 or op == 0xA5)
+                    (dst << shift) | (src >> @intCast(64 - @as(u7, shift)))
+                else
+                    (dst >> shift) | (src << @intCast(64 - @as(u7, shift)));
+                self.write(m.rm, res);
+                self.flags_defined = false;
+            },
             0xB6 => {
                 const m = try self.operands(rex, true);
-                if (m.rm != .reg) return error.UnsupportedInstruction;
-                self.r[m.reg] = self.r[m.rm.reg] & 0xFF;
+                self.r[m.reg] = switch (m.rm) {
+                    .reg => |reg| self.r[reg] & 0xFF,
+                    .mem => |addr| load(u8, addr),
+                };
             },
             0xBD => {
                 const m = try self.operands(rex, true);

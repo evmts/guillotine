@@ -29,6 +29,19 @@ const handler_abi = @import("preprocessor/handler_abi.zig");
 pub fn Evm(config: EvmConfig) type {
     return struct {
         const Self = @This();
+        pub const warm_slots_len = 128;
+        pub const WarmSlotEntry = struct {
+            journal_ver: u64 = 0,
+            access_ver: u64 = 0,
+            db_epoch: u64 = 0,
+            db_ptr: usize = 0,
+            hash: u64 = 0,
+            address: [20]u8 = @splat(0),
+            has_original: bool = false,
+            slot: u256 = 0,
+            original_value: u256 = 0,
+            slot_ptr: ?*u256 = null,
+        };
         pub const Db = config.DatabaseType;
         pub const Inspector = config.InspectorType;
         pub const RuntimePrecompileOverride = @import("evm_config.zig").RuntimePrecompileOverride;
@@ -181,7 +194,9 @@ pub fn Evm(config: EvmConfig) type {
         /// and must not increment it again; `beginCreate` consumes the flag.
         tx_sender_nonce_incremented: bool,
         /// Gas refund counter for SSTORE operations
-        gas_refund_counter: u64, // 8 bytes
+        gas_refund_counter: u64,
+        warm_slots: [warm_slots_len]WarmSlotEntry = @splat(.{}),
+        // 8 bytes
 
         // Cache line 3+ - STATE TRACKING: Transaction-level state changes
         /// Journal for tracking state changes and snapshots

@@ -134,6 +134,9 @@ pub const Database = struct {
     /// is a property of the code's content, so entries are never undone or removed.
     delegation_targets: std.HashMap([32]u8, [20]u8, CodeHashContext, std.hash_map.default_max_load_percentage),
     next_snapshot_id: u64,
+    /// Monotonic epoch bumped on any storage map structural change, revert, or overlay switch.
+    /// `try_update_slot_fast` updates in place without bumping, preserving valid cached `*u256` pointers.
+    storage_epoch: u64 = 1,
     allocator: std.mem.Allocator,
     // Ephemeral overlay state (active only during simulate)
     overlay_active: bool = false,
@@ -347,6 +350,7 @@ pub const Database = struct {
     }
 
     noinline fn clearOverlaySlow(self: *Database) void {
+        self.storage_epoch +%= 1;
         const dirty = self.overlay_dirty;
         if (dirty.any() and self.undo_log.len() != 0) self.undo_log.discardLayer(.overlay);
         self.overlay_single_active = false;
@@ -380,6 +384,7 @@ pub const Database = struct {
         if (!self.overlay_active) {
             self.clearOverlay();
             self.overlay_active = true;
+            self.storage_epoch +%= 1;
             return;
         }
         return self.beginNestedEphemeralView();
@@ -402,6 +407,7 @@ pub const Database = struct {
         if (!self.overlay_active) return;
         if (self.nested_views.items.len == 0) {
             self.overlay_active = false;
+            self.storage_epoch +%= 1;
             self.clearOverlay();
             return;
         }
@@ -538,6 +544,7 @@ pub const Database = struct {
         if (should_record) try self.undo_log.reserve(self.allocator, .storage);
         if (layer == .overlay) self.overlay_dirty.storage = true;
         const previous = try store.putHashed(key, hash, value);
+        self.storage_epoch +%= 1;
         if (should_record) self.undo_log.pushSlot(.storage, layer, key, previous);
     }
 
@@ -1104,6 +1111,7 @@ pub const Database = struct {
     /// created after it. The only error is an unknown snapshot ID; the rollback
     /// itself never allocates and cannot fail.
     pub fn revert_to_snapshot(self: *Database, snapshot_id: u64) Error!void {
+        self.storage_epoch +%= 1;
         const index = self.snapshotIndex(snapshot_id) orelse return Error.SnapshotNotFound;
         self.revert_to_depth(index);
     }
