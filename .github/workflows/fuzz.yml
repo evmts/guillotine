@@ -66,10 +66,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-
 
-      # ReleaseSafe retains all runtime safety checks and std.testing.allocator
-      # GPA leak detection while staying within the 16 GiB hosted runner budget.
+      # ReleaseFast retains std.testing.allocator GPA leak checks and compiles
+      # all 14 fuzz targets well within the 16 GiB hosted runner budget (while
+      # fuzz-campaign below exercises ReleaseSafe runtime safety traps).
       - name: Run Zig fuzz corpus & leak regression suite
-        run: zig build test-fuzz -j1 -Doptimize=ReleaseSafe -Dstrip=true
+        run: zig build test-fuzz -j1 -Doptimize=ReleaseFast -Dstrip=true
 
       - name: Run multi-threaded cross-subsystem fuzz campaign
         env:
@@ -97,7 +98,7 @@ jobs:
             "fuzz database nested snapshots"; do
             echo "=== LLVM coverage-guided --fuzz: ${TARGET} (${DURATION}s) ==="
             set +e
-            timeout --signal=INT "${DURATION}" zig build test-fuzz --fuzz -j1 -Doptimize=ReleaseSafe -Dtest-filter="${TARGET}"
+            timeout --signal=INT "${DURATION}" zig build test-fuzz --fuzz -j1 -Doptimize=ReleaseFast -Dtest-filter="${TARGET}"
             RC=$?
             set -e
             if [ "${RC}" -ne 0 ] && [ "${RC}" -ne 124 ] && [ "${RC}" -ne 130 ]; then

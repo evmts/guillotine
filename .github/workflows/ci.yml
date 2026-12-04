@@ -132,7 +132,7 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
@@ -191,7 +191,8 @@ jobs:
             test "$(uname -m)" = x86_64
             echo "ZIG_CI_FLAGS=-j1 -Dstrip=true" >> "$GITHUB_ENV"
           else
-            echo "ZIG_CI_FLAGS=-j1" >> "$GITHUB_ENV"
+            test "$(uname -m)" = arm64
+            echo "ZIG_CI_FLAGS=-j2" >> "$GITHUB_ENV"
           fi
           echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
       - name: Cache Zig
@@ -222,6 +223,9 @@ jobs:
       - name: Unit tests
         if: ${{ !cancelled() }}
         run: zig build test-unit $ZIG_CI_FLAGS
+      - name: Opcode differential tests (macOS arm64)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: zig build test-opcodes $ZIG_CI_FLAGS
       - name: MODEXP arithmetic and gas tests
         if: ${{ !cancelled() }}
         run: zig build test-modexp $ZIG_CI_FLAGS
@@ -249,14 +253,38 @@ jobs:
       - name: Fuzz campaign smoke run (5 s)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds=5
+      - name: FFI, Node-API, EVMC, and static libraries (macOS ReleaseFast)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: zig build shared napi static evmc -j2 -Doptimize=ReleaseFast -Dstrip=true
+      - name: C SDK tests (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: make -f sdks/c/Makefile -o build-core test
+      - name: Setup Node.js (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Setup Bun (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        uses: oven-sh/setup-bun@v2
+      - name: TypeScript SDK tests (macOS Bun FFI + Node-API)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        working-directory: sdks/typescript
+        run: |
+          bun install --frozen-lockfile
+          bun scripts/copy-native.ts
+          bun run build
+          bun run typecheck
+          bun test
+          npm run test:node
+          bun run test:napi
+          bun run lint:package
 
+  # Keep macOS to a single hosted runner per CI run so it never queues out under
+  # GitHub's macOS arm64 concurrency cap; Linux runs SDKs in parallel.
   sdk-tests:
-    name: C & TypeScript SDKs (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    name: C & TypeScript SDKs (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
@@ -270,25 +298,6 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Select a macOS SDK that Zig 0.17.1 can link
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          probe="$RUNNER_TEMP/zig-sdk-probe"
-          mkdir -p "$probe"
-          printf 'pub fn main() void {}\n' > "$probe/main.zig"
-          for dev in "$(xcode-select -p)" $(printf "%s\n" /Applications/Xcode_*.app | sort -rV | sed 's|$|/Contents/Developer|'); do
-            if ! sdk="$(DEVELOPER_DIR="$dev" xcrun --sdk macosx --show-sdk-path 2>/dev/null)"; then
-              continue
-            fi
-            if DEVELOPER_DIR="$dev" zig build-exe "$probe/main.zig" -femit-bin="$probe/main" > "$probe/log" 2>&1 && "$probe/main"; then
-              echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
-              exit 0
-            fi
-          done
-          echo "::error::No installed Xcode has a macOS SDK that Zig 0.17.1 can link against." >&2
-          exit 1
       - name: Record toolchain
         id: toolchain
         shell: bash
@@ -337,71 +346,6 @@ jobs:
           npm run test:node
           bun run test:napi
           bun run lint:package
-
-  macos-opcodes:
-    name: macOS Opcode Differential Tests
-    runs-on: macos-latest
-    timeout-minutes: 90
-    env:
-      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
-      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-      - name: Install Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - name: Select a macOS SDK that Zig 0.17.1 can link
-        shell: bash
-        run: |
-          set -euo pipefail
-          probe="$RUNNER_TEMP/zig-sdk-probe"
-          mkdir -p "$probe"
-          printf 'pub fn main() void {}\n' > "$probe/main.zig"
-          for dev in "$(xcode-select -p)" $(printf "%s\n" /Applications/Xcode_*.app | sort -rV | sed 's|$|/Contents/Developer|'); do
-            if ! sdk="$(DEVELOPER_DIR="$dev" xcrun --sdk macosx --show-sdk-path 2>/dev/null)"; then
-              continue
-            fi
-            if DEVELOPER_DIR="$dev" zig build-exe "$probe/main.zig" -femit-bin="$probe/main" > "$probe/log" 2>&1 && "$probe/main"; then
-              echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
-              exit 0
-            fi
-          done
-          echo "::error::No installed Xcode has a macOS SDK that Zig 0.17.1 can link against." >&2
-          exit 1
-      - name: Record toolchain
-        id: toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          zig version
-          uname -sm
-          test "$(uname -m)" = arm64
-          echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
-      - name: Cache Zig
-        uses: actions/cache@v6
-        with:
-          path: |
-            .smithers/cache/tools/zig/global
-            .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-opcodes-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-opcodes-
-      - name: Cache Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-
-      - name: Opcode differential tests (macOS arm64)
-        run: zig build test-opcodes -j1
 
   # Linux Debug compiles the opcode suite in five bounded shards (omitting DWARF
   # while retaining all Debug safety checks) so each runner stays well below
@@ -510,7 +454,7 @@ jobs:
       - name: Official EEST state tests
         run: >-
           zig build state-tests -j1 -Doptimize=${{ matrix.optimize }}
-          -Devm-enable-fusion=${{ matrix.fusion }} -Dstrip=true
+          -Devm-enable-fusion=${{ matrix.fusion }}
           -- --report=eest-report-${{ matrix.optimize }}-fusion-${{ matrix.fusion }}.json
       - name: Every pinned case ran and passed
         shell: bash

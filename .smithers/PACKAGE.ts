@@ -330,7 +330,7 @@ export const Package = S.Package({
     "test-evmc": step("test-evmc"),
     "test-fuzz": S.Shell.Test({
       ...zigCommon,
-      args: ["build", "test-fuzz", "-j1", "-Doptimize=ReleaseSafe", "-Dstrip=true"],
+      args: ["build", "test-fuzz", "-j1", "-Doptimize=ReleaseFast", "-Dstrip=true"],
       data: [zigTestSources, build]
     }),
     "test-jit": step("test-jit", zigCoreSources, true),

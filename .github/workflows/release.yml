@@ -222,8 +222,9 @@ jobs:
           bun scripts/copy-native.ts
           test -s "prebuilds/${{ matrix.platform }}/${{ matrix.shared }}"
           test -s "prebuilds/${{ matrix.platform }}/guillotine.node"
+          bun run build
           GUILLOTINE_LIB_PATH="$PWD/prebuilds/${{ matrix.platform }}/${{ matrix.shared }}" bun test
-          npm run test:node
+          GUILLOTINE_NAPI_PATH="$PWD/prebuilds/${{ matrix.platform }}/guillotine.node" npm run test:node
       - name: Upload the ${{ matrix.platform }} native prebuilds
         uses: actions/upload-artifact@v7
         with:

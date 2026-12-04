@@ -62,12 +62,11 @@ pub fn build(b: *std.Build) void {
 
     // Modules
     const modules = Modules.createModules(b, target, optimize, options_mod, primitives_dep, bn254_lib, foundry_lib);
+    // Only strip compilation root modules — setting .strip on a shared imported
+    // module (like evm_mod) when a root module leaves .strip unset triggers a
+    // Zig 0.17.1 SEGV on Linux.
     if (strip_debug) |strip| {
-        modules.evm_mod.strip = strip;
-        modules.lib_mod.strip = strip;
         modules.exe_mod.strip = strip;
-        modules.provider_mod.strip = strip;
-        modules.layer2_mod.strip = strip;
     }
 
     // Importing an external module's functions does not run its inline tests.
@@ -223,10 +222,28 @@ pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const u8, "test-filter", "Filter tests by pattern (applies to all test types)");
     const test_verbose = b.option(bool, "test-verbose", "Print every EEST state-test failure (state-tests)") orelse false;
 
-    // Unit tests from src/root.zig (same as evm_mod, just run its tests)
+    // Unit tests from src/root.zig (same imports as evm_mod; dedicated root
+    // module when -Dstrip is set so evm_mod itself stays unstripped for callers).
+    const unit_tests_mod = if (strip_debug) |strip| blk: {
+        const m = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+        });
+        m.addImport("voltaire", modules.primitives_mod);
+        m.addImport("crypto", modules.crypto_mod);
+        m.addImport("precompiles", modules.precompiles_mod);
+        m.addImport("build_options", options_mod);
+        if (bn254_lib) |bn254| {
+            m.linkLibrary(bn254);
+            m.addIncludePath(b.path("lib/ark"));
+        }
+        break :blk m;
+    } else modules.evm_mod;
     const unit_tests = b.addTest(.{
         .name = "unit-tests",
-        .root_module = modules.evm_mod,
+        .root_module = unit_tests_mod,
         // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
         .use_llvm = true,
     });
@@ -943,6 +960,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("specs/eest_runner.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_debug,
     });
     // The runner instantiates `evm.Evm(.{...})` without `enable_fusion`. With
     // -Devm-enable-fusion=false it sees specs/evm_fusion_off.zig instead, whose
