@@ -412,7 +412,7 @@ pub fn Evm(config: EvmConfig) type {
             const inline_depths = 2;
             /// Free stacks kept after a transaction (512 KiB). A deeper call chain
             /// frees the rest when its transaction ends.
-            const max_retained = 64;
+            pub const max_retained = 64;
 
             allocator: std.mem.Allocator,
             /// Heap-allocated stacks for frames deeper than `inline_depths` (or depth 0

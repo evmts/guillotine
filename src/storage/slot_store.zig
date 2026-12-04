@@ -153,14 +153,36 @@ pub const SlotStore = struct {
     /// Every key held for `address`, zero-valued ones included. The slice is
     /// valid until a `put` adds a key for that address or a `restore` removes one;
     /// overwriting a key the store already holds leaves it valid.
+    inline fn findAccountIndexConst(self: *const SlotStore, address: [20]u8) ?*const AccountSlots {
+        if (self.last_index_account) |acct| {
+            if (self.last_index_cap == self.index.capacity() and slot_key.bytesEqual(20, &self.last_index_addr, &address)) {
+                return acct;
+            }
+        }
+        return self.index.getPtr(address);
+    }
+
+    inline fn findAccountIndex(self: *SlotStore, address: [20]u8) ?*AccountSlots {
+        if (self.last_index_account) |acct| {
+            if (self.last_index_cap == self.index.capacity() and slot_key.bytesEqual(20, &self.last_index_addr, &address)) {
+                return acct;
+            }
+        }
+        const acct = self.index.getPtr(address) orelse return null;
+        self.last_index_addr = address;
+        self.last_index_account = acct;
+        self.last_index_cap = self.index.capacity();
+        return acct;
+    }
+
     pub fn keysOf(self: *const SlotStore, address: [20]u8) []const u256 {
-        const account = self.index.getPtr(address) orelse return &.{};
+        const account = self.findAccountIndexConst(address) orelse return &.{};
         return account.keys.items;
     }
 
     /// Number of slots held for `address` whose value is not zero.
     pub fn nonZeroCount(self: *const SlotStore, address: [20]u8) usize {
-        const account = self.index.getPtr(address) orelse return 0;
+        const account = self.findAccountIndexConst(address) orelse return 0;
         return account.non_zero;
     }
 
@@ -242,14 +264,13 @@ pub const SlotStore = struct {
         // A new key. Everything fallible runs before the first change. A failure
         // after the index entry is created leaves only an empty key list behind.
         self.dirty = true;
-        const account = try self.index.getOrPut(key.address);
-        if (!account.found_existing) account.value_ptr.* = .{};
-        try account.value_ptr.keys.ensureUnusedCapacity(self.allocator, 1);
+        const account = try self.getOrPutAccountIndex(key.address);
+        try account.keys.ensureUnusedCapacity(self.allocator, 1);
         const slot = try self.slots.getOrPutAdapted(key, prehashed);
         slot.key_ptr.* = key;
         slot.value_ptr.* = value;
-        account.value_ptr.keys.appendAssumeCapacity(key.key);
-        if (value != 0) account.value_ptr.non_zero += 1;
+        account.keys.appendAssumeCapacity(key.key);
+        if (value != 0) account.non_zero += 1;
         return null;
     }
 
@@ -258,7 +279,7 @@ pub const SlotStore = struct {
     fn adjustNonZero(self: *SlotStore, address: [20]u8, before: u256, after: u256) void {
         if ((before == 0) == (after == 0)) return;
         // Every held slot has an index entry: `putHashed` creates it first.
-        const account = self.index.getPtr(address) orelse return;
+        const account = self.findAccountIndex(address) orelse return;
         if (after != 0) {
             account.non_zero += 1;
         } else {
@@ -270,7 +291,7 @@ pub const SlotStore = struct {
     /// for why this cannot fail.
     pub fn restore(self: *SlotStore, key: SlotKey, previous: ?u256) void {
         // The `put` being undone created the index entry and nothing removes it.
-        const account = self.index.getPtr(key.address) orelse return;
+        const account = self.findAccountIndex(key.address) orelse return;
         const value = previous orelse {
             const removed = self.slots.fetchRemove(key) orelse return;
             if (removed.value != 0) account.non_zero -= 1;

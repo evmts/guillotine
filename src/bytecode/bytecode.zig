@@ -866,180 +866,124 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             return self.buildBitmapsAndValidateWithLengthAndTracer(validation_length, null);
         }
 
+        fn tracePushJumpPatterns(
+            self: *const Self,
+            tracer: anytype,
+            i: PcType,
+            push_end: PcType,
+            validate_up_to: usize,
+            push_value: u256,
+            last_push_value: ?u256,
+            last_push_end: PcType,
+        ) void {
+            if (push_end >= validate_up_to) return;
+            const next_op = self.runtime_code[push_end];
+            if (next_op == @backingInt(Opcode.JUMP)) {
+                if (tracer) |tr| {
+                    tr.debug("Detected PUSH + JUMP fusion opportunity at pc={}, push_value={}, next_op={x}", .{ i, push_value, next_op });
+                }
+            } else if (next_op == @backingInt(Opcode.JUMPI) and last_push_value != null and last_push_end == i) {
+                if (tracer) |tr| {
+                    tr.debug("Detected PUSH + PUSH + JUMPI fusion opportunity at pc={}, jump_dest={}, next_op={x}", .{ i, last_push_value.?, next_op });
+                }
+            }
+        }
+
         fn buildBitmapsAndValidateWithLengthAndTracer(self: *Self, validation_length: usize, tracer: anytype) ValidationError!void {
             const N = self.runtime_code.len;
             const validate_up_to = @min(validation_length, N);
+            const zero_bits = PackedBits{ .is_push_data = false, .is_op_start = false, .is_jumpdest = false, .is_fusion_candidate = false };
+            const push_data_bits = PackedBits{ .is_push_data = true, .is_op_start = false, .is_jumpdest = false, .is_fusion_candidate = false };
 
-            // Set up cleanup in case of errors
-            var cleanup_state: struct {
-                packed_bitmap_allocated: bool = false,
-            } = .{};
-
-            errdefer {
-                if (cleanup_state.packed_bitmap_allocated) self.allocator.free(self.packed_bitmap);
-            }
-
-            // Empty bytecode is valid, allocate minimal bitmaps
             if (N == 0) {
                 self.packed_bitmap = try self.allocator.alloc(PackedBits, 1);
-                cleanup_state.packed_bitmap_allocated = true;
-                self.packed_bitmap[0] = PackedBits{ .is_push_data = false, .is_op_start = false, .is_jumpdest = false, .is_fusion_candidate = false };
+                self.packed_bitmap[0] = zero_bits;
                 return;
             }
 
-            // One `PackedBits` entry, which is one byte, per code byte: N bytes.
-            self.packed_bitmap = self.allocator.alloc(PackedBits, N) catch return error.OutOfMemory;
-            cleanup_state.packed_bitmap_allocated = true;
-            // Initialize all packed bits to false
-            @memset(self.packed_bitmap, PackedBits{ .is_push_data = false, .is_op_start = false, .is_jumpdest = false, .is_fusion_candidate = false });
+            const bitmap = self.allocator.alloc(PackedBits, N) catch return error.OutOfMemory;
+            self.packed_bitmap = bitmap;
+            if (validate_up_to < N) @memset(bitmap[validate_up_to..N], zero_bits);
 
-            // PUSH values are decoded here only to describe fusion opportunities to a
-            // tracer. Without one the decode (up to 32 bytes per PUSH) is skipped: the
-            // iterator decodes the value again when it builds the schedule.
-            const describes_fusions = comptime fusions_enabled and @TypeOf(tracer) != @TypeOf(null);
-
-            // Single pass: validate opcodes, mark bitmaps, detect JUMPDEST and fusions
-            // Track state for the tracer's description of PUSH + PUSH + JUMPI
+            const has_tracer = comptime @TypeOf(tracer) != @TypeOf(null);
+            const describes_fusions = comptime fusions_enabled and has_tracer;
             var last_push_value: ?u256 = null;
             var last_push_end: PcType = 0;
 
+            const code = self.runtime_code;
             var opcode_count: usize = 0;
             var jumpdest_count: usize = 0;
             var i: PcType = 0;
             while (i < validate_up_to) {
-                @branchHint(.likely);
-
-                // Prefetch ahead for better cache performance on large bytecode
-                if (@as(usize, i) + PREFETCH_DISTANCE < validate_up_to) {
-                    @prefetch(&self.runtime_code[@as(usize, i) + PREFETCH_DISTANCE], .{
-                        .rw = .read,
-                        .locality = 3, // Low temporal locality
-                        .cache = .data,
-                    });
-                }
-
-                // Mark operation start
-                self.packed_bitmap[i].is_op_start = true;
-
-                const op = self.runtime_code[i];
-
-                // Validate opcode - undefined opcodes are valid but treated as INVALID
-                const opcode_enum = std.enums.fromInt(Opcode, op) orelse blk: {
-                    // Undefined opcodes are valid in EVM - they execute as INVALID operation
-                    // which consumes all gas and reverts. We'll treat them as INVALID (0xFE)
-                    if (tracer) |t| {
-                        t.onInvalidOpcode(@intCast(i), op);
-                    }
-                    break :blk Opcode.INVALID;
-                };
+                const op = code[i];
                 opcode_count += 1;
-
-                // Check if it's a JUMPDEST (and not push data)
-                if (op == @backingInt(Opcode.JUMPDEST)) {
-                    self.packed_bitmap[i].is_jumpdest = true;
-                    jumpdest_count += 1;
-                    if (tracer) |t| {
-                        // Calculate gas cost for this JUMPDEST's basic block
-                        // (simplified for now - actual gas calculation happens during schedule build)
-                        t.onJumpdestFound(@intCast(i), 1);
+                if (comptime has_tracer) {
+                    if (std.enums.fromInt(Opcode, op) == null) {
+                        if (tracer) |tr| tr.onInvalidOpcode(@intCast(i), op);
                     }
                 }
 
-                // Check for fusion candidates if enabled
-                if (comptime fusions_enabled) {
-                    if (self.startsFusion(i, validate_up_to)) {
-                        self.packed_bitmap[i].is_fusion_candidate = true;
-                        if (op == @backingInt(Opcode.ISZERO)) {
-                            if (tracer) |t| {
-                                t.debug("Marked ISZERO at PC {} as ISZERO+PUSH+JUMPI fusion candidate", .{i});
-                            }
-                        }
-                    }
-                }
-
-                // Handle PUSH instructions
-                if (@backingInt(opcode_enum) >= @backingInt(Opcode.PUSH1) and
-                    @backingInt(opcode_enum) <= @backingInt(Opcode.PUSH32))
-                {
-                    const n: PcType = op - (@backingInt(Opcode.PUSH1) - 1);
-
-                    // A PUSH whose immediate bytes run past the end of the code is valid:
-                    // the missing bytes read as zero. Only the bytes that exist are marked
-                    // as push data, and analysis ends at the end of the code.
+                if (op >= @backingInt(Opcode.PUSH1) and op <= @backingInt(Opcode.PUSH32)) {
+                    const n: u8 = op - (@backingInt(Opcode.PUSH1) - 1);
                     const available: PcType = @intCast(@min(@as(usize, n), validate_up_to - @as(usize, i) - 1));
-                    if (available < n) {
-                        if (tracer) |t| {
-                            t.onTruncatedPush(@intCast(i), @intCast(n), available);
+                    const push_end: PcType = i + 1 + available;
+                    const is_fusion = comptime_blk: {
+                        if (comptime !fusions_enabled) break :comptime_blk false;
+                        break :comptime_blk available == n and push_end < validate_up_to and fusesAfterPush(n, code[push_end]);
+                    };
+                    bitmap[i] = .{ .is_push_data = false, .is_op_start = true, .is_jumpdest = false, .is_fusion_candidate = is_fusion };
+                    if (available > 0) @memset(bitmap[i + 1 .. push_end], push_data_bits);
+                    if (comptime has_tracer) {
+                        if (available < n) {
+                            if (tracer) |tr| tr.onTruncatedPush(@intCast(i), @intCast(n), available);
+                        }
+                        if (comptime describes_fusions) {
+                            const push_value = self.pushValuePadded(i, n);
+                            self.tracePushJumpPatterns(tracer, i, push_end, validate_up_to, push_value, last_push_value, last_push_end);
+                            last_push_value = push_value;
+                            last_push_end = push_end;
                         }
                     }
-
-                    // Extract push value for the tracer's fusion descriptions
-                    const push_value: u256 = if (describes_fusions) self.pushValuePadded(i, n) else 0;
-
-                    // Mark push data bytes
-                    var j: PcType = 0;
-                    while (j < available) : (j += 1) {
-                        const idx = i + 1 + j;
-                        self.packed_bitmap[idx].is_push_data = true;
-                    }
-
-                    const push_end = i + 1 + available;
-
-                    // ONLY describe immediate jump patterns to a tracer
-                    // This is for visibility, not correctness validation
-                    if (describes_fusions) {
-                        if (push_end < validate_up_to) {
-                            const next_op = self.runtime_code[push_end];
-
-                            // Case 1: PUSH + JUMP (for fusion optimization)
-                            if (next_op == @backingInt(Opcode.JUMP)) {
-                                if (tracer) |t| {
-                                    t.debug("Detected PUSH + JUMP fusion opportunity at pc={}, push_value={}, next_op={x}", .{ i, push_value, next_op });
-                                }
-                                // Note: We do NOT validate jump targets here - that happens at runtime
-                                // This is only for marking fusion opportunities
-                            }
-
-                            // Case 2: PUSH + JUMPI (check if previous was also a PUSH)
-                            else if (push_end < validate_up_to and next_op == @backingInt(Opcode.JUMPI) and
-                                last_push_value != null and
-                                last_push_end == i)
-                            {
-                                // We have PUSH(dest) + PUSH(cond) + JUMPI pattern
-                                const jump_dest = last_push_value.?;
-                                if (tracer) |t| {
-                                    t.debug("Detected PUSH + PUSH + JUMPI fusion opportunity at pc={}, jump_dest={}, next_op={x}", .{ i, jump_dest, next_op });
-                                }
-                                // Note: We do NOT validate jump targets here - that happens at runtime
-                            }
-                        }
-
-                        // Update state for next iteration
-                        last_push_value = push_value;
-                        last_push_end = push_end;
-                    }
-
                     i = push_end;
                 } else {
-                    // Reset state when we see non-PUSH opcodes (unless it's JUMPI)
-                    if (describes_fusions and op != @backingInt(Opcode.JUMPI) and op != @backingInt(Opcode.JUMP)) {
-                        last_push_value = null;
-                        last_push_end = 0;
+                    var bits = PackedBits{ .is_push_data = false, .is_op_start = true, .is_jumpdest = false, .is_fusion_candidate = false };
+                    if (op == @backingInt(Opcode.JUMPDEST)) {
+                        bits.is_jumpdest = true;
+                        jumpdest_count += 1;
+                        if (comptime has_tracer) {
+                            if (tracer) |tr| tr.onJumpdestFound(@intCast(i), 1);
+                        }
+                    } else if (comptime fusions_enabled) {
+                        if (op == @backingInt(Opcode.ISZERO) or isBranchCompare(op)) {
+                            if (startsFusionIn(code, i, validate_up_to)) {
+                                bits.is_fusion_candidate = true;
+                                if (comptime has_tracer) {
+                                    if (op == @backingInt(Opcode.ISZERO)) {
+                                        if (tracer) |tr| tr.debug("Marked ISZERO at PC {} as ISZERO+PUSH+JUMPI fusion candidate", .{i});
+                                    }
+                                }
+                            }
+                        } else if (comptime push0_fusable) {
+                            if (op == 0x5F and @as(usize, i) + 1 < validate_up_to and fusesAfterPush(0, code[@as(usize, i) + 1])) {
+                                bits.is_fusion_candidate = true;
+                            }
+                        }
+                    }
+                    bitmap[i] = bits;
+                    if (comptime describes_fusions) {
+                        if (op != @backingInt(Opcode.JUMPI) and op != @backingInt(Opcode.JUMP)) {
+                            last_push_value = null;
+                            last_push_end = 0;
+                        }
                     }
                     i += 1;
                 }
             }
             self.opcode_count = opcode_count;
             self.jumpdest_count = jumpdest_count;
-            // Note: We do NOT validate immediate jumps during bytecode initialization because:
-            // 1. Not all PUSH+JUMP patterns in bytecode are actually executed (dead code, data sections)
-            // 2. The EVM spec requires jump validation at execution time, not initialization time
-            // 3. Validating jumps here would reject valid contracts that contain unreachable PUSH+JUMP patterns
-            // The immediate jump detection above is ONLY for fusion optimization, not correctness validation.
 
-            // Notify tracer of analysis completion
-            if (tracer) |t| {
-                t.onBytecodeAnalysisComplete(validate_up_to, opcode_count, jumpdest_count);
+            if (comptime has_tracer) {
+                if (tracer) |tr| tr.onBytecodeAnalysisComplete(validate_up_to, opcode_count, jumpdest_count);
             }
         }
 

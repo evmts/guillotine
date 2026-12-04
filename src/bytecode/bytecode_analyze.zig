@@ -129,11 +129,17 @@ fn retainValidJumpFusions(
     jump_fusions: *std.AutoHashMap(PcType, PcType),
     jumpdests: []const PcType,
 ) std.mem.Allocator.Error!void {
+    if (jump_fusions.count() == 0) return;
+    const Cmp = struct {
+        fn order(target: PcType, candidate: PcType) std.math.Order {
+            return std.math.order(target, candidate);
+        }
+    };
     var invalid = std.ArrayList(PcType).empty;
     defer invalid.deinit(allocator);
     var entries = jump_fusions.iterator();
     while (entries.next()) |entry| {
-        if (std.mem.indexOfScalar(PcType, jumpdests, entry.value_ptr.*) == null) {
+        if (std.sort.binarySearch(PcType, jumpdests, entry.value_ptr.*, Cmp.order) == null) {
             try invalid.append(allocator, entry.key_ptr.*);
         }
     }
@@ -148,7 +154,7 @@ fn splitBasicBlocks(
     jumpdests: []const PcType,
     code_len: PcType,
 ) std.mem.Allocator.Error![]BasicBlock {
-    var blocks = std.ArrayList(BasicBlock).empty;
+    var blocks = try std.ArrayList(BasicBlock).initCapacity(allocator, jumpdests.len + 1);
     errdefer blocks.deinit(allocator);
     var block_start: PcType = 0;
     for (jumpdests) |jumpdest| {
@@ -192,15 +198,25 @@ pub fn bytecodeAnalyze(
     while (pc < code.len) {
         const opcode = code[pc];
         var step: usize = 1;
-        if (constantFold(FusionInfo, code, pc) orelse iszeroJumpi(FusionInfo, code, pc)) |fusion| {
-            try advanced_fusions.put(@intCast(pc), fusion);
-            step = fusion.original_length;
+        if (opcode == op_push1) {
+            if (constantFold(FusionInfo, code, pc)) |fusion| {
+                try advanced_fusions.put(@intCast(pc), fusion);
+                step = fusion.original_length;
+            } else {
+                try push_list.append(allocator, @intCast(pc));
+                step = 2;
+            }
         } else if (isPush(opcode)) {
             try push_list.append(allocator, @intCast(pc));
             step = 1 + pushSize(opcode);
         } else if (opcode == op_jumpdest) {
             try jumpdest_list.append(allocator, @intCast(pc));
             if (staticJumpTarget(PcType, code, pc)) |target| try jump_fusions.put(@intCast(pc), target);
+        } else if (opcode == op_iszero) {
+            if (iszeroJumpi(FusionInfo, code, pc)) |fusion| {
+                try advanced_fusions.put(@intCast(pc), fusion);
+                step = fusion.original_length;
+            }
         }
         pc = @min(pc + step, code.len);
     }
