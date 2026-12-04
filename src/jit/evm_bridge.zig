@@ -349,21 +349,20 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             syncMemoryFromCtx(frame, ctx);
             const sp = ctx.stack_ptr;
             const off = sp[0];
-            if (off <= 0x100000) {
-                const off_u: usize = @intCast(off);
-                const mem_cost = frame.memory.get_expansion_cost(off_u + 32);
-                if (ctx.gas_remaining >= 0 and @as(u64, @intCast(ctx.gas_remaining)) >= mem_cost) {
-                    frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch {
-                        return runOp(ctx, 0x52, false);
-                    };
-                    ctx.gas_remaining -= @intCast(mem_cost);
-                    memory_mod.storeWordBigEndian(frame.memory.flat.data[off_u..][0..32], sp[1]);
-                    syncMemoryToCtx(frame, ctx);
-                    ctx.stack_ptr = sp + 2;
-                    return 0;
-                }
+            if (off > 0x1000_0000) return exitCode(.out_of_gas);
+            const off_u: usize = @intCast(off);
+            const mem_cost = frame.memory.get_expansion_cost(off_u + 32);
+            if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < mem_cost) {
+                return exitCode(.out_of_gas);
             }
-            return runOp(ctx, 0x52, false);
+            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch {
+                return exitCode(.fallback);
+            };
+            ctx.gas_remaining -= @intCast(mem_cost);
+            memory_mod.storeWordBigEndian(frame.memory.flat.data[off_u..][0..32], sp[1]);
+            syncMemoryToCtx(frame, ctx);
+            ctx.stack_ptr = sp + 2;
+            return 0;
         }
 
         fn mstoreDirect(ctx: *JitContext) callconv(.c) u32 {
@@ -402,20 +401,19 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             syncMemoryFromCtx(frame, ctx);
             const sp = ctx.stack_ptr;
             const off = sp[0];
-            if (off <= 0x100000) {
-                const off_u: usize = @intCast(off);
-                const mem_cost = frame.memory.get_expansion_cost(off_u + 32);
-                if (ctx.gas_remaining >= 0 and @as(u64, @intCast(ctx.gas_remaining)) >= mem_cost) {
-                    frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch {
-                        return runOp(ctx, 0x51, false);
-                    };
-                    ctx.gas_remaining -= @intCast(mem_cost);
-                    sp[0] = memory_mod.loadWordBigEndian(frame.memory.flat.data[off_u..][0..32]);
-                    syncMemoryToCtx(frame, ctx);
-                    return 0;
-                }
+            if (off > 0x1000_0000) return exitCode(.out_of_gas);
+            const off_u: usize = @intCast(off);
+            const mem_cost = frame.memory.get_expansion_cost(off_u + 32);
+            if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < mem_cost) {
+                return exitCode(.out_of_gas);
             }
-            return runOp(ctx, 0x51, false);
+            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch {
+                return exitCode(.fallback);
+            };
+            ctx.gas_remaining -= @intCast(mem_cost);
+            sp[0] = memory_mod.loadWordBigEndian(frame.memory.flat.data[off_u..][0..32]);
+            syncMemoryToCtx(frame, ctx);
+            return 0;
         }
 
         fn mstore8Direct(ctx: *JitContext) callconv(.c) u32 {
@@ -424,21 +422,20 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             syncMemoryFromCtx(frame, ctx);
             const sp = ctx.stack_ptr;
             const off = sp[0];
-            if (off <= 0x100000) {
-                const off_u: usize = @intCast(off);
-                const mem_cost = frame.memory.get_expansion_cost(off_u + 1);
-                if (ctx.gas_remaining >= 0 and @as(u64, @intCast(ctx.gas_remaining)) >= mem_cost) {
-                    frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 1) catch {
-                        return runOp(ctx, 0x53, false);
-                    };
-                    ctx.gas_remaining -= @intCast(mem_cost);
-                    frame.memory.flat.data[off_u] = @truncate(sp[1]);
-                    syncMemoryToCtx(frame, ctx);
-                    ctx.stack_ptr = sp + 2;
-                    return 0;
-                }
+            if (off > 0x1000_0000) return exitCode(.out_of_gas);
+            const off_u: usize = @intCast(off);
+            const mem_cost = frame.memory.get_expansion_cost(off_u + 1);
+            if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < mem_cost) {
+                return exitCode(.out_of_gas);
             }
-            return runOp(ctx, 0x53, false);
+            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 1) catch {
+                return exitCode(.fallback);
+            };
+            ctx.gas_remaining -= @intCast(mem_cost);
+            frame.memory.flat.data[off_u] = @truncate(sp[1]);
+            syncMemoryToCtx(frame, ctx);
+            ctx.stack_ptr = sp + 2;
+            return 0;
         }
 
         fn copyPaddedDirect(ctx: *JitContext, comptime op: u8, source: []const u8, strict_bounds: bool) u32 {

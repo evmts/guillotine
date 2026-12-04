@@ -103,6 +103,43 @@ pub const Stack = struct {
         self.max_disp = (@as(i32, @intCast(min_stack)) - 1) * 32;
     }
 
+    /// True when every slot is in its canonical home and R.sp is already synced.
+    pub fn isFlushedSynced(self: *const Stack) bool {
+        if (self.slots.items.len != self.synced) return false;
+        for (self.slots.items, 0..) |sl, i| {
+            if (sl != .mem or sl.mem != self.homeAt(i)) return false;
+        }
+        return true;
+    }
+
+    /// Extends the window downward by extra canonical in-memory slots below the
+    /// deepest currently tracked entry (used when continuing across fallthrough blocks).
+    pub fn extend(self: *Stack, extra: usize) Error!void {
+        if (extra == 0) return;
+        const old_len = self.slots.items.len;
+        try self.slots.ensureUnusedCapacity(self.allocator, extra);
+        self.slots.items.len = old_len + extra;
+        @memmove(self.slots.items[extra..], self.slots.items[0..old_len]);
+        self.synced += extra;
+        for (0..extra) |i| {
+            self.slots.items[i] = .{ .mem = self.homeAt(i) };
+        }
+        const new_max = self.homeAt(0);
+        if (new_max > self.max_disp) self.max_disp = new_max;
+    }
+
+    /// Guaranteed available items on stack once synced to current height.
+    pub fn availItemsAfterSync(self: *const Stack) i64 {
+        const delta: i64 = self.disp(0);
+        return @divExact(@as(i64, self.max_disp) - delta, 32) + 1;
+    }
+
+    /// Guaranteed free headroom slots above top once synced to current height.
+    pub fn availHeadroomAfterSync(self: *const Stack) i64 {
+        const delta: i64 = self.disp(0);
+        return @divExact(-(@as(i64, self.min_disp) - delta), 32);
+    }
+
     /// Canonical home displacement from `R.sp` of `slots.items[idx]` (deepest = 0).
     pub fn homeAt(self: *const Stack, idx: usize) i32 {
         return @intCast((@as(i64, @intCast(self.synced)) - 1 - @as(i64, @intCast(idx))) * 32);
@@ -189,18 +226,23 @@ pub const Stack = struct {
         return d;
     }
 
-    /// Writes `value` into `[R.sp + at]`. Changes no CPU flag.
-    pub fn emitConstAt(self: *Stack, at: i32, value: u256) Error!void {
+    /// Writes value into [base + at]. Changes no CPU flag.
+    pub fn emitConstAtReg(e: *Emitter, base: Reg, at: i32, value: u256) Error!void {
         for (0..4) |limb| {
             const offset: i32 = at + @as(i32, @intCast(8 * limb));
             const word = limbOf(value, limb);
             if (simm32(word)) |imm| {
-                try self.e.storeImm32(R.sp, offset, imm);
+                try e.storeImm32(base, offset, imm);
                 continue;
             }
-            try self.e.movImm(R.tmp, word);
-            try self.e.store(R.sp, offset, R.tmp);
+            try e.movImm(R.tmp, word);
+            try e.store(base, offset, R.tmp);
         }
+    }
+
+    /// Writes value into [R.sp + at]. Changes no CPU flag.
+    pub fn emitConstAt(self: *Stack, at: i32, value: u256) Error!void {
+        return emitConstAtReg(self.e, R.sp, at, value);
     }
 
     /// Materializes `slots.items[len - 1 - n]` into a memory slot (allocating a
@@ -757,6 +799,13 @@ pub fn compare(st: *Stack, op: u8) Error!?Cond {
 }
 
 /// Pushes `reg` as a 64-bit value.
+pub fn copySlotBetween(e: *Emitter, dst_reg: Reg, dst_at: i32, src_reg: Reg, src_at: i32) Error!void {
+    try e.movdquLoad(0, src_reg, src_at);
+    try e.movdquLoad(1, src_reg, src_at + 16);
+    try e.movdquStore(dst_reg, dst_at, 0);
+    try e.movdquStore(dst_reg, dst_at + 16, 1);
+}
+
 pub fn pushReg(st: *Stack, reg: Reg) Error!void {
     const dest = try st.allocPush();
     try st.e.store(R.sp, dest, reg);
@@ -1206,31 +1255,18 @@ fn boundWord(cg: *Codegen, slow: codegen.Label, len_field: i32, ptr_field: i32) 
 
 pub const WordLoad = enum { mload, calldataload };
 
-/// MLOAD and CALLDATALOAD: a byte-swapped inline load when the 32 bytes are
-/// in bounds, else the helper (expansion, or a truncated calldata tail).
+/// MLOAD and CALLDATALOAD: zero-flush byte-swapped inline load when the 32 bytes
+/// are in bounds, else jumps to an out-of-line MemSlowStub that invokes the
+/// helper using the 64-byte scratch buffer on rsp.
 pub fn loadWord(cg: *Codegen, which: WordLoad, helper: u16) Error!void {
     const st = &cg.st;
     const e = &cg.e;
-    const top_const = try st.known(0);
-    if (top_const == null) {
-        try st.flush();
-        try st.sync();
-    } else {
-        // Flush slots below top cleanly; keep top constant without writing it unless slow path triggers.
-        const saved_top = top_const.?;
-        try st.drop(1);
-        try st.flush();
-        try st.sync();
-        try st.pushConst(saved_top);
-        // Move R.sp up by -32 so canonical home of top is 0 (matching slow helper expectations).
-        try e.lea(R.sp, R.sp, -32);
-        for (st.slots.items) |*sl| {
-            if (sl.* == .mem) sl.mem += 32;
-        }
-        st.min_disp += 32;
-        st.max_disp += 32;
-        st.synced = st.slots.items.len;
-    }
+    const off_op = try st.operand(0);
+    const keep_len = st.slots.items.len - 1;
+    const dest = if (off_op == .mem and !st.isUsedBelow(keep_len, off_op.mem))
+        off_op.mem
+    else
+        try st.allocDisp(keep_len, st.disp(0), null, null);
     const slow = try cg.newLabel();
     const done = try cg.newLabel();
     try offsetToRax(cg, slow);
@@ -1241,66 +1277,39 @@ pub fn loadWord(cg: *Codegen, which: WordLoad, helper: u16) Error!void {
     for (0..4) |index| {
         try e.load(.rcx, .rax, @intCast(8 * index));
         try e.bswap(.rcx);
-        try e.store(R.sp, limbDisp(0, 3 - index), .rcx);
-    }
-    try cg.jmp(done);
-    cg.bind(slow);
-    if (top_const) |v| try st.emitConstAt(0, v);
-    switch (which) {
-        .mload => try cg.ctxCallBody(helper, null),
-        .calldataload => {
-            try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
-            try e.movRR(.rdi, R.ctx);
-            try e.callMem(R.helpers, helper);
-        },
+        try e.store(R.sp, limbDisp(dest, 3 - index), .rcx);
     }
     cg.bind(done);
-    (try st.slot(0)).* = .{ .mem = 0 };
+    try cg.addMemSlowStub(.{
+        .entry = slow,
+        .done = done,
+        .kind = if (which == .mload) .mload else .calldataload,
+        .helper = helper,
+        .off_op = off_op,
+        .val_op = .{ .constant = 0 },
+        .dest = dest,
+    });
+    try st.drop(1);
+    try st.pushMemAt(dest);
 }
 
 pub const WordStore = enum { mstore, mstore8 };
 
-/// MSTORE and MSTORE8: an inline store when the bytes are inside active
-/// memory, else the helper, which charges and performs the expansion.
+/// MSTORE and MSTORE8: zero-flush inline store when the bytes are inside active
+/// memory, else jumps to an out-of-line MemSlowStub.
 pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {
     const st = &cg.st;
     const e = &cg.e;
-    const top_const = try st.known(0);
-    const sec_const = try st.known(1);
-    if (top_const == null and sec_const == null) {
-        try st.flush();
-        try st.sync();
-    } else {
-        const s0 = (try st.slot(0)).*;
-        const s1 = (try st.slot(1)).*;
-        if (s0 == .mem or s1 == .mem) {
-            try st.flush();
-            try st.sync();
-        } else {
-            // Both top and second are constants! Flush below them, then reserve 64 bytes on R.sp.
-            try st.drop(2);
-            try st.flush();
-            try st.sync();
-            try st.pushConst(s1.constant);
-            try st.pushConst(s0.constant);
-            try e.lea(R.sp, R.sp, -64);
-            for (st.slots.items) |*sl| {
-                if (sl.* == .mem) sl.mem += 64;
-            }
-            st.min_disp += 64;
-            st.max_disp += 64;
-            st.synced = st.slots.items.len;
-        }
-    }
+    const off_op = try st.operand(0);
+    const val_op = try st.operand(1);
     const slow = try cg.newLabel();
     const done = try cg.newLabel();
     try offsetToRax(cg, slow);
-    const value = try st.operand(1);
     switch (which) {
         .mstore => {
             try boundWord(cg, slow, ctxOffset("memory_len"), ctxOffset("memory_ptr"));
             for (0..4) |index| {
-                switch (value) {
+                switch (val_op) {
                     .constant => |word| try e.movImm(.rcx, @byteSwap(limbOf(word, 3 - index))),
                     .mem => |at| {
                         try e.load(.rcx, R.sp, limbDisp(at, 3 - index));
@@ -1314,20 +1323,23 @@ pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {
             try e.aluRM(.cmp, .rax, R.ctx, ctxOffset("memory_len"));
             try cg.jcc(.ae, slow);
             try e.aluRM(.add, .rax, R.ctx, ctxOffset("memory_ptr"));
-            switch (value) {
+            switch (val_op) {
                 .constant => |word| try e.movImm(.rcx, @as(u8, @truncate(word))),
                 .mem => |at| try e.load(.rcx, R.sp, at),
             }
             try e.store8(.rax, 0, .rcx);
         },
     }
-    try cg.jmp(done);
-    cg.bind(slow);
-    if ((try st.slot(0)).* == .constant) try st.emitConstAt(0, (try st.slot(0)).constant);
-    if ((try st.slot(1)).* == .constant) try st.emitConstAt(32, (try st.slot(1)).constant);
-    try cg.ctxCallBody(helper, null);
-    try e.aluRI(.sub, R.sp, 64);
     cg.bind(done);
+    try cg.addMemSlowStub(.{
+        .entry = slow,
+        .done = done,
+        .kind = if (which == .mstore) .mstore else .mstore8,
+        .helper = helper,
+        .off_op = off_op,
+        .val_op = val_op,
+        .dest = 0,
+    });
     try st.drop(2);
 }
 
