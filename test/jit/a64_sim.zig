@@ -186,6 +186,12 @@ fn step(m: *Machine, word: u32) Error!void {
         const product = @as(u128, m.reg(r5(word, 5))) * m.reg(r5(word, 16));
         return m.setReg(r5(word, 0), @truncate(product >> 64));
     }
+    if (word & 0xFFE0FC00 == 0x9B407C00) {
+        const a: i64 = @bitCast(m.reg(r5(word, 5)));
+        const b: i64 = @bitCast(m.reg(r5(word, 16)));
+        const product: i128 = @as(i128, a) * @as(i128, b);
+        return m.setReg(r5(word, 0), @bitCast(@as(i64, @truncate(product >> 64))));
+    }
     if (word & 0xFFE08000 == 0x9B008000) {
         return m.setReg(r5(word, 0), m.reg(r5(word, 10)) -% m.reg(r5(word, 5)) *% m.reg(r5(word, 16)));
     }

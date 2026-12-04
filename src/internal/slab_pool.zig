@@ -9,7 +9,7 @@ const std = @import("std");
 pub const SlabPool = struct {
     const Self = @This();
 
-    const initial_slab_size: usize = 64 * 1024;
+    const initial_slab_size: usize = 32 * 1024;
     const max_slab_size: usize = 1024 * 1024;
     const header_align = @alignOf(usize);
     const tag_size = @sizeOf(*Slab);

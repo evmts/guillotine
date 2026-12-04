@@ -52,8 +52,16 @@ pub fn Handlers(FrameType: type) type {
             N.before(self, .PUSH_MUL_INLINE, cursor, s, gas);
 
             const op_data = dispatch_opcode_data.getOpData(.PUSH_MUL_INLINE, Dispatch, Dispatch.Item, cursor);
+            const factor: u64 = op_data.metadata.value;
+            if (comptime WordType == u256) {
+                if ((t1 | t2 | t3) == 0) {
+                    @branchHint(.likely);
+                    s.set_top_unsafe(@as(u128, factor) * @as(u128, t0));
+                    return N.next(self, .PUSH_MUL_INLINE, cursor, s, gas);
+                }
+            }
             const top = s.peek_unsafe();
-            s.set_top_unsafe(op_data.metadata.value *% top);
+            s.set_top_unsafe(@as(WordType, @truncate(factor)) *% top);
 
             return N.next(self, .PUSH_MUL_INLINE, cursor, s, gas);
         }

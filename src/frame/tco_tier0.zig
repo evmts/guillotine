@@ -37,6 +37,11 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             @hasDecl(FrameType.Evm, "get_original_storage_hashed") and
             @hasDecl(FrameType.Evm, "record_storage_change_hashed") and
             @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed");
+        const has_warm_slots = hashed_storage and
+            @hasDecl(FrameType.config.DatabaseType, "read_storage_entry_hashed") and
+            @hasDecl(FrameType.config.DatabaseType, "try_update_slot_fast") and
+            @hasField(FrameType.config.DatabaseType, "storage_epoch") and
+            @hasDecl(FrameType.Evm, "getOrCreateWarmSlots");
         const jumpdest_gas: Gas = @intCast(op_table[0x5B].gas);
 
         /// Per-frame execution context passed in register 0. Hot read-only bounds
@@ -60,7 +65,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             next_pc: usize = 0,
             cold_jumps: if (single_block) void else ColdJumpState = if (single_block) {} else .{},
             bridge: [2]Item,
-            inline_bits: if (single_block) void else [Baseline.inline_bitmap_bytes + 1]u8 = if (single_block) {} else undefined,
         };
 
         const Handler = *const fn (
@@ -126,21 +130,16 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         const exitOverflow = makeExit(.stack_overflow, false);
         const exitInvalidOp = makeExit(.invalid_opcode, true);
 
+        /// Dispatch to the next opcode. Every bytecode buffer entering Tier 0 has a
+        /// guaranteed trailing `0x00` (`STOP`) sentinel byte at `code_end[0]`, so
+        /// sequential `+1` advances never need a per-opcode `pc < code_end` branch.
         inline fn next(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, tos: Word) ExitCode {
             const limbs = handler_abi.toLimbs(Word, tos);
-            if (@intFromPtr(pc) < @intFromPtr(ctx.code_end)) {
-                @branchHint(.likely);
-                return @call(handler_abi.tail_mod, table[pc[0]], .{ ctx, pc, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
-            }
-            return @call(handler_abi.tail_mod, outlined(exitStop), .{ ctx, pc, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+            return @call(handler_abi.tail_mod, table[pc[0]], .{ ctx, pc, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
         }
 
         inline fn nextLimbs(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) ExitCode {
-            if (@intFromPtr(pc) < @intFromPtr(ctx.code_end)) {
-                @branchHint(.likely);
-                return @call(handler_abi.tail_mod, table[pc[0]], .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
-            }
-            return @call(handler_abi.tail_mod, outlined(exitStop), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, table[pc[0]], .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
         }
 
         inline fn checkGas(comptime op: u8, gas_in: Gas) Gas {
@@ -254,9 +253,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         fn opAddFn(a: Word, b: Word) Word {
             return a +% b;
         }
-        fn opMulFn(a: Word, b: Word) Word {
-            return a *% b;
-        }
         fn opSubFn(a: Word, b: Word) Word {
             return a -% b;
         }
@@ -300,11 +296,65 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return verified_ops.sarFast(a, b);
         }
 
+        inline fn fitsI64Limbs(l: [4]u64) bool {
+            const sign: u64 = @bitCast(@as(i64, @bitCast(l[0])) >> 63);
+            return ((l[1] ^ sign) | (l[2] ^ sign) | (l[3] ^ sign)) == 0;
+        }
+
+        fn opMulWide(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            const a = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            const b = sp[1];
+            const al = [4]u64{ t0, t1, t2, t3 };
+            const bl = handler_abi.toLimbs(Word, b);
+            const res: Word = if (fitsI64Limbs(al) and fitsI64Limbs(bl))
+                @bitCast(@as(i256, @as(i128, @as(i64, @bitCast(t0))) * @as(i128, @as(i64, @bitCast(bl[0])))))
+            else if ((t1 | t2 | t3) == 0)
+                @as(Word, t0) *% b
+            else if ((bl[1] | bl[2] | bl[3]) == 0)
+                a *% @as(Word, bl[0])
+            else
+                a *% b;
+            return next(ctx, pc + 1, sp + 1, gas, res);
+        }
+
+        fn opMul(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x02, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (underflows(0x02, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            const bl = handler_abi.toLimbs(Word, sp[1]);
+            if ((t1 | t2 | t3 | bl[1] | bl[2] | bl[3]) == 0) {
+                @branchHint(.likely);
+                const prod: u128 = @as(u128, t0) * @as(u128, bl[0]);
+                return nextLimbs(ctx, pc + 1, sp + 1, gas, @truncate(prod), @truncate(prod >> 64), 0, 0);
+            }
+            return @call(handler_abi.tail_mod, outlined(&opMulWide), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
         fn makeDivMod(comptime op: u8, comptime is_rem: bool, comptime is_signed: bool) Handler {
             const slow = &struct {
                 fn run(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
                     const a = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
                     const b = sp[1];
+                    if (comptime is_signed) {
+                        if (b == 0) return nextLimbs(ctx, pc + 1, sp + 1, gas, 0, 0, 0, 0);
+                        const al = [4]u64{ t0, t1, t2, t3 };
+                        const bl = handler_abi.toLimbs(Word, b);
+                        if (fitsI64Limbs(al) and fitsI64Limbs(bl)) {
+                            const a64: i64 = @bitCast(t0);
+                            const b64: i64 = @bitCast(bl[0]);
+                            if (!(a64 == std.math.minInt(i64) and b64 == -1)) {
+                                const r64: i64 = if (comptime is_rem) @rem(a64, b64) else @divTrunc(a64, b64);
+                                return next(ctx, pc + 1, sp + 1, gas, @bitCast(@as(i256, r64)));
+                            }
+                        }
+                    }
                     const res = if (comptime !is_signed and !is_rem)
                         wide_arith.div(a, b)
                     else if (comptime is_signed and !is_rem)
@@ -645,6 +695,67 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return @call(handler_abi.tail_mod, outlined(&opReturndatacopySlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
         }
 
+        fn opGasprice(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x3A, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x3A, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, ctx.evm.get_gas_price());
+        }
+
+        fn opCoinbase(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x41, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x41, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return next(ctx, pc + 1, sp - 1, gas, loadU160BigEndian(&ctx.evm.get_block_info().coinbase.bytes));
+        }
+
+        fn opPrevrandao(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x44, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x44, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            const block_info = ctx.evm.get_block_info();
+            const val: Word = if (comptime hardfork.isAtLeast(.MERGE))
+                std.mem.readInt(u256, &block_info.prev_randao, .big)
+            else
+                block_info.difficulty;
+            return next(ctx, pc + 1, sp - 1, gas, val);
+        }
+
+        fn opGaslimit(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            const gas = checkGas(0x45, gas_in);
+            if (gas < 0) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (overflows(0x45, ctx, sp)) {
+                @branchHint(.cold);
+                return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            return nextLimbs(ctx, pc + 1, sp - 1, gas, ctx.evm.get_block_info().gas_limit, 0, 0, 0);
+        }
+
         fn opTimestamp(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
             const gas = checkGas(0x42, gas_in);
             if (gas < 0) {
@@ -828,8 +939,63 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
         }
 
+        fn opSloadMiss(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            var gas = gas_in;
+            var slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            if (comptime has_warm_slots) {
+                const contract_addr = ctx.frame.contract_address;
+                const evm = ctx.evm;
+                const database = ctx.frame.getDatabase();
+                const hash = slot_hash.hash(contract_addr.bytes, slot);
+                const ws = evm.getOrCreateWarmSlots() catch {
+                    flush(ctx, sp, gas, slot);
+                    return .allocation_error;
+                };
+                const access_cost = evm.access_storage_slot_hashed(contract_addr, slot, hash) catch {
+                    flush(ctx, sp, gas, slot);
+                    return .allocation_error;
+                };
+                const surcharge: u64 = if (comptime fork_gas.hasAccessLists(hardfork))
+                    access_cost -| @as(u64, op_table[0x54].gas)
+                else
+                    0;
+                if (surcharge != 0) {
+                    gas = verified_ops.chargeGasChecked(Gas, gas, surcharge) orelse {
+                        flush(ctx, sp, 0, slot);
+                        return .out_of_gas;
+                    };
+                }
+                const read_entry = database.read_storage_entry_hashed(contract_addr.bytes, slot, hash);
+                if (read_entry.slot_ptr != null or read_entry.value == 0) {
+                    const known_original = (surcharge > 0) or !evm.journal.original_storage_dirty;
+                    const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
+                    entry.* = .{
+                        .journal_ver = evm.journal.version,
+                        .access_ver = evm.access_list.version,
+                        .db_epoch = database.storage_epoch,
+                        .db_ptr = @intFromPtr(database),
+                        .hash = hash,
+                        .address = contract_addr.bytes,
+                        .has_original = known_original,
+                        .original_recorded = false,
+                        .undo_snapshot_ver = 0,
+                        .slot = slot,
+                        .original_value = if (known_original) read_entry.value else 0,
+                        .slot_ptr = read_entry.slot_ptr,
+                    };
+                }
+                return next(ctx, pc + 1, sp, gas, read_entry.value);
+            }
+            if (Baseline.sloadInline(ctx.frame, ctx.evm, &gas, &slot)) |halt| {
+                flush(ctx, sp, gas, slot);
+                return halt;
+            }
+            return next(ctx, pc + 1, sp, gas, slot);
+        }
+
         fn opSload(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
-            var gas = checkGas(0x54, gas_in);
+            const gas = checkGas(0x54, gas_in);
             if (gas < 0) {
                 @branchHint(.cold);
                 return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
@@ -838,16 +1004,81 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 @branchHint(.cold);
                 return @call(handler_abi.tail_mod, outlined(exitUnderflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
-            if (comptime hashed_storage) {
-                var slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
-                if (Baseline.sloadInline(ctx.frame, ctx.evm, &gas, &slot)) |halt| {
-                    @branchHint(.cold);
-                    flush(ctx, sp, gas, slot);
-                    return halt;
+            if (comptime has_warm_slots) {
+                const evm = ctx.evm;
+                if (evm.warm_slots) |ws| {
+                    const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                    const contract_addr = ctx.frame.contract_address;
+                    const database = ctx.frame.getDatabase();
+                    const hash = slot_hash.hash(contract_addr.bytes, slot);
+                    const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
+                    if (entry.db_ptr == @intFromPtr(database) and entry.hash == hash and
+                        entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
+                        entry.db_epoch == database.storage_epoch and entry.slot == slot and
+                        std.mem.eql(u8, &entry.address, &contract_addr.bytes))
+                    {
+                        @branchHint(.likely);
+                        return next(ctx, pc + 1, sp, gas, if (entry.slot_ptr) |ptr| ptr.* else 0);
+                    }
                 }
-                return next(ctx, pc + 1, sp, gas, slot);
+                return @call(handler_abi.tail_mod, outlined(&opSloadMiss), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            }
+            if (comptime hashed_storage) {
+                return @call(handler_abi.tail_mod, outlined(&opSloadMiss), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn opSstoreMiss(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
+            @branchHint(.cold);
+            const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+            const value = sp[1];
+            const new_sp = sp + 2;
+            const addr = ctx.frame.contract_address;
+            const db = ctx.frame.getDatabase();
+            const hash = slot_hash.hash(addr.bytes, slot);
+            const current = db.read_storage_hashed(addr.bytes, slot, hash);
+            const access_cost = ctx.evm.access_storage_slot_hashed(addr, slot, hash) catch {
+                flush(ctx, new_sp, gas_in, new_sp[0]);
+                return .allocation_error;
+            };
+            const original_opt = ctx.evm.get_original_storage_hashed(addr, slot, hash);
+            const original = original_opt orelse current;
+            const cost = fork_gas.sstoreCostFor(hardfork, .{
+                .original = original,
+                .current = current,
+                .new = value,
+                .is_cold = access_cost == GasConstants.ColdSloadCost,
+            });
+            const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
+                flush(ctx, new_sp, 0, new_sp[0]);
+                return .out_of_gas;
+            };
+            if (ctx.evm.is_static_context()) {
+                flush(ctx, new_sp, gas_after, new_sp[0]);
+                return .write_protection;
+            }
+            if (original_opt == null) {
+                ctx.evm.record_storage_change_hashed(addr, slot, hash, original) catch {
+                    flush(ctx, new_sp, gas_after, new_sp[0]);
+                    return .allocation_error;
+                };
+            }
+            db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
+                flush(ctx, new_sp, gas_after, new_sp[0]);
+                return if (err == error.WriteProtection) .write_protection else .allocation_error;
+            };
+            if (cost.refund > 0) {
+                ctx.evm.add_gas_refund(@intCast(cost.refund));
+            } else if (cost.refund < 0) {
+                const taken: u64 = @intCast(-cost.refund);
+                if (taken > ctx.evm.gas_refund_counter) {
+                    flush(ctx, new_sp, gas_after, new_sp[0]);
+                    return .gas_overflow;
+                }
+                ctx.evm.gas_refund_counter -= taken;
+            }
+            return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
         }
 
         fn opSstore(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas_in: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
@@ -860,60 +1091,59 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     @branchHint(.cold);
                     return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
                 }
-                const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
-                const value = sp[1];
-                const new_sp = sp + 2;
-                const addr = ctx.frame.contract_address;
-                const db = ctx.frame.getDatabase();
-                const hash = slot_hash.hash(addr.bytes, slot);
-                const current = db.read_storage_hashed(addr.bytes, slot, hash);
-                const access_cost = ctx.evm.access_storage_slot_hashed(addr, slot, hash) catch {
-                    @branchHint(.cold);
-                    flush(ctx, new_sp, gas_in, new_sp[0]);
-                    return .allocation_error;
-                };
-                const original_opt = ctx.evm.get_original_storage_hashed(addr, slot, hash);
-                const original = original_opt orelse current;
-                const cost = fork_gas.sstoreCostFor(hardfork, .{
-                    .original = original,
-                    .current = current,
-                    .new = value,
-                    .is_cold = access_cost == GasConstants.ColdSloadCost,
-                });
-                const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
-                    @branchHint(.cold);
-                    flush(ctx, new_sp, 0, new_sp[0]);
-                    return .out_of_gas;
-                };
-                if (ctx.evm.is_static_context()) {
-                    @branchHint(.cold);
-                    flush(ctx, new_sp, gas_after, new_sp[0]);
-                    return .write_protection;
-                }
-                if (original_opt == null) {
-                    ctx.evm.record_storage_change_hashed(addr, slot, hash, original) catch {
-                        @branchHint(.cold);
-                        flush(ctx, new_sp, gas_after, new_sp[0]);
-                        return .allocation_error;
-                    };
-                }
-                db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
-                    @branchHint(.cold);
-                    flush(ctx, new_sp, gas_after, new_sp[0]);
-                    return if (err == error.WriteProtection) .write_protection else .allocation_error;
-                };
-                if (cost.refund > 0) {
-                    ctx.evm.add_gas_refund(@intCast(cost.refund));
-                } else if (cost.refund < 0) {
-                    const taken: u64 = @intCast(-cost.refund);
-                    if (taken > ctx.evm.gas_refund_counter) {
-                        @branchHint(.cold);
-                        flush(ctx, new_sp, gas_after, new_sp[0]);
-                        return .gas_overflow;
+                if (comptime has_warm_slots) {
+                    const evm = ctx.evm;
+                    if (evm.warm_slots) |ws| {
+                        const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                        const value = sp[1];
+                        const contract_addr = ctx.frame.contract_address;
+                        const database = ctx.frame.getDatabase();
+                        const hash = slot_hash.hash(contract_addr.bytes, slot);
+                        const entry = &ws[hash & (FrameType.Evm.warm_slots_len - 1)];
+                        if (entry.db_ptr == @intFromPtr(database) and entry.hash == hash and entry.has_original and
+                            entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
+                            entry.db_epoch == database.storage_epoch and entry.slot == slot and
+                            std.mem.eql(u8, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
+                        {
+                            const current_value: u256 = if (entry.slot_ptr) |p| p.* else 0;
+                            const can_inplace = (value == current_value) or
+                                (entry.original_recorded and entry.slot_ptr != null and
+                                    entry.undo_snapshot_ver == database.snapshot_epoch and
+                                    (current_value == 0) == (value == 0));
+                            if (can_inplace) {
+                                @branchHint(.likely);
+                                const new_sp = sp + 2;
+                                const cost = fork_gas.sstoreCostFor(hardfork, .{
+                                    .original = entry.original_value,
+                                    .current = current_value,
+                                    .new = value,
+                                    .is_cold = false,
+                                });
+                                const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
+                                    @branchHint(.cold);
+                                    flush(ctx, new_sp, 0, new_sp[0]);
+                                    return .out_of_gas;
+                                };
+                                if (value != current_value) {
+                                    entry.slot_ptr.?.* = value;
+                                }
+                                if (cost.refund > 0) {
+                                    evm.gas_refund_counter += @intCast(cost.refund);
+                                } else if (cost.refund < 0) {
+                                    const taken: u64 = @intCast(-cost.refund);
+                                    if (taken > evm.gas_refund_counter) {
+                                        @branchHint(.cold);
+                                        flush(ctx, new_sp, gas_after, new_sp[0]);
+                                        return .gas_overflow;
+                                    }
+                                    evm.gas_refund_counter -= taken;
+                                }
+                                return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
+                            }
+                        }
                     }
-                    ctx.evm.gas_refund_counter -= taken;
                 }
-                return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
+                return @call(handler_abi.tail_mod, outlined(&opSstoreMiss), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
             }
             return @call(handler_abi.tail_mod, outlined(&delegateCharged), .{ ctx, pc, sp, gas_in, t0, t1, t2, t3 });
         }
@@ -993,7 +1223,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                         }
                         if (target <= cur_pc) ctx.cold_jumps.noteBackJump(cur_pc, target, ctx.code_len, &looping);
                     } else {
-                        switch (ctx.cold_jumps.validate(ctx.code_ptr[0..ctx.code_len], target, cur_pc, &ctx.inline_bits, ctx.scratch, &looping)) {
+                        switch (ctx.cold_jumps.validate(ctx.code_ptr[0..ctx.code_len], target, cur_pc, ctx.scratch, &looping)) {
                             .valid => {},
                             .invalid => {
                                 flush(ctx, new_sp, gas, new_tos);
@@ -1207,6 +1437,11 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             const offset = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
             handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
             const val = Baseline.pushValue(ctx.code_ptr[0..ctx.code_len], offset, size);
+            const next_off = offset + 1 + size;
+            if (next_off >= ctx.code_len) {
+                const limbs = handler_abi.toLimbs(Word, val);
+                return @call(handler_abi.tail_mod, outlined(exitStop), .{ ctx, ctx.code_end, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+            }
             return next(ctx, pc + (1 + size), sp - 1, gas, val);
         }
 
@@ -1518,7 +1753,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 slot.* = switch (op) {
                     0x00 => exitStop,
                     0x01 => makeBinary(0x01, opAddFn),
-                    0x02 => makeBinary(0x02, opMulFn),
+                    0x02 => &opMul,
                     0x03 => makeBinary(0x03, opSubFn),
                     0x04 => makeDivMod(0x04, false, false),
                     0x05 => makeDivMod(0x05, false, true),
@@ -1551,10 +1786,14 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     0x37 => &opCalldatacopy,
                     0x38 => &opCodesize,
                     0x39 => &opCodecopy,
+                    0x3A => &opGasprice,
                     0x3D => &opReturndatasize,
                     0x3E => &opReturndatacopy,
+                    0x41 => &opCoinbase,
                     0x42 => &opTimestamp,
                     0x43 => &opNumber,
+                    0x44 => &opPrevrandao,
+                    0x45 => &opGaslimit,
                     0x46 => &opChainid,
                     0x47 => &opSelfbalance,
                     0x48 => &opBasefee,

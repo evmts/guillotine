@@ -728,11 +728,14 @@ test "R2A R2-01: Evm.init loads the KZG trusted setup and point evaluation verif
 
     var vm = try Vm.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 200_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
     defer vm.deinit();
-    try std.testing.expect(evm.kzg_setup.isInitialized());
+    // Lazy KZG init: creating an EVM without calling 0x0A must not pay KZG setup cost.
+    try std.testing.expect(!evm.kzg_setup.isInitialized());
 
     const input = pointEvaluationInput();
     var result = vm.call(.{ .call = .{ .caller = origin, .to = point_evaluation, .value = 0, .input = &input, .gas = 200_000 } });
     defer result.deinit(allocator);
+
+    try std.testing.expect(evm.kzg_setup.isInitialized());
 
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(?anyerror, null), vm.host_failure);

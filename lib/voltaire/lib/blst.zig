@@ -20,6 +20,15 @@ pub fn createBlstLibrary(
 
     lib.root_module.link_libc = true;
 
+    // For native builds whose target CPU already enables ADX+BMI2 (x86_64) or
+    // ARMv8 Crypto (aarch64), drop __BLST_PORTABLE__ so assembly.S and server.c
+    // call the fastest paths directly without runtime __blst_platform_cap dispatch.
+    const use_native_direct = !is_wasm and switch (target.result.cpu.arch) {
+        .x86_64 => target.result.cpu.hasAll(.x86, &.{ .adx, .bmi2 }),
+        .aarch64 => target.result.cpu.has(.aarch64, .sha2),
+        else => false,
+    };
+
     // For native targets, build assembly and link it
     // For WASM, use portable C-only implementation
     if (!is_wasm) {
@@ -31,20 +40,20 @@ pub fn createBlstLibrary(
         blst_build_cmd.setCwd(b.path("lib/c-kzg-4844/blst"));
         lib.step.dependOn(&blst_build_cmd.step);
 
-        // Assemble with the same __BLST_PORTABLE__ define as server.c. On CPUs
-        // with ADX (native builds), assembly.S otherwise emits only the mulx
-        // variants while portable C dispatches to both mulq and mulx at runtime.
+        const asm_flags: []const []const u8 = if (use_native_direct) &.{} else &.{"-D__BLST_PORTABLE__"};
         lib.root_module.addCSourceFile(.{
             .file = b.path("lib/c-kzg-4844/blst/build/assembly.S"),
-            .flags = &.{"-D__BLST_PORTABLE__"},
+            .flags = asm_flags,
         });
     }
 
-    // Add blst source files with portable flag
-    // For WASM, __BLST_PORTABLE__ ensures pure C implementation without assembly
-    // For native, __BLST_PORTABLE__ provides fallback while assembly is optimized path
-    const c_flags = if (is_wasm)
+    // Add blst source files
+    // For WASM, __BLST_PORTABLE__ + __BLST_NO_ASM__ ensures pure C implementation
+    // For portable native targets, __BLST_PORTABLE__ selects runtime CPUID/hwcap dispatch
+    const c_flags: []const []const u8 = if (is_wasm)
         &[_][]const u8{ "-std=c99", "-D__BLST_PORTABLE__", "-D__BLST_NO_ASM__", "-fno-sanitize=undefined" }
+    else if (use_native_direct)
+        &[_][]const u8{ "-std=c99", "-fno-sanitize=undefined" }
     else
         &[_][]const u8{ "-std=c99", "-D__BLST_PORTABLE__", "-fno-sanitize=undefined" };
 

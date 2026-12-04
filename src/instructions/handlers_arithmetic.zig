@@ -41,7 +41,13 @@ pub fn Handlers(FrameType: type) type {
             return N.next(self, .ADD, cursor, s, gas);
         }
 
+        inline fn fitsI64Limbs(l: [4]u64) bool {
+            const sign: u64 = @bitCast(@as(i64, @bitCast(l[0])) >> 63);
+            return ((l[1] ^ sign) | (l[2] ^ sign) | (l[3] ^ sign)) == 0;
+        }
+
         /// MUL opcode (0x02) - Multiplication with overflow wrapping.
+        /// Fast inline 64x64->128 path (zero spills); wider operands tail-call `mul_wide`.
         pub fn mul(
             self: *FrameType,
             cursor: [*]const Dispatch.Item,
@@ -54,13 +60,53 @@ pub fn Handlers(FrameType: type) type {
         ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .MUL, cursor, s, gas);
-
+            if (comptime WordType == u256) {
+                const second = s.sp[1];
+                const bl = handler_abi.toLimbs(u256, second);
+                if ((t1 | t2 | t3 | bl[1] | bl[2] | bl[3]) == 0) {
+                    @branchHint(.likely);
+                    s.sp += 1;
+                    s.tos = @as(u128, t0) * @as(u128, bl[0]);
+                    return N.next(self, .MUL, cursor, s, gas);
+                }
+                return @call(
+                    handler_abi.tail_mod,
+                    N.outlined(&mul_wide),
+                    .{ self, cursor, sp, gas, t0, t1, t2, t3 },
+                );
+            }
             s.binary_op_unsafe(struct {
                 fn op(top: WordType, second: WordType) WordType {
                     return top *% second;
                 }
             }.op);
+            return N.next(self, .MUL, cursor, s, gas);
+        }
 
+        fn mul_wide(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) Handler {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            const top = s.pop_unsafe();
+            const second = s.peek_unsafe();
+            const al = [4]u64{ t0, t1, t2, t3 };
+            const bl = handler_abi.toLimbs(u256, second);
+            const result: u256 = if (fitsI64Limbs(al) and fitsI64Limbs(bl))
+                @bitCast(@as(i256, @as(i128, @as(i64, @bitCast(t0))) * @as(i128, @as(i64, @bitCast(bl[0])))))
+            else if ((t1 | t2 | t3) == 0)
+                @as(u256, t0) *% second
+            else if ((bl[1] | bl[2] | bl[3]) == 0)
+                top *% @as(u256, bl[0])
+            else
+                top *% second;
+            s.set_top_unsafe(result);
             return N.next(self, .MUL, cursor, s, gas);
         }
 
@@ -198,6 +244,22 @@ pub fn Handlers(FrameType: type) type {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             const top = s.pop_unsafe();
             const second = s.peek_unsafe();
+            if (comptime WordType == u256) {
+                if (second == 0) {
+                    s.set_top_unsafe(0);
+                    return N.next(self, .SDIV, cursor, s, gas);
+                }
+                const al = [4]u64{ t0, t1, t2, t3 };
+                const bl = handler_abi.toLimbs(u256, second);
+                if (fitsI64Limbs(al) and fitsI64Limbs(bl)) {
+                    const a64: i64 = @bitCast(t0);
+                    const b64: i64 = @bitCast(bl[0]);
+                    if (!(a64 == std.math.minInt(i64) and b64 == -1)) {
+                        s.set_top_unsafe(@bitCast(@as(i256, @divTrunc(a64, b64))));
+                        return N.next(self, .SDIV, cursor, s, gas);
+                    }
+                }
+            }
 
             const quotient = wide_arith.div(verified_ops.absTwoComp(top), verified_ops.absTwoComp(second));
 
@@ -303,6 +365,22 @@ pub fn Handlers(FrameType: type) type {
             var s = N.StackView.init(sp, t0, t1, t2, t3);
             const top = s.pop_unsafe();
             const second = s.peek_unsafe();
+            if (comptime WordType == u256) {
+                if (second == 0) {
+                    s.set_top_unsafe(0);
+                    return N.next(self, .SMOD, cursor, s, gas);
+                }
+                const al = [4]u64{ t0, t1, t2, t3 };
+                const bl = handler_abi.toLimbs(u256, second);
+                if (fitsI64Limbs(al) and fitsI64Limbs(bl)) {
+                    const a64: i64 = @bitCast(t0);
+                    const b64: i64 = @bitCast(bl[0]);
+                    if (!(a64 == std.math.minInt(i64) and b64 == -1)) {
+                        s.set_top_unsafe(@bitCast(@as(i256, @rem(a64, b64))));
+                        return N.next(self, .SMOD, cursor, s, gas);
+                    }
+                }
+            }
 
             const remainder = wide_arith.rem(verified_ops.absTwoComp(top), verified_ops.absTwoComp(second));
 

@@ -58,10 +58,28 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
         const folded = lower.fold(instr.op, a.const_u256, b_val.const_u256) orelse return error.UnsupportedOpcode;
         return vs.pushConst(folded);
     }
-    // One constant operand: AND masks limbs, MUL by 2^n shifts.
+    // One constant operand: algebraic identities, AND masks, MUL by 2^n, small ADD/SUB.
     if (a == .const_u256 or b_val == .const_u256) {
         const constant = if (a == .const_u256) a.const_u256 else b_val.const_u256;
         const other = if (a == .const_u256) b_val else a;
+        const subtrahend = instr.kind == .sub and b_val == .const_u256;
+        if (constant == 0) switch (instr.kind) {
+            .add, .or_, .xor => return vs.push(other),
+            .sub => if (subtrahend) return vs.push(other),
+            .mul, .and_ => {
+                vs.releaseVal(other);
+                return vs.pushConst(0);
+            },
+            else => {},
+        };
+        if (constant == std.math.maxInt(u256)) switch (instr.kind) {
+            .and_ => return vs.push(other),
+            .or_ => {
+                vs.releaseVal(other);
+                return vs.pushConst(std.math.maxInt(u256));
+            },
+            else => {},
+        };
         if (instr.kind == .and_) {
             const limbs = try vs.toRegs(other);
             const out = try lower.andConst(vs, limbs, constant);
@@ -77,7 +95,6 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
             }
         }
         // x + c, c + x and x - c for a small c: one immediate, no register.
-        const subtrahend = instr.kind == .sub and b_val == .const_u256;
         if ((instr.kind == .add or subtrahend) and constant != 0 and constant <= lower.max_small) {
             const limbs = try vs.toRegs(other);
             if (limbs[0] != vstack.zr) {
@@ -102,14 +119,25 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
         const out = try vs.alloc4();
         const slow = try cg.newLabel();
         const done = try cg.newLabel();
-        try cg.e.orr(vstack.T.a, la[1], la[2]);
-        try cg.e.orr(vstack.T.a, vstack.T.a, la[3]);
-        try cg.cbnz(vstack.T.a, slow);
-        try lower.mul1x4Into(vs, out, la[0], lb);
-        try cg.b(done);
-        cg.bind(slow);
-        try lower.mulInto(vs, out, la, lb);
+        // Signed 64x64 -> 128 sign-extended fast path: exact for every
+        // (a, b) in [INT64_MIN, INT64_MAX]^2 (covers both signed fixed-point
+        // weights and unsigned values < 2^63 in one 4-instruction path).
+        try cg.e.asrImm(vstack.T.a, la[0], 63);
+        try cg.e.cmp(la[1], vstack.T.a);
+        if (la[2] != la[1]) try cg.e.ccmp(la[2], vstack.T.a, 0, .eq);
+        if (la[3] != la[1]) try cg.e.ccmp(la[3], vstack.T.a, 0, .eq);
+        try cg.bcond(.ne, slow);
+        try cg.e.asrImm(vstack.T.b, lb[0], 63);
+        try cg.e.cmp(lb[1], vstack.T.b);
+        if (lb[2] != lb[1]) try cg.e.ccmp(lb[2], vstack.T.b, 0, .eq);
+        if (lb[3] != lb[1]) try cg.e.ccmp(lb[3], vstack.T.b, 0, .eq);
+        try cg.bcond(.ne, slow);
+        try cg.e.mul(out[0], la[0], lb[0]);
+        try cg.e.smulh(out[1], la[0], lb[0]);
+        try cg.e.asrImm(out[2], out[1], 63);
+        try cg.e.mov(out[3], out[2]);
         cg.bind(done);
+        try cg.mul_slows.append(cg.allocator, .{ .entry = slow, .done = done, .a = la, .b = lb, .out = out });
         vs.release(la);
         vs.release(lb);
         return vs.pushLimbs(out);
@@ -123,6 +151,32 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
     vs.release(la);
     vs.release(lb);
     try vs.pushLimbs(out);
+}
+
+/// Out-of-line cold stub for wide MUL(reg256, reg256): handles 1x4, 4x1,
+/// and full 4x4 without bloating hot loop bodies.
+pub fn emitMulSlow(cg: *Codegen, m: codegen.MulSlow) Error!void {
+    const e = &cg.e;
+    cg.bind(m.entry);
+    const try_b_narrow = try cg.newLabel();
+    const full = try cg.newLabel();
+    // 1x4 when a fits in u64.
+    try e.orr(vstack.T.a, m.a[1], m.a[2]);
+    try e.orr(vstack.T.a, vstack.T.a, m.a[3]);
+    try cg.cbnz(vstack.T.a, try_b_narrow);
+    try lower.mul1x4Into(&cg.vs, m.out, m.a[0], m.b);
+    try cg.b(m.done);
+    // 4x1 when b fits in u64.
+    cg.bind(try_b_narrow);
+    try e.orr(vstack.T.b, m.b[1], m.b[2]);
+    try e.orr(vstack.T.b, vstack.T.b, m.b[3]);
+    try cg.cbnz(vstack.T.b, full);
+    try lower.mul1x4Into(&cg.vs, m.out, m.b[0], m.a);
+    try cg.b(m.done);
+    // Full 4x4 fallback.
+    cg.bind(full);
+    try lower.mulInto(&cg.vs, m.out, m.a, m.b);
+    try cg.b(m.done);
 }
 
 pub fn emitNot(cg: *Codegen) Error!void {
@@ -172,7 +226,7 @@ pub fn emitByte(cg: *Codegen) Error!void {
     try vs.pushLimbs(out);
 }
 
-/// SHL and SHR by a constant are inline; a variable shift calls the helper.
+/// SHL, SHR and SAR by a constant are inline; a variable shift calls the helper.
 pub fn emitShift(cg: *Codegen, instr: Instr) Error!void {
     const vs = &cg.vs;
     const shift = vs.peek(0) orelse return error.UnsupportedOpcode;
@@ -183,6 +237,12 @@ pub fn emitShift(cg: *Codegen, instr: Instr) Error!void {
         const folded = lower.fold(instr.op, shift.const_u256, value.const_u256) orelse return error.UnsupportedOpcode;
         return vs.pushConst(folded);
     }
+    if (instr.op == 0x1D) {
+        const limbs = try vs.toRegs(value);
+        const out = try lower.sarConst(vs, limbs, shift.const_u256);
+        vs.release(limbs);
+        return vs.pushLimbs(out);
+    }
     if (shift.const_u256 >= 256) {
         vs.releaseVal(value);
         return vs.pushConst(0);
@@ -192,6 +252,82 @@ pub fn emitShift(cg: *Codegen, instr: Instr) Error!void {
     const out = if (instr.op == 0x1B) try lower.shlConst(vs, limbs, amount) else try lower.shrConst(vs, limbs, amount);
     vs.release(limbs);
     try vs.pushLimbs(out);
+}
+
+/// SIGNEXTEND(byte_index, value): constant byte index is inline (0..30), else helper.
+pub fn emitSignExtend(cg: *Codegen, instr: Instr) Error!void {
+    const vs = &cg.vs;
+    const idx = vs.peek(0) orelse return error.UnsupportedOpcode;
+    if (idx != .const_u256) return pureHelper(cg, instr);
+    _ = try cg.popVal();
+    const value = try cg.popVal();
+    if (value == .const_u256) {
+        const folded = lower.fold(0x0B, idx.const_u256, value.const_u256) orelse return error.UnsupportedOpcode;
+        return vs.pushConst(folded);
+    }
+    if (idx.const_u256 >= 31) {
+        return vs.push(value);
+    }
+    const limbs = try vs.toRegs(value);
+    const out = try lower.signExtendConst(vs, limbs, @intCast(idx.const_u256));
+    vs.release(limbs);
+    try vs.pushLimbs(out);
+}
+
+fn expByteLen(e: u256) u64 {
+    if (e == 0) return 0;
+    return (@as(u64, 256 - @clz(e)) + 7) >> 3;
+}
+
+fn powMod256(base_in: u256, exp_in: u256) u256 {
+    var result: u256 = 1;
+    var base: u256 = base_in;
+    var exp: u256 = exp_in;
+    while (exp != 0) : (exp >>= 1) {
+        if ((exp & 1) != 0) result *%= base;
+        base *%= base;
+    }
+    return result;
+}
+
+/// EXP(base, exponent): folds constant exponents (const^const, x^0, x^1, x^2)
+/// with exact EIP-160 dynamic byte gas; falls back to the helper otherwise.
+pub fn emitExp(cg: *Codegen, instr: Instr) Error!void {
+    const vs = &cg.vs;
+    const base_peek = vs.peek(0) orelse return error.UnsupportedOpcode;
+    const exp_peek = vs.peek(1) orelse return error.UnsupportedOpcode;
+    if (exp_peek == .const_u256) {
+        const exp = exp_peek.const_u256;
+        const dyn_gas: u64 = expByteLen(exp) * @as(u64, cg.exp_byte_gas);
+        if (base_peek == .const_u256) {
+            _ = try cg.popVal();
+            _ = try cg.popVal();
+            try cg.chargeGas(dyn_gas);
+            return vs.pushConst(powMod256(base_peek.const_u256, exp));
+        }
+        if (exp == 0) {
+            const base = try cg.popVal();
+            _ = try cg.popVal();
+            vs.releaseVal(base);
+            return vs.pushConst(1);
+        }
+        if (exp == 1) {
+            const base = try cg.popVal();
+            _ = try cg.popVal();
+            try cg.chargeGas(dyn_gas);
+            return vs.push(base);
+        }
+        if (exp == 2) {
+            const base = try cg.popVal();
+            _ = try cg.popVal();
+            try cg.chargeGas(dyn_gas);
+            const la = try vs.toRegs(base);
+            const out = try lower.mul(vs, la, la);
+            vs.release(la);
+            return vs.pushLimbs(out);
+        }
+    }
+    return cg.ctxCall(instr.shape().helper, cg.exp_byte_gas, 2, 1);
 }
 
 const Fused = struct { inverted: bool, target: u256, next_pc: u32 };
@@ -226,6 +362,48 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
         const folded = lower.fold(instr.op, a.const_u256, b_val.const_u256) orelse return error.UnsupportedOpcode;
         try vs.pushConst(folded);
         return instr.next();
+    }
+    // Fast paths for comparing against a small constant (< 4096) without allocating a register.
+    if (!unary and (a == .const_u256 or b_val == .const_u256)) {
+        const a_const = a == .const_u256;
+        const c = if (a_const) a.const_u256 else b_val.const_u256;
+        const other = if (a_const) b_val else a;
+        if (instr.kind == .eq and c == 0) {
+            const lo = try vs.toRegs(other);
+            if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
+                if (vs.len() <= codegen.max_edge_window) {
+                    const combined = try fast_paths.orLimbs(cg, &lo);
+                    vs.release(lo);
+                    try cg.branchZero(combined, !fused.inverted, fused.target);
+                    return fused.next_pc;
+                }
+            }
+            try lower.testZero(vs, lo);
+            vs.release(lo);
+            if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
+                try cg.branchTo(if (fused.inverted) .ne else .eq, fused.target);
+                return fused.next_pc;
+            }
+            try vs.pushLimbs(try lower.boolean(vs, .eq));
+            return instr.next();
+        }
+        if (c < 4096 and other.isNarrow() and (instr.kind == .eq or instr.kind == .lt or instr.kind == .gt)) {
+            const lo = try vs.toRegs(other);
+            const cond: a64.Cond = switch (instr.kind) {
+                .eq => .eq,
+                .lt => if (a_const) .hi else .lo, // c < other <=> other > c (.hi); other < c (.lo)
+                .gt => if (a_const) .lo else .hi, // c > other <=> other < c (.lo); other > c (.hi)
+                else => unreachable,
+            };
+            try cg.e.cmpImm(lo[0], @intCast(c));
+            vs.release(lo);
+            if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
+                try cg.branchTo(if (fused.inverted) cond.invert() else cond, fused.target);
+                return fused.next_pc;
+            }
+            try vs.pushLimbs(try lower.boolean(vs, cond));
+            return instr.next();
+        }
     }
     const la = try vs.toRegs(a);
     if (unary) {

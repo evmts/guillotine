@@ -289,6 +289,10 @@ pub fn Evm(config: EvmConfig) type {
         /// Scoped runtime balance-check bypass (used by `tx_runner` when
         /// `Transaction.disable_balance_check == true` on a normal `Evm`).
         skip_balance_checks: bool = false,
+        /// `kzg_setup.deinitGeneration()` observed when this EVM was initialized.
+        /// If the host calls `kzg_setup.deinit()` afterwards, `0x0A` reports
+        /// `error.TrustedSetupNotLoaded` instead of silently reloading it.
+        kzg_deinit_gen: u64 = 0,
 
         /// Initialize a new EVM instance.
         ///
@@ -312,7 +316,6 @@ pub fn Evm(config: EvmConfig) type {
         /// the ~72 KiB struct (most of which is the uninitialized `call_stack`).
         pub fn initInPlace(self: *Self, allocator: std.mem.Allocator, database: ?*Db, block_info: BlockInfo, context: TransactionContext, gas_price: ?u256, origin: primitives.Address) !void {
             const db = database orelse return error.DatabaseRequired;
-            if (comptime kzg_required) try kzg_setup.init();
             const effective_gas_price = gas_price orelse config.eips.effective_gas_price(
                 block_info.base_fee,
                 context.max_fee_per_gas orelse return error.GasPriceRequired,
@@ -373,6 +376,7 @@ pub fn Evm(config: EvmConfig) type {
             self.inspector = if (config.InspectorType == void) {} else null;
             self.jit_bridge = if (config.enable_jit) .{} else {};
             self.skip_balance_checks = false;
+            self.kzg_deinit_gen = if (comptime kzg_required) kzg_setup.deinitGeneration() else 0;
 
             // `self` moves when returned by `init`, so the arena's tracer pointer is set at
             // the start of each call (`callImpl`), when the address is final.
@@ -408,38 +412,54 @@ pub fn Evm(config: EvmConfig) type {
         const FrameStackPool = struct {
             /// The whole stack buffer, sentinel word included (`Stack.buffer_len`).
             const Buffer = Frame.StackBuffer;
+            /// Each chunk entry is 64-byte aligned so every slice in a chunk satisfies
+            /// `Frame.StackBuffer` (`*align(64) [Stack.buffer_len]WordType`).
+            const ChunkEntry = struct {
+                words: [Frame.Stack.buffer_len]Frame.WordType align(64),
+            };
+            /// Number of stacks allocated per contiguous chunk (avoids per-depth mmap
+            /// syscalls when `Stack.buffer_len * 32` exceeds allocator slab limits).
+            const chunk_len = 16;
             /// Number of outermost call depths served from caller-owned native-stack buffers.
             const inline_depths = 2;
-            /// Free stacks kept after a transaction (512 KiB). A deeper call chain
-            /// frees the rest when its transaction ends.
+            /// Free stacks kept after a transaction. Must be a multiple of `chunk_len`.
             pub const max_retained = 64;
 
+            comptime {
+                if (max_retained % chunk_len != 0) @compileError("max_retained must be a multiple of chunk_len");
+                if (@alignOf(ChunkEntry) < 64) @compileError("ChunkEntry must stay 64-byte aligned");
+            }
+
             allocator: std.mem.Allocator,
+            /// Contiguous backing chunks owning the heap stack buffers.
+            chunks: std.ArrayList(*align(64) [chunk_len]ChunkEntry) = .empty,
             /// Heap-allocated stacks for frames deeper than `inline_depths` (or depth 0
             /// when no native-stack root buffers are installed).
             stacks: std.ArrayList(Buffer) = .empty,
             in_use: usize = 0,
             /// Optional caller-owned stack buffers for depths `0..inline_depths`,
-            /// installed on the native stack of `callImpl` so `Evm` stays compact and
-            /// single- and two-frame calls perform zero heap allocations or `mmap`s.
+            /// installed on the native stack of `callImpl` / `runInnerWithRoots` so `Evm`
+            /// stays compact and shallow calls perform zero heap allocations or `mmap`s.
             roots: ?[inline_depths]Buffer = null,
 
             fn initInPlace(self: *FrameStackPool, allocator: std.mem.Allocator) void {
                 self.allocator = allocator;
+                self.chunks = .empty;
                 self.stacks = .empty;
                 self.in_use = 0;
                 self.roots = null;
             }
 
             fn deinit(self: *FrameStackPool) void {
-                for (self.stacks.items) |buffer| self.allocator.free(buffer);
+                for (self.chunks.items) |chunk| self.allocator.free(chunk);
+                self.chunks.deinit(self.allocator);
                 self.stacks.deinit(self.allocator);
                 self.in_use = 0;
                 self.roots = null;
             }
 
             /// Take the next stack, using `roots` for shallow depths when available and
-            /// allocating a heap stack only when every retained stack is in use.
+            /// allocating a heap stack chunk only when every retained stack is in use.
             fn acquire(self: *FrameStackPool) error{OutOfMemory}!Buffer {
                 const depth = self.in_use;
                 if (self.roots) |roots| {
@@ -451,9 +471,15 @@ pub fn Evm(config: EvmConfig) type {
                 const heap_index = if (self.roots != null) depth - inline_depths else depth;
                 if (heap_index == self.stacks.items.len) {
                     @branchHint(.unlikely);
+                    const chunk_idx = heap_index / chunk_len;
+                    const slot_in_chunk = heap_index % chunk_len;
                     try self.stacks.ensureUnusedCapacity(self.allocator, 1);
-                    const words = try self.allocator.alignedAlloc(Frame.WordType, .@"64", Frame.Stack.buffer_len);
-                    self.stacks.appendAssumeCapacity(words[0..Frame.Stack.buffer_len]);
+                    if (chunk_idx == self.chunks.items.len) {
+                        try self.chunks.ensureUnusedCapacity(self.allocator, 1);
+                        const chunk = try self.allocator.alignedAlloc(ChunkEntry, .@"64", chunk_len);
+                        self.chunks.appendAssumeCapacity(chunk[0..chunk_len]);
+                    }
+                    self.stacks.appendAssumeCapacity(&self.chunks.items[chunk_idx][slot_in_chunk].words);
                 }
                 const buffer = self.stacks.items[heap_index];
                 self.in_use = depth + 1;
@@ -466,13 +492,18 @@ pub fn Evm(config: EvmConfig) type {
                 self.in_use -|= 1;
             }
 
-            /// Free the heap stacks beyond `max_retained` that no frame uses.
+            /// Free the heap stacks and chunks beyond `max_retained` that no frame uses.
             fn trim(self: *FrameStackPool) void {
                 const live_heap = if (self.roots != null) self.in_use -| inline_depths else self.in_use;
-                while (self.stacks.items.len > @max(live_heap, max_retained)) {
-                    const buffer = self.stacks.items[self.stacks.items.len - 1];
-                    self.stacks.items.len -= 1;
-                    self.allocator.free(buffer);
+                const keep = @max(live_heap, max_retained);
+                if (self.stacks.items.len > keep) {
+                    self.stacks.items.len = keep;
+                }
+                const used_chunks = (self.stacks.items.len + chunk_len - 1) / chunk_len;
+                while (self.chunks.items.len > used_chunks) {
+                    const chunk = self.chunks.items[self.chunks.items.len - 1];
+                    self.chunks.items.len -= 1;
+                    self.allocator.free(chunk);
                 }
             }
         };
@@ -1749,6 +1780,30 @@ pub fn Evm(config: EvmConfig) type {
             return null;
         }
 
+        /// Run a top-level inner message (used by `tx_runner`) with native-stack
+        /// root stack buffers and stack-overflow guard installed, matching `call()`.
+        pub fn runInnerWithRoots(self: *Self, params: CallParams) CallResult {
+            var root_stack0: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
+            var root_stack1: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
+            const prev_roots = self.frame_stacks.roots;
+            self.frame_stacks.roots = .{ &root_stack0, &root_stack1 };
+            defer self.frame_stacks.roots = prev_roots;
+
+            const prev_limit = self.native_stack_limit;
+            if (prev_limit == 0) {
+                if (comptime native_stack.supported) {
+                    if (native_stack.lowAddress()) |low| {
+                        const here = @frameAddress();
+                        if (here > low and here - low >= inline_stack_minimum) {
+                            self.native_stack_limit = low + native_stack_reserve;
+                        }
+                    }
+                }
+            }
+            defer self.native_stack_limit = prev_limit;
+            return self.inner_call(params);
+        }
+
         fn callImpl(self: *Self, params: CallParams) CallResult {
             self.tracer.assert(self.depth == 0, "call() should only be called at top level");
             var root_stack0: [Frame.Stack.buffer_len]Frame.WordType align(64) = undefined;
@@ -2562,13 +2617,35 @@ pub fn Evm(config: EvmConfig) type {
             return creation_nonce;
         }
 
-        /// True when a contract cannot be created at `address`: the account there has a
-        /// nonzero nonce or code (EIP-684), or holds storage (EIP-7610).
-        fn createCollides(self: *Self, address: primitives.Address) !bool {
-            if (try self.database.get_account(address.bytes)) |existing| {
-                if (existing.nonce != 0 or existing.has_code()) return true;
+        const CreatePrecheck = struct {
+            existing: ?Account,
+            collides: bool,
+        };
+
+        /// Single-lookup EIP-684 + EIP-7610 collision check returning the existing account
+        /// so `executeCreateInternal` avoids redundant `account_exists`/`get_account` probes.
+        fn checkCreateCollision(self: *Self, address: primitives.Address) !CreatePrecheck {
+            const existing = try self.database.get_account(address.bytes);
+            if (existing) |acc| {
+                if (acc.nonce != 0 or acc.has_code()) return .{ .existing = existing, .collides = true };
+                const zero_root = @as([32]u8, @splat(0));
+                const empty_root = [_]u8{
+                    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6,
+                    0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
+                    0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0,
+                    0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+                };
+                if (!std.mem.eql(u8, &acc.storage_root, &zero_root) and
+                    !std.mem.eql(u8, &acc.storage_root, &empty_root))
+                {
+                    return .{ .existing = existing, .collides = true };
+                }
             }
-            return try self.database.has_storage(address.bytes);
+            const has_slots = if (comptime @hasDecl(Db, "has_storage_slots_only"))
+                self.database.has_storage_slots_only(address.bytes)
+            else
+                try self.database.has_storage(address.bytes);
+            return .{ .existing = existing, .collides = has_slots };
         }
 
         /// Execute CREATE operation (inlined)
@@ -2618,8 +2695,8 @@ pub fn Evm(config: EvmConfig) type {
             const snapshot_id = try self.journal.create_snapshot();
             const db_snapshot_id = try self.database.create_snapshot();
 
-            const existed_before = self.database.account_exists(contract_address.bytes);
-            if (try self.createCollides(contract_address)) {
+            const precheck = try self.checkCreateCollision(contract_address);
+            if (precheck.collides) {
                 self.journal.revert_to_snapshot(snapshot_id);
                 try self.database.revert_to_snapshot(db_snapshot_id);
                 return CallResult.failed(retained);
@@ -2632,7 +2709,7 @@ pub fn Evm(config: EvmConfig) type {
                 .contract_address = contract_address,
                 .snapshot_id = snapshot_id,
                 .db_snapshot_id = db_snapshot_id,
-                .existed_before = existed_before,
+                .existing = precheck.existing,
             }) catch |err| {
                 self.noteHostFailure(err);
                 self.journal.revert_to_snapshot(snapshot_id);
@@ -2679,12 +2756,18 @@ pub fn Evm(config: EvmConfig) type {
             const retained: u64 = if (!is_transaction and (comptime config.eips.is_eip_active(150))) remaining_gas / 64 else 0;
             const forwarded: u64 = remaining_gas - retained;
 
-            const keccak_asm = @import("crypto").keccak_asm;
+            const keccak_fast = @import("crypto").keccak_fast;
             var init_code_hash_bytes: [32]u8 = undefined;
-            try keccak_asm.keccak256(params.init_code, &init_code_hash_bytes);
-            var salt_bytes: [32]u8 = undefined;
-            std.mem.writeInt(u256, &salt_bytes, params.salt, .big);
-            const contract_address = primitives.Address.getCreate2Address(params.caller, salt_bytes, init_code_hash_bytes);
+            keccak_fast.keccak256Bytes(params.init_code, &init_code_hash_bytes);
+            var create2_buf: [85]u8 = undefined;
+            create2_buf[0] = 0xff;
+            @memcpy(create2_buf[1..21], &params.caller.bytes);
+            std.mem.writeInt(u256, create2_buf[21..53], params.salt, .big);
+            @memcpy(create2_buf[53..85], &init_code_hash_bytes);
+            var addr_hash: [32]u8 = undefined;
+            keccak_fast.keccak256Bytes(&create2_buf, &addr_hash);
+            var contract_address: primitives.Address = undefined;
+            @memcpy(&contract_address.bytes, addr_hash[12..32]);
             // execution-specs generic_create: a creation refused for the depth limit, balance
             // or nonce limit returns the gas it would have forwarded; the CREATE2 charge
             // stays spent.
@@ -2704,8 +2787,8 @@ pub fn Evm(config: EvmConfig) type {
             const snapshot_id = try self.journal.create_snapshot();
             const db_snapshot_id = try self.database.create_snapshot();
 
-            const existed_before = self.database.account_exists(contract_address.bytes);
-            if (try self.createCollides(contract_address)) {
+            const precheck = try self.checkCreateCollision(contract_address);
+            if (precheck.collides) {
                 self.journal.revert_to_snapshot(snapshot_id);
                 try self.database.revert_to_snapshot(db_snapshot_id);
                 return CallResult.failed(retained);
@@ -2719,7 +2802,7 @@ pub fn Evm(config: EvmConfig) type {
                 .contract_address = contract_address,
                 .snapshot_id = snapshot_id,
                 .db_snapshot_id = db_snapshot_id,
-                .existed_before = existed_before,
+                .existing = precheck.existing,
             }) catch |err| {
                 self.noteHostFailure(err);
                 self.journal.revert_to_snapshot(snapshot_id);
@@ -2749,14 +2832,14 @@ pub fn Evm(config: EvmConfig) type {
             contract_address: primitives.Address,
             snapshot_id: Journal.SnapshotIdType,
             db_snapshot_id: u64,
-            existed_before: bool,
+            existing: ?Account,
         }) !CallResult {
             try self.created_contracts.mark_created(args.contract_address);
             // execution-specs process_create_message: from Spurious Dragon (EIP-161) the new
             // account's nonce becomes 1 before the value transfer and init code run, so a
             // CREATE inside the init code derives its address from nonce 1 and leaves 2.
             if (comptime eip161_active) {
-                var created = (try self.database.get_account(args.contract_address.bytes)) orelse Account.zero();
+                var created = args.existing orelse Account.zero();
                 try self.journal.record_nonce_change(args.snapshot_id, args.contract_address, created.nonce);
                 created.nonce += 1;
                 try self.database.set_account(args.contract_address.bytes, created);
@@ -2798,9 +2881,10 @@ pub fn Evm(config: EvmConfig) type {
                 try self.database.revert_to_snapshot(args.db_snapshot_id);
                 return failedWithTrace(result.trace);
             } orelse Account.zero();
-            if (!args.existed_before) {
+            if (args.existing == null) {
                 try self.journal.record_account_created(args.snapshot_id, args.contract_address);
             }
+            var deployed_code: ?struct { hash: [32]u8, bytes: []const u8 } = null;
             if (result.output.len > 0) {
                 // EIP-3541: Reject new contract code starting with the 0xEF byte
                 if (config.eips.eip_3541_should_reject_create_with_ef_bytecode(result.output)) {
@@ -2821,7 +2905,16 @@ pub fn Evm(config: EvmConfig) type {
                 const deposit_cost: u64 = @as(u64, @intCast(result.output.len)) * primitives.GasConstants.CreateDataGas;
                 if (result.gas_left >= deposit_cost) {
                     result.gas_left -= deposit_cost;
-                    const stored_hash = self.database.set_code(result.output) catch |err| {
+                    const stored_hash = if (comptime @hasDecl(Db, "set_code_and_slice")) blk: {
+                        const stored = self.database.set_code_and_slice(result.output) catch |err| {
+                            self.noteHostFailure(err);
+                            self.journal.revert_to_snapshot(args.snapshot_id);
+                            try self.database.revert_to_snapshot(args.db_snapshot_id);
+                            return failedWithTrace(result.trace);
+                        };
+                        deployed_code = .{ .hash = stored.hash, .bytes = stored.bytes };
+                        break :blk stored.hash;
+                    } else self.database.set_code(result.output) catch |err| {
                         self.noteHostFailure(err);
                         self.journal.revert_to_snapshot(args.snapshot_id);
                         try self.database.revert_to_snapshot(args.db_snapshot_id);
@@ -2841,6 +2934,11 @@ pub fn Evm(config: EvmConfig) type {
                 try self.database.revert_to_snapshot(args.db_snapshot_id);
                 return failedWithTrace(result.trace);
             };
+            if (comptime @hasDecl(Db, "rememberCode")) {
+                if (deployed_code) |dep| {
+                    self.database.rememberCode(args.contract_address.bytes, dep.hash, dep.bytes);
+                }
+            }
 
             // The creation's snapshot stays open: `inner_call` commits it once the
             // result below exists and the caller's return data is stored, so a
@@ -3117,7 +3215,7 @@ pub fn Evm(config: EvmConfig) type {
             };
 
             /// Direct-mapped tag filter size for cold calls in Tier 0.
-            const seen_cold_len: usize = if (max_entries >= 1024) 4096 else 64;
+            const seen_cold_len: usize = if (max_entries >= 1024) 1024 else 64;
             /// Number of cold calls before admitting a contract into `DispatchCache`
             /// to share its `JumpDests` bitmap across subsequent calls.
             const cold_admit_calls: u32 = 2;
@@ -3807,7 +3905,12 @@ pub fn Evm(config: EvmConfig) type {
                 switch (Baseline.executeCold(
                     &frame,
                     code.bytes,
-                    .{ .address = address, .code_hash = code.hash, .allow_promote = fits_pc and !tracing_enabled },
+                    .{
+                        .address = address,
+                        .code_hash = code.hash,
+                        .allow_promote = fits_pc and !tracing_enabled,
+                        .has_sentinel = code.hash != null and comptime (@hasDecl(Db, "code_has_stop_sentinel") and Db.code_has_stop_sentinel),
+                    },
                     &self.block_scratch,
                     arena_allocator,
                 )) {
@@ -4121,12 +4224,18 @@ pub fn Evm(config: EvmConfig) type {
             if (!precompiles.isPrecompile(address, config.eips.hardfork)) return CallResult.failed(0);
 
             // Without the trusted setup the point evaluation precompile cannot tell a
-            // valid proof from an invalid one. That is the host's failure, never an
-            // invalid input: `init` loads the setup, so it is missing only when the
-            // host unloaded it or the target cannot load it.
+            // valid proof from an invalid one. Load it lazily on the first 0x0A call
+            // unless the host explicitly unloaded it after this EVM was initialized.
             if (comptime config.eips.hardfork.isAtLeast(.CANCUN)) {
                 if (address.equals(precompiles.POINT_EVALUATION_ADDRESS) and !kzg_setup.isInitialized()) {
-                    return error.TrustedSetupNotLoaded;
+                    if (comptime kzg_required) {
+                        if (kzg_setup.deinitGeneration() != self.kzg_deinit_gen) {
+                            return error.TrustedSetupNotLoaded;
+                        }
+                        kzg_setup.initPointEval() catch return error.TrustedSetupNotLoaded;
+                    } else {
+                        return error.TrustedSetupNotLoaded;
+                    }
                 }
             }
 
@@ -4146,12 +4255,41 @@ pub fn Evm(config: EvmConfig) type {
                 const gas_cost = precompiles.sha256.BASE_GAS + precompiles.sha256.PER_WORD_GAS * words;
                 if (gas < gas_cost) return CallResult.failed(0);
                 const buf = self.simulation_return orelse &self.inline_return;
-                std.crypto.hash.sha2.Sha256.hash(input, buf[0..32], .{});
+                precompiles.sha256.hash(input, buf[0..32]);
                 return CallResult{
                     .success = true,
                     .gas_left = gas - gas_cost,
                     .output = buf[0..32],
                 };
+            }
+
+            if (comptime config.eips.hardfork.isAtLeast(.OSAKA)) {
+                if (address.equals(precompiles.P256VERIFY_ADDRESS)) {
+                    const gas_cost = precompiles.p256verify.GAS_COST_EIP7951;
+                    if (gas < gas_cost) return CallResult.failed(0);
+                    const valid = input.len == precompiles.p256verify.INPUT_LENGTH and precompiles.p256verify.verify(
+                        input[0..32],
+                        input[32..64],
+                        input[64..96],
+                        input[96..128],
+                        input[128..160],
+                    );
+                    if (!valid) {
+                        return CallResult{
+                            .success = true,
+                            .gas_left = gas - gas_cost,
+                            .output = &.{},
+                        };
+                    }
+                    const buf = self.simulation_return orelse &self.inline_return;
+                    @memset(buf[0..31], 0);
+                    buf[31] = 1;
+                    return CallResult{
+                        .success = true,
+                        .gas_left = gas - gas_cost,
+                        .output = buf[0..32],
+                    };
+                }
             }
 
             const result = precompiles.execute(self.getCallArenaAllocator(), address, input, gas, config.eips.hardfork) catch |err| {

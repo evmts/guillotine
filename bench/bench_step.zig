@@ -194,7 +194,7 @@ fn nativeArchive(b: *std.Build, directory: std.Build.LazyPath, repository: std.B
     const cargo = b.addSystemCommand(&.{ "cargo", "build", "--release", "--locked", "--manifest-path" });
     cargo.addFileArg(directory.path(b, "native/Cargo.toml"));
     cargo.addFileInput(directory.path(b, "native/Cargo.lock"));
-    for ([_][]const u8{ "lib.rs", "bn254_wrapper.rs", "keccak_wrapper.rs" }) |file|
+    for ([_][]const u8{ "lib.rs", "bn254_wrapper.rs", "keccak_wrapper.rs", "p256_wrapper.rs" }) |file|
         cargo.addFileInput(repository.path(b, b.fmt("lib/voltaire/src/crypto/{s}", .{file})));
     const archive = cargo.addPrefixedOutputDirectoryArg("--target-dir=", "crypto");
     return archive.path(b, "release/libcrypto_wrappers.a");

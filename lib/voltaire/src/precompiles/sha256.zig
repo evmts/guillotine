@@ -1,7 +1,34 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const PrecompileError = @import("common.zig").PrecompileError;
 const PrecompileResult = @import("common.zig").PrecompileResult;
+
+const has_comptime_hw_sha = switch (builtin.cpu.arch) {
+    .aarch64 => builtin.zig_backend != .stage2_c and builtin.cpu.has(.aarch64, .sha2),
+    .x86_64 => builtin.zig_backend != .stage2_c and builtin.cpu.hasAll(.x86, &.{ .sha, .avx2 }),
+    else => false,
+};
+
+const use_blst_sha256 = !has_comptime_hw_sha and
+    builtin.target.cpu.arch != .wasm32 and
+    builtin.target.cpu.arch != .wasm64;
+
+extern "c" fn blst_sha256(out: *[32]u8, msg: [*]const u8, msg_len: usize) void;
+
+/// Hardware-accelerated SHA-256 hash into `out`.
+///
+/// Uses Zig's inlined ARMv8 SHA2 / x86 SHA-NI when enabled at compile time
+/// (zero call overhead on tiny inputs), and falls back to `libblst`'s
+/// runtime-dispatched CRYPTOGAMS SHA-NI / ARMv8 Crypto assembly on portable
+/// native builds so shared/FFI libraries never drop to scalar SHA-256.
+pub inline fn hash(input: []const u8, out: *[32]u8) void {
+    if (comptime use_blst_sha256) {
+        blst_sha256(out, input.ptr, input.len);
+    } else {
+        Sha256.hash(input, out, .{});
+    }
+}
 
 /// Gas costs for SHA256 precompile
 pub const BASE_GAS: u64 = 60;
@@ -22,10 +49,8 @@ pub fn execute(
         return error.OutOfGas;
     }
 
-    // std's Sha256 selects ARMv8 SHA2 or x86 SHA-NI at compile time when the
-    // target CPU has it, and hashes straight into the result buffer.
     const output = try allocator.alloc(u8, 32);
-    Sha256.hash(input, output[0..32], .{});
+    hash(input, output[0..32]);
 
     return PrecompileResult{
         .output = output,

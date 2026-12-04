@@ -37,6 +37,7 @@ pub fn createCargoBuildStep(b: *std.Build, optimize: std.builtin.OptimizeMode, t
         "src/crypto/lib.rs",
         "src/crypto/bn254_wrapper.rs",
         "src/crypto/keccak_wrapper.rs",
+        "src/crypto/p256_wrapper.rs",
     }) |path| cargo_build.addFileInput(b.path(path));
 
     // Always build Rust in release mode for FFI libraries

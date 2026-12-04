@@ -11,15 +11,22 @@
 const std = @import("std");
 const keccak_fast = @import("crypto").keccak_fast;
 
-pub const max_input_len: usize = 128;
-pub const num_entries: usize = 1 << 17; // 131,072 entries
+/// Maximum cached input length: 87 bytes covers 32B/64B Solidity mapping keys
+/// and 85B CREATE2 preimages while packing each entry into exactly 128 bytes
+/// (2 cache lines, power-of-2 indexing stride, zero padding).
+pub const max_input_len: usize = 87;
+pub const num_entries: usize = 1 << 17; // 131,072 entries (16 MiB demand-paged)
 const index_mask: usize = num_entries - 1;
 
 const Entry = struct {
     hash: u64,
-    digest: u256,
+    digest: u256 align(8),
     data: [max_input_len]u8,
     len: u8,
+
+    comptime {
+        if (@sizeOf(@This()) != 128) @compileError("keccak_cache.Entry must stay 128 bytes (2 cache lines)");
+    }
 };
 
 const CacheState = enum(u8) {

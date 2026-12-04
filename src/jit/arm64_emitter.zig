@@ -216,6 +216,9 @@ pub const Emitter = struct {
     pub fn umulh(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
         try self.rrr(0x9BC07C00, rd, rn, rm);
     }
+    pub fn smulh(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
+        try self.rrr(0x9B407C00, rd, rn, rm);
+    }
 
     /// UDIV Xd, Xn, Xm. A zero divisor gives 0, as EVM DIV does.
     pub fn udiv(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {

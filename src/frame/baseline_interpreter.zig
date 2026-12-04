@@ -239,7 +239,22 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             address: @FieldType(FrameType, "contract_address"),
             code_hash: ?[32]u8,
             allow_promote: bool,
+            has_sentinel: bool = false,
         };
+
+        const db_has_sentinel: bool = @hasDecl(FrameType.config.DatabaseType, "code_has_stop_sentinel") and
+            FrameType.config.DatabaseType.code_has_stop_sentinel;
+
+        /// Return a slice with the same bytes and length as `code` whose byte at
+        /// `result.ptr[result.len]` is guaranteed to be `0x00` (`STOP`). Zero-cost
+        /// when `has_sentinel` is true (database-owned `[:0]const u8` bytecode).
+        inline fn ensureSentinel(code: []const u8, has_sentinel: bool, scratch: std.mem.Allocator) Blocks.Error![]const u8 {
+            if (has_sentinel or code.len == 0) return code;
+            const buf = scratch.alloc(u8, code.len + 1) catch return error.AllocationError;
+            @memcpy(buf[0..code.len], code);
+            buf[code.len] = 0x00;
+            return buf[0..code.len];
+        }
 
         /// One entry per opcode byte.
         pub const op_table: [256]OpInfo = table: {
@@ -481,8 +496,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             emit: *Blocks.Scratch,
             scratch: std.mem.Allocator,
         ) Outcome {
-            if (blocks) |schedule| return executeWithSchedule(frame, code, schedule, emit, scratch, null, 0, false);
-            return executePureTier0(frame, code, .{ .address = frame.contract_address, .code_hash = null, .allow_promote = false }, emit, scratch);
+            if (blocks) |schedule| return executeWithSchedule(frame, code, schedule, emit, scratch, null, 0, false, db_has_sentinel);
+            return executePureTier0(frame, code, .{ .address = frame.contract_address, .code_hash = null, .allow_promote = false, .has_sentinel = false }, emit, scratch);
         }
 
         pub fn executeCold(
@@ -507,19 +522,20 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             scratch: std.mem.Allocator,
         ) Outcome {
             comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
+            const safe_code = ensureSentinel(code, db_has_sentinel, scratch) catch |err| return .{ .fault = err };
             const evm = frame.getEvm();
             frame.database = @ptrCast(evm.database);
-            frame.code = code;
+            frame.code = safe_code;
             frame.blocks = @ptrCast(schedule);
 
             var ctx = Tco.Context{
-                .code_end = code.ptr + code.len,
+                .code_end = safe_code.ptr + safe_code.len,
                 .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
                 .stack_limit = frame.stack.buf_ptr,
                 .frame = frame,
                 .evm = evm,
-                .code_ptr = code.ptr,
-                .code_len = code.len,
+                .code_ptr = safe_code.ptr,
+                .code_len = safe_code.len,
                 .jd_bits = schedule.jumpdests.bits.ptr,
                 .shared_jd = &schedule.jumpdests,
                 .scratch = scratch,
@@ -529,7 +545,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             const exit = Tco.run(&ctx);
             if (ctx.promoted) {
                 @branchHint(.unlikely);
-                return executeWithSchedule(frame, code, schedule, emit, scratch, null, ctx.promote_pc, true);
+                return executeWithSchedule(frame, safe_code, schedule, emit, scratch, null, ctx.promote_pc, true, true);
             }
             return .{ .exit = exit };
         }
@@ -542,7 +558,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             scratch: std.mem.Allocator,
             left: Blocks.Exit,
         ) Outcome {
-            return executeWithSchedule(frame, code, blocks, emit, scratch, left, 0, false);
+            return executeWithSchedule(frame, code, blocks, emit, scratch, left, 0, false, db_has_sentinel);
         }
 
         /// Lazy JUMPDEST cache + per-edge `(pc, target)` backward-jump loop detector for pure Tier 0.
@@ -551,7 +567,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         /// Large contracts require more back-edge iterations before paying `BlockSchedule` promotion.
         pub const ColdJumpState = struct {
             const BackSlot = struct { edge: u64 = 0, hits: u8 = 0 };
-            inline_jd: [4]u32 = undefined,
+            inline_jd: [8]u32 = undefined,
             inline_jd_len: u8 = 0,
             back_hits: [8]BackSlot = @splat(.{}),
             own_jumpdests: ?JumpDests = null,
@@ -563,7 +579,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                 const edge: u64 = (@as(u64, @as(u32, @truncate(pc))) << 32) | @as(u32, @truncate(target));
                 const idx: usize = ((target >> 2) ^ (pc >> 2)) & 7;
                 const slot = &self.back_hits[idx];
-                const threshold: u8 = if (code_len >= 8192) 16 else if (large_cache) 8 else 2;
+                const threshold: u8 = if (code_len >= 8192) 6 else if (large_cache) 4 else 2;
                 if (slot.edge == edge) {
                     slot.hits +|= 1;
                     if (slot.hits >= threshold) looping.* = true;
@@ -572,13 +588,10 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                 }
             }
 
-            noinline fn ensureBitmap(self: *ColdJumpState, code_len: usize, inline_bits: []u8, scratch: std.mem.Allocator) ?*JumpDests {
+            noinline fn ensureBitmap(self: *ColdJumpState, code_len: usize, scratch: std.mem.Allocator) ?*JumpDests {
                 if (self.own_jumpdests == null) {
                     const needed = JumpDests.bitmapLen(code_len);
-                    const bits: []u8 = if (needed <= inline_bits.len)
-                        inline_bits
-                    else
-                        scratch.alloc(u8, needed) catch return null;
+                    const bits = scratch.alloc(u8, needed) catch return null;
                     var jd = JumpDests.init(code_len, bits);
                     for (self.inline_jd[0..self.inline_jd_len]) |prev| jd.mark(prev);
                     self.own_jumpdests = jd;
@@ -591,7 +604,6 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                 code: []const u8,
                 target: usize,
                 pc: usize,
-                inline_bits: []u8,
                 scratch: std.mem.Allocator,
                 looping: *bool,
             ) enum { valid, invalid, allocation_error } {
@@ -614,12 +626,12 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                                 self.inline_jd_len += 1;
                                 return .valid;
                             }
-                            const jd = self.ensureBitmap(code.len, inline_bits, scratch) orelse return .allocation_error;
+                            const jd = self.ensureBitmap(code.len, scratch) orelse return .allocation_error;
                             jd.mark(target);
                             return .valid;
                         },
                         .need_scan => {
-                            const jd = self.ensureBitmap(code.len, inline_bits, scratch) orelse return .allocation_error;
+                            const jd = self.ensureBitmap(code.len, scratch) orelse return .allocation_error;
                             if (!jd.contains(code, target)) return .invalid;
                             if (target <= pc) self.noteBackJump(pc, target, code.len, looping);
                             return .valid;
@@ -647,19 +659,20 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             scratch: std.mem.Allocator,
         ) Outcome {
             comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
+            const safe_code = ensureSentinel(code, cold_target.has_sentinel, scratch) catch |err| return .{ .fault = err };
             const evm = frame.getEvm();
             frame.database = @ptrCast(evm.database);
-            frame.code = code;
+            frame.code = safe_code;
             frame.blocks = null;
 
             var ctx = Tco.Context{
-                .code_end = code.ptr + code.len,
+                .code_end = safe_code.ptr + safe_code.len,
                 .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
                 .stack_limit = frame.stack.buf_ptr,
                 .frame = frame,
                 .evm = evm,
-                .code_ptr = code.ptr,
-                .code_len = code.len,
+                .code_ptr = safe_code.ptr,
+                .code_len = safe_code.len,
                 .scratch = scratch,
                 .allow_promote = cold_target.allow_promote,
                 .bridge = .{ .{ .opcode_handler = &landing }, .{ .opcode_handler = &landing } },
@@ -667,7 +680,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             const exit = Tco.run(&ctx);
             if (ctx.promoted) {
                 @branchHint(.unlikely);
-                return promoteAndRun(frame, evm, code, cold_target, emit, scratch, frame.stack.stack_ptr, frame.gas_remaining, ctx.promote_pc);
+                return promoteAndRun(frame, evm, safe_code, cold_target, emit, scratch, frame.stack.stack_ptr, frame.gas_remaining, ctx.promote_pc);
             }
             return .{ .exit = exit };
         }
@@ -694,7 +707,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             }
             frame.stack.stack_ptr = sp;
             frame.gas_remaining = gas;
-            return executeWithSchedule(frame, code, promoted.blocks, emit, scratch, null, start_pc, true);
+            return executeWithSchedule(frame, code, promoted.blocks, emit, scratch, null, start_pc, true, true);
         }
 
         /// Tier 0 + Tier 1 block-schedule driver. Published blocks run in Tier 1;
@@ -709,21 +722,23 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             initial_exit: ?Blocks.Exit,
             start_pc: usize,
             eager_publish: bool,
+            has_sentinel: bool,
         ) Outcome {
             comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
+            const safe_code = ensureSentinel(code, has_sentinel, scratch) catch |err| return .{ .fault = err };
             const evm = frame.getEvm();
             frame.database = @ptrCast(evm.database);
-            frame.code = code;
+            frame.code = safe_code;
             frame.blocks = @ptrCast(schedule);
 
-            const code_len = code.len;
+            const code_len = safe_code.len;
             var block_ctx = TcoBlock.Context{
-                .code_end = code.ptr + code_len,
+                .code_end = safe_code.ptr + code_len,
                 .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
                 .stack_limit = frame.stack.buf_ptr,
                 .frame = frame,
                 .evm = evm,
-                .code_ptr = code.ptr,
+                .code_ptr = safe_code.ptr,
                 .code_len = code_len,
                 .schedule_jd = &schedule.jumpdests,
                 .scratch = scratch,
@@ -740,19 +755,19 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                     pending_exit = null;
                     if (left.kind != .fall) {
                         const target = std.math.cast(usize, left.pc) orelse code_len;
-                        if (!schedule.jumpdests.contains(code, target)) return .{ .exit = .invalid_jump };
+                        if (!schedule.jumpdests.contains(safe_code, target)) return .{ .exit = .invalid_jump };
                     }
                     pc = @intCast(left.pc);
                     if (pc >= code_len) return .{ .exit = .stop };
-                    ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
+                    ready = schedule.visit(emit, safe_code, pc) catch |err| return .{ .fault = err };
                     if (ready) |target_head| schedule.link(left, target_head);
                 } else {
                     if (pc >= code_len) return .{ .exit = .stop };
                     if (eager) {
                         eager = false;
-                        ready = schedule.visitEager(emit, code, pc) catch |err| return .{ .fault = err };
+                        ready = schedule.visitEager(emit, safe_code, pc) catch |err| return .{ .fault = err };
                     } else {
-                        ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
+                        ready = schedule.visit(emit, safe_code, pc) catch |err| return .{ .fault = err };
                     }
                 }
                 while (ready) |head| {
@@ -760,11 +775,11 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                     const left = schedule.takeExit() orelse return .{ .exit = code_exit };
                     if (left.kind != .fall) {
                         const target = std.math.cast(usize, left.pc) orelse code_len;
-                        if (!schedule.jumpdests.contains(code, target)) return .{ .exit = .invalid_jump };
+                        if (!schedule.jumpdests.contains(safe_code, target)) return .{ .exit = .invalid_jump };
                     }
                     pc = @intCast(left.pc);
                     if (pc >= code_len) return .{ .exit = .stop };
-                    ready = schedule.visit(emit, code, pc) catch |err| return .{ .fault = err };
+                    ready = schedule.visit(emit, safe_code, pc) catch |err| return .{ .fault = err };
                     if (ready) |target_head| schedule.link(left, target_head);
                 }
 

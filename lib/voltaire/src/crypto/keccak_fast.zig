@@ -606,7 +606,7 @@ pub inline fn keccak256Word(data: []const u8) u256 {
 }
 
 /// Compute Keccak-256 into a 32-byte digest buffer.
-pub inline fn keccak256Bytes(data: []const u8, out: *[32]u8) void {
+pub fn keccak256Bytes(data: []const u8, out: *[32]u8) void {
     if (data.len == 0) {
         out.* = EMPTY_HASH_BYTES;
         return;

@@ -88,11 +88,11 @@ pub const alloc_mask_full: u16 = alloc_mask_budget | (@as(u16, 1) << @backingInt
 /// Caller-saved allocatable GPRs (saved/restored by cold stubs around C calls).
 pub const caller_saved_alloc = [_]Reg{ .r8, .r9, .r10, .r11, .rsi, .rdi };
 
-pub fn carryRegs(position: usize) [4]Reg {
+pub fn carryRegs(position: usize) Error![4]Reg {
     return switch (position) {
         0 => .{ .r8, .r9, .r10, .r11 },
         1 => .{ .rsi, .rdi, .rbx, .rbp },
-        else => unreachable,
+        else => error.UnsupportedOpcode,
     };
 }
 
@@ -181,7 +181,7 @@ pub const Stack = struct {
     pub fn beginCarried(self: *Stack, min_stack: usize, max_growth: usize, carry: u8) Error!void {
         try self.begin(min_stack, max_growth);
         for (0..carry) |pos| {
-            const regs = carryRegs(pos);
+            const regs = try carryRegs(pos);
             const limbs: RegLimbs = .{ regs[0], regs[1], regs[2], regs[3] };
             for (regs) |r| self.retainReg(r);
             self.slots.items[min_stack - 1 - pos] = .{ .reg256 = limbs };
@@ -546,7 +546,7 @@ pub const Stack = struct {
         var done: [8]bool = @splat(false);
 
         for (0..carry) |pos| {
-            const regs = carryRegs(pos);
+            const regs = try carryRegs(pos);
             const sl = carried[pos];
             for (0..4) |limb| {
                 const k = pos * 4 + limb;
@@ -628,7 +628,7 @@ pub const Stack = struct {
                 .mem => |d| try e.load(dsts[k], R.sp, d),
                 .rsp_mem => |d| try e.load(dsts[k], .rsp, d),
                 .imm => |v| try e.movImm(dsts[k], v),
-                .reg => unreachable,
+                .reg => |r| try e.movRR(dsts[k], r),
             }
         }
 
@@ -767,6 +767,40 @@ pub fn binaryCg(cg: *Codegen, op: u8) Error!void {
             st.releaseSlot(second);
             return st.pushConst(0);
         }
+    }
+
+    // Algebraic identities with 0 or max_u256.
+    if (top == .constant or second == .constant) {
+        const c = if (top == .constant) top.constant else second.constant;
+        const other = if (top == .constant) second else top;
+        if (c == 0) switch (op) {
+            0x01, 0x17, 0x18 => {
+                st.releaseSlot(if (top == .constant) top else second);
+                return st.pushSlotOwned(other);
+            },
+            0x03 => if (second == .constant) {
+                st.releaseSlot(second);
+                return st.pushSlotOwned(top);
+            },
+            0x16 => {
+                st.releaseSlot(top);
+                st.releaseSlot(second);
+                return st.pushConst(0);
+            },
+            else => {},
+        };
+        if (c == std.math.maxInt(u256)) switch (op) {
+            0x16 => {
+                st.releaseSlot(if (top == .constant) top else second);
+                return st.pushSlotOwned(other);
+            },
+            0x17 => {
+                st.releaseSlot(top);
+                st.releaseSlot(second);
+                return st.pushConst(std.math.maxInt(u256));
+            },
+            else => {},
+        };
     }
 
     // Fast AND with a <=64-bit constant -> stays in ONE .reg64 GPR!
@@ -1139,6 +1173,45 @@ fn emitMul4x1InPlaceRegs(e: *Emitter, dst: [4]Reg, k_reg: Reg) Error!void {
     try e.movRR(dst[3], .rax);
 }
 
+/// Shared out-of-line 4x4 256-bit multiply routine.
+/// On entry (`call rel32`): `rax` = `&dest`, `[rsp + 8]` = `top`, `[rsp + 40]` = `second`,
+/// `[rsp + 72..128]` = 7-reg save area. Preserves all allocatable GPRs.
+pub fn emitMul4x4Routine(e: *Emitter) Error!void {
+    const save_regs = [_]Reg{ .r8, .r9, .r10, .r11, .rsi, .rdi, .rbx };
+    try e.push(.rax);
+    for (save_regs, 0..) |r, idx| try e.store(.rsp, @intCast(80 + idx * 8), r);
+    const a = [4]Reg{ .r8, .r9, .r10, .r11 };
+    const b = [4]Reg{ .rsi, .rdi, .rbx, .rcx };
+    for (0..4) |limb| {
+        try e.load(a[limb], .rsp, @intCast(16 + limb * 8));
+        try e.load(b[limb], .rsp, @intCast(48 + limb * 8));
+    }
+    try e.imulRR(a[3], b[0]);
+    try e.imulRR(b[3], a[0]);
+    try e.aluRR(.add, a[3], b[3]);
+    try mulLowAdd(e, a[3], a[2], b[1]);
+    try mulLowAdd(e, a[3], a[1], b[2]);
+    try e.movRR(.rax, a[0]);
+    try e.mul(b[0]);
+    try e.store(.rsp, 16, .rax);
+    try e.movRR(.rcx, .rdx);
+    try e.movRR(.rax, a[0]);
+    try e.mul(b[2]);
+    try e.aluRR(.add, a[3], .rdx);
+    try e.movRR(.rbx, .rax);
+    try mulAdd(e, a[0], b[1], .rcx, .rbx, a[3]);
+    try mulAdd(e, a[1], b[0], .rcx, .rbx, a[3]);
+    try e.store(.rsp, 24, .rcx);
+    try mulAdd(e, a[1], b[1], .rbx, a[3], null);
+    try mulAdd(e, a[2], b[0], .rbx, a[3], null);
+    try e.store(.rsp, 32, .rbx);
+    try e.store(.rsp, 40, a[3]);
+    try e.pop(.rax);
+    try copySlotBetween(e, .rax, 0, .rsp, 8);
+    for (save_regs, 0..) |r, idx| try e.load(r, .rsp, @intCast(72 + idx * 8));
+    try e.ret();
+}
+
 /// Branches to `fail` unless `op` fits in a signed 64-bit integer
 /// (limbs 1..3 all equal the sign extension of limb 0). Uses only rax, rcx, rdx.
 fn checkFitsI64(cg: *Codegen, op: Operand, fail: codegen.Label) Error!void {
@@ -1319,38 +1392,13 @@ pub fn mul(cg: *Codegen) Error!void {
         try e.store(R.sp, limbDisp(dest, 3), .rdx);
         try cg.jmp(done);
 
-        cg.bind(slow_4x4);
-        const save_regs = [_]Reg{ .r8, .r9, .r10, .r11, .rsi, .rdi, .rbx };
-        try Stack.storeSlotTo(e, .rsp, 0, top);
-        try Stack.storeSlotTo(e, .rsp, 32, second);
-        for (save_regs, 0..) |r, idx| try e.store(.rsp, @intCast(64 + idx * 8), r);
-        const a = [4]Reg{ .r8, .r9, .r10, .r11 };
-        const b = [4]Reg{ .rsi, .rdi, .rbx, .rcx };
-        for (0..4) |limb| {
-            try e.load(a[limb], .rsp, @intCast(limb * 8));
-            try e.load(b[limb], .rsp, @intCast(32 + limb * 8));
-        }
-        try e.imulRR(a[3], b[0]);
-        try e.imulRR(b[3], a[0]);
-        try e.aluRR(.add, a[3], b[3]);
-        try mulLowAdd(e, a[3], a[2], b[1]);
-        try mulLowAdd(e, a[3], a[1], b[2]);
-        try e.movRR(.rax, a[0]);
-        try e.mul(b[0]);
-        try e.store(R.sp, dest, .rax);
-        try e.movRR(.rcx, .rdx);
-        try e.movRR(.rax, a[0]);
-        try e.mul(b[2]);
-        try e.aluRR(.add, a[3], .rdx);
-        try e.movRR(.rbx, .rax);
-        try mulAdd(e, a[0], b[1], .rcx, .rbx, a[3]);
-        try mulAdd(e, a[1], b[0], .rcx, .rbx, a[3]);
-        try e.store(R.sp, limbDisp(dest, 1), .rcx);
-        try mulAdd(e, a[1], b[1], .rbx, a[3], null);
-        try mulAdd(e, a[2], b[0], .rbx, a[3], null);
-        try e.store(R.sp, limbDisp(dest, 2), .rbx);
-        try e.store(R.sp, limbDisp(dest, 3), a[3]);
-        for (save_regs, 0..) |r, idx| try e.load(r, .rsp, @intCast(64 + idx * 8));
+        try cg.addMulSlowStub(.{
+            .entry = slow_4x4,
+            .done = done,
+            .top = top,
+            .second = second,
+            .dest = dest,
+        });
         cg.bind(done);
         st.releaseSlot(top);
         st.releaseSlot(second);
@@ -1414,81 +1462,33 @@ pub fn mul(cg: *Codegen) Error!void {
         try e.sarImm(.rdx, 63);
         try e.store(R.sp, limbDisp(dest, 2), .rdx);
         try e.store(R.sp, limbDisp(dest, 3), .rdx);
-        try cg.jmp(done);
-
-        cg.bind(slow_4x4);
-        const save_regs = [_]Reg{ .r8, .r9, .r10, .r11, .rsi, .rdi, .rbx };
-        for (save_regs, 0..) |r, idx| try e.store(.rsp, @intCast(64 + idx * 8), r);
-        const a = [4]Reg{ .r8, .r9, .r10, .r11 };
-        const b = [4]Reg{ .rsi, .rdi, .rbx, .rcx };
-        for (0..4) |limb| {
-            try e.load(a[limb], R.sp, limbDisp(top.mem, limb));
-            try e.load(b[limb], R.sp, limbDisp(second.mem, limb));
-        }
-        try e.imulRR(a[3], b[0]);
-        try e.imulRR(b[3], a[0]);
-        try e.aluRR(.add, a[3], b[3]);
-        try mulLowAdd(e, a[3], a[2], b[1]);
-        try mulLowAdd(e, a[3], a[1], b[2]);
-        try e.movRR(.rax, a[0]);
-        try e.mul(b[0]);
-        try e.store(R.sp, dest, .rax);
-        try e.movRR(.rcx, .rdx);
-        try e.movRR(.rax, a[0]);
-        try e.mul(b[2]);
-        try e.aluRR(.add, a[3], .rdx);
-        try e.movRR(.rbx, .rax);
-        try mulAdd(e, a[0], b[1], .rcx, .rbx, a[3]);
-        try mulAdd(e, a[1], b[0], .rcx, .rbx, a[3]);
-        try e.store(R.sp, limbDisp(dest, 1), .rcx);
-        try mulAdd(e, a[1], b[1], .rbx, a[3], null);
-        try mulAdd(e, a[2], b[0], .rbx, a[3], null);
-        try e.store(R.sp, limbDisp(dest, 2), .rbx);
-        try e.store(R.sp, limbDisp(dest, 3), a[3]);
-        for (save_regs, 0..) |r, idx| try e.load(r, .rsp, @intCast(64 + idx * 8));
+        try cg.addMulSlowStub(.{
+            .entry = slow_4x4,
+            .done = done,
+            .top = top,
+            .second = second,
+            .dest = dest,
+        });
         cg.bind(done);
         st.releaseSlot(top);
         st.releaseSlot(second);
         return st.pushMemAt(dest);
     }
 
-    try st.spillAllRegs();
-    const top = try st.operand(0);
-    const second = try st.operand(1);
-    const keep_len = st.slots.items.len - 2;
+    const top = try st.popRaw();
+    const second = try st.popRaw();
+    const keep_len = st.slots.items.len;
     const dest = blk: {
         if (second == .mem and !st.isUsedBelow(keep_len, second.mem)) break :blk second.mem;
         if (top == .mem and !st.isUsedBelow(keep_len, top.mem)) break :blk top.mem;
-        break :blk try st.allocDisp(keep_len, st.disp(1), null, null);
+        break :blk try st.allocDisp(keep_len, st.disp(-1), null, null);
     };
-
-    const a = [4]Reg{ .r8, .r9, .r10, .r11 };
-    const b = [4]Reg{ .rsi, .rdi, .rbx, .rcx };
-    for (0..4) |limb| {
-        try loadLimb(e, a[limb], top, limb);
-        try loadLimb(e, b[limb], second, limb);
-    }
-    try e.imulRR(a[3], b[0]);
-    try e.imulRR(b[3], a[0]);
-    try e.aluRR(.add, a[3], b[3]);
-    try mulLowAdd(e, a[3], a[2], b[1]);
-    try mulLowAdd(e, a[3], a[1], b[2]);
-    try e.movRR(.rax, a[0]);
-    try e.mul(b[0]);
-    try e.store(R.sp, dest, .rax);
-    try e.movRR(.rcx, .rdx);
-    try e.movRR(.rax, a[0]);
-    try e.mul(b[2]);
-    try e.aluRR(.add, a[3], .rdx);
-    try e.movRR(.rbx, .rax);
-    try mulAdd(e, a[0], b[1], .rcx, .rbx, a[3]);
-    try mulAdd(e, a[1], b[0], .rcx, .rbx, a[3]);
-    try e.store(R.sp, limbDisp(dest, 1), .rcx);
-    try mulAdd(e, a[1], b[1], .rbx, a[3], null);
-    try mulAdd(e, a[2], b[0], .rbx, a[3], null);
-    try e.store(R.sp, limbDisp(dest, 2), .rbx);
-    try e.store(R.sp, limbDisp(dest, 3), a[3]);
-    try st.drop(2);
+    try Stack.storeSlotTo(e, .rsp, 0, top);
+    try Stack.storeSlotTo(e, .rsp, 32, second);
+    try e.lea(.rax, R.sp, dest);
+    try cg.callRoutine(.mul4x4);
+    st.releaseSlot(top);
+    st.releaseSlot(second);
     try st.pushMemAt(dest);
 }
 
@@ -1526,7 +1526,11 @@ pub fn compare(st: *Stack, op: u8) Error!?Cond {
                 try loadLimb(e, .rax, item, 0);
                 for (1..4) |limb| try aluLimb(e, .@"or", .rax, item, limb);
             },
-            .constant => unreachable,
+            .constant => |v| {
+                try st.drop(1);
+                try st.pushConst(if (v == 0) 1 else 0);
+                return null;
+            },
         }
         try st.drop(1);
         return .e;
@@ -1667,12 +1671,218 @@ pub fn pureHelper(cg: *Codegen, instr: Instr) Error!void {
     try st.pushMemAt(out_d);
 }
 
+fn powerOfTwo(value: u256) ?u8 {
+    if (value == 0 or value & (value - 1) != 0) return null;
+    return @intCast(@ctz(value));
+}
+
+/// Unsigned 64-bit `dividend / d` or `dividend % d` for non-power-of-two `d >= 3`
+/// using Granlund-Montgomery reciprocal multiplication; keeps result in `.reg64`.
+fn divModConst64(cg: *Codegen, dividend: Operand, d: u64, modulo: bool) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const l: u7 = @intCast(64 - @clz(d - 1));
+    const s_simple: u8 = @as(u8, 64) + @as(u8, l) - 1;
+    const pow_s: u128 = @as(u128, 1) << @intCast(s_simple);
+    const rem_s: u128 = pow_s % d;
+    const err_s: u128 = @as(u128, d) - rem_s;
+    const m_simple: u128 = (pow_s + err_s) / d;
+    const max_n: u128 = std.math.maxInt(u64);
+    const fits_simple = m_simple <= max_n and err_s * max_n < pow_s;
+    const shift: u6 = @intCast(l - 1);
+
+    const cand: ?Reg = switch (dividend) {
+        .reg64 => |r| r,
+        .reg256 => |ls| ls[0],
+        else => null,
+    };
+    const out = try st.allocOverAvoiding(cand, if (dividend == .mem) dividend.mem else null, null);
+    try loadLimb(e, .rcx, dividend, 0);
+    if (fits_simple) {
+        try e.movImm(.rax, @intCast(m_simple));
+        try e.mul(.rcx);
+        if (shift != 0) try e.shrImm(.rdx, shift);
+    } else {
+        const hi_val: u128 = @as(u128, 1) << @intCast(l);
+        const q_hi = hi_val / d;
+        const r_hi = hi_val % d;
+        const q_lo = (r_hi << 64) / d;
+        const m_prime: u64 = @truncate(((q_hi << 64) + q_lo + 1) -% (@as(u128, 1) << 64));
+        try e.movImm(.rax, m_prime);
+        try e.mul(.rcx);
+        try e.movRR(.rax, .rcx);
+        try e.aluRR(.sub, .rax, .rdx);
+        try e.shrImm(.rax, 1);
+        try e.aluRR(.add, .rdx, .rax);
+        if (shift != 0) try e.shrImm(.rdx, shift);
+    }
+    if (modulo) {
+        try e.movImm(.rax, d);
+        try e.imulRR(.rax, .rdx);
+        try e.aluRR(.sub, .rcx, .rax);
+        try e.movRR(out, .rcx);
+    } else {
+        try e.movRR(out, .rdx);
+    }
+    st.releaseSlot(dividend);
+    try st.pushSlotOwned(.{ .reg64 = out });
+}
+
+/// One branchless Möller-Granlund 2-by-1 step on x86-64:
+/// `r8 = d_norm`, `r9 = d_inv`, `r10 = rem`, `rcx = ui`. Updates `r10` and optionally
+/// stores the quotient limb to `[R.sp + dest + step*8]`.
+fn emitPreinvStepX86(e: *Emitter, modulo: bool, dest: i32, step: usize) Error!void {
+    try e.movRR(.rax, .r10);
+    try e.mul(.r9);
+    try e.aluRR(.add, .rax, .rcx);
+    try e.aluRR(.adc, .rdx, .r10);
+    try e.aluRI(.add, .rdx, 1);
+    try e.movRR(.r11, .rdx);
+    try e.imulRR(.rdx, .r8);
+    try e.aluRR(.sub, .rcx, .rdx);
+    // If r > q0: r += d; q1 -= 1.
+    try e.movRR(.rdx, .rcx);
+    try e.aluRR(.add, .rdx, .r8);
+    try e.aluRR(.cmp, .rcx, .rax);
+    try e.cmov(.a, .rcx, .rdx);
+    if (!modulo) {
+        try e.lea(.rdx, .r11, -1);
+        try e.cmov(.a, .r11, .rdx);
+    }
+    // If r >= d: r -= d; q1 += 1.
+    try e.movRR(.rdx, .rcx);
+    try e.aluRR(.sub, .rdx, .r8);
+    try e.cmov(.ae, .rcx, .rdx);
+    if (!modulo) {
+        try e.lea(.rdx, .r11, 1);
+        try e.cmov(.ae, .r11, .rdx);
+        try e.store(R.sp, limbDisp(dest, step), .r11);
+    }
+    try e.movRR(.r10, .rcx);
+}
+
+/// Inline 256-bit ÷ constant `u64` (DIV or MOD) using precomputed Möller-Granlund 2-by-1:
+/// zero helper calls, zero hardware divisions.
+fn divModConstU64(cg: *Codegen, dividend: Operand, constant: u64, modulo: bool) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const s: u6 = @intCast(@clz(constant));
+    const d: u64 = constant << s;
+    const d_inv: u64 = @intCast(((@as(u128, ~d) << 64) | std.math.maxInt(u64)) / d);
+
+    const keep_len = st.slots.items.len;
+    const dest: i32 = if (!modulo) blk: {
+        if (dividend == .mem and !st.isUsedBelow(keep_len, dividend.mem)) break :blk dividend.mem;
+        break :blk try st.allocDisp(keep_len, st.disp(-1), null, null);
+    } else 0;
+
+    try Stack.storeSlotTo(e, .rsp, 0, dividend);
+    const save_regs = [_]Reg{ .r8, .r9, .r10, .r11 };
+    for (save_regs, 0..) |r, idx| try e.store(.rsp, @intCast(64 + idx * 8), r);
+
+    try e.movImm(.r8, d);
+    try e.movImm(.r9, d_inv);
+    if (s == 0) {
+        try e.movImm(.r10, 0);
+    } else {
+        try e.load(.r10, .rsp, 24);
+        try e.shrImm(.r10, @intCast(64 - @as(u7, s)));
+    }
+
+    var step: usize = 4;
+    while (step > 0) {
+        step -= 1;
+        if (s == 0) {
+            try e.load(.rcx, .rsp, @intCast(step * 8));
+        } else if (step == 0) {
+            try e.load(.rcx, .rsp, 0);
+            try e.shlImm(.rcx, s);
+        } else {
+            try e.load(.rcx, .rsp, @intCast(step * 8));
+            try e.load(.rax, .rsp, @intCast((step - 1) * 8));
+            try e.shldImm(.rcx, .rax, s);
+        }
+        try emitPreinvStepX86(e, modulo, dest, step);
+    }
+
+    if (modulo) {
+        try e.movRR(.rax, .r10);
+        if (s > 0) try e.shrImm(.rax, s);
+    }
+    for (save_regs, 0..) |r, idx| try e.load(r, .rsp, @intCast(64 + idx * 8));
+    st.releaseSlot(dividend);
+    if (modulo) {
+        const out = try st.allocReg();
+        try e.movRR(out, .rax);
+        return st.pushSlotOwned(.{ .reg64 = out });
+    }
+    try st.pushMemAt(dest);
+}
+
 pub fn divMod(cg: *Codegen, instr: Instr) Error!void {
     const st = &cg.st;
     const e = &cg.e;
+    const modulo = instr.op == 0x06;
     if (try foldTop(st, instr.op)) return;
+    if (try st.known(1)) |constant| {
+        if (constant == 0) {
+            try st.drop(2);
+            return st.pushConst(0);
+        }
+        if (constant == 1) {
+            const top = try st.popRaw();
+            try st.drop(1);
+            if (modulo) {
+                st.releaseSlot(top);
+                return st.pushConst(0);
+            }
+            return st.pushSlotOwned(top);
+        }
+        if (powerOfTwo(constant)) |shift| {
+            if (modulo) {
+                const top = try st.popRaw();
+                try st.drop(1);
+                try st.pushConst(constant - 1);
+                try st.pushSlotOwned(top);
+                return binaryCg(cg, 0x16);
+            }
+            // DIV by 2^shift == SHR(shift, dividend).
+            const top = try st.popRaw();
+            try st.drop(1);
+            try st.pushSlotOwned(top);
+            try st.pushConst(shift);
+            return shiftOp(cg, .{ .pc = instr.pc, .op = 0x1C, .kind = .binary_helper });
+        }
+        if (constant <= std.math.maxInt(u64)) {
+            const top = try st.popRaw();
+            try st.drop(1);
+            if (top.isNarrow()) {
+                return divModConst64(cg, top, @intCast(constant), modulo);
+            }
+            return divModConstU64(cg, top, @intCast(constant), modulo);
+        }
+    }
     const top = try st.popRaw();
     const second = try st.popRaw();
+    if (top.isNarrow() and second.isNarrow()) {
+        const zero_lbl = try cg.newLabel();
+        const done = try cg.newLabel();
+        const out = try st.allocRegAvoiding(if (top == .mem) top.mem else null, if (second == .mem) second.mem else null);
+        try loadLimb(e, .rcx, second, 0);
+        try e.testRR(.rcx, .rcx);
+        try cg.jcc(.e, zero_lbl);
+        try loadLimb(e, .rax, top, 0);
+        try e.movImm(.rdx, 0);
+        try e.div(.rcx);
+        try e.movRR(out, if (!modulo) .rax else .rdx);
+        try cg.jmp(done);
+        cg.bind(zero_lbl);
+        try e.movImm(out, 0);
+        cg.bind(done);
+        st.releaseSlot(top);
+        st.releaseSlot(second);
+        return st.pushSlotOwned(.{ .reg64 = out });
+    }
     const keep_len = st.slots.items.len;
     const dest = blk: {
         if (second == .mem and !st.isUsedBelow(keep_len, second.mem)) break :blk second.mem;
@@ -1682,35 +1892,30 @@ pub fn divMod(cg: *Codegen, instr: Instr) Error!void {
     const slow = try cg.newLabel();
     const done = try cg.newLabel();
 
-    if (!top.isNarrow() or !second.isNarrow()) {
-        try loadLimb(e, .rax, top, 1);
-        try aluLimb(e, .@"or", .rax, top, 2);
-        try aluLimb(e, .@"or", .rax, top, 3);
-        try aluLimb(e, .@"or", .rax, second, 1);
-        try aluLimb(e, .@"or", .rax, second, 2);
-        try aluLimb(e, .@"or", .rax, second, 3);
-        try cg.jcc(.ne, slow);
-    }
+    try loadLimb(e, .rax, top, 1);
+    try aluLimb(e, .@"or", .rax, top, 2);
+    try aluLimb(e, .@"or", .rax, top, 3);
+    try aluLimb(e, .@"or", .rax, second, 1);
+    try aluLimb(e, .@"or", .rax, second, 2);
+    try aluLimb(e, .@"or", .rax, second, 3);
+    try cg.jcc(.ne, slow);
     try loadLimb(e, .rcx, second, 0);
     try e.testRR(.rcx, .rcx);
     try cg.jcc(.e, slow);
     try loadLimb(e, .rax, top, 0);
     try e.movImm(.rdx, 0);
     try e.div(.rcx);
-    try e.store(R.sp, dest, if (instr.op == 0x04) .rax else .rdx);
+    try e.store(R.sp, dest, if (!modulo) .rax else .rdx);
     for (1..4) |limb| try e.storeImm32(R.sp, limbDisp(dest, limb), 0);
-    try cg.jmp(done);
-
-    cg.bind(slow);
-    try Stack.storeSlotTo(e, .rsp, 0, top);
-    try Stack.storeSlotTo(e, .rsp, 32, second);
-    for (caller_saved_alloc, 0..) |r, idx| try e.store(.rsp, @intCast(64 + idx * 8), r);
-    try e.lea(.rdi, .rsp, 0);
-    try e.lea(.rsi, .rsp, 32);
-    try e.lea(.rdx, R.sp, dest);
-    try e.callMem(R.helpers, instr.shape().helper);
-    for (caller_saved_alloc, 0..) |r, idx| try e.load(r, .rsp, @intCast(64 + idx * 8));
     cg.bind(done);
+    try cg.addBinarySlowStub(.{
+        .entry = slow,
+        .done = done,
+        .helper = instr.shape().helper,
+        .top = top,
+        .second = second,
+        .dest = dest,
+    });
     st.releaseSlot(top);
     st.releaseSlot(second);
     try st.pushMemAt(dest);
@@ -1905,7 +2110,10 @@ pub fn byteOp(cg: *Codegen, instr: Instr) Error!void {
                 if (sh != 0) try e.shrImm(r, sh);
                 try e.aluRI(.@"and", r, 0xff);
             },
-            .constant => unreachable,
+            .constant => |v| {
+                const shift: u8 = @intCast(le_byte * 8);
+                try e.movImm(r, @as(u8, @truncate(v >> shift)));
+            },
         }
         st.releaseSlot(top);
         st.releaseSlot(val);
@@ -1999,11 +2207,28 @@ pub fn signExtendOp(cg: *Codegen, instr: Instr) Error!void {
     return pureHelper(cg, instr);
 }
 
-/// SDIV (0x05) and SMOD (0x07): ZERO-SPILL signed 64-bit hardware idiv fast path.
+/// SDIV (0x05) and SMOD (0x07): ZERO-SPILL signed 64-bit hardware idiv fast path
+/// with out-of-line slow stub calling `routine_binary`.
 pub fn sdivMod(cg: *Codegen, instr: Instr) Error!void {
     const st = &cg.st;
     const e = &cg.e;
+    const modulo = instr.op == 0x07;
     if (try foldTop(st, instr.op)) return;
+    if (try st.known(1)) |constant| {
+        if (constant == 0) {
+            try st.drop(2);
+            return st.pushConst(0);
+        }
+        if (constant == 1) {
+            const top = try st.popRaw();
+            try st.drop(1);
+            if (modulo) {
+                st.releaseSlot(top);
+                return st.pushConst(0);
+            }
+            return st.pushSlotOwned(top);
+        }
+    }
     const top = try st.popRaw();
     const second = try st.popRaw();
     const keep_len = st.slots.items.len;
@@ -2027,23 +2252,20 @@ pub fn sdivMod(cg: *Codegen, instr: Instr) Error!void {
     try loadLimb(e, .rax, top, 0);
     try e.cqo();
     try e.idiv(.rcx);
-    const res: Reg = if (instr.op == 0x05) .rax else .rdx;
+    const res: Reg = if (!modulo) .rax else .rdx;
     try e.store(R.sp, dest, res);
     if (res != .rax) try e.movRR(.rax, res);
     try e.sarImm(.rax, 63);
     for (1..4) |limb| try e.store(R.sp, limbDisp(dest, limb), .rax);
-    try cg.jmp(done);
-
-    cg.bind(slow);
-    try Stack.storeSlotTo(e, .rsp, 0, top);
-    try Stack.storeSlotTo(e, .rsp, 32, second);
-    for (caller_saved_alloc, 0..) |r, idx| try e.store(.rsp, @intCast(64 + idx * 8), r);
-    try e.lea(.rdi, .rsp, 0);
-    try e.lea(.rsi, .rsp, 32);
-    try e.lea(.rdx, R.sp, dest);
-    try e.callMem(R.helpers, instr.shape().helper);
-    for (caller_saved_alloc, 0..) |r, idx| try e.load(r, .rsp, @intCast(64 + idx * 8));
     cg.bind(done);
+    try cg.addBinarySlowStub(.{
+        .entry = slow,
+        .done = done,
+        .helper = instr.shape().helper,
+        .top = top,
+        .second = second,
+        .dest = dest,
+    });
     st.releaseSlot(top);
     st.releaseSlot(second);
     try st.pushMemAt(dest);
@@ -2078,10 +2300,9 @@ pub fn clz(cg: *Codegen) Error!void {
     try st.pushSlotOwned(.{ .reg64 = r });
 }
 
-fn offsetToRax(cg: *Codegen, slow: codegen.Label) Error!void {
-    const st = &cg.st;
+fn offsetOpToRax(cg: *Codegen, op: Operand, slow: codegen.Label) Error!void {
     const e = &cg.e;
-    switch (try st.operand(0)) {
+    switch (op) {
         .constant => |value| {
             const offset = std.math.cast(u64, value) orelse return cg.jmp(slow);
             return e.movImm(.rax, offset);
@@ -2115,14 +2336,58 @@ fn offsetToRax(cg: *Codegen, slow: codegen.Label) Error!void {
     }
 }
 
-fn boundWord(cg: *Codegen, slow: codegen.Label, len_field: i32, ptr_field: i32) Error!void {
+fn boundRange(cg: *Codegen, op: Operand, width: u32, slow: codegen.Label, len_field: i32) Error!void {
     const e = &cg.e;
+    if (op == .constant) {
+        if (op.constant <= std.math.maxInt(u32)) {
+            const end_u64: u64 = @as(u64, @intCast(op.constant)) + width;
+            if (std.math.cast(i32, end_u64)) |imm| {
+                try e.aluMI(.cmp, R.ctx, len_field, imm);
+                return cg.jcc(.b, slow);
+            }
+            try e.movImm(.rcx, end_u64);
+            try e.aluRM(.cmp, .rcx, R.ctx, len_field);
+            return cg.jcc(.a, slow);
+        }
+        return cg.jmp(slow);
+    }
+    try offsetOpToRax(cg, op, slow);
+    if (width == 1) {
+        try e.aluRM(.cmp, .rax, R.ctx, len_field);
+        return cg.jcc(.ae, slow);
+    }
     try e.load(.rcx, R.ctx, len_field);
-    try e.aluRI(.sub, .rcx, 32);
+    try e.aluRI(.sub, .rcx, @intCast(width));
     try cg.jcc(.b, slow);
     try e.aluRR(.cmp, .rax, .rcx);
     try cg.jcc(.a, slow);
+}
+
+/// Loads `ptr_field` into `rax` and returns a displacement that can be folded directly
+/// into `[rax + disp + ...]`, or adds the offset to `rax` and returns 0.
+fn addressForMem(cg: *Codegen, op: Operand, max_extra: u32, ptr_field: i32, rax_has_offset: bool) Error!i32 {
+    const e = &cg.e;
+    if (op == .constant) {
+        if (op.constant > std.math.maxInt(u32)) return 0; // Already jumped unconditionally to `slow`.
+        const off_u64: u64 = @intCast(op.constant);
+        if (off_u64 + max_extra <= std.math.maxInt(i32)) {
+            try e.load(.rax, R.ctx, ptr_field);
+            return @intCast(off_u64);
+        }
+        try e.movImm(.rax, off_u64);
+        try e.aluRM(.add, .rax, R.ctx, ptr_field);
+        return 0;
+    }
+    if (!rax_has_offset) {
+        switch (op) {
+            .reg64 => |r| try e.movRR(.rax, r),
+            .reg256 => |ls| if (ls[0]) |r| try e.movRR(.rax, r) else try e.movImm(.rax, 0),
+            .mem => |at| try e.load(.rax, R.sp, at),
+            .constant => unreachable,
+        }
+    }
     try e.aluRM(.add, .rax, R.ctx, ptr_field);
+    return 0;
 }
 
 pub const WordLoad = enum { mload, calldataload };
@@ -2130,34 +2395,48 @@ pub const WordLoad = enum { mload, calldataload };
 pub fn loadWord(cg: *Codegen, which: WordLoad, helper: u16) Error!void {
     const st = &cg.st;
     const e = &cg.e;
+    const memory = which == .mload;
     const off_op = try st.operand(0);
     const keep_len = st.slots.items.len - 1;
     const dest = if (off_op == .mem and !st.isUsedBelow(keep_len, off_op.mem))
         off_op.mem
     else
         try st.allocDisp(keep_len, st.disp(0), null, null);
-    const slow = try cg.newLabel();
-    const done = try cg.newLabel();
-    try offsetToRax(cg, slow);
-    switch (which) {
-        .mload => try boundWord(cg, slow, ctxOffset("memory_len"), ctxOffset("memory_ptr")),
-        .calldataload => try boundWord(cg, slow, ctxOffset("calldata_len"), ctxOffset("calldata_ptr")),
+    const checked = memory and off_op == .constant and off_op.constant <= std.math.maxInt(u32) and
+        @as(u64, @intCast(off_op.constant)) + 32 <= cg.known_mem_bound;
+    const slow: ?codegen.Label = if (checked) null else try cg.newLabel();
+    const done: ?codegen.Label = if (checked) null else try cg.newLabel();
+    if (slow) |s| {
+        try boundRange(cg, off_op, 32, s, if (memory) ctxOffset("memory_len") else ctxOffset("calldata_len"));
     }
+    const disp = try addressForMem(
+        cg,
+        off_op,
+        32,
+        if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr"),
+        slow != null and off_op != .constant,
+    );
     for (0..4) |index| {
-        try e.load(.rcx, .rax, @intCast(8 * index));
+        try e.load(.rcx, .rax, disp + @as(i32, @intCast(8 * index)));
         try e.bswap(.rcx);
         try e.store(R.sp, limbDisp(dest, 3 - index), .rcx);
     }
-    cg.bind(done);
-    try cg.addMemSlowStub(.{
-        .entry = slow,
-        .done = done,
-        .kind = if (which == .mload) .mload else .calldataload,
-        .helper = helper,
-        .off_op = off_op,
-        .val_op = .{ .constant = 0 },
-        .dest = dest,
-    });
+    if (slow) |s| {
+        cg.bind(done.?);
+        try cg.addMemSlowStub(.{
+            .entry = s,
+            .done = done.?,
+            .kind = if (memory) .mload else .calldataload,
+            .helper = helper,
+            .off_op = off_op,
+            .val_op = .{ .constant = 0 },
+            .dest = dest,
+            .rem_gas = if (memory) cg.seg_remaining_gas else 0,
+        });
+        if (memory and off_op == .constant and off_op.constant <= std.math.maxInt(u32)) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(off_op.constant)) + 32);
+        }
+    }
     try st.drop(1);
     try st.pushMemAt(dest);
 }
@@ -2167,48 +2446,101 @@ pub const WordStore = enum { mstore, mstore8 };
 pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {
     const st = &cg.st;
     const e = &cg.e;
+    const word = which == .mstore;
+    const width: u32 = if (word) 32 else 1;
     const off_op = try st.operand(0);
     const val_op = try st.operand(1);
-    const slow = try cg.newLabel();
-    const done = try cg.newLabel();
-    try offsetToRax(cg, slow);
-    switch (which) {
-        .mstore => {
-            try boundWord(cg, slow, ctxOffset("memory_len"), ctxOffset("memory_ptr"));
-            for (0..4) |index| {
-                const limb = 3 - index;
-                switch (val_op) {
-                    .constant => |word| try e.movImm(.rcx, @byteSwap(limbOf(word, limb))),
-                    else => {
-                        try loadLimb(e, .rcx, val_op, limb);
-                        try e.bswap(.rcx);
-                    },
-                }
-                try e.store(.rax, @intCast(8 * index), .rcx);
-            }
-        },
-        .mstore8 => {
-            try e.aluRM(.cmp, .rax, R.ctx, ctxOffset("memory_len"));
-            try cg.jcc(.ae, slow);
-            try e.aluRM(.add, .rax, R.ctx, ctxOffset("memory_ptr"));
-            switch (val_op) {
-                .constant => |word| try e.movImm(.rcx, @as(u8, @truncate(word))),
-                else => try loadLimb(e, .rcx, val_op, 0),
-            }
-            try e.store8(.rax, 0, .rcx);
-        },
+    const checked = off_op == .constant and off_op.constant <= std.math.maxInt(u32) and
+        @as(u64, @intCast(off_op.constant)) + width <= cg.known_mem_bound;
+    const slow: ?codegen.Label = if (checked) null else try cg.newLabel();
+    const done: ?codegen.Label = if (checked) null else try cg.newLabel();
+    if (slow) |s| {
+        try boundRange(cg, off_op, width, s, ctxOffset("memory_len"));
     }
-    cg.bind(done);
-    try cg.addMemSlowStub(.{
-        .entry = slow,
-        .done = done,
-        .kind = if (which == .mstore) .mstore else .mstore8,
-        .helper = helper,
-        .off_op = off_op,
-        .val_op = val_op,
-        .dest = 0,
-    });
+    const disp = try addressForMem(cg, off_op, width, ctxOffset("memory_ptr"), slow != null and off_op != .constant);
+    if (word) {
+        for (0..4) |index| {
+            const limb = 3 - index;
+            switch (val_op) {
+                .constant => |v| try e.movImm(.rcx, @byteSwap(limbOf(v, limb))),
+                else => {
+                    try loadLimb(e, .rcx, val_op, limb);
+                    try e.bswap(.rcx);
+                },
+            }
+            try e.store(.rax, disp + @as(i32, @intCast(8 * index)), .rcx);
+        }
+    } else {
+        switch (val_op) {
+            .constant => |v| try e.movImm(.rcx, @as(u8, @truncate(v))),
+            else => try loadLimb(e, .rcx, val_op, 0),
+        }
+        try e.store8(.rax, disp, .rcx);
+    }
+    if (slow) |s| {
+        cg.bind(done.?);
+        try cg.addMemSlowStub(.{
+            .entry = s,
+            .done = done.?,
+            .kind = if (word) .mstore else .mstore8,
+            .helper = helper,
+            .off_op = off_op,
+            .val_op = val_op,
+            .dest = 0,
+            .rem_gas = cg.seg_remaining_gas,
+        });
+        if (off_op == .constant and off_op.constant <= std.math.maxInt(u32)) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(off_op.constant)) + width);
+        }
+    }
     try st.drop(2);
+}
+
+/// Inline MCOPY for constant whole-word sizes 32..128 bytes via xmm0..xmm7,
+/// with `known_mem_bound` elision and out-of-line slow stub fallback.
+pub fn mcopy(cg: *Codegen, helper: u16) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const size = (try st.known(2)) orelse return cg.ctxCall(helper, null, 3, 0);
+    if (size == 0 or size > 128 or size % 32 != 0) {
+        return cg.ctxCall(helper, null, 3, 0);
+    }
+    const bytes: u32 = @intCast(size);
+    const dest_op = try st.operand(0);
+    const src_op = try st.operand(1);
+    const dest_checked = dest_op == .constant and dest_op.constant <= std.math.maxInt(u32) and
+        @as(u64, @intCast(dest_op.constant)) + bytes <= cg.known_mem_bound;
+    const src_checked = src_op == .constant and src_op.constant <= std.math.maxInt(u32) and
+        @as(u64, @intCast(src_op.constant)) + bytes <= cg.known_mem_bound;
+    const all_checked = dest_checked and src_checked;
+    const slow: ?codegen.Label = if (all_checked) null else try cg.newLabel();
+    const done: ?codegen.Label = if (all_checked) null else try cg.newLabel();
+    if (!dest_checked) try boundRange(cg, dest_op, bytes, slow.?, ctxOffset("memory_len"));
+    if (!src_checked) try boundRange(cg, src_op, bytes, slow.?, ctxOffset("memory_len"));
+    try cg.chargeGas(3 * (bytes / 32));
+    const chunks: usize = bytes / 16;
+    const src_disp = try addressForMem(cg, src_op, bytes, ctxOffset("memory_ptr"), !src_checked and src_op != .constant);
+    for (0..chunks) |k| try e.movdquLoad(@intCast(k), .rax, src_disp + @as(i32, @intCast(16 * k)));
+    const dest_disp = try addressForMem(cg, dest_op, bytes, ctxOffset("memory_ptr"), false);
+    for (0..chunks) |k| try e.movdquStore(.rax, dest_disp + @as(i32, @intCast(16 * k)), @intCast(k));
+    if (slow) |s| {
+        cg.bind(done.?);
+        try cg.addMcopySlowStub(.{
+            .entry = s,
+            .done = done.?,
+            .helper = helper,
+            .dest_op = dest_op,
+            .src_op = src_op,
+            .bytes = bytes,
+        });
+        if (dest_op == .constant and dest_op.constant <= std.math.maxInt(u32)) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(dest_op.constant)) + bytes);
+        }
+        if (src_op == .constant and src_op.constant <= std.math.maxInt(u32)) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(src_op.constant)) + bytes);
+        }
+    }
+    try st.drop(3);
 }
 
 const testing = std.testing;

@@ -359,7 +359,7 @@ fn processAuthorizations(
 
 fn runInnerMessage(comptime EvmType: type, vm: *EvmType, tx: Transaction, exec_gas: u64) EvmType.CallResult {
     if (tx.to) |to| {
-        return vm.inner_call(.{ .call = .{
+        return vm.runInnerWithRoots(.{ .call = .{
             .caller = tx.from,
             .to = to,
             .value = tx.value,
@@ -368,7 +368,7 @@ fn runInnerMessage(comptime EvmType: type, vm: *EvmType, tx: Transaction, exec_g
         } });
     }
     vm.tx_sender_nonce_incremented = true;
-    return vm.inner_call(.{ .create = .{
+    return vm.runInnerWithRoots(.{ .create = .{
         .caller = tx.from,
         .value = tx.value,
         .init_code = tx.input,

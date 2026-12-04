@@ -352,6 +352,11 @@ const Machine = struct {
                 }
                 try self.jumpTo(target);
             },
+            0xE8 => {
+                const delta = try self.int(i32);
+                self.push(self.rip());
+                try self.jumpRel(delta);
+            },
             0xE9 => try self.jumpRel(try self.int(i32)),
             0xFF => {
                 if (wide) return error.UnsupportedInstruction;
@@ -433,6 +438,10 @@ const Machine = struct {
             return;
         }
         switch (op) {
+            0x40...0x4F => {
+                const m = try self.operands(rex, true);
+                if (try self.holds(op & 0xF)) self.r[m.reg] = self.read(m.rm);
+            },
             0x80...0x8F => {
                 const delta = try self.int(i32);
                 if (try self.holds(op & 0xF)) try self.jumpRel(delta);

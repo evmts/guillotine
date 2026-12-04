@@ -513,6 +513,22 @@ pub const Emitter = struct {
         try self.modrmReg(4, reg.low());
     }
 
+    /// CMOVcc dst, src (64-bit).
+    pub fn cmov(self: *Emitter, cond: Cond, dst: Reg, src: Reg) Error!void {
+        try self.rex(true, dst.ext(), 0, src.ext());
+        try self.byte(0x0F);
+        try self.byte(0x40 | @as(u8, @backingInt(cond)));
+        try self.modrmReg(dst.low(), src.low());
+    }
+
+    /// CALL rel32 placeholder; returns the offset of the rel32 field.
+    pub fn callRel32Placeholder(self: *Emitter) Error!u32 {
+        try self.byte(0xE8);
+        const at = self.offset();
+        try self.imm32(0);
+        return at;
+    }
+
     /// JMP rel32 placeholder; returns the offset of the rel32 field.
     pub fn jmpPlaceholder(self: *Emitter) Error!u32 {
         try self.byte(0xE9);

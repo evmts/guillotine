@@ -523,10 +523,6 @@ fn createBox(comptime tag: HandleBox.VariantTag, info: *const BlockInfoFFI) !*Ha
     const E = EvmOf(tag);
     const chain_id = std.math.cast(ChainId, info.chain_id) orelse return error.ChainIdOutOfRange;
 
-    // The KZG point evaluation precompile (0x0A) needs the trusted setup. Loading it is
-    // idempotent and thread-safe.
-    try evm.kzg_setup.init();
-
     const db = try ffi_allocator.create(Database);
     errdefer ffi_allocator.destroy(db);
     db.* = Database.init(ffi_allocator);
@@ -575,7 +571,6 @@ fn createBox(comptime tag: HandleBox.VariantTag, info: *const BlockInfoFFI) !*Ha
 
 fn createHostBox(info: *const BlockInfoFFI, vtable: GuillotineHostVTable, user_ctx: ?*anyopaque) !*HandleBox {
     const chain_id = std.math.cast(ChainId, info.chain_id) orelse return error.ChainIdOutOfRange;
-    try evm.kzg_setup.init();
 
     const db = try ffi_allocator.create(CallbackHostDb);
     errdefer ffi_allocator.destroy(db);

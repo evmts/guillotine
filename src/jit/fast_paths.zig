@@ -65,6 +65,9 @@ pub const Slow = struct {
     /// Optional label in the fast path right before the word store (`MSTORE`),
     /// so inline within-capacity growth can rejoin without parking registers.
     rejoin_store: ?Label = null,
+    /// Prepaid gas for instructions after this op in the same gas segment;
+    /// restored before calling a `.ctx` helper and re-charged afterwards.
+    rem_gas: u64 = 0,
 };
 
 /// Constant offsets up to this are bounds-checked at compile time against
@@ -160,6 +163,21 @@ fn address(cg: *Codegen, offset: Operand, ptr_field: u32) Error!void {
     }
 }
 
+/// Returns the displacement folded directly into `ldp`/`stp` (0 when `address()`
+/// must add the full offset to `T.b`), and loads `T.b` accordingly.
+fn addressForPair(cg: *Codegen, offset: Operand, ptr_field: u32) Error!i32 {
+    const e = &cg.e;
+    if (offset == .constant) {
+        const delta: u64 = @intCast(offset.constant);
+        if (delta <= 488 and (delta & 7) == 0) {
+            try e.ldr(T.b, R.ctx, ptr_field);
+            return @intCast(delta);
+        }
+    }
+    try address(cg, offset, ptr_field);
+    return 0;
+}
+
 /// MLOAD and CALLDATALOAD.
 pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
     const vs = &cg.vs;
@@ -167,26 +185,35 @@ pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
     const memory = kind == .mload;
     const offset = try offsetOf(cg, try cg.popVal());
     const dest = try vs.alloc4();
-    const slow = try cg.newLabel();
-    const done = try cg.newLabel();
-    try boundsCheck(cg, offset, 32, if (memory) ctxOffset("memory_len") else ctxOffset("calldata_len"), slow);
-    try address(cg, offset, if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr"));
+    const checked = memory and offset == .constant and @as(u64, @intCast(offset.constant)) + 32 <= cg.known_mem_bound;
+    const slow: ?Label = if (checked) null else try cg.newLabel();
+    const done: ?Label = if (checked) null else try cg.newLabel();
+    if (slow) |s| {
+        try boundsCheck(cg, offset, 32, if (memory) ctxOffset("memory_len") else ctxOffset("calldata_len"), s);
+    }
+    const disp = try addressForPair(cg, offset, if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr"));
     // Big-endian word: the first eight bytes are the most significant limb.
-    try e.ldp(dest[3], dest[2], T.b, 0, .offset);
-    try e.ldp(dest[1], dest[0], T.b, 16, .offset);
+    try e.ldp(dest[3], dest[2], T.b, disp, .offset);
+    try e.ldp(dest[1], dest[0], T.b, disp + 16, .offset);
     for (dest) |reg| try e.rev(reg, reg);
     releaseOperand(cg, offset);
-    try cg.slows.append(cg.allocator, .{
-        .kind = kind,
-        .helper = if (memory) helperOffset("mload") else helperOffset("calldataload"),
-        .entry = slow,
-        .done = done,
-        .count = 1,
-        .operands = .{ offset, .{ .constant = 0 }, .{ .constant = 0 } },
-        .dest = dest,
-        .top_home = vs.home(vs.len()),
-    });
-    cg.bind(done);
+    if (slow) |s| {
+        try cg.slows.append(cg.allocator, .{
+            .kind = kind,
+            .helper = if (memory) helperOffset("mload") else helperOffset("calldataload"),
+            .entry = s,
+            .done = done.?,
+            .count = 1,
+            .operands = .{ offset, .{ .constant = 0 }, .{ .constant = 0 } },
+            .dest = dest,
+            .top_home = vs.home(vs.len()),
+            .rem_gas = if (memory) cg.seg_remaining_gas else 0,
+        });
+        cg.bind(done.?);
+        if (memory and offset == .constant) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(offset.constant)) + 32);
+        }
+    }
     try vs.pushLimbs(dest);
 }
 
@@ -211,22 +238,25 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
     const vs = &cg.vs;
     const e = &cg.e;
     const word = kind == .mstore;
+    const width: u32 = if (word) 32 else 1;
     const offset = try offsetOf(cg, try cg.popVal());
     const value = try operandOf(cg, try cg.popVal());
-    const slow = try cg.newLabel();
-    const done = try cg.newLabel();
-    const do_store: ?Label = if (word and offset == .limbs) try cg.newLabel() else null;
-    try boundsCheck(cg, offset, if (word) 32 else 1, ctxOffset("memory_len"), slow);
+    const checked = offset == .constant and @as(u64, @intCast(offset.constant)) + width <= cg.known_mem_bound;
+    const slow: ?Label = if (checked) null else try cg.newLabel();
+    const done: ?Label = if (checked) null else try cg.newLabel();
+    const do_store: ?Label = if (!checked and word and offset == .limbs) try cg.newLabel() else null;
+    if (slow) |s| try boundsCheck(cg, offset, width, ctxOffset("memory_len"), s);
     if (do_store) |lbl| cg.bind(lbl);
-    try address(cg, offset, ctxOffset("memory_ptr"));
     if (word) {
+        const disp = try addressForPair(cg, offset, ctxOffset("memory_ptr"));
         for (0..2) |half| {
             const index = 3 - 2 * half;
             const first = try swappedLimb(cg, value, index, T.a);
             const second = try swappedLimb(cg, value, index - 1, T.c);
-            try e.stp(first, second, T.b, @intCast(16 * half), .offset);
+            try e.stp(first, second, T.b, disp + @as(i32, @intCast(16 * half)), .offset);
         }
     } else {
+        try address(cg, offset, ctxOffset("memory_ptr"));
         var byte: Reg = zr;
         switch (value) {
             .constant => |constant| if (constant & 0xFF != 0) {
@@ -239,18 +269,24 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
     }
     releaseOperand(cg, offset);
     releaseOperand(cg, value);
-    try cg.slows.append(cg.allocator, .{
-        .kind = kind,
-        .helper = if (word) helperOffset("mstore") else helperOffset("mstore8"),
-        .entry = slow,
-        .done = done,
-        .count = 2,
-        .operands = .{ offset, value, .{ .constant = 0 } },
-        .dest = vstack.zero_limbs,
-        .top_home = vs.home(vs.len() + 1),
-        .rejoin_store = do_store,
-    });
-    cg.bind(done);
+    if (slow) |s| {
+        try cg.slows.append(cg.allocator, .{
+            .kind = kind,
+            .helper = if (word) helperOffset("mstore") else helperOffset("mstore8"),
+            .entry = s,
+            .done = done.?,
+            .count = 2,
+            .operands = .{ offset, value, .{ .constant = 0 } },
+            .dest = vstack.zero_limbs,
+            .top_home = vs.home(vs.len() + 1),
+            .rejoin_store = do_store,
+            .rem_gas = cg.seg_remaining_gas,
+        });
+        cg.bind(done.?);
+        if (offset == .constant) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(offset.constant)) + width);
+        }
+    }
 }
 
 /// Largest constant MCOPY size copied inline: four pairs of 16-byte
@@ -274,10 +310,13 @@ pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
     const dest = try offsetOf(cg, try cg.popVal());
     const src = try offsetOf(cg, try cg.popVal());
     _ = try cg.popVal();
-    const slow = try cg.newLabel();
-    const done = try cg.newLabel();
-    try boundsCheck(cg, dest, bytes, ctxOffset("memory_len"), slow);
-    try boundsCheck(cg, src, bytes, ctxOffset("memory_len"), slow);
+    const dest_checked = dest == .constant and @as(u64, @intCast(dest.constant)) + bytes <= cg.known_mem_bound;
+    const src_checked = src == .constant and @as(u64, @intCast(src.constant)) + bytes <= cg.known_mem_bound;
+    const all_checked = dest_checked and src_checked;
+    const slow: ?Label = if (all_checked) null else try cg.newLabel();
+    const done: ?Label = if (all_checked) null else try cg.newLabel();
+    if (!dest_checked) try boundsCheck(cg, dest, bytes, ctxOffset("memory_len"), slow.?);
+    if (!src_checked) try boundsCheck(cg, src, bytes, ctxOffset("memory_len"), slow.?);
     try cg.chargeGas(3 * (bytes / 32));
     const pairs: usize = bytes / 32;
     try address(cg, src, ctxOffset("memory_ptr"));
@@ -286,17 +325,21 @@ pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
     for (0..pairs) |pair| try e.stpQ(@intCast(2 * pair), @intCast(2 * pair + 1), T.b, @intCast(32 * pair), .offset);
     releaseOperand(cg, dest);
     releaseOperand(cg, src);
-    try cg.slows.append(cg.allocator, .{
-        .kind = .mcopy,
-        .helper = helper,
-        .entry = slow,
-        .done = done,
-        .count = 3,
-        .operands = .{ dest, src, .{ .constant = bytes } },
-        .dest = vstack.zero_limbs,
-        .top_home = vs.home(vs.len() + 2),
-    });
-    cg.bind(done);
+    if (slow) |s| {
+        try cg.slows.append(cg.allocator, .{
+            .kind = .mcopy,
+            .helper = helper,
+            .entry = s,
+            .done = done.?,
+            .count = 3,
+            .operands = .{ dest, src, .{ .constant = bytes } },
+            .dest = vstack.zero_limbs,
+            .top_home = vs.home(vs.len() + 2),
+        });
+        cg.bind(done.?);
+        if (dest == .constant) cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(dest.constant)) + bytes);
+        if (src == .constant) cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(src.constant)) + bytes);
+    }
 }
 
 /// One branchless Möller-Granlund `udiv_qrnnd_preinv` step in AArch64 registers.
@@ -417,8 +460,14 @@ pub fn divMod(cg: *Codegen, instr: analysis.Instr) Error!void {
             vs.release(limbs);
             return vs.pushLimbs(out);
         }
-        if (constant <= std.math.maxInt(u64) and !dividend.isNarrow()) {
-            return divModConstU64(cg, dividend, @intCast(constant), modulo);
+        if (constant <= std.math.maxInt(u64)) {
+            if (!dividend.isNarrow()) {
+                return divModConstU64(cg, dividend, @intCast(constant), modulo);
+            }
+            const a = try vs.toRegs(dividend);
+            const out = try lower.divModConst64(vs, a[0], @intCast(constant), modulo);
+            vs.release(a);
+            return vs.pushLimbs(out);
         }
     }
     const nonzero = divisor == .const_u256;
@@ -475,13 +524,34 @@ pub fn signedDivMod(cg: *Codegen, instr: analysis.Instr) Error!void {
     const modulo = instr.op == 0x07;
     const dividend = vs.peek(0) orelse return error.UnsupportedOpcode;
     const divisor = vs.peek(1) orelse return error.UnsupportedOpcode;
+    if (dividend == .const_u256 and divisor == .const_u256) {
+        _ = try cg.popVal();
+        _ = try cg.popVal();
+        const folded = lower.fold(instr.op, dividend.const_u256, divisor.const_u256) orelse return error.UnsupportedOpcode;
+        return vs.pushConst(folded);
+    }
+    if (divisor == .const_u256) {
+        if (divisor.const_u256 == 0) {
+            const d_val = try cg.popVal();
+            _ = try cg.popVal();
+            vs.releaseVal(d_val);
+            return vs.pushConst(0);
+        }
+        if (divisor.const_u256 == 1) {
+            const d_val = try cg.popVal();
+            _ = try cg.popVal();
+            if (modulo) {
+                vs.releaseVal(d_val);
+                return vs.pushConst(0);
+            }
+            return vs.push(d_val);
+        }
+    }
     const min_i64: u256 = @bitCast(@as(i256, std.math.minInt(i64)));
-    // Constants the inline path cannot take, and all-constant operands, use
-    // the helper on the flushed stack.
+    // Constants the inline path cannot take use the helper on the flushed stack.
     const dividend_fits = dividend != .const_u256 or checkConst(dividend.const_u256) and dividend.const_u256 != min_i64;
     const divisor_fits = divisor != .const_u256 or checkConst(divisor.const_u256) and divisor.const_u256 != 0;
-    const both_const = dividend == .const_u256 and divisor == .const_u256;
-    if (!dividend_fits or !divisor_fits or both_const) return ops.pureHelper(cg, instr);
+    if (!dividend_fits or !divisor_fits) return ops.pureHelper(cg, instr);
 
     _ = try cg.popVal();
     _ = try cg.popVal();
@@ -679,9 +749,15 @@ pub fn emitSlow(cg: *Codegen, slow: Slow) Error!void {
         }
     }
     const routine = routineOf(slow.kind);
+    if (routine == .ctx and slow.rem_gas > 0) {
+        try cg.addConstTo(R.gas, R.gas, slow.rem_gas);
+    }
     try vs.addOffset(T.b, R.sp, slow.top_home);
     try cg.e.ldr(R.call, R.helpers, slow.helper);
     try cg.bl(routine);
+    if (routine == .ctx and slow.rem_gas > 0) {
+        try cg.chargeGas(slow.rem_gas);
+    }
     switch (slow.kind) {
         .mload, .calldataload => try vs.loadInto(slow.dest, slow.top_home),
         .binary => try vs.loadInto(slow.dest, slow.top_home + 32),

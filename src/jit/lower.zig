@@ -195,6 +195,22 @@ pub fn mul1x4Into(vs: *VStack, out: Limbs, s: Reg, b: Limbs) Error!void {
 /// Low 256 bits of a * b. Products with a zero limb are skipped, so two
 /// 64-bit operands cost one `mul` and one `umulh`.
 pub fn mul(vs: *VStack, a: Limbs, b: Limbs) Error!Limbs {
+    // Dedicated 1x4 linear carry chain (10 instructions) when one operand fits 64 bits
+    // and the other uses all 4 limbs (common for constant u64 scaling in fixed-point math).
+    if (a[0] != zr and a[1] == zr and a[2] == zr and a[3] == zr and
+        b[0] != zr and b[1] != zr and b[2] != zr and b[3] != zr)
+    {
+        const out = try vs.alloc4();
+        try mul1x4Into(vs, out, a[0], b);
+        return out;
+    }
+    if (b[0] != zr and b[1] == zr and b[2] == zr and b[3] == zr and
+        a[0] != zr and a[1] != zr and a[2] != zr and a[3] != zr)
+    {
+        const out = try vs.alloc4();
+        try mul1x4Into(vs, out, b[0], a);
+        return out;
+    }
     var out: Limbs = vstack.zero_limbs;
     errdefer vs.release(out);
     const e = vs.e;
@@ -422,6 +438,160 @@ pub fn shlConst(vs: *VStack, a: Limbs, shift: u8) Error!Limbs {
     return out;
 }
 
+/// Arithmetic right shift `a >> shift` (sign-extending) for a constant shift.
+pub fn sarConst(vs: *VStack, a: Limbs, shift: u256) Error!Limbs {
+    if (a[3] == zr) {
+        if (shift >= 256) return vstack.zero_limbs;
+        return shrConst(vs, a, @intCast(shift));
+    }
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    if (shift >= 256) {
+        const sign_reg = try vs.alloc();
+        try vs.e.asrImm(sign_reg, a[3], 63);
+        _ = vs.retain(sign_reg);
+        _ = vs.retain(sign_reg);
+        _ = vs.retain(sign_reg);
+        return .{ sign_reg, sign_reg, sign_reg, sign_reg };
+    }
+    const sh: u8 = @intCast(shift);
+    if (sh == 0) {
+        for (0..4) |k| out[k] = vs.retain(a[k]);
+        return out;
+    }
+    const words: usize = sh / 64;
+    const bits: u6 = @intCast(sh % 64);
+    var sign_reg: Reg = zr;
+    for (0..4) |k| {
+        const src_idx = k + words;
+        if (src_idx >= 4) {
+            if (sign_reg == zr) {
+                sign_reg = try vs.alloc();
+                try vs.e.asrImm(sign_reg, a[3], 63);
+                out[k] = sign_reg;
+            } else {
+                out[k] = vs.retain(sign_reg);
+            }
+            continue;
+        }
+        const low: Reg = a[src_idx];
+        if (bits == 0) {
+            out[k] = vs.retain(low);
+            continue;
+        }
+        if (src_idx == 3) {
+            out[k] = try vs.alloc();
+            try vs.e.asrImm(out[k], a[3], bits);
+            continue;
+        }
+        const high: Reg = a[src_idx + 1];
+        if (low == zr and high == zr) continue;
+        out[k] = try vs.alloc();
+        if (high == zr) {
+            try vs.e.lsrImm(out[k], low, bits);
+        } else if (low == zr) {
+            try vs.e.lslImm(out[k], high, @intCast(64 - @as(u7, bits)));
+        } else {
+            try vs.e.extr(out[k], high, low, bits);
+        }
+    }
+    return out;
+}
+
+/// SIGNEXTEND(byte_index, value) for a compile-time constant byte index (`0..30`).
+pub fn signExtendConst(vs: *VStack, a: Limbs, byte_index: u8) Error!Limbs {
+    if (byte_index >= 31) {
+        var out: Limbs = vstack.zero_limbs;
+        for (0..4) |k| out[k] = vs.retain(a[k]);
+        return out;
+    }
+    const w: usize = byte_index / 8;
+    const bit_in_limb: u7 = @intCast(((byte_index % 8) + 1) * 8);
+    var out: Limbs = vstack.zero_limbs;
+    errdefer vs.release(out);
+    for (0..w) |k| out[k] = vs.retain(a[k]);
+    if (a[w] == zr) {
+        // Sign bit is 0, so limb `w` and all higher limbs are statically zero.
+        return out;
+    }
+    if (bit_in_limb < 64) {
+        const sh: u6 = @intCast(64 - bit_in_limb);
+        out[w] = try vs.allocOver(a[w], zr);
+        try vs.e.lslImm(out[w], a[w], sh);
+        try vs.e.asrImm(out[w], out[w], sh);
+    } else {
+        out[w] = vs.retain(a[w]);
+    }
+    if (w < 3) {
+        const sign_reg = try vs.alloc();
+        try vs.e.asrImm(sign_reg, out[w], 63);
+        out[w + 1] = sign_reg;
+        for (w + 2..4) |k| out[k] = vs.retain(sign_reg);
+    }
+    return out;
+}
+
+/// Unsigned 64-bit division or remainder by a non-power-of-two constant `d >= 3`
+/// using Granlund-Montgomery reciprocal multiplication (`umulh` + shifts, ~3-5 cycles
+/// instead of a 12-cycle `udiv`).
+pub fn divModConst64(vs: *VStack, a: Reg, d: u64, modulo: bool) Error!Limbs {
+    if (a == zr) return vstack.zero_limbs;
+    const e = vs.e;
+    const l: u7 = @intCast(64 - @clz(d - 1)); // 2^(l-1) < d < 2^l
+    const s_simple: u8 = @as(u8, 64) + @as(u8, l) - 1;
+    const pow_s: u128 = @as(u128, 1) << @intCast(s_simple);
+    const rem_s: u128 = pow_s % d;
+    const err_s: u128 = @as(u128, d) - rem_s;
+    const m_simple: u128 = (pow_s + err_s) / d;
+    const max_n: u128 = std.math.maxInt(u64);
+    const fits_simple = m_simple <= max_n and err_s * max_n < pow_s;
+
+    const out = try vs.alloc();
+    if (fits_simple) {
+        try e.movImm64(T.a, @intCast(m_simple));
+        try e.umulh(T.b, a, T.a);
+        const shift: u6 = @intCast(l - 1);
+        if (modulo) {
+            if (shift != 0) try e.lsrImm(T.b, T.b, shift);
+            try e.movImm64(T.a, d);
+            try e.msub(out, T.b, T.a, a);
+        } else {
+            if (shift != 0) {
+                try e.lsrImm(out, T.b, shift);
+            } else {
+                try e.mov(out, T.b);
+            }
+        }
+        return .{ out, zr, zr, zr };
+    }
+    // General Granlund-Montgomery: m' = floor(2^(64+l) / d) + 1 - 2^64 (always fits u64).
+    // Compute floor(2^(64+l) / d) via two-step division to stay in u128 (64+l can be 128).
+    const hi_val: u128 = @as(u128, 1) << @intCast(l);
+    const q_hi = hi_val / d;
+    const r_hi = hi_val % d;
+    // (r_hi * 2^64) / d: r_hi < d <= 2^64 - 1 so r_hi << 64 fits in u128.
+    const q_lo = (r_hi << 64) / d;
+    const m_prime: u64 = @truncate(((q_hi << 64) + q_lo + 1) -% (@as(u128, 1) << 64));
+    try e.movImm64(T.a, m_prime);
+    try e.umulh(T.b, a, T.a);
+    try e.sub(T.a, a, T.b);
+    try e.lsrImm(T.a, T.a, 1);
+    try e.add(T.b, T.b, T.a);
+    const shift: u6 = @intCast(l - 1);
+    if (modulo) {
+        if (shift != 0) try e.lsrImm(T.b, T.b, shift);
+        try e.movImm64(T.a, d);
+        try e.msub(out, T.b, T.a, a);
+    } else {
+        if (shift != 0) {
+            try e.lsrImm(out, T.b, shift);
+        } else {
+            try e.mov(out, T.b);
+        }
+    }
+    return .{ out, zr, zr, zr };
+}
+
 /// BYTE(index, value) for a compile-time constant byte index `0..31` (big-endian).
 pub fn byteConst(vs: *VStack, value: Limbs, index: u8) Error!Limbs {
     if (index >= 32) return vstack.zero_limbs;
@@ -534,7 +704,25 @@ pub fn fold(op: u8, a: u256, b: u256) ?u256 {
         0x02 => a *% b,
         0x03 => a -% b,
         0x04 => if (b == 0) 0 else a / b,
+        0x05 => blk: {
+            if (sb == 0) break :blk 0;
+            if (sa == std.math.minInt(i256) and sb == -1) break :blk @bitCast(sa);
+            break :blk @bitCast(@divTrunc(sa, sb));
+        },
         0x06 => if (b == 0) 0 else a % b,
+        0x07 => blk: {
+            if (sb == 0) break :blk 0;
+            if (sa == std.math.minInt(i256) and sb == -1) break :blk 0;
+            const q = @divTrunc(sa, sb);
+            break :blk @bitCast(sa -% q *% sb);
+        },
+        0x0B => blk: {
+            if (a >= 31) break :blk b;
+            const bit: u8 = @intCast(8 * a + 7);
+            const sign_bit = (b >> bit) & 1;
+            const mask = (@as(u256, 1) << @intCast(bit + 1)) - 1;
+            break :blk if (sign_bit != 0) (b | ~mask) else (b & mask);
+        },
         0x10 => @intFromBool(a < b),
         0x11 => @intFromBool(a > b),
         0x12 => @intFromBool(sa < sb),
@@ -548,6 +736,7 @@ pub fn fold(op: u8, a: u256, b: u256) ?u256 {
         0x1A => if (a >= 32) 0 else (b >> @intCast(248 - 8 * a)) & 0xFF,
         0x1B => if (a >= 256) 0 else b << @intCast(a),
         0x1C => if (a >= 256) 0 else b >> @intCast(a),
+        0x1D => if (a >= 256) (if (sb < 0) max_u256 else 0) else @bitCast(sb >> @intCast(a)),
         else => null,
     };
 }
@@ -745,5 +934,11 @@ test "fold matches u256 semantics at the edges" {
     try testing.expectEqual(@as(?u256, 0), fold(0x1B, 256, 1));
     try testing.expectEqual(@as(?u256, 1 << 255), fold(0x1B, 255, 1));
     try testing.expectEqual(@as(?u256, 1), fold(0x1C, 255, 1 << 255));
-    try testing.expectEqual(@as(?u256, null), fold(0x05, 1, 1));
+    try testing.expectEqual(@as(?u256, 1), fold(0x05, 1, 1));
+    const min_i256: u256 = @as(u256, 1) << 255;
+    try testing.expectEqual(@as(?u256, min_i256), fold(0x05, min_i256, max_u256));
+    try testing.expectEqual(@as(?u256, 0), fold(0x07, min_i256, max_u256));
+    try testing.expectEqual(@as(?u256, max_u256 - 0x7f), fold(0x0B, 0, 0x80));
+    try testing.expectEqual(@as(?u256, max_u256), fold(0x1D, 4, max_u256));
+    try testing.expectEqual(@as(?u256, null), fold(0x08, 1, 1));
 }

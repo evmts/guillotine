@@ -29,6 +29,7 @@
 //! (`error.SignatureVerificationFailed`), which EIP-7951 accepts.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const primitives = @import("voltaire");
 const Address = primitives.Address;
 const common = @import("common.zig");
@@ -37,6 +38,63 @@ const PrecompileResult = common.PrecompileResult;
 
 const P256 = std.crypto.ecc.P256;
 const Scalar = P256.scalar.Scalar;
+
+/// Function signature for pluggable P-256 verification backends.
+pub const VerifierFn = *const fn (
+    hash: *const [32]u8,
+    r: *const [32]u8,
+    s: *const [32]u8,
+    x: *const [32]u8,
+    y: *const [32]u8,
+) bool;
+
+/// Built-in P-256 verification backends.
+pub const Backend = enum {
+    /// Assembly-backed P-256 via AWS-LC (`p256-armv8-asm` / `p256-x86_64-asm`).
+    /// Default on native targets.
+    asm_native,
+    /// Pure-Zig `std.crypto.ecc.P256` backend. Default on WASM and available as fallback.
+    pure_zig,
+};
+
+/// True when the linked native crypto archive provides `p256_verify_asm`.
+pub const has_asm_backend = builtin.target.cpu.arch != .wasm32 and builtin.target.cpu.arch != .wasm64;
+
+/// Default verifier for the current target: assembly-backed on native, pure-Zig on WASM.
+pub const default_verifier: VerifierFn = if (has_asm_backend) verifyAsm else verifyPureZig;
+
+var active_verifier: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+
+extern "c" fn p256_verify_asm(
+    hash: *const [32]u8,
+    r: *const [32]u8,
+    s: *const [32]u8,
+    x: *const [32]u8,
+    y: *const [32]u8,
+) u8;
+
+/// Install a custom P-256 verifier at runtime, or pass `null` to restore `default_verifier`.
+pub fn setVerifier(verifier: ?VerifierFn) void {
+    active_verifier.store(if (verifier) |v| @intFromPtr(v) else 0, .release);
+}
+
+/// Select one of the built-in P-256 verification backends at runtime.
+pub fn setBackend(backend: Backend) error{UnsupportedBackend}!void {
+    switch (backend) {
+        .asm_native => {
+            if (comptime !has_asm_backend) return error.UnsupportedBackend;
+            setVerifier(verifyAsm);
+        },
+        .pure_zig => setVerifier(verifyPureZig),
+    }
+}
+
+/// Return the currently active P-256 verifier function.
+pub fn getVerifier() VerifierFn {
+    const raw = active_verifier.load(.acquire);
+    if (raw == 0) return default_verifier;
+    return @ptrFromInt(raw);
+}
 
 /// Precompile address 0x0000000000000000000000000000000000000100.
 pub const P256VERIFY_ADDRESS: Address = Address.fromU256(0x100);
@@ -82,11 +140,35 @@ pub fn execute(
     return PrecompileResult{ .output = output, .gas_used = gas_cost };
 }
 
-/// Verify a secp256r1 ECDSA signature over a 32-byte message hash.
+/// Verify a secp256r1 ECDSA signature over a 32-byte message hash using the
+/// active pluggable backend (assembly-backed AWS-LC by default on native targets).
 ///
 /// All values are 32-byte big-endian integers. Returns false for any invalid encoding,
 /// out-of-range value, off-curve or infinity public key, or failed signature equation.
 pub fn verify(
+    hash: *const [32]u8,
+    r: *const [32]u8,
+    s: *const [32]u8,
+    x: *const [32]u8,
+    y: *const [32]u8,
+) bool {
+    return getVerifier()(hash, r, s, x, y);
+}
+
+/// Assembly-backed P-256 verifier via AWS-LC (`p256-armv8-asm` / `p256-x86_64-asm`).
+pub fn verifyAsm(
+    hash: *const [32]u8,
+    r: *const [32]u8,
+    s: *const [32]u8,
+    x: *const [32]u8,
+    y: *const [32]u8,
+) bool {
+    if (comptime !has_asm_backend) return verifyPureZig(hash, r, s, x, y);
+    return p256_verify_asm(hash, r, s, x, y) != 0;
+}
+
+/// Pure-Zig `std.crypto.ecc.P256` verifier (fallback and WASM default).
+pub fn verifyPureZig(
     hash: *const [32]u8,
     r: *const [32]u8,
     s: *const [32]u8,
@@ -322,4 +404,33 @@ test "P256VERIFY round trip with std.crypto ECDSA signer" {
     defer result.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 32), result.output.len);
     try testing.expectEqual(@as(u8, 1), result.output[31]);
+}
+
+test "P256VERIFY pluggable backends agree and custom verifier overrides default" {
+    defer setVerifier(null);
+
+    const h = rip7212_reference[0..32];
+    const r = rip7212_reference[32..64];
+    const s = rip7212_reference[64..96];
+    const qx = rip7212_reference[96..128];
+    const qy = rip7212_reference[128..160];
+
+    try testing.expectEqual(verifyAsm(h, r, s, qx, qy), verifyPureZig(h, r, s, qx, qy));
+    try testing.expect(verifyAsm(h, r, s, qx, qy));
+
+    try setBackend(.pure_zig);
+    try testing.expectEqual(@intFromPtr(&verifyPureZig), @intFromPtr(getVerifier()));
+    try testing.expect(verify(h, r, s, qx, qy));
+
+    const alwaysFalse = struct {
+        fn run(_: *const [32]u8, _: *const [32]u8, _: *const [32]u8, _: *const [32]u8, _: *const [32]u8) bool {
+            return false;
+        }
+    }.run;
+    setVerifier(alwaysFalse);
+    try testing.expect(!verify(h, r, s, qx, qy));
+
+    setVerifier(null);
+    try testing.expectEqual(@intFromPtr(default_verifier), @intFromPtr(getVerifier()));
+    try testing.expect(verify(h, r, s, qx, qy));
 }

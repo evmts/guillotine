@@ -114,8 +114,10 @@ pub fn Cache(comptime Backend: type) type {
             state: State,
             /// Valid only in state `.compiled`.
             program: Backend.Program,
-            /// The bytes `program` was compiled from; owned.
+            /// The bytes `program` was compiled from; owned when `!config.content_addressed`,
+            /// empty when `config.content_addressed` (only `code_len` is checked).
             code: []const u8,
+            code_len: usize = 0,
             /// Runs of `program` in progress (`pin`). A pinned entry is never
             /// evicted, so its code stays mapped while it executes.
             pins: u32 = 0,
@@ -159,7 +161,9 @@ pub fn Cache(comptime Backend: type) type {
         fn release(self: *Self, entry: *Entry) void {
             if (entry.state != .compiled) return;
             Backend.destroy(&entry.program, self.allocator);
-            self.allocator.free(entry.code);
+            if (entry.code.len != 0) self.allocator.free(entry.code);
+            entry.code = &.{};
+            entry.code_len = 0;
             entry.state = .counting;
             self.compiled_count -= 1;
         }
@@ -309,7 +313,7 @@ pub fn Cache(comptime Backend: type) type {
             entry.hits +|= 1;
             switch (entry.state) {
                 .ineligible => return null,
-                .compiled => return if (self.sameCode(entry.code, code)) &entry.program else null,
+                .compiled => return if (self.sameCode(entry, code)) &entry.program else null,
                 .counting => {},
             }
             if (entry.hits < self.config.hot_threshold) return null;
@@ -318,7 +322,8 @@ pub fn Cache(comptime Backend: type) type {
                 return null;
             };
             errdefer Backend.destroy(&program, self.allocator);
-            entry.code = try self.allocator.dupe(u8, code);
+            entry.code = if (self.config.content_addressed) &.{} else try self.allocator.dupe(u8, code);
+            entry.code_len = code.len;
             entry.program = program;
             entry.state = .compiled;
             self.compiled_count += 1;
@@ -331,9 +336,9 @@ pub fn Cache(comptime Backend: type) type {
             return Backend.compile(self.scratch.allocator(), code, options);
         }
 
-        fn sameCode(self: *const Self, compiled: []const u8, presented: []const u8) bool {
-            if (self.config.content_addressed) return compiled.len == presented.len;
-            return std.mem.eql(u8, compiled, presented);
+        fn sameCode(self: *const Self, entry: *const Entry, presented: []const u8) bool {
+            if (self.config.content_addressed) return entry.code_len == presented.len;
+            return std.mem.eql(u8, entry.code, presented);
         }
 
         pub fn len(self: *const Self) usize {
@@ -522,13 +527,13 @@ test "the same bytecode under two gas schedules is two programs" {
     const after = (try cache.lookupWith(&hash, &code, new)).?;
     try testing.expectEqual(@as(usize, 2), cache.len());
     try testing.expectEqual(before_words.len, after.words.len);
-    // The only difference is the EXP byte gas constant: movz w1, #10 / #50.
+    // The only difference is the EXP byte gas constant: subs R.gas, R.gas, #10 / #50.
     var differing: usize = 0;
     for (before_words, after.words) |x, y| {
         if (x == y) continue;
         differing += 1;
-        try testing.expectEqual(@as(u32, 0x52800141), x);
-        try testing.expectEqual(@as(u32, 0x52800641), y);
+        try testing.expectEqual(@as(u32, 0xF1002AB5), x);
+        try testing.expectEqual(@as(u32, 0xF100CAB5), y);
     }
     try testing.expectEqual(@as(usize, 1), differing);
     try testing.expectEqualSlices(u32, before_words, (try cache.lookupWith(&hash, &code, old)).?.words);

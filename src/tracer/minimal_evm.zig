@@ -8,6 +8,7 @@ const MinimalFrame = @import("minimal_frame.zig").MinimalFrame;
 const Hardfork = @import("../eips_and_hardforks/eips.zig").Hardfork;
 const minimal_host = @import("minimal_host.zig");
 const precompiles = @import("precompiles");
+const crypto = @import("crypto");
 const log = @import("../log.zig");
 const native_stack = @import("../native_stack.zig");
 
@@ -615,6 +616,15 @@ pub const MinimalEvm = struct {
         input: []const u8,
         gas: u64,
     ) Error!CallResult {
+        if (self.hardfork.isAtLeast(.CANCUN) and address.equals(precompiles.POINT_EVALUATION_ADDRESS) and !crypto.kzg_setup.isInitialized()) {
+            crypto.kzg_setup.initPointEval() catch {
+                return CallResult{
+                    .success = false,
+                    .gas_left = 0,
+                    .output = &[_]u8{},
+                };
+            };
+        }
         const result = precompiles.execute(self.allocator, address, input, gas, self.hardfork) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             // A failed precompile consumes all the gas it was given.

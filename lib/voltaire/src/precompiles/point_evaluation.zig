@@ -36,7 +36,7 @@ pub fn execute(
 
     // Verify versioned hash matches commitment
     var computed_hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(commitment, &computed_hash, .{});
+    @import("sha256.zig").hash(commitment, &computed_hash);
     computed_hash[0] = 0x01; // Version byte for EIP-4844
 
     // Check if versioned hash matches

@@ -20,10 +20,12 @@ ark-bls12-381 = "0.6.0"
 # Keccak implementations - assembly-optimized for native, pure Rust for WASM
 keccak-asm = { version = "0.1.9", optional = true }
 tiny-keccak = { version = "2.0", features = ["keccak"], optional = true }
+# Assembly-backed P-256 (p256-armv8-asm / p256-x86_64-asm) for EIP-7951 P256VERIFY
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc", "ring-sig-verify"], optional = true }
 
 [features]
 default = ["asm"]
-asm = ["keccak-asm"]
+asm = ["keccak-asm", "aws-lc-rs"]
 portable = ["tiny-keccak"]
 
 [profile.dev]

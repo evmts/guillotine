@@ -151,7 +151,7 @@ fn writeG2(out: *[G2_SIZE]u8, point: *const blst.blst_p2) void {
 
 /// Converts a finite Jacobian point to affine as `(X / Z^2, Y / Z^3)`. Returns
 /// false if the fast inversion did not produce an inverse of `Z`.
-fn g1ToAffine(out: *blst.blst_p1_affine, point: *const blst.blst_p1) bool {
+pub fn g1ToAffine(out: *blst.blst_p1_affine, point: *const blst.blst_p1) bool {
     var z_inverse: blst.blst_fp = undefined;
     if (!inverse.fp(&z_inverse, &point.z)) return false;
     var square: blst.blst_fp = undefined;

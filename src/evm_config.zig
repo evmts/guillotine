@@ -124,7 +124,7 @@ pub const EvmConfig = struct {
     /// It is a retain limit, not a limit on one call: a call that needs more
     /// gets it, and the arena is trimmed back to its initial size afterwards.
     /// The hard limit on one call is `GrowingArenaAllocator.MAX_ABSOLUTE_CAPACITY`.
-    arena_capacity_limit: usize = 64 * 1024 * 1024,
+    arena_capacity_limit: usize = 4 * 1024 * 1024,
     /// Database implementation type for storage operations (always required)
     DatabaseType: type = @import("storage/database.zig").Database,
 

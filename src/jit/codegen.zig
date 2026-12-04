@@ -80,6 +80,15 @@ const Edge = struct { entry: Label, target: Label, start: u32, len: u32, depth: 
 /// The JUMPDEST entry of loop header `index`; `body` follows its checks.
 const HeaderEntry = struct { index: u32, body: Label };
 
+/// Out-of-line slow path for a 256-bit MUL between two full-width register values.
+pub const MulSlow = struct {
+    entry: Label,
+    done: Label,
+    a: Limbs,
+    b: Limbs,
+    out: Limbs,
+};
+
 /// A block that continues its predecessor's window starts over in memory
 /// when the window is longer than this, which bounds the copy an edge takes.
 const max_continued_window = 64;
@@ -115,6 +124,8 @@ pub const Codegen = struct {
     vs: VStack,
     /// Slow paths of every block, placed after the last block.
     slows: std.ArrayList(fast_paths.Slow) = .empty,
+    /// Out-of-line wide MUL slow paths, placed after the last block.
+    mul_slows: std.ArrayList(MulSlow) = .empty,
     /// The shared slow-path routines some slow path calls.
     routines: [routine_count]bool = @splat(false),
     /// Edge stubs and loop-header entry stubs, placed after the last block.
@@ -123,6 +134,12 @@ pub const Codegen = struct {
     headers: std.ArrayList(HeaderEntry) = .empty,
     /// Stack headroom (items above current `R.sp`) already proven since `R.sp` last changed.
     checked_growth: i64 = 0,
+    /// High-water mark of EVM `memory_len` (in bytes) proven along the current
+    /// straight-line path; memory never shrinks within a frame.
+    known_mem_bound: u64 = 0,
+    /// Static gas already prepaid for instructions strictly after the current
+    /// instruction in the active gas segment.
+    seg_remaining_gas: u64 = 0,
 
     // Fixed labels, allocated first in this order.
     pub const epilogue: Label = 0;
@@ -165,6 +182,7 @@ pub const Codegen = struct {
         self.fixups.deinit(self.allocator);
         self.vs.deinit();
         self.slows.deinit(self.allocator);
+        self.mul_slows.deinit(self.allocator);
         self.edges.deinit(self.allocator);
         self.saved.deinit(self.allocator);
         self.headers.deinit(self.allocator);
@@ -243,6 +261,17 @@ pub const Codegen = struct {
         if (amount < 4096) return self.e.subsImm(reg, reg, @intCast(amount));
         try self.e.movImm64(T.a, amount);
         try self.e.subs(reg, reg, T.a);
+    }
+
+    /// `dst = src + amount`. Clobbers `T.a` when `amount >= 4096`.
+    pub fn addConstTo(self: *Codegen, dst: Reg, src: Reg, amount: u64) Error!void {
+        if (amount == 0) {
+            if (dst != src) try self.e.mov(dst, src);
+            return;
+        }
+        if (amount < 4096) return self.e.addImm(dst, src, @intCast(amount));
+        try self.e.movImm64(T.a, amount);
+        try self.e.add(dst, src, T.a);
     }
 
     pub fn chargeGas(self: *Codegen, amount: u64) Error!void {
@@ -481,6 +510,17 @@ pub const Codegen = struct {
         try self.b(header.body);
     }
 
+    /// True when `kind` forces `R.gas` to be exact at this opcode. GAS, MLOAD,
+    /// MSTORE and MSTORE8 do not break segments: GAS adjusts by `seg_remaining_gas`
+    /// and memory slow paths temporarily restore `seg_remaining_gas` before
+    /// invoking the runtime helper.
+    fn endsSegment(kind: Kind) bool {
+        return switch (kind) {
+            .exp, .keccak, .mcopy, .ret, .revert, .host, .host_exit => true,
+            else => false,
+        };
+    }
+
     /// Static gas of the segment that starts at `start`, within one block.
     fn segmentGas(self: *const Codegen, start: u32, end_pc: u32) u64 {
         var total: u64 = 0;
@@ -488,7 +528,7 @@ pub const Codegen = struct {
         while (pc < end_pc) {
             const instr = Instr.decode(self.code, self.kinds, pc);
             total += instr.shape().gas;
-            if (instr.kind.endsSegment()) break;
+            if (endsSegment(instr.kind)) break;
             pc = instr.next();
         }
         return total;
@@ -503,7 +543,9 @@ pub const Codegen = struct {
             try self.subsConst(R.budget, block.count);
             try self.bcond(.lo, exit_budget);
         }
-        try self.chargeGas(self.segmentGas(block.start_pc, block.end_pc));
+        const seg = self.segmentGas(block.start_pc, block.end_pc);
+        try self.chargeGas(seg);
+        self.seg_remaining_gas = seg;
         if (items > 0) {
             try e.sub(T.a, R.base, R.sp);
             try self.cmpConst(T.a, items * 32);
@@ -523,6 +565,7 @@ pub const Codegen = struct {
         const blocks = self.an.blocks.items;
         const block = blocks[index];
         if (block.carry > 0) {
+            self.known_mem_bound = 0;
             // Carried items exist: the edge that passes them had them in its
             // window. Only deeper items still need the underflow check.
             // Check overflow first so backedges with proven headroom can jump
@@ -543,6 +586,7 @@ pub const Codegen = struct {
         }
         self.bind(blockLabel(index));
         const continues = index > 0 and !block.is_dest and blocks[index - 1].falls_through;
+        if (!continues) self.known_mem_bound = 0;
         if (!continues or vs.len() > max_continued_window) {
             if (continues) try vs.flush();
             try self.blockChecks(block, block.min_stack, block.max_growth);
@@ -568,10 +612,22 @@ pub const Codegen = struct {
         var pc: u32 = block.start_pc;
         var segment_ended = false;
         while (pc < block.end_pc) {
-            if (segment_ended) try self.chargeGas(self.segmentGas(pc, block.end_pc));
+            if (segment_ended) {
+                const seg = self.segmentGas(pc, block.end_pc);
+                try self.chargeGas(seg);
+                self.seg_remaining_gas = seg;
+            }
             const instr = Instr.decode(self.code, self.kinds, pc);
-            segment_ended = instr.kind.endsSegment();
-            pc = try self.emitInstr(instr, block.end_pc);
+            self.seg_remaining_gas -= instr.shape().gas;
+            segment_ended = endsSegment(instr.kind);
+            const next_pc = try self.emitInstr(instr, block.end_pc);
+            var skipped = instr.next();
+            while (skipped < next_pc and skipped < block.end_pc) {
+                const skipped_instr = Instr.decode(self.code, self.kinds, skipped);
+                self.seg_remaining_gas -= skipped_instr.shape().gas;
+                skipped = skipped_instr.next();
+            }
+            pc = next_pc;
         }
         if (!block.falls_through) return;
         if (index + 1 == blocks.len) {
@@ -599,7 +655,7 @@ pub const Codegen = struct {
             .msize => try ops.pushField(self, ctxOffset("memory_len")),
             .gas => {
                 const reg = try vs.alloc();
-                try self.e.mov(reg, R.gas);
+                try self.addConstTo(reg, R.gas, self.seg_remaining_gas);
                 try vs.push(.{ .reg64 = reg });
             },
             .add, .sub, .mul, .and_, .or_, .xor => try ops.emitBinary(self, instr),
@@ -608,8 +664,9 @@ pub const Codegen = struct {
             .binary_helper => switch (instr.op) {
                 0x04, 0x06 => try fast_paths.divMod(self, instr),
                 0x05, 0x07 => try fast_paths.signedDivMod(self, instr),
+                0x0B => try ops.emitSignExtend(self, instr),
                 0x1A => try ops.emitByte(self),
-                0x1B, 0x1C => try ops.emitShift(self, instr),
+                0x1B, 0x1C, 0x1D => try ops.emitShift(self, instr),
                 else => try ops.pureHelper(self, instr),
             },
             .unary_helper => try ops.emitClz(self),
@@ -618,7 +675,7 @@ pub const Codegen = struct {
             .mload => try fast_paths.load(self, .mload),
             .mstore => try fast_paths.store(self, .mstore),
             .mstore8 => try fast_paths.store(self, .mstore8),
-            .exp => try self.ctxCall(instr.shape().helper, self.exp_byte_gas, 2, 1),
+            .exp => try ops.emitExp(self, instr),
             .keccak => try self.ctxCall(instr.shape().helper, null, 2, 1),
             .mcopy => try fast_paths.copy(self, instr),
             .host, .host_exit => try self.emitHost(instr),
@@ -698,6 +755,7 @@ pub const Codegen = struct {
         for (self.edges.items) |edge| try self.emitEdgeStub(edge);
         for (self.headers.items) |header| try self.emitHeaderEntry(header);
         for (self.slows.items) |slow| try fast_paths.emitSlow(self, slow);
+        for (self.mul_slows.items) |m| try ops.emitMulSlow(self, m);
         for (std.enums.values(fast_paths.Routine)) |routine| {
             if (self.routines[@backingInt(routine)]) try fast_paths.emitRoutine(self, routine);
         }

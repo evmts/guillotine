@@ -21,10 +21,11 @@ ark-serialize = "0.6.0"
 ark-bls12-381 = "0.6.0"
 keccak-asm = { version = "0.1.9", optional = true }
 tiny-keccak = { version = "2.0", features = ["keccak"], optional = true }
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc", "ring-sig-verify"], optional = true }
 
 [features]
 default = ["asm"]
-asm = ["keccak-asm"]
+asm = ["keccak-asm", "aws-lc-rs"]
 portable = ["tiny-keccak"]
 
 [profile.release]

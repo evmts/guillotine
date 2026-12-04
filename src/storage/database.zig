@@ -83,6 +83,7 @@
 const std = @import("std");
 const log = @import("../log.zig");
 const primitives = @import("voltaire");
+const keccak_fast = @import("crypto").keccak_fast;
 pub const Account = @import("database_interface_account.zig").Account;
 
 /// All-zero code hash for EOA detection
@@ -194,7 +195,12 @@ pub const Database = struct {
     };
 
     /// Code by code hash.
-    const CodeMap = std.HashMap([32]u8, []const u8, CodeHashContext, std.hash_map.default_max_load_percentage);
+    /// Stored bytecode slices in `code_storage`/`overlay_code` are allocated with
+    /// a trailing `0x00` (`STOP`) sentinel byte so Tier 0 dispatch can omit per-opcode
+    /// `pc < code_end` bounds checks without copying.
+    pub const code_has_stop_sentinel = true;
+
+    const CodeMap = std.HashMap([32]u8, [:0]const u8, CodeHashContext, std.hash_map.default_max_load_percentage);
 
     /// Database operation errors
     pub const Error = error{
@@ -915,6 +921,21 @@ pub const Database = struct {
         }
     }
 
+    /// True when `address` has any non-zero storage slot in the visible state,
+    /// without re-reading the account record (caller already checked `storage_root`).
+    pub fn has_storage_slots_only(self: *Database, address: [20]u8) bool {
+        const base_count = self.storage.nonZeroCount(address);
+        if (!self.overlay_active or !self.overlay_dirty.storage) return base_count != 0;
+        if (self.overlay_storage.nonZeroCount(address) != 0) return true;
+        if (base_count == 0) return false;
+        for (self.storage.keysOf(address)) |key| {
+            const storage_key = StorageKey{ .address = address, .key = key };
+            if ((self.storage.get(storage_key) orelse 0) == 0) continue;
+            if (self.overlay_storage.get(storage_key) == null) return true;
+        }
+        return false;
+    }
+
     /// True when `address` holds storage: a non-empty storage root, or at least one
     /// non-zero slot in the state a read would see (EIP-7610 collision check).
     pub fn has_storage(self: *Database, address: [20]u8) Error!bool {
@@ -925,19 +946,7 @@ pub const Database = struct {
                 return true;
             }
         }
-        const base_count = self.storage.nonZeroCount(address);
-        if (!self.overlay_active or !self.overlay_dirty.storage) return base_count != 0;
-
-        // The overlay can add slots and can also zero base slots, so a base slot
-        // counts only when the overlay does not cover it.
-        if (self.overlay_storage.nonZeroCount(address) != 0) return true;
-        if (base_count == 0) return false;
-        for (self.storage.keysOf(address)) |key| {
-            const storage_key = StorageKey{ .address = address, .key = key };
-            if ((self.storage.get(storage_key) orelse 0) == 0) continue;
-            if (self.overlay_storage.get(storage_key) == null) return true;
-        }
-        return false;
+        return self.has_storage_slots_only(address);
     }
 
     // Transient storage operations
@@ -1005,22 +1014,27 @@ pub const Database = struct {
     /// Store contract code and return its hash. Designator code (EIP-7702) is also
     /// registered, so `set_account` stores an account that names it as a delegated EOA.
     pub fn set_code(self: *Database, code: []const u8) Error![32]u8 {
+        return (try self.set_code_and_slice(code)).hash;
+    }
+
+    /// Store contract code and return both its hash and owned stored slice.
+    pub fn set_code_and_slice(self: *Database, code: []const u8) Error!struct { hash: [32]u8, bytes: []const u8 } {
         errdefer self.noteAllocationFailure();
         var hash: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(code, &hash, .{});
+        keccak_fast.keccak256Bytes(code, &hash);
 
         if (delegationTarget(code)) |target| try self.delegation_targets.put(hash, target);
 
         // Code is content-addressed: a hash any visible layer holds needs no new copy.
         if (self.overlay_active) {
-            if (self.overlay_code.contains(hash)) return hash;
+            if (self.overlay_code.get(hash)) |existing| return .{ .hash = hash, .bytes = existing };
         }
-        if (self.code_storage.contains(hash)) return hash;
+        if (self.code_storage.get(hash)) |existing| return .{ .hash = hash, .bytes = existing };
 
         try self.reserveUndo(.code);
 
-        // Make a copy of the code to own it
-        const code_copy = self.allocator.alloc(u8, code.len) catch return Error.OutOfMemory;
+        // Make a zero-terminated copy of the code so Tier 0 can rely on a trailing STOP sentinel.
+        const code_copy = self.allocator.allocSentinel(u8, code.len, 0) catch return Error.OutOfMemory;
         errdefer self.allocator.free(code_copy);
         @memcpy(code_copy, code);
 
@@ -1032,7 +1046,7 @@ pub const Database = struct {
             try self.code_storage.put(hash, code_copy);
             self.recordCodeUndo(.base, hash);
         }
-        return hash;
+        return .{ .hash = hash, .bytes = code_copy };
     }
 
     // State root operations
