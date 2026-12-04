@@ -70,6 +70,9 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Understand the architecture | [dev/ARCHITECTURE.md](./dev/ARCHITECTURE.md) |
 | Compare MinimalEvm vs Performance | [dev/EXECUTION-MODELS.md](./dev/EXECUTION-MODELS.md) |
 | Learn about storage/state | [dev/STATE-MANAGEMENT.md](./dev/STATE-MANAGEMENT.md) |
+| Run full transactions, system calls, and state roots | [src/pages/guides/transactions-and-state-root.mdx](./src/pages/guides/transactions-and-state-root.mdx) |
+| Run deterministic Block-STM parallel blocks | [src/pages/guides/parallel-execution.mdx](./src/pages/guides/parallel-execution.mdx) · [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
+| Use OP Stack, Base, and Arbitrum Layer 2 rules | [src/pages/guides/layer2.mdx](./src/pages/guides/layer2.mdx) |
 | Understand gas calculation | [dev/GAS-METERING.md](./dev/GAS-METERING.md) |
 | Run or write tests (developer deep dive) | [dev/TESTING.md](./dev/TESTING.md) |
 | Check hardfork/opcode support | [dev/HARDFORKS.md](./dev/HARDFORKS.md) |

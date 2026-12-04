@@ -33,44 +33,46 @@ The tracer system provides execution synchronization between the optimized Frame
 
 ### Handler Pattern
 
-Every Frame handler calls `beforeInstruction()`:
+Every Frame handler calls `N.before(...)`, which flushes register-pinned `sp`
+and `gas` and calls `beforeInstruction()` in Debug, ReleaseSafe, and traced
+builds (compiling to nothing in untraced ReleaseFast/ReleaseSmall builds):
 
 ```zig
 // src/instructions/handlers_arithmetic.zig
-pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
-    // REQUIRED: Sync with reference implementation
-    self.beforeInstruction(.ADD, cursor);
+pub fn add(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    // REQUIRED: Sync with reference implementation when tracing is active
+    N.before(self, .ADD, cursor, s, gas);
 
     // Execute operation
-    self.stack.binary_op_unsafe(addOp);
+    s.binary_op_unsafe(addOp);
 
-    // Continue to next
-    return @call(.always_tail, next_handler, .{self, next_cursor});
+    // Tail-call next handler
+    return N.next(self, .ADD, cursor, s, gas);
 }
 ```
 
-### beforeInstruction()
+### Bounded Step Capture & Zero-Cost Inspectors
 
-```zig
-// src/tracer/tracer.zig
-pub fn beforeInstruction(
-    self: *Tracer,
-    opcode: UnifiedOpcode,
-    cursor: [*]const Dispatch.Item,
-) void {
-    // 1. Increment safety counter
-    self.instruction_counter += 1;
-    if (self.instruction_counter > LOOP_QUOTA) {
-        return error.InfiniteLoop;
-    }
-
-    // 2. Execute reference implementation
-    self.executeMinimalEvmForOpcode(opcode);
-
-    // 3. Validate state matches (debug builds only)
-    self.validateState();
-}
-```
+- **Capture bounds (`src/tracer/tracer_config.zig`):** `TracerConfig.max_steps`
+  defaults to `1_000_000` and `max_bytes` defaults to `256 MiB` (configurable
+  at runtime over the C ABI via `guillotine_set_trace_limits`). When a limit is
+  hit, capture stops cleanly with `TruncationReason` (`max_steps`, `max_bytes`,
+  or `out_of_memory`) while execution continues unaffected.
+- **Zero-cost comptime inspectors (`src/tracer/inspectors.zig`):** Set
+  `EvmConfig.InspectorType = evm.CallTracer` (or a custom struct implementing
+  `onCallEnter`/`onCallExit`/`onLog`) for structured call trees without
+  per-opcode `structLogs` overhead. When `InspectorType == void`, zero bytes and
+  zero instructions are emitted.
 
 ## Synthetic Opcode Handling
 
@@ -168,20 +170,12 @@ Bytecode PC:    N/A   0         2         4    5
 
 ## Safety Counter
 
-Prevents infinite loops:
-
-```zig
-// src/tracer/tracer.zig
-const LOOP_QUOTA: u64 = 300_000_000;  // 300M instructions
-
-pub fn beforeInstruction(self: *Tracer, opcode: UnifiedOpcode, cursor: anytype) Error!void {
-    self.instruction_counter += 1;
-    if (self.instruction_counter > LOOP_QUOTA) {
-        return Error.InfiniteLoop;
-    }
-    // ...
-}
-```
+- **Gas bounds execution.** No instruction cap aborts EVM execution.
+- The tracer's 300,000,000-instruction `SafetyCounter` (`src/tracer/tracer.zig`)
+  saturates via `inc()` and logs a warning once without stopping execution.
+- Analysis loops use `EvmConfig.loop_quota` (default `1_000_000` in Debug and
+  ReleaseSafe, `null` in ReleaseFast/ReleaseSmall), returning
+  `error.SafetyLimitExceeded` rather than panicking.
 
 ## MinimalEvm Reference Implementation
 

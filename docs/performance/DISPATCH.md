@@ -32,16 +32,33 @@ while (self.pc < self.bytecode.len) {
 ### Dispatch-Based (Frame)
 
 ```zig
-// src/frame/frame.zig - Direct function pointer calls
-pub const OpcodeHandler = *const fn (frame: *Self, cursor: [*]const Item) Error!noreturn;
+// src/frame/frame.zig - Register-passing preserve_none tail-call ABI
+pub const OpcodeHandler = *const fn (
+    frame: *Self,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode;
 
-// No loop! Each handler tail-calls the next
-pub fn add(self: *Frame, cursor: [*]const Dispatch.Item) Error!noreturn {
-    // Pre-validated, use unsafe operations
-    self.stack.binary_op_unsafe(addOp);
-
-    // Tail-call to next handler (no return, no stack growth)
-    return @call(.always_tail, cursor[1].opcode_handler, .{self, cursor + 2});
+// No loop! Each handler tail-calls the next with pinned registers
+pub fn add(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    N.before(self, .ADD, cursor, s, gas);
+    s.binary_op_unsafe(addOp);
+    return N.next(self, .ADD, cursor, s, gas);
 }
 ```
 
@@ -123,22 +140,30 @@ Every opcode handler follows this pattern:
 
 ```zig
 // src/instructions/handlers_arithmetic.zig
-pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
-    // 1. Optional: Tracer sync (debug/safe builds only)
-    self.beforeInstruction(.ADD, cursor);
+pub fn add(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
 
-    // 2. Execute operation (pre-validated, use unsafe)
-    self.stack.binary_op_unsafe(struct {
+    // 1. Optional: Tracer sync (Debug, ReleaseSafe, or traced builds)
+    N.before(self, .ADD, cursor, s, gas);
+
+    // 2. Execute operation (pre-validated at block entry, use unsafe)
+    s.binary_op_unsafe(struct {
         fn op(top: WordType, second: WordType) WordType {
             return top +% second;
         }
     }.op);
 
-    // 3. Get next handler info
-    const next = dispatch.getOpData(.ADD);
-
-    // 4. Tail-call to next handler (NEVER returns)
-    return @call(Self.getTailCallModifier(), next.handler, .{self, next.cursor});
+    // 3. Tail-call to next handler with updated registers
+    return N.next(self, .ADD, cursor, s, gas);
 }
 ```
 

@@ -63,9 +63,8 @@ build-configured EVM (`DefaultEvm` in `src/root.zig`) and accepts enum names
 Prague adds `2537, 2935, 6110, 7002, 7251, 7623, 7685, 7691, 7702`. Osaka adds
 `7594, 7823, 7825, 7883, 7892, 7918, 7934, 7939, 7951`.
 
-`is_eip_active` is a separate switch and does not match `get_active_eips` for
-every number: it reports `3074` active on Prague only, and returns `false` for
-`7251`, `7594`, `7685`, `7691`, `7892`, `7918`, and `7951`.
+`is_eip_active` checks `self.overrides` first and then checks `get_active_eips()`,
+so it matches `get_active_eips()` for every EIP number on every fork.
 
 Query it at comptime:
 

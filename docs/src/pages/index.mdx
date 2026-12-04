@@ -34,10 +34,13 @@ const Fuzzing = Evm(.{
 That single design decision drives most of what is distinctive about the
 codebase:
 
-- **Dispatch-based execution, not a switch loop.** Bytecode is analysed once
-  into a *dispatch schedule* of function pointers plus inline metadata, then
-  executed by tail calls. There is no `switch (opcode)` on the hot path and no
-  program counter in the frame. See [Dispatch](/concepts/dispatch).
+- **Three-tier adaptive execution.** Cold contracts run with zero schedule
+  allocation in a `preserve_none` tail-call Tier 0 interpreter, hot basic blocks
+  compile incrementally into a fused Tier 1 dispatch schedule, and opt-in Tier 2
+  compiles hot contracts directly to AArch64 or x86_64 machine code in
+  microseconds (zero LLVM dependency). See
+  [Three-tier adaptive execution](/concepts/three-tier-execution) and
+  [Dispatch](/concepts/dispatch).
 - **Gas batched per basic block.** Analysis computes the static gas cost of a
   whole basic block, so the interpreter charges once per block instead of once
   per instruction.
@@ -45,6 +48,12 @@ codebase:
   `ISZERO; PUSH; JUMPI`, a `PUSH` before a static `JUMP`) collapse into a single
   synthetic handler. See
   [Synthetic opcodes](/concepts/synthetic-opcodes).
+- **Deterministic Block-STM parallel blocks & Layer 2.** Opt-in multi-core
+  Block-STM execution (`evm.block`, C ABI v4, `@tevm/guillotine`) delivers
+  bit-exact serial consensus parity, and `layer2` ships OP Stack / Base
+  (Bedrock through Jovian) plus experimental Arbitrum Nitro support. See
+  [Parallel block execution](/guides/parallel-execution) and
+  [Layer 2 chains](/guides/layer2).
 - **A differential tracer built in.** Every handler can be validated in
   lock-step against `MinimalEvm`, a plain, readable, switch-loop reference
   interpreter that lives in the same repository. See [Tracing and

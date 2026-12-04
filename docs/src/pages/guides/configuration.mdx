@@ -49,10 +49,11 @@ Verified against `src/evm_config.zig`.
 | `track_state_dump` | `true` | Records touched addresses and storage slots for `Evm.dumpState`. Set to `false` in production nodes and block runners that never dump state (`dumpState` then returns `error.StateDumpDisabled`). |
 | `dispatch_cache_entries` | `256` | Maximum cached analyzed bytecode schedules in `DispatchCache`. |
 | `dispatch_cache_bytes` | `32 * 1024 * 1024` | Maximum total bytes retained by `DispatchCache` (`32 MiB`). |
-| `enable_cold_tier0` | `true` | Runs first-call dispatch-cache misses in the zero-allocation Tier 0 baseline interpreter (`src/frame/baseline_interpreter.zig`) before promoting to Tier 1 on call #2 or backward-jump OSR. |
-| `cold_tier0_osr_gas` | `50_000` | Static instruction gas a Tier 0 frame executes before a backward jump promotes mid-call into Tier 1 (OSR). |
-| `enable_jit` | `false` | Enables the zero-dependency Tier 2 native JIT (`src/jit/`, AArch64 and x86_64) for hot deployed contracts. Zero bytes and zero instructions when `false`. |
-| `jit_hot_threshold` | `2` | Invocations of a code hash before Tier 2 compiles it (`0` compiles on first use). |
+| `enable_cold_tier0` | `true` | Starts unseen contracts in the zero-allocation Tier 0 baseline interpreter (`src/frame/tco_tier0.zig` / `baseline_interpreter.zig`) and builds Tier 1 schedules one basic block at a time (`src/frame/block_schedule.zig`: published on visit #2, executed in Tier 1 from visit #3). Builds with a tracer or inspector always compile the whole schedule up front. |
+| `cold_tier0_osr_gas` | `50_000` | Legacy compatibility field kept for C ABI v4 (`GuillotineExecutionOptions.cold_tier0_osr_gas`). Not read by Tier 0 since Tier 1 promotion is driven by per-block visit counts. |
+| `enable_jit` | `false` | Enables the zero-dependency Tier 2 native JIT (`src/jit/`, AArch64 and x86_64) for hot deployed contracts with default word/stack sizes and no tracer or inspector. Zero bytes and zero instructions when `false`. |
+| `enable_keccak_cache` | `false` | Opt-in bounded thread-local Keccak-256 cache for inputs `≤ 128` bytes (`src/instructions/keccak_cache.zig`). |
+| `jit_hot_threshold` | `2` (`u32`) | Invocations of a code hash before Tier 2 compiles it (`0` compiles on first use). |
 | `jit_cache_capacity` | `64` | Maximum compiled native JIT programs retained per `Evm` (pinned LRU eviction). |
 | `vector_length` | `0` | SIMD width; `0` auto-detects for the target. |
 | `stack_size` | `1024` | Stack slots. Smaller stacks shrink the frame. |
@@ -85,7 +86,7 @@ bug. Never ship them.
 | `DatabaseType` | `Database` (`src/storage/database.zig`) | State backend type. |
 | `precompile_overrides` | `&.{}` | Extra or replacement precompiles: `{ address, execute }` pairs, checked before the fork's standard set (`executePrecompileOverride` in `src/evm.zig`). Ignored when `enable_precompiles` is `false`. |
 | `tracer_config` | `TracerConfig.disabled` | See [Tracing](/guides/tracing). |
-| `InspectorType` | `void` | Zero-cost comptime execution inspector (e.g. `CallTracer`, `PrestateTracer`). When `void`, zero bytes and zero instructions are added to `Evm`. |
+| `InspectorType` | `void` | Zero-cost comptime execution inspector (such as `evm.CallTracer`, or a custom struct implementing `onCallEnter`/`onCallExit`/`onLog`). When `void`, zero bytes and zero instructions are added to `Evm`. |
 
 ## Recipes
 
@@ -136,17 +137,36 @@ const Fuzz = @import("evm").Evm(.{
 
 ### Overriding an opcode or a precompile
 
-`precompile_overrides` works. Each entry names an address and an `execute`
-function that returns `PrecompileOutput{ .output, .gas_used, .success }`
-(`src/evm_config.zig`). A failed override, or one that reports more gas than it
-was given, consumes all of the call's gas.
+`precompile_overrides` works at comptime, and `vm.setPrecompileOverrides(...)`
+works at runtime with an opaque host `context` pointer. Both `PrecompileOverride`,
+`RuntimePrecompileOverride`, and `PrecompileOutput` are re-exported directly from
+the `evm` module (`src/root.zig`):
 
-`PrecompileOverride` and `PrecompileOutput` are declared in `src/evm_config.zig`
-but not re-exported from the `evm` module, so code outside `src/` names them
-through the field type, for example
-`@typeInfo(@FieldType(EvmConfig, "precompile_overrides")).pointer.child`. The
-`EvmConfig - precompile overrides` test in `src/evm_config.zig` shows a complete
-override.
+```zig
+const evm = @import("evm");
+const Address = @import("voltaire").Address.Address;
+
+fn customPrecompile(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    gas_limit: u64,
+) anyerror!evm.PrecompileOutput {
+    _ = allocator;
+    _ = input;
+    return .{ .output = &.{0x42}, .gas_used = @min(gas_limit, 100), .success = true };
+}
+
+const CustomEvm = evm.Evm(.{
+    .precompile_overrides = &[_]evm.PrecompileOverride{
+        .{ .address = Address.fromU256(99), .execute = &customPrecompile },
+    },
+});
+```
+
+A failed override, or one that reports more gas than it was given, consumes all
+of the call's gas. For stateful host precompiles without `threadlocal` globals,
+use `evm.RuntimePrecompileOverride` with `vm.setPrecompileOverrides(&overrides)`
+(see [Embedding Guillotine](/guides/embedding#dynamic-precompile-overrides-with-context)).
 
 `EvmConfig` has no opcode-override field: `Frame` builds its handler table with
 `getOpcodeHandlers(Self, &.{})` (`src/frame/frame.zig`). A config that names a

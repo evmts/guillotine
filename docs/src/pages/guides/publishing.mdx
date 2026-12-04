@@ -9,10 +9,10 @@ One semver tag publishes four surfaces:
 
 | Surface | Artifact | Trigger |
 | --- | --- | --- |
-| GitHub Releases | `libguillotine_ffi.so`, `libguillotine_ffi.dylib`, `guillotine.h`, `SHA256SUMS.txt` | Push tag `v*` |
-| npm (`@tevm/guillotine`) | ESM package with `darwin-arm64` and `linux-x64` prebuilds, signed with npm provenance | Push tag `v*`, once the `NPM_TOKEN` secret exists |
-| Zig package | Source archive `refs/tags/v<version>.tar.gz` for `zig fetch --save` | Push tag `v*` |
-| Docs (`guillotine.tevm.sh`) | Vocs site built from `docs/` | Vercel deploys every push to `main` |
+| GitHub Releases | `libguillotine_ffi.so`, `libguillotine_ffi.dylib`, `guillotine.h`, `SHA256SUMS.txt` | Push to `main` with a new untagged version + `CHANGELOG.md` entry, or push tag `v*` |
+| npm (`@tevm/guillotine`) | ESM package with `darwin-arm64` and `linux-x64` prebuilds, signed with npm OIDC provenance | Same release trigger (pure OIDC Trusted Publishing on Node 24, or `NPM_TOKEN` fallback) |
+| Zig package | Source archive `refs/tags/v<version>.tar.gz` for `zig fetch --save` | GitHub Release tag `v<version>` |
+| Docs (`guillotine.tevm.sh`) | Vocs site (incl. `llms.txt`), `wiki.html`, `audit.html` | Push to `main` touching docs/wiki/audit/factory/changelog, or `v*` tag, or `workflow_dispatch` |
 
 ## Release assets
 
@@ -41,22 +41,24 @@ it alone.
 2. Add a `## [<version>] - <date>` section to `CHANGELOG.md`. The release
    workflow uses that section as the GitHub Release notes; without it, GitHub
    generates notes.
-3. Land the change on `main`, then tag that commit `v<version>` and push the
-   tag.
+3. Land the change on `main` (which triggers `.github/workflows/release.yml`
+   automatically when `v<version>` does not exist yet), or push tag `v<version>`.
 
-Run `workflow_dispatch` on the Release workflow to rehearse: it runs every build
-and test, packs the npm tarball, uploads the release assets as a workflow
-artifact, and publishes nothing.
+Run `workflow_dispatch` on the Release workflow with `run_release_build: true`
+to rehearse: it runs every build and test, packs the npm tarball, uploads the
+release assets as a workflow artifact, and publishes nothing. Set
+`force_docs_deploy: true` to force a docs, wiki, and Lighthouse audit rebuild.
 
 ## Release workflow (`.github/workflows/release.yml`)
 
 The workflow sets `permissions: {}` at the top level. Each job requests only
 what it needs.
 
-### 1. `version`
+### 1. `plan`
 
-`contents: read`. Fails unless `build.zig.zon`, `sdks/typescript/package.json`
-and the tag name agree.
+`contents: read`. Fails unless `build.zig.zon` and `sdks/typescript/package.json`
+agree (and match the tag name on `refs/tags/v*`), then computes whether to run
+the release build/publish jobs and/or `docs-publish`.
 
 ### 2. `build` (matrix)
 
@@ -77,8 +79,8 @@ uploads the library as a workflow artifact.
 
 `contents: write`; the only job that can write to the repository. It downloads
 both libraries, copies `sdks/c/include/guillotine.h`, writes `SHA256SUMS.txt`
-with `sha256sum`, extracts the version's `CHANGELOG.md` section, and on a tag
-runs `gh release create --verify-tag` with the four assets.
+with `sha256sum`, extracts the version's `CHANGELOG.md` section, and creates the
+GitHub Release (skipping safely if the tag already has a release).
 
 ### 4. `npm`
 
@@ -86,21 +88,27 @@ runs `gh release create --verify-tag` with the four assets.
 [npm provenance](https://docs.npmjs.com/generating-provenance-statements).
 
 1. Combines both prebuilds into `sdks/typescript/prebuilds/`.
-2. Runs `bun run build`, `bun run typecheck`, `bun test` and
-   `bun run lint:package`, then `npm pack --dry-run`.
-3. On a tag, runs `npm publish --provenance --access public --ignore-scripts`.
-   `--ignore-scripts` skips `prepublishOnly`, which would rebuild only the host
-   platform's library.
+2. Runs `bun run build`, `bun run typecheck`, `bun test`, and
+   `bun run lint:package`, then `npm pack --dry-run --ignore-scripts`.
+3. Publishes `@tevm/guillotine` with `--provenance --access public --ignore-scripts`
+   using `NPM_TOKEN` when configured, or pure **npm OIDC Trusted Publishing**
+   (Node 24 / npm ≥ 11.5.1, with `NPM_CONFIG_USERCONFIG=/dev/null`) when
+   `NPM_TOKEN` is unset.
 
-`NODE_AUTH_TOKEN` comes from `secrets.NPM_TOKEN` in the publish step's `env:`
-only. The job exposes `HAS_NPM_TOKEN` (`true` or `false`) instead of the token,
-and gates the publish step on it. Until the secret exists, the step is skipped
-with a notice and the GitHub Release still publishes.
+### 5. `docs-publish`
+
+`contents: read`. Verifies `.smithers/wiki/build-feed.mjs --write --check` and
+`.smithers/reports/audit.mjs --check`, builds the Vocs site (verifying
+`dist/public/llms.txt`, `audit.html`, and `wiki.html`), deploys to Vercel when
+`VERCEL_TOKEN` is configured (falling back to Vercel Git integration otherwise),
+and pushes fresh wiki/audit feeds to Smithers Cloud when `SMITHERS_FEED_KEY` is
+set.
 
 ## Zig package
 
 Every `v*` tag makes a source archive available to the Zig package manager.
-`build.zig` exports the public modules `evm`, `voltaire` and `layer2`:
+`src/modules.build.zig` exports the five public modules `evm`, `voltaire`,
+`crypto`, `precompiles`, and `layer2`:
 
 ```bash
 zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz

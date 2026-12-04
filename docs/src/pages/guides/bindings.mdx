@@ -13,16 +13,16 @@ opaque-handle C interface, declared in `sdks/c/include/guillotine.h`.
 | --- | --- | --- | --- |
 | Zig | `src/root.zig` | Beta | Zig package; import `dep.module("evm")` (`voltaire`, `crypto`, `precompiles`, `layer2`) |
 | EVMC v12 | `src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h` | Beta | Standard EVMC ABI v12 (`evmc_create_guillotine`) |
-| C | `sdks/c/` | Beta | C ABI v2 directly (`guillotine.h`, `GuillotineHostVTable`, `execute_tx`) |
-| TypeScript, `@tevm/guillotine` | `sdks/typescript/` | Beta; Node.js ≥ 20 & Bun ≥ 1.1; 341 / 341 tests pass on both backends | Zero-`node-gyp` Node-API (`guillotine.node`) and Bun FFI (`libguillotine_ffi`) |
+| C | `sdks/c/` | Beta | C ABI v4 directly (`guillotine.h`: external host callbacks, `execute_tx`, v3 blob/access/auth setters, v4 execution tiers & Block-STM parallel blocks) |
+| TypeScript, `@tevm/guillotine` | `sdks/typescript/` | Beta; Node.js ≥ 20 & Bun ≥ 1.1; 353 Bun tests + Node.js E2E + N-API parity | Zero-`node-gyp` Node-API (`guillotine.node`) and Bun FFI (`libguillotine_ffi`) |
 
-Python, Go, Rust, Swift, Kotlin/JNI, and native Bun integrations are custom
-SDKs you build on the C ABI; the repository does not maintain them. Start with
+Python, Go, Rust, Swift, Kotlin/JNI, and custom Bun integrations can be built on
+the C ABI; the repository does not maintain them. Start with
 [Building custom SDKs](https://github.com/evmts/guillotine/blob/main/docs/building-custom-sdks.md)
 and the Custom SDK Builder skill
 (`.agents/skills/guillotine-sdk-builder/SKILL.md`).
 
-## The C ABI
+## The C ABI (v1–v4)
 
 Build a linkable library first:
 
@@ -33,21 +33,24 @@ zig build evmc      # EVMC ABI v12 shared library (`libguillotine_evmc`)
 zig build static    # static library; links only with extra archives, see below
 ```
 
-Both install to `zig-out/lib/`: `libguillotine_ffi.dylib` on macOS or
-`libguillotine_ffi.so` on Linux, and `libguillotine_ffi_static.a`. Releases
-ship only the shared library: the static archive does not bundle `libblst`,
-`libcrypto_wrappers` or `libckzg`, so a consumer cannot link it alone. Prebuilt
-`libguillotine_ffi.so` (x86_64, glibc >= 2.28), `libguillotine_ffi.dylib`
-(arm64) and `guillotine.h` are attached to each
-[GitHub Release](https://github.com/evmts/guillotine/releases) with
-`SHA256SUMS.txt`. The C SDK
-checks the header and runs native tests with `make -f sdks/c/Makefile simple`
-and `make -f sdks/c/Makefile test`.
+All four install to `zig-out/lib/`: `libguillotine_ffi.dylib` on macOS or
+`libguillotine_ffi.so` on Linux, `guillotine.node`, `libguillotine_evmc.{dylib,so}`,
+and `libguillotine_ffi_static.a`. Releases ship `libguillotine_ffi.so`
+(x86_64, glibc >= 2.28), `libguillotine_ffi.dylib` (arm64), `guillotine.h`, and
+`SHA256SUMS.txt` on [GitHub Releases](https://github.com/evmts/guillotine/releases)
+(the static archive does not bundle `libblst`, `libcrypto_wrappers`, or
+`libckzg`, so it cannot be linked alone). Check the header and run all C suites
+(`simple`, `basic`, `v2`, `v4`, `safety`) with:
+
+```bash
+make -f sdks/c/Makefile test
+zig build test-evmc
+```
 
 The surface is an opaque-handle lifecycle. Names verified from
-`src/evm_c_api.zig`:
+`src/evm_c_api.zig` and `sdks/c/include/guillotine.h` (59 exported symbols total):
 
-### Lifecycle
+### Lifecycle (v1–v2)
 
 ```c
 void  guillotine_init(void);
@@ -70,9 +73,18 @@ void guillotine_evm_destroy(EvmHandle* handle);
 void guillotine_evm_destroy_tracing(EvmHandle* handle);
 ```
 
-Every handle is an opaque monotonic registry token stored in a tagged `HandleBox`, so **all state, simulation, execution, and dump functions work on every handle configuration** (mainnet, `structLogs` tracer, `callTracer`, test mode, fork-selected, and external host callback). The `*_tracing` entry points remain as backwards-compatible aliases.
+`EvmConfiguration` is a `uint8_t`: `GUILLOTINE_MAINNET` (0),
+`GUILLOTINE_MAINNET_WITH_TRACER` (1), `GUILLOTINE_TEST_MODE` (2), or
+`GUILLOTINE_CALL_TRACER` (3). `hardfork_id` accepts `GUILLOTINE_FORK_SHANGHAI`
+(15), `GUILLOTINE_FORK_CANCUN` (16), `GUILLOTINE_FORK_PRAGUE` (17), or
+`GUILLOTINE_FORK_OSAKA` (18).
 
-### State
+Every handle is an opaque monotonic registry token stored in a tagged `HandleBox`,
+so **all state, simulation, execution, and dump functions work on every handle
+configuration**. The `*_tracing` and `*_test` entry points remain as
+backwards-compatible aliases.
+
+### State and state dump
 
 ```c
 bool guillotine_set_balance(EvmHandle*, const uint8_t address[20], const uint8_t balance[32]);
@@ -84,12 +96,15 @@ bool guillotine_get_balance(EvmHandle*, const uint8_t address[20], uint8_t balan
 bool guillotine_get_nonce  (EvmHandle*, const uint8_t address[20], uint64_t* nonce_out);
 bool guillotine_get_storage(EvmHandle*, const uint8_t address[20], const uint8_t key[32], uint8_t value_out[32]);
 bool guillotine_get_code   (EvmHandle*, const uint8_t address[20], uint8_t** code_out, size_t* len_out);
+
+StateDumpFFI* guillotine_dump_state(EvmHandle*);
+bool          guillotine_reset_touched(EvmHandle*);
 ```
 
 `u256` crosses the boundary as a 32-byte big-endian array. Addresses are 20 raw
 bytes. There are no bignum structs in the ABI.
 
-### Execution
+### Execution (v1–v2)
 
 ```c
 EvmResult* guillotine_call        (EvmHandle*, const CallParams* params);
@@ -98,15 +113,58 @@ EvmResult* guillotine_simulate    (EvmHandle*, const CallParams* params);
 EvmResult* guillotine_execute_tx  (EvmHandle*, const TxParamsFFI* params);
 ```
 
+### Additive block, transaction, and trace setters (C ABI v3)
+
+`BlockInfoFFI`, `CallParams`, `TxParamsFFI`, and `EvmResult` are ABI-frozen.
+Fields added for Cancun, Prague, Osaka, and bounded tracing are configured via
+backwards-compatible setters:
+
+```c
+/* Block extensions (reset when guillotine_set_block_info is called) */
+bool guillotine_set_blob_base_fee(EvmHandle*, const uint8_t blob_base_fee[32]);
+bool guillotine_set_block_hashes (EvmHandle*, const uint8_t (*hashes)[32], size_t count);
+bool guillotine_set_block_hash   (EvmHandle*, uint64_t block_number, const uint8_t hash[32]);
+
+/* Transaction extensions */
+bool guillotine_set_blob_hashes         (EvmHandle*, const uint8_t (*hashes)[32], size_t count);
+bool guillotine_set_max_fee_per_blob_gas(EvmHandle*, const uint8_t max_fee_per_blob_gas[32]);
+bool guillotine_set_access_list         (EvmHandle*, const AccessListEntryFFI* entries, size_t count);
+bool guillotine_set_authorization_list  (EvmHandle*, const AuthorizationFFI* authorizations, size_t count);
+
+/* Bounded structLogs capture for tracing handles (default 1,000,000 steps / 256 MiB) */
+bool guillotine_set_trace_limits(EvmHandle*, uint64_t max_steps, uint64_t max_bytes);
+```
+
+### Execution tiers and deterministic parallel blocks (C ABI v4)
+
+```c
+void guillotine_execution_options_default(GuillotineExecutionOptions* options);
+bool guillotine_jit_supported(void);
+EvmHandle* guillotine_evm_create_with_options(const BlockInfoFFI* block_info,
+                                              const GuillotineExecutionOptions* options);
+bool guillotine_get_execution_options(EvmHandle*, GuillotineExecutionOptions* options);
+bool guillotine_get_jit_stats        (EvmHandle*, GuillotineJitStats* stats);
+
+/* Opt-in Block-STM parallel execution (1..GUILLOTINE_MAX_BLOCK_THREADS = 256) */
+GuillotineBlockResult* guillotine_execute_block_parallel(
+    EvmHandle*, const GuillotineBlockTx* txs, size_t tx_count, uint32_t threads);
+void guillotine_free_block_result(GuillotineBlockResult* result);
+```
+
+See [Parallel block execution (Block-STM)](/guides/parallel-execution#2-using-block-stm-from-c-c-abi-v4)
+for full semantics and examples.
+
 ### Freeing
 
 Zig allocated it, so Zig must free it. Never call `free()` on anything the ABI
 returned:
 
 ```c
-void guillotine_free_result(EvmResult* result);
-void guillotine_free_output(uint8_t* output, size_t len);
-void guillotine_free_code  (uint8_t* code,   size_t len);
+void guillotine_free_result      (EvmResult* result);
+void guillotine_free_output      (uint8_t* output, size_t len);
+void guillotine_free_code        (uint8_t* code,   size_t len);
+void guillotine_free_state_dump  (StateDumpFFI* dump);
+void guillotine_free_block_result(GuillotineBlockResult* result);
 ```
 
 ### Errors
@@ -116,8 +174,8 @@ const char* guillotine_get_last_error(void);
 ```
 
 Functions returning `bool` report failure as `false`; call
-`guillotine_get_last_error()` for the message. Functions returning a pointer
-report failure as `NULL`.
+`guillotine_get_last_error()` on the same thread for the message. Functions
+returning a pointer report failure as `NULL`.
 
 ### Bytecode analysis without execution
 
@@ -127,7 +185,29 @@ void            evm_bytecode_destroy(BytecodeHandle* handle);
 size_t          evm_bytecode_get_length(const BytecodeHandle* handle);
 size_t          evm_bytecode_get_runtime_data(const BytecodeHandle* handle, uint8_t* buffer, size_t buffer_len);
 uint8_t         evm_bytecode_get_opcode_at(const BytecodeHandle* handle, size_t position);
+int             evm_bytecode_analyze(const BytecodeHandle* handle, CBytecodeAnalysis* analysis_out);
+void            evm_bytecode_free_analysis(CBytecodeAnalysis* analysis);
+const char*     evm_bytecode_opcode_name(uint8_t opcode_value);
+COpcodeInfo     evm_bytecode_opcode_info(uint8_t opcode_value);
+int             evm_bytecode_is_valid_opcode(uint8_t opcode_value);
+const char*     evm_bytecode_error_string(int error_code);
+size_t          evm_bytecode_pretty_print(const uint8_t* data, size_t data_len, uint8_t* buffer, size_t buffer_len);
+size_t          evm_dispatch_pretty_print(const uint8_t* data, size_t data_len, uint8_t* buffer, size_t buffer_len);
 ```
+
+## EVMC ABI v12 (`libguillotine_evmc`)
+
+`src/evmc_c_api.zig` exports `evmc_create_guillotine()` conforming to EVMC ABI
+v12 (`sdks/c/include/evmc_guillotine.h`). Supported revisions span Frontier
+through Osaka (`EVMC_OSAKA = 14`). Because EVMC creates one fresh EVM per
+message, Tier 0 is always active and Tier 2 JIT is disabled; `set_option`
+supports:
+
+| Option | Accepted values | Behavior |
+| --- | --- | --- |
+| `"fusion"` | `"1"` / `"0"` | Enable or disable Tier 1 opcode fusion |
+| `"cold_tier0"` | `"1"` (`"0"` returns `EVMC_SET_OPTION_INVALID_VALUE`) | Reports that Tier 0 is always enabled |
+| `"jit"` | `"0"` (`"1"` returns `EVMC_SET_OPTION_INVALID_VALUE`) | Reports that Tier 2 JIT is disabled per-message |
 
 ## WASM
 
@@ -137,24 +217,31 @@ has no WASM backend (`sdks/typescript/README.md`).
 The separate [`evmts/guillotine-mini`](https://github.com/evmts/guillotine-mini)
 repository builds its own WASM module with its own C exports.
 
-## npm packaging
+## TypeScript SDK (`@tevm/guillotine`)
 
-The TypeScript SDK is `@tevm/guillotine` (`sdks/typescript/package.json`). It
-runs natively in **Node.js ≥ 20** (via the zero-`node-gyp` Node-API addon
-`guillotine.node`) and **Bun ≥ 1.1** (via either `guillotine.node` or Bun FFI
-over `libguillotine_ffi`). `bun run build:native` builds both artifacts in
-ReleaseFast with `-Dstrip=true` and copies them into `prebuilds/<platform>-<arch>/`.
-For custom paths, set `GUILLOTINE_NAPI_PATH` (for `guillotine.node`) or
-`GUILLOTINE_LIB_PATH` (for `libguillotine_ffi`). See [Embedding Guillotine](/guides/embedding)
-and [Publishing and releases](/guides/publishing).
+The TypeScript SDK (`sdks/typescript/package.json`) runs natively in **Node.js ≥ 20**
+(via the zero-`node-gyp` Node-API addon `guillotine.node`) and **Bun ≥ 1.1**
+(via either `guillotine.node` or Bun FFI over `libguillotine_ffi`).
+`bun run build:native` builds both artifacts in ReleaseFast with `-Dstrip=true`
+and copies them into `prebuilds/<platform>-<arch>/`. For custom paths, set
+`GUILLOTINE_NAPI_PATH` (for `guillotine.node`) or `GUILLOTINE_LIB_PATH` (for
+`libguillotine_ffi`), or pass `{ libraryPath }` to `GuillotineEvm.create`.
+
+Key exports from `@tevm/guillotine`:
+
+- **Core class & enums:** `GuillotineEvm`, `CallType`, `ExecutionResult`, `GuillotineError`
+- **Primitives:** `Address`, `Bytes`, `Hash`, `U256`
+- **Create options:** `tracing`, `callTracer`, `hardfork` (`'shanghai' | 'cancun' | 'prague' | 'osaka'`), `enableColdTier0`, `coldTier0OsrGas`, `enableFusion`, `enableJit`, `jitHotThreshold`, `libraryPath`
+- **Execution & inspection:** `call`, `simulate`, `executeTx`, `executeBlockParallel`, `setBlockInfo`, `getExecutionOptions`, `getJitStats`, `GuillotineEvm.jitSupported()`, `setBalance`/`getBalance`, `setNonce`/`getNonce`, `setCode`/`getCode`, `setStorage`/`getStorage`, `dispose`/`close`/`Symbol.dispose` (`using evm = ...`)
+
+See [Embedding Guillotine](/guides/embedding),
+[Parallel block execution](/guides/parallel-execution), and
+[Publishing and releases](/guides/publishing).
 
 ## Which should I use?
 
-- **Zig**: add the package and import `guillotine.module("evm")`. See
-  [Installation](/installation#use-it-from-a-zig-project).
-- **C, or a language with a C FFI**: link `libguillotine_ffi` and include
-  `sdks/c/include/guillotine.h`.
-- **TypeScript on Bun**: `@tevm/guillotine`.
-- **A browser**: the WASM build of the separate
-  [`evmts/guillotine-mini`](https://github.com/evmts/guillotine-mini) repository.
-  The `src/` engine has none.
+- **Zig**: add the package and import `guillotine.module("evm")` (plus `layer2`, `voltaire`, `crypto`, `precompiles`). See [Installation](/installation#use-it-from-a-zig-project).
+- **EVMC client**: build `zig build evmc` and load `evmc_create_guillotine`.
+- **C, or any language with a C FFI**: link `libguillotine_ffi` and include `sdks/c/include/guillotine.h`.
+- **TypeScript on Node.js ≥ 20 or Bun ≥ 1.1**: `@tevm/guillotine`.
+- **A browser**: the WASM build of the separate [`evmts/guillotine-mini`](https://github.com/evmts/guillotine-mini) repository. The `src/` engine has none.

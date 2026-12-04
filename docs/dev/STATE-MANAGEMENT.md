@@ -23,7 +23,7 @@ original_storage: Map(StorageKey, u256)
 
 // 3. Transient Storage (EIP-1153, Cancun+)
 // Cleared at transaction boundaries
-// NOT cleared on reverts within transaction
+// Reverted on nested call reverts (via snapshots / undo log)
 // Always warm (100 gas), never cold
 transient: Map(StorageKey, u256)
 ```
@@ -72,25 +72,26 @@ pub fn set_storage(self: *Self, address: Address, slot: u256, value: u256) Error
 
 ### Performance Storage Implementation
 
-The Performance EVM uses a database interface with journal tracking:
+The Performance EVM uses `Database` (`src/storage/database.zig`) backed by:
+
+- **`SlotStore`** (`src/storage/slot_store.zig`): single-hash storage map with a per-address slot index for fast `clear_account_storage` and state-root iteration.
+- **`UndoLog`** (`src/storage/undo_log.zig`): compact typed undo stream (85 bytes per storage write) covering accounts, deletions, persistent storage, transient storage, and code so `revert_to_snapshot` / `revert_to_depth` costs O(writes undone).
+- **Ephemeral views (`begin_ephemeral_view` / `discard_ephemeral_view`)**: dirty-tracked overlay tables used by `Evm.simulate()` so read-only calls never touch base state.
+- **Hot code cache (`hot_code: [256]?CachedCode`)**: direct-mapped address-to-code lookup invalidated on mutations.
+- **State root (`src/storage/state_root.zig`)**: bottom-up arena-allocated Merkle Patricia Trie root (`db.get_state_root()`), including EIP-7702 delegation designators (`0xef0100 || address`).
 
 ```zig
-// src/storage/database.zig
+// src/storage/database.zig (simplified)
 pub const Database = struct {
-    accounts: HashMap(Address, Account),
-    storage: HashMap(StorageKey, u256),
-    code: HashMap(CodeHash, []const u8),
+    accounts: AccountMap,              // [20]u8 -> Account
+    storage: SlotStore,                // single-hash storage + per-address index
+    transient_storage: TransientMap,   // EIP-1153 (covered by undo_log)
+    code_storage: CodeMap,             // [32]u8 code_hash -> bytecode
+    undo_log: undo.UndoLog,            // O(writes) snapshot rollback
     // ...
 
-    pub fn get_storage(self: *Database, address: Address, slot: u256) u256 {
-        const key = StorageKey{ .address = address, .slot = slot };
-        return self.storage.get(key) orelse 0;
-    }
-
-    pub fn set_storage(self: *Database, address: Address, slot: u256, value: u256) !void {
-        const key = StorageKey{ .address = address, .slot = slot };
-        try self.storage.put(key, value);
-    }
+    pub fn get_storage(self: *Database, address: [20]u8, key: u256) Error!u256 { ... }
+    pub fn set_storage(self: *Database, address: [20]u8, key: u256, value: u256) Error!void { ... }
 };
 ```
 
@@ -275,7 +276,7 @@ pub fn AccessList(comptime config: AccessListConfig) type {
 
 ```
 1. Lifetime: Transaction-scoped (cleared at tx boundary)
-2. Reverts: NOT cleared on revert (unlike regular storage)
+2. Reverts: Reverted on nested call reverts (via Database undo log), just like SSTORE
 3. Gas: Always warm (100 gas), never cold
 4. Opcodes: TLOAD (0x5C), TSTORE (0x5D)
 5. Hardfork: Cancun+

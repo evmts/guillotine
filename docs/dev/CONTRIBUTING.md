@@ -27,26 +27,32 @@ bun --version
 # Build project
 zig build
 
-# Build with specific hardfork
-zig build -Devm-hardfork=CANCUN
+# Build with specific hardfork (default: OSAKA)
+zig build -Devm-hardfork=OSAKA
 
 # Build optimized
 zig build --release=fast
 
-# Build WASM
-zig build wasm
+# Build native FFI / EVMC / Node-API libraries
+zig build shared evmc napi -Doptimize=ReleaseFast
 ```
 
 ### Running Tests
 
 ```bash
-# All tests
+# Mandatory pre-commit verification (build + per-opcode differential tests)
+zig build && zig build test-opcodes
+
+# All self-contained suites
 zig build test
 
 # Specific categories
 zig build test-unit
 zig build test-integration
-zig build specs
+zig build test-layer2
+zig build test-jit
+zig build state-tests -Doptimize=ReleaseSafe   # official EEST (fetch fixtures first)
+zig build verify                               # LLVM IR + SMT + Lean 4 + Zean
 ```
 
 ## Coding Conventions
@@ -163,23 +169,39 @@ differential tests diverge.
 
 ### Performance EVM Handler
 
+Handlers use the register-passing tail-call ABI in
+`src/preprocessor/handler_abi.zig` (`preserve_none` on LLVM x86_64/aarch64; top
+of stack stays in 64-bit limbs `t0..t3`, `sp` and `gas` stay in registers, and
+handlers return `handler_abi.ExitCode`):
+
 ```zig
 pub fn Handlers(FrameType: type) type {
     return struct {
-        pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
-            // 1. Tracer sync
-            self.beforeInstruction(.ADD, cursor);
+        const N = handler_abi.Native(FrameType);
 
-            // 2. Execute (pre-validated, use unsafe)
-            self.stack.binary_op_unsafe(struct {
+        pub fn add(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            // 1. Tracer sync (compiles out in untraced ReleaseFast/ReleaseSmall)
+            N.before(self, .ADD, cursor, s, gas);
+
+            // 2. Execute (pre-validated at block entry, use unsafe operations)
+            s.binary_op_unsafe(struct {
                 fn op(top: WordType, second: WordType) WordType {
                     return top +% second;
                 }
             }.op);
 
-            // 3. Tail-call next (NEVER returns)
-            const next = dispatch.getOpData(.ADD);
-            return @call(.always_tail, next.handler, .{self, next.cursor});
+            // 3. Tail-call next handler
+            return N.next(self, .ADD, cursor, s, gas);
         }
     };
 }

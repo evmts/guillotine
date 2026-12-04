@@ -15,26 +15,32 @@ to your language before you ship a binding.
 
 | Interface | Source of truth | Use |
 | --- | --- | --- |
-| Zig | `src/root.zig`, `src/evm.zig` | Import the EVM directly and configure it at compile time. |
-| C ABI | `src/evm_c_api.zig`, `sdks/c/include/guillotine.h` | Embed the EVM from any language with a C FFI. |
-| TypeScript | `sdks/typescript` (`@tevm/guillotine`) | Bun native FFI (`bun:ffi`) binding over `libguillotine_ffi`. |
+| Zig | `src/root.zig`, `src/evm.zig` | Import the EVM directly and configure it at compile time (`evm`, `voltaire`, `crypto`, `precompiles`, `layer2`). |
+| C ABI v4 | `src/evm_c_api.zig`, `src/evm_c_api_block.zig`, `sdks/c/include/guillotine.h` | Embed the EVM from any language with a C FFI (external host callbacks, `execute_tx`, v3 setters, execution tiers, Block-STM parallel blocks). |
+| EVMC ABI v12 | `src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h` | Drop-in EVMC v12 shared library (`evmc_create_guillotine`). |
+| TypeScript | `sdks/typescript` (`@tevm/guillotine`) | Node.js ≥ 20 (zero-`node-gyp` Node-API `guillotine.node`) & Bun ≥ 1.1 (Node-API & Bun FFI over `libguillotine_ffi`). |
 
-`src/root_c.zig` only re-exports `src/evm_c_api.zig`; it is not a separate API.
+`src/root_c.zig` re-exports `src/evm_c_api.zig`; it is not a separate API.
 `src/bytecode/bytecode_c.zig` implements the `evm_bytecode_*` functions that
-`src/evm_c_api.zig` exports. There is no WASM build of this ABI.
+`src/evm_c_api.zig` exports, and `src/evm_c_api_block.zig` implements
+`guillotine_execute_block_parallel`. There is no WASM build of this ABI.
 
 ## Build artifacts
 
 Run from the repository root with the Zig version pinned in `build.zig.zon`:
 
 ```sh
-zig build shared -Doptimize=ReleaseFast   # shared library
+zig build shared -Doptimize=ReleaseFast   # shared C ABI v4 library
+zig build evmc   -Doptimize=ReleaseFast   # EVMC ABI v12 shared library
+zig build napi   -Doptimize=ReleaseFast   # Node-API addon (guillotine.node)
 zig build static -Doptimize=ReleaseFast   # static archive
 ```
 
 | Artifact | macOS | Linux |
 | --- | --- | --- |
-| Shared | `zig-out/lib/libguillotine_ffi.dylib` | `zig-out/lib/libguillotine_ffi.so` |
+| Shared (C ABI v4) | `zig-out/lib/libguillotine_ffi.dylib` | `zig-out/lib/libguillotine_ffi.so` |
+| EVMC v12 | `zig-out/lib/libguillotine_evmc.dylib` | `zig-out/lib/libguillotine_evmc.so` |
+| Node-API | `zig-out/lib/guillotine.node` | `zig-out/lib/guillotine.node` |
 | Static | `zig-out/lib/libguillotine_ffi_static.a` | `zig-out/lib/libguillotine_ffi_static.a` |
 
 Windows is not built or tested by the repository.
@@ -55,21 +61,25 @@ nm -D --defined-only zig-out/lib/libguillotine_ffi.so | grep -E ' (guillotine|ev
 
 ## Exported functions
 
-This is the complete list of `export fn` declarations in `src/evm_c_api.zig`.
-No other symbols are part of the ABI. There is no nonce getter; read nonces
-through `guillotine_dump_state`.
+This is the complete list of all 59 `export fn` declarations in
+`src/evm_c_api.zig` (C ABI v1 through v4), matching `sdks/c/include/guillotine.h`.
+No other symbols are part of `libguillotine_ffi`.
 
-### Lifecycle and handles
+### Lifecycle and handles (v1–v2)
 
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `guillotine_init(void)` | `void` | Enables handle creation. Idempotent. Call once before creating handles. |
 | `guillotine_cleanup(void)` | `void` | Destroys every live handle and disables creation until the next `guillotine_init`. |
-| `guillotine_evm_create_with_config(const BlockInfoFFI*, uint8_t config)` | `EvmHandle*` or NULL | `config` is 0 (mainnet), 1 (mainnet with tracer), or 2 (test mode). Any other byte returns NULL. |
-| `guillotine_evm_create(const BlockInfoFFI*)` | `EvmHandle*` or NULL | Config 0. |
+| `guillotine_evm_create_with_config(const BlockInfoFFI*, uint8_t config)` | `EvmHandle*` or NULL | `config` is 0 (`GUILLOTINE_MAINNET`), 1 (`GUILLOTINE_MAINNET_WITH_TRACER`), 2 (`GUILLOTINE_TEST_MODE`), or 3 (`GUILLOTINE_CALL_TRACER`). Any other byte returns NULL. |
+| `guillotine_evm_create(const BlockInfoFFI*)` | `EvmHandle*` or NULL | Config 0 (Osaka mainnet). |
 | `guillotine_evm_create_mainnet(const BlockInfoFFI*)` | `EvmHandle*` or NULL | Config 0. |
-| `guillotine_evm_create_tracing(const BlockInfoFFI*)` | `EvmHandle*` or NULL | Config 1. Results carry `trace_json`. |
+| `guillotine_evm_create_tracing(const BlockInfoFFI*)` | `EvmHandle*` or NULL | Config 1. Results carry bounded `structLogs` in `trace_json`. |
+| `guillotine_evm_create_call_tracer(const BlockInfoFFI*)` | `EvmHandle*` or NULL | Config 3 (v2). Results carry compact nested call-tree JSON in `trace_json`. |
 | `guillotine_evm_create_test(const BlockInfoFFI*)` | `EvmHandle*` or NULL | Config 2. |
+| `guillotine_evm_create_with_fork(const BlockInfoFFI*, uint8_t hardfork_id)` | `EvmHandle*` or NULL | v2. `hardfork_id` is `GUILLOTINE_FORK_SHANGHAI` (15), `CANCUN` (16), `PRAGUE` (17), or `OSAKA` (18). |
+| `guillotine_evm_create_with_host(const BlockInfoFFI*, const GuillotineHostVTable*, void* user_ctx)` | `EvmHandle*` or NULL | v2. Backs the EVM with external host state callbacks (`CallbackHostDb`) and an internal revert-safe overlay. |
+| `guillotine_set_block_info(h, const BlockInfoFFI*)` | `bool` | v2. Replaces block context in place without losing warm caches; resets v3 block extensions (`blob_base_fee`, ancestor `block_hashes`). |
 | `guillotine_evm_destroy(EvmHandle*)` | `void` | NULL is a no-op. A destroyed or unknown handle records an error and is ignored. |
 | `guillotine_evm_destroy_tracing(EvmHandle*)` | `void` | Alias of `guillotine_evm_destroy`. |
 
@@ -82,18 +92,20 @@ through `guillotine_dump_state`.
 | `guillotine_set_code(h, const uint8_t addr[20], const uint8_t *code, size_t len)` | `bool` | `code` may be NULL only when `len` is 0. |
 | `guillotine_set_storage(h, addr[20], const uint8_t key[32], const uint8_t value[32])` | `bool` | Big-endian words. |
 | `guillotine_get_balance(h, addr[20], uint8_t out[32])` | `bool` | Writes a big-endian u256. |
+| `guillotine_get_nonce(h, addr[20], uint64_t *nonce_out)` | `bool` | v2. Writes account nonce (`0` for missing accounts). |
 | `guillotine_get_storage(h, addr[20], key[32], uint8_t out[32])` | `bool` | Writes a big-endian word. |
 | `guillotine_get_code(h, addr[20], uint8_t **code_out, size_t *len_out)` | `bool` | Writes an owned copy. Missing accounts have empty code. Free with `guillotine_free_code`. |
 | `guillotine_free_code(uint8_t *code, size_t len)` | `void` | No-op for NULL or `len` 0. |
 | `guillotine_set_balance_tracing`, `guillotine_set_nonce_tracing`, `guillotine_set_code_tracing` | `bool` | Aliases of the functions without the suffix. |
 
-### Execution
+### Execution (v1–v2)
 
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `guillotine_call(h, const CallParams*)` | `EvmResult*` or NULL | Executes and commits state. ORIGIN is `params->caller`. |
 | `guillotine_call_tracing(h, const CallParams*)` | `EvmResult*` or NULL | Alias of `guillotine_call`. |
 | `guillotine_simulate(h, const CallParams*)` | `EvmResult*` or NULL | Executes without committing database changes. Supports `call_type` 0 (CALL) only; other types return NULL. ORIGIN is `params->caller`. |
+| `guillotine_execute_tx(h, const TxParamsFFI*)` | `EvmResult*` or NULL | v2. Full transaction lifecycle (Legacy, EIP-2930, EIP-1559, EIP-4844, EIP-7702: admission, fees, nonce, refunds, floor, caps). |
 | `guillotine_free_result(EvmResult*)` | `void` | Frees the result and every array it owns. NULL is a no-op. |
 | `guillotine_free_output(uint8_t *buf, size_t len)` | `void` | Frees a library-allocated byte buffer; same behavior as `guillotine_free_code`. Never call it on `EvmResult.output`. |
 | `guillotine_get_last_error(void)` | `const char*` | Thread-local message; never NULL; `""` when none was recorded on this thread. |
@@ -103,13 +115,43 @@ through `guillotine_dump_state`.
 CREATE2 use `input` as init code; CREATE2 reads `salt`; `to` is ignored for
 both, and DELEGATECALL and STATICCALL ignore `value`.
 
-### State dump
+### State dump and touched-set reset
 
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `guillotine_dump_state(h)` | `StateDumpFFI*` or NULL | Every non-empty account touched through this handle, by setters or execution. |
 | `guillotine_dump_state_test(h)` | `StateDumpFFI*` or NULL | Alias of `guillotine_dump_state`. |
 | `guillotine_free_state_dump(StateDumpFFI*)` | `void` | Frees the dump and all nested arrays. NULL is a no-op. |
+| `guillotine_reset_touched(h)` | `bool` | v3. Clears call-touched addresses/slots while keeping host-configured accounts in the dump. |
+
+### Additive block, transaction, and trace setters (C ABI v3)
+
+`BlockInfoFFI`, `CallParams`, `TxParamsFFI`, and `EvmResult` are ABI-frozen.
+C ABI v3 attaches newer protocol fields directly to the handle (copying all
+caller buffers on entry; failing setters leave prior values intact):
+
+| Function | Returns | Notes |
+| --- | --- | --- |
+| `guillotine_set_blob_base_fee(h, const uint8_t fee[32])` | `bool` | Big-endian u256 `BLOBBASEFEE` (reset on `guillotine_set_block_info`). |
+| `guillotine_set_block_hashes(h, const uint8_t (*hashes)[32], size_t count)` | `bool` | Replaces up to `GUILLOTINE_MAX_BLOCK_HASHES` (256) ancestor hashes, newest first. |
+| `guillotine_set_block_hash(h, uint64_t block_number, const uint8_t hash[32])` | `bool` | Sets one ancestor hash within `[number - 256, number - 1]`. |
+| `guillotine_set_blob_hashes(h, const uint8_t (*hashes)[32], size_t count)` | `bool` | EIP-4844 `BLOBHASH` list for calls, simulations, and `tx_type == 3`. |
+| `guillotine_set_max_fee_per_blob_gas(h, const uint8_t cap[32])` | `bool` | EIP-4844 blob fee cap for `tx_type == 3` (`NULL` clears the cap). |
+| `guillotine_set_access_list(h, const AccessListEntryFFI*, size_t count)` | `bool` | EIP-2930 access list (`tx_type >= 1`, `call`, `simulate`). |
+| `guillotine_set_authorization_list(h, const AuthorizationFFI*, size_t count)` | `bool` | EIP-7702 authorization tuples (`tx_type == 4`, `call`, `simulate` on Prague+). |
+| `guillotine_set_trace_limits(h, uint64_t max_steps, uint64_t max_bytes)` | `bool` | Bounds `structLogs` capture on tracing handles (`GUILLOTINE_TRACE_UNLIMITED` removes a bound; defaults 1,000,000 steps / 256 MiB). |
+
+### Execution tiers and deterministic parallel blocks (C ABI v4)
+
+| Function | Returns | Notes |
+| --- | --- | --- |
+| `guillotine_execution_options_default(GuillotineExecutionOptions*)` | `void` | Fills default tiers: `enable_cold_tier0 = true`, `enable_fusion = true`, `enable_jit = false`, `jit_hot_threshold = 2`, `cold_tier0_osr_gas = 50000`. |
+| `guillotine_jit_supported(void)` | `bool` | True when the host supports Tier 2 native JIT (AArch64 or x86_64). |
+| `guillotine_evm_create_with_options(const BlockInfoFFI*, const GuillotineExecutionOptions*)` | `EvmHandle*` or NULL | Creates an Osaka EVM with explicit Tier 0/1/2 options (`NULL` selects defaults). |
+| `guillotine_get_execution_options(h, GuillotineExecutionOptions*)` | `bool` | Reads the effective tiers of a handle. |
+| `guillotine_get_jit_stats(h, GuillotineJitStats*)` | `bool` | Reads `{ native_frames, interpreted_frames, unhashed_frames, compile_failures }`; false if JIT is off. |
+| `guillotine_execute_block_parallel(h, const GuillotineBlockTx*, size_t tx_count, uint32_t threads)` | `GuillotineBlockResult*` or NULL | Deterministic Block-STM parallel execution on `1..256` workers for Osaka in-memory handles; serial-identical receipts and post-state. |
+| `guillotine_free_block_result(GuillotineBlockResult*)` | `void` | Frees a block result and all nested transaction outputs/logs. NULL is a no-op. |
 
 ### Bytecode utilities
 
@@ -215,8 +257,13 @@ asserts the sizes of `BlockInfoFFI`, `CallParams`, `EvmResult`, and
 `StateDumpFFI` (16 bytes): `accounts` pointer at 0, `accounts_count` at 8.
 
 Bytecode structs: `CBytecodeAnalysis` is 80 bytes, `CFusionInfo` 48,
-`CAdvancedFusion` 56, `COpcodeInfo` 4 (align 2). Take field order from the
-header.
+`CAdvancedFusion` 56, `COpcodeInfo` 4 (align 2).
+
+C ABI v4 block structs (comptime-pinned in `src/evm_c_api_block.zig`):
+`GuillotineBlockTx` is 288 bytes (`authorizations_len` at offset 280),
+`GuillotineBlockTxResult` is 80 bytes (`has_created_address` at offset 76), and
+`GuillotineBlockResult` is 56 bytes (`validations` at offset 48). Take exact
+field order for v2/v3/v4 structs from `sdks/c/include/guillotine.h`.
 
 ## Encoding
 
@@ -224,9 +271,11 @@ header.
 - u256 values (balances, `value`, `salt`, storage keys and values, log topics)
   are 32-byte big-endian arrays.
 - Scalars (`uint64_t`, `size_t`) use the host byte order.
-- `trace_json` holds `{"structLogs":[...]}`. Each step has `pc`, `op`, `gas`,
-  `gasCost`, `depth`, `stack` (hex strings), and `memSize`. It is filled only
-  for handles created with config 1 and is empty otherwise.
+- `trace_json` holds `{"structLogs":[...],"truncated":false,"truncationReason":"none"}`
+  for config 1 (`GUILLOTINE_MAINNET_WITH_TRACER`) — each step has `pc`, `op`,
+  `gas`, `gasCost`, `depth`, `stack` (hex strings, top first), and `memSize` —
+  or a compact JSON call array for config 3 (`GUILLOTINE_CALL_TRACER`). It is
+  empty for config 0 and config 2.
 
 ## Handle lifecycle
 
@@ -264,7 +313,8 @@ memory with your language's allocator, and never free nested arrays yourself.
 | Owner | Release with |
 | --- | --- |
 | `EvmHandle*` | `guillotine_evm_destroy` (or `guillotine_cleanup`) |
-| `EvmResult*` from call or simulate | `guillotine_free_result` once; frees output, error message, logs, topics, data, access lists, and trace |
+| `EvmResult*` from call, simulate, or execute_tx | `guillotine_free_result` once; frees output, error message, logs, topics, data, access lists, and trace |
+| `GuillotineBlockResult*` from `guillotine_execute_block_parallel` | `guillotine_free_block_result` once; frees all per-tx outputs and logs |
 | `*code_out` from `guillotine_get_code` | `guillotine_free_code(code, len)` |
 | `StateDumpFFI*` | `guillotine_free_state_dump` |
 | `BytecodeHandle*` | `evm_bytecode_destroy` |
@@ -732,7 +782,7 @@ Port these checks from `sdks/c/tests/safety_test.c`:
 
 - NULL, forged, destroyed, and cleaned-up handles return NULL or false with an
   error and do not crash.
-- Configuration bytes other than 0, 1, and 2 are rejected.
+- Configuration bytes other than 0, 1, 2, and 3 are rejected.
 - Two handles never see each other's state.
 - ORIGIN equals `caller` for both `guillotine_call` and `guillotine_simulate`.
 - Test-mode and tracing handles work through the unsuffixed functions, and

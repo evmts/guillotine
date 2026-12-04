@@ -255,35 +255,26 @@ pub fn popStack(self: *Self) MinimalEvmError!u256 {
 }
 ```
 
-#### Performance Stack (Cache-Aligned Array)
+#### Performance Stack (16-Byte Handle Over Pooled Buffer)
 
 ```zig
-// src/stack/stack.zig - Pointer-based, downward growth
+// src/stack/stack.zig - 16-byte struct (buf_ptr + stack_ptr), downward growth
+// over a 64-byte-aligned 32 KiB buffer loaned from FrameStackPool.
 pub fn Stack(comptime config: StackConfig) type {
     return struct {
-        // Pre-allocated array, 64-byte cache line aligned
-        data: [stack_capacity]WordType align(64),
-        stack_ptr: usize,  // Points to next free slot
+        buf_ptr: [*]WordType,   // Base of pooled buffer
+        stack_ptr: [*]WordType, // Points to top-of-stack spill slot (grows downward)
 
-        // Unsafe operations (caller validates first via preprocessing)
+        // Unsafe operations (caller validates at basic-block entry)
         pub inline fn pop_unsafe(self: *Self) WordType {
+            const value = self.stack_ptr[0];
             self.stack_ptr += 1;
-            return self.data[self.stack_ptr - 1];
+            return value;
         }
 
         pub inline fn push_unsafe(self: *Self, value: WordType) void {
             self.stack_ptr -= 1;
-            self.data[self.stack_ptr] = value;
-        }
-
-        // Binary operation without intermediate storage
-        pub inline fn binary_op_unsafe(
-            self: *Self,
-            comptime op: fn (WordType, WordType) WordType
-        ) void {
-            const a = self.data[self.stack_ptr];
-            self.stack_ptr += 1;
-            self.data[self.stack_ptr] = op(self.data[self.stack_ptr], a);
+            self.stack_ptr[0] = value;
         }
     };
 }
@@ -476,22 +467,36 @@ pub const Item = union(enum) {
 
 ### Handler Pattern
 
-```zig
-// Every handler follows this pattern
-pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
-    // 1. Tracer sync (debug builds only)
-    self.beforeInstruction(.ADD, cursor);
+Handlers use the register-passing `preserve_none` tail-call ABI
+(`src/preprocessor/handler_abi.zig`), keeping `frame`, `cursor`, `sp`, `gas`,
+and the 4-limb top of stack (`t0..t3`) pinned in registers and returning
+`handler_abi.ExitCode`:
 
-    // 2. Execute (pre-validated, use unsafe)
-    self.stack.binary_op_unsafe(struct {
+```zig
+// src/instructions/handlers_arithmetic.zig
+pub fn add(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    // 1. Tracer sync (compiles out in untraced ReleaseFast/ReleaseSmall)
+    N.before(self, .ADD, cursor, s, gas);
+
+    // 2. Execute (pre-validated at block entry, use unsafe)
+    s.binary_op_unsafe(struct {
         fn op(top: WordType, second: WordType) WordType {
             return top +% second;
         }
     }.op);
 
-    // 3. Tail-call next handler (NEVER returns)
-    const next = dispatch.getOpData(.ADD);
-    return @call(.always_tail, next.handler, .{self, next.cursor});
+    // 3. Tail-call next handler
+    return N.next(self, .ADD, cursor, s, gas);
 }
 ```
 

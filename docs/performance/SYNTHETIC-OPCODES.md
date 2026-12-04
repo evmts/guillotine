@@ -151,19 +151,26 @@ and the tracer can check each item's kind. `Dispatch.item_tagged` tells which is
 
 ```zig
 // src/instructions/handlers_arithmetic_synthetic.zig
-pub fn push_add_inline(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
-    // Tracer sync (executes PUSH + ADD in reference impl)
-    self.beforeInstruction(.PUSH_ADD_INLINE, cursor);
+pub fn push_add_inline(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    // Tracer sync (executes PUSH + ADD in MinimalEvm when tracing is active)
+    N.before(self, .PUSH_ADD_INLINE, cursor, s, gas);
 
-    // Get push value from inline metadata
+    // Read 64-bit immediate directly from inline schedule metadata and add to TOS
     const push_value = cursor[1].push_inline.value;
+    s.set_top_unsafe(s.peek_unsafe() +% @as(WordType, push_value));
 
-    // Perform ADD: stack[top] = stack[top] + push_value
-    const top = self.stack.peek_unsafe();
-    self.stack.set_top_unsafe(top +% @as(WordType, push_value));
-
-    // Tail-call next (skip past handler + metadata)
-    return @call(.always_tail, cursor[2].opcode_handler, .{self, cursor + 2});
+    // Tail-call next handler (skip past handler + 1 metadata item)
+    return N.next(self, .PUSH_ADD_INLINE, cursor, s, gas);
 }
 ```
 

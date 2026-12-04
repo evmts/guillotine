@@ -31,7 +31,7 @@ zig build test-unit -Dtest-filter='stack'
 │                                                                             │
 │   zig build state-tests   Official EEST state tests (66,652/66,652)        │
 │   zig build verify        Zean Zig AIR→Lean 4.35 (55 audited) + Lean 4     │
-│                           models + SMT (32/32) + LLVM IR proofs            │
+│                           models + SMT (101/101) + LLVM IR (23/23) proofs  │
 │   zig build test-lean-diff Zig↔Lean differential fuzzer (116,384/116,384)  │
 │   zig build fuzz-campaign Multi-threaded havoc fuzzer (.fuzz-crashes/)     │
 │                                                                             │
@@ -40,10 +40,10 @@ zig build test-unit -Dtest-filter='stack'
 │   ├── test-opcodes        Per-opcode differential tests (+ test-modexp)    │
 │   ├── test-fusions        Fusion unit + dispatch + differential tests      │
 │   ├── test-precompiles    SHA256..KZG & BLS12-381 integration vectors      │
-│   ├── test-layer2         Base & OP Stack L2 suite (154/154)               │
+│   ├── test-layer2         OP Stack, Base & Arbitrum L2 suites              │
 │   ├── test-integration    test/**/*.zig (aggregated via test/root.zig)     │
 │   ├── test-fuzz           10 Zig fuzz target corpora                       │
-│   └── test-jit            Standalone ARM64 JIT library (src/jit/)          │
+│   └── test-jit            Native AArch64 & x86_64 JIT library (src/jit/)   │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -227,15 +227,20 @@ test "my test" {
 ### Adding Trace Points
 
 ```zig
-// In handler
-pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
-    // Add tracing
-    const log = @import("log.zig");
-    log.debug("ADD: stack[0]={} stack[1]={}", .{
-        self.stack.peek_unsafe(0),
-        self.stack.peek_unsafe(1),
-    });
-
+// In handler (register-passing preserve_none ABI)
+pub fn add(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    const log = @import("../log.zig");
+    log.debug("ADD: top={} second={}", .{ s.peek_unsafe(), sp[1] });
     // ... rest of handler
 }
 ```
@@ -713,16 +718,10 @@ zig build state-tests -Doptimize=ReleaseSafe
 
 ## Safety Counter
 
-The EVM includes a safety counter to prevent infinite loops:
-
-```zig
-const LOOP_QUOTA: u64 = 300_000_000;  // 300 million instructions
-
-// Checked in each handler
-if (self.instruction_counter >= LOOP_QUOTA) {
-    return Error.InfiniteLoop;
-}
-self.instruction_counter += 1;
-```
-
-If tests hang, this will eventually trigger.
+- **Analysis loops (`EvmConfig.loop_quota`):** `SafetyCounter` (`src/internal/safety_counter.zig`)
+  caps bytecode analysis loops at `1_000_000` iterations by default in `Debug`
+  and `ReleaseSafe` (`null` in `ReleaseFast`/`ReleaseSmall`), returning
+  `error.SafetyLimitExceeded` rather than panicking.
+- **Execution:** Gas bounds EVM execution. The tracer's 300,000,000-instruction
+  `SafetyCounter` (`src/tracer/tracer.zig`) saturates and logs a warning once
+  without aborting execution.

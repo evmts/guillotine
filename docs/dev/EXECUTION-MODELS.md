@@ -317,22 +317,30 @@ pub fn interpret(
 
 ```zig
 // src/instructions/handlers_arithmetic.zig
-pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item) Error!noreturn {
-    // 1. Tracer sync (debug builds only)
-    self.beforeInstruction(.ADD, cursor);
+// Register-passing preserve_none tail-call ABI (src/preprocessor/handler_abi.zig)
+pub fn add(
+    self: *FrameType,
+    cursor: [*]const Dispatch.Item,
+    sp: [*]WordType,
+    gas: FrameType.GasType,
+    t0: u64,
+    t1: u64,
+    t2: u64,
+    t3: u64,
+) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+    var s = N.StackView.init(sp, t0, t1, t2, t3);
+    // 1. Tracer sync (compiles out in untraced ReleaseFast/ReleaseSmall)
+    N.before(self, .ADD, cursor, s, gas);
 
-    // 2. Execute (pre-validated, use unsafe operations)
-    self.stack.binary_op_unsafe(struct {
+    // 2. Execute (pre-validated at block entry, use unsafe operations)
+    s.binary_op_unsafe(struct {
         fn op(top: WordType, second: WordType) WordType {
             return top +% second;
         }
     }.op);
 
-    // 3. Get next handler from dispatch metadata
-    const next = dispatch.getOpData(.ADD);
-
-    // 4. Tail-call next handler (NEVER returns)
-    return @call(.always_tail, next.handler, .{self, next.cursor});
+    // 3. Tail-call next handler with updated registers
+    return N.next(self, .ADD, cursor, s, gas);
 }
 ```
 

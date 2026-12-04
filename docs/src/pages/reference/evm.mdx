@@ -55,6 +55,21 @@ defer evm.deinit();
 the created-contracts set, the self-destruct set, touched-address and
 touched-storage maps, and the tracer.
 
+When constructing `Evm` directly inside pre-allocated storage (to avoid moving a
+large value across the stack), use `initInPlace`:
+
+```zig
+pub fn initInPlace(
+    self: *Self,
+    allocator: std.mem.Allocator,
+    database: ?*Db,
+    block_info: BlockInfo,
+    context: TransactionContext,
+    gas_price: ?u256,
+    origin: primitives.Address,
+) !void
+```
+
 ## `deinit`
 
 ```zig
@@ -97,11 +112,54 @@ The re-entrant version used by the `CALL`/`CREATE` handlers. It does not assert
 depth zero and does not perform transaction-level bookkeeping. You want `call`
 unless you are implementing a handler.
 
+## `simulate`
+
+```zig
+pub fn simulate(self: *Self, params: CallParams) CallResult
+```
+
+Executes a call against an ephemeral database view (`begin_ephemeral_view` /
+`discard_ephemeral_view` when supported by `DatabaseType`, otherwise a database
+snapshot/revert), returning the `CallResult` without committing any state
+mutations. Free the returned result with `result.deinit(allocator)`.
+
+## Block, transaction, and runtime lifecycle methods
+
+```zig
+pub fn beginBlock(self: *Self) !void
+pub fn setBlockInfo(self: *Self, block_info: BlockInfo) void
+pub fn resetForTx(self: *Self) void
+pub fn resetTouched(self: *Self) void
+pub fn warmPrecompiles(self: *Self) !void
+pub fn plainTransfer(self: *Self, from: primitives.Address, to: primitives.Address, value: u256, gas: u64) !?CallResult
+pub fn setPrecompileOverrides(self: *Self, overrides: []const RuntimePrecompileOverride) void
+pub fn setInspector(self: *Self, inspector: if (config.InspectorType == void) void else ?*config.InspectorType) void
+pub fn dumpState(self: *Self, allocator: std.mem.Allocator) !StateDump
+pub fn takeLogs(self: *Self) ![]Log
+```
+
+- **`setBlockInfo` / `resetForTx`:** Reuse a single `Evm` (keeping
+  `DispatchCache`, `FrameStackPool`, and `FrameMemoryPool` warm) across blocks
+  and transactions.
+- **`resetTouched`:** Clears accumulated call-touched addresses/slots while
+  keeping host-configured entries; prevents unbounded growth when
+  `track_state_dump = true`.
+- **`dumpState`:** Returns an owned `StateDump` of non-empty touched accounts
+  (free with `dump.deinit(allocator)`). Returns `error.StateDumpDisabled` when
+  `EvmConfig.track_state_dump = false`.
+- **`setPrecompileOverrides` / `setInspector`:** Attach runtime stateful
+  precompiles or a comptime-selected `InspectorType` (such as `evm.CallTracer`).
+
 ## Snapshots
 
 ```zig
+// Journal snapshot on Evm:
 pub fn create_snapshot(self: *Self) Journal.Error!Journal.SnapshotIdType
-pub fn revert_to_snapshot(self: *Self, snapshot_id: Journal.SnapshotIdType) void
+
+// Database state snapshots (rollback accounts, storage, transient storage, code):
+const snap = try db.create_snapshot();
+try db.revert_to_snapshot(snap);
+// or: try db.commit_snapshot(snap);
 ```
 
 See [State and journaling](/guides/state).
@@ -232,9 +290,17 @@ const block_info = BlockInfo{
 ```
 
 Backs `CHAINID`, `NUMBER`, `TIMESTAMP`, `DIFFICULTY`/`PREVRANDAO`, `GASLIMIT`,
-`COINBASE`, and `BASEFEE`. `CompactBlockInfo` is the same data with narrower
-field types (`BlockInfo(.{ .use_compact_types = true })`) for memory-constrained
-targets.
+`COINBASE`, `BASEFEE`, `BLOBBASEFEE`, and `BLOCKHASH`. Optional fields with
+sensible defaults (`src/block/block_info.zig`):
+
+- `parent_hash: [32]u8 = @splat(0)` (EIP-2935)
+- `blob_base_fee: BaseFeeType = 0` (EIP-4844 / EIP-7516 `BLOBBASEFEE`)
+- `excess_blob_gas: u64 = 0`, `blob_gas_used: u64 = 0`
+- `block_hashes: []const [32]u8 = &.{}` (up to 256 ancestor hashes, newest first, for `BLOCKHASH`)
+- `beacon_root: ?[32]u8 = null` (EIP-4788)
+
+`CompactBlockInfo` is the same struct with `u64` fee/difficulty fields
+(`BlockInfo(.{ .use_compact_types = true })`).
 
 ## `TransactionContext`
 
@@ -245,6 +311,12 @@ const tx_context = TransactionContext{
     .chain_id = 1,
 };
 ```
+
+Optional transaction fields (`src/block/transaction_context.zig`):
+`blob_versioned_hashes`, `is_blob_transaction`, `max_fee_per_gas`,
+`max_priority_fee_per_gas`, `max_fee_per_blob_gas`, `access_list`,
+`authorization_list`, `is_set_code_transaction`, `tx_nonce`, and
+`allow_gas_price_below_base_fee` (simulation only).
 
 ## `Error`
 
@@ -257,10 +329,11 @@ pub const Error = error{
     MemoryError,            StorageError,           CallDepthExceeded,
     InsufficientBalance,    ContractCollision,      InvalidBytecode,
     StaticCallViolation,    InvalidOpcode,          RevertExecution,
-    OutOfMemory,            AllocationError,        AccountNotFound,
-    InvalidJumpDestination, MissingJumpDestMetadata, InitcodeTooLarge,
-    TruncatedPush,          OutOfBounds,            WriteProtection,
-    BytecodeTooLarge,       DatabaseRequired,       ReturnDataNotAvailable,
+    OutOfMemory,            AllocationError,        AnalysisInvariant,
+    AccountNotFound,        InvalidJumpDestination, MissingJumpDestMetadata,
+    InitcodeTooLarge,       TruncatedPush,          OutOfBounds,
+    WriteProtection,        BytecodeTooLarge,       DatabaseRequired,
+    ReturnDataNotAvailable,
 };
 ```
 
@@ -282,20 +355,39 @@ How a frame terminated successfully.
 ```zig
 const evm = @import("evm");
 
+// Core execution & configuration
 evm.Frame          evm.FrameConfig      evm.FrameDispatch
 evm.Stack          evm.StackConfig
 evm.Memory         evm.MemoryConfig     evm.MemoryError
-evm.Bytecode       evm.BytecodeConfig   evm.BytecodeStats
-evm.Database       evm.MemoryDatabase   evm.Account
-evm.AccessList     evm.CreatedContracts evm.SelfDestruct
-evm.Opcode         evm.OpcodeData       evm.OpcodeSynthetic
-evm.Hardfork       evm.Eips
-evm.Tracer         evm.TracerConfig     evm.MinimalEvm
+evm.GrowingArenaAllocator
+evm.PrecompileOverride  evm.RuntimePrecompileOverride  evm.PrecompileOutput
+evm.OptimizeStrategy    evm.optimize_strategy
+evm.parseHardfork       evm.getBuildConfig             evm.BuildConfiguredEvm
+
+// Bytecode & opcodes
+evm.Bytecode       evm.BytecodeConfig   evm.BytecodeStats   evm.bytecode_analyze
+evm.Opcode         evm.OpcodeData       evm.OpcodeSynthetic evm.dispatch_pretty_print
+
+// State, storage, trie & external host bridge
+evm.Database       evm.MemoryDatabase   evm.Account         evm.state_root
+evm.AccessList     evm.CreatedContracts evm.SelfDestruct    evm.trie
+evm.CallbackHostDb evm.GuillotineHostAccount  evm.GuillotineHostVTable
+
+// Block, transaction runner & parallel Block-STM
 evm.BlockInfo      evm.CompactBlockInfo evm.TransactionContext
 evm.CallParams     evm.CallResult       evm.Log
-evm.AuthorizationProcessor  evm.AuthorizationError
-evm.precompiles    evm.kzg_setup        evm.log
-evm.layer2         evm.trie             evm.dispatch_pretty_print
+evm.AccessListEntry evm.Authorization   evm.tx_runner       evm.block
+
+// Hardforks, EIPs, precompiles & Layer 2
+evm.Hardfork       evm.Eips             evm.eips
+evm.beacon_roots   evm.historical_block_hashes
+evm.AuthorizationProcessor  evm.AuthorizationProcessorFor  evm.AuthorizationError
+evm.precompiles    evm.kzg_setup        evm.layer2
+
+// Tracing, inspectors, provider & verified kernels
+evm.Tracer         evm.TracerConfig     evm.MinimalEvm
+evm.inspectors     evm.CallTracer       evm.log
+evm.Provider       evm.verified_ops
 ```
 
 `src/root.zig` also declares `evm.JSONRPCTracer`, but `src/tracer/tracer.zig`

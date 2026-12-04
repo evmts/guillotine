@@ -91,29 +91,54 @@ try db.set_storage(address_bytes, 0, 42);
 const value = try db.get_storage(address_bytes, 0);  // 42
 ```
 
-Slots are `u256` keys to `u256` values. Missing slots read as `0`, per the spec.
+Slots are `u256` keys to `u256` values backed by `SlotStore` (`src/storage/slot_store.zig`),
+a single-hash storage table with a per-address index. Missing slots read as `0`,
+per the spec.
 
-## Snapshots and reverts
+### Transient storage (EIP-1153)
 
-Every mutation goes through the journal, so a revert is a rewind rather than a
-copy. `Evm` exposes it directly:
+Cancun and later forks support transaction-scoped transient storage (`TLOAD` /
+`TSTORE`):
 
 ```zig
-const snapshot = try evm.create_snapshot();
+try db.set_transient_storage(address_bytes, 0, 99);
+const v = try db.get_transient_storage(address_bytes, 0); // 99
+db.clear_transient_storage(); // called at transaction boundaries
+```
+
+Transient storage is always warm (`100` gas), is cleared at transaction
+boundaries, and **is reverted** on nested call reverts through the same undo log
+as persistent storage.
+
+## Snapshots, reverts, and ephemeral views
+
+`Database` records every write in a compact typed undo log (`src/storage/undo_log.zig`)
+covering accounts, deletions, persistent storage, transient storage, and code,
+so a revert rewinds only the writes made since the snapshot rather than copying
+the database:
+
+```zig
+const snapshot = try db.create_snapshot();
 
 // ... mutate state, execute calls ...
 
-evm.revert_to_snapshot(snapshot);   // everything since `snapshot` is undone
+// Either commit the snapshot or rewind every write since `snapshot`:
+try db.revert_to_snapshot(snapshot);
+// or: try db.commit_snapshot(snapshot);
 ```
 
-This is exactly what the `CALL` family and `REVERT` use internally: take a
-snapshot on entry to a sub-call, discard it on success, rewind to it on failure.
-Because snapshot ids are integers into an undo log, nesting is cheap and depth
-1024 is not a problem.
+Inside `Evm`, nested calls (`CALL`, `DELEGATECALL`, `CREATE`, `REVERT`) also use
+`Database.snapshot_depth()` / `revert_to_depth()` / `commit_to_depth()` together
+with `evm.journal` (the original-storage tracker for EIP-2200/2929 `SSTORE` gas
+and refunds). `evm.create_snapshot()` creates a journal snapshot id.
 
-`revert_to_snapshot` does not return an error. Rewinding an undo log cannot
-fail, and making it fallible would force meaningless error handling into every
-call site.
+For read-only simulations (`eth_call`), `evm.simulate()` wraps execution in
+`db.begin_ephemeral_view()` and `db.discard_ephemeral_view()`: writes land in an
+overlay table that is discarded in O(writes) without touching base state.
+
+To compute the canonical Ethereum Merkle Patricia Trie state root of `db`'s base
+state, call `const root = try db.get_state_root();` (see
+[Transactions, blocks, and state roots](/guides/transactions-and-state-root#state-root-calculation-evmstate_root)).
 
 ## The access list
 

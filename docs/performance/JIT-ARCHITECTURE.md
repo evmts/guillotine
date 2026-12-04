@@ -1,6 +1,6 @@
 # Native Direct JIT Architecture Spec (Tier 2)
 
-> **Status:** Active Implementation Specification (Documentation-Driven Development)
+> **Status:** Implemented on `main` (AArch64 & x86_64 backends wired into `Evm` via `EvmConfig.enable_jit`, C ABI v4 `guillotine_evm_create_with_options`, and `@tevm/guillotine` `{ enableJit: true }`)
 > **Scope:** `src/jit/`, `src/evm.zig`, `src/evm_config.zig`, `bench/compare/runners/guillotine/main.zig`, `test/jit/`
 
 ---
@@ -9,13 +9,16 @@
 
 LLVM-based EVM JITs (`evm2-jit` on LLVM 23, `revmc` on LLVM 22) deliver fast warm execution (`2–8×` over interpreters), **but pay `20 ms – 8.5 seconds` of compile latency per contract** (`seaport`: `8.53 s` on `evm2-jit`, `2.44 s` on `revmc`; `uniswap_v3_pool`: `3.33 s` / `1.54 s`; `snailtracer`: `1.94 s` / `6.57 s`).
 
-Guillotine's `src/jit/` compiles EVM bytecode **directly to native AArch64 and x86_64 machine code with zero external compiler dependencies** in **`30–200 µs`**. That is **1,000×–50,000× faster compilation**, making live on-demand JIT viable even inside block replay and RPC nodes!
+Guillotine's `src/jit/` compiles EVM bytecode **directly to native AArch64 and x86_64 machine code with zero external compiler dependencies** in **`5.5 µs – 1.1 ms`** (`1,000×–13,000×` faster compilation than LLVM 22/23), making live on-demand JIT viable even inside block replay and RPC nodes.
 
-### Current Limitations in `src/jit/` (as of `50ea8e23`)
-1. **Not wired into `Evm`:** No `EvmConfig.enable_jit` field; `guillotine-jit` in `bench/compare/` falls back to the interpreter on 100% of workloads.
-2. **Pure contracts only:** Any bytecode using `SLOAD`, `SSTORE`, `TLOAD`, `TSTORE`, `CALL*`, `LOG*`, `ADDRESS`, `CALLER`, `CALLVALUE`, `ORIGIN`, `GASPRICE`, `BLOCKHASH`, `COINBASE`, `TIMESTAMP`, `NUMBER`, `PREVRANDAO`, `GASLIMIT`, `CHAINID`, `SELFBALANCE`, `BASEFEE`, `BLOBHASH`, `BLOBBASEFEE`, `BALANCE`, `EXTCODE*`, `CREATE*`, `SELFDESTRUCT`, `CODESIZE`, `CODECOPY`, `CALLDATACOPY`, `RETURNDATASIZE`, `RETURNDATACOPY` returns `null` from `compile()`.
-3. **Memory-bound codegen:** Every single instruction in `src/jit/lower.zig` loads 32 bytes from `[R.sp]` and stores 32 bytes back to `[R.sp]`. Even `MLOAD`, `MSTORE`, `CALLDATALOAD`, `SHL`, `SHR`, `DIV`, `MOD` call out to C helpers on every execution instead of emitting inline native instructions.
-4. **AArch64 only:** `src/jit/x86_64_emitter.zig` exists, but no x86_64 codegen backend uses it yet.
+### Historical Baseline Limitations (as of `50ea8e23`, now resolved on `main`)
+The four limitations below motivated this specification and have all been implemented on `main` (verified in `src/jit/evm_bridge.zig`, `src/jit/host_trampolines.zig`, `src/jit/vstack.zig`, `src/jit/fast_paths.zig`, `src/jit/x86_64_codegen.zig`, and `src/jit/x86_64_lower.zig`):
+1. Wired into `Evm` via `EvmConfig.enable_jit`, `jit_hot_threshold`, and `jit_cache_capacity` (as well as C ABI v4 and `@tevm/guillotine`).
+2. Full stateful EVM coverage via `src/jit/host_trampolines.zig` (`SLOAD`/`SSTORE`, `TLOAD`/`TSTORE`, `CALL*`, `LOG*`, `CREATE*`, `SELFDESTRUCT`, env/block opcodes).
+3. Intra-block virtual register stack (`vstack.zig`), 64-bit narrow-word fast paths (`fast_paths.zig`), and inline `MLOAD`/`MSTORE`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ`.
+4. Native x86_64 System V ABI code generator (`x86_64_codegen.zig`, `x86_64_lower.zig`, `x86_64_emitter.zig`) alongside AArch64.
+
+See [Benchmarks and native JIT](../src/pages/guides/benchmarks-and-jit.mdx) for measured M3 Max & Linux x86_64 timings (`#1` on `25 / 25` workloads vs `evm2-jit` and `revmc`).
 
 ---
 

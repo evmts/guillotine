@@ -11,7 +11,7 @@ Guillotine is designed as an embeddable execution engine rather than a monolithi
 | --- | --- | --- |
 | **Native Zig package** | `zevm`, custom L2s, rollups, block builders | `b.dependency("guillotine", ...)` → `dep.module("evm")` |
 | **EVMC ABI v12** | Erigon, Nethermind, Silkworm, Besu, `evmc-vmtester` | `zig build evmc` → `zig-out/lib/libguillotine_evmc.{dylib,so}` |
-| **C ABI v2** | C, C++, Go, Rust, Python, Swift, Kotlin/JNI | `zig build shared` → `zig-out/lib/libguillotine_ffi.{dylib,so}` |
+| **C ABI v4** | C, C++, Go, Rust, Python, Swift, Kotlin/JNI | `zig build shared` → `zig-out/lib/libguillotine_ffi.{dylib,so}` |
 | **Node-API / TypeScript** | Node.js ≥ 20, Bun ≥ 1.1, Deno (`@tevm/guillotine`) | `zig build napi` → `zig-out/lib/guillotine.node` |
 
 ## 1. Embedding in Zig (`build.zig.zon`)
@@ -99,10 +99,10 @@ var tx_res = try evm.tx_runner.executeTx(CustomEvm, allocator, &vm, .{
 });
 defer tx_res.deinit(allocator);
 
-try evm.tx_runner.applyWithdrawals(CustomEvm, &vm, withdrawals);
+try evm.tx_runner.applyWithdrawals(&db, withdrawals);
 ```
 
-`evm.tx_runner.executeTx` enforces EIP-1559 fee caps, EIP-7825 Osaka transaction gas limit caps, EIP-7623 calldata floor pricing, EIP-3529 refund caps, EIP-7702 authorization lists, sender nonce/balance accounting, coinbase priority fee tips, and self-destruct cleanup.
+`evm.tx_runner.executeTx` enforces EIP-1559 fee caps, EIP-7825 Osaka transaction gas limit caps, EIP-7623 calldata floor pricing, EIP-3529 refund caps, EIP-7702 authorization lists, sender nonce/balance accounting, coinbase priority fee tips, and self-destruct cleanup. See [Transactions, blocks, and state roots](/guides/transactions-and-state-root) for the full API, [Parallel block execution (Block-STM)](/guides/parallel-execution) for multi-core block replay, and [Layer 2 chains](/guides/layer2) for OP Stack, Base, and Arbitrum.
 
 ## 2. EVMC ABI v12 Drop-In (`libguillotine_evmc`)
 
@@ -113,9 +113,9 @@ zig build evmc -Doptimize=ReleaseFast -Dstrip=true
 zig build test-evmc
 ```
 
-The standalone C header is [`sdks/c/include/evmc_guillotine.h`](https://github.com/evmts/guillotine/blob/main/sdks/c/include/evmc_guillotine.h). Clients load `evmc_create_guillotine()` and execute any revision from Frontier through Osaka (`EVMC_OSAKA = 14`), with optional runtime toggle `set_option(vm, "fusion", "1" | "0")`.
+The standalone C header is [`sdks/c/include/evmc_guillotine.h`](https://github.com/evmts/guillotine/blob/main/sdks/c/include/evmc_guillotine.h). Clients load `evmc_create_guillotine()` and execute any revision from Frontier through Osaka (`EVMC_OSAKA = 14`), with runtime option `set_option(vm, "fusion", "1" | "0")` for Tier 1 fusion. EVMC builds one EVM per message, so Tier 0 is always enabled (`set_option(vm, "cold_tier0", "1")`) and Tier 2 JIT is disabled (`set_option(vm, "jit", "0")`).
 
-## 3. C ABI v2 with External State Callbacks
+## 3. C ABI v4: External State, Execution Tiers, and Parallel Blocks
 
 Embed Guillotine in C, Go, Rust, Python, or Swift against external state (RPC forks, LevelDB, MDBX) using `GuillotineHostVTable` and `guillotine_evm_create_with_host`:
 
@@ -137,6 +137,8 @@ guillotine_evm_destroy(evm);
 
 `CallbackHostDb` caches lazily fetched accounts, bytecode, and storage slots in an internal overlay so nested call reverts and `guillotine_simulate` never leak reverted writes back to the host.
 
+C ABI v3 and v4 add backwards-compatible setters for EIP-4844 blobs, ancestor `BLOCKHASH`es, EIP-2930 access lists, EIP-7702 authorization lists, bounded `structLogs` trace limits (`guillotine_set_trace_limits`), execution-tier control (`guillotine_evm_create_with_options`, `guillotine_get_jit_stats`), and deterministic Block-STM parallel blocks (`guillotine_execute_block_parallel`). See [Language bindings](/guides/bindings) for the complete inventory.
+
 ## 4. Node.js and Bun (`@tevm/guillotine`)
 
 Build the zero-`node-gyp` Node-API addon and run natively in Node.js ≥ 20 or Bun ≥ 1.1:
@@ -148,7 +150,7 @@ zig build shared napi -Doptimize=ReleaseFast -Dstrip=true
 ```ts
 import { Address, Bytes, GuillotineEvm, U256 } from '@tevm/guillotine'
 
-using evm = await GuillotineEvm.create({ number: 1n, baseFee: 10n }, { callTracer: true })
+using evm = await GuillotineEvm.create({ number: 1n, baseFee: 10n }, { enableJit: true, jitHotThreshold: 2 })
 await evm.setBlockInfo({ number: 2n, baseFee: 10n })
 const result = await evm.executeTx({
   from: alice,
@@ -158,6 +160,9 @@ const result = await evm.executeTx({
   maxFeePerGas: U256.fromBigInt(20n),
   maxPriorityFeePerGas: U256.fromBigInt(5n),
 })
+
+// Or run a whole block across Block-STM worker threads with serial-identical post-state:
+const block = await evm.executeBlockParallel([tx1, tx2], { threads: 4 })
 ```
 
-See [Language bindings](/guides/bindings) and [Tracing and debugging](/guides/tracing) for the full API reference.
+See [Language bindings](/guides/bindings), [Parallel block execution (Block-STM)](/guides/parallel-execution), and [Tracing and debugging](/guides/tracing) for the full API reference.

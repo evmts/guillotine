@@ -23,28 +23,33 @@ Guillotine breaks the false tradeoff by promoting each contract automatically ac
                 ┌───────────────────────┴───────────────────────┐
                 │ Hot in JitCache?                              │
                 ▼                                               ▼
-      [ Tier 2: Native JIT ]                          [ Cold (Call #1) ]
+      [ Tier 2: Native JIT ]                          [ Cold (Visit #1) ]
       Direct AArch64 & x86_64 emitter                           │
-      • 30–200 µs compile (no LLVM)                             ▼
-      • Stateful host trampolines                     [ Tier 0: Baseline ]
+      • 5.5 µs – 1.1 ms compile (no LLVM)                       ▼
+      • Stateful host trampolines                     [ Tier 0: TCO Baseline ]
       • Register stack window                         • Zero schedule allocation
-      • 64-bit narrow-word fast paths                 • Lazy SIMD JUMPDEST bitmap
-                ▲                                     • Backward-jump OSR
+      • 64-bit narrow-word fast paths                 • preserve_none tailcall table
+                ▲                                     • Lazy stack-allocated JUMPDEST bitmap
                 │ promote (hits ≥ jit_hot_threshold)            │
-                │                                               │ promote (Call #2 / OSR)
-      [ Tier 1: Fused Tailcall Dispatch ]  ◄────────────────────┘
-      • Single-pass schedule compiler (no intermediate bitmap copy)
+                │                                               │ publish block on visit #2
+      [ Tier 1: Block-by-Block Fused Dispatch ] ◄───────────────┘ run in Tier 1 on visit #3+
+      • Compiles only reached basic blocks (`BlockSchedule`, one block at a time)
+      • Self-linking fall-through & static-jump exits (zero count overhead once linked)
       • 8-byte untagged Dispatch.Item + basic-block gas/stack batching
       • Stock Zig 0.17.1 `preserve_none` tailcalls + 4-limb TOS registers
 ```
 
-## Tier 0 — Cold baseline interpreter
+## Tier 0 — `preserve_none` TCO cold baseline interpreter
 
 When a contract is seen for the first time and is not yet in `DispatchCache`, eagerly compiling a full fused dispatch schedule wastes hundreds of microseconds on contracts that only run a few dozen opcodes (like a proxy dispatch or an ERC-20 `transfer`).
 
-- **Zero schedule allocation:** Executes raw bytecode directly on Guillotine's pooled stack and memory buffers.
-- **Local provable-boundary JUMPDEST validation:** Instead of scanning 24 KiB of bytecode up front, each jump target is validated locally from a provable instruction boundary just below the target, with a bounded prefix scan fallback — zero upfront scan cost on cold calls.
-- **Static-gas backward-jump OSR (`cold_tier0_osr_gas = 50_000`):** Counts only static instruction gas (ignoring storage/cold-access/callee gas so ordinary Solidity function returns never trigger spurious promotion). When a cold contract runs a real compute loop on call #1 (`snailtracer`, `burntpix`), hitting the threshold at a backward jump compiles Tier 1 and resumes mid-call at the target `JUMPDEST` with zero double gas charging.
+- **Zero schedule allocation (`src/frame/tco_tier0.zig`):** Executes raw bytecode directly through a `preserve_none` tail-call opcode table with `(ctx, pc, sp, gas, t0..t3)` pinned in registers (falling back to `src/frame/baseline_interpreter.zig` when `preserve_none` is unavailable) on Guillotine's pooled stack and memory buffers.
+- **Lazy JUMPDEST validation:** Nothing is scanned until the contract actually executes a `JUMP` or `JUMPI`. On the first jump, Tier 0 uses a stack-allocated 1-bit-per-byte bitmap (for contracts up to 24,576 bytes, or the call arena above that) and scans only up to the highest jump target (`JumpDests.scanThrough`) — code past the highest target is never touched.
+- **Block-by-block promotion into Tier 1 (`src/frame/block_schedule.zig`):** Instead of waiting for a fixed gas threshold or translating the entire contract at once, `BlockSchedule` tracks visits per basic-block entry PC:
+  1. **Visit #1:** Marks the block seen; Tier 0 interprets it.
+  2. **Visit #2:** Emits that single basic block's Tier 1 dispatch items (`Dispatch.emitBlock`) and publishes them; Tier 0 interprets it one more time.
+  3. **Visit #3+:** Runs the published Tier 1 block directly — including mid-call inside a cold loop (`snailtracer`, `burntpix`). Blocks that are never visited twice are never translated, and once a block's fall-through or static-jump exit links to another ready block, it jumps straight into Tier 1 with zero counter checks.
+  *(Note: `EvmConfig.cold_tier0_osr_gas` is retained for C ABI v4 struct compatibility but is no longer read under visit-count block promotion. Builds with tracing or an inspector enabled still compile the full schedule up front via `Dispatch.initFromCode`.)*
 
 ## Measured impact (Apple M3 Max & Linux x86_64, commit `e2a19f64`, `100%` differential & EEST parity)
 
@@ -87,7 +92,7 @@ For full-block execution (`src/block/parallel_executor.zig`, `zig build bench-bl
 - Pre-recovers EIP-7702 authorizations in parallel and defers non-conflicting coinbase priority-fee credits to serial commit so independent transactions never falsely contend on `coinbase`.
 - Validates read-sets deterministically and re-executes only conflicting transactions, guaranteeing **100.00% bit-exact consensus parity** with single-threaded execution.
 
-Single-threaded and multi-threaded numbers are always benchmarked and reported strictly separately.
+Single-threaded and multi-threaded numbers are always benchmarked and reported strictly separately. See [Parallel block execution (Block-STM)](/guides/parallel-execution) for the Zig, C ABI v4, and TypeScript APIs.
 
 ## Internal engineering specifications
 

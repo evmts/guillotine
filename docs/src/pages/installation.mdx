@@ -83,9 +83,11 @@ const guillotine = b.dependency("guillotine", .{ .target = target, .optimize = o
 exe.root_module.addImport("evm", guillotine.module("evm"));
 ```
 
-The package also exports `voltaire` (primitives: `Address`, `U256`, RLP, ABI,
-crypto) and `layer2` (Base and OP Stack). Your machine still needs Cargo and a C
-compiler, because the dependency builds its native crypto libraries.
+The package publishes five Zig modules (`src/modules.build.zig`): `evm`,
+`voltaire` (primitives: `Address`, `U256`, RLP, ABI), `crypto`, `precompiles`,
+and `layer2` (Base, OP Stack, and experimental Arbitrum). Your machine still
+needs Cargo and a C compiler, because the dependency builds its native crypto
+libraries.
 
 ## Clone and build
 
@@ -133,7 +135,8 @@ zig build test-unit         # src/**/*.zig
 zig build test-integration  # test/**/*.zig
 zig build test-lib          # lib/**/*.zig
 zig build test-opcodes      # per-opcode tests (the CI gate)
-zig build test-jit          # src/jit + test/jit (simulated on every host, native on aarch64)
+zig build test-evmc         # EVMC ABI v12 integration tests
+zig build test-jit          # src/jit + test/jit (AArch64 + x86_64 simulators + native host)
 zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8
 zig build state-tests       # official EEST state tests (fetch fixtures first)
 zig build specs             # legacy filler specs

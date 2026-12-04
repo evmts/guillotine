@@ -62,6 +62,26 @@ const Stepper = Evm(.{
 | `enable_gas_tracking` | `false` | Per-step gas remaining. |
 | `enable_debug_logging` | `false` | Verbose `log.debug` output per instruction. |
 | `enable_advanced_trace` | `false` | Extra structured trace detail. |
+| `max_steps` | `1_000_000` (`?usize`) | Cap on captured step records (`Tracer.steps` and `advanced_steps` each). Set `null` to remove the bound. |
+| `max_bytes` | `256 MiB` (`?usize`) | Cap on total retained bytes of captured step data (including stack copies). Set `null` to remove the bound. |
+
+### Bounded trace capture and truncation
+
+By default, step capture is bounded to **`1,000,000` steps** and **`256 MiB`**
+of retained data (`TracerConfig.default_max_steps` / `default_max_bytes` in
+`src/tracer/tracer_config.zig`) so hostile loops cannot exhaust host memory.
+When a bound is reached or allocation fails, capture stops cleanly, execution
+continues unaffected, and `evm.tracer.isTruncated()` /
+`evm.tracer.truncationReason()` reports `TruncationReason` (`none`, `max_steps`,
+`max_bytes`, or `out_of_memory`).
+
+Over the C ABI, `guillotine_set_trace_limits(handle, max_steps, max_bytes)`
+adjusts these bounds per tracing handle (`GUILLOTINE_TRACE_UNLIMITED` removes a
+bound), and `trace_json` includes `"truncated"` and `"truncationReason"` fields:
+
+```json
+{"structLogs":[...],"truncated":false,"truncationReason":"none"}
+```
 
 Two ready-made EVMs already exist in `src/root.zig` if you do not want to
 assemble a config:
@@ -88,10 +108,15 @@ if (result.trace) |trace| {
 ```
 
 The raw tracer records are on `evm.tracer.steps.items` (`Tracer.ExecutionStep`
-in `src/tracer/tracer.zig`). The C ABI's `guillotine_call_tracing` serialises the
-trace as `{"structLogs":[...]}` JSON with `pc`, `op`, `gas`, `gasCost`, `depth`,
-`stack`, and `memSize` per step (`writeTraceJson` in `src/evm_c_api.zig`), the
-shape `debug_traceTransaction` consumers read.
+in `src/tracer/tracer.zig`). The C ABI serialises the trace for tracing handles
+as `{"structLogs":[...],"truncated":false,"truncationReason":"none"}` with
+`pc`, `op`, `gas`, `gasCost`, `depth`, `stack` (top first), and `memSize` per
+step (`writeTraceJson` in `src/evm_c_api.zig`), the shape
+`debug_traceTransaction` consumers read.
+
+For typed domain events (lifecycle, state mutations, gas/execution, ERC-20/721
+tokens, DeFi, proxy upgrades, and L2 events), `src/tracer/events/` also provides
+the `EvmEvent` union and `LifecycleEvents` ring buffer.
 
 ## Zero-cost Inspectors and `CallTracer`
 

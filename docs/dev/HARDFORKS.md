@@ -310,8 +310,8 @@ pub const Hardfork = enum(u8) {
 │   TLOAD (0x5C): Load transient storage     Gas: 100 (always warm)          │
 │   TSTORE (0x5D): Store transient storage   Gas: 100 (always warm)          │
 │   • Cleared at transaction boundary                                         │
-│   • NOT cleared on revert                                                   │
-│   • Useful for reentrancy guards, flash loans                              │
+│   • Reverted on nested call reverts (via snapshots / undo log)              │
+│   • Useful for reentrancy guards, flash loans                               │
 │                                                                             │
 │   EIP-4844: Shard Blob Transactions                                         │
 │   ─────────────────────────────────                                         │

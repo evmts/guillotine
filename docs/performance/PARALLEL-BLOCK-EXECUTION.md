@@ -1,7 +1,9 @@
 # Optimistic Parallel Block Execution Spec (Block-STM)
 
-> **Status:** Active Implementation Specification (Documentation-Driven Development)
-> **Scope:** `src/block/parallel_executor.zig`, `bench/blocks/main.zig`
+> **Status:** Implemented on `main` (`src/block/`, C ABI v4 `guillotine_execute_block_parallel`, `@tevm/guillotine` `executeBlockParallel`, `bench/blocks/main.zig`)
+> **Scope:** `src/block/{parallel_executor,worker_pool,scheduler,mv_memory,speculative_db,read_set,publication,settle}.zig`, `src/evm_c_api_block.zig`, `bench/blocks/main.zig`
+
+For consumer API examples in Zig, C, and TypeScript — plus the `c_allocator` vs `smp_allocator` TLB-shootdown rule and measured 100-block mainnet numbers (`557 ms` / `5,333 MGas/s` at 8T on Apple M3 Max, `708 ms` / `4,200 MGas/s` at 8T on Linux x86_64) — see [Parallel block execution (Block-STM)](../src/pages/guides/parallel-execution.mdx).
 
 ---
 

@@ -1,6 +1,6 @@
 # Precompiles, Crypto, and Hot-Path State Optimization Spec
 
-> **Status:** Active Implementation Specification (Documentation-Driven Development)
+> **Status:** Implemented on `main` (verified at `e2a19f64` — `precompile_ecrecover` `26.62 µs`, `precompile_sha256` `959 ns`, `precompile_bls12_381` `3.67 µs`, `precompile_bn254_pairing` `458.90 µs`, `precompile_modexp` `944.88 µs`, `loop_staticcall` `21.46 µs`, precompile geomean `1.68×` vs `revm`)
 > **Scope:** `lib/voltaire/src/crypto/`, `lib/voltaire/src/precompiles/`, `src/evm.zig`, `src/tx_runner.zig`, `src/storage/`, `bench/blocks/main.zig`
 
 ---

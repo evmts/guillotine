@@ -99,19 +99,26 @@ Full specification in [JIT-ARCHITECTURE.md](./JIT-ARCHITECTURE.md). Summary:
 pub const EvmConfig = struct {
     // ... existing fields ...
 
-    /// Enable Tier 0 cold baseline execution for uncached contracts (default: true).
-    /// Call #1 runs zero-alloc baseline; Call #2 (or OSR on hot loops) compiles Tier 1.
+    /// Start code in Tier 0 (`tco_tier0.zig` / `baseline_interpreter.zig`) and build
+    /// Tier 1 one basic block at a time (`block_schedule.zig`: published on visit #2,
+    /// executed in Tier 1 from visit #3). Default: true.
     enable_cold_tier0: bool = true,
 
-    /// Static gas a Tier 0 frame executes before a backward jump promotes it to Tier 1.
+    /// Legacy compatibility field retained for C ABI v4 (`GuillotineExecutionOptions`).
+    /// Not read since Tier 1 promotion is driven by per-block visit counts.
     cold_tier0_osr_gas: u64 = 50_000,
 
-    /// Enable Tier 2 direct native JIT (ARM64 / x86_64) for hot contracts (default: false;
-    /// opt-in until full ReleaseSafe EEST + fuzz parity is proven, then default true on supported arches).
+    /// Enable Tier 2 direct native JIT (ARM64 / x86_64) for hot contracts (default: false).
     enable_jit: bool = false,
 
-    /// Number of calls before compiling a contract into Tier 2 native machine code.
-    jit_hot_threshold: u16 = 2,
+    /// Opt-in bounded thread-local Keccak-256 cache for inputs <= 128 bytes (default: false).
+    enable_keccak_cache: bool = false,
+
+    /// Number of calls of one code hash before Tier 2 compiles it (0 compiles on first use).
+    jit_hot_threshold: u32 = 2,
+
+    /// Maximum compiled native JIT programs kept per Evm (pinned LRU eviction).
+    jit_cache_capacity: usize = 64,
 };
 ```
 

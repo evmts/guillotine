@@ -5,7 +5,7 @@ description: Apples-to-apples cross-EVM benchmarks, 100-block mainnet replay, th
 
 # Benchmarks and native JIT
 
-[evm2 stable and nightly on Linux](/guides/evm2-stable-nightly) gives side-by-side `evm2` stable (`dispatch_packed`) vs. nightly (`tco`) times for all 25 workloads and the 100-block replay with compiler, dispatch, CPU affinity, and receipt provenance. The Apple M3 Max and Linux x86_64 cross-EVM and 100-block leaderboards below are verified at commit `e2a19f64`.
+[evm2 stable and nightly on Linux](/guides/evm2-stable-nightly) gives side-by-side `evm2` stable (`dispatch_match`) vs. nightly (`tco`) times across all 45 canonical workloads (evm2 `v1.0.0`) and the 100-block replay with compiler, dispatch, CPU affinity, and receipt provenance. The Apple M3 Max and Linux x86_64 25-workload cross-EVM and 100-block leaderboards below were verified at commit `e2a19f64`. See [Parallel block execution (Block-STM)](/guides/parallel-execution) for the Zig, C ABI v4, and TypeScript multi-threaded block APIs.
 
 Guillotine ships **three benchmark suites** directly inside `bench/`:
 
@@ -299,11 +299,15 @@ zig build bench -- --json bench/results/latest.json
 # -Dbench-hardfork is an option of the standalone bench/build.zig
 zig build --build-file bench/build.zig bench -Dbench-hardfork=PRAGUE -- --filter contract/
 
-# Harness tests
+# Component microbenchmarks for hot subsystems (bytecode, storage, dispatch, pools)
+zig build bench-micro
+
+# Harness tests (includes microbenchmark validation)
 zig build test-bench
 ```
 
 `zig build bench-build` installs `zig-out/bin/guillotine-bench`;
+`zig build bench-micro-build` installs `zig-out/bin/guillotine-micro-bench`;
 `zig build bench-compare-build` installs `zig-out/bin/guillotine-compare`.
 
 :::info[Hardfork and gas budget]
