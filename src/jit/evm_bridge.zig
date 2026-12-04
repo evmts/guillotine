@@ -30,6 +30,7 @@ const verified_ops = @import("../core/verified_ops.zig");
 const memory_mod = @import("../memory/memory.zig");
 const slot_hash = @import("../storage/slot_hash.zig");
 const keccak_fast = @import("crypto").keccak_fast;
+const keccak_cache = @import("../instructions/keccak_cache.zig");
 const primitives = @import("voltaire");
 const log = @import("../log.zig");
 
@@ -302,7 +303,11 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                         }
                         ctx.gas_remaining -= @intCast(word_gas);
                         ctx.stack_ptr = sp + 1;
-                        sp[1] = keccak_fast.keccak256Word(mem_ptr[off_u .. off_u + len_u]);
+                        const slice = mem_ptr[off_u .. off_u + len_u];
+                        sp[1] = if (comptime EvmType.Frame.config.enable_keccak_cache)
+                            keccak_cache.keccak256Word(slice)
+                        else
+                            keccak_fast.keccak256Word(slice);
                         return 0;
                     }
                 }
@@ -311,7 +316,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         }
 
         fn keccak256Direct(ctx: *JitContext) callconv(.c) u32 {
-            if (comptime keccak_fast.has_arm64_direct_word) {
+            if (comptime !EvmType.Frame.config.enable_keccak_cache and keccak_fast.has_arm64_direct_word) {
                 const sp = ctx.stack_ptr;
                 const off_limbs: [4]u64 = @bitCast(sp[0]);
                 const size_limbs: [4]u64 = @bitCast(sp[1]);

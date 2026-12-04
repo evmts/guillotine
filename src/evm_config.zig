@@ -162,6 +162,9 @@ pub const EvmConfig = struct {
     /// every other configuration interprets. When false, `Evm` carries no JIT
     /// state and no JIT code.
     enable_jit: bool = false,
+    /// Opt-in bounded thread-local Keccak-256 cache for inputs <= 128 bytes
+    /// (matching alloy-primitives/keccak-cache-global). Off by default.
+    enable_keccak_cache: bool = false,
 
     /// Calls of one code hash before it is compiled. 0 compiles on first use.
     jit_hot_threshold: u32 = 2,
@@ -217,6 +220,7 @@ pub const EvmConfig = struct {
             .disable_gas_checks = self.disable_gas_checks,
             .disable_balance_checks = self.disable_balance_checks,
             .disable_fusion = !self.enable_fusion,
+            .enable_keccak_cache = self.enable_keccak_cache,
             .vector_length = self.getVectorLength(),
             .loop_quota = self.loop_quota,
             // TracerType removed - tracer is always present but enabled/disabled via config

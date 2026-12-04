@@ -135,6 +135,7 @@ fn EvmFor(comptime fork: evm.Hardfork, comptime enable_jit: bool, comptime enabl
         .enable_cold_tier0 = enable_cold_tier0,
         .dispatch_cache_entries = 2048,
         .enable_jit = enable_jit,
+        .enable_keccak_cache = true,
         .jit_hot_threshold = 0,
         .track_state_dump = false,
         .tracer_config = .disabled,

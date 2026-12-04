@@ -17,6 +17,7 @@ const slot_hash = @import("../storage/slot_hash.zig");
 const baseline_mod = @import("baseline_interpreter.zig");
 const GasConstants = @import("voltaire").GasConstants;
 const keccak_fast = @import("crypto").keccak_fast;
+const keccak_cache = @import("../instructions/keccak_cache.zig");
 
 /// Build the `preserve_none` TCO Tier 0 interpreter specialized for `Baseline`.
 /// When `single_block` is true, yields at basic-block boundaries back to
@@ -419,7 +420,11 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                             @branchHint(.cold);
                             return @call(handler_abi.tail_mod, outlined(exitOog), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
                         };
-                        const hash = keccak_fast.keccak256Word(ctx.frame.memory.flat.data[off .. off + len]);
+                        const slice = ctx.frame.memory.flat.data[off .. off + len];
+                        const hash = if (comptime FrameType.config.enable_keccak_cache)
+                            keccak_cache.keccak256Word(slice)
+                        else
+                            keccak_fast.keccak256Word(slice);
                         return next(ctx, pc + 1, sp + 1, gas_after, hash);
                     }
                 }

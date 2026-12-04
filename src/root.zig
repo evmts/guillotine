@@ -347,6 +347,7 @@ test {
     _ = @import("instructions/handlers_jump.zig");
     _ = @import("instructions/handlers_jump_synthetic.zig");
     _ = @import("instructions/handlers_keccak.zig");
+    _ = @import("instructions/keccak_cache.zig");
     _ = @import("instructions/handlers_log.zig");
     _ = @import("instructions/handlers_memory.zig");
     _ = @import("instructions/handlers_memory_synthetic.zig");

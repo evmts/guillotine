@@ -5,6 +5,7 @@ const log = @import("../log.zig");
 const memory_mod = @import("../memory/memory.zig");
 const keccak_asm = @import("crypto").keccak_asm;
 const keccak_fast = @import("crypto").keccak_fast;
+const keccak_cache = @import("keccak_cache.zig");
 const Opcode = @import("../opcodes/opcode_data.zig").Opcode;
 const GasConstants = @import("voltaire").GasConstants;
 const handler_abi = @import("../preprocessor/handler_abi.zig");
@@ -68,7 +69,11 @@ pub fn Handlers(FrameType: type) type {
                                 return N.exit(self, .KECCAK256, s, gas, .out_of_gas);
                             };
                         N.before(self, .KECCAK256, cursor, s, gas);
-                        const hash = keccak_fast.keccak256Word(self.memory.flat.data[off .. off + len]);
+                        const slice = self.memory.flat.data[off .. off + len];
+                        const hash = if (comptime FrameType.config.enable_keccak_cache)
+                            keccak_cache.keccak256Word(slice)
+                        else
+                            keccak_fast.keccak256Word(slice);
                         s.sp += 1;
                         s.tos = hash;
                         return N.next(self, .KECCAK256, cursor, s, gas_after);
@@ -102,6 +107,9 @@ pub fn Handlers(FrameType: type) type {
         inline fn hashKeccakWord(self: *FrameType, data: []const u8) Error!WordType {
             return switch (@bitSizeOf(WordType)) {
                 256 => blk: {
+                    if (comptime FrameType.config.enable_keccak_cache) {
+                        break :blk @as(WordType, keccak_cache.keccak256Word(data));
+                    }
                     var hash_bytes: [32]u8 = undefined;
                     keccak_asm.keccak256(data, &hash_bytes) catch |err| return mapKeccakError(self, err);
                     break :blk @as(WordType, memory_mod.loadWordBigEndian(&hash_bytes));

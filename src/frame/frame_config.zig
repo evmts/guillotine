@@ -67,6 +67,7 @@ pub const FrameConfig = struct {
     /// Disable fusion optimizations (default: false)
     /// When enabled, bytecode fusion handlers are not registered
     disable_fusion: bool = false,
+    enable_keccak_cache: bool = false,
 
     /// SIMD vector length for optimized operations
     /// Value of 1 means scalar operations (no SIMD)
