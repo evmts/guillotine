@@ -353,8 +353,10 @@ pub fn Evm(config: EvmConfig) type {
             try self.journal.record_balance_change(snapshot_id, to, to_account.balance);
 
             // Track addresses for state dump
-            try self.touched_addresses.put(from, {});
-            try self.touched_addresses.put(to, {});
+            if (comptime config.enable_state_dump) {
+                try self.touched_addresses.put(from, {});
+                try self.touched_addresses.put(to, {});
+            }
 
             from_account.balance -= value;
             to_account.balance += value;
@@ -507,15 +509,17 @@ pub fn Evm(config: EvmConfig) type {
             self.tracer.onCallStart(@tagName(params), @as(i64, @intCast(params.getGas())), to_address, value);
 
             // Track origin and to addresses for state dump
-            self.touched_addresses.put(self.origin, {}) catch |err| {
-                log.err("Failed to track origin address: {s}", .{@errorName(err)});
-                return CallResult.failure(self.getCallArenaAllocator(), 0) catch unreachable;
-            };
-            if (!to_address.equals(primitives.ZERO_ADDRESS)) {
-                self.touched_addresses.put(to_address, {}) catch |err| {
-                    log.err("Failed to track to address: {s}", .{@errorName(err)});
+            if (comptime config.enable_state_dump) {
+                self.touched_addresses.put(self.origin, {}) catch |err| {
+                    log.err("Failed to track origin address: {s}", .{@errorName(err)});
                     return CallResult.failure(self.getCallArenaAllocator(), 0) catch unreachable;
                 };
+                if (!to_address.equals(primitives.ZERO_ADDRESS)) {
+                    self.touched_addresses.put(to_address, {}) catch |err| {
+                        log.err("Failed to track to address: {s}", .{@errorName(err)});
+                        return CallResult.failure(self.getCallArenaAllocator(), 0) catch unreachable;
+                    };
+                }
             }
 
             params.validate() catch |err| {
@@ -2272,15 +2276,17 @@ pub fn Evm(config: EvmConfig) type {
         /// Record a storage change in the journal
         pub fn record_storage_change(self: *Self, address: primitives.Address, slot: u256, original_value: u256) !void {
             try self.journal.record_storage_change(self.current_snapshot_id, address, slot, original_value);
-            // Track address for state dump
-            try self.touched_addresses.put(address, {});
-            // Track storage slot for state dump in place (never copy ArrayList by value).
-            const gop = try self.touched_storage.getOrPut(address);
-            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(u256).empty;
-            for (gop.value_ptr.items) |existing_slot| {
-                if (existing_slot == slot) return;
+            if (comptime config.enable_state_dump) {
+                // Track address for state dump
+                try self.touched_addresses.put(address, {});
+                // Track storage slot for state dump in place (never copy ArrayList by value).
+                const gop = try self.touched_storage.getOrPut(address);
+                if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(u256).empty;
+                for (gop.value_ptr.items) |existing_slot| {
+                    if (existing_slot == slot) return;
+                }
+                try gop.value_ptr.append(self.allocator, slot);
             }
-            try gop.value_ptr.append(self.allocator, slot);
         }
 
         /// Get the original storage value from the journal
@@ -2297,24 +2303,28 @@ pub fn Evm(config: EvmConfig) type {
 
         pub fn access_address(self: *Self, address: primitives.Address) !u64 {
             const cost = try self.access_list.access_address(address);
-            // Track address for state dump
-            try self.touched_addresses.put(address, {});
+            if (comptime config.enable_state_dump) {
+                // Track address for state dump
+                try self.touched_addresses.put(address, {});
+            }
             return cost;
         }
 
         /// Access a storage slot and return the gas cost (EIP-2929)
         pub fn access_storage_slot(self: *Self, contract_address: primitives.Address, slot: u256) !u64 {
             const cost = try self.access_list.access_storage_slot(contract_address, slot);
-            // Track address for state dump
-            try self.touched_addresses.put(contract_address, {});
-            // Track storage slot for state dump. Mutate the stored list in place: appending
-            // to a by-value copy would lose the slot and leak the reallocated buffer.
-            const gop = try self.touched_storage.getOrPut(contract_address);
-            if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(u256).empty;
-            for (gop.value_ptr.items) |existing_slot| {
-                if (existing_slot == slot) return cost;
+            if (comptime config.enable_state_dump) {
+                // Track address for state dump
+                try self.touched_addresses.put(contract_address, {});
+                // Track storage slot for state dump. Mutate the stored list in place: appending
+                // to a by-value copy would lose the slot and leak the reallocated buffer.
+                const gop = try self.touched_storage.getOrPut(contract_address);
+                if (!gop.found_existing) gop.value_ptr.* = std.ArrayList(u256).empty;
+                for (gop.value_ptr.items) |existing_slot| {
+                    if (existing_slot == slot) return cost;
+                }
+                try gop.value_ptr.append(self.allocator, slot);
             }
-            try gop.value_ptr.append(self.allocator, slot);
             return cost;
         }
 

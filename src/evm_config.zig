@@ -134,6 +134,11 @@ pub const EvmConfig = struct {
 
     enable_validator_withdrawals: bool = true,
 
+    /// Track touched addresses and storage slots for `dumpState()`.
+    /// Disable when the host tracks state diffs itself to avoid per-access
+    /// hash-map lookups and linear scans on hot storage paths.
+    enable_state_dump: bool = true,
+
     /// Tracer configuration for execution monitoring and debugging
     /// Controls what tracing features are enabled
     /// Default: disabled (must be explicitly enabled when needed)
