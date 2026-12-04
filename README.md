@@ -25,7 +25,7 @@ Each opcode handler is a `preserve_none` tailcall (`@call(.always_tail, ...)`, n
 
 ## Benchmarks
 
-See [evm2 stable and nightly on Linux](https://guillotine.tevm.sh/guides/evm2-stable-nightly) for paired warm and cold results across all 25 microbenchmarks and the 100-block replay.
+Explore interactive live charts and full cross-EVM results at **[benchmarks.tevm.sh](https://benchmarks.tevm.sh)**, and see [evm2 stable and nightly on Linux](https://guillotine.tevm.sh/guides/evm2-stable-nightly) for paired warm and cold results across the microbenchmarks and 100-block replay.
 
 ### Cross-EVM apples-to-apples suite (`bench/compare/`)
 
@@ -296,6 +296,7 @@ Incremental subsystem builds and benchmarks are also wired as Smithers targets (
 ## Documentation
 
 - Site: [guillotine.tevm.sh](https://guillotine.tevm.sh)
+- Live benchmarks: [benchmarks.tevm.sh](https://benchmarks.tevm.sh)
 - Architecture & internals: [docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
 - Contributor rules & engineering standards: [AGENTS.md](AGENTS.md)
