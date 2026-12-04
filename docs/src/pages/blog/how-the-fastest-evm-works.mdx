@@ -293,14 +293,22 @@ On top of the lockstep sidecar, every tier in Guillotine runs behind the same ve
 - `29,560 / 29,560` mainnet transactions across 100 Osaka blocks with zero gas diffs, plus post-state MPT root parity inside [Reth](https://github.com/paradigmxyz/reth) (`0xc75e878a…6ccf4`).
 - Four formal verification layers: [Zean](https://github.com/evmts/guillotine/tree/main/verify/zean) direct Zig `0.17.1` AIR to [Lean 4](https://lean-lang.org/) proofs (`24` kernels, `55` `#audit_proof` theorems, `0` `sorry`), `129` hand-authored [Lean 4 theorems](https://github.com/evmts/guillotine/tree/main/verify/lean) plus `116,384` Zig-to-Lean differential fuzz vectors, `101` [Bitwuzla](https://bitwuzla.github.io/)/[Z3](https://github.com/Z3Prover/z3) [SMT bitvector proofs](https://github.com/evmts/guillotine/tree/main/verify/smt) (`132` source pins), and `23` `ReleaseFast` [LLVM IR equivalence proofs](https://github.com/evmts/guillotine/tree/main/verify/llvm).
 
-## Contributors
+## Contributors and dependencies
 
-Guillotine was not built alone. Huge thanks to everyone who contributed code and helped get us here:
+Guillotine stands on a lot of great engineering. Huge thanks to everyone who contributed directly to Guillotine and [Voltaire](https://github.com/evmts/voltaire):
 
 - [polarzero](https://github.com/0xpolarzero) ([@0xpolarzero](https://x.com/0xpolarzero)), who built large parts of `MinimalEvm` (EIP-2929 warm/cold tracking, hardfork gas and refunds, `JUMP`/`JUMPI` validation), the Prague execution spec test runner and floor gas, the TypeScript SDK and FFI test suite, and the bytecode disassembler.
-- [Vlad](https://github.com/vladfdp), who wrote our pure-Zig elliptic-curve pairing arithmetic (Montgomery finite fields, Karatsuba Fp2 multiplication, GLV and wNAF scalar multiplication in G1/G2, and Miller loop optimizations).
-- [PO](https://github.com/pochenai) ([@pochenai](https://x.com/pochenai)), who fixed macOS BN254 and Foundry build issues.
+- [Vlad](https://github.com/vladfdp), who wrote our pure-Zig elliptic-curve pairing arithmetic (Montgomery finite fields, Karatsuba Fp2 multiplication, GLV and wNAF scalar multiplication in G1/G2, and Miller loop optimizations) across Guillotine and Voltaire.
+- [PO](https://github.com/pochenai) ([@pochenai](https://x.com/pochenai)), who fixed macOS BN254 and Foundry build issues, and [enitrat](https://github.com/enitrat) for contributions to Voltaire.
 - Ömer Faruk IRMAK and Alex Rønne Petersen for landing native `preserve_none` support in upstream Zig.
+
+And credit to the libraries in our dependency tree ([`build.zig.zon`](https://github.com/evmts/guillotine/blob/main/build.zig.zon), [`Cargo.toml`](https://github.com/evmts/guillotine/blob/main/Cargo.toml), and [`lib/voltaire/Cargo.toml`](https://github.com/evmts/guillotine/blob/main/lib/voltaire/Cargo.toml)):
+
+- [Voltaire](https://github.com/evmts/voltaire) (also maintained by us at Tevm), which supplies our Ethereum primitives (`Address`, `U256`, RLP), pure-Zig `secp256k1` (`ECRECOVER`), `MODEXP`, `BLAKE2F`, pure-Zig `P256VERIFY`, and precompile wrappers.
+- [Dani Popes](https://x.com/DaniPopes) for [`keccak-asm`](https://github.com/DaniPopes/keccak-asm) (our assembly-accelerated native Keccak-256) as well as his work across [`alloy-primitives`](https://github.com/alloy-rs/core) and [`foundry-compilers`](https://github.com/foundry-rs/compilers) (used in our test and benchmark tooling), alongside [`tiny-keccak`](https://github.com/debris/tiny-keccak) for WASM.
+- [Supranational's `blst`](https://github.com/supranational/blst) and the Ethereum Foundation's [`c-kzg-4844`](https://github.com/ethereum/c-kzg-4844) for EIP-2537 BLS12-381 and EIP-4844 KZG point evaluation.
+- [Arkworks](https://github.com/arkworks-rs/curves) (`ark-bn254`, `ark-bls12-381`) for elliptic-curve cryptography and [`aws-lc-rs`](https://github.com/aws/aws-lc-rs) for assembly-backed EIP-7951 `P256VERIFY`.
+- The [Zig](https://ziglang.org/) core team and optional tooling authors behind [`zBench`](https://github.com/hendriknielaender/zBench) and [`zig-clap`](https://github.com/Hejsil/zig-clap).
 
 ## Try it
 
