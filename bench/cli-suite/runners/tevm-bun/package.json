@@ -1,0 +1,8 @@
+{
+  "name": "tevm-bun-cli-bench",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@evmts/zevm": "0.1.0"
+  }
+}

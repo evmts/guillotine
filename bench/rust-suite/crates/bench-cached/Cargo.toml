@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "bench-cached"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+suite-core = { path = "../suite-core" }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87" }
+alloy-consensus = { version = "2", default-features = false }
+alloy-primitives = { version = "1.7", features = ["map-foldhash", "asm-keccak", "keccak-cache-global", "std"] }
+revm = { git = "https://github.com/bluealloy/revm", rev = "61eb0f231227", features = ["std", "secp256k1", "blst", "c-kzg", "portable", "asm-keccak"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+codegen-units = 1

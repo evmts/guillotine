@@ -148,6 +148,122 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     micro_tests.root_module.link_libc = true;
     if (options.target.result.os.tag == .linux) micro_tests.root_module.linkSystemLibrary("unwind", .{});
 
+    // In-process Rust benchmark suite bridges (ReleaseFast + ReleaseSafe)
+    var safe_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
+    defer safe_copies.deinit();
+    const evm_safe = optimized(b, options.evm, .safe, archive, &safe_copies);
+
+    const rust_bridge_fast_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "rust-suite/guillotine_bridge.zig"),
+        .target = options.target,
+        .optimize = .fast,
+    });
+    rust_bridge_fast_mod.addImport("guillotine", evm);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        rust_bridge_fast_mod.addImport("voltaire", voltaire_mod);
+    }
+    const rust_bridge_fast = b.addLibrary(.{
+        .name = "guillotine_rust_suite_fast",
+        .linkage = .dynamic,
+        .root_module = rust_bridge_fast_mod,
+        .use_llvm = true,
+    });
+    rust_bridge_fast.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) rust_bridge_fast.root_module.linkSystemLibrary("unwind", .{});
+
+    const rust_bridge_safe_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "rust-suite/guillotine_bridge.zig"),
+        .target = options.target,
+        .optimize = .safe,
+    });
+    rust_bridge_safe_mod.addImport("guillotine", evm_safe);
+    if (evm_safe.import_table.get("voltaire")) |voltaire_mod| {
+        rust_bridge_safe_mod.addImport("voltaire", voltaire_mod);
+    }
+    const rust_bridge_safe = b.addLibrary(.{
+        .name = "guillotine_rust_suite_safe",
+        .linkage = .dynamic,
+        .root_module = rust_bridge_safe_mod,
+        .use_llvm = true,
+    });
+    rust_bridge_safe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) rust_bridge_safe.root_module.linkSystemLibrary("unwind", .{});
+
+    const rust_bridge_step = b.step("bench-rust-bridge", "Build ReleaseFast + ReleaseSafe C-ABI bridges for bench/rust-suite");
+    rust_bridge_step.dependOn(&b.addInstallArtifact(rust_bridge_fast, .{}).step);
+    rust_bridge_step.dependOn(&b.addInstallArtifact(rust_bridge_safe, .{}).step);
+
+    // Multi-language CLI suite native Zig runner (bench/cli-suite/runners/guillotine-zig/main.zig)
+    const cli_zig_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "cli-suite/runners/guillotine-zig/main.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    cli_zig_mod.addImport("guillotine", evm);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        cli_zig_mod.addImport("voltaire", voltaire_mod);
+    }
+    const cli_zig_exe = b.addExecutable(.{
+        .name = "guillotine-cli-bench",
+        .root_module = cli_zig_mod,
+        .use_llvm = true,
+    });
+    cli_zig_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) cli_zig_exe.root_module.linkSystemLibrary("unwind", .{});
+    const cli_zig_step = b.step("bench-cli-zig", "Build native Zig CLI benchmark runner for bench/cli-suite");
+    cli_zig_step.dependOn(&b.addInstallArtifact(cli_zig_exe, .{}).step);
+
+    // Layer 2 (OP Stack / Base & Arbitrum) benchmark artifacts (bench/l2-suite/)
+    const layer2_host_mod = b.createModule(.{
+        .root_source_file = repository.path(b, "src/layer2/evm_host.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    layer2_host_mod.addImport("evm", evm);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        layer2_host_mod.addImport("voltaire", voltaire_mod);
+    }
+
+    const l2_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "l2-suite/guillotine_l2_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    l2_bridge_mod.addImport("evm", evm);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        l2_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    l2_bridge_mod.addImport("layer2_host", layer2_host_mod);
+    const l2_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_l2_bench",
+        .linkage = .dynamic,
+        .root_module = l2_bridge_mod,
+        .use_llvm = true,
+    });
+    l2_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) l2_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const l2_bridge_step = b.step("bench-l2-bridge", "Build libguillotine_l2_bench.so for OP Stack / Base L2 benchmarks");
+    l2_bridge_step.dependOn(&b.addInstallArtifact(l2_bridge_lib, .{}).step);
+
+    const arb_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "l2-suite/arbitrum_bench.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    arb_bench_mod.addImport("evm", evm);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        arb_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    arb_bench_mod.addImport("layer2_host", layer2_host_mod);
+    const arb_bench_exe = b.addExecutable(.{
+        .name = "guillotine-arbitrum-bench",
+        .root_module = arb_bench_mod,
+        .use_llvm = true,
+    });
+    arb_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) arb_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const arb_bench_step = b.step("bench-l2-arbitrum", "Build Arbitrum Nitro / ArbOS L2 benchmark runner");
+    arb_bench_step.dependOn(&b.addInstallArtifact(arb_bench_exe, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

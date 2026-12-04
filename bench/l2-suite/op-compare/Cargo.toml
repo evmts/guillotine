@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "op-compare"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+op-revm = "20.0.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+codegen-units = 1
