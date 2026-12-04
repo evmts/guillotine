@@ -7,6 +7,7 @@ const bench_step = @import("bench/bench_step.zig");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip_debug = b.option(bool, "strip", "Strip debug info from compiled binaries and test artifacts");
 
     // Build configuration
     const build_options = b.addOptions();
@@ -61,6 +62,13 @@ pub fn build(b: *std.Build) void {
 
     // Modules
     const modules = Modules.createModules(b, target, optimize, options_mod, primitives_dep, bn254_lib, foundry_lib);
+    if (strip_debug) |strip| {
+        modules.evm_mod.strip = strip;
+        modules.lib_mod.strip = strip;
+        modules.exe_mod.strip = strip;
+        modules.provider_mod.strip = strip;
+        modules.layer2_mod.strip = strip;
+    }
 
     // Importing an external module's functions does not run its inline tests.
     // Keep the synchronized ModExp implementation's arithmetic and precompile
@@ -91,12 +99,11 @@ pub fn build(b: *std.Build) void {
 
     // Shared library for FFI bindings. Release packaging passes -Dstrip=true:
     // DWARF is about 80% of a ReleaseFast libguillotine_ffi.
-    const strip_ffi = b.option(bool, "strip", "Strip debug info from the FFI shared and static libraries");
     const shared_lib_mod = b.createModule(.{
         .root_source_file = b.path("src/evm_c_api.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = strip_ffi,
+        .strip = strip_debug,
     });
     shared_lib_mod.addImport("evm", modules.evm_mod);
     shared_lib_mod.addImport("voltaire", modules.primitives_mod);
@@ -142,7 +149,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/evmc_c_api.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = strip_ffi,
+        .strip = strip_debug,
     });
     evmc_mod.addImport("evm", modules.evm_mod);
     evmc_mod.addImport("voltaire", modules.primitives_mod);
@@ -166,6 +173,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("test/evmc_test.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_debug,
     });
     evmc_test_mod.addImport("evmc_c_api", evmc_mod);
     evmc_test_mod.link_libc = true;
@@ -185,7 +193,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/evm_c_api.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = strip_ffi,
+        .strip = strip_debug,
     });
     napi_mod.addImport("evm", modules.evm_mod);
     napi_mod.addImport("voltaire", modules.primitives_mod);
@@ -238,6 +246,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/bytecode/bytecode_c.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_debug,
         }),
         .use_llvm = true,
     });
@@ -248,6 +257,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/layer2_package.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_debug,
         }),
         .use_llvm = true,
     });
@@ -274,6 +284,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root_c.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_debug,
     });
     c_abi_test_mod.addImport("evm", modules.evm_mod);
     c_abi_test_mod.addImport("voltaire", modules.primitives_mod);
@@ -327,10 +338,14 @@ pub fn build(b: *std.Build) void {
     lib_test_step.dependOn(&run_lib_tests.step);
 
     // Integration tests from test/root.zig
+    // The ordinary integration gate includes the opcode tests. CI runs those in
+    // their own jobs so its integration binary can fit on a hosted runner.
+    const separate_opcodes = b.option(bool, "separate-opcode-tests", "Run the integration suite with opcode tests supplied by a separate test-opcodes gate") orelse false;
     const integration_tests = b.addTest(.{
         .name = "integration-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/root.zig"),
+            .root_source_file = b.path(if (separate_opcodes) "test/integration.zig" else "test/root.zig"),
+            .strip = strip_debug orelse if (separate_opcodes and target.result.os.tag == .linux) true else null,
             .target = target,
             .optimize = optimize,
         }),
@@ -395,6 +410,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/jit/root.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_debug,
         }),
         .use_llvm = true,
     });
@@ -406,6 +422,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/jit/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_debug,
     });
     const jit_exec_tests = b.addTest(.{
         .name = "jit-exec-tests",
@@ -413,6 +430,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("test/jit/root.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_debug,
         }),
         .use_llvm = true,
     });
@@ -426,6 +444,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("test/jit/differential_root.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_debug,
         }),
         .use_llvm = true,
     });
@@ -602,13 +621,23 @@ pub fn build(b: *std.Build) void {
     // Per-opcode differential tests discovered in test/evm/opcodes
     // We dynamically scan the directory and add a test target for each file matching *_test.zig
     const opcode_tests_step = b.step("test-opcodes", "Run all per-opcode differential tests");
-    opcode_tests_step.dependOn(modexp_tests_step);
     // Compile the engine once for the complete gate. Linking a separate copy
     // for every opcode consumes gigabytes of cache and repeats LLVM work.
+    const OpcodeSuite = enum { all, core, stack_system, forks, gas, regressions };
+    const opcode_suite = b.option(OpcodeSuite, "opcode-suite", "Select a group of opcode tests (default: all)") orelse .all;
+    // Run the companion suites once when CI splits the full gate across runners.
+    const include_opcode_companions = opcode_suite == .all or opcode_suite == .core;
+    if (include_opcode_companions) opcode_tests_step.dependOn(modexp_tests_step);
+    const opcode_root = if (opcode_suite == .all)
+        "test/evm/opcodes/all_opcodes.zig"
+    else
+        b.fmt("test/evm/opcodes/suite_{s}.zig", .{@tagName(opcode_suite)});
     const all_opcode_tests = b.addTest(.{
-        .name = "all-opcodes",
+        .name = b.fmt("all-opcodes-{s}", .{@tagName(opcode_suite)}),
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/evm/opcodes/all_opcodes.zig"),
+            .root_source_file = b.path(opcode_root),
+            // Omit DWARF from sharded Linux binaries while retaining Debug checks.
+            .strip = strip_debug orelse if (target.result.os.tag == .linux and opcode_suite != .all) true else null,
             .target = target,
             .optimize = .debug,
         }),
@@ -698,6 +727,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("test/evm/precompiles_test.zig"),
                 .target = target,
                 .optimize = optimize,
+                .strip = strip_debug,
             }),
             .use_llvm = true,
         });
@@ -921,6 +951,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("specs/evm_fusion_off.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip_debug,
     });
     evm_fusion_off_mod.addImport("evm_base", modules.evm_mod);
     eest_mod.addImport("evm", if (enable_fusion) modules.evm_mod else evm_fusion_off_mod);
@@ -933,7 +964,7 @@ pub fn build(b: *std.Build) void {
     if (bn254_lib) |bn254| evm_fusion_off_tests.root_module.linkLibrary(bn254);
     evm_fusion_off_tests.root_module.link_libc = true;
     if (target.result.os.tag == .linux) evm_fusion_off_tests.root_module.linkSystemLibrary("unwind", .{});
-    opcode_tests_step.dependOn(&b.addRunArtifact(evm_fusion_off_tests).step);
+    if (include_opcode_companions) opcode_tests_step.dependOn(&b.addRunArtifact(evm_fusion_off_tests).step);
     const eest_exe = b.addExecutable(.{
         .name = "eest-runner",
         .root_module = eest_mod,
@@ -966,6 +997,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/layer2/test_root.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_debug,
         }),
         .use_llvm = true,
     });
@@ -985,6 +1017,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/layer2/evm_host.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_debug,
         }),
         .use_llvm = true,
     });
@@ -1035,6 +1068,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("test/fusions.zig"),
                 .target = target,
                 .optimize = .debug,
+                .strip = strip_debug,
             }),
             // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
             .use_llvm = true,
@@ -1054,6 +1088,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("test/fusions_dispatch.zig"),
                 .target = target,
                 .optimize = .debug,
+                .strip = strip_debug,
             }),
             // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
             .use_llvm = true,
@@ -1073,6 +1108,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("test/differential/synthetic_toggle_test.zig"),
                 .target = target,
                 .optimize = .debug,
+                .strip = strip_debug,
             }),
             // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
             .use_llvm = true,
@@ -1104,6 +1140,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("test/fuzz/root.zig"),
                 .target = target,
                 .optimize = optimize,
+                .strip = strip_debug,
             }),
             .use_llvm = true,
         });
@@ -1130,6 +1167,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("test/fuzz/fuzz_campaign.zig"),
                 .target = target,
                 .optimize = if (optimize == .debug) .safe else optimize,
+                .strip = strip_debug,
             }),
             .use_llvm = true,
         });

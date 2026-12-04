@@ -4,15 +4,15 @@
   "version": "0.1.1",
   "zigVersion": "0.17.1",
   "hardfork": "OSAKA",
-  "generatedAt": "2026-11-29T13:44:17.607Z",
-  "compositeScore": 83,
+  "generatedAt": "2026-12-04T17:27:47.489Z",
+  "compositeScore": 86,
   "compositeBand": "average",
   "totals": {
     "categories": 6,
     "metrics": 23,
-    "passing": 16,
+    "passing": 17,
     "warning": 4,
-    "failing": 3
+    "failing": 2
   },
   "factoryMeta": {
     "flows": 11,
@@ -30,10 +30,10 @@
     "eestCases": "66,652 / 66,652",
     "eestCoverage": "100.00% Frontier through Osaka (fusion on and off)",
     "leanDiffVectors": "116,384 / 116,384",
-    "leanTheorems": 183,
-    "leanNoSorry": "29 / 29 pass",
-    "smtProofs": 2,
-    "inlineTestCoverage": "95.60"
+    "leanTheorems": 258,
+    "leanNoSorry": "33 / 33 pass",
+    "smtProofs": 136,
+    "inlineTestCoverage": "98.50"
   },
   "trustMatrix": [
     {
@@ -141,17 +141,17 @@
           "description": "Never use @panic or unreachable in production src/**/*.zig, validate inputs and return typed errors instead.",
           "kind": "check",
           "unit": null,
-          "value": 0.994535519125683,
-          "displayValue": "182 / 183 pass",
+          "value": 0.9950248756218906,
+          "displayValue": "200 / 201 pass",
           "target": null,
           "displayTarget": "100% pass",
           "better": "lower",
           "weight": 2,
-          "score": 99,
+          "score": 100,
           "band": "pass",
-          "itemCount": 183,
+          "itemCount": 201,
           "failingCount": 1,
-          "passingCount": 182,
+          "passingCount": 200,
           "failingItems": [
             {
               "name": "src/stack/stack.zig",
@@ -217,16 +217,16 @@
           "kind": "check",
           "unit": null,
           "value": 1,
-          "displayValue": "183 / 183 pass",
+          "displayValue": "201 / 201 pass",
           "target": null,
           "displayTarget": "100% pass",
           "better": "lower",
           "weight": 2,
           "score": 100,
           "band": "pass",
-          "itemCount": 183,
+          "itemCount": 201,
           "failingCount": 0,
-          "passingCount": 183,
+          "passingCount": 201,
           "failingItems": [],
           "passingSample": [
             {
@@ -286,16 +286,16 @@
           "kind": "check",
           "unit": null,
           "value": 1,
-          "displayValue": "183 / 183 pass",
+          "displayValue": "201 / 201 pass",
           "target": null,
           "displayTarget": "100% pass",
           "better": "lower",
           "weight": 2,
           "score": 100,
           "band": "pass",
-          "itemCount": 183,
+          "itemCount": 201,
           "failingCount": 0,
-          "passingCount": 183,
+          "passingCount": 201,
           "failingItems": [],
           "passingSample": [
             {
@@ -354,13 +354,13 @@
           "description": "Add tracer.assert() invariant checks to production EVM functions to raise assertion density toward TigerStyle levels.",
           "kind": "count",
           "unit": null,
-          "value": 0.68,
-          "displayValue": "0.68",
+          "value": 0.54,
+          "displayValue": "0.54",
           "target": 25,
           "displayTarget": ">= 25",
           "better": "higher",
           "weight": 1,
-          "score": 56,
+          "score": 53,
           "band": "average",
           "itemCount": 0,
           "failingCount": 0,
@@ -434,8 +434,8 @@
       "name": "style",
       "title": "Style & Limits",
       "description": "TigerStyle structural bounds (70-line functions, 120-char lines) and canonical Zig formatting.",
-      "score": 92,
-      "band": "pass",
+      "score": 89,
+      "band": "average",
       "metrics": [
         {
           "name": "zig-fmt",
@@ -444,16 +444,16 @@
           "kind": "check",
           "unit": null,
           "value": 1,
-          "displayValue": "208 / 208 pass",
+          "displayValue": "227 / 227 pass",
           "target": null,
           "displayTarget": "100% pass",
           "better": "lower",
           "weight": 2,
           "score": 100,
           "band": "pass",
-          "itemCount": 208,
+          "itemCount": 227,
           "failingCount": 0,
-          "passingCount": 208,
+          "passingCount": 227,
           "failingItems": [],
           "passingSample": [
             {
@@ -512,17 +512,17 @@
           "description": "Keep every production Zig runtime function at or below 70 lines (TigerStyle limit), decompose large handlers.",
           "kind": "count",
           "unit": null,
-          "value": 86,
-          "displayValue": "86",
+          "value": 103,
+          "displayValue": "103",
           "target": 70,
           "displayTarget": "<= 70",
           "better": "lower",
           "weight": 2,
-          "score": 85,
+          "score": 80,
           "band": "average",
-          "itemCount": 142,
-          "failingCount": 18,
-          "passingCount": 124,
+          "itemCount": 157,
+          "failingCount": 26,
+          "passingCount": 131,
           "failingItems": [
             {
               "name": "src/tracer/minimal_frame.zig",
@@ -538,6 +538,11 @@
               "name": "src/preprocessor/dispatch_pretty_print.zig",
               "value": 618,
               "note": "getDebugInfo() is 618 lines (TigerStyle limit 70)"
+            },
+            {
+              "name": "src/jit/x86_64_lower.zig",
+              "value": 373,
+              "note": "binaryCg() is 373 lines (TigerStyle limit 70)"
             },
             {
               "name": "src/bytecode/bytecode_stats.zig",
@@ -565,6 +570,11 @@
               "note": "getOpcodeHandlers() is 147 lines (TigerStyle limit 70)"
             },
             {
+              "name": "src/tx_runner.zig",
+              "value": 147,
+              "note": "executeTxWithOptions() is 147 lines (TigerStyle limit 70)"
+            },
+            {
               "name": "src/trie/hash_builder_complete.zig",
               "value": 134,
               "note": "next() is 134 lines (TigerStyle limit 70)"
@@ -575,19 +585,34 @@
               "note": "recordSteps() is 130 lines (TigerStyle limit 70)"
             },
             {
+              "name": "src/jit/x86_64_codegen.zig",
+              "value": 126,
+              "note": "emitBlock() is 126 lines (TigerStyle limit 70)"
+            },
+            {
+              "name": "src/layer2/arbitrum/host_frame.zig",
+              "value": 110,
+              "note": "runAt() is 110 lines (TigerStyle limit 70)"
+            },
+            {
               "name": "src/modules.build.zig",
               "value": 106,
               "note": "createModules() is 106 lines (TigerStyle limit 70)"
             },
             {
-              "name": "src/tx_runner.zig",
-              "value": 104,
-              "note": "executeTx() is 104 lines (TigerStyle limit 70)"
-            },
-            {
               "name": "src/layer2/executor.zig",
               "value": 103,
               "note": "execute() is 103 lines (TigerStyle limit 70)"
+            },
+            {
+              "name": "src/jit/ops.zig",
+              "value": 102,
+              "note": "emitBinary() is 102 lines (TigerStyle limit 70)"
+            },
+            {
+              "name": "src/jit/fast_paths.zig",
+              "value": 97,
+              "note": "signedDivMod() is 97 lines (TigerStyle limit 70)"
             },
             {
               "name": "src/provider/config.zig",
@@ -600,9 +625,24 @@
               "note": "execute() is 86 lines (TigerStyle limit 70)"
             },
             {
+              "name": "src/evm_c_api_block.zig",
+              "value": 83,
+              "note": "executeWithSink() is 83 lines (TigerStyle limit 70)"
+            },
+            {
               "name": "src/provider/provider.zig",
               "value": 82,
               "note": "call() is 82 lines (TigerStyle limit 70)"
+            },
+            {
+              "name": "src/evmc_c_api.zig",
+              "value": 78,
+              "note": "executeForFork() is 78 lines (TigerStyle limit 70)"
+            },
+            {
+              "name": "src/jit/analysis.zig",
+              "value": 73,
+              "note": "shapeOf() is 73 lines (TigerStyle limit 70)"
             },
             {
               "name": "src/trie/proof.zig",
@@ -629,7 +669,11 @@
               "value": 66
             },
             {
-              "name": "src/jit/analysis.zig",
+              "name": "src/block/parallel_executor.zig",
+              "value": 65
+            },
+            {
+              "name": "src/bytecode/bytecode_analyze.zig",
               "value": 63
             },
             {
@@ -645,7 +689,7 @@
               "value": 61
             },
             {
-              "name": "src/jit/fast_paths.zig",
+              "name": "src/jit/lower.zig",
               "value": 59
             },
             {
@@ -659,10 +703,6 @@
             {
               "name": "src/provider/transport/http_simple.zig",
               "value": 54
-            },
-            {
-              "name": "src/bytecode/bytecode_analyze.zig",
-              "value": 53
             }
           ]
         },
@@ -672,17 +712,17 @@
           "description": "Keep production Zig lines at or below 120 characters (TigerStyle limit).",
           "kind": "check",
           "unit": null,
-          "value": 0.8087431693989071,
-          "displayValue": "148 / 183 pass",
+          "value": 0.7611940298507462,
+          "displayValue": "153 / 201 pass",
           "target": null,
           "displayTarget": "100% pass",
           "better": "lower",
           "weight": 1,
-          "score": 81,
+          "score": 76,
           "band": "average",
-          "itemCount": 183,
-          "failingCount": 35,
-          "passingCount": 148,
+          "itemCount": 201,
+          "failingCount": 48,
+          "passingCount": 153,
           "failingItems": [
             {
               "name": "src/block/parallel_executor.zig",
@@ -697,7 +737,7 @@
             {
               "name": "src/block/speculative_db.zig",
               "value": false,
-              "note": "line 490: 131 chars (limit 120)"
+              "note": "line 496: 131 chars (limit 120)"
             },
             {
               "name": "src/bytecode/bytecode.zig",
@@ -712,22 +752,32 @@
             {
               "name": "src/evm.zig",
               "value": false,
-              "note": "line 37: 125 chars (limit 120)"
+              "note": "line 53: 125 chars (limit 120)"
             },
             {
               "name": "src/evm_arena_allocator.zig",
               "value": false,
-              "note": "line 308: 132 chars (limit 120)"
+              "note": "line 331: 132 chars (limit 120)"
             },
             {
               "name": "src/evm_c_api.zig",
               "value": false,
-              "note": "line 1410: 126 chars (limit 120)"
+              "note": "line 1648: 126 chars (limit 120)"
+            },
+            {
+              "name": "src/evm_c_api_block.zig",
+              "value": false,
+              "note": "line 686: 122 chars (limit 120)"
             },
             {
               "name": "src/frame/baseline_interpreter.zig",
               "value": false,
-              "note": "line 326: 125 chars (limit 120)"
+              "note": "line 251: 124 chars (limit 120)"
+            },
+            {
+              "name": "src/frame/block_schedule.zig",
+              "value": false,
+              "note": "line 401: 121 chars (limit 120)"
             },
             {
               "name": "src/frame/call_result.zig",
@@ -742,7 +792,12 @@
             {
               "name": "src/frame/frame_config.zig",
               "value": false,
-              "note": "line 102: 143 chars (limit 120)"
+              "note": "line 103: 143 chars (limit 120)"
+            },
+            {
+              "name": "src/frame/tco_tier0.zig",
+              "value": false,
+              "note": "line 119: 156 chars (limit 120)"
             },
             {
               "name": "src/instructions/handlers_context.zig",
@@ -762,17 +817,52 @@
             {
               "name": "src/instructions/handlers_keccak.zig",
               "value": false,
-              "note": "line 106: 122 chars (limit 120)"
+              "note": "line 54: 127 chars (limit 120)"
+            },
+            {
+              "name": "src/instructions/handlers_log.zig",
+              "value": false,
+              "note": "line 164: 137 chars (limit 120)"
             },
             {
               "name": "src/instructions/handlers_memory_synthetic.zig",
               "value": false,
-              "note": "line 43: 126 chars (limit 120)"
+              "note": "line 44: 126 chars (limit 120)"
+            },
+            {
+              "name": "src/instructions/handlers_storage.zig",
+              "value": false,
+              "note": "line 72: 123 chars (limit 120)"
             },
             {
               "name": "src/instructions/handlers_system.zig",
               "value": false,
-              "note": "line 119: 123 chars (limit 120)"
+              "note": "line 91: 128 chars (limit 120)"
+            },
+            {
+              "name": "src/jit/compiler.zig",
+              "value": false,
+              "note": "line 303: 133 chars (limit 120)"
+            },
+            {
+              "name": "src/jit/evm_bridge.zig",
+              "value": false,
+              "note": "line 455: 137 chars (limit 120)"
+            },
+            {
+              "name": "src/jit/fast_paths.zig",
+              "value": false,
+              "note": "line 125: 128 chars (limit 120)"
+            },
+            {
+              "name": "src/jit/x86_64_lower.zig",
+              "value": false,
+              "note": "line 823: 131 chars (limit 120)"
+            },
+            {
+              "name": "src/layer2/arbitrum/precompiles_sys.zig",
+              "value": false,
+              "note": "line 184: 139 chars (limit 120)"
             },
             {
               "name": "src/layer2/evm_host.zig",
@@ -785,9 +875,14 @@
               "note": "line 261: 151 chars (limit 120)"
             },
             {
+              "name": "src/memory/frame_memory_pool.zig",
+              "value": false,
+              "note": "line 120: 127 chars (limit 120)"
+            },
+            {
               "name": "src/memory/memory.zig",
               "value": false,
-              "note": "line 91: 131 chars (limit 120)"
+              "note": "line 111: 131 chars (limit 120)"
             },
             {
               "name": "src/preprocessor/dispatch.zig",
@@ -812,52 +907,22 @@
             {
               "name": "src/root.zig",
               "value": false,
-              "note": "line 204: 122 chars (limit 120)"
+              "note": "line 211: 122 chars (limit 120)"
             },
             {
               "name": "src/storage/access_list.zig",
               "value": false,
-              "note": "line 145: 125 chars (limit 120)"
+              "note": "line 171: 124 chars (limit 120)"
             },
             {
               "name": "src/storage/database.zig",
               "value": false,
-              "note": "line 463: 124 chars (limit 120)"
+              "note": "line 366: 126 chars (limit 120)"
             },
             {
               "name": "src/storage/journal.zig",
               "value": false,
               "note": "line 35: 129 chars (limit 120)"
-            },
-            {
-              "name": "src/storage/undo_log.zig",
-              "value": false,
-              "note": "line 148: 125 chars (limit 120)"
-            },
-            {
-              "name": "src/tracer/lifecycle_events.zig",
-              "value": false,
-              "note": "line 215: 128 chars (limit 120)"
-            },
-            {
-              "name": "src/tracer/minimal_frame.zig",
-              "value": false,
-              "note": "line 463: 129 chars (limit 120)"
-            },
-            {
-              "name": "src/tracer/tracer.zig",
-              "value": false,
-              "note": "line 340: 122 chars (limit 120)"
-            },
-            {
-              "name": "src/trie/hash_builder_complete.zig",
-              "value": false,
-              "note": "line 326: 134 chars (limit 120)"
-            },
-            {
-              "name": "src/tx_runner.zig",
-              "value": false,
-              "note": "line 218: 133 chars (limit 120)"
             }
           ],
           "passingSample": [
@@ -918,16 +983,16 @@
           "kind": "check",
           "unit": null,
           "value": 1,
-          "displayValue": "183 / 183 pass",
+          "displayValue": "201 / 201 pass",
           "target": null,
           "displayTarget": "100% pass",
           "better": "lower",
           "weight": 1,
           "score": 100,
           "band": "pass",
-          "itemCount": 183,
+          "itemCount": 201,
           "failingCount": 0,
-          "passingCount": 183,
+          "passingCount": 201,
           "failingItems": [],
           "passingSample": [
             {
@@ -986,7 +1051,7 @@
       "name": "footprint",
       "title": "Footprint & Modularity",
       "description": "Source file and subsystem modularity limits to keep the EVM auditable.",
-      "score": 39,
+      "score": 38,
       "band": "fail",
       "metrics": [
         {
@@ -1003,18 +1068,18 @@
           "weight": 2,
           "score": 45,
           "band": "fail",
-          "itemCount": 183,
-          "failingCount": 65,
-          "passingCount": 118,
+          "itemCount": 201,
+          "failingCount": 77,
+          "passingCount": 124,
           "failingItems": [
             {
               "name": "src/evm.zig",
-              "value": 7624,
+              "value": 9018,
               "note": ""
             },
             {
               "name": "src/storage/database.zig",
-              "value": 3570,
+              "value": 3847,
               "note": ""
             },
             {
@@ -1023,8 +1088,23 @@
               "note": ""
             },
             {
+              "name": "src/jit/x86_64_lower.zig",
+              "value": 2608,
+              "note": ""
+            },
+            {
               "name": "src/bytecode/bytecode.zig",
-              "value": 2478,
+              "value": 2490,
+              "note": ""
+            },
+            {
+              "name": "src/evm_c_api.zig",
+              "value": 2431,
+              "note": ""
+            },
+            {
+              "name": "src/instructions/handlers_system.zig",
+              "value": 2185,
               "note": ""
             },
             {
@@ -1033,18 +1113,18 @@
               "note": ""
             },
             {
-              "name": "src/evm_c_api.zig",
-              "value": 2097,
-              "note": ""
-            },
-            {
-              "name": "src/instructions/handlers_system.zig",
-              "value": 1802,
+              "name": "src/frame/tco_tier0.zig",
+              "value": 1877,
               "note": ""
             },
             {
               "name": "src/instructions/handlers_context.zig",
-              "value": 1686,
+              "value": 1736,
+              "note": ""
+            },
+            {
+              "name": "src/instructions/handlers_storage.zig",
+              "value": 1731,
               "note": ""
             },
             {
@@ -1054,7 +1134,17 @@
             },
             {
               "name": "src/layer2/evm_host.zig",
-              "value": 1586,
+              "value": 1593,
+              "note": ""
+            },
+            {
+              "name": "src/preprocessor/dispatch.zig",
+              "value": 1585,
+              "note": ""
+            },
+            {
+              "name": "src/memory/memory.zig",
+              "value": 1575,
               "note": ""
             },
             {
@@ -1068,18 +1158,8 @@
               "note": ""
             },
             {
-              "name": "src/memory/memory.zig",
-              "value": 1411,
-              "note": ""
-            },
-            {
-              "name": "src/preprocessor/dispatch.zig",
-              "value": 1401,
-              "note": ""
-            },
-            {
               "name": "src/storage/journal.zig",
-              "value": 1394,
+              "value": 1397,
               "note": ""
             },
             {
@@ -1089,12 +1169,7 @@
             },
             {
               "name": "src/tracer/minimal_evm.zig",
-              "value": 1323,
-              "note": ""
-            },
-            {
-              "name": "src/instructions/handlers_storage.zig",
-              "value": 1316,
+              "value": 1333,
               "note": ""
             },
             {
@@ -1109,22 +1184,37 @@
             },
             {
               "name": "src/frame/call_result.zig",
-              "value": 1162,
+              "value": 1195,
               "note": ""
             },
             {
-              "name": "src/instructions/handlers_memory.zig",
-              "value": 1119,
+              "name": "src/jit/x86_64_codegen.zig",
+              "value": 1180,
               "note": ""
             },
             {
               "name": "src/instructions/handlers_arithmetic.zig",
-              "value": 1064,
+              "value": 1142,
+              "note": ""
+            },
+            {
+              "name": "src/instructions/handlers_memory.zig",
+              "value": 1125,
               "note": ""
             },
             {
               "name": "src/preprocessor/dispatch_pretty_print.zig",
               "value": 1064,
+              "note": ""
+            },
+            {
+              "name": "src/jit/lower.zig",
+              "value": 1051,
+              "note": ""
+            },
+            {
+              "name": "src/storage/access_list.zig",
+              "value": 1008,
               "note": ""
             },
             {
@@ -1138,8 +1228,23 @@
               "note": ""
             },
             {
+              "name": "src/evm_c_api_block.zig",
+              "value": 917,
+              "note": ""
+            },
+            {
+              "name": "src/jit/evm_bridge.zig",
+              "value": 912,
+              "note": ""
+            },
+            {
               "name": "src/provider/config.zig",
               "value": 911,
+              "note": ""
+            },
+            {
+              "name": "src/jit/x86_64_emitter.zig",
+              "value": 889,
               "note": ""
             },
             {
@@ -1153,6 +1258,11 @@
               "note": ""
             },
             {
+              "name": "src/frame/baseline_interpreter.zig",
+              "value": 875,
+              "note": ""
+            },
+            {
               "name": "src/trie/proof.zig",
               "value": 872,
               "note": ""
@@ -1161,85 +1271,32 @@
               "name": "src/log.zig",
               "value": 852,
               "note": ""
-            },
-            {
-              "name": "src/instructions/handlers_stack.zig",
-              "value": 829,
-              "note": ""
-            },
-            {
-              "name": "src/eips_and_hardforks/authorization_processor.zig",
-              "value": 773,
-              "note": ""
-            },
-            {
-              "name": "src/jit/x86_64_emitter.zig",
-              "value": 752,
-              "note": ""
-            },
-            {
-              "name": "src/opcodes/opcode.zig",
-              "value": 741,
-              "note": ""
-            },
-            {
-              "name": "src/instructions/handlers_bitwise.zig",
-              "value": 717,
-              "note": ""
-            },
-            {
-              "name": "src/frame/frame.zig",
-              "value": 710,
-              "note": ""
-            },
-            {
-              "name": "src/instructions/handlers_log.zig",
-              "value": 705,
-              "note": ""
-            },
-            {
-              "name": "src/jit/x86_64_lower.zig",
-              "value": 700,
-              "note": ""
-            },
-            {
-              "name": "src/storage/memory_database.zig",
-              "value": 692,
-              "note": ""
             }
           ],
           "passingSample": [
-            {
-              "name": "src/block/speculative_db.zig",
-              "value": 500
-            },
             {
               "name": "src/tracer/minimal_host.zig",
               "value": 498
             },
             {
-              "name": "src/instructions/handlers_keccak.zig",
-              "value": 494
-            },
-            {
-              "name": "src/jit/analysis.zig",
-              "value": 491
-            },
-            {
-              "name": "src/memory/frame_memory_pool.zig",
-              "value": 488
+              "name": "src/storage/undo_log.zig",
+              "value": 486
             },
             {
               "name": "src/block/mv_memory.zig",
-              "value": 480
+              "value": 482
             },
             {
-              "name": "src/jit/fast_paths.zig",
-              "value": 479
+              "name": "src/layer2/arbitrum/arbos_state.zig",
+              "value": 482
             },
             {
-              "name": "src/storage/undo_log.zig",
-              "value": 478
+              "name": "src/jit/ops.zig",
+              "value": 475
+            },
+            {
+              "name": "src/layer2/arbitrum/precompiles_ops.zig",
+              "value": 473
             },
             {
               "name": "src/provider/provider.zig",
@@ -1254,8 +1311,16 @@
               "value": 462
             },
             {
+              "name": "src/block/parallel_executor.zig",
+              "value": 461
+            },
+            {
               "name": "src/layer2/optimism/transaction.zig",
               "value": 461
+            },
+            {
+              "name": "src/callback_host_db.zig",
+              "value": 443
             }
           ]
         },
@@ -1265,13 +1330,13 @@
           "description": "Keep each src/ subsystem compact and modular, split sprawling subsystems into cohesive packages.",
           "kind": "size",
           "unit": "B",
-          "value": 559274,
-          "displayValue": "559274 B",
+          "value": 623554,
+          "displayValue": "623554 B",
           "target": 80000,
           "displayTarget": "<= 80000 B",
           "better": "lower",
           "weight": 1,
-          "score": 27,
+          "score": 23,
           "band": "fail",
           "itemCount": 18,
           "failingCount": 15,
@@ -1279,57 +1344,57 @@
           "failingItems": [
             {
               "name": "src/(root)",
-              "value": 659087,
+              "value": 805677,
               "note": ""
             },
             {
               "name": "src/instructions",
-              "value": 559274,
-              "note": ""
-            },
-            {
-              "name": "src/storage",
-              "value": 453058,
-              "note": ""
-            },
-            {
-              "name": "src/tracer",
-              "value": 355777,
+              "value": 623554,
               "note": ""
             },
             {
               "name": "src/jit",
-              "value": 316622,
+              "value": 526425,
+              "note": ""
+            },
+            {
+              "name": "src/storage",
+              "value": 489764,
               "note": ""
             },
             {
               "name": "src/layer2",
-              "value": 276139,
-              "note": ""
-            },
-            {
-              "name": "src/bytecode",
-              "value": 252822,
+              "value": 443822,
               "note": ""
             },
             {
               "name": "src/frame",
-              "value": 222284,
+              "value": 377865,
               "note": ""
             },
             {
-              "name": "src/eips_and_hardforks",
-              "value": 193628,
+              "name": "src/tracer",
+              "value": 356199,
+              "note": ""
+            },
+            {
+              "name": "src/bytecode",
+              "value": 254179,
               "note": ""
             },
             {
               "name": "src/preprocessor",
-              "value": 188411,
+              "value": 198680,
+              "note": ""
+            },
+            {
+              "name": "src/eips_and_hardforks",
+              "value": 193624,
               "note": ""
             },
             {
               "name": "src/block",
-              "value": 161152,
+              "value": 173246,
               "note": ""
             },
             {
@@ -1344,12 +1409,12 @@
             },
             {
               "name": "src/memory",
-              "value": 110978,
+              "value": 120623,
               "note": ""
             },
             {
               "name": "src/core",
-              "value": 81474,
+              "value": 88798,
               "note": ""
             }
           ],
@@ -1364,7 +1429,7 @@
             },
             {
               "name": "src/internal",
-              "value": 6267
+              "value": 13271
             }
           ]
         }
@@ -1374,8 +1439,8 @@
       "name": "verification",
       "title": "Verification & Tests",
       "description": "Formal verification proofs (Lean 4 & SMT-LIB2) and inline Zig unit test coverage.",
-      "score": 79,
-      "band": "average",
+      "score": 98,
+      "band": "pass",
       "metrics": [
         {
           "name": "lean-no-sorry",
@@ -1384,16 +1449,16 @@
           "kind": "check",
           "unit": null,
           "value": 1,
-          "displayValue": "29 / 29 pass",
+          "displayValue": "33 / 33 pass",
           "target": null,
           "displayTarget": "100% pass",
           "better": "lower",
           "weight": 2,
           "score": 100,
           "band": "pass",
-          "itemCount": 29,
+          "itemCount": 33,
           "failingCount": 0,
-          "passingCount": 29,
+          "passingCount": 33,
           "failingItems": [],
           "passingSample": [
             {
@@ -1441,7 +1506,7 @@
               "value": true
             },
             {
-              "name": "verify/lean/GuillotineVerify/Fusions.lean",
+              "name": "verify/lean/GuillotineVerify/Bitwise.lean",
               "value": true
             }
           ]
@@ -1452,13 +1517,13 @@
           "description": "Expand Lean 4 theorem and lemma coverage in verify/lean/ for EVM opcodes, gas rules, and fusion passes.",
           "kind": "count",
           "unit": null,
-          "value": 183,
-          "displayValue": "183",
+          "value": 258,
+          "displayValue": "258",
           "target": 100,
           "displayTarget": ">= 100",
           "better": "higher",
           "weight": 1,
-          "score": 98,
+          "score": 100,
           "band": "pass",
           "itemCount": 0,
           "failingCount": 0,
@@ -1472,14 +1537,14 @@
           "description": "Add SMT-LIB2 equivalence and overflow-safety proofs in verify/smt/proofs/ for arithmetic and fusion optimizations.",
           "kind": "count",
           "unit": null,
-          "value": 2,
-          "displayValue": "2",
+          "value": 136,
+          "displayValue": "136",
           "target": 80,
           "displayTarget": ">= 80",
           "better": "higher",
           "weight": 1,
-          "score": 0,
-          "band": "fail",
+          "score": 99,
+          "band": "pass",
           "itemCount": 0,
           "failingCount": 0,
           "passingCount": 0,
@@ -1492,13 +1557,13 @@
           "description": "Add inline `test` blocks inside production src/**/*.zig files (CLAUDE.md requires tests in source files).",
           "kind": "count",
           "unit": null,
-          "value": 95.6,
-          "displayValue": "95.60",
+          "value": 98.5,
+          "displayValue": "98.50",
           "target": 95,
           "displayTarget": ">= 95",
           "better": "higher",
           "weight": 1.5,
-          "score": 90,
+          "score": 92,
           "band": "pass",
           "itemCount": 0,
           "failingCount": 0,
@@ -1522,16 +1587,16 @@
           "kind": "check",
           "unit": null,
           "value": 1,
-          "displayValue": "34 / 34 pass",
+          "displayValue": "35 / 35 pass",
           "target": null,
           "displayTarget": "100% pass",
           "better": "lower",
           "weight": 2,
           "score": 100,
           "band": "pass",
-          "itemCount": 34,
+          "itemCount": 35,
           "failingCount": 0,
-          "passingCount": 34,
+          "passingCount": 35,
           "failingItems": [],
           "passingSample": [
             {
@@ -1884,15 +1949,6 @@
   ],
   "opportunities": [
     {
-      "category": "verification",
-      "metric": "smt-proofs",
-      "item": null,
-      "items": 1,
-      "gain": 16,
-      "value": 2,
-      "target": 80
-    },
-    {
       "category": "safety",
       "metric": "rust-unsafe-blocks",
       "item": "lib/foundry-compilers/src/lib.rs",
@@ -1902,22 +1958,31 @@
       "target": 1
     },
     {
+      "category": "style",
+      "metric": "line-length",
+      "item": null,
+      "items": 48,
+      "gain": 4,
+      "value": false,
+      "target": true
+    },
+    {
       "category": "safety",
       "metric": "zig-assertion-density",
       "item": null,
       "items": 1,
       "gain": 4,
-      "value": 0.68,
+      "value": 0.54,
       "target": 25
     },
     {
       "category": "style",
-      "metric": "line-length",
+      "metric": "function-length",
       "item": null,
-      "items": 35,
+      "items": 26,
       "gain": 3,
-      "value": false,
-      "target": true
+      "value": 103,
+      "target": 70
     },
     {
       "category": "footprint",
@@ -1925,7 +1990,7 @@
       "item": "src/evm.zig",
       "items": 1,
       "gain": 3,
-      "value": 7624,
+      "value": 9018,
       "target": 500
     },
     {
@@ -1934,7 +1999,7 @@
       "item": "src/storage/database.zig",
       "items": 1,
       "gain": 3,
-      "value": 3570,
+      "value": 3847,
       "target": 500
     },
     {
@@ -1949,10 +2014,37 @@
     {
       "category": "footprint",
       "metric": "file-lines",
+      "item": "src/jit/x86_64_lower.zig",
+      "items": 1,
+      "gain": 3,
+      "value": 2608,
+      "target": 500
+    },
+    {
+      "category": "footprint",
+      "metric": "file-lines",
       "item": "src/bytecode/bytecode.zig",
       "items": 1,
       "gain": 3,
-      "value": 2478,
+      "value": 2490,
+      "target": 500
+    },
+    {
+      "category": "footprint",
+      "metric": "file-lines",
+      "item": "src/evm_c_api.zig",
+      "items": 1,
+      "gain": 3,
+      "value": 2431,
+      "target": 500
+    },
+    {
+      "category": "footprint",
+      "metric": "file-lines",
+      "item": "src/instructions/handlers_system.zig",
+      "items": 1,
+      "gain": 3,
+      "value": 2185,
       "target": 500
     },
     {
@@ -1967,19 +2059,10 @@
     {
       "category": "footprint",
       "metric": "file-lines",
-      "item": "src/evm_c_api.zig",
+      "item": "src/frame/tco_tier0.zig",
       "items": 1,
       "gain": 3,
-      "value": 2097,
-      "target": 500
-    },
-    {
-      "category": "footprint",
-      "metric": "file-lines",
-      "item": "src/instructions/handlers_system.zig",
-      "items": 1,
-      "gain": 3,
-      "value": 1802,
+      "value": 1877,
       "target": 500
     },
     {
@@ -1988,34 +2071,16 @@
       "item": "src/instructions/handlers_context.zig",
       "items": 1,
       "gain": 3,
-      "value": 1686,
+      "value": 1736,
       "target": 500
     },
     {
       "category": "footprint",
       "metric": "file-lines",
-      "item": "src/bytecode/bytecode_stats.zig",
+      "item": "src/instructions/handlers_storage.zig",
       "items": 1,
       "gain": 3,
-      "value": 1642,
-      "target": 500
-    },
-    {
-      "category": "footprint",
-      "metric": "file-lines",
-      "item": "src/layer2/evm_host.zig",
-      "items": 1,
-      "gain": 3,
-      "value": 1586,
-      "target": 500
-    },
-    {
-      "category": "footprint",
-      "metric": "file-lines",
-      "item": "src/tracer/tracer.zig",
-      "items": 1,
-      "gain": 3,
-      "value": 1499,
+      "value": 1731,
       "target": 500
     }
   ],
@@ -2026,7 +2091,7 @@
       "item": null,
       "change": "worse",
       "before": 0.87,
-      "after": 0.68
+      "after": 0.54
     },
     {
       "category": "style",
@@ -2035,6 +2100,14 @@
       "change": "worse",
       "before": 17,
       "after": 30
+    },
+    {
+      "category": "style",
+      "metric": "function-length",
+      "item": "src/core/wide_arith.zig",
+      "change": "worse",
+      "before": 36,
+      "after": 49
     },
     {
       "category": "style",
@@ -2058,7 +2131,7 @@
       "item": "src/frame/call_result.zig",
       "change": "worse",
       "before": 7,
-      "after": 24
+      "after": 25
     },
     {
       "category": "style",
@@ -2191,6 +2264,14 @@
     {
       "category": "style",
       "metric": "function-length",
+      "item": "src/jit/jit_mem.zig",
+      "change": "worse",
+      "before": 36,
+      "after": 40
+    },
+    {
+      "category": "style",
+      "metric": "function-length",
       "item": "src/layer2/evm_host.zig",
       "change": "worse",
       "before": 149,
@@ -2203,6 +2284,14 @@
       "change": "worse",
       "before": 98,
       "after": 103
+    },
+    {
+      "category": "style",
+      "metric": "function-length",
+      "item": "src/layer2/layer2_config.zig",
+      "change": "worse",
+      "before": 7,
+      "after": 8
     },
     {
       "category": "style",
@@ -2235,30 +2324,6 @@
       "change": "worse",
       "before": 20,
       "after": 31
-    },
-    {
-      "category": "style",
-      "metric": "function-length",
-      "item": "src/preprocessor/dispatch_opcode_data.zig",
-      "change": "worse",
-      "before": 192,
-      "after": 232
-    },
-    {
-      "category": "style",
-      "metric": "function-length",
-      "item": "src/preprocessor/dispatch_pretty_print.zig",
-      "change": "worse",
-      "before": 588,
-      "after": 618
-    },
-    {
-      "category": "style",
-      "metric": "function-length",
-      "item": "src/provider/transport/http_simple.zig",
-      "change": "worse",
-      "before": 53,
-      "after": 54
     }
   ]
 }

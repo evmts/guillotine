@@ -7,7 +7,7 @@ Guillotine runs as a public Smithers Cloud coding factory at [smithers.sh/evmts/
 | Surface | Path | Purpose |
 | --- | --- | --- |
 | Workspace & Shared Cache | `.smithers/WORKSPACE.ts` | Wires `https://build.smithers.sh` with split `SMITHERS_CACHE_READ_TOKEN` and `SMITHERS_CACHE_WRITE_TOKEN` |
-| Incremental Build Graph | `.smithers/PACKAGE.ts` | 10 surgical filegroups and 39 content-addressed targets across Zig, Rust, C SDK, TS SDK, docs, wiki, and audit |
+| Incremental Build Graph | `.smithers/PACKAGE.ts` | 13 surgical filegroups and 55 content-addressed targets across Zig, Rust, EVMC, C SDK, TS SDK, docs, wiki, and audit |
 | Personalized Factory & Home | `.smithers/FACTORY.ts` | Generates `.smithers/factory.json` and `.smithers/home.json` tailored for Maintainers, Contributors, and Viewers |
 | Cloud Workflows | `.smithers/workflows/*.ts` | QuickJS-safe workflows for CI, Uphill audit, wiki refresh, and release readiness |
 | Agent Flows | `.smithers/flows/**/flow.mdx` | Bounded review, repro, PoC, PR triage, wiki refresh, release check, and playground execution flows |
@@ -21,7 +21,7 @@ Guillotine runs as a public Smithers Cloud coding factory at [smithers.sh/evmts/
 Always run from the repository root using the toolchain-aware wrapper (`scripts/smthrs` pins Zig `0.17.1`):
 
 ```bash
-# List all 39 incremental build/test/lint/docs/factory targets
+# List all incremental build/test/lint/docs/factory targets
 scripts/smthrs targets
 
 # Validate factory.json and home.json against FACTORY.ts

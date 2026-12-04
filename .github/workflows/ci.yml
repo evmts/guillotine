@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -12,9 +16,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Zig 0.17.1
-        uses: goto-bus-stop/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
       - name: Every tracked Zig file parses (zig ast-check)
@@ -71,15 +75,15 @@ jobs:
       # Untrusted PRs get read-only cache access; only trusted pushes to main may populate the shared object store.
       SMITHERS_CACHE_WRITE_TOKEN: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SMITHERS_CACHE_WRITE_TOKEN || '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: docs/package-lock.json
       - uses: oven-sh/setup-bun@v2
       - name: Install Zig 0.17.1
-        uses: goto-bus-stop/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
       - name: Verify execution trust isolation
@@ -97,9 +101,10 @@ jobs:
         run: node --test bench/evm2.test.mjs
       - name: Check evm2 report evidence digests and freshness
         run: node bench/evm2-publish.mjs --check
-      - name: Check Arbitrum source and documentation freshness
+      - name: Verify Smithers factory projection and Arbitrum documentation freshness
         run: |
           npm install --prefix .smithers --ignore-scripts --no-audit --no-fund
+          scripts/smthrs target //.smithers:factory-check
           scripts/smthrs test //.smithers:arbitrum-docs-check
           scripts/smthrs docs //.smithers:arbitrum-status-fresh
       - name: Build Vocs documentation site and verify llms.txt + audit + wiki
@@ -112,7 +117,7 @@ jobs:
           test -f dist/public/wiki.html
       - name: Upload Lighthouse audit and wiki artifacts
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: smithers-factory-reports
           path: |
@@ -127,7 +132,7 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     env:
       ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
@@ -140,11 +145,11 @@ jobs:
       # Never pass cache write credentials to pull_request runs.
       SMITHERS_CACHE_WRITE_TOKEN: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SMITHERS_CACHE_WRITE_TOKEN || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Install Zig 0.17.1
-        uses: goto-bus-stop/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
       - name: Select a macOS SDK that Zig 0.17.1 can link
@@ -182,19 +187,24 @@ jobs:
           rustc --version
           cargo --version
           uname -sm
-          if [[ "$RUNNER_OS" == Linux ]]; then test "$(uname -m)" = x86_64; fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            test "$(uname -m)" = x86_64
+            echo "ZIG_CI_FLAGS=-j1 -Dstrip=true" >> "$GITHUB_ENV"
+          else
+            echo "ZIG_CI_FLAGS=-j1" >> "$GITHUB_ENV"
+          fi
           echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
       - name: Cache Zig
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .smithers/cache/tools/zig/global
             .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -208,63 +218,205 @@ jobs:
       - name: Rust workspace tests
         run: cargo test --locked
       - name: Build
-        run: zig build -j1
+        run: zig build $ZIG_CI_FLAGS
       - name: Unit tests
         if: ${{ !cancelled() }}
-        run: zig build test-unit
-      - name: Opcode differential tests
-        if: ${{ !cancelled() }}
-        run: zig build test-opcodes
+        run: zig build test-unit $ZIG_CI_FLAGS
       - name: MODEXP arithmetic and gas tests
         if: ${{ !cancelled() }}
-        run: zig build test-modexp
+        run: zig build test-modexp $ZIG_CI_FLAGS
       - name: Precompile tests
         if: ${{ !cancelled() }}
-        run: zig build test-precompiles
+        run: zig build test-precompiles $ZIG_CI_FLAGS
       - name: Layer 2 tests
         if: ${{ !cancelled() }}
-        run: zig build test-layer2
+        run: zig build test-layer2 $ZIG_CI_FLAGS
       - name: Benchmark harness tests
         if: ${{ !cancelled() }}
-        run: zig build test-bench
+        run: zig build test-bench $ZIG_CI_FLAGS
       - name: Fusion tests
         if: ${{ !cancelled() }}
-        run: zig build test-fusions
+        run: zig build test-fusions $ZIG_CI_FLAGS
+      - name: EVMC ABI v12 tests
+        if: ${{ !cancelled() }}
+        run: zig build test-evmc $ZIG_CI_FLAGS
+      - name: Native JIT tests
+        if: ${{ !cancelled() }}
+        run: zig build test-jit $ZIG_CI_FLAGS
       - name: Integration tests
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: zig build test-integration
+        run: /usr/bin/time -v zig build test-integration -j1 -Dseparate-opcode-tests=true -Dstrip=true --summary all
       - name: Fuzz campaign smoke run (5 s)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=5
-      - name: JIT tests (macOS arm64)
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds=5
+
+  sdk-tests:
+    name: C & TypeScript SDKs (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Select a macOS SDK that Zig 0.17.1 can link
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
-          zig build test-jit
-      - name: FFI libraries (ReleaseFast)
-        if: ${{ !cancelled() }}
-        run: zig build shared static -Doptimize=ReleaseFast
+          probe="$RUNNER_TEMP/zig-sdk-probe"
+          mkdir -p "$probe"
+          printf 'pub fn main() void {}\n' > "$probe/main.zig"
+          for dev in "$(xcode-select -p)" $(printf "%s\n" /Applications/Xcode_*.app | sort -rV | sed 's|$|/Contents/Developer|'); do
+            if ! sdk="$(DEVELOPER_DIR="$dev" xcrun --sdk macosx --show-sdk-path 2>/dev/null)"; then
+              continue
+            fi
+            if DEVELOPER_DIR="$dev" zig build-exe "$probe/main.zig" -femit-bin="$probe/main" > "$probe/log" 2>&1 && "$probe/main"; then
+              echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::No installed Xcode has a macOS SDK that Zig 0.17.1 can link against." >&2
+          exit 1
+      - name: Record toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig version
+          rustc --version
+          echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+      - name: Cache Zig
+        uses: actions/cache@v6
+        with:
+          path: |
+            .smithers/cache/tools/zig/global
+            .smithers/cache/tools/zig/local
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-sdk-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-sdk-
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-
+      - name: Build FFI, Node-API, EVMC, and static libraries (ReleaseFast)
+        run: zig build shared napi static evmc -j1 -Doptimize=ReleaseFast -Dstrip=true
       - name: C SDK tests
-        if: ${{ !cancelled() }}
         run: make -f sdks/c/Makefile -o build-core test
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
       - name: Setup Bun
-        if: ${{ !cancelled() }}
         uses: oven-sh/setup-bun@v2
-      - name: TypeScript SDK tests
-        if: ${{ !cancelled() }}
+      - name: TypeScript SDK tests (Bun FFI, Node-API, types, package lint)
         working-directory: sdks/typescript
         run: |
           bun install --frozen-lockfile
+          bun scripts/copy-native.ts
+          bun run build
+          bun run typecheck
           bun test
+          npm run test:node
+          bun run test:napi
+          bun run lint:package
 
-  # Releases ship -Doptimize=ReleaseFast, where a failed assertion is not checked
-  # and a failed @intCast is undefined behavior. These suites run the shipped
-  # code generation; the Debug and ReleaseSafe jobs cannot see a fault that only
-  # the optimizer exposes.
+  macos-opcodes:
+    name: macOS Opcode Differential Tests
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Select a macOS SDK that Zig 0.17.1 can link
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe="$RUNNER_TEMP/zig-sdk-probe"
+          mkdir -p "$probe"
+          printf 'pub fn main() void {}\n' > "$probe/main.zig"
+          for dev in "$(xcode-select -p)" $(printf "%s\n" /Applications/Xcode_*.app | sort -rV | sed 's|$|/Contents/Developer|'); do
+            if ! sdk="$(DEVELOPER_DIR="$dev" xcrun --sdk macosx --show-sdk-path 2>/dev/null)"; then
+              continue
+            fi
+            if DEVELOPER_DIR="$dev" zig build-exe "$probe/main.zig" -femit-bin="$probe/main" > "$probe/log" 2>&1 && "$probe/main"; then
+              echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::No installed Xcode has a macOS SDK that Zig 0.17.1 can link against." >&2
+          exit 1
+      - name: Record toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig version
+          uname -sm
+          test "$(uname -m)" = arm64
+          echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+      - name: Cache Zig
+        uses: actions/cache@v6
+        with:
+          path: |
+            .smithers/cache/tools/zig/global
+            .smithers/cache/tools/zig/local
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-opcodes-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-opcodes-
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-
+      - name: Opcode differential tests (macOS arm64)
+        run: zig build test-opcodes -j1
+
+  # Linux Debug compiles the opcode suite in five bounded shards (omitting DWARF
+  # while retaining all Debug safety checks) so each runner stays well below
+  # 16 GiB RAM. ReleaseFast runs the combined opcode, fusion, and fuzz gate
+  # under the shipped code generation.
   release-fast:
-    name: ReleaseFast opcode, fusion and fuzz tests
+    name: Linux EVM tests (${{ matrix.mode }}, ${{ matrix.suite }})
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [Debug]
+        suite: [core, stack_system, forks, gas, regressions]
+        include:
+          - mode: ReleaseFast
+            suite: all
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -272,11 +424,11 @@ jobs:
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Install Zig 0.17.1
-        uses: goto-bus-stop/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
       - name: Record toolchain and architecture
@@ -291,16 +443,16 @@ jobs:
           test "$(uname -m)" = x86_64
           echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
       - name: Cache Zig
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .smithers/cache/tools/zig/global
             .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-releasefast-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-evm-${{ matrix.mode }}-${{ matrix.suite }}-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-releasefast-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-evm-${{ matrix.mode }}-${{ matrix.suite }}-
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -309,14 +461,19 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-
-      - name: Opcode differential tests (ReleaseFast)
-        run: zig build test-opcodes -Doptimize=ReleaseFast
+      - name: Opcode differential tests (${{ matrix.mode }}, ${{ matrix.suite }})
+        env:
+          MODE: ${{ matrix.mode }}
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          /usr/bin/time -v zig build test-opcodes -j1 -Doptimize="$MODE" -Dopcode-suite="$SUITE" -Dstrip=true --summary all
       - name: Fusion tests (ReleaseFast)
-        if: ${{ !cancelled() }}
-        run: zig build test-fusions -Doptimize=ReleaseFast
+        if: ${{ !cancelled() && matrix.mode == 'ReleaseFast' }}
+        run: zig build test-fusions -j1 -Doptimize=ReleaseFast -Dstrip=true
       - name: Fuzz corpus replay (ReleaseFast)
-        if: ${{ !cancelled() }}
-        run: zig build test-fuzz -Doptimize=ReleaseFast
+        if: ${{ !cancelled() && matrix.mode == 'ReleaseFast' }}
+        run: zig build test-fuzz -j1 -Doptimize=ReleaseFast -Dstrip=true
 
   state-tests:
     name: state-tests (${{ matrix.optimize }}, fusion ${{ matrix.fusion && 'on' || 'off' }})
@@ -336,15 +493,15 @@ jobs:
       # Every case of the pinned release (Frontier through Osaka) must pass.
       EEST_EXPECTED_CASES: 66652
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Install Zig 0.17.1
-        uses: goto-bus-stop/setup-zig@v2
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
       - name: Cache EEST fixtures
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .cache/eest-fixtures
           key: eest-fixtures-${{ hashFiles('scripts/fetch-eest-fixtures.sh') }}
@@ -352,8 +509,8 @@ jobs:
         run: scripts/fetch-eest-fixtures.sh
       - name: Official EEST state tests
         run: >-
-          zig build state-tests -Doptimize=${{ matrix.optimize }}
-          -Devm-enable-fusion=${{ matrix.fusion }}
+          zig build state-tests -j1 -Doptimize=${{ matrix.optimize }}
+          -Devm-enable-fusion=${{ matrix.fusion }} -Dstrip=true
           -- --report=eest-report-${{ matrix.optimize }}-fusion-${{ matrix.fusion }}.json
       - name: Every pinned case ran and passed
         shell: bash
@@ -369,7 +526,7 @@ jobs:
           PY
       - name: Upload EEST report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: eest-report-${{ matrix.optimize }}-fusion-${{ matrix.fusion }}
           path: eest-report-${{ matrix.optimize }}-fusion-${{ matrix.fusion }}.json

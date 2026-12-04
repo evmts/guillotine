@@ -387,14 +387,14 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
             try vs.pushLimbs(try lower.boolean(vs, .eq));
             return instr.next();
         }
-        if (c < 4096 and other.isNarrow() and (instr.kind == .eq or instr.kind == .lt or instr.kind == .gt)) {
+        const imm_cond: ?a64.Cond = switch (instr.kind) {
+            .eq => .eq,
+            .lt => if (a_const) .hi else .lo, // c < other <=> other > c (.hi); other < c (.lo)
+            .gt => if (a_const) .lo else .hi, // c > other <=> other < c (.lo); other > c (.hi)
+            else => null,
+        };
+        if (c < 4096 and other.isNarrow()) if (imm_cond) |cond| {
             const lo = try vs.toRegs(other);
-            const cond: a64.Cond = switch (instr.kind) {
-                .eq => .eq,
-                .lt => if (a_const) .hi else .lo, // c < other <=> other > c (.hi); other < c (.lo)
-                .gt => if (a_const) .lo else .hi, // c > other <=> other < c (.lo); other > c (.hi)
-                else => unreachable,
-            };
             try cg.e.cmpImm(lo[0], @intCast(c));
             vs.release(lo);
             if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
@@ -403,7 +403,7 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
             }
             try vs.pushLimbs(try lower.boolean(vs, cond));
             return instr.next();
-        }
+        };
     }
     const la = try vs.toRegs(a);
     if (unary) {

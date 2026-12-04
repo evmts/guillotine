@@ -14,6 +14,10 @@ on:
         required: false
         default: '120'
 
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -27,7 +31,7 @@ jobs:
       ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -41,18 +45,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Zig
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .smithers/cache/tools/zig/global
             .smithers/cache/tools/zig/local
-          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-v2-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-
-            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-v2-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-v2-
 
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -62,8 +66,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-
 
+      # ReleaseSafe retains all runtime safety checks and std.testing.allocator
+      # GPA leak detection while staying within the 16 GiB hosted runner budget.
       - name: Run Zig fuzz corpus & leak regression suite
-        run: zig build test-fuzz -j1
+        run: zig build test-fuzz -j1 -Doptimize=ReleaseSafe -Dstrip=true
 
       - name: Run multi-threaded cross-subsystem fuzz campaign
         env:
@@ -74,7 +80,7 @@ jobs:
             ''|*[!0-9]*) echo "::error::duration_seconds must be a positive integer" >&2; exit 1 ;;
           esac
           THREADS_INPUT="$(nproc)"
-          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -- --seconds="$SECONDS_INPUT" --threads="$THREADS_INPUT"
+          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds="$SECONDS_INPUT" --threads="$THREADS_INPUT"
 
       - name: Run Zig LLVM coverage-guided --fuzz on differential EVM & precompiles
         env:
@@ -91,7 +97,7 @@ jobs:
             "fuzz database nested snapshots"; do
             echo "=== LLVM coverage-guided --fuzz: ${TARGET} (${DURATION}s) ==="
             set +e
-            timeout --signal=INT "${DURATION}" zig build test-fuzz --fuzz -Dtest-filter="${TARGET}"
+            timeout --signal=INT "${DURATION}" zig build test-fuzz --fuzz -j1 -Doptimize=ReleaseSafe -Dtest-filter="${TARGET}"
             RC=$?
             set -e
             if [ "${RC}" -ne 0 ] && [ "${RC}" -ne 124 ] && [ "${RC}" -ne 130 ]; then
@@ -102,7 +108,7 @@ jobs:
 
       - name: Upload crash artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zig-fuzz-crashes
           path: |
@@ -114,7 +120,7 @@ jobs:
     name: Rust BN254 & BLS12-381 FFI Fuzz Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust BN254/BLS12-381 property & adversarial FFI fuzz tests
         run: cargo test --locked -p bn254_wrapper -- --nocapture
@@ -123,7 +129,7 @@ jobs:
     name: TypeScript SDK Feedback-Guided FFI Fuzz Suite
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -140,7 +146,7 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Build native FFI shared library
-        run: zig build shared -Doptimize=ReleaseFast
+        run: zig build shared -j1 -Doptimize=ReleaseFast -Dstrip=true
 
       - name: Install TypeScript SDK dependencies
         working-directory: sdks/typescript

@@ -305,7 +305,7 @@
     },
     {
       "id": "ci",
-      "description": "Run Guillotine hygiene, Uphill Lighthouse backpressure audit, Zig EVM suites, and C/TypeScript SDK verification.",
+      "description": "Run Guillotine hygiene, Uphill Lighthouse backpressure audit, Zig EVM suites, and C/EVMC/TypeScript SDK verification.",
       "summary": null,
       "featured": false,
       "kind": "ts",
@@ -349,7 +349,7 @@
     },
     {
       "id": "release",
-      "description": "Verify Guillotine release lockstep, Vocs documentation build, FFI artifacts, and @tevm/guillotine npm dry-run packaging.",
+      "description": "Verify Guillotine release lockstep, Vocs documentation build, FFI + Node-API artifacts, and @tevm/guillotine tarball consumer smoke tests.",
       "summary": null,
       "featured": false,
       "kind": "ts",

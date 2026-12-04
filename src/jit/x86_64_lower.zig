@@ -2367,24 +2367,23 @@ fn boundRange(cg: *Codegen, op: Operand, width: u32, slow: codegen.Label, len_fi
 /// into `[rax + disp + ...]`, or adds the offset to `rax` and returns 0.
 fn addressForMem(cg: *Codegen, op: Operand, max_extra: u32, ptr_field: i32, rax_has_offset: bool) Error!i32 {
     const e = &cg.e;
-    if (op == .constant) {
-        if (op.constant > std.math.maxInt(u32)) return 0; // Already jumped unconditionally to `slow`.
-        const off_u64: u64 = @intCast(op.constant);
-        if (off_u64 + max_extra <= std.math.maxInt(i32)) {
-            try e.load(.rax, R.ctx, ptr_field);
-            return @intCast(off_u64);
-        }
-        try e.movImm(.rax, off_u64);
-        try e.aluRM(.add, .rax, R.ctx, ptr_field);
-        return 0;
-    }
-    if (!rax_has_offset) {
-        switch (op) {
-            .reg64 => |r| try e.movRR(.rax, r),
-            .reg256 => |ls| if (ls[0]) |r| try e.movRR(.rax, r) else try e.movImm(.rax, 0),
-            .mem => |at| try e.load(.rax, R.sp, at),
-            .constant => unreachable,
-        }
+    switch (op) {
+        .constant => |v| {
+            if (v > std.math.maxInt(u32)) return 0; // Already jumped unconditionally to `slow`.
+            const off_u64: u64 = @intCast(v);
+            if (off_u64 + max_extra <= std.math.maxInt(i32)) {
+                try e.load(.rax, R.ctx, ptr_field);
+                return @intCast(off_u64);
+            }
+            try e.movImm(.rax, off_u64);
+            try e.aluRM(.add, .rax, R.ctx, ptr_field);
+            return 0;
+        },
+        .reg64 => |r| if (!rax_has_offset) try e.movRR(.rax, r),
+        .reg256 => |ls| if (!rax_has_offset) {
+            if (ls[0]) |r| try e.movRR(.rax, r) else try e.movImm(.rax, 0);
+        },
+        .mem => |at| if (!rax_has_offset) try e.load(.rax, R.sp, at),
     }
     try e.aluRM(.add, .rax, R.ctx, ptr_field);
     return 0;

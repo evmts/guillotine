@@ -11,8 +11,11 @@ import { Schema } from "effect"
 const hygiene = CiJob.make("hygiene", {
   steps: [
     { name: "factory-json-valid", run: "node -e 'for (const f of [\".smithers/factory.json\", \".smithers/home.json\"]) JSON.parse(require(\"fs\").readFileSync(f, \"utf8\"))'" },
+    { name: "unit-test-inventory", run: "python3 scripts/check-unit-test-inventory.py" },
     { name: "wiki-check", run: "node .smithers/wiki/build-feed.mjs --check" },
-    { name: "factory-tests", run: "node --test .smithers/tests/*.test.mjs", timeoutSeconds: 300 }
+    { name: "factory-tests", run: "node --test .smithers/tests/*.test.mjs", timeoutSeconds: 300 },
+    { name: "evm2-bench-fresh", run: "node --test bench/evm2.test.mjs && node bench/evm2-publish.mjs --check", timeoutSeconds: 120 },
+    { name: "arbitrum-docs", run: "scripts/smthrs target //.smithers:factory-check && scripts/smthrs test //.smithers:arbitrum-docs-check && scripts/smthrs docs //.smithers:arbitrum-status-fresh", timeoutSeconds: 300 }
   ]
 })
 
@@ -28,23 +31,23 @@ const core = CiJob.make("core", {
   needs: ["hygiene"],
   steps: [
     { name: "zig-fmt", run: "zig fmt --check src/" },
-    { name: "zig-build", run: "zig build", timeoutSeconds: 600 },
-    { name: "zig-unit-opcodes", run: "zig build test-unit && zig build test-opcodes", timeoutSeconds: 600 },
-    { name: "zig-suites", run: "zig build test-modexp && zig build test-precompiles && zig build test-fusions && zig build test-layer2 && zig build test-bench", timeoutSeconds: 600 }
+    { name: "zig-build", run: "zig build -j1 -Dstrip=true", timeoutSeconds: 600 },
+    { name: "zig-unit", run: "zig build test-unit -j1 -Dstrip=true", timeoutSeconds: 600 },
+    { name: "zig-suites", run: "zig build test-modexp -j1 -Dstrip=true && zig build test-precompiles -j1 -Dstrip=true && zig build test-fusions -j1 -Dstrip=true && zig build test-layer2 -j1 -Dstrip=true && zig build test-bench -j1 -Dstrip=true && zig build test-evmc -j1 -Dstrip=true && zig build test-jit -j1 -Dstrip=true", timeoutSeconds: 900 }
   ]
 })
 
 const sdks = CiJob.make("sdks", {
   needs: ["core"],
   steps: [
-    { name: "ffi-shared", run: "zig build shared -Doptimize=ReleaseFast", timeoutSeconds: 600 },
+    { name: "ffi-shared-napi-evmc", run: "zig build shared napi evmc -j1 -Doptimize=ReleaseFast -Dstrip=true", timeoutSeconds: 600 },
     { name: "c-sdk", run: "make -f sdks/c/Makefile -o build-core test", timeoutSeconds: 300 },
-    { name: "ts-sdk", run: "cd sdks/typescript && bun install --frozen-lockfile && bun test", timeoutSeconds: 300 }
+    { name: "ts-sdk", run: "cd sdks/typescript && bun install --frozen-lockfile && bun scripts/copy-native.ts && bun run build && bun run typecheck && bun test && npm run test:node && bun run test:napi && bun run lint:package", timeoutSeconds: 300 }
   ]
 })
 
 export default Flow.make("ci", {
-  description: "Run Guillotine hygiene, Uphill Lighthouse backpressure audit, Zig EVM suites, and C/TypeScript SDK verification.",
+  description: "Run Guillotine hygiene, Uphill Lighthouse backpressure audit, Zig EVM suites, and C/EVMC/TypeScript SDK verification.",
   modelInvocable: false,
   payload: {
     run: Schema.String,

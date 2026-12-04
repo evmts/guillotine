@@ -305,7 +305,7 @@ export const home = S.Factory.Home({
           type: "hero",
           title: "Guillotine",
           tagline: "An ultra-fast, formally verified Ethereum Virtual Machine written in Zig 0.17.1 with register-passing tailcall dispatch.",
-          text: "Passes 66,652 / 66,652 official Ethereum Execution Spec Tests (Frontier through Osaka), 55 Zean Lean 4 proofs, 78 SMT theorems, 19 LLVM IR proofs, and ships native Zig, C ABI, EVMC v12, and Node-API / Bun TypeScript surfaces.",
+          text: "Passes 66,652 / 66,652 official Ethereum Execution Spec Tests (Frontier through Osaka), 55 Zean Lean 4 proofs, 101 SMT theorems, 23 LLVM IR proofs, and ships native Zig, C ABI, EVMC v12, and Node-API / Bun TypeScript surfaces.",
           install: "zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz",
           actions: [
             { label: "Read Docs", url: "https://guillotine.tevm.sh" },
@@ -313,7 +313,7 @@ export const home = S.Factory.Home({
             { label: "Wiki and History", url: "https://guillotine.tevm.sh/wiki.html" }
           ],
           announcement: {
-            label: "v0.1.1 Beta · 100% EEST + Wave 4 DOD superinstructions + Three-Tier Adaptive Execution",
+            label: "v0.1.1 Beta · 100% EEST + Three-Tier Adaptive Execution + Block-STM + Native JIT",
             url: "https://github.com/evmts/guillotine/releases/tag/v0.1.1"
           }
         },
@@ -327,8 +327,8 @@ export const home = S.Factory.Home({
           type: "stats",
           stats: [
             { value: "66,652 / 66,652", label: "Official EEST (Frontier to Osaka)" },
-            { value: "1.78x vs revm", label: "Cross-EVM warm geomean (#1 on 21/25, 1.24s 100-block 1T)" },
-            { value: "55 Zean + 78 SMT", label: "Machine-checked Lean 4 & SMT formal proofs" },
+            { value: "2.38x vs revm", label: "Cross-EVM warm geomean (#1 on 25/25, 1.06s 100-block 1T)" },
+            { value: "55 Zean + 101 SMT", label: "Machine-checked Lean 4 & SMT formal proofs" },
             { value: "116,384 / 116,384", label: "Zig to Lean 4 differential vectors" },
             { value: "Zig · C · EVMC · TS", label: "Native package, C ABI, EVMC v12 & Node/Bun surfaces" },
             { value: "MIT", label: "Open source license" }
@@ -395,7 +395,7 @@ export const home = S.Factory.Home({
             {
               label: "TypeScript",
               title: "@tevm/guillotine",
-              text: "Zero-node-gyp Node-API (Node.js >= 20) and Bun FFI SDK shipping both prebuilds with 341 passing E2E and fuzz tests.",
+              text: "Zero-node-gyp Node-API (Node.js >= 20) and Bun FFI SDK shipping both prebuilds with 353 passing Bun tests plus Node.js E2E, N-API parity, and fuzz suites.",
               url: "https://www.npmjs.com/package/@tevm/guillotine"
             },
             {
@@ -422,6 +422,12 @@ export const home = S.Factory.Home({
           type: "releases",
           title: "Releases",
           releases: [
+            {
+              name: "v0.1.1",
+              url: "https://github.com/evmts/guillotine/releases/tag/v0.1.1",
+              date: "2026-11-27",
+              summary: "Wave 1 consensus, EIP-161 state clearing, EIP-3607 admission, thread-safe C FFI handle borrow registry, and npm OIDC Trusted Publishing."
+            },
             {
               name: "v0.1.0",
               url: "https://github.com/evmts/guillotine/releases/tag/v0.1.0",

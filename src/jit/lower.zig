@@ -1013,15 +1013,17 @@ test "fold matches u256 semantics at the edges" {
 
 test "signedMagic64 matches @divTrunc across edge values and random i64s" {
     const divisors = [_]u64{
-        3, 5, 6, 7, 9, 10, 100, 1000, 0xea600, 1_000_000, 0x5fdfb0,
+        3,                         5,                       6,                    7, 9, 10, 100, 1000, 0xea600, 1_000_000, 0x5fdfb0,
         1_000_000_000_000_000_000, (@as(u64, 1) << 62) + 1, std.math.maxInt(i64),
     };
     var prng = std.Random.DefaultPrng.init(0x5A17_BEEF);
     const rng = prng.random();
     const edges = [_]i64{
-        std.math.minInt(i64), std.math.minInt(i64) + 1, -1_000_000_000, -1_000_001, -1_000_000,
-        -999_999, -10, -7, -3, -2, -1, 0, 1, 2, 3, 7, 10, 999_999, 1_000_000, 1_000_001,
-        1_000_000_000, std.math.maxInt(i64) - 1, std.math.maxInt(i64),
+        std.math.minInt(i64), std.math.minInt(i64) + 1, -1_000_000_000,       -1_000_001, -1_000_000,
+        -999_999,             -10,                      -7,                   -3,         -2,
+        -1,                   0,                        1,                    2,          3,
+        7,                    10,                       999_999,              1_000_000,  1_000_001,
+        1_000_000_000,        std.math.maxInt(i64) - 1, std.math.maxInt(i64),
     };
     for (divisors) |d| {
         const m = signedMagic64(d);

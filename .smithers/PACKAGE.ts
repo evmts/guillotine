@@ -184,10 +184,18 @@ const build = S.Shell.Build({
   outDirs: ["//zig-out"]
 })
 
-// ReleaseFast FFI shared library for C and TypeScript SDKs.
+// ReleaseFast FFI shared library and Node-API addon for C and TypeScript SDKs.
 const ffiShared = S.Shell.Build({
   ...zigCommon,
-  args: ["build", "shared", "-Doptimize=ReleaseFast"],
+  args: ["build", "shared", "napi", "-j1", "-Doptimize=ReleaseFast", "-Dstrip=true"],
+  data: [zigCoreSources, build],
+  outDirs: ["//zig-out"]
+})
+
+// ReleaseFast EVMC ABI v12 shared library (`libguillotine_evmc`).
+const evmcShared = S.Shell.Build({
+  ...zigCommon,
+  args: ["build", "evmc", "-j1", "-Doptimize=ReleaseFast", "-Dstrip=true"],
   data: [zigCoreSources, build],
   outDirs: ["//zig-out"]
 })
@@ -271,9 +279,18 @@ export const Package = S.Package({
       data: [zigCoreSources]
     }),
 
+    "unit-test-inventory": S.Shell.Test({
+      bin: S.Host.bin("python3"),
+      args: ["scripts/check-unit-test-inventory.py"],
+      sandbox: "none",
+      timeout: "5m",
+      data: [zigTestSources, S.file("//scripts/check-unit-test-inventory.py")]
+    }),
+
     // Core build and FFI artifacts
     build,
     "ffi-shared": ffiShared,
+    "evmc-shared": evmcShared,
 
     // Rust workspace tests
     "cargo-test": S.Shell.Test({
@@ -310,7 +327,12 @@ export const Package = S.Package({
       timeout: "1m"
     }),
     "test-integration": step("test-integration"),
-    "test-fuzz": step("test-fuzz"),
+    "test-evmc": step("test-evmc"),
+    "test-fuzz": S.Shell.Test({
+      ...zigCommon,
+      args: ["build", "test-fuzz", "-j1", "-Doptimize=ReleaseSafe", "-Dstrip=true"],
+      data: [zigTestSources, build]
+    }),
     "test-jit": step("test-jit", zigCoreSources, true),
 
     // SDK and FFI link tests
@@ -334,8 +356,12 @@ export const Package = S.Package({
     }),
     "test-ts-sdk": S.Shell.Test({
       bin: S.Host.bin("sh"),
-      args: ["-eu", "-c", "cd sdks/typescript && bun test"],
-      tools: [S.Host.bin("bun")],
+      args: [
+        "-eu",
+        "-c",
+        "cd sdks/typescript && bun scripts/copy-native.ts && bun run build && bun run typecheck && bun test && npm run test:node && bun run test:napi && bun run lint:package"
+      ],
+      tools: [S.Host.bin("bun"), S.Host.bin("node")],
       env,
       sandbox: "none",
       timeout: "15m",
