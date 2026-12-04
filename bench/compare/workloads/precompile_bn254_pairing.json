@@ -1,7 +1,7 @@
 {
   "name": "precompile_bn254_pairing",
   "category": "precompile",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-bn254.json#precompile/bn254/pairing",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-bn254.json#precompile/bn254/pairing",
   "description": "BN254 (0x08) elliptic curve pairing check",
   "hardfork": "OSAKA",
   "jit_eligible": false,

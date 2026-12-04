@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a82" }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87" }
 alloy-consensus = { version = "2", default-features = false }
 alloy-eips = { version = "2", default-features = false }
 alloy-primitives = { version = "1.6", features = ["map-foldhash", "serde"] }

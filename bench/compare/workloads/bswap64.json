@@ -1,7 +1,7 @@
 {
   "name": "bswap64",
   "category": "classic",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/bswap64.json#bswap64",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/bswap64.json#bswap64",
   "description": "64-bit byte-swap bitwise stress test",
   "hardfork": "OSAKA",
   "jit_eligible": true,

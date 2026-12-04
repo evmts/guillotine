@@ -1,7 +1,7 @@
 {
   "name": "precompile_sha256",
   "category": "precompile",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-sha256.json#precompile/sha256/size_1024",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-sha256.json#precompile/sha256/size_1024",
   "description": "SHA256 (0x02) 1 KiB cryptographic hash precompile",
   "hardfork": "OSAKA",
   "jit_eligible": false,

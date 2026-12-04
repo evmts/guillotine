@@ -174,12 +174,23 @@ function runSingle(engineSpec, workloadEntry, mode) {
     "--target-ms", String(isCold ? opts.coldTargetMs : opts.targetMs),
   ];
 
-  const proc = spawnSync(engineSpec.bin, args, {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-    timeout: opts.timeoutMs,
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  const rssHelper = path.join(ROOT, "measure-rss.py");
+  const useRssHelper = fs.existsSync(rssHelper);
+  const proc = spawnSync(
+    useRssHelper ? "python3" : engineSpec.bin,
+    useRssHelper ? [rssHelper, engineSpec.bin, ...args] : args,
+    {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      timeout: opts.timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  let peakRssKb = null;
+  if (proc.stderr) {
+    const m = proc.stderr.match(/__PEAK_RSS_KB__=(\d+)/);
+    if (m) peakRssKb = Number(m[1]);
+  }
 
   if (proc.error) {
     return {
@@ -209,7 +220,7 @@ function runSingle(engineSpec, workloadEntry, mode) {
         (engineSpec.variant && parsed.status === "ok" && parsed.jit_compiled !== false)) {
       throw new Error("unexpected runner identity, mode or exit status");
     }
-    return { ...parsed, engine: engineSpec.id };
+    return { ...parsed, engine: engineSpec.id, peak_rss_kb: peakRssKb };
   } catch (e) {
     return {
       engine: engineSpec.id,
@@ -450,7 +461,7 @@ for (const w of workloads) {
 
 // --- Compute Geomean Summary (verified cells only!) ---
 function computeSummary(mode, engineList, baselineId) {
-  const categories = ["classic", "mainnet", "precompile", "opcode"];
+  const categories = ["classic", "mainnet", "precompile", "opcode", "stress"];
   const summary = { baseline: baselineId, overall: {}, by_category: {} };
   for (const cat of categories) summary.by_category[cat] = {};
 
@@ -535,7 +546,7 @@ function buildMarkdown() {
   lines.push(`**Guillotine commit:** \`${envInfo.guillotine_rev}\`  `);
   lines.push(`**Compilers:** Zig \`${envInfo.compilers.zig}\` · Rust \`${envInfo.compilers.rustc}\` · C++ \`${envInfo.compilers.clang}\` · Go \`${envInfo.compilers.go}\` · LLVM \`${envInfo.compilers.llvm_evm2_jit}\` (evm2-jit) / \`${envInfo.compilers.llvm_revmc}\` (revmc)`);
   lines.push(``);
-  lines.push(`> **Methodology & Fairness Guarantee:** All engines run **in-process** with zero CLI startup overhead, strictly sequentially on the same machine, against the **exact same canonical JSON workloads** (21 fixtures verbatim from \`alloy-rs/evm2@${manifest.evm2_fixture_rev}\` + 4 targeted hot-loop workloads). Gas accounting is **enabled** and tracing is **disabled** for every engine. Every timed sample must pass a **0-tolerance differential verification gate** (\`success == true\`, exact \`gas_used\` match, byte-for-byte \`output\` match). Any mismatched cell is disqualified (\`MISMATCH\`) rather than reported.`);
+  lines.push(`> **Methodology & Fairness Guarantee:** All engines run **in-process** with zero CLI startup overhead, strictly sequentially on the same machine, against the **exact same canonical JSON workloads** (${workloads.length} canonical workloads: real mainnet & precompile fixtures from \`alloy-rs/evm2@${manifest.evm2_fixture_rev}\` + targeted hot-loop & critique-addressing stress workloads, with per-process Peak RSS \`ru_maxrss\`). Gas accounting is **enabled** and tracing is **disabled** for every engine. Every timed sample must pass a **0-tolerance differential verification gate** (\`success == true\`, exact \`gas_used\` match, byte-for-byte \`output\` match). Any mismatched cell is disqualified (\`MISMATCH\`) rather than reported.`);
   lines.push(``);
 
   // Pinned versions table
@@ -572,8 +583,8 @@ function buildMarkdown() {
     lines.push(``);
     lines.push(`Higher is faster (\`> 1.00×\` means faster than baseline). Only workloads passing the 0-tolerance gas + output verification gate on **both** the engine and baseline are included.`);
     lines.push(``);
-    lines.push(`| Engine | Lang | Overall vs \`revm\` | Overall vs \`evm2\` | Classic (7) vs \`revm\` | Mainnet DeFi (9) vs \`revm\` | Precompiles (5) vs \`revm\` | Hot-Loops (4) vs \`revm\` |`);
-    lines.push(`| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |`);
+    lines.push(`| Engine | Lang | Overall vs \`revm\` | Overall vs \`evm2\` | Classic vs \`revm\` | Mainnet DeFi vs \`revm\` | Precompiles vs \`revm\` | Hot-Loops vs \`revm\` | Stress/Critique vs \`revm\` |`);
+    lines.push(`| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`);
     const ranked = [...activeInterpreters].sort((a, b) => {
       const sa = summaries.warm_vs_revm.overall[a.id]?.geomean_speedup || 0;
       const sb = summaries.warm_vs_revm.overall[b.id]?.geomean_speedup || 0;
@@ -587,8 +598,9 @@ function buildMarkdown() {
       const cMainnet = summaries.warm_vs_revm.by_category.mainnet[eng.id];
       const cPre = summaries.warm_vs_revm.by_category.precompile[eng.id];
       const cOp = summaries.warm_vs_revm.by_category.opcode[eng.id];
+      const cStress = summaries.warm_vs_revm.by_category.stress[eng.id];
       lines.push(
-        `| **${info.name}** | ${info.language} | **${fmtRatio(oRevm?.geomean_speedup)}** (${oRevm?.count || 0}) | ${fmtRatio(oEvm2?.geomean_speedup)} | ${fmtRatio(cClassic?.geomean_speedup)} | ${fmtRatio(cMainnet?.geomean_speedup)} | ${fmtRatio(cPre?.geomean_speedup)} | ${fmtRatio(cOp?.geomean_speedup)} |`
+        `| **${info.name}** | ${info.language} | **${fmtRatio(oRevm?.geomean_speedup)}** (${oRevm?.count || 0}) | ${fmtRatio(oEvm2?.geomean_speedup)} | ${fmtRatio(cClassic?.geomean_speedup)} | ${fmtRatio(cMainnet?.geomean_speedup)} | ${fmtRatio(cPre?.geomean_speedup)} | ${fmtRatio(cOp?.geomean_speedup)} | ${fmtRatio(cStress?.geomean_speedup)} |`
       );
     }
     lines.push(``);
@@ -693,6 +705,31 @@ function buildMarkdown() {
       lines.push(
         `| \`${w.name}\` | ${gInt?.verified ? fmtNs(gInt.median_ns) : "—"} | ${fmtJit(gJit)} | ${eInt?.verified ? fmtNs(eInt.median_ns) : "—"} | ${fmtJit(eJit)} | ${fmtJit(rJit)} |`
       );
+    }
+    lines.push(``);
+  }
+
+  // Peak RSS Memory Footprint Summary (ru_maxrss)
+  const rssMode = opts.modes.includes("warm") ? "warm" : opts.modes[0];
+  const rssEngines = activeInterpreters.filter((e) =>
+    workloads.some((w) => typeof results[rssMode]?.[w.name]?.[e.id]?.peak_rss_kb === "number")
+  );
+  if (rssEngines.length > 0) {
+    lines.push(`## 4b. Peak Memory Footprint — Child Process Peak RSS (\`ru_maxrss\`, MiB)`);
+    lines.push(``);
+    lines.push(`Lower is better. Measured via POSIX \`getrusage(RUSAGE_CHILDREN).ru_maxrss\` on each isolated runner process with zero perturbation to timed execution.`);
+    lines.push(``);
+    lines.push(`| Engine | Median Peak RSS (MiB) | Max Peak RSS (MiB) | Workloads Measured |`);
+    lines.push(`| :--- | ---: | ---: | ---: |`);
+    for (const eng of rssEngines) {
+      const vals = workloads
+        .map((w) => results[rssMode]?.[w.name]?.[eng.id]?.peak_rss_kb)
+        .filter((v) => typeof v === "number" && v > 0)
+        .sort((a, b) => a - b);
+      if (!vals.length) continue;
+      const med = vals[Math.floor(vals.length / 2)] / 1024;
+      const mx = vals[vals.length - 1] / 1024;
+      lines.push(`| **${versions.engines[eng.id]?.name || eng.id}** (\`${eng.id}\`) | ${med.toFixed(1)} MiB | ${mx.toFixed(1)} MiB | ${vals.length} |`);
     }
     lines.push(``);
   }

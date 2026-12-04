@@ -1,0 +1,43 @@
+{
+  "name": "loop_transient_storage",
+  "category": "stress",
+  "source": "guillotine/bench/compare (EIP-1153 flash-accounting loop)",
+  "description": "2,048 EIP-1153 TLOAD/TSTORE cycles across 8 rotating slots (Uniswap V4 pattern)",
+  "hardfork": "OSAKA",
+  "jit_eligible": false,
+  "block": {
+    "number": "0x1",
+    "timestamp": "0x1",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60015f5d6108005b80600716805c8201600101905d6001900380600757505f5f5c0160015c0160025c0160035c0160045c0160055c0160065c0160075c015f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

@@ -1,7 +1,7 @@
 {
   "name": "precompile_bls12_381",
   "category": "precompile",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-bls12-381.json#precompile/bls12_381/g1_add",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-bls12-381.json#precompile/bls12_381/g1_add",
   "description": "BLS12-381 (0x0b) G1 point addition (EIP-2537)",
   "hardfork": "OSAKA",
   "jit_eligible": false,

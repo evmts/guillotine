@@ -48,18 +48,18 @@ test("duplicate paths, hard links and copies cannot supply both variants", (t) =
 });
 
 test("Cargo must show the exact evm2 revision and the expected active dispatch cfg", () => {
-  const package_id = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#0.1.0";
-  const source = `git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#${stable.rev}`;
+  const package_id = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#1.0.0";
+  const source = `git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#${stable.rev}`;
   const metadata = { packages: [{ id: package_id, name: "evm2", source }] };
-  const receipt = { reason: "build-script-executed", package_id, cfgs: ["dispatch_packed"] };
-  assert.deepEqual(verifyCargoDispatch(metadata, [receipt], stable), ["dispatch_packed"]);
+  const receipt = { reason: "build-script-executed", package_id, cfgs: ["dispatch_match"] };
+  assert.deepEqual(verifyCargoDispatch(metadata, [receipt], stable), ["dispatch_match"]);
   assert.throws(() => verifyCargoDispatch(metadata, [receipt], nightly), /tco/);
-  assert.throws(() => verifyCargoDispatch(metadata, [{ ...receipt, cfgs: ["dispatch_packed", "tco"] }], stable), /cfg/);
+  assert.throws(() => verifyCargoDispatch(metadata, [{ ...receipt, cfgs: ["dispatch_match", "tco"] }], stable), /cfg/);
   assert.throws(() => verifyCargoDispatch({ packages: [] }, [receipt], stable), /revision/);
 });
 
 test("Cargo's resolved release profile must be opt-level 3 without debug assertions or overflow checks", () => {
-  const package_id = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#0.1.0";
+  const package_id = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#1.0.0";
   const metadata = { packages: [{ id: package_id, name: "evm2" }] };
   const release = { opt_level: "3", debuginfo: 0, debug_assertions: false, overflow_checks: false, test: false };
   const messages = () => [
@@ -91,8 +91,8 @@ function testRustc(spec) {
   const nightly = spec.variant === "nightly";
   return [
     `release: ${nightly ? "1.102.0-nightly" : "1.100.1"}`,
-    `commit-hash: ${nightly ? "c82ce15637153c025d29abbaff6035a177361788" : "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"}`,
-    `commit-date: ${nightly ? "2026-11-27" : "2026-11-25"}`,
+    `commit-hash: ${nightly ? "064405c5f7fbc7d41aa30b45da1e45a85777bd58" : "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"}`,
+    `commit-date: ${nightly ? "2026-12-02" : "2026-11-25"}`,
   ].join("\n");
 }
 

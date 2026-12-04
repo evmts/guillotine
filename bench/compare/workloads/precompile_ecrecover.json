@@ -1,7 +1,7 @@
 {
   "name": "precompile_ecrecover",
   "category": "precompile",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-ecrecover.json#precompile/ecrecover",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-ecrecover.json#precompile/ecrecover",
   "description": "ECRECOVER (0x01) secp256k1 signature recovery",
   "hardfork": "OSAKA",
   "jit_eligible": false,

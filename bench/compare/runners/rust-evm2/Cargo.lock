@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ahash"
-version = "0.8.14"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.3",
@@ -17,15 +17,15 @@ dependencies = [
 
 [[package]]
 name = "allocator-api2"
-version = "0.2.21"
+version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "alloy-consensus"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a6f58e6e1920e30ad8caa773640d83b46e6d721130ea8dd3a4b1a73f8e48a0"
+checksum = "5ab52ed42291916c408cc77fd83400d3b71c906b75aae0728c3f55aa47ecbe6c"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -114,9 +114,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-eips"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a015a82258c0f2dc5f1ba674e5097c06c96e8a671c4844ff34d61cccdd56b3b2"
+checksum = "5db131c562f39838fe25e22215c03c8431cca80d7d6780b8950d5d6290dbe3a4"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -202,9 +202,9 @@ dependencies = [
 
 [[package]]
 name = "alloy-serde"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0713ee2bdfe6b0cf6cbee80f064cc9568686bb44f4270d276743bc10df913903"
+checksum = "91f8ede21a55491cdc0394efce1917f090db84638d52273546b4433970c76dc2"
 dependencies = [
  "alloy-primitives",
  "serde",
@@ -299,21 +299,21 @@ dependencies = [
 
 [[package]]
 name = "alloy-tx-macros"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89e6e72b2b5dfe1dada730f328fb19beac35e90955acb3fd2c3f194fff9d69d"
+checksum = "4e937f4b8a5c54091d0f7b4d53a15e14cb6834989f695a91aaa92ad77c29752f"
 dependencies = [
- "darling 0.23.0",
+ "darling 0.24.1",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "android_system_properties"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
+checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
 dependencies = [
  "libc",
 ]
@@ -698,9 +698,9 @@ checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "aurora-engine-modexp"
@@ -907,9 +907,9 @@ checksum = "7575182f7272186991736b70173b0ea045398f984bf5ebbb3804736ce1330c9d"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -937,9 +937,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.11.3"
+version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02f0e023adb368345ce0ca6cdfc0f24a06554468d0e8503e14a0841de79bfa69"
+checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1550,8 +1550,8 @@ dependencies = [
 
 [[package]]
 name = "evm2"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -1582,7 +1582,7 @@ dependencies = [
  "ruint",
  "secp256k1 0.33.1",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror",
  "triomphe",
  "typeid",
@@ -1591,8 +1591,8 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-backend"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 dependencies = [
  "eyre",
  "ruint",
@@ -1600,13 +1600,13 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-build"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 
 [[package]]
 name = "evm2-jit-builtins"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -1618,8 +1618,8 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-codegen"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 dependencies = [
  "alloy-primitives",
  "bitflags",
@@ -1641,8 +1641,8 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-context"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -1651,8 +1651,8 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-llvm"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 dependencies = [
  "alloy-primitives",
  "cc",
@@ -1664,8 +1664,8 @@ dependencies = [
 
 [[package]]
 name = "evm2-jit-runtime"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
@@ -1690,8 +1690,8 @@ dependencies = [
 
 [[package]]
 name = "evm2-macros"
-version = "0.1.0"
-source = "git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+version = "1.0.0"
+source = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1759,9 +1759,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "fixed-cache"
@@ -2144,12 +2144,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.0.3"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
- "jiff-core 1.0.2",
- "jiff-static 1.0.3",
+ "jiff-core 1.1.0",
+ "jiff-static 1.1.0",
  "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",
@@ -2169,9 +2169,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
 dependencies = [
  "log",
 ]
@@ -2190,11 +2190,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.0.3"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
 dependencies = [
- "jiff-core 1.0.2",
+ "jiff-core 1.1.0",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2274,7 +2274,7 @@ dependencies = [
  "ecdsa 0.17.0",
  "elliptic-curve 0.14.3",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "wnaf",
 ]
 
@@ -2349,9 +2349,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "llvm-sys"
-version = "231.0.2"
+version = "231.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77d743201f766af6ecdd95a2e6dbb295af7f72848098e3828fee8853da034c15"
+checksum = "051fee12a4388020fba8c64970b0939eb3a2e7fce87aa161f6c6ec4c8f204105"
 dependencies = [
  "anyhow",
  "cc",
@@ -2389,9 +2389,9 @@ dependencies = [
 
 [[package]]
 name = "mcl_rust"
-version = "1.2.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88499fcb43004fcd168d24b108c003a54d8f53d72f31bb3d1910df33138e59fb"
+checksum = "b2f034d12e34ccd2b0ecf5725069a9f5d7fc08640d68d333861f4b81c9688926"
 dependencies = [
  "cmake",
  "getrandom 0.2.17",
@@ -2565,7 +2565,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -2687,9 +2687,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -3380,7 +3380,7 @@ dependencies = [
  "indexmap 1.9.3",
  "indexmap 2.14.2",
  "jiff 0.2.46",
- "jiff 1.0.3",
+ "jiff 1.1.0",
  "schemars 0.9.0",
  "schemars 1.2.3",
  "serde_core",
@@ -3424,9 +3424,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",

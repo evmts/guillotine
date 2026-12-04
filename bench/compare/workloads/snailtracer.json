@@ -1,7 +1,7 @@
 {
   "name": "snailtracer",
   "category": "classic",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/snailtracer.json#snailtracer",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/snailtracer.json#snailtracer",
   "description": "Snailtracer ray-tracing compute benchmark (~235M gas, Cancun)",
   "hardfork": "CANCUN",
   "jit_eligible": true,

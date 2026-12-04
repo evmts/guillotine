@@ -1,7 +1,7 @@
 {
   "name": "erc20_transfer",
   "category": "classic",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/erc20_transfer.json#erc20_transfer",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/erc20_transfer.json#erc20_transfer",
   "description": "5,000 sequential ERC20 transfers (storage + logs)",
   "hardfork": "OSAKA",
   "jit_eligible": false,

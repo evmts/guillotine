@@ -1,7 +1,7 @@
 {
   "name": "factorial",
   "category": "classic",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/factorial.json#factorial",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/factorial.json#factorial",
   "description": "Iterative factorial loop",
   "hardfork": "OSAKA",
   "jit_eligible": true,

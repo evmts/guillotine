@@ -1,7 +1,7 @@
 {
   "name": "counter",
   "category": "classic",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/counter.json#counter",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/counter.json#counter",
   "description": "Minimal counter increment (measures baseline per-tx overhead)",
   "hardfork": "OSAKA",
   "jit_eligible": false,

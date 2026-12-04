@@ -1,7 +1,7 @@
 {
   "name": "weth",
   "category": "mainnet",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/weth.json#weth",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/weth.json#weth",
   "description": "Mainnet WETH9 contract call",
   "hardfork": "OSAKA",
   "jit_eligible": false,

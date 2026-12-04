@@ -1,7 +1,7 @@
 {
   "name": "curve_stableswap",
   "category": "mainnet",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/curve-stableswap-2pool.json#curve-stableswap-2pool",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/curve-stableswap-2pool.json#curve-stableswap-2pool",
   "description": "Curve StableSwap 2pool math (Cancun)",
   "hardfork": "CANCUN",
   "jit_eligible": false,

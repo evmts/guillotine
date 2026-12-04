@@ -1,7 +1,7 @@
 {
   "name": "hash_10k",
   "category": "classic",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/hash_10k.json#hash_10k",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/hash_10k.json#hash_10k",
   "description": "10,000 sequential Keccak256 hashes",
   "hardfork": "OSAKA",
   "jit_eligible": true,

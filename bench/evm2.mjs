@@ -4,10 +4,10 @@ import { cpus, hostname } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
-const rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47";
+const rev = "3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef";
 export const evm2Variants = [
-  { id: "evm2", label: "evm2 stable", variant: "stable", toolchain: "1.100.1", selection: "auto", cfg: "dispatch_packed", rev },
-  { id: "evm2-nightly", label: "evm2 nightly", variant: "nightly", toolchain: "nightly-2026-11-28", selection: "tco", cfg: "tco", rev },
+  { id: "evm2", label: "evm2 stable", variant: "stable", toolchain: "1.100.1", selection: "auto", cfg: "dispatch_match", rev },
+  { id: "evm2-nightly", label: "evm2 nightly", variant: "nightly", toolchain: "nightly-2026-12-03", selection: "tco", cfg: "tco", rev },
 ];
 export const evm2Rustflags = "-C target-cpu=native";
 export const evm2Profile = "opt-level=3, lto=thin, codegen-units=1, panic=abort";
@@ -110,11 +110,11 @@ export function assertDistinctBinaries(specs) {
   }
 }
 
-const dispatchCfgs = (cfgs) => cfgs.filter((cfg) => ["tco", "dispatch_packed", "dispatch_unpacked", "cranelift"].includes(cfg));
+const dispatchCfgs = (cfgs) => cfgs.filter((cfg) => ["tco", "dispatch_match", "dispatch_packed", "dispatch_unpacked", "cranelift"].includes(cfg));
 
 export function verifyCargoDispatch(metadata, messages, spec) {
   const evm2 = metadata.packages.filter((pkg) => pkg.name === "evm2");
-  if (evm2.length !== 1 || evm2[0].source !== `git+https://github.com/alloy-rs/evm2?rev=e80df9c46a82#${spec.rev}`) {
+  if (evm2.length !== 1 || evm2[0].source !== `git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#${spec.rev}`) {
     throw new Error(`${spec.label}: Cargo did not resolve the pinned evm2 revision`);
   }
   const builds = messages.filter((msg) => msg.reason === "build-script-executed" && msg.package_id === evm2[0].id);
@@ -155,7 +155,7 @@ export function verifyRustc(rustc, spec) {
   const date = rustc.match(/^commit-date: (\d{4}-\d{2}-\d{2})$/m)?.[1];
   const matches = spec.variant === "stable"
     ? release === spec.toolchain && commit === "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf" && date === "2026-11-25"
-    : release === "1.102.0-nightly" && commit === "c82ce15637153c025d29abbaff6035a177361788" && date === "2026-11-27";
+    : release === "1.102.0-nightly" && commit === "064405c5f7fbc7d41aa30b45da1e45a85777bd58" && date === "2026-12-02";
   if (!commit || !date || !matches) {
     throw new Error(`${spec.label}: invalid compiler receipt for ${spec.toolchain}`);
   }

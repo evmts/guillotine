@@ -1,0 +1,36 @@
+{
+  "name": "precompile_p256verify",
+  "category": "precompile",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-p256verify.json#precompile/p256verify",
+  "description": "P256VERIFY (0x0100, EIP-7951 Osaka secp256r1)",
+  "hardfork": "OSAKA",
+  "jit_eligible": false,
+  "block": {
+    "number": "0x1",
+    "timestamp": "0x1",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "gas_limit": "0x1000000",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0x0000000000000000000000000000000000000100",
+    "value": "0x0",
+    "input": "0xabababababababababababababababababababababababababababababababab474d0fa27e13db8e3cc654c6de6ebc97b812b63cefe3ca02debd8c8d3db5e2ad4fce5d4578e723626b5007cc54a2cafa2161ff123ab7af2a25c29c9c7405b3896ff03b949241ce1dadd43519e6960e0a85b41a69a05c328103aa2bce1594ca163c4f753a55bf01dc53f6c0b0c7eee78b40c6ff7d25a96e2282b989cef71c144a",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

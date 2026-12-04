@@ -1,7 +1,7 @@
 {
   "name": "push0_proxy",
   "category": "mainnet",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/push0_proxy.json#push0_proxy",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/push0_proxy.json#push0_proxy",
   "description": "Minimal PUSH0 proxy delegatecall",
   "hardfork": "OSAKA",
   "jit_eligible": false,

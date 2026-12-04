@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "evm2_fixture_rev": "e80df9c46a82",
+  "evm2_fixture_rev": "3f3238d4ec87",
   "workloads": [
     {
       "name": "snailtracer",
       "category": "classic",
       "hardfork": "CANCUN",
       "jit_eligible": true,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/snailtracer.json#snailtracer",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/snailtracer.json#snailtracer",
       "description": "Snailtracer ray-tracing compute benchmark (~235M gas, Cancun)",
       "file": "snailtracer.json"
     },
@@ -16,7 +16,7 @@
       "category": "classic",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/erc20_transfer.json#erc20_transfer",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/erc20_transfer.json#erc20_transfer",
       "description": "5,000 sequential ERC20 transfers (storage + logs)",
       "file": "erc20_transfer.json"
     },
@@ -25,7 +25,7 @@
       "category": "classic",
       "hardfork": "OSAKA",
       "jit_eligible": true,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/hash_10k.json#hash_10k",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/hash_10k.json#hash_10k",
       "description": "10,000 sequential Keccak256 hashes",
       "file": "hash_10k.json"
     },
@@ -34,7 +34,7 @@
       "category": "classic",
       "hardfork": "OSAKA",
       "jit_eligible": true,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/fibonacci-calldata.json#fibonacci-calldata",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/fibonacci-calldata.json#fibonacci-calldata",
       "description": "Fibonacci computation via calldata",
       "file": "fibonacci.json"
     },
@@ -43,7 +43,7 @@
       "category": "classic",
       "hardfork": "OSAKA",
       "jit_eligible": true,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/factorial.json#factorial",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/factorial.json#factorial",
       "description": "Iterative factorial loop",
       "file": "factorial.json"
     },
@@ -52,7 +52,7 @@
       "category": "classic",
       "hardfork": "OSAKA",
       "jit_eligible": true,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/bswap64.json#bswap64",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/bswap64.json#bswap64",
       "description": "64-bit byte-swap bitwise stress test",
       "file": "bswap64.json"
     },
@@ -61,7 +61,7 @@
       "category": "classic",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/counter.json#counter",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/counter.json#counter",
       "description": "Minimal counter increment (measures baseline per-tx overhead)",
       "file": "counter.json"
     },
@@ -70,7 +70,7 @@
       "category": "mainnet",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/weth.json#weth",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/weth.json#weth",
       "description": "Mainnet WETH9 contract call",
       "file": "weth.json"
     },
@@ -79,7 +79,7 @@
       "category": "mainnet",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/usdc_proxy.json#usdc_proxy",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/usdc_proxy.json#usdc_proxy",
       "description": "Mainnet USDC proxy (DELEGATECALL + storage)",
       "file": "usdc_proxy.json"
     },
@@ -88,7 +88,7 @@
       "category": "mainnet",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/fiat_token.json#fiat_token",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/fiat_token.json#fiat_token",
       "description": "Mainnet USDC FiatTokenV2 execution",
       "file": "fiat_token.json"
     },
@@ -97,7 +97,7 @@
       "category": "mainnet",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/uniswap_v2_pair.json#uniswap_v2_pair",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/uniswap_v2_pair.json#uniswap_v2_pair",
       "description": "Mainnet Uniswap V2 pair execution",
       "file": "uniswap_v2_pair.json"
     },
@@ -106,7 +106,7 @@
       "category": "mainnet",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/uniswap_v3_pool.json#uniswap_v3_pool",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/uniswap_v3_pool.json#uniswap_v3_pool",
       "description": "Mainnet Uniswap V3 pool execution",
       "file": "uniswap_v3_pool.json"
     },
@@ -115,7 +115,7 @@
       "category": "mainnet",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/seaport.json#seaport",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/seaport.json#seaport",
       "description": "Mainnet OpenSea Seaport large-bytecode call (cold vs warm test)",
       "file": "seaport.json"
     },
@@ -124,7 +124,7 @@
       "category": "mainnet",
       "hardfork": "CANCUN",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/curve-stableswap-2pool.json#curve-stableswap-2pool",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/curve-stableswap-2pool.json#curve-stableswap-2pool",
       "description": "Curve StableSwap 2pool math (Cancun)",
       "file": "curve_stableswap.json"
     },
@@ -133,7 +133,7 @@
       "category": "mainnet",
       "hardfork": "CANCUN",
       "jit_eligible": true,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/burntpix.json#burntpix",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/burntpix.json#burntpix",
       "description": "BurntPix heavy on-chain pixel/SVG generation (Cancun)",
       "file": "burntpix.json"
     },
@@ -142,7 +142,7 @@
       "category": "mainnet",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/push0_proxy.json#push0_proxy",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/push0_proxy.json#push0_proxy",
       "description": "Minimal PUSH0 proxy delegatecall",
       "file": "push0_proxy.json"
     },
@@ -151,7 +151,7 @@
       "category": "precompile",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-ecrecover.json#precompile/ecrecover",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-ecrecover.json#precompile/ecrecover",
       "description": "ECRECOVER (0x01) secp256k1 signature recovery",
       "file": "precompile_ecrecover.json"
     },
@@ -160,7 +160,7 @@
       "category": "precompile",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-sha256.json#precompile/sha256/size_1024",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-sha256.json#precompile/sha256/size_1024",
       "description": "SHA256 (0x02) 1 KiB cryptographic hash precompile",
       "file": "precompile_sha256.json"
     },
@@ -169,7 +169,7 @@
       "category": "precompile",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-modexp.json#precompile/modexp/mod_odd_256b_exp_1024",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-modexp.json#precompile/modexp/mod_odd_256b_exp_1024",
       "description": "MODEXP (0x05) 256-byte odd modulus, 1024-bit exponent",
       "file": "precompile_modexp.json"
     },
@@ -178,7 +178,7 @@
       "category": "precompile",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-bn254.json#precompile/bn254/pairing",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-bn254.json#precompile/bn254/pairing",
       "description": "BN254 (0x08) elliptic curve pairing check",
       "file": "precompile_bn254_pairing.json"
     },
@@ -187,9 +187,144 @@
       "category": "precompile",
       "hardfork": "OSAKA",
       "jit_eligible": false,
-      "source": "alloy-rs/evm2@e80df9c46a82:data/precompile-bls12-381.json#precompile/bls12_381/g1_add",
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-bls12-381.json#precompile/bls12_381/g1_add",
       "description": "BLS12-381 (0x0b) G1 point addition (EIP-2537)",
       "file": "precompile_bls12_381.json"
+    },
+    {
+      "name": "precompile_kzg",
+      "category": "precompile",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-kzg-point-evaluation.json#precompile/kzg_point_evaluation",
+      "description": "KZG point evaluation (0x0a, EIP-4844)",
+      "file": "precompile_kzg.json"
+    },
+    {
+      "name": "precompile_p256verify",
+      "category": "precompile",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/precompile-p256verify.json#precompile/p256verify",
+      "description": "P256VERIFY (0x0100, EIP-7951 Osaka secp256r1)",
+      "file": "precompile_p256verify.json"
+    },
+    {
+      "name": "onchain_lm_v2",
+      "category": "mainnet",
+      "hardfork": "CANCUN",
+      "jit_eligible": true,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/onchain-lm-v2.json#onchain_lm_v2",
+      "description": "On-chain LLM v2 inference (34 accounts, EXTCODECOPY + signed math, Cancun)",
+      "file": "onchain_lm_v2.json"
+    },
+    {
+      "name": "aggregation_router_v6",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/aggregation_router_v6.json#aggregation_router_v6",
+      "description": "1inch AggregationRouterV6 (24 KB bytecode, 48 call frames)",
+      "file": "aggregation_router_v6.json"
+    },
+    {
+      "name": "universal_router",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/universal_router.json#universal_router",
+      "description": "Uniswap Universal Router multi-call DeFi execution",
+      "file": "universal_router.json"
+    },
+    {
+      "name": "entry_point_v0_7",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/entry_point_v0_7.json#entry_point_v0_7",
+      "description": "ERC-4337 Account Abstraction EntryPoint v0.7",
+      "file": "entry_point_v0_7.json"
+    },
+    {
+      "name": "curve_tricrypto2",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/curve_tricrypto2.json#curve_tricrypto2",
+      "description": "Curve TriCrypto2 Newton math (13 call frames)",
+      "file": "curve_tricrypto2.json"
+    },
+    {
+      "name": "balancer_vault",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/balancer_vault.json#balancer_vault",
+      "description": "Balancer V2 Vault swap execution",
+      "file": "balancer_vault.json"
+    },
+    {
+      "name": "succinct_staking",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/succinct_staking.json#succinct_staking",
+      "description": "Succinct Staking mainnet contract execution",
+      "file": "succinct_staking.json"
+    },
+    {
+      "name": "uniswap_v4_pool_manager",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/uniswap_v4_pool_manager.json#uniswap_v4_pool_manager",
+      "description": "Uniswap V4 PoolManager singleton (EIP-1153 transient storage)",
+      "file": "uniswap_v4_pool_manager.json"
+    },
+    {
+      "name": "curve_3pool",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/curve_3pool.json#curve_3pool",
+      "description": "Curve 3pool swap math",
+      "file": "curve_3pool.json"
+    },
+    {
+      "name": "usdt",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/usdt.json#usdt",
+      "description": "Mainnet Tether USDT transfer",
+      "file": "usdt.json"
+    },
+    {
+      "name": "univ2_router",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/univ2_router.json#univ2_router",
+      "description": "Uniswap V2 Router execution",
+      "file": "univ2_router.json"
+    },
+    {
+      "name": "airdrop",
+      "category": "mainnet",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/airdrop.json#airdrop",
+      "description": "Mainnet batch airdrop claim",
+      "file": "airdrop.json"
+    },
+    {
+      "name": "bswap64_opt",
+      "category": "classic",
+      "hardfork": "OSAKA",
+      "jit_eligible": true,
+      "source": "alloy-rs/evm2@3f3238d4ec87:data/bswap64_opt.json#bswap64_opt",
+      "description": "Optimized 64-bit byte-swap compute benchmark",
+      "file": "bswap64_opt.json"
     },
     {
       "name": "loop_arithmetic",
@@ -226,6 +361,51 @@
       "source": "guillotine/bench/compare (synthetic hot-loop)",
       "description": "256 nested STATICCALL frames to child contract returning 42",
       "file": "loop_staticcall.json"
+    },
+    {
+      "name": "cold_large_contract",
+      "category": "stress",
+      "hardfork": "OSAKA",
+      "jit_eligible": true,
+      "source": "guillotine/bench/compare (critique: 24KB cold 1-shot preprocessing)",
+      "description": "~19.9 KB EIP-170 contract (180 basic blocks), single jump to tail block (cold analysis test)",
+      "file": "cold_large_contract.json"
+    },
+    {
+      "name": "loop_keccak_unique",
+      "category": "stress",
+      "hardfork": "OSAKA",
+      "jit_eligible": true,
+      "source": "guillotine/bench/compare (critique: non-memoizable chained Keccak)",
+      "description": "2,048 chained unique KECCAK256(h || i) hashes (0% static-cache hit rate)",
+      "file": "loop_keccak_unique.json"
+    },
+    {
+      "name": "loop_transient_storage",
+      "category": "stress",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "guillotine/bench/compare (EIP-1153 flash-accounting loop)",
+      "description": "2,048 EIP-1153 TLOAD/TSTORE cycles across 8 rotating slots (Uniswap V4 pattern)",
+      "file": "loop_transient_storage.json"
+    },
+    {
+      "name": "deep_call_revert",
+      "category": "stress",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "guillotine/bench/compare (critique: nested CALL + journal rollback)",
+      "description": "32-deep recursive CALL chain with 64 SSTOREs unwound by leaf REVERT",
+      "file": "deep_call_revert.json"
+    },
+    {
+      "name": "loop_create2_deploy",
+      "category": "stress",
+      "hardfork": "OSAKA",
+      "jit_eligible": false,
+      "source": "guillotine/bench/compare (critique: dynamic CREATE2 unique bytecode)",
+      "description": "32 CREATE2 deployments with unique runtime code_hash + immediate STATICCALL",
+      "file": "loop_create2_deploy.json"
     }
   ]
 }

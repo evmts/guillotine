@@ -6,10 +6,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a82" }
-evm2-jit-context = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a82", optional = true }
-evm2-jit-llvm = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a82", optional = true }
-evm2-jit-runtime = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a82", optional = true, features = ["llvm"] }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87" }
+evm2-jit-context = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87", optional = true }
+evm2-jit-llvm = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87", optional = true }
+evm2-jit-runtime = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87", optional = true, features = ["llvm"] }
 alloy-consensus = { version = "2", default-features = false }
 alloy-primitives = { version = "1.6", features = ["map-foldhash"] }
 serde = { version = "1", features = ["derive"] }

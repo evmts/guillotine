@@ -1,7 +1,7 @@
 {
   "name": "fiat_token",
   "category": "mainnet",
-  "source": "alloy-rs/evm2@e80df9c46a82:data/fiat_token.json#fiat_token",
+  "source": "alloy-rs/evm2@3f3238d4ec87:data/fiat_token.json#fiat_token",
   "description": "Mainnet USDC FiatTokenV2 execution",
   "hardfork": "OSAKA",
   "jit_eligible": false,
