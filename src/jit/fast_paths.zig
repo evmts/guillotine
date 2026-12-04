@@ -120,6 +120,11 @@ fn releaseOperand(cg: *Codegen, operand: Operand) void {
     }
 }
 
+comptime {
+    if (ctxOffset("memory_len") != ctxOffset("memory_ptr") + 8) @compileError("memory_ptr/memory_len must be adjacent");
+    if (ctxOffset("calldata_len") != ctxOffset("calldata_ptr") + 8) @compileError("calldata_ptr/calldata_len must be adjacent");
+}
+
 /// Branches to `slow` unless `offset + width <= length`, where the length is
 /// the context field at `len_field` and `width` is between 1 and 4095.
 fn boundsCheck(cg: *Codegen, offset: Operand, width: u32, len_field: u32, slow: Label) Error!void {
@@ -148,10 +153,46 @@ fn boundsCheck(cg: *Codegen, offset: Operand, width: u32, len_field: u32, slow: 
     }
 }
 
-/// `T.b` = the context pointer at `ptr_field` plus `offset`.
-fn address(cg: *Codegen, offset: Operand, ptr_field: u32) Error!void {
+/// Like `boundsCheck`, and simultaneously loads `ptr_field` into `T.b` via one `ldp`
+/// when `cmpConst` won't clobber `T.b`. Returns true when `T.b` already holds `ptr`.
+fn boundsCheckWithPtr(cg: *Codegen, offset: Operand, width: u32, ptr_field: u32, slow: Label) Error!bool {
     const e = &cg.e;
-    try e.ldr(T.b, R.ctx, ptr_field);
+    switch (offset) {
+        .constant => |value| {
+            const end = @as(u64, @intCast(value)) + width;
+            if (end < 4096) {
+                try e.ldp(T.b, T.a, R.ctx, @intCast(ptr_field), .offset);
+                try e.cmpImm(T.a, @intCast(end));
+                try cg.bcond(.lo, slow);
+                return true;
+            }
+            try e.ldr(T.a, R.ctx, ptr_field + 8);
+            try cg.cmpConst(T.a, end);
+            try cg.bcond(.lo, slow);
+            return false;
+        },
+        .limbs => |limbs| {
+            const high = try orLimbs(cg, &.{ limbs[1], limbs[2], limbs[3] });
+            if (high != zr) try cg.cbnz(high, slow);
+            try e.ldp(T.b, T.a, R.ctx, @intCast(ptr_field), .offset);
+            if (width == 1) {
+                try e.cmp(limbs[0], T.a);
+                try cg.bcond(.hs, slow);
+                return true;
+            }
+            try e.subsImm(T.a, T.a, width);
+            try cg.bcond(.lo, slow);
+            try e.cmp(limbs[0], T.a);
+            try cg.bcond(.hi, slow);
+            return true;
+        },
+    }
+}
+
+/// `T.b` = the context pointer at `ptr_field` (already in `T.b` if `ptr_loaded`) plus `offset`.
+fn addressWithLoaded(cg: *Codegen, offset: Operand, ptr_field: u32, ptr_loaded: bool) Error!void {
+    const e = &cg.e;
+    if (!ptr_loaded) try e.ldr(T.b, R.ctx, ptr_field);
     switch (offset) {
         .constant => |value| {
             const delta: u64 = @intCast(value);
@@ -163,18 +204,23 @@ fn address(cg: *Codegen, offset: Operand, ptr_field: u32) Error!void {
     }
 }
 
+/// `T.b` = the context pointer at `ptr_field` plus `offset`.
+fn address(cg: *Codegen, offset: Operand, ptr_field: u32) Error!void {
+    return addressWithLoaded(cg, offset, ptr_field, false);
+}
+
 /// Returns the displacement folded directly into `ldp`/`stp` (0 when `address()`
 /// must add the full offset to `T.b`), and loads `T.b` accordingly.
-fn addressForPair(cg: *Codegen, offset: Operand, ptr_field: u32) Error!i32 {
+fn addressForPair(cg: *Codegen, offset: Operand, ptr_field: u32, ptr_loaded: bool) Error!i32 {
     const e = &cg.e;
     if (offset == .constant) {
         const delta: u64 = @intCast(offset.constant);
         if (delta <= 488 and (delta & 7) == 0) {
-            try e.ldr(T.b, R.ctx, ptr_field);
+            if (!ptr_loaded) try e.ldr(T.b, R.ctx, ptr_field);
             return @intCast(delta);
         }
     }
-    try address(cg, offset, ptr_field);
+    try addressWithLoaded(cg, offset, ptr_field, ptr_loaded);
     return 0;
 }
 
@@ -183,15 +229,14 @@ pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
     const vs = &cg.vs;
     const e = &cg.e;
     const memory = kind == .mload;
+    const ptr_field = if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr");
     const offset = try offsetOf(cg, try cg.popVal());
     const dest = try vs.alloc4();
     const checked = memory and offset == .constant and @as(u64, @intCast(offset.constant)) + 32 <= cg.known_mem_bound;
     const slow: ?Label = if (checked) null else try cg.newLabel();
     const done: ?Label = if (checked) null else try cg.newLabel();
-    if (slow) |s| {
-        try boundsCheck(cg, offset, 32, if (memory) ctxOffset("memory_len") else ctxOffset("calldata_len"), s);
-    }
-    const disp = try addressForPair(cg, offset, if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr"));
+    const ptr_loaded = if (slow) |s| try boundsCheckWithPtr(cg, offset, 32, ptr_field, s) else false;
+    const disp = try addressForPair(cg, offset, ptr_field, ptr_loaded);
     // Big-endian word: the first eight bytes are the most significant limb.
     try e.ldp(dest[3], dest[2], T.b, disp, .offset);
     try e.ldp(dest[1], dest[0], T.b, disp + 16, .offset);
@@ -245,10 +290,16 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
     const slow: ?Label = if (checked) null else try cg.newLabel();
     const done: ?Label = if (checked) null else try cg.newLabel();
     const do_store: ?Label = if (!checked and word and offset == .limbs) try cg.newLabel() else null;
-    if (slow) |s| try boundsCheck(cg, offset, width, ctxOffset("memory_len"), s);
+    const ptr_loaded = if (slow) |s| blk: {
+        if (do_store == null) {
+            break :blk try boundsCheckWithPtr(cg, offset, width, ctxOffset("memory_ptr"), s);
+        }
+        try boundsCheck(cg, offset, width, ctxOffset("memory_len"), s);
+        break :blk false;
+    } else false;
     if (do_store) |lbl| cg.bind(lbl);
     if (word) {
-        const disp = try addressForPair(cg, offset, ctxOffset("memory_ptr"));
+        const disp = try addressForPair(cg, offset, ctxOffset("memory_ptr"), ptr_loaded);
         for (0..2) |half| {
             const index = 3 - 2 * half;
             const first = try swappedLimb(cg, value, index, T.a);
@@ -256,7 +307,7 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
             try e.stp(first, second, T.b, disp + @as(i32, @intCast(16 * half)), .offset);
         }
     } else {
-        try address(cg, offset, ctxOffset("memory_ptr"));
+        try addressWithLoaded(cg, offset, ctxOffset("memory_ptr"), ptr_loaded);
         var byte: Reg = zr;
         switch (value) {
             .constant => |constant| if (constant & 0xFF != 0) {
@@ -555,19 +606,32 @@ pub fn signedDivMod(cg: *Codegen, instr: analysis.Instr) Error!void {
 
     _ = try cg.popVal();
     _ = try cg.popVal();
+    const pos_const_div: ?u64 = if (divisor == .const_u256 and divisor.const_u256 >= 2 and divisor.const_u256 <= std.math.maxInt(i64))
+        @intCast(divisor.const_u256)
+    else
+        null;
     const a = try vs.toRegs(dividend);
-    const d = try vs.toRegs(divisor);
+    const d_regs: ?Limbs = if (pos_const_div != null and !modulo) null else try vs.toRegs(divisor);
     const dest = try vs.alloc4();
     const slow = try cg.newLabel();
     const done = try cg.newLabel();
     _ = try checkSigned64(cg, dividend, a, slow);
-    _ = try checkSigned64(cg, divisor, d, slow);
-    if (dividend != .const_u256) {
+    if (d_regs) |d| _ = try checkSigned64(cg, divisor, d, slow);
+    const can_overflow_min = dividend != .const_u256 and (divisor != .const_u256 or divisor.const_u256 == std.math.maxInt(u256));
+    if (can_overflow_min) {
         // INT64_MIN / -1 overflows `sdiv`: negating INT64_MIN sets V.
         try e.subs(T.a, zr, a[0]);
         try cg.bcond(.vs, slow);
     }
-    if (modulo) {
+    if (pos_const_div) |const_d| {
+        if (modulo) {
+            try lower.sdivConst64Into(vs, T.c, a[0], const_d);
+            try e.msub(dest[0], T.c, d_regs.?[0], a[0]);
+        } else {
+            try lower.sdivConst64Into(vs, dest[0], a[0], const_d);
+        }
+    } else if (modulo) {
+        const d = d_regs.?;
         try e.sdiv(T.a, a[0], d[0]);
         try e.msub(dest[0], T.a, d[0], a[0]);
         if (divisor != .const_u256) {
@@ -577,21 +641,25 @@ pub fn signedDivMod(cg: *Codegen, instr: analysis.Instr) Error!void {
         }
     } else {
         // SDIV by zero is 0, as the opcode requires.
-        try e.sdiv(dest[0], a[0], d[0]);
+        try e.sdiv(dest[0], a[0], d_regs.?[0]);
     }
     // Sign-extend the 64-bit result.
     try e.asrImm(dest[1], dest[0], 63);
     try e.mov(dest[2], dest[1]);
     try e.mov(dest[3], dest[1]);
     vs.release(a);
-    vs.release(d);
+    if (d_regs) |d| vs.release(d);
     try cg.slows.append(cg.allocator, .{
         .kind = .binary,
         .helper = instr.shape().helper,
         .entry = slow,
         .done = done,
         .count = 2,
-        .operands = .{ .{ .limbs = a }, .{ .limbs = d }, .{ .constant = 0 } },
+        .operands = .{
+            .{ .limbs = a },
+            if (d_regs) |d| .{ .limbs = d } else .{ .constant = divisor.const_u256 },
+            .{ .constant = 0 },
+        },
         .dest = dest,
         .top_home = vs.home(vs.len() + 1),
     });

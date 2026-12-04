@@ -531,6 +531,74 @@ pub fn signExtendConst(vs: *VStack, a: Limbs, byte_index: u8) Error!Limbs {
     return out;
 }
 
+pub const SignedMagic64 = struct {
+    magic: u64,
+    shift: u6,
+    add_dividend: bool,
+};
+
+/// Hacker's Delight Chapter 10-4 signed 64-bit division magic for positive `d >= 3`
+/// (not a power of two). Guarantees exact `@divTrunc(a, d)` for every `i64` `a`.
+pub fn signedMagic64(d: u64) SignedMagic64 {
+    const two63: u64 = @as(u64, 1) << 63;
+    const anc: u64 = two63 - 1 - (two63 % d);
+    var p: u32 = 63;
+    var q1: u64 = two63 / anc;
+    var r1: u64 = two63 - q1 * anc;
+    var q2: u64 = two63 / d;
+    var r2: u64 = two63 - q2 * d;
+    while (true) {
+        p += 1;
+        q1 <<= 1;
+        r1 <<= 1;
+        if (r1 >= anc) {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 <<= 1;
+        r2 <<= 1;
+        if (r2 >= d) {
+            q2 += 1;
+            r2 -= d;
+        }
+        const delta = d - r2;
+        if (!(q1 < delta or (q1 == delta and r1 == 0))) break;
+    }
+    const magic: u64 = q2 + 1;
+    return .{
+        .magic = magic,
+        .shift = @intCast(p - 64),
+        .add_dividend = (magic >> 63) != 0,
+    };
+}
+
+/// Emits signed 64-bit division `dst = @divTrunc(src, d)` for positive constant
+/// `2 <= d <= maxInt(i64)` without hardware `sdiv`. Clobbers `T.a` and `T.b`.
+pub fn sdivConst64Into(vs: *VStack, dst: Reg, src: Reg, d: u64) Error!void {
+    const e = vs.e;
+    if ((d & (d - 1)) == 0) {
+        const shift: u6 = @intCast(@ctz(d));
+        if (shift == 1) {
+            try e.lsrImm(T.a, src, 63);
+            try e.add(T.a, src, T.a);
+            try e.asrImm(dst, T.a, 1);
+            return;
+        }
+        try e.asrImm(T.a, src, 63);
+        try e.lsrImm(T.a, T.a, @intCast(64 - @as(u7, shift)));
+        try e.add(T.a, src, T.a);
+        try e.asrImm(dst, T.a, shift);
+        return;
+    }
+    const m = signedMagic64(d);
+    try e.movImm64(T.b, m.magic);
+    try e.smulh(T.a, src, T.b);
+    if (m.add_dividend) try e.add(T.a, T.a, src);
+    if (m.shift != 0) try e.asrImm(T.a, T.a, m.shift);
+    try e.lsrImm(T.b, src, 63);
+    try e.add(dst, T.a, T.b);
+}
+
 /// Unsigned 64-bit division or remainder by a non-power-of-two constant `d >= 3`
 /// using Granlund-Montgomery reciprocal multiplication (`umulh` + shifts, ~3-5 cycles
 /// instead of a 12-cycle `udiv`).
@@ -941,4 +1009,40 @@ test "fold matches u256 semantics at the edges" {
     try testing.expectEqual(@as(?u256, max_u256 - 0x7f), fold(0x0B, 0, 0x80));
     try testing.expectEqual(@as(?u256, max_u256), fold(0x1D, 4, max_u256));
     try testing.expectEqual(@as(?u256, null), fold(0x08, 1, 1));
+}
+
+test "signedMagic64 matches @divTrunc across edge values and random i64s" {
+    const divisors = [_]u64{
+        3, 5, 6, 7, 9, 10, 100, 1000, 0xea600, 1_000_000, 0x5fdfb0,
+        1_000_000_000_000_000_000, (@as(u64, 1) << 62) + 1, std.math.maxInt(i64),
+    };
+    var prng = std.Random.DefaultPrng.init(0x5A17_BEEF);
+    const rng = prng.random();
+    const edges = [_]i64{
+        std.math.minInt(i64), std.math.minInt(i64) + 1, -1_000_000_000, -1_000_001, -1_000_000,
+        -999_999, -10, -7, -3, -2, -1, 0, 1, 2, 3, 7, 10, 999_999, 1_000_000, 1_000_001,
+        1_000_000_000, std.math.maxInt(i64) - 1, std.math.maxInt(i64),
+    };
+    for (divisors) |d| {
+        const m = signedMagic64(d);
+        const d_i64: i64 = @intCast(d);
+        const m_i64: i64 = @bitCast(m.magic);
+        for (edges) |a| {
+            var q: i64 = @intCast((@as(i128, a) * @as(i128, m_i64)) >> 64);
+            if (m.add_dividend) q +%= a;
+            if (m.shift != 0) q >>= m.shift;
+            const sign: i64 = @intCast(@as(u64, @bitCast(a)) >> 63);
+            q +%= sign;
+            try testing.expectEqual(@divTrunc(a, d_i64), q);
+        }
+        for (0..500) |_| {
+            const a = rng.int(i64);
+            var q: i64 = @intCast((@as(i128, a) * @as(i128, m_i64)) >> 64);
+            if (m.add_dividend) q +%= a;
+            if (m.shift != 0) q >>= m.shift;
+            const sign: i64 = @intCast(@as(u64, @bitCast(a)) >> 63);
+            q +%= sign;
+            try testing.expectEqual(@divTrunc(a, d_i64), q);
+        }
+    }
 }

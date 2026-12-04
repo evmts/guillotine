@@ -411,6 +411,8 @@ pub fn analyze(
     var open: ?Open = null;
     // The PUSH right before the current instruction, in the same block.
     var pushed: ?Instr = null;
+    var forward_jumps: std.ArrayList(u16) = .empty;
+    defer forward_jumps.deinit(allocator);
     var pc: usize = 0;
     while (pc < code.len) {
         const instr = Instr.decode(code, kinds, @intCast(pc));
@@ -433,7 +435,11 @@ pub fn analyze(
         if (instr.kind == .jump or instr.kind == .jumpi) {
             if (before) |push| {
                 const target = push.immediate(code);
-                if (target <= instr.pc) markLoop(out, &block, target);
+                if (target <= instr.pc) {
+                    markLoop(out, &block, target);
+                } else if (instr.kind == .jump and target < code.len) {
+                    try forward_jumps.append(allocator, @intCast(target));
+                }
             }
         }
         if (instr.kind.terminates()) {
@@ -450,6 +456,11 @@ pub fn analyze(
         open = block;
     }
     if (open) |block| try out.blocks.append(allocator, block.close(code.len, true));
+    for (forward_jumps.items) |target| {
+        const index = out.destBlock(target) orelse continue;
+        const header = &out.blocks.items[index];
+        header.carry = carryOf(header.min_stack);
+    }
     return true;
 }
 
