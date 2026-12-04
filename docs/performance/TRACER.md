@@ -2,6 +2,9 @@
 
 The tracer system provides execution synchronization between the optimized Frame (dispatch-based) and a reference MinimalEvm (traditional interpreter), enabling validation of execution correctness.
 
+
+> **Performance (`StackPool` + zero-copy `ExecutionTrace`):** Step capture (`StructLogger`) uses a refcounted pool of reusable 32 KiB (`1,024`-word) stack slabs (staying inside `SmpAllocator`'s 32 KiB slab class to avoid kernel `mmap`/`munmap` storms), static comptime opcode-name literals, and O(1) pool rewind between transactions. On `AMD EPYC 7443P`, this accelerates `StructLogger` by **`5.9×`–`142×`** (`erc20_transfer` `420.2 → 38.0 ms` = `3.13×` faster than `evm2` v1.0.0 & `1.30×` faster than `revm` v43; `mainnet_1block` `1,601,738` exact opcodes `1,695.7 → 285.6 ms`), sweeping `evm2` on 6 / 6 contracts while maintaining 100% instruction-exact parity.
+
 ## Overview
 
 ```

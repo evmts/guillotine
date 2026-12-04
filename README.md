@@ -44,7 +44,24 @@ Reproducible, **in-process** comparison (zero CLI startup overhead, 3 interleave
 
 - **Cold first-run (`#1` on 25 / 25 workloads on both Apple M3 Max and Linux x86_64):** Apple M3 Max **`2.68×`** geomean vs `revm` / **`2.19×`** vs `evm2` (`seaport` **`1.04 µs`**, `fiat_token` **`875 ns`**, `uniswap_v3_pool` **`13.50 µs`**, `snailtracer` **`28.90 ms`**); Linux x86_64 (`AMD EPYC 7443P`, pinned CPU 28) **`2.50×`** vs `revm` / **`1.68×`** vs `evm2-nightly-tco` (`--cfg tco`) / **`1.96×`** vs `evm2-stable-packed`.
 - **Linux x86_64 warm interpreter (`#1` on 25 / 25 workloads):** **`2.33×`** geomean vs `revm` / **`1.68×`** vs `evm2-nightly-tco` / **`2.02×`** vs `evm2-stable-packed` (`loop_staticcall` **`22.49 µs`** vs `evmone-baseline` `44.66 µs` and `evm2-nightly-tco` `50.71 µs`).
-- **Tier 2 Native JIT on Apple M3 Max (`guillotine-jit`, zero LLVM, `#1` on 25 / 25 vs `evm2-jit` LLVM 23 & `revmc` LLVM 22):** `snailtracer` **`11.54 ms`** (`461 µs` compile vs `revmc` `19.29 ms` / `6.18 s` and `evm2-jit` `20.10 ms` / `1.72 s`), `burntpix` **`6.53 ms`** (`909 µs` compile vs `evm2-jit` `7.57 ms` / `2.11 s`), `uniswap_v3_pool` **`2.25 µs`** (`896 µs` compile vs `revmc` `5.54 µs` / `1.44 s`), `curve_stableswap` **`16.96 µs`** (`108 µs` compile vs `revmc` `23.54 µs` / `337 ms`), `erc20_transfer` **`3.49 ms`** (`101 µs` compile vs `revmc` `3.70 ms` / `263 ms`) — compiling **1,000×–13,000× faster** than LLVM. *(Linux x86_64 JIT competitor binaries require LLVM 22/23 and are not built on the Linux host.)*
+- **Tier 2 Native JIT on Apple M3 Max (`guillotine-jit`, zero LLVM, `#1` on 25 / 25 vs `evm2-jit` LLVM 23 & `revmc` LLVM 22):** `snailtracer` **`11.54 ms`** (`461 µs` compile vs `revmc` `19.29 ms` / `6.18 s` and `evm2-jit` `20.10 ms` / `1.72 s`), `burntpix` **`6.53 ms`** (`909 µs` compile vs `evm2-jit` `7.57 ms` / `2.11 s`), `uniswap_v3_pool` **`2.25 µs`** (`896 µs` compile vs `revmc` `5.54 µs` / `1.44 s`), `curve_stableswap` **`16.96 µs`** (`108 µs` compile vs `revmc` `23.54 µs` / `337 ms`), `erc20_transfer` **`3.49 ms`** (`101 µs` compile vs `revmc` `3.70 ms` / `263 ms`) — compiling **1,000×–13,000× faster** than LLVM. On Linux x86_64 (`AMD EPYC 7443P`, commit `a6fdbea3`), Guillotine Tier 2 JIT also beats `evm2` LLVM 23.1.7 JIT in warm geomean across **all 66 workloads** (**52 / 66 wins, `1.04×` geomean**; pure bytecode **45 / 59, `1.01×`**) while compiling **`673×` faster** and sweeping **59 / 59 cold (`131.7×`)**.
+
+### Full-Stack Benchmark Highlights (`a6fdbea3` + surgical fixes, Linux x86_64 & Apple M3 Max)
+
+All suites enforce a **0-tolerance differential parity gate** (`success`, exact `gas_used`, byte-for-byte `output` / `BundleState` / receipts). Interactive charts, full per-workload tables, methodology, and live browser/container runners: **[benchmarks.tevm.sh](https://benchmarks.tevm.sh)**.
+
+| Suite | Headline Result | vs. Baseline / Peers |
+| :--- | :--- | :--- |
+| **`alloy-rs/evm2` v1.0.0 Criterion** (31 contracts + 10-block replay, ON/ON) | **31 / 31 warm wins (`1.60×` vs `evm2` TCO, `2.82×` vs `revm`)** | **`2.91×`** faster cold geomean (`fiat_token` `10.5×`, `seaport` `8.8×`); 10-block replay **`129.89 ms`** ON / `139.56 ms` OFF (`1.37×`–`1.48×` vs `revm`) |
+| **45-Workload `bench/compare/`** (Linux x86_64, Keccak OFF) | **44 / 45 warm (`1.63×` vs `evm2` TCO, `2.33×` vs `revm`)** | Cold **37 / 45 (`1.47×`)**; `P256VERIFY` **`47.0 µs`** (`3.73×` speedup, `1.04×` vs `evm2`), `KZG` **`803.9 µs`** (`1.47×`, `1.03×`), `CREATE2` cold **`58.6 µs`** (`1.08×`) |
+| **66-Workload x86_64 JIT vs `evm2` LLVM 23.1.7** | **52 / 66 warm wins (`1.04×` geomean)** · **65 / 66 cold** | Pure bytecode **45 / 59 (`1.01×`)**, Criterion 31 **28 / 31 (`1.60×`)**, 3rd-party `evm-bench` **4 / 5 (`1.20×`)**, **`673×` faster compile** |
+| **Apple M3 Max ARM64 JIT vs `evm2` LLVM 23.1.6** | **15 / 15 clean sweep (`1.41×` run, `2,649×` compile)** | Warm T1 **43 / 45 (`1.55×` vs `evm2`, `2.29×` vs `revm`)**, `3.98 MiB` median Peak RSS (`10.4×` lower max than `evm2`) |
+| **100-Block Mainnet Osaka Cold-Start JIT (Reth, zero pre-JIT)** | **#1 Cold: 1-core Guillotine JIT `1,461.3 ms` (`2,035 MGas/s`, `303 MiB`)** | Beats **9-core `evm2` LLVM 23 Async JIT** (`1,607 ms` cold / `1,481 ms` warm / `864 MiB`), `evm2` TCO (`1,580 ms`), and `revm` (`2,208 ms`); 10-block Reth JIT **`126.3 ms`** (`+16.2%` vs 5c LLVM) |
+| **Foundry 6-Way** (`solady`, `v4-core`, `morpho-blue`, `spark-psm`, 2,356 tests) | **#1 on 4 / 4 suites: `guillotine-jit` `1.52×` total wall vs `evm2` TCO** | `guillotine-interp` (JIT OFF) **`1.16×` total wall** vs `evm2` TCO (`fallback=0`, 0 gas diffs across 112 deterministic tests) |
+| **Multi-Core 1→16T & Tracing (`CallTracer` + `StructLogger`)** | **`40.68 GGas/s` @ 16T** · **`CallTracer` 9 / 9 #1** · **`StructLogger` 6 / 6 vs `evm2`** | Reusable 32 KiB `StackPool` speeds `StructLogger` **`5.9×`–`142×`** (`erc20_transfer` **`38.0 ms`** = `3.13×` vs `evm2`, `1.30×` vs `revm`; 1.60M mainnet opcodes `285.6 ms`) |
+| **OP Stack / Base L2 vs `op-revm` v20.0.0** (wei-for-wei parity) | **FastLZ / Isthmus 4 / 4 (`1.17×`–`1.88×`)** · **5 / 8 L2 txs win** | Zero-thread-spawn `evm_host` speeds deposits up to **`29.6×`** (`op_deposit_eth_mint` `1.93 µs`, `base_fjord_p256verify` **`53.6 µs` = `4.18×` vs `op-revm`**) |
+| **Tevm / Bun FFI & Lazy KZG Cold CLI** | **Native CLI `1.66 ms` (`1,105×` faster)** · **Bun AOT `14.09 ms` (`132×`)** | `+1.02–1.11 µs` `bun:ffi` overhead; 100-iter Solidity suite in Bun AOT (`42.9 ms`) beats stock `forge-revm` (`52.3 ms`); Uniswap V3 burst **`70.7k swaps/s`** |
+| **Adversarial DoS (10×10) & Binary Size Pareto** | **T1 worst-case floor `131.7 MGas/s`** (`+36%` vs `evm2`/`revm`) | `dos_jumpdest_24kb`: **`1.44 ms`** vs LLVM 23 **`22.76 s`** (`15,787×`); `guillotine-mini` WASM **`553.5 KB`** (`157.4 KB` brotli) |
 
 Full warm, cold, Linux x86_64 (expanded 45-workload suite with Peak RSS), Tier 2 JIT, `alloy-rs/evm2` v1.0.0 Criterion harness integration, and differential audit tables: [bench/compare/RESULTS.md](bench/compare/RESULTS.md) · [bench/compare/EVM2_CRITERION.md](bench/compare/EVM2_CRITERION.md) · [bench/compare/report.html](bench/compare/report.html) · [bench/compare/README.md](bench/compare/README.md).
 
@@ -110,6 +127,7 @@ $ ETHEREUM_RPC_URL=https://... node bench/blocks/fetch.mjs --start 26498000 --co
 $ node bench/build-evm2.mjs blocks
 $ node bench/blocks/run-all.mjs --iterations 5 --warmup 1     # single-threaded 100-block replay
 $ zig build bench-blocks -- --threads 8 --iterations 5 --warmup 1  # opt-in deterministic Block-STM replay
+$ zig build bench-rust-bridge bench-l2-arbitrum               # remade Rust, CLI, and L2 suites (bench/{rust,cli,l2}-suite/)
 ```
 
 ## Verification & Testing

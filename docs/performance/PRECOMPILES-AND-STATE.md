@@ -1,6 +1,6 @@
 # Precompiles, Crypto, and Hot-Path State Optimization Spec
 
-> **Status:** Implemented on `main` (verified at `e2a19f64` — `precompile_ecrecover` `26.62 µs`, `precompile_sha256` `959 ns`, `precompile_bls12_381` `3.67 µs`, `precompile_bn254_pairing` `458.90 µs`, `precompile_modexp` `944.88 µs`, `loop_staticcall` `21.46 µs`, precompile geomean `1.68×` vs `revm`)
+> **Status:** Implemented on `main` (updated at `a6fdbea3` — `P256VERIFY` `47.0 µs` x86_64 / `45.3 µs` M3 Max [`3.7×` speedup, beats `evm2`], `KZG` `803.9 µs` [`1.47×`, beats `evm2`] with lazy setup init [`1,105×` faster cold CLI]; originally verified at `e2a19f64` — `precompile_ecrecover` `26.62 µs`, `precompile_sha256` `959 ns`, `precompile_bls12_381` `3.67 µs`, `precompile_bn254_pairing` `458.90 µs`, `precompile_modexp` `944.88 µs`, `loop_staticcall` `21.46 µs`, precompile geomean `1.68×` vs `revm`)
 > **Scope:** `lib/voltaire/src/crypto/`, `lib/voltaire/src/precompiles/`, `src/evm.zig`, `src/tx_runner.zig`, `src/storage/`, `bench/blocks/main.zig`
 
 ---

@@ -109,6 +109,15 @@ Offline in-memory EVM replay of blocks `26,498,000`–`26,498,099` (Osaka, `29,5
 
 See [Three-tier adaptive execution](/concepts/three-tier-execution), [Benchmarks and native JIT](/guides/benchmarks-and-jit), and `bench/compare/RESULTS.md` for full warm, cold, 100-block, and Tier 2 JIT tables.
 
+### Latest Full-Stack Verification (`a6fdbea3` + surgical fixes)
+
+Live interactive dashboard: **[benchmarks.tevm.sh](https://benchmarks.tevm.sh)**.
+
+- **`alloy-rs/evm2` v1.0.0 Criterion (31 contracts + 10-block replay, Linux x86_64):** **31 / 31 warm wins (`1.60×` vs `evm2` nightly `--cfg tco`, `2.82×` vs `revm`)**, **`2.91×` cold geomean speedup**, 10-block replay **`129.89 ms`** ON / `139.56 ms` OFF.
+- **Zero-LLVM Tier 2 JIT vs `evm2` LLVM 23:** **52 / 66 warm wins (`1.04×` geomean, `673×` faster compile)** on Linux x86_64 (`45 / 59` pure bytecode `1.01×`, `59 / 59` cold `131.7×`) and **15 / 15 clean sweep (`1.41×` run, `2,649×` compile)** on Apple M3 Max ARM64.
+- **Real-world node & toolchain integrations:** 100-block Osaka Cold-Start JIT (Reth) **`1,461.3 ms`** cold on 1 core (beats 9-core `evm2` LLVM 23 Async JIT `1,607 ms` & `revm` `2,208 ms`); Foundry 6-way **`1.52×`** total wall (`guillotine-jit`, #1 on 4 / 4 suites, 2,356 tests) and **`1.16×`** (`guillotine-interp`); Multi-Core 16T **`40.68 GGas/s`**; `StructLogger` **`5.9×`–`142×`** faster (`6 / 6` vs `evm2`); OP Stack / Base L2 **`29.6×`** faster deposits (`5 / 8` vs `op-revm v20.0.0`); lazy KZG cold CLI **`1.66 ms`** native / **`14.09 ms`** Bun AOT.
+
+
 ### In-repo ReleaseFast runner (`zig build bench`, x86_64 Linux)
 
 | Workload | Guillotine median | Reference |
