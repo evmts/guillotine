@@ -259,9 +259,23 @@ One classic VM technique worth experimenting with in Guillotine is turning the i
 
 The catch is that a register IR overlaps heavily with what our fusions, register-pinned `t0..t3`, and Tier 2 JIT (`vstack.zig`) already do. In Tier 1, register instructions also carry source and destination register indices, which makes each schedule item wider and cuts how many instructions fit in a 64-byte L1 cache line. It is hard to predict the real net speedup on top of `preserve_none` and fusions without building it and measuring, especially for warm interpreter-only targets like WebAssembly, so it is an experiment we want to run properly.
 
-## 6. Verification and testing
+## 6. Verification, Guillotine Mini lockstep debugging, and testing
 
-Fast EVM code is useless if it diverges on an edge case. Every tier in Guillotine runs behind the same verification suite:
+Fast EVM code is useless if it diverges on an edge case. The hardest part of building an aggressive interpreter with fused schedules, basic-block gas batching, unchecked `_unsafe` stack handlers, and register-pinned `t0..t3` is debugging when something goes wrong. A tiny off-by-one bug in a fusion can corrupt one stack word 5,000 instructions before the transaction reverts or produces the wrong state root, and trying to diagnose that from a final receipt diff is miserable.
+
+### Running Guillotine Mini alongside Guillotine in debug mode
+
+To make aggressive optimization safe, we built [Guillotine Mini](https://github.com/evmts/guillotine-mini) (embedded in-repo as [`MinimalEvm`](https://github.com/evmts/guillotine/blob/main/src/tracer/minimal_evm.zig)), a plain, unoptimized `while` + `switch` interpreter over raw bytecode. It has no fusions, no schedule preprocessing, and no gas batching, and it validates gas and stack bounds on every single instruction.
+
+In Debug, `ReleaseSafe`, and `-Denable-tracing` builds, [`Tracer`](https://github.com/evmts/guillotine/blob/main/src/tracer/tracer.zig) runs `MinimalEvm` as a live sidecar next to `Frame`. Because Guillotine's fused schedule does not map 1-to-1 to raw bytecode PCs, [`minimal_evm_sync.zig`](https://github.com/evmts/guillotine/blob/main/src/tracer/minimal_evm_sync.zig) maps every opcode at compile time (`instructionsCovered`) to the exact number of bytecode steps the sidecar needs to take: 1 step for regular opcodes, 2 for 2-op fusions like `PUSH_ADD_INLINE` or `AND_MASK160`, 3 for 3-op fusions like `ISZERO_JUMPI` or `PUSH_ADD_DUP1_INLINE`, and 0 for schedule-only markers like `BLOCK_BEGIN`. Adding a new synthetic opcode without mapping it in `minimal_evm_sync.zig` is a compile error.
+
+![Lockstep sidecar validation between Guillotine Frame and Guillotine Mini](/images/how-the-fastest-evm-works/diagram-guillotine-mini-lockstep.png)
+
+After every handler, the tracer compares `Frame` and `MinimalEvm` word-for-word on the stack (`stack_divergence`), checks remaining gas at basic-block boundaries (`gas_divergence`), validates schedule item tags (`handler_mismatch`), and checks exit status (`exit_divergence`). Whenever we add a fusion, change `preserve_none` spilling, or touch block stack bounds, any bug surfaces on the exact opcode where it first happened instead of thousands of instructions later. In untraced `ReleaseFast` builds, `N.before` and `Tracer.assert` compile away completely to zero bytes and zero instructions.
+
+### Test suites and formal verification
+
+On top of the lockstep sidecar, every tier in Guillotine runs behind the same verification suite:
 
 - `66,652 / 66,652` (100%) official [Ethereum Execution Spec Tests](https://github.com/ethereum/execution-spec-tests) (`tests@v21.0.3`, Frontier through Osaka) passing with fusions on, fusions off, Tier 0 forced, and Tier 2 JIT enabled.
 - `29,560 / 29,560` mainnet transactions across 100 Osaka blocks with zero gas diffs, plus post-state MPT root parity inside [Reth](https://github.com/paradigmxyz/reth) (`0xc75e878a…6ccf4`).
