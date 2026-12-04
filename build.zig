@@ -223,24 +223,21 @@ pub fn build(b: *std.Build) void {
     const test_verbose = b.option(bool, "test-verbose", "Print every EEST state-test failure (state-tests)") orelse false;
 
     // Unit tests from src/root.zig (same imports as evm_mod; dedicated root
-    // module when -Dstrip is set so evm_mod itself stays unstripped for callers).
-    const unit_tests_mod = if (strip_debug) |strip| blk: {
-        const m = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = strip,
-        });
-        m.addImport("voltaire", modules.primitives_mod);
-        m.addImport("crypto", modules.crypto_mod);
-        m.addImport("precompiles", modules.precompiles_mod);
-        m.addImport("build_options", options_mod);
-        if (bn254_lib) |bn254| {
-            m.linkLibrary(bn254);
-            m.addIncludePath(b.path("lib/ark"));
-        }
-        break :blk m;
-    } else modules.evm_mod;
+    // module so -Dstrip applies only to the test root, never shared evm_mod).
+    const unit_tests_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip_debug,
+    });
+    unit_tests_mod.addImport("voltaire", modules.primitives_mod);
+    unit_tests_mod.addImport("crypto", modules.crypto_mod);
+    unit_tests_mod.addImport("precompiles", modules.precompiles_mod);
+    unit_tests_mod.addImport("build_options", options_mod);
+    if (bn254_lib) |bn254| {
+        unit_tests_mod.linkLibrary(bn254);
+        unit_tests_mod.addIncludePath(b.path("lib/ark"));
+    }
     const unit_tests = b.addTest(.{
         .name = "unit-tests",
         .root_module = unit_tests_mod,
@@ -439,7 +436,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/jit/root.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = strip_debug,
     });
     const jit_exec_tests = b.addTest(.{
         .name = "jit-exec-tests",
@@ -494,6 +490,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("test/jit/bench.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip_debug,
         }),
         .use_llvm = true,
     });

@@ -274,8 +274,13 @@ pub const Codegen = struct {
     fn prologue(self: *Codegen) Error!void {
         const e = &self.e;
         for (saved) |reg| try e.push(reg);
-        // Return address + six pushes = 56 bytes; 8 more align rsp to 16.
-        try e.aluRI(.sub, .rsp, 120);
+        // Save the caller-aligned rsp and align the 128-byte scratch frame to 32
+        // bytes so ctx.stack_ptr (`[*]align(32) u256`) in slow stubs is always
+        // 32-byte aligned regardless of the caller's stack frame alignment.
+        try e.movRR(.rax, .rsp);
+        try e.aluRI(.sub, .rsp, 160);
+        try e.aluRI(.@"and", .rsp, -32);
+        try e.store(.rsp, 128, .rax);
         try e.movRR(R.ctx, .rdi);
         try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
@@ -306,7 +311,7 @@ pub const Codegen = struct {
         try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
         try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
         try e.store32(R.ctx, ctxOffset("exit_code"), .rax);
-        try e.aluRI(.add, .rsp, 120);
+        try e.load(.rsp, .rsp, 128);
         var index = saved.len;
         while (index > 0) : (index -= 1) try e.pop(saved[index - 1]);
         try e.ret();
@@ -944,7 +949,9 @@ pub const Codegen = struct {
         const e = &self.e;
         for (self.mcopy_stubs.items) |stub| {
             self.bind(stub.entry);
-            try e.aluRI(.sub, .rsp, 144);
+            // 160 = 5 * 32 keeps rsp both 32-byte aligned (for ctx.stack_ptr)
+            // and 16-byte aligned (for the C ABI helper call).
+            try e.aluRI(.sub, .rsp, 160);
             try lower.Stack.storeSlotTo(e, .rsp, 0, stub.dest_op);
             try lower.Stack.storeSlotTo(e, .rsp, 32, stub.src_op);
             try lower.Stack.emitConstAtReg(e, .rsp, 64, stub.bytes);
@@ -959,7 +966,7 @@ pub const Codegen = struct {
                 try e.load(r, .rsp, @intCast(96 + idx * 8));
             }
             try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
-            try e.aluRI(.add, .rsp, 144);
+            try e.aluRI(.add, .rsp, 160);
             try e.testRR32(.rax, .rax);
             try self.jcc(.ne, exit_helper_err);
             try self.jmp(stub.done);
@@ -1137,15 +1144,19 @@ test "prologue saves the callee-saved registers and aligns the stack" {
     defer bytes.deinit(testing.allocator);
     const native_len = try generateFor(&.{0x00}, .{}, &bytes);
     try testing.expectEqual(bytes.items.len, native_len);
-    // push rbp, rbx, r12, r13, r14, r15; sub rsp, 8; mov r12, rdi
+    // push rbp..r15; mov rax, rsp; sub rsp, 160; and rsp, -32; mov [rsp+128], rax; mov r12, rdi
     try testing.expectEqualSlices(u8, &.{
         0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
-        0x48, 0x83, 0xEC, 0x78, 0x49, 0x89, 0xFC,
-    }, bytes.items[0..17]);
-    // add rsp, 8; pop r15, r14, r13, r12, rbx, rbp; ret
+        0x48, 0x89, 0xE0, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00,
+        0x48, 0x83, 0xE4, 0xE0, 0x48, 0x89, 0x84, 0x24, 0x80, 0x00,
+        0x00, 0x00, 0x49, 0x89, 0xFC,
+    }, bytes.items[0..35]);
+    // mov rsp, [rsp+128]; pop r15..rbp; ret
     try testing.expectEqualSlices(u8, &.{
-        0x48, 0x83, 0xC4, 0x78, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0x5D, 0xC3,
-    }, bytes.items[bytes.items.len - 15 ..]);
+        0x48, 0x8B, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00,
+        0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C,
+        0x5B, 0x5D, 0xC3,
+    }, bytes.items[bytes.items.len - 19 ..]);
 }
 
 test "a jump table follows the code only when a jump is dynamic" {
