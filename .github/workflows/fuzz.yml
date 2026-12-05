@@ -66,9 +66,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-
 
-      # ReleaseFast retains std.testing.allocator GPA leak checks and compiles
-      # all 14 fuzz targets well within the 16 GiB hosted runner budget (while
-      # fuzz-campaign below exercises ReleaseSafe runtime safety traps).
+      # ReleaseFast retains std.testing.allocator GPA leak checks, exercises
+      # `!N.traced` untraced fast paths, and compiles all 20 fuzz modules (103
+      # targets in fuzz-campaign) well within the 16 GiB hosted runner budget
+      # (while fuzz-campaign below exercises ReleaseSafe runtime safety traps).
       - name: Run Zig fuzz corpus & leak regression suite
         run: zig build test-fuzz -j1 -Doptimize=ReleaseFast -Dstrip=true
 
@@ -83,9 +84,9 @@ jobs:
           THREADS_INPUT="$(nproc)"
           zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds="$SECONDS_INPUT" --threads="$THREADS_INPUT"
 
-      - name: Run Zig LLVM coverage-guided --fuzz on differential EVM & precompiles
+      - name: Run Zig LLVM coverage-guided --fuzz on high-ROI targets
         env:
-          SECONDS_INPUT: ${{ inputs.duration_seconds || (github.event_name == 'schedule' && '180' || '30') }}
+          SECONDS_INPUT: ${{ inputs.duration_seconds || (github.event_name == 'schedule' && '180' || '25') }}
         run: |
           case "$SECONDS_INPUT" in
             ''|*[!0-9]*) echo "::error::duration_seconds must be a positive integer" >&2; exit 1 ;;
@@ -93,6 +94,11 @@ jobs:
           DURATION="$SECONDS_INPUT"
           for TARGET in \
             "fuzz differential EVM execution" \
+            "fuzz five-way tier differential" \
+            "fuzz jit stateful trampolines" \
+            "fuzz all synthetic fusions" \
+            "fuzz tx_runner full lifecycle" \
+            "fuzz EVMC v12 execute" \
             "fuzz bytecode jumpdest reference oracle" \
             "fuzz MODEXP precompile" \
             "fuzz database nested snapshots"; do

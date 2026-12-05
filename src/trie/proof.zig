@@ -156,11 +156,41 @@ pub const ProofNodes = struct {
                 }
                 const nibble = remaining[0];
                 if (nibble >= 16) return ProofError.InvalidKey;
-                const next = (try self.resolve_child(allocator, items[nibble])) orelse return expected_value == null;
-                current.data.deinit(allocator);
-                current = next;
-                remaining = remaining[1..];
-                continue;
+                const child_bytes = switch (items[nibble]) {
+                    .String => |bytes| bytes,
+                    .List => return ProofError.CorruptedNode,
+                };
+                if (child_bytes.len == 0) return expected_value == null;
+                if (child_bytes.len == 32) {
+                    const key: [32]u8 = child_bytes[0..32].*;
+                    if (self.nodes.get(key)) |node_data| {
+                        var digest: [32]u8 = undefined;
+                        std.crypto.hash.sha3.Keccak256.hash(node_data, &digest, .{});
+                        if (!std.mem.eql(u8, &digest, child_bytes)) return ProofError.InvalidProof;
+                        const next = primitives.Rlp.decode(allocator, node_data, false) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => return ProofError.CorruptedNode,
+                        };
+                        current.data.deinit(allocator);
+                        current = next;
+                        remaining = remaining[1..];
+                        continue;
+                    }
+                    // Either a missing hashed child node or a 32-byte raw terminal value.
+                    if (remaining.len == 1) {
+                        if (expected_value) |exp| {
+                            if (std.mem.eql(u8, child_bytes, exp)) return true;
+                        }
+                    }
+                    return ProofError.MissingNode;
+                }
+                // Direct raw terminal value stored in `branch.children[nibble]` (HashBuilder
+                // stores `HashValue.Raw` directly when a key ends one nibble past a branch).
+                if (remaining.len == 1) {
+                    const expected = expected_value orelse return false;
+                    return std.mem.eql(u8, child_bytes, expected);
+                }
+                return expected_value == null;
             }
 
             return ProofError.CorruptedNode;
@@ -168,8 +198,8 @@ pub const ProofNodes = struct {
         return ProofError.CorruptedNode;
     }
 
-    /// Resolves a child reference to its decoded proof node. Returns null for an
-    /// empty reference. The node must be in the proof and hash to the reference.
+    /// Resolves a 32-byte hashed child reference to its decoded proof node. Returns null for
+    /// an empty reference. The node must be in `self.nodes` and hash to the reference.
     fn resolve_child(
         self: *const ProofNodes,
         allocator: Allocator,
@@ -189,7 +219,10 @@ pub const ProofNodes = struct {
         std.crypto.hash.sha3.Keccak256.hash(node_data, &digest, .{});
         if (!std.mem.eql(u8, &digest, reference)) return ProofError.InvalidProof;
 
-        return try primitives.Rlp.decode(allocator, node_data, false);
+        return primitives.Rlp.decode(allocator, node_data, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return ProofError.CorruptedNode,
+        };
     }
 };
 

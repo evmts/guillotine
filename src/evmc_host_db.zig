@@ -276,13 +276,14 @@ pub const EvmcHostDb = struct {
     /// Records the previous value so nested reverts or top-level failures restore it.
     pub fn evmc_set_storage(self: *EvmcHostDb, address: [20]u8, key: u256, value: u256) Error!?c_int {
         const host = self.host orelse return null;
-        const prev = try self.get_storage(address, key);
-        const sk = SlotKey{ .address = address, .key = key };
-        try self.host_storage_undo.append(self.inner.allocator, .{ .key = sk, .prev = prev });
-        errdefer _ = self.host_storage_undo.pop();
-        try self.inner.set_storage(address, key, value);
+        _ = try self.get_storage(address, key);
         const c_addr = EvmcAddress{ .bytes = address };
         const c_key = u256ToBytes32(key);
+        const host_prev = bytes32ToU256(host.get_storage(self.ctx, &c_addr, &c_key));
+        const sk = SlotKey{ .address = address, .key = key };
+        try self.host_storage_undo.append(self.inner.allocator, .{ .key = sk, .prev = host_prev });
+        errdefer _ = self.host_storage_undo.pop();
+        try self.inner.set_storage(address, key, value);
         const c_val = u256ToBytes32(value);
         const status = host.set_storage(self.ctx, &c_addr, &c_key, &c_val);
         return @backingInt(status);

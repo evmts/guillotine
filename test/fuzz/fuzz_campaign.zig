@@ -165,6 +165,28 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "trie_proofs_codec_compact", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzTrieProofsAndPathCodecAndCompactBranch },
 };
 
+const MAX_BUF_LEN: usize = 1024;
+
+comptime {
+    for (TARGETS) |t| {
+        if (t.max_len > MAX_BUF_LEN) @compileError("fuzz_campaign target max_len exceeds MAX_BUF_LEN");
+    }
+}
+
+/// Curated seed templates injected into each worker's initial corpus ring so
+/// multi-threaded campaigns start from rich EVM, DeFi, L2, and Osaka patterns
+/// instead of pure uniform random bytes.
+const SEED_TEMPLATES = [_][]const u8{
+    // 1. Tight counting loop (triggers Tier 0 OSR + Tier 2 JIT loop compilation)
+    &.{ 0x60, 0x0a, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x02, 0x57, 0x50, 0x00 },
+    // 2. ERC-20 style selector dispatch + CALLDATALOAD + SHR(224) + EQ + JUMPI
+    &.{ 0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0xa9, 0x05, 0x9c, 0xbb, 0x14, 0x60, 0x10, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x60, 0x01, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 },
+    // 3. SLOAD / SSTORE / TLOAD / TSTORE / KECCAK256 / MCOPY stateful sequence
+    &.{ 0x60, 0x42, 0x5f, 0x55, 0x5f, 0x54, 0x5f, 0x5d, 0x5f, 0x5c, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0x20, 0x60, 0x20, 0x5f, 0x60, 0x10, 0x5e, 0x00 },
+    // 4. Osaka CLZ (0x1e) + P256VERIFY (0x0100) + PUSH0 + MSTORE8 + LOG1
+    &.{ 0x60, 0x80, 0x1e, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xa1, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x01, 0x00, 0x5a, 0xfa, 0x00 },
+};
+
 const INTERESTING_BYTES = [_]u8{
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
     0x10, 0x11, 0x14, 0x15, 0x16, 0x19, 0x1b, 0x1c, 0x1d, 0x20, 0x35, 0x37,
@@ -298,16 +320,23 @@ fn workerMain(cfg: WorkerConfig) void {
     }
     if (active_count == 0) return;
 
-    // Small per-worker evolving corpus ring (16 slots x 512 bytes)
-    var corpus: [16][512]u8 = undefined;
+    // Per-worker evolving corpus ring (16 slots x MAX_BUF_LEN bytes), seeded with
+    // curated EVM/DeFi/Osaka templates plus random seeds.
+    var corpus: [16][MAX_BUF_LEN]u8 = undefined;
     var corpus_lens = @as([16]usize, @splat(0));
     for (0..16) |s| {
-        const l = rng.uintLessThan(usize, 64) + 4;
-        rng.bytes(corpus[s][0..l]);
-        corpus_lens[s] = l;
+        if (s < SEED_TEMPLATES.len) {
+            const tmpl = SEED_TEMPLATES[s];
+            @memcpy(corpus[s][0..tmpl.len], tmpl);
+            corpus_lens[s] = tmpl.len;
+        } else {
+            const l = rng.uintLessThan(usize, 64) + 4;
+            rng.bytes(corpus[s][0..l]);
+            corpus_lens[s] = l;
+        }
     }
 
-    var work_buf: [512]u8 = undefined;
+    var work_buf: [MAX_BUF_LEN]u8 = undefined;
     var iter: u64 = 0;
 
     while (!cfg.stop_flag.load(.acquire)) {

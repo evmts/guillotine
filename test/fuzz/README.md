@@ -29,14 +29,23 @@ Guillotine's fuzzing architecture is designed to guarantee **correctness** (not 
 12. **`limb_fast_paths_fuzz.zig`** — Three-way differential + BigInt/byte-loop oracle fuzzer around 64-bit/256-bit limb boundaries for `CALLDATALOAD`, `ADDMOD`, and `EXP`.
 13. **`block_stm_fuzz.zig`** — Stateful `MVMemory`/`WriteSet` model checker plus multi-worker (1/2/4 threads) Block-STM vs serial EVM parity fuzzer across conflicting storage writes, transfers, reverts, and coinbase reads.
 14. **`jump_table_undo_fuzz.zig`** — Model checkers for `JumpTable` (Fibonacci open-addressed hash table), `UndoLog` (tagged multi-stream journal log), and inline-to-spilled `AccessList` checkpoint/revert boundaries.
+15. **`jit_tier0_fuzz.zig`** — 5-way tier differential (Tier 0 vs Tier 1 fusion ON/OFF vs Tier 2 JIT vs `MinimalEvm`), stateful `JitBridge` trampolines, `JitCache` pin/evict/decay/collisions, `ExecPool` slab retirement, `JumpDests`/`ColdJumpState`/`BlockSchedule`, `TcoTier0` fast paths, `loadProjected`/constant-div/`GAS` OOG boundaries, `keccak256Direct`/`copyPaddedDirect`, and `RunGuard` fallback.
+16. **`core_caches_fuzz.zig`** — `Dispatch.initFromCode` vs `Dispatch.init`, `JumpTable` across `u8`/`u12`/`u16`/`u32`, `Native.StackView` register-cached ABI model, `wide_arith` & limb-biased `handlers_arithmetic`, `address_utils`/`EXTCODEHASH`, `keccak_cache` + `LOG0..4`, `WarmSlotEntry` + `TLOAD`/`TSTORE`, `SlabPool`/`GrowingArenaAllocator`/`SafetyCounter`, and EIP-8141 `handlers_frame` + `verified_evm.evmRun` vs `MinimalEvm`.
+17. **`layer2_fuzz.zig`** — OP Stack FastLZ/Fjord DA, `L1BlockInfo` & fee conservation (`BEDROCK..JOVIAN`), Holocene/Jovian EIP-1559 & DA footprint, Deposit state machine & OP precompiles, Base `executor` ETH conservation, Arbitrum ABI & `ArbAddressTable` RLP, Arbitrum 2D gas & backlog pricing, `ArbOsState` undo journal & precompiles (`0x64..0x6f`), and Arbitrum `Host` + L1→L2 alias bijection.
+18. **`tx_eips_pq_fuzz.zig`** — EIP-4788/2935 differential bytecode oracle, EIP-6110 deposit parser, `tx_runner` full lifecycle across types `0x00..0x04` & `0x06` (EIP-8141) and hardforks up to `OSAKA`/`AMSTERDAM`/`BOGOTA`, and PQ precompiles (`0x0200..0x0204`) + KZG `0x0A` + Falcon/ML-DSA NTT roundtrip.
+19. **`evmc_c_api_ext_fuzz.zig`** — EVMC v12 `execute` across all 15 revisions & call kinds, `EvmcHostDb` stateful snapshot/flush/rollback model, `guillotine_execute_block_parallel`, `CallbackHostDb` read-through/OOM model, and extended C ABI tier matrix & `dump_state`.
+20. **`storage_trie_ext_fuzz.zig`** — `state_root` canonical/order-independence & EIP-7702 equivalence, `LruCache`, `SelfDestruct`/`CreatedContracts`, `MemoryDatabase`/`DatabaseProxy`, `Database` ephemeral spill & `transient_cache` collisions, `ProofNodes`/RLP/`TrieIterator`/`CompactBranchNode`.
 
 ## Running Locally (macOS or Linux)
 
 ```bash
-# 1. Run all Zig std.testing.fuzz targets over seed corpora with strict leak checking
+# 1. Run all 20 Zig std.testing.fuzz modules over seed corpora with strict leak checking
 zig build test-fuzz
 
-# 2. Run multi-threaded structure-aware + havoc mutational fuzz campaign (macOS & Linux)
+# 1b. Run all 20 modules in ReleaseFast to exercise `!N.traced` untraced fast paths
+zig build test-fuzz-fast
+
+# 2. Run multi-threaded structure-aware + havoc mutational fuzz campaign (103 targets, macOS & Linux)
 zig build fuzz-campaign -- --seconds=60 --threads=8
 
 # 3. Filter to a specific subsystem

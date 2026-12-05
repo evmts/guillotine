@@ -20,7 +20,7 @@ SECONDS_BUDGET="${FUZZ_SECONDS:-60}"
 THREADS="${FUZZ_THREADS:-16}"
 MODE="${FUZZ_MODE:-all}"
 FILTER="${FUZZ_FILTER:-}"
-ZIG_VERSION="${ZIG_VERSION:-0.15.2}"
+ZIG_VERSION="${ZIG_VERSION:-0.17.1}"
 
 for arg in "$@"; do
   case "$arg" in
@@ -102,8 +102,8 @@ run_zig_corpus() {
     "${ZIG_BIN}" build test-fuzz -Dtest-filter="${FILTER}"
   else
     "${ZIG_BIN}" build test-fuzz
-    echo "[remote] === 1b. guillotine-mini fuzz corpus ==="
-    "${ZIG_BIN}" build test-mini-fuzz
+    echo "[remote] === 1b. Zig ReleaseFast fuzz corpus (untraced fast paths) ==="
+    "${ZIG_BIN}" build test-fuzz-fast
   fi
 }
 
