@@ -53,15 +53,21 @@ const slab_slot_align: usize = 4096;
 /// Programs larger than this map their own pages directly.
 const max_slab_code: usize = 64 * 1024;
 
-/// A reference-counted `MAP_JIT` slab shared by small compiled programs.
+/// A reference-counted executable slab shared by small compiled programs.
+/// On macOS AArch64, `bytes` is a single `MAP_JIT` RWX mapping guarded by
+/// `pthread_jit_write_protect_np`. On Linux, `bytes` is the RX mapping and
+/// `write_bytes` is the twin RW mapping over the same anonymous `memfd`
+/// (strict W^X without per-contract `mmap`/`mprotect` TLB shootdowns).
 pub const ExecSlab = struct {
     allocator: std.mem.Allocator,
     bytes: []align(std.heap.page_size_min) u8,
+    write_bytes: ?[]align(std.heap.page_size_min) u8 = null,
     used: usize = 0,
     live: usize = 0,
     retired: bool = false,
 
     fn destroy(self: *ExecSlab) void {
+        if (self.write_bytes) |rw| std.posix.munmap(rw);
         std.posix.munmap(self.bytes);
         const alloc = self.allocator;
         alloc.destroy(self);
@@ -78,9 +84,12 @@ pub const ExecSlab = struct {
     }
 };
 
-/// Bump pool of 4 KiB-aligned slots inside 256 KiB `MAP_JIT` slabs (macOS AArch64).
-/// Avoids a per-program `mmap` syscall and 16 KiB page rounding waste; on other
-/// targets falls back cleanly to standalone `ExecMemory.create` (strict W^X).
+/// True when `ExecPool` can sub-allocate 4 KiB slots inside 256 KiB slabs.
+const use_slab_pool = use_map_jit or is_linux;
+
+/// Bump pool of 4 KiB-aligned slots inside 256 KiB slabs (macOS AArch64 `MAP_JIT`
+/// or Linux dual-mapped `memfd` W^X). Avoids per-program `mmap`/`mprotect`
+/// syscalls and page-rounding waste; other targets fall back to `ExecMemory.create`.
 pub const ExecPool = struct {
     allocator: std.mem.Allocator,
     active: ?*ExecSlab = null,
@@ -96,21 +105,10 @@ pub const ExecPool = struct {
         }
     }
 
-    pub fn create(self: *ExecPool, code: []const u8) Error!ExecMemory {
-        if (comptime !supported) return error.UnsupportedPlatform;
-        if (code.len == 0) return error.EmptyCode;
-        if (comptime !use_map_jit) return ExecMemory.create(code);
-        if (code.len > max_slab_code) return ExecMemory.create(code);
-
-        const slot_len = (code.len + slab_slot_align - 1) & ~@as(usize, slab_slot_align - 1);
-        const slab = blk: {
-            if (self.active) |cur| {
-                if (cur.used + slot_len <= cur.bytes.len) break :blk cur;
-                cur.retire();
-                self.active = null;
-            }
-            const page = std.heap.pageSize();
-            const len = try mappedLen(slab_size, page);
+    fn allocSlab(self: *ExecPool) Error!?*ExecSlab {
+        const page = std.heap.pageSize();
+        const len = try mappedLen(slab_size, page);
+        if (comptime use_map_jit) {
             const raw = try std.posix.mmap(
                 null,
                 len,
@@ -122,6 +120,55 @@ pub const ExecPool = struct {
             errdefer std.posix.munmap(raw);
             const fresh = self.allocator.create(ExecSlab) catch return error.OutOfMemory;
             fresh.* = .{ .allocator = self.allocator, .bytes = raw };
+            return fresh;
+        }
+        if (comptime is_linux) {
+            const fd = std.posix.memfd_createZ("guillotine-jit", std.os.linux.MFD.CLOEXEC) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            defer _ = std.posix.system.close(fd);
+            const trunc_rc = std.os.linux.ftruncate(fd, @intCast(len));
+            if (std.os.linux.errno(trunc_rc) != .SUCCESS) return null;
+            const rw = try std.posix.mmap(
+                null,
+                len,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .SHARED },
+                fd,
+                0,
+            );
+            errdefer std.posix.munmap(rw);
+            const rx = try std.posix.mmap(
+                null,
+                len,
+                .{ .READ = true, .EXEC = true },
+                .{ .TYPE = .SHARED },
+                fd,
+                0,
+            );
+            errdefer std.posix.munmap(rx);
+            const fresh = self.allocator.create(ExecSlab) catch return error.OutOfMemory;
+            fresh.* = .{ .allocator = self.allocator, .bytes = rx, .write_bytes = rw };
+            return fresh;
+        }
+        return null;
+    }
+
+    pub fn create(self: *ExecPool, code: []const u8) Error!ExecMemory {
+        if (comptime !supported) return error.UnsupportedPlatform;
+        if (code.len == 0) return error.EmptyCode;
+        if (comptime !use_slab_pool) return ExecMemory.create(code);
+        if (code.len > max_slab_code) return ExecMemory.create(code);
+
+        const slot_len = (code.len + slab_slot_align - 1) & ~@as(usize, slab_slot_align - 1);
+        const slab = blk: {
+            if (self.active) |cur| {
+                if (cur.used + slot_len <= cur.bytes.len) break :blk cur;
+                cur.retire();
+                self.active = null;
+            }
+            const fresh = (try self.allocSlab()) orelse return ExecMemory.create(code);
             self.active = fresh;
             break :blk fresh;
         };
@@ -130,10 +177,16 @@ pub const ExecPool = struct {
         slab.used += slot_len;
         slab.live += 1;
         const dst: []align(slab_slot_align) u8 = @alignCast(slab.bytes[offset .. offset + slot_len]);
-        pthread_jit_write_protect_np(0);
-        @memcpy(dst[0..code.len], code);
-        pthread_jit_write_protect_np(1);
-        sys_icache_invalidate(dst.ptr, code.len);
+        if (comptime use_map_jit) {
+            pthread_jit_write_protect_np(0);
+            @memcpy(dst[0..code.len], code);
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(dst.ptr, code.len);
+        } else {
+            const rw = slab.write_bytes.?[offset .. offset + slot_len];
+            @memcpy(rw[0..code.len], code);
+            if (comptime is_aarch64) clearCache(@intFromPtr(dst.ptr), @intFromPtr(dst.ptr) + code.len);
+        }
         return .{ .bytes = dst, .code_len = code.len, .slab = slab };
     }
 };
