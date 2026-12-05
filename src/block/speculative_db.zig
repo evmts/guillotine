@@ -396,7 +396,6 @@ pub const SpeculativeDb = struct {
         const depth = self.snapshot_depth();
         _ = try self.create_snapshot();
         self.views.appendAssumeCapacity(depth);
-        self.clear_transient_storage();
     }
     pub fn discard_ephemeral_view(self: *Self) void {
         if (self.views.pop()) |depth| self.revert_to_depth(depth);

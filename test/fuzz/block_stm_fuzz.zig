@@ -346,7 +346,8 @@ pub fn fuzzSpeculativeDbFullModel(_: void, input: []const u8) anyerror!void {
     var spec = SpeculativeDb.start(allocator, &memory, &base, 0, coinbase);
     defer spec.deinit();
 
-    var view_floors: [4]usize = @splat(0);
+    var spec_view_floors: [4]usize = @splat(0);
+    var oracle_view_floors: [4]usize = @splat(0);
     var view_count: usize = 0;
 
     var i: usize = 3;
@@ -438,24 +439,26 @@ pub fn fuzzSpeculativeDbFullModel(_: void, input: []const u8) anyerror!void {
                 }
             },
             12 => {
-                const spec_floor = if (view_count > 0) view_floors[view_count - 1] else 0;
+                const spec_floor = if (view_count > 0) spec_view_floors[view_count - 1] else 0;
+                const oracle_floor = if (view_count > 0) oracle_view_floors[view_count - 1] else 0;
                 const rel_depth = spec.snapshot_depth() - spec_floor;
                 if (rel_depth > 0) {
                     const rel_target = val % rel_depth;
                     if ((val & 1) == 0) {
                         spec.revert_to_depth(spec_floor + rel_target);
-                        oracle.revert_to_depth(rel_target);
+                        oracle.revert_to_depth(oracle_floor + rel_target);
                     } else {
                         spec.commit_to_depth(spec_floor + rel_target);
-                        oracle.commit_to_depth(rel_target);
+                        oracle.commit_to_depth(oracle_floor + rel_target);
                     }
                 }
             },
             else => {
-                if ((val & 1) == 0 and view_count < view_floors.len and spec.snapshot_depth() < 6) {
+                if ((val & 1) == 0 and view_count < spec_view_floors.len and spec.snapshot_depth() < 6) {
                     try spec.begin_ephemeral_view();
                     try oracle.begin_ephemeral_view();
-                    view_floors[view_count] = spec.snapshot_depth();
+                    spec_view_floors[view_count] = spec.snapshot_depth();
+                    oracle_view_floors[view_count] = oracle.snapshot_depth();
                     view_count += 1;
                 } else if (view_count > 0) {
                     spec.discard_ephemeral_view();
@@ -466,8 +469,9 @@ pub fn fuzzSpeculativeDbFullModel(_: void, input: []const u8) anyerror!void {
         }
 
         // Stepwise parity checks
-        const spec_floor = if (view_count > 0) view_floors[view_count - 1] else 0;
-        try std.testing.expectEqual(oracle.snapshot_depth(), spec.snapshot_depth() - spec_floor);
+        const spec_floor = if (view_count > 0) spec_view_floors[view_count - 1] else 0;
+        const oracle_floor = if (view_count > 0) oracle_view_floors[view_count - 1] else 0;
+        try std.testing.expectEqual(oracle.snapshot_depth() - oracle_floor, spec.snapshot_depth() - spec_floor);
         try std.testing.expectEqual(oracle.ephemeral_view_depth(), spec.ephemeral_view_depth());
         try std.testing.expectEqual(oracle.account_exists(addr), spec.account_exists(addr));
         try std.testing.expectEqualDeep(try oracle.get_account(addr), try spec.get_account(addr));
@@ -873,6 +877,8 @@ const seed_corpus = &[_][]const u8{
     "\x00\x01\x00\x01\x00\x01\x00\x02\x00\x02\x01\x03\x00\x02\x00\x04",
     "\x03\x02\x01\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14",
     "\x02\x03\x00\x0b\x00\x01\x0c\x01\x00\x0d\x02\x00\x08\x13\x05\x09\x20\x02\x05\x00\x01",
+    // Regression: SpeculativeDb.begin_ephemeral_view must inherit transient storage like Database
+    "\x86\x7e\x07\x96\x14\xff\x18\x5c\x7c\xca\x9f\xe8\xb4\x1d\xbe\x68\xf2\x7d\x11\xc6\x5e\x86\xf3\xe3\x1b\x30\xea\x80\x7f\x64\x2f\x34\x8e\xbf\xdd\x6e\x98\x06\xda\xd6\x93\xa5\xcb\xa5\xcd\x2f\x4c\x9d\x2d\x30\xea\xa0\x7f\x64\x2f\x34\x8e\xa5\xcd\x2f\x4c\x9d\x2d\x30\xea\xa0\x7f\x64\x2f",
 };
 
 test "fuzz Block-STM MVMemory and WriteSet model" {
