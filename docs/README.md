@@ -71,6 +71,7 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Compare MinimalEvm vs Performance | [dev/EXECUTION-MODELS.md](./dev/EXECUTION-MODELS.md) |
 | Learn about storage/state | [dev/STATE-MANAGEMENT.md](./dev/STATE-MANAGEMENT.md) |
 | Run full transactions, system calls, and state roots | [src/pages/guides/transactions-and-state-root.mdx](./src/pages/guides/transactions-and-state-root.mdx) |
+| Use Post-Quantum crypto, EIP-8141 Frame Transactions & Hegotá | [src/pages/guides/post-quantum.mdx](./src/pages/guides/post-quantum.mdx) |
 | Run deterministic Block-STM parallel blocks | [src/pages/guides/parallel-execution.mdx](./src/pages/guides/parallel-execution.mdx) · [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
 | Use OP Stack, Base, and Arbitrum Layer 2 rules | [src/pages/guides/layer2.mdx](./src/pages/guides/layer2.mdx) |
 | Understand gas calculation | [dev/GAS-METERING.md](./dev/GAS-METERING.md) |

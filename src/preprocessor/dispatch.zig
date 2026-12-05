@@ -297,6 +297,23 @@ pub fn Preprocessor(FrameType: type) type {
                     tracerAssert(frame, frame.stack.size() >= 6, "Dispatch validation failed"); // offset, length, topic1, topic2, topic3, topic4
                 },
 
+                // EIP-8141 Frame Transaction opcodes
+                .APPROVE => {
+                    tracerAssert(frame, frame.stack.size() >= 3, "APPROVE: stack underflow, requires 3 items");
+                },
+                .TXPARAMLOAD, .TXPARAMSIZE => {
+                    tracerAssert(frame, frame.stack.size() >= 1, "TXPARAM: stack underflow, requires 1 item");
+                },
+                .TXPARAMCOPY => {
+                    tracerAssert(frame, frame.stack.size() >= 4, "TXPARAMCOPY: stack underflow, requires 4 items");
+                },
+                .FRAMEDATALOAD, .FRAMEPARAM => {
+                    tracerAssert(frame, frame.stack.size() >= 2, "FRAME op: stack underflow, requires 2 items");
+                },
+                .FRAMEDATACOPY => {
+                    tracerAssert(frame, frame.stack.size() >= 4, "FRAMEDATACOPY: stack underflow, requires 4 items");
+                },
+
                 // Keccak256
                 .KECCAK256 => {
                     tracerAssert(frame, frame.stack.size() >= 2, "Binary op: stack underflow, requires 2 items");

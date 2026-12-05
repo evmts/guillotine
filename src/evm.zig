@@ -293,6 +293,8 @@ pub fn Evm(config: EvmConfig) type {
         /// Scoped runtime balance-check bypass (used by `tx_runner` when
         /// `Transaction.disable_balance_check == true` on a normal `Evm`).
         skip_balance_checks: bool = false,
+        /// Optional transaction-scoped EIP-8141 Frame Transaction runtime state (null for non-frame txs).
+        frame_tx: ?*@import("frame/frame_tx_state.zig").FrameTxState = null,
         /// `kzg_setup.deinitGeneration()` observed when this EVM was initialized.
         /// If the host calls `kzg_setup.deinit()` afterwards, `0x0A` reports
         /// `error.TrustedSetupNotLoaded` instead of silently reloading it.
@@ -381,6 +383,7 @@ pub fn Evm(config: EvmConfig) type {
             self.inspector = if (config.InspectorType == void) {} else null;
             self.jit_bridge = if (config.enable_jit) .{} else {};
             self.skip_balance_checks = false;
+            self.frame_tx = null;
             self.kzg_deinit_gen = if (comptime kzg_required) kzg_setup.deinitGeneration() else 0;
 
             // `self` moves when returned by `init`, so the arena's tracer pointer is set at
@@ -751,6 +754,7 @@ pub fn Evm(config: EvmConfig) type {
             self.database.clear_transient_storage();
             self.current_snapshot_id = 0;
             self.tx_sender_nonce_incremented = false;
+            self.frame_tx = null;
             self.host_failure = null;
             if (comptime @hasField(Db, "failure")) {
                 self.database.failure = null;

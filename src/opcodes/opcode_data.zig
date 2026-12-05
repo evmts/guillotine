@@ -143,6 +143,15 @@ pub const OPCODE_INFO = blk: {
         };
     }
 
+    // EIP-8141 Frame Transaction opcodes (Bogotá / Hegotá)
+    info[0xaa] = .{ .gas_cost = 0, .stack_inputs = 3, .stack_outputs = 0 }; // APPROVE
+    info[0xb0] = .{ .gas_cost = GasConstants.GasQuickStep, .stack_inputs = 1, .stack_outputs = 1 }; // TXPARAMLOAD
+    info[0xb1] = .{ .gas_cost = GasConstants.GasQuickStep, .stack_inputs = 1, .stack_outputs = 1 }; // TXPARAMSIZE
+    info[0xb2] = .{ .gas_cost = GasConstants.GasFastestStep, .stack_inputs = 4, .stack_outputs = 0 }; // TXPARAMCOPY
+    info[0xb3] = .{ .gas_cost = GasConstants.GasFastestStep, .stack_inputs = 2, .stack_outputs = 1 }; // FRAMEDATALOAD
+    info[0xb4] = .{ .gas_cost = GasConstants.GasFastestStep, .stack_inputs = 4, .stack_outputs = 0 }; // FRAMEDATACOPY
+    info[0xb5] = .{ .gas_cost = GasConstants.GasQuickStep, .stack_inputs = 2, .stack_outputs = 1 }; // FRAMEPARAM
+
     // 0xf0s: System operations
     // CREATE/CREATE2: Evm.executeCreate/executeCreate2 charge CreateGas (32000) with the
     // EIP-3860 and EIP-1014 word costs, so no part of the cost is static block gas.

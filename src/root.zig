@@ -32,6 +32,7 @@ pub const RuntimePrecompileOverride = @import("evm_config.zig").RuntimePrecompil
 pub const PrecompileOutput = @import("evm_config.zig").PrecompileOutput;
 pub const block = @import("block/root.zig");
 pub const tx_runner = @import("tx_runner.zig");
+pub const pq_precompiles = @import("pq_precompiles.zig");
 pub const inspectors = @import("tracer/inspectors.zig");
 pub const CallTracer = inspectors.CallTracer;
 pub const callback_host_db = @import("callback_host_db.zig");
@@ -376,4 +377,6 @@ test {
     _ = @import("evm_tests.zig");
     _ = block;
     _ = @import("tx_runner.zig");
+    _ = @import("frame/frame_tx_state.zig");
+    _ = @import("pq_precompiles.zig");
 }

@@ -30,11 +30,16 @@ test "hardfork is the voltaire primitives type" {
     try std.testing.expect(Hardfork == @import("eips.zig").Hardfork);
 }
 
-test "hardfork AMSTERDAM follows OSAKA" {
+test "hardfork AMSTERDAM and BOGOTA follow OSAKA" {
     try std.testing.expect(Hardfork.OSAKA.isBefore(Hardfork.AMSTERDAM));
     try std.testing.expectEqual(Hardfork.OSAKA.toInt() + 1, Hardfork.AMSTERDAM.toInt());
-    try std.testing.expectEqual(@as(usize, Hardfork.AMSTERDAM.toInt() + 1), std.meta.fieldNames(Hardfork).len);
+    try std.testing.expect(Hardfork.AMSTERDAM.isBefore(Hardfork.BOGOTA));
+    try std.testing.expectEqual(Hardfork.AMSTERDAM.toInt() + 1, Hardfork.BOGOTA.toInt());
+    try std.testing.expectEqual(@as(usize, Hardfork.BOGOTA.toInt() + 1), std.meta.fieldNames(Hardfork).len);
     try std.testing.expectEqual(Hardfork.AMSTERDAM, Hardfork.fromString("Amsterdam").?);
+    try std.testing.expectEqual(Hardfork.AMSTERDAM, Hardfork.fromString("Glamsterdam").?);
+    try std.testing.expectEqual(Hardfork.BOGOTA, Hardfork.fromString("Bogota").?);
+    try std.testing.expectEqual(Hardfork.BOGOTA, Hardfork.fromString("Hegota").?);
 }
 
 test "hardfork toInt conversion" {

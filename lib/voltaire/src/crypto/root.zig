@@ -28,11 +28,17 @@
 // Core cryptographic modules
 pub const Crypto = @import("crypto.zig");
 pub const secp256k1 = @import("secp256k1.zig");
+pub const ml_dsa = @import("ml_dsa.zig");
+pub const ml_kem = @import("ml_kem.zig");
+pub const lean_sphincs = @import("lean_sphincs.zig");
 const modexp_module = @import("modexp.zig");
 pub const ModExp = modexp_module.ModExp;
 
 test {
     _ = modexp_module;
+    _ = ml_dsa;
+    _ = ml_kem;
+    _ = lean_sphincs;
 }
 
 // Hash implementations

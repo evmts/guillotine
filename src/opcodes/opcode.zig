@@ -154,6 +154,14 @@ pub const Opcode = enum(u8) {
     LOG2 = 0xa2,
     LOG3 = 0xa3,
     LOG4 = 0xa4,
+    // EIP-8141 Frame Transaction opcodes (Bogotá / Hegotá)
+    APPROVE = 0xaa,
+    TXPARAMLOAD = 0xb0,
+    TXPARAMSIZE = 0xb1,
+    TXPARAMCOPY = 0xb2,
+    FRAMEDATALOAD = 0xb3,
+    FRAMEDATACOPY = 0xb4,
+    FRAMEPARAM = 0xb5,
     // 0xf0s: System Operations
     CREATE = 0xf0,
     CALL = 0xf1,
@@ -225,7 +233,7 @@ pub const Opcode = enum(u8) {
     /// Check if opcode terminates execution
     pub fn isTerminating(self: Opcode) bool {
         return switch (self) {
-            .STOP, .RETURN, .REVERT, .INVALID, .SELFDESTRUCT => true,
+            .STOP, .RETURN, .REVERT, .INVALID, .SELFDESTRUCT, .APPROVE => true,
             else => false,
         };
     }
@@ -432,6 +440,20 @@ pub const UnifiedOpcode = enum(u16) {
     LOG2 = 0xa2,
     LOG3 = 0xa3,
     LOG4 = 0xa4,
+    /// EIP-8141: frame transaction approval terminator (Bogotá / Hegotá).
+    APPROVE = 0xaa,
+    /// EIP-8141: load 32-byte transaction-level parameter.
+    TXPARAMLOAD = 0xb0,
+    /// EIP-8141: query byte length of a transaction-level parameter.
+    TXPARAMSIZE = 0xb1,
+    /// EIP-8141: copy transaction-level parameter bytes into memory.
+    TXPARAMCOPY = 0xb2,
+    /// EIP-8141: load 32 bytes from an indexed frame's data buffer.
+    FRAMEDATALOAD = 0xb3,
+    /// EIP-8141: copy bytes from an indexed frame's data buffer into memory.
+    FRAMEDATACOPY = 0xb4,
+    /// EIP-8141: load 32-byte metadata parameter for an indexed frame.
+    FRAMEPARAM = 0xb5,
     CREATE = 0xf0,
     CALL = 0xf1,
     CALLCODE = 0xf2,
@@ -450,9 +472,9 @@ pub const UnifiedOpcode = enum(u16) {
     PUSH_MUL_INLINE = 0x100 + 0xA7,
     PUSH_DIV_INLINE = 0x100 + 0xA9,
     PUSH_SUB_INLINE = 0x100 + 0xAF,
-    PUSH_MLOAD_INLINE = 0x100 + 0xB1,
-    PUSH_MSTORE_INLINE = 0x100 + 0xB3,
-    PUSH_AND_INLINE = 0x100 + 0xB5,
+    PUSH_MLOAD_INLINE = 0x100 + 0xE8,
+    PUSH_MSTORE_INLINE = 0x100 + 0xE9,
+    PUSH_AND_INLINE = 0x100 + 0xEA,
     PUSH_OR_INLINE = 0x100 + 0xB7,
     PUSH_XOR_INLINE = 0x100 + 0xB9,
     PUSH_MSTORE8_INLINE = 0x100 + 0xBB,

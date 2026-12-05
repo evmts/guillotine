@@ -71,6 +71,7 @@ const post_state_root = try db.get_state_root();
 | `2` | EIP-1559 | `max_fee_per_gas >= base_fee`, `max_priority_fee_per_gas <= max_fee_per_gas`, effective price `min(max_fee, base_fee + tip)`, coinbase tip credit |
 | `3` | EIP-4844 | Blob validation (`to != null`, non-empty `blob_hashes`, `max_fee_per_blob_gas >= blob_base_fee`, upfront blob fee debit at 131,072 gas/blob) |
 | `4` | EIP-7702 | Set-code delegation (`to != null`, non-empty `authorizations`, 25,000 gas/tuple, authority recovery & delegation storage, 12,500 refund for existing authorities) |
+| `6` | EIP-8141 | Frame Transactions (`BOGOTA` / EIP-8141 override): up to 64 ordered `DEFAULT`/`VERIFY`/`SENDER` frames, `APPROVE` gating, `EIP-8250` keyed nonces, optional `EIP-8288` `ProofVerifier` hook |
 
 Every call also enforces:
 

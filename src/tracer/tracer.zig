@@ -355,6 +355,11 @@ pub const Tracer = struct {
         evm.setBlobVersionedHashes(evm_instance.context.blob_versioned_hashes);
         evm.setBlockHashes(block_info.block_hashes);
         evm.setHardfork(evm_instance.get_hardfork());
+        if (evm_instance.frame_tx) |ftx| {
+            evm.frame_tx = ftx.*;
+        } else {
+            evm.frame_tx = null;
+        }
 
         const FrameType = @TypeOf(frame.*);
         const address = if (@hasField(FrameType, "contract_address")) frame.contract_address else primitives.ZERO_ADDRESS;

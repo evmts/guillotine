@@ -207,6 +207,8 @@ pub const MinimalEvm = struct {
     blob_base_fee: u256,
     /// Borrowed from the transaction that owns this validation frame.
     blob_versioned_hashes: []const [32]u8 = &.{},
+    /// Borrowed snapshot of EIP-8141 frame transaction state (Bogotá / Hegotá).
+    frame_tx: ?@import("../frame/frame_tx_state.zig").FrameTxState = null,
     origin: Address,
     gas_price: u256,
     /// Legacy read-through source, consulted after `state_reader`. Never written.

@@ -1367,7 +1367,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                         .JUMPI => {
                             try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.jump_gold, @tagName(opcode), Colors.reset });
                         },
-                        .STOP, .RETURN, .REVERT, .INVALID, .SELFDESTRUCT => {
+                        .STOP, .RETURN, .REVERT, .INVALID, .SELFDESTRUCT, .APPROVE => {
                             try output.print(allocator, "{s}{s:<14}{s}", .{ InstructionColors.flow_control, @tagName(opcode), Colors.reset });
                         },
                         .ADD, .SUB, .MUL, .DIV, .SDIV, .MOD, .SMOD, .ADDMOD, .MULMOD, .EXP, .SIGNEXTEND => {

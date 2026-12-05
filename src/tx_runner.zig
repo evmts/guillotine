@@ -11,9 +11,30 @@ const Account = @import("storage/database_interface_account.zig").Account;
 const eips_mod = @import("eips_and_hardforks/eips.zig");
 const AuthorizationProcessorFor = @import("eips_and_hardforks/authorization_processor.zig").AuthorizationProcessorFor;
 const call_result_mod = @import("frame/call_result.zig");
+const frame_tx_state_mod = @import("frame/frame_tx_state.zig");
 
 const Address = primitives.Address;
 const Authorization = primitives.Authorization.Authorization;
+
+pub const FrameMode = frame_tx_state_mod.FrameMode;
+pub const TxFrame = frame_tx_state_mod.TxFrame;
+pub const Eip8288Claim = frame_tx_state_mod.Eip8288Claim;
+pub const FrameTxState = frame_tx_state_mod.FrameTxState;
+pub const MAX_FRAMES = frame_tx_state_mod.MAX_FRAMES;
+pub const MAX_VERIFY_GAS = frame_tx_state_mod.MAX_VERIFY_GAS;
+pub const ENTRY_POINT_ADDRESS = frame_tx_state_mod.ENTRY_POINT_ADDRESS;
+pub const EIP8250_NONCE_MANAGER = frame_tx_state_mod.EIP8250_NONCE_MANAGER;
+pub const keyedNonceSlot = frame_tx_state_mod.keyedNonceSlot;
+
+/// Pluggable EIP-8288 block-level recursive STARK / leanPCS proof verifier hook.
+pub const ProofVerifier = struct {
+    context: ?*anyopaque = null,
+    verify: *const fn (
+        context: ?*anyopaque,
+        claims: []const Eip8288Claim,
+        proof: []const u8,
+    ) bool,
+};
 
 pub const SYSTEM_ADDRESS = Address{
     .bytes = .{
@@ -37,6 +58,8 @@ pub const Transaction = struct {
     from: Address,
     to: ?Address = null,
     nonce: ?u64 = null,
+    /// EIP-8250 parallel 192-bit nonce lane (Bogotá / EIP-8141 Frame Transactions).
+    nonce_key: u192 = 0,
     gas_limit: u64,
     gas_price: u256 = 0,
     max_fee_per_gas: ?u256 = null,
@@ -50,6 +73,12 @@ pub const Transaction = struct {
     /// to afford every blob at the cap. Null skips both checks.
     max_fee_per_blob_gas: ?u256 = null,
     authorizations: []const Authorization = &.{},
+    /// EIP-8141 ordered execution frames (required when `tx_type == 6`, 1..64 frames).
+    frames: []const TxFrame = &.{},
+    /// EIP-8288 dependency claims verified against `eip8288_proof` via `ExecuteOptions.proof_verifier`.
+    eip8288_claims: []const Eip8288Claim = &.{},
+    /// EIP-8288 block-level aggregated recursive proof bytes.
+    eip8288_proof: []const u8 = &.{},
     /// When true, skips sender balance deduction (useful for eth_call / simulations).
     disable_balance_check: bool = false,
 };
@@ -92,6 +121,9 @@ pub const TxError = error{
     AccessListNotAllowed,
     InvalidBlobTransaction,
     InvalidAuthorizationTransaction,
+    InvalidFrameTransaction,
+    NotApproved,
+    InvalidProof,
     InitcodeTooLarge,
     HostFailure,
     OutOfMemory,
@@ -157,6 +189,7 @@ fn cloneLogs(allocator: std.mem.Allocator, logs: []const call_result_mod.Log) ![
 pub const ExecuteOptions = struct {
     clone_output: bool = true,
     clone_logs: bool = true,
+    proof_verifier: ?ProofVerifier = null,
 };
 
 /// Validate and execute a full Ethereum transaction on `vm`, committing state changes
@@ -181,6 +214,9 @@ pub fn executeTxWithOptions(
 ) TxError!TxResult {
     const hardfork = EvmType.Frame.config.hardfork;
     const eips = EvmType.eips_config;
+    if (tx.tx_type == 6) {
+        return executeFrameTx(EvmType, allocator, vm, tx, options);
+    }
     if (tx.tx_type > 4) return error.InvalidTransactionType;
     if (tx.access_list.len > 0 and !eips.is_eip_active(2930)) return error.AccessListNotAllowed;
     if (tx.tx_type == 3) {
@@ -294,6 +330,7 @@ pub fn executeTxWithOptions(
         EvmType,
         vm,
         tx,
+        tx.from,
         effective_price,
         schedule.floor,
         auth_refund,
@@ -380,24 +417,25 @@ fn settlePostExecution(
     comptime EvmType: type,
     vm: *EvmType,
     tx: Transaction,
+    payer: Address,
     effective_price: u256,
     floor: u64,
     auth_refund: u64,
-    success: bool,
+    keep_effects: bool,
     gas_left: u64,
 ) TxError!struct { gas_used: u64, refund: u64 } {
     const db = vm.database;
     const raw_used = tx.gas_limit -| gas_left;
-    const raw_refund = auth_refund + if (success) vm.gas_refund_counter else 0;
+    const raw_refund = auth_refund + if (keep_effects) vm.gas_refund_counter else 0;
     const eips = EvmType.eips_config;
     const applied_refund = eips.eip_3529_gas_refund_cap(raw_used, raw_refund);
     const gas_used = @max(raw_used - applied_refund, floor);
 
     if (!tx.disable_balance_check) {
         if (effective_price > 0 and tx.gas_limit > gas_used) {
-            var sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
-            sender.balance = std.math.add(u256, sender.balance, @as(u256, tx.gas_limit - gas_used) * effective_price) catch return error.HostFailure;
-            db.set_account(tx.from.bytes, sender) catch return error.HostFailure;
+            var payer_acc = (db.get_account(payer.bytes) catch return error.HostFailure) orelse Account.zero();
+            payer_acc.balance = std.math.add(u256, payer_acc.balance, @as(u256, tx.gas_limit - gas_used) * effective_price) catch return error.HostFailure;
+            db.set_account(payer.bytes, payer_acc) catch return error.HostFailure;
         }
 
         const tip: u256 = if (eips.eip_1559_is_enabled()) effective_price -| @as(u256, vm.block_info.base_fee) else effective_price;
@@ -411,7 +449,7 @@ fn settlePostExecution(
         }
     }
 
-    if (success and vm.self_destruct.count() > 0) {
+    if (keep_effects and vm.self_destruct.count() > 0) {
         var it = vm.self_destruct.iterator();
         while (it.next()) |entry| {
             db.delete_account(entry.key_ptr.bytes) catch return error.HostFailure;
@@ -450,6 +488,320 @@ pub fn runSystemCall(comptime EvmType: type, vm: *EvmType, target: Address, inpu
     } });
     if (vm.host_failure != null) return error.HostFailure;
     vm.resetForTx();
+}
+
+fn appendRlpLengthPrefix(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    len: usize,
+    short_base: u8,
+    long_base: u8,
+) !void {
+    if (len < 56) {
+        try out.append(allocator, @intCast(short_base + len));
+        return;
+    }
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, @intCast(len), .big);
+    var start: usize = 0;
+    while (start < 8 and buf[start] == 0) start += 1;
+    const len_bytes = buf[start..];
+    try out.append(allocator, @intCast(long_base + len_bytes.len));
+    try out.appendSlice(allocator, len_bytes);
+}
+
+fn appendRlpBytes(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    if (bytes.len == 1 and bytes[0] < 0x80) {
+        try out.append(allocator, bytes[0]);
+        return;
+    }
+    try appendRlpLengthPrefix(allocator, out, bytes.len, 0x80, 0xb7);
+    try out.appendSlice(allocator, bytes);
+}
+
+fn appendRlpUint(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: u256) !void {
+    if (value == 0) {
+        try out.append(allocator, 0x80);
+        return;
+    }
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u256, &buf, value, .big);
+    var start: usize = 0;
+    while (start < 32 and buf[start] == 0) start += 1;
+    try appendRlpBytes(allocator, out, buf[start..]);
+}
+
+/// Compute the canonical EIP-8141 signature hash `keccak256(0x06 || RLP(...))`
+/// with every `VERIFY` frame's calldata masked to empty bytes. Matches Voltaire TS
+/// `FrameTransaction.getSigningHash` byte-for-byte.
+pub fn computeFrameSigningHash(
+    allocator: std.mem.Allocator,
+    chain_id: u64,
+    tx: Transaction,
+    nonce_seq: u64,
+    max_fee_per_gas: u256,
+) std.mem.Allocator.Error![32]u8 {
+    var frames_payload: std.ArrayList(u8) = .empty;
+    defer frames_payload.deinit(allocator);
+    var single_frame: std.ArrayList(u8) = .empty;
+    defer single_frame.deinit(allocator);
+
+    for (tx.frames) |f| {
+        single_frame.items.len = 0;
+        try appendRlpUint(allocator, &single_frame, @intFromEnum(f.mode));
+        try appendRlpBytes(allocator, &single_frame, &f.target.bytes);
+        try appendRlpUint(allocator, &single_frame, f.gas_limit);
+        const data_slice: []const u8 = if (f.mode == .verify) &.{} else f.data;
+        try appendRlpBytes(allocator, &single_frame, data_slice);
+        try appendRlpLengthPrefix(allocator, &frames_payload, single_frame.items.len, 0xc0, 0xf7);
+        try frames_payload.appendSlice(allocator, single_frame.items);
+    }
+
+    var claims_payload: std.ArrayList(u8) = .empty;
+    defer claims_payload.deinit(allocator);
+    for (tx.eip8288_claims) |c| {
+        const encoded = c.encode();
+        try appendRlpBytes(allocator, &claims_payload, &encoded);
+    }
+
+    const keyed_nonce: u256 = (@as(u256, tx.nonce_key) << 64) | @as(u256, nonce_seq);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try appendRlpUint(allocator, &body, chain_id);
+    try appendRlpUint(allocator, &body, keyed_nonce);
+    try appendRlpBytes(allocator, &body, &tx.from.bytes);
+    try appendRlpUint(allocator, &body, tx.max_priority_fee_per_gas);
+    try appendRlpUint(allocator, &body, max_fee_per_gas);
+    try appendRlpLengthPrefix(allocator, &body, frames_payload.items.len, 0xc0, 0xf7);
+    try body.appendSlice(allocator, frames_payload.items);
+    try appendRlpLengthPrefix(allocator, &body, claims_payload.items.len, 0xc0, 0xf7);
+    try body.appendSlice(allocator, claims_payload.items);
+
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(allocator);
+    try header.append(allocator, 0x06);
+    try appendRlpLengthPrefix(allocator, &header, body.items.len, 0xc0, 0xf7);
+
+    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    hasher.update(header.items);
+    hasher.update(body.items);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
+/// Execute an EIP-8141 Frame Transaction (`tx_type == 6`) with EIP-8250 keyed nonces
+/// and optional EIP-8288 recursive proof verification.
+pub fn executeFrameTx(
+    comptime EvmType: type,
+    allocator: std.mem.Allocator,
+    vm: *EvmType,
+    tx: Transaction,
+    options: ExecuteOptions,
+) TxError!TxResult {
+    const eips = EvmType.eips_config;
+    if (!eips.is_eip_active(8141)) return error.InvalidTransactionType;
+    if (tx.frames.len == 0 or tx.frames.len > MAX_FRAMES) return error.InvalidFrameTransaction;
+    if (tx.nonce_key != 0 and !eips.is_eip_active(8250)) return error.InvalidFrameTransaction;
+    // Reject unsupported legacy / blob / EIP-7702 fields on Type 0x06 Frame Transactions.
+    if (tx.to != null or tx.value != 0 or tx.input.len != 0 or tx.authorizations.len != 0 or tx.blob_hashes.len != 0) {
+        return error.InvalidFrameTransaction;
+    }
+
+    if (tx.eip8288_claims.len > 0) {
+        if (!eips.is_eip_active(8288)) return error.InvalidProof;
+        const verifier = options.proof_verifier orelse return error.InvalidProof;
+        if (!verifier.verify(verifier.context, tx.eip8288_claims, tx.eip8288_proof)) {
+            return error.InvalidProof;
+        }
+    }
+
+    eips.validate_transaction_gas_limit(tx.gas_limit) catch return error.GasLimitExceedsCap;
+    const base_fee = if (eips.eip_1559_is_enabled()) vm.block_info.base_fee else 0;
+    const max_price = tx.max_fee_per_gas orelse return error.InvalidFrameTransaction;
+    const effective_price = try computeEffectiveGasPrice(tx, base_fee);
+
+    var list_gas: u128 = 0;
+    for (tx.access_list) |entry| {
+        list_gas += 2400 + @as(u128, entry.storage_keys.len) * 1900;
+    }
+    var frame_tokens: u64 = 0;
+    var frame_gas_sum: u128 = 0;
+    for (tx.frames) |f| {
+        frame_tokens +|= eips.tokens_in_calldata(f.data);
+        if (f.mode == .verify and f.gas_limit > MAX_VERIFY_GAS) return error.InvalidFrameTransaction;
+        frame_gas_sum += f.gas_limit;
+    }
+    const intrinsic_wide: u128 = 15_000 + @as(u128, tx.frames.len) * 2_000 +
+        @as(u128, eips.calldata_gas_cost(frame_tokens, false, 0)) + list_gas;
+    if (intrinsic_wide > std.math.maxInt(u64)) return error.GasBelowIntrinsic;
+    const intrinsic: u64 = @intCast(intrinsic_wide);
+    const floor = eips.floor_gas_cost(frame_tokens);
+    if (tx.gas_limit < @max(intrinsic, floor)) return error.GasBelowIntrinsic;
+    // Enforce that sum(frame.gas_limit) + intrinsic fits inside tx.gas_limit (no silent clamping).
+    if (intrinsic_wide + frame_gas_sum > @as(u128, tx.gas_limit)) return error.InvalidFrameTransaction;
+
+    vm.resetForTx();
+    const db = vm.database;
+    const sender = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
+    // EIP-8141 relaxes EIP-3607 for Type 0x06 so smart-contract PQ wallets originate directly.
+    // Validate the expected nonce (account nonce for key 0, EIP-8250 storage slot for key != 0)
+    // WITHOUT mutating state before payment approval.
+    const current_nonce: u64 = if (tx.nonce_key == 0) blk: {
+        break :blk sender.nonce;
+    } else blk: {
+        const slot = keyedNonceSlot(tx.from, tx.nonce_key);
+        const stored = db.get_storage(EIP8250_NONCE_MANAGER.bytes, slot) catch return error.HostFailure;
+        if (stored > std.math.maxInt(u64)) return error.NonceOverflow;
+        break :blk @intCast(stored);
+    };
+    if (tx.nonce) |expected| {
+        if (current_nonce != expected) return error.NonceMismatch;
+    }
+    const next_nonce = std.math.add(u64, current_nonce, 1) catch return error.NonceOverflow;
+
+    const max_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), max_price) catch return error.InsufficientBalance;
+    const actual_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch return error.InsufficientBalance;
+
+    const depth = db.snapshot_depth();
+    _ = db.create_snapshot() catch return error.HostFailure;
+    errdefer db.revert_to_depth(depth);
+
+    configureVmContext(EvmType, vm, tx, effective_price);
+    const saved_skip = vm.skip_balance_checks;
+    vm.skip_balance_checks = tx.disable_balance_check;
+    defer vm.skip_balance_checks = saved_skip;
+
+    const signing_hash = try computeFrameSigningHash(
+        allocator,
+        vm.block_info.chain_id,
+        tx,
+        current_nonce,
+        max_price,
+    );
+
+    var frame_state = FrameTxState{
+        .sender = tx.from,
+        .nonce_key = tx.nonce_key,
+        .nonce_seq = current_nonce,
+        .max_priority_fee_per_gas = tx.max_priority_fee_per_gas,
+        .max_fee_per_gas = max_price,
+        .max_fee_per_blob_gas = tx.max_fee_per_blob_gas orelse 0,
+        .signing_hash = signing_hash,
+        .frames = tx.frames,
+        .claims = tx.eip8288_claims,
+    };
+    vm.frame_tx = &frame_state;
+    defer vm.frame_tx = null;
+
+    prewarmTransaction(EvmType, vm, eips, tx) catch return error.HostFailure;
+
+    var gas_remaining: u64 = tx.gas_limit - intrinsic;
+    var all_success = true;
+    var payment_collected = false;
+    var last_output: []const u8 = &.{};
+
+    for (tx.frames, 0..) |f, idx| {
+        frame_state.current_frame_index = idx;
+        frame_state.approved_in_current_frame = false;
+
+        switch (f.mode) {
+            .verify => {},
+            .default => {
+                if (!frame_state.payment_approved) return error.NotApproved;
+            },
+            .sender => {
+                if (!frame_state.execution_approved or !frame_state.payment_approved) return error.NotApproved;
+            },
+        }
+
+        const frame_gas = f.gas_limit;
+        const res = switch (f.mode) {
+            .verify => vm.runInnerWithRoots(.{ .staticcall = .{
+                .caller = ENTRY_POINT_ADDRESS,
+                .to = f.target,
+                .input = f.data,
+                .gas = frame_gas,
+            } }),
+            .sender => vm.runInnerWithRoots(.{ .call = .{
+                .caller = tx.from,
+                .to = f.target,
+                .value = 0,
+                .input = f.data,
+                .gas = frame_gas,
+            } }),
+            .default => vm.runInnerWithRoots(.{ .call = .{
+                .caller = ENTRY_POINT_ADDRESS,
+                .to = f.target,
+                .value = 0,
+                .input = f.data,
+                .gas = frame_gas,
+            } }),
+        };
+        if (vm.host_failure != null) return error.HostFailure;
+
+        if (f.mode == .verify) {
+            // EIP-8141: a VERIFY frame MUST succeed and execute APPROVE; otherwise the entire tx is invalid.
+            if (!res.success or !frame_state.approved_in_current_frame) {
+                return error.NotApproved;
+            }
+            if (frame_state.payment_approved and !payment_collected) {
+                const payer = frame_state.payer orelse return error.NotApproved;
+                if (!tx.disable_balance_check) {
+                    var payer_acc = (db.get_account(payer.bytes) catch return error.HostFailure) orelse Account.zero();
+                    if (payer_acc.balance < max_gas_cost) return error.InsufficientBalance;
+                    payer_acc.balance -= actual_gas_cost;
+                    db.set_account(payer.bytes, payer_acc) catch return error.HostFailure;
+                }
+                if (tx.nonce_key == 0) {
+                    var sender_acc = (db.get_account(tx.from.bytes) catch return error.HostFailure) orelse Account.zero();
+                    sender_acc.nonce = next_nonce;
+                    db.set_account(tx.from.bytes, sender_acc) catch return error.HostFailure;
+                } else {
+                    const slot = keyedNonceSlot(tx.from, tx.nonce_key);
+                    db.set_storage(EIP8250_NONCE_MANAGER.bytes, slot, next_nonce) catch return error.HostFailure;
+                }
+                payment_collected = true;
+            }
+        }
+
+        const used = frame_gas -| res.gas_left;
+        gas_remaining -|= used;
+        frame_state.frame_statuses[idx] = if (res.success) 1 else 0;
+        if (!res.success) all_success = false;
+        last_output = res.output;
+    }
+
+    if (!frame_state.payment_approved or !payment_collected) return error.NotApproved;
+    const payer = frame_state.payer orelse return error.NotApproved;
+
+    const settled = try settlePostExecution(
+        EvmType,
+        vm,
+        tx,
+        payer,
+        effective_price,
+        floor,
+        0,
+        true,
+        gas_remaining,
+    );
+    const owned_output = if (options.clone_output and last_output.len > 0) try allocator.dupe(u8, last_output) else &.{};
+    errdefer if (owned_output.len > 0) allocator.free(owned_output);
+    const owned_logs = if (options.clone_logs and vm.logs.items.len > 0) try cloneLogs(allocator, vm.logs.items) else &.{};
+
+    db.commit_to_depth(depth);
+    return TxResult{
+        .success = all_success,
+        .gas_used = settled.gas_used,
+        .gas_left = tx.gas_limit - settled.gas_used,
+        .effective_gas_price = effective_price,
+        .refund = settled.refund,
+        .output = owned_output,
+        .created_address = null,
+        .logs = owned_logs,
+        .trace = null,
+    };
 }
 
 /// Apply EIP-4895 post-block validator withdrawals directly to `database`.
@@ -502,4 +854,351 @@ test "tx_runner computes Osaka intrinsic gas and EIP-7623 floor" {
     });
     try testing.expectEqual(@as(u64, 21_000 + 100 * 16), sched.intrinsic);
     try testing.expectEqual(@as(u64, 21_000 + 400 * 10), sched.floor);
+}
+
+test "EIP-8141 Frame Transaction VERIFY->APPROVE->SENDER, EIP-8250 keyed nonce, and EIP-8288 ProofVerifier" {
+    const allocator = testing.allocator;
+    const Evm = @import("evm.zig").Evm;
+    const Database = @import("storage/database.zig").Database;
+    const BlockInfo = @import("block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("block/transaction_context.zig").TransactionContext;
+    const pq_precompiles = @import("pq_precompiles.zig");
+
+    const BogotaPqEvm = Evm(.{
+        .eips = .{ .hardfork = .BOGOTA },
+        .precompile_overrides = &pq_precompiles.all_overrides,
+    });
+
+    var db = Database.init(allocator);
+    defer db.deinit();
+
+    const sender = Address.fromU256(0x1111);
+    const target = Address.fromU256(0x2222);
+
+    // VERIFY wallet bytecode:
+    //   PUSH1 0x00 TXPARAMLOAD -> expects 6 (tx_type)
+    //   PUSH1 0x06 EQ PUSH1 0x0e JUMPI INVALID
+    //   JUMPDEST (pc=14): PUSH1 0x02 PUSH1 0x00 PUSH1 0x00 APPROVE (scope=2, len=0, off=0)
+    const verify_code = [_]u8{
+        0x60, 0x00, 0xb0, // PUSH1 0, TXPARAMLOAD
+        0x60, 0x06, 0x14, // PUSH1 6, EQ
+        0x60, 0x0a, 0x57, // PUSH1 10, JUMPI
+        0xfe, // INVALID
+        0x5b, // JUMPDEST (pc=10)
+        0x60, 0x02, 0x60, 0x00, 0x60, 0x00, 0xaa, // PUSH1 2 (scope), PUSH1 0 (len), PUSH1 0 (off), APPROVE
+    };
+
+    // SENDER target bytecode: PUSH2 0xCAFE PUSH1 0x00 SSTORE STOP
+    const target_code = [_]u8{
+        0x61, 0xca, 0xfe, // PUSH2 0xCAFE
+        0x60, 0x00, // PUSH1 0
+        0x55, // SSTORE
+        0x00, // STOP
+    };
+
+    const verify_hash = try db.set_code(&verify_code);
+    try db.set_account(sender.bytes, .{
+        .balance = 10_000_000_000_000_000_000,
+        .nonce = 0,
+        .code_hash = verify_hash,
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+
+    const target_hash = try db.set_code(&target_code);
+    try db.set_account(target.bytes, .{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = target_hash,
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .prev_randao = @splat(0),
+        .gas_limit = 30_000_000,
+        .coinbase = Address.fromU256(0x9999),
+        .base_fee = 1,
+    };
+    const tx_ctx = TransactionContext{
+        .gas_limit = 1_000_000,
+        .coinbase = block_info.coinbase,
+        .chain_id = 1,
+    };
+
+    var vm = try BogotaPqEvm.init(allocator, &db, block_info, tx_ctx, 10, sender);
+    defer vm.deinit();
+
+    // 1. SENDER frame without prior APPROVE must fail with error.NotApproved.
+    const unapproved_frames = [_]TxFrame{
+        .{ .mode = .sender, .target = target, .gas_limit = 100_000, .data = &.{} },
+    };
+    try testing.expectError(error.NotApproved, executeTx(BogotaPqEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = sender,
+        .nonce_key = 7,
+        .nonce = 0,
+        .gas_limit = 200_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &unapproved_frames,
+    }));
+
+    // 2. Full VERIFY -> APPROVE -> SENDER with EIP-8250 keyed nonce + EIP-8288 ProofVerifier hook.
+    const frames = [_]TxFrame{
+        .{ .mode = .verify, .target = sender, .gas_limit = 100_000, .data = "pq-sig-payload" },
+        .{ .mode = .sender, .target = target, .gas_limit = 100_000, .data = &.{} },
+    };
+    const claims = [_]Eip8288Claim{.{
+        .scheme = 1,
+        .data_hash = @splat(0xaa),
+        .vk_hash = @splat(0xbb),
+    }};
+    const VerifierImpl = struct {
+        fn ok(_: ?*anyopaque, c: []const Eip8288Claim, proof: []const u8) bool {
+            return c.len == 1 and std.mem.eql(u8, proof, "leanpcs-proof");
+        }
+    };
+
+    // Missing verifier must fail with InvalidProof
+    try testing.expectError(error.InvalidProof, executeTxWithOptions(BogotaPqEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = sender,
+        .nonce_key = 7,
+        .nonce = 0,
+        .gas_limit = 300_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &frames,
+        .eip8288_claims = &claims,
+        .eip8288_proof = "leanpcs-proof",
+    }, .{}));
+
+    var res = try executeTxWithOptions(BogotaPqEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = sender,
+        .nonce_key = 7,
+        .nonce = 0,
+        .gas_limit = 300_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &frames,
+        .eip8288_claims = &claims,
+        .eip8288_proof = "leanpcs-proof",
+    }, .{
+        .proof_verifier = .{ .verify = &VerifierImpl.ok },
+    });
+    defer res.deinit(allocator);
+    try testing.expect(res.success);
+    try testing.expectEqual(@as(u256, 0xCAFE), try db.get_storage(target.bytes, 0));
+
+    // C3 regression: replaying the same EIP-8250 keyed nonce (nonce_key=7, nonce=0) MUST fail with NonceMismatch.
+    try testing.expectError(error.NonceMismatch, executeTxWithOptions(BogotaPqEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = sender,
+        .nonce_key = 7,
+        .nonce = 0,
+        .gas_limit = 300_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &frames,
+        .eip8288_claims = &claims,
+        .eip8288_proof = "leanpcs-proof",
+    }, .{
+        .proof_verifier = .{ .verify = &VerifierImpl.ok },
+    }));
+}
+
+test "EIP-8141 canonical RLP signing hash matches Voltaire TS vector" {
+    const allocator = testing.allocator;
+    const sender = Address.fromU256(0x1111);
+    const target = Address.fromU256(0x2222);
+    const frames = [_]TxFrame{
+        .{ .mode = .verify, .target = sender, .gas_limit = 100_000, .data = "pq-sig-payload" },
+        .{ .mode = .sender, .target = target, .gas_limit = 100_000, .data = &.{} },
+    };
+    const claims = [_]Eip8288Claim{.{
+        .scheme = 1,
+        .data_hash = @splat(0xaa),
+        .vk_hash = @splat(0xbb),
+    }};
+    const digest = try computeFrameSigningHash(allocator, 1, .{
+        .tx_type = 6,
+        .from = sender,
+        .nonce_key = 7,
+        .nonce = 0,
+        .gas_limit = 300_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &frames,
+        .eip8288_claims = &claims,
+    }, 0, 10);
+    const expected = [_]u8{
+        0xd5, 0xd9, 0x25, 0x88, 0x03, 0x8a, 0x54, 0x5d,
+        0x09, 0xe3, 0x8f, 0xec, 0xd7, 0x0e, 0x98, 0xa0,
+        0x70, 0x26, 0x72, 0x60, 0x8c, 0x41, 0x84, 0xc2,
+        0xfb, 0xac, 0x24, 0x12, 0x2d, 0x41, 0x60, 0xc1,
+    };
+    try testing.expectEqualSlices(u8, &expected, &digest);
+}
+
+test "EIP-8141 security invariants: C1 unauthorized approver, C2 unapproved default, C5 ENTRY_POINT caller, H2 verify revert, sponsor payer" {
+    const allocator = testing.allocator;
+    const Evm = @import("evm.zig").Evm;
+    const Database = @import("storage/database.zig").Database;
+    const BlockInfo = @import("block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("block/transaction_context.zig").TransactionContext;
+
+    const BogotaEvm = Evm(.{ .eips = .{ .hardfork = .BOGOTA } });
+    var db = Database.init(allocator);
+    defer db.deinit();
+
+    const victim = Address.fromU256(0x1111);
+    const attacker = Address.fromU256(0xbad1);
+    const sponsor = Address.fromU256(0x5555);
+    const target = Address.fromU256(0x2222);
+
+    // Victim wallet: asserts CALLER == ENTRY_POINT_ADDRESS (0xaa), then APPROVE(0) (execution only).
+    const victim_exec_only_code = [_]u8{
+        0x33, // CALLER (pc=0)
+        0x60, 0xaa, // PUSH1 0xaa (pc=1..2)
+        0x14, // EQ (pc=3)
+        0x60, 0x08, // PUSH1 8 (pc=4..5)
+        0x57, // JUMPI (pc=6)
+        0xfe, // INVALID (pc=7)
+        0x5b, // JUMPDEST (pc=8)
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xaa, // APPROVE(scope=0, len=0, off=0)
+    };
+    // Attacker contract: tries APPROVE(2) for victim!
+    const attacker_code = [_]u8{
+        0x60, 0x02, 0x60, 0x00, 0x60, 0x00, 0xaa, // APPROVE(scope=2)
+    };
+    // Sponsor paymaster: APPROVE(1) (payment only).
+    const sponsor_code = [_]u8{
+        0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0xaa, // APPROVE(scope=1)
+    };
+    // Reverting verifier: REVERT(0, 0)
+    const revert_code = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xfd };
+    // Target: writes 0xBEEF to slot 1
+    const target_code = [_]u8{ 0x61, 0xbe, 0xef, 0x60, 0x01, 0x55, 0x00 };
+
+    const victim_init_bal: u256 = 1_000_000_000;
+    const sponsor_init_bal: u256 = 1_000_000_000;
+    try db.set_account(victim.bytes, .{
+        .balance = victim_init_bal,
+        .nonce = 0,
+        .code_hash = try db.set_code(&victim_exec_only_code),
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+    try db.set_account(attacker.bytes, .{
+        .balance = 1_000_000_000,
+        .nonce = 0,
+        .code_hash = try db.set_code(&attacker_code),
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+    try db.set_account(sponsor.bytes, .{
+        .balance = sponsor_init_bal,
+        .nonce = 0,
+        .code_hash = try db.set_code(&sponsor_code),
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+    try db.set_account(target.bytes, .{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = try db.set_code(&target_code),
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+    const rev_addr = Address.fromU256(0x7777);
+    try db.set_account(rev_addr.bytes, .{
+        .balance = 0,
+        .nonce = 1,
+        .code_hash = try db.set_code(&revert_code),
+        .storage_root = primitives.EMPTY_TRIE_ROOT,
+    });
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .prev_randao = @splat(0),
+        .gas_limit = 30_000_000,
+        .coinbase = Address.fromU256(0x9999),
+        .base_fee = 1,
+    };
+    const tx_ctx = TransactionContext{ .gas_limit = 1_000_000, .coinbase = block_info.coinbase, .chain_id = 1 };
+    var vm = try BogotaEvm.init(allocator, &db, block_info, tx_ctx, 10, victim);
+    defer vm.deinit();
+
+    // C1: attacker VERIFY contract attempting APPROVE(2) for victim MUST fail & leave victim untouched.
+    const c1_frames = [_]TxFrame{
+        .{ .mode = .verify, .target = attacker, .gas_limit = 100_000 },
+        .{ .mode = .sender, .target = target, .gas_limit = 100_000 },
+    };
+    try testing.expectError(error.NotApproved, executeTx(BogotaEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = victim,
+        .gas_limit = 300_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &c1_frames,
+    }));
+    try testing.expectEqual(victim_init_bal, (try db.get_account(victim.bytes)).?.balance);
+    try testing.expectEqual(@as(u64, 0), (try db.get_account(victim.bytes)).?.nonce);
+
+    // C2: DEFAULT-only frame without payment approval MUST fail & leave victim untouched.
+    const c2_frames = [_]TxFrame{
+        .{ .mode = .default, .target = target, .gas_limit = 100_000 },
+    };
+    try testing.expectError(error.NotApproved, executeTx(BogotaEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = victim,
+        .gas_limit = 200_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &c2_frames,
+    }));
+    try testing.expectEqual(victim_init_bal, (try db.get_account(victim.bytes)).?.balance);
+
+    // H2: Reverting VERIFY frame MUST fail the entire transaction.
+    const h2_frames = [_]TxFrame{
+        .{ .mode = .verify, .target = rev_addr, .gas_limit = 100_000 },
+    };
+    try testing.expectError(error.NotApproved, executeTx(BogotaEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = victim,
+        .gas_limit = 200_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &h2_frames,
+    }));
+
+    // C5 + Sponsor paymaster flow:
+    // Frame 0: VERIFY victim (asserts CALLER == 0xaa, calls APPROVE(0) execution)
+    // Frame 1: VERIFY sponsor (calls APPROVE(1) payment)
+    // Frame 2: SENDER target (writes 0xBEEF to slot 1)
+    // Victim balance MUST stay untouched; sponsor pays actual gas used; victim nonce bumps to 1.
+    const sponsor_frames = [_]TxFrame{
+        .{ .mode = .verify, .target = victim, .gas_limit = 100_000 },
+        .{ .mode = .verify, .target = sponsor, .gas_limit = 100_000 },
+        .{ .mode = .sender, .target = target, .gas_limit = 100_000 },
+    };
+    var res = try executeTx(BogotaEvm, allocator, &vm, .{
+        .tx_type = 6,
+        .from = victim,
+        .nonce = 0,
+        .gas_limit = 400_000,
+        .max_fee_per_gas = 10,
+        .max_priority_fee_per_gas = 1,
+        .frames = &sponsor_frames,
+    });
+    defer res.deinit(allocator);
+    try testing.expect(res.success);
+    try testing.expectEqual(@as(u256, 0xBEEF), try db.get_storage(target.bytes, 1));
+    try testing.expectEqual(victim_init_bal, (try db.get_account(victim.bytes)).?.balance);
+    try testing.expectEqual(@as(u64, 1), (try db.get_account(victim.bytes)).?.nonce);
+    const expected_sponsor_bal = sponsor_init_bal - @as(u256, res.gas_used) * res.effective_gas_price;
+    try testing.expectEqual(expected_sponsor_bal, (try db.get_account(sponsor.bytes)).?.balance);
 }

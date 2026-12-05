@@ -81,6 +81,7 @@ export default defineConfig({
         { text: 'Configuring the EVM', link: '/guides/configuration' },
         { text: 'State and journaling', link: '/guides/state' },
         { text: 'Transactions, blocks, and state roots', link: '/guides/transactions-and-state-root' },
+        { text: 'Post-quantum & Hegotá (EIP-8141)', link: '/guides/post-quantum' },
         { text: 'Parallel block execution (Block-STM)', link: '/guides/parallel-execution' },
         { text: 'Layer 2 (OP Stack, Base & Arbitrum)', link: '/guides/layer2' },
         { text: 'Tracing and debugging', link: '/guides/tracing' },

@@ -42,7 +42,8 @@ Declared in `lib/voltaire/src/primitives/hardfork.zig` and re-exported as
 | `CANCUN` | Mar 2024 | `TLOAD`/`TSTORE` (EIP-1153), `MCOPY` (EIP-5656), EIP-4844 blobs, EIP-6780, EIP-4788, EIP-7516 |
 | `PRAGUE` | May 2025 | EIP-7702 delegation, EIP-2537 BLS12-381, EIP-2935, EIP-6110, EIP-7002 |
 | `OSAKA` | Dec 2025 | `CLZ` (EIP-7939), `P256VERIFY` (EIP-7951), EIP-7594, EIP-7823, EIP-7825, EIP-7883, EIP-7892, EIP-7918, EIP-7934 |
-| `AMSTERDAM` | — | No scheduled EIPs yet; keeps Osaka's set |
+| `AMSTERDAM` | Glamsterdam | `EIP-7928` Block-Level Access Lists, `EIP-8037` state creation gas accounting, `EIP-2780`, `EIP-7843` |
+| `BOGOTA` | Hegotá | `EIP-8141` Frame Transactions (`0x06`, `APPROVE` + `TXPARAM*`/`FRAMEDATA*`/`FRAMEPARAM`), `EIP-8250` Keyed Nonces, `EIP-8288` proof aggregation hook |
 
 **`OSAKA` is the default** (`Hardfork.DEFAULT`). Select a fork from Zig with
 `.eips = .{ .hardfork = ... }`. `-Devm-hardfork` sets the fork of the

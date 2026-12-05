@@ -1460,6 +1460,149 @@ pub const MinimalFrame = struct {
                 self.pc += 1;
             },
 
+            // EIP-8141 Frame Transaction opcodes (Bogotá / Hegotá)
+            0xaa => {
+                if (!fork_gas.isOpcodeDefined(self.hardfork, 0xaa)) return error.InvalidOpcode;
+                const ftx = if (evm.frame_tx != null) &evm.frame_tx.? else return error.InvalidOpcode;
+                const offset = try self.popStack();
+                const length = try self.popStack();
+                const scope_word = try self.popStack();
+                if (scope_word > 2) return error.InvalidOpcode;
+                var mem_cost: u64 = 0;
+                var end: u64 = 0;
+                if (length > 0) {
+                    const off_u32 = std.math.cast(u32, offset) orelse return error.OutOfBounds;
+                    const len_u32 = std.math.cast(u32, length) orelse return error.OutOfBounds;
+                    end = @as(u64, off_u32) + @as(u64, len_u32);
+                    mem_cost = self.memoryExpansionCost(end);
+                }
+                try self.consumeGas(mem_cost);
+                if (end > 0) {
+                    try self.expandMemoryTo(end);
+                    const off_u32: u32 = @intCast(offset);
+                    const len_u32: u32 = @intCast(length);
+                    const out = try self.allocator.alloc(u8, len_u32);
+                    for (0..len_u32) |i| {
+                        out[i] = self.readMemory(off_u32 + @as(u32, @intCast(i)));
+                    }
+                    self.output = out;
+                } else {
+                    self.output = &.{};
+                }
+                ftx.applyApprove(@intCast(scope_word), self.address, self.call_depth) catch return error.InvalidOpcode;
+                self.stopped = true;
+            },
+
+            0xb0 => {
+                if (!fork_gas.isOpcodeDefined(self.hardfork, 0xb0)) return error.InvalidOpcode;
+                const ftx = if (evm.frame_tx != null) &evm.frame_tx.? else return error.InvalidOpcode;
+                try self.consumeGas(GasConstants.GasQuickStep);
+                const param_id = try self.popStack();
+                try self.pushStack(ftx.readTxParam(param_id));
+                self.pc += 1;
+            },
+
+            0xb1 => {
+                if (!fork_gas.isOpcodeDefined(self.hardfork, 0xb1)) return error.InvalidOpcode;
+                const ftx = if (evm.frame_tx != null) &evm.frame_tx.? else return error.InvalidOpcode;
+                try self.consumeGas(GasConstants.GasQuickStep);
+                const param_id = try self.popStack();
+                try self.pushStack(ftx.readTxParamSize(param_id));
+                self.pc += 1;
+            },
+
+            0xb2 => {
+                if (!fork_gas.isOpcodeDefined(self.hardfork, 0xb2)) return error.InvalidOpcode;
+                const ftx = if (evm.frame_tx != null) &evm.frame_tx.? else return error.InvalidOpcode;
+                const param_id = try self.popStack();
+                const dest_offset = try self.popStack();
+                const src_offset = try self.popStack();
+                const length = try self.popStack();
+                const val = ftx.readTxParam(param_id);
+                var word: [32]u8 = undefined;
+                std.mem.writeInt(u256, &word, val, .big);
+                const len_u32 = std.math.cast(u32, length) orelse return error.OutOfBounds;
+                const words: u64 = (@as(u64, len_u32) + 31) / 32;
+                var end: u64 = 0;
+                if (len_u32 > 0) {
+                    const dest_u32 = std.math.cast(u32, dest_offset) orelse return error.OutOfBounds;
+                    end = @as(u64, dest_u32) + @as(u64, len_u32);
+                }
+                const mem_cost = if (end > 0) self.memoryExpansionCost(end) else 0;
+                try self.consumeGas(GasConstants.GasFastestStep + words * GasConstants.CopyGas + mem_cost);
+                if (end > 0) {
+                    try self.expandMemoryTo(end);
+                    const dest_u32: u32 = @intCast(dest_offset);
+                    for (0..len_u32) |i| {
+                        const b: u8 = if (src_offset < 32 and @as(usize, @intCast(src_offset)) + i < 32)
+                            word[@as(usize, @intCast(src_offset)) + i]
+                        else
+                            0;
+                        try self.writeMemory(dest_u32 + @as(u32, @intCast(i)), b);
+                    }
+                }
+                self.pc += 1;
+            },
+
+            0xb3 => {
+                if (!fork_gas.isOpcodeDefined(self.hardfork, 0xb3)) return error.InvalidOpcode;
+                const ftx = if (evm.frame_tx != null) &evm.frame_tx.? else return error.InvalidOpcode;
+                try self.consumeGas(GasConstants.GasFastestStep);
+                const frame_idx = try self.popStack();
+                const offset = try self.popStack();
+                const data = if (frame_idx < ftx.frames.len) ftx.readFrameData(@intCast(frame_idx)) else &[_]u8{};
+                var buf: [32]u8 = @splat(0);
+                if (offset < data.len) {
+                    const off: usize = @intCast(offset);
+                    const avail = @min(32, data.len - off);
+                    @memcpy(buf[0..avail], data[off .. off + avail]);
+                }
+                try self.pushStack(std.mem.readInt(u256, &buf, .big));
+                self.pc += 1;
+            },
+
+            0xb4 => {
+                if (!fork_gas.isOpcodeDefined(self.hardfork, 0xb4)) return error.InvalidOpcode;
+                const ftx = if (evm.frame_tx != null) &evm.frame_tx.? else return error.InvalidOpcode;
+                const frame_idx = try self.popStack();
+                const dest_offset = try self.popStack();
+                const src_offset = try self.popStack();
+                const length = try self.popStack();
+                const data = if (frame_idx < ftx.frames.len) ftx.readFrameData(@intCast(frame_idx)) else &[_]u8{};
+                const len_u32 = std.math.cast(u32, length) orelse return error.OutOfBounds;
+                const words: u64 = (@as(u64, len_u32) + 31) / 32;
+                var end: u64 = 0;
+                if (len_u32 > 0) {
+                    const dest_u32 = std.math.cast(u32, dest_offset) orelse return error.OutOfBounds;
+                    end = @as(u64, dest_u32) + @as(u64, len_u32);
+                }
+                const mem_cost = if (end > 0) self.memoryExpansionCost(end) else 0;
+                try self.consumeGas(GasConstants.GasFastestStep + words * GasConstants.CopyGas + mem_cost);
+                if (end > 0) {
+                    try self.expandMemoryTo(end);
+                    const dest_u32: u32 = @intCast(dest_offset);
+                    for (0..len_u32) |i| {
+                        const b: u8 = if (src_offset < data.len and @as(usize, @intCast(src_offset)) + i < data.len)
+                            data[@as(usize, @intCast(src_offset)) + i]
+                        else
+                            0;
+                        try self.writeMemory(dest_u32 + @as(u32, @intCast(i)), b);
+                    }
+                }
+                self.pc += 1;
+            },
+
+            0xb5 => {
+                if (!fork_gas.isOpcodeDefined(self.hardfork, 0xb5)) return error.InvalidOpcode;
+                const ftx = if (evm.frame_tx != null) &evm.frame_tx.? else return error.InvalidOpcode;
+                try self.consumeGas(GasConstants.GasQuickStep);
+                const frame_idx = try self.popStack();
+                const field_id = try self.popStack();
+                const val: u256 = if (frame_idx < ftx.frames.len) ftx.readFrameParam(@intCast(frame_idx), field_id) else 0;
+                try self.pushStack(val);
+                self.pc += 1;
+            },
+
             // CREATE
             0xf0 => try self.opCreate(false),
 

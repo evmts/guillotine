@@ -184,6 +184,7 @@ pub fn isOpcodeDefined(hardfork: Hardfork, opcode: u8) bool {
         0x5f => .SHANGHAI, // PUSH0
         0x49, 0x4a, 0x5c, 0x5d, 0x5e => .CANCUN, // BLOBHASH, BLOBBASEFEE, TLOAD, TSTORE, MCOPY
         0x1e => .OSAKA, // CLZ (EIP-7939)
+        0xaa, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5 => .BOGOTA, // EIP-8141 Frame Transaction opcodes
         else => return true,
     };
     return hardfork.isAtLeast(introduced);

@@ -19,6 +19,9 @@ test {
     _ = modexp;
     _ = point_evaluation;
     _ = p256verify;
+    _ = mldsa_verify;
+    _ = ntt;
+    _ = lean_sphincs_verify;
 }
 pub const bn254_add = @import("bn254_add.zig");
 pub const bn254_mul = @import("bn254_mul.zig");
@@ -33,6 +36,10 @@ pub const bls12_pairing = @import("bls12_pairing.zig");
 pub const bls12_map_fp_to_g1 = @import("bls12_map_fp_to_g1.zig");
 pub const bls12_map_fp2_to_g2 = @import("bls12_map_fp2_to_g2.zig");
 pub const p256verify = @import("p256verify.zig");
+// Opt-in Post-Quantum precompiles (not active by default on mainnet L1 hardforks; mount via EvmConfig.precompile_overrides)
+pub const mldsa_verify = @import("mldsa_verify.zig");
+pub const ntt = @import("ntt.zig");
+pub const lean_sphincs_verify = @import("lean_sphincs_verify.zig");
 
 // Utilities
 pub const utils = @import("utils.zig");
@@ -58,6 +65,12 @@ pub const BLS12_MAP_FP_TO_G1_ADDRESS: Address = Address.fromU256(0x10);
 pub const BLS12_MAP_FP2_TO_G2_ADDRESS: Address = Address.fromU256(0x11);
 /// EIP-7951 P256VERIFY (Osaka, 0x100).
 pub const P256VERIFY_ADDRESS: Address = Address.fromU256(0x100);
+/// Opt-in Post-Quantum precompile addresses (mounted explicitly via precompile_overrides).
+pub const MLDSA44_VERIFY_ADDRESS: Address = Address.fromU256(0x0200);
+pub const MLDSA65_VERIFY_ADDRESS: Address = Address.fromU256(0x0201);
+pub const MLDSA87_VERIFY_ADDRESS: Address = Address.fromU256(0x0202);
+pub const NTT_ADDRESS: Address = Address.fromU256(0x0203);
+pub const LEAN_SPHINCS_VERIFY_ADDRESS: Address = Address.fromU256(0x0204);
 
 /// Highest contiguous precompile address (starting at 0x01) active in `hardfork`.
 pub fn lastContiguousPrecompile(hardfork: Hardfork) u8 {

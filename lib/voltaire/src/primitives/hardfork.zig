@@ -120,9 +120,10 @@ pub const Hardfork = enum {
     /// EIP-7939: CLZ opcode.
     /// EIP-7951: P256VERIFY precompile.
     OSAKA,
-    /// Amsterdam execution-layer half of Glamsterdam (TBD, targeting early 2027).
-    /// No EIPs are scheduled beyond Osaka's set yet.
+    /// Amsterdam execution-layer half of Glamsterdam (EIP-7928 BALs, EIP-8037, EIP-2780, EIP-7843).
     AMSTERDAM,
+    /// Bogotá execution-layer half of Hegotá (EIP-8141 Frame Transactions, EIP-8250 Keyed Nonces, EIP-8288).
+    BOGOTA,
 
     /// Default hardfork for new chains: the latest fork live on mainnet.
     /// Osaka (Fusaka) activated on mainnet on December 3, 2025.
@@ -166,7 +167,7 @@ pub const Hardfork = enum {
             .CANCUN => 19426587,
             .PRAGUE => 22431084,
             .OSAKA => 23935694,
-            .AMSTERDAM => null,
+            .AMSTERDAM, .BOGOTA => null,
         };
     }
 
@@ -182,7 +183,7 @@ pub const Hardfork = enum {
             .PRAGUE => 1746612311,
             // Fusaka: beacon epoch 411392.
             .OSAKA => 1764798551,
-            .AMSTERDAM => null,
+            .AMSTERDAM, .BOGOTA => null,
         };
     }
 
@@ -222,6 +223,9 @@ pub const Hardfork = enum {
         if (std.ascii.eqlIgnoreCase(clean_name, "Prague")) return .PRAGUE;
         if (std.ascii.eqlIgnoreCase(clean_name, "Osaka")) return .OSAKA;
         if (std.ascii.eqlIgnoreCase(clean_name, "Amsterdam")) return .AMSTERDAM;
+        if (std.ascii.eqlIgnoreCase(clean_name, "Glamsterdam")) return .AMSTERDAM;
+        if (std.ascii.eqlIgnoreCase(clean_name, "Bogota")) return .BOGOTA;
+        if (std.ascii.eqlIgnoreCase(clean_name, "Hegota")) return .BOGOTA;
 
         return null;
     }

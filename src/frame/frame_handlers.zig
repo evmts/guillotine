@@ -15,6 +15,7 @@ const stack_frame_system = @import("../instructions/handlers_system.zig");
 const stack_frame_context = @import("../instructions/handlers_context.zig");
 const stack_frame_keccak = @import("../instructions/handlers_keccak.zig");
 const stack_frame_log = @import("../instructions/handlers_log.zig");
+const stack_frame_frame = @import("../instructions/handlers_frame.zig");
 // Synthetic handler modules
 const stack_frame_arithmetic_synthetic = @import("../instructions/handlers_arithmetic_synthetic.zig");
 const stack_frame_bitwise_synthetic = @import("../instructions/handlers_bitwise_synthetic.zig");
@@ -77,6 +78,7 @@ pub fn getOpcodeHandlers(
     const ContextHandlers = stack_frame_context.Handlers(FrameType);
     const KeccakHandlers = stack_frame_keccak.Handlers(FrameType);
     const LogHandlers = stack_frame_log.Handlers(FrameType);
+    const FrameTxHandlers = stack_frame_frame.Handlers(FrameType);
 
     const invalid = invalidHandler(FrameType);
 
@@ -178,6 +180,14 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.LOG2)] = LogHandlers.log2;
     h[@backingInt(Opcode.LOG3)] = LogHandlers.log3;
     h[@backingInt(Opcode.LOG4)] = LogHandlers.log4;
+    // EIP-8141 Frame Transaction opcodes (active on BOGOTA; cleared to invalid on earlier forks below)
+    h[@backingInt(Opcode.APPROVE)] = handler_abi.wrap(FrameType, FrameTxHandlers.approve);
+    h[@backingInt(Opcode.TXPARAMLOAD)] = handler_abi.wrap(FrameType, FrameTxHandlers.txparamload);
+    h[@backingInt(Opcode.TXPARAMSIZE)] = handler_abi.wrap(FrameType, FrameTxHandlers.txparamsize);
+    h[@backingInt(Opcode.TXPARAMCOPY)] = handler_abi.wrap(FrameType, FrameTxHandlers.txparamcopy);
+    h[@backingInt(Opcode.FRAMEDATALOAD)] = handler_abi.wrap(FrameType, FrameTxHandlers.framedataload);
+    h[@backingInt(Opcode.FRAMEDATACOPY)] = handler_abi.wrap(FrameType, FrameTxHandlers.framedatacopy);
+    h[@backingInt(Opcode.FRAMEPARAM)] = handler_abi.wrap(FrameType, FrameTxHandlers.frameparam);
     h[@backingInt(Opcode.CREATE)] = handler_abi.wrap(FrameType, SystemHandlers.create);
     h[@backingInt(Opcode.CALL)] = &SystemHandlers.call;
     h[@backingInt(Opcode.CREATE2)] = handler_abi.wrap(FrameType, SystemHandlers.create2);
