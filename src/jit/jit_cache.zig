@@ -419,7 +419,7 @@ pub fn Cache(comptime Backend: type) type {
         pub fn pin(self: *Self, program: *const Backend.Program) void {
             _ = self;
             const entry: *Entry = @fieldParentPtr("program", @constCast(program));
-            entry.pins += 1;
+            entry.pins +|= 1;
         }
 
         pub fn unpin(self: *Self, program: *const Backend.Program) void {
@@ -507,12 +507,12 @@ pub fn Cache(comptime Backend: type) type {
             errdefer Backend.destroy(&program, self.allocator);
             const owned_code = if (self.config.content_addressed) &.{} else try self.allocator.dupe(u8, code);
 
+            hot_slot.hits = 0;
             if (is_full) {
                 self.evictEntry(victim_idx);
             } else {
                 self.count += 1;
             }
-            hot_slot.hits = 0;
             self.entries[victim_idx] = .{
                 .hash = hash.*,
                 .options_bits = options_bits,

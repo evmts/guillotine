@@ -578,7 +578,9 @@ pub fn Preprocessor(FrameType: type) type {
                 else => @TypeOf(bytecode),
             };
             if (comptime @hasField(BytecodeType, "opcode_count") and @hasField(BytecodeType, "jumpdest_count")) {
-                try schedule_items.ensureTotalCapacity(allocator, bytecode.opcode_count * 2 + 8);
+                const doubled = std.math.mul(usize, bytecode.opcode_count, 2) catch return error.OutOfMemory;
+                const cap = std.math.add(usize, doubled, 8) catch return error.OutOfMemory;
+                try schedule_items.ensureTotalCapacity(allocator, cap);
                 try jumpdest_entries.ensureTotalCapacityPrecise(allocator, bytecode.jumpdest_count);
             }
 
@@ -827,7 +829,9 @@ pub fn Preprocessor(FrameType: type) type {
             errdefer schedule_items.deinit(allocator);
             // Solidity output needs a little over one item per code byte. Denser
             // code grows the list; nothing depends on this estimate.
-            try schedule_items.ensureTotalCapacityPrecise(allocator, code.len + code.len / 2 + schedule_trailer_items);
+            const base_cap = std.math.add(usize, code.len, code.len / 2) catch return error.OutOfMemory;
+            const cap = std.math.add(usize, base_cap, schedule_trailer_items) catch return error.OutOfMemory;
+            try schedule_items.ensureTotalCapacityPrecise(allocator, cap);
 
             // Every JUMPDEST is a 0x5B byte, so the byte count bounds their number.
             var jumpdest_entries = ArrayList(JumpDestEntry, null).empty;

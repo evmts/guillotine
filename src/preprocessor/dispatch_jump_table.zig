@@ -50,7 +50,10 @@ pub fn JumpTable(comptime FrameType: type, comptime DispatchType: type) type {
             if (jumpdest_count == 0) return 0;
             const with_slack = std.math.add(usize, jumpdest_count, jumpdest_count / 2) catch return error.OutOfMemory;
             const needed = @max(std.math.add(usize, with_slack, 1) catch return error.OutOfMemory, 4);
-            return std.math.ceilPowerOfTwo(usize, needed) catch return error.OutOfMemory;
+            const cap = std.math.ceilPowerOfTwo(usize, needed) catch return error.OutOfMemory;
+            // Shift is `u5` (`32 - log2(cap)`), so capacity must fit strictly under 2^32.
+            if (cap > (@as(usize, 1) << 31)) return error.OutOfMemory;
+            return cap;
         }
 
         pub fn bucketCapacity(jumpdest_count: usize) usize {

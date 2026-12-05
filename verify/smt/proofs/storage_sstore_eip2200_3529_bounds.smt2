@@ -15,12 +15,15 @@
 ;;   |     }
 ;; --- src/storage/self_destruct.zig:58 (revert)
 ;;   |     pub fn revert(self: *SelfDestruct, mark: Checkpoint) void {
+;;   |         const target_count = @min(mark.count, self.destructions.count());
 ;;   |         while (self.replaced.items.len > mark.replaced) {
 ;;   |             const entry = self.replaced.items[self.replaced.items.len - 1];
 ;;   |             self.replaced.items.len -= 1;
-;;   |             if (entry.index < mark.count) self.destructions.values()[entry.index] = entry.recipient;
+;;   |             if (entry.index < target_count) self.destructions.values()[entry.index] = entry.recipient;
 ;;   |         }
-;;   |         self.destructions.shrinkRetainingCapacity(mark.count);
+;;   |         if (self.destructions.count() > target_count) {
+;;   |             self.destructions.shrinkRetainingCapacity(target_count);
+;;   |         }
 ;;   |     }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

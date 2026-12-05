@@ -52,10 +52,10 @@ pub fn Handlers(FrameType: type) type {
                 const mem_len = self.memory.flat.len;
                 const size_limbs = handler_abi.toLimbs(WordType, size);
                 if ((t1 | t2 | t3 | (t0 >> 32) | size_limbs[1] | size_limbs[2] | size_limbs[3] | (size_limbs[0] >> 32)) == 0) {
-                    const off: usize = @intCast(t0);
-                    const len: usize = @intCast(size_limbs[0]);
-                    if (off + len <= mem_len) {
+                    if (t0 + size_limbs[0] <= @as(u64, mem_len)) {
                         @branchHint(.likely);
+                        const off: usize = @intCast(t0);
+                        const len: usize = @intCast(size_limbs[0]);
                         const words: u64 = (@as(u64, len) + 31) >> 5;
                         const word_gas: u64 = words * GasConstants.Keccak256WordGas;
                         const gas_after = if (comptime FrameType.gas_checks_disabled)

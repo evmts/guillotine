@@ -286,7 +286,7 @@ pub fn Stack(config: StackConfig) type {
 
         // Unsafe generic swap without bounds checks (validated by planner)
         pub inline fn swap_n_unsafe(self: *Self, n: u8) void {
-            self.assert(self.size_internal() >= n + 1, "Insufficient stack items for swap_n_unsafe");
+            self.assert(self.size_internal() >= @as(usize, n) + 1, "Insufficient stack items for swap_n_unsafe");
             const tmp = self.stack_ptr[0];
             self.stack_ptr[0] = self.stack_ptr[n];
             self.stack_ptr[n] = tmp;

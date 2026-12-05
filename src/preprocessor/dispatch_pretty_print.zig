@@ -431,7 +431,7 @@ pub fn getDebugInfo(
     const DebugInfo = DispatchDebugInfo(FrameType);
     var debug_info = DebugInfo{
         .handler_map = std.hash_map.HashMap(*const anyopaque, DebugInfo.OpcodeInfo, std.hash_map.AutoContext(*const anyopaque), 80).init(allocator),
-        .schedule_entries = undefined,
+        .schedule_entries = &.{},
         .validation_errors = std.ArrayList(DebugInfo.ValidationError).empty,
         .pc_to_schedule_map = std.hash_map.HashMap(u32, usize, std.hash_map.AutoContext(u32), 80).init(allocator),
         .jumpdest_map = std.hash_map.HashMap(u32, usize, std.hash_map.AutoContext(u32), 80).init(allocator),

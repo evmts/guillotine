@@ -41,6 +41,10 @@ pub unsafe extern "C" fn keccak256(
             return KeccakResult::InvalidInput;
         }
 
+        if input_len > isize::MAX as usize {
+            return KeccakResult::InvalidInput;
+        }
+
         if output_len < 32 {
             return KeccakResult::InvalidOutputSize;
         }
@@ -104,12 +108,19 @@ pub unsafe extern "C" fn keccak256_batch(
             return KeccakResult::InvalidInput;
         }
 
+        if count > (isize::MAX as usize) / std::mem::size_of::<usize>() {
+            return KeccakResult::InvalidInput;
+        }
+
         let inputs_slice = std::slice::from_raw_parts(inputs, count);
         let lens_slice = std::slice::from_raw_parts(input_lens, count);
         let outputs_slice = std::slice::from_raw_parts_mut(outputs, count);
 
         for i in 0..count {
             if inputs_slice[i].is_null() || outputs_slice[i].is_null() {
+                return KeccakResult::InvalidInput;
+            }
+            if lens_slice[i] > isize::MAX as usize {
                 return KeccakResult::InvalidInput;
             }
 

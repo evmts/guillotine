@@ -18,7 +18,7 @@
 ;;   |                 try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = limb_value } });
 ;;   |             }
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1204 (handleFusionOperation)
+;; --- src/preprocessor/dispatch.zig:1208 (handleFusionOperation)
 ;;   |         fn handleFusionOperation(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,

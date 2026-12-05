@@ -38,6 +38,11 @@ jobs:
         run: zig fmt --check src/
       - name: Unit test inventory (every src test file is imported or accounted for)
         run: python3 scripts/check-unit-test-inventory.py
+      - name: Memory safety audit linter (every allocation/free documented and proved in MEMORY.md)
+        run: |
+          python3 scripts/check-memory-audit.py --self-test
+          python3 -m unittest scripts/test_check_memory_audit.py
+          python3 scripts/check-memory-audit.py --stats
       - name: TigerStyle hygiene check (no prod debug prints or empty catches)
         shell: bash
         run: |

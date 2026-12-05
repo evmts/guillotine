@@ -52,13 +52,10 @@ pub fn init() BN254Error!void {
 /// Output: 64 bytes (result_x: 32 bytes, result_y: 32 bytes)
 pub fn ecmul(input: []const u8, output: []u8) BN254Error!void {
     if (output.len < 64) return BN254Error.InvalidInput;
+    const in_len = std.math.cast(c_uint, input.len) orelse return BN254Error.InvalidInput;
+    const out_len = std.math.cast(c_uint, output.len) orelse return BN254Error.InvalidInput;
 
-    const result = c.bn254_ecmul(
-        input.ptr,
-        @intCast(input.len),
-        output.ptr,
-        @intCast(output.len),
-    );
+    const result = c.bn254_ecmul(input.ptr, in_len, output.ptr, out_len);
     try bn254ResultToError(result);
 }
 
@@ -67,13 +64,10 @@ pub fn ecmul(input: []const u8, output: []u8) BN254Error!void {
 /// Output: 32 bytes (0x00...00 for false, 0x00...01 for true)
 pub fn ecpairing(input: []const u8, output: []u8) BN254Error!void {
     if (output.len < 32) return BN254Error.InvalidInput;
+    const in_len = std.math.cast(c_uint, input.len) orelse return BN254Error.InvalidInput;
+    const out_len = std.math.cast(c_uint, output.len) orelse return BN254Error.InvalidInput;
 
-    const result = c.bn254_ecpairing(
-        input.ptr,
-        @intCast(input.len),
-        output.ptr,
-        @intCast(output.len),
-    );
+    const result = c.bn254_ecpairing(input.ptr, in_len, output.ptr, out_len);
     try bn254ResultToError(result);
 }
 
@@ -89,13 +83,15 @@ pub fn ecpairingOutputSize() u32 {
 
 /// Validate ECMUL input format
 pub fn validateEcmulInput(input: []const u8) BN254Error!void {
-    const result = c.bn254_ecmul_validate_input(input.ptr, @intCast(input.len));
+    const in_len = std.math.cast(c_uint, input.len) orelse return BN254Error.InvalidInput;
+    const result = c.bn254_ecmul_validate_input(input.ptr, in_len);
     try bn254ResultToError(result);
 }
 
 /// Validate ECPAIRING input format
 pub fn validateEcpairingInput(input: []const u8) BN254Error!void {
-    const result = c.bn254_ecpairing_validate_input(input.ptr, @intCast(input.len));
+    const in_len = std.math.cast(c_uint, input.len) orelse return BN254Error.InvalidInput;
+    const result = c.bn254_ecpairing_validate_input(input.ptr, in_len);
     try bn254ResultToError(result);
 }
 
@@ -106,13 +102,10 @@ pub fn validateEcpairingInput(input: []const u8) BN254Error!void {
 /// Output: 128 bytes (result G1 point with padding)
 pub fn bls12381G1Add(input: []const u8, output: []u8) BLS12381Error!void {
     if (output.len < 128) return BLS12381Error.InvalidInput;
+    const in_len = std.math.cast(c_uint, input.len) orelse return BLS12381Error.InvalidInput;
+    const out_len = std.math.cast(c_uint, output.len) orelse return BLS12381Error.InvalidInput;
 
-    const result = c.bls12_381_g1_add(
-        input.ptr,
-        @intCast(input.len),
-        output.ptr,
-        @intCast(output.len),
-    );
+    const result = c.bls12_381_g1_add(input.ptr, in_len, output.ptr, out_len);
     try bls12381ResultToError(result);
 }
 
@@ -121,13 +114,10 @@ pub fn bls12381G1Add(input: []const u8, output: []u8) BLS12381Error!void {
 /// Output: 128 bytes (result G1 point with padding)
 pub fn bls12381G1Mul(input: []const u8, output: []u8) BLS12381Error!void {
     if (output.len < 128) return BLS12381Error.InvalidInput;
+    const in_len = std.math.cast(c_uint, input.len) orelse return BLS12381Error.InvalidInput;
+    const out_len = std.math.cast(c_uint, output.len) orelse return BLS12381Error.InvalidInput;
 
-    const result = c.bls12_381_g1_mul(
-        input.ptr,
-        @intCast(input.len),
-        output.ptr,
-        @intCast(output.len),
-    );
+    const result = c.bls12_381_g1_mul(input.ptr, in_len, output.ptr, out_len);
     try bls12381ResultToError(result);
 }
 
@@ -136,13 +126,10 @@ pub fn bls12381G1Mul(input: []const u8, output: []u8) BLS12381Error!void {
 /// Output: 128 bytes (result G1 point with padding)
 pub fn bls12381G1Multiexp(input: []const u8, output: []u8) BLS12381Error!void {
     if (output.len < 128) return BLS12381Error.InvalidInput;
+    const in_len = std.math.cast(c_uint, input.len) orelse return BLS12381Error.InvalidInput;
+    const out_len = std.math.cast(c_uint, output.len) orelse return BLS12381Error.InvalidInput;
 
-    const result = c.bls12_381_g1_multiexp(
-        input.ptr,
-        @intCast(input.len),
-        output.ptr,
-        @intCast(output.len),
-    );
+    const result = c.bls12_381_g1_multiexp(input.ptr, in_len, output.ptr, out_len);
     try bls12381ResultToError(result);
 }
 
@@ -151,13 +138,10 @@ pub fn bls12381G1Multiexp(input: []const u8, output: []u8) BLS12381Error!void {
 /// Output: 32 bytes (0x00...00 for false, 0x00...01 for true)
 pub fn bls12381Pairing(input: []const u8, output: []u8) BLS12381Error!void {
     if (output.len < 32) return BLS12381Error.InvalidInput;
+    const in_len = std.math.cast(c_uint, input.len) orelse return BLS12381Error.InvalidInput;
+    const out_len = std.math.cast(c_uint, output.len) orelse return BLS12381Error.InvalidInput;
 
-    const result = c.bls12_381_pairing(
-        input.ptr,
-        @intCast(input.len),
-        output.ptr,
-        @intCast(output.len),
-    );
+    const result = c.bls12_381_pairing(input.ptr, in_len, output.ptr, out_len);
     try bls12381ResultToError(result);
 }
 

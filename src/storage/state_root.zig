@@ -106,9 +106,10 @@ fn hexPrefix(a: Allocator, key: *const [32]u8, from: usize, to: usize, leaf: boo
 fn trieNode(a: Allocator, entries: []const TrieEntry, depth: usize) Allocator.Error![]u8 {
     var payload: std.ArrayList(u8) = .empty;
     const first = &entries[0].key;
-    if (entries.len == 1) {
-        try rlpAppendBytes(a, &payload, try hexPrefix(a, first, depth, 64, true));
-        try rlpAppendBytes(a, &payload, entries[0].value);
+    if (entries.len == 1 or depth >= 64) {
+        const leaf = &entries[entries.len - 1];
+        try rlpAppendBytes(a, &payload, try hexPrefix(a, &leaf.key, @min(depth, 64), 64, true));
+        try rlpAppendBytes(a, &payload, leaf.value);
         return rlpWrapList(a, payload.items);
     }
     const last = &entries[entries.len - 1].key;
@@ -153,7 +154,16 @@ fn trieAppendRef(a: Allocator, out: *std.ArrayList(u8), entries: []const TrieEnt
 pub fn trieRoot(arena: Allocator, entries: []TrieEntry) Allocator.Error![32]u8 {
     if (entries.len == 0) return empty_trie_root;
     std.mem.sort(TrieEntry, entries, {}, TrieEntry.lessThan);
-    return keccak(try trieNode(arena, entries, 0));
+    var unique_len: usize = 1;
+    for (entries[1..]) |entry| {
+        if (std.mem.eql(u8, &entries[unique_len - 1].key, &entry.key)) {
+            entries[unique_len - 1] = entry;
+        } else {
+            entries[unique_len] = entry;
+            unique_len += 1;
+        }
+    }
+    return keccak(try trieNode(arena, entries[0..unique_len], 0));
 }
 
 fn hasNoCode(code_hash: [32]u8) bool {

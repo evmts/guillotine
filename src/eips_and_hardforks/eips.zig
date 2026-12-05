@@ -215,7 +215,8 @@ pub const EMPTY_REQUESTS_HASH: [32]u8 = .{
 
 /// Encode a request as `request_type ++ request_data`. The caller owns the result.
 pub fn encodeRequest(allocator: std.mem.Allocator, request_type: RequestType, request_data: []const u8) std.mem.Allocator.Error![]u8 {
-    const encoded = try allocator.alloc(u8, request_data.len + 1);
+    const total_len = std.math.add(usize, request_data.len, 1) catch return error.OutOfMemory;
+    const encoded = try allocator.alloc(u8, total_len);
     encoded[0] = @backingInt(request_type);
     @memcpy(encoded[1..], request_data);
     return encoded;
@@ -884,13 +885,13 @@ pub const Eips = struct {
     /// Get calldata gas cost, including EIP-3860 initcode word metering for creation transactions.
     pub fn calldata_gas_cost(self: Self, calldata_tokens: u64, is_create: bool, input_len: usize) u64 {
         const initcode_cost = if (is_create) self.eip_3860_initcode_word_cost(input_len) else 0;
-        return calldata_tokens * GasConstants.TxDataZeroGas + initcode_cost;
+        return (calldata_tokens *| GasConstants.TxDataZeroGas) +| initcode_cost;
     }
 
     /// Get the EIP-7623 floor gas a transaction is forced to consume.
     pub fn floor_gas_cost(self: Self, calldata_tokens: u64) u64 {
         if (!self.is_eip_active(7623)) return 0;
-        return GasConstants.TxGas + calldata_tokens * GasConstants.TxDataFloorTokenGas;
+        return GasConstants.TxGas +| (calldata_tokens *| GasConstants.TxDataFloorTokenGas);
     }
 
     /// Check the fee caps of a transaction against the block base fee (EIP-1559).

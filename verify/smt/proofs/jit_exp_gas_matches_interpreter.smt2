@@ -16,11 +16,11 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/runtime_helpers.zig:220 (exponentBytes)
+;; --- src/jit/runtime_helpers.zig:221 (exponentBytes)
 ;;   | pub fn exponentBytes(exponent: u256) u32 {
 ;;   |     return (256 - @as(u32, @clz(exponent)) + 7) / 8;
 ;;   | }
-;; --- src/jit/runtime_helpers.zig:226 (exp)
+;; --- src/jit/runtime_helpers.zig:227 (exp)
 ;;   | pub fn exp(ctx: *JitContext, byte_gas: u32) callconv(.c) u32 {
 ;;   |     const base = ctx.stack_ptr[0];
 ;;   |     const exponent = ctx.stack_ptr[1];

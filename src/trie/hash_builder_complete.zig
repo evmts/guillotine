@@ -31,11 +31,13 @@ pub const TrieIterator = struct {
 
     pub fn init(allocator: Allocator, builder: *const HashBuilder) !TrieIterator {
         var stack = std.ArrayList(StackItem).empty;
+        errdefer stack.deinit(allocator);
 
         // Initialize with root if it exists
         if (builder.root_hash) |root| {
             if (builder.nodes.get(root)) |root_node| {
                 const path = try allocator.alloc(u8, 0);
+                errdefer allocator.free(path);
                 try stack.append(allocator, StackItem{
                     .node = root_node,
                     .path = path,
@@ -69,67 +71,53 @@ pub const TrieIterator = struct {
         }
 
         while (self.stack.items.len > 0) {
-            var current = &self.stack.items[self.stack.items.len - 1];
+            const top_idx = self.stack.items.len - 1;
+            const current = &self.stack.items[top_idx];
 
             switch (current.node) {
                 .Empty => {
-                    // Pop empty nodes and continue
                     self.allocator.free(current.path);
                     _ = self.stack.pop();
                 },
                 .Leaf => |leaf| {
-                    // Construct full path
                     const full_path = try self.allocator.alloc(u8, current.path.len + leaf.nibbles.len);
+                    defer self.allocator.free(full_path);
                     @memcpy(full_path[0..current.path.len], current.path);
                     @memcpy(full_path[current.path.len..], leaf.nibbles);
 
-                    // Convert nibbles to key
                     const key = try trie.nibbles_to_key(self.allocator, full_path);
-                    self.allocator.free(full_path);
+                    errdefer self.allocator.free(key);
 
-                    // Extract value
                     const value = switch (leaf.value) {
                         .Raw => |data| try self.allocator.dupe(u8, data),
                         .Hash => return TrieError.InvalidNode,
                     };
 
-                    // Pop this leaf
                     self.allocator.free(current.path);
                     _ = self.stack.pop();
 
                     return .{ .key = key, .value = value };
                 },
                 .Extension => |extension| {
-                    // Construct new path
+                    const next_node = switch (extension.next) {
+                        .Raw => return TrieError.InvalidNode,
+                        .Hash => |hash| self.builder.nodes.get(hash) orelse return TrieError.NonExistentNode,
+                    };
                     const new_path = try self.allocator.alloc(u8, current.path.len + extension.nibbles.len);
                     @memcpy(new_path[0..current.path.len], current.path);
                     @memcpy(new_path[current.path.len..], extension.nibbles);
 
-                    // Pop current extension
                     self.allocator.free(current.path);
-                    _ = self.stack.pop();
-
-                    // Get next node
-                    const next_node = switch (extension.next) {
-                        .Raw => return TrieError.InvalidNode,
-                        .Hash => |hash| self.builder.nodes.get(hash) orelse {
-                            self.allocator.free(new_path);
-                            return TrieError.NonExistentNode;
-                        },
-                    };
-
-                    // Push next node with accumulated path
-                    try self.stack.append(self.allocator, StackItem{
+                    current.* = StackItem{
                         .node = next_node,
                         .path = new_path,
                         .branch_index = 0,
-                    });
+                    };
                 },
                 .Branch => |branch| {
-                    // Check if we should return the branch's own value first
                     if (!current.value_returned and branch.value != null) {
-                        // Return branch value
                         const key = try trie.nibbles_to_key(self.allocator, current.path);
+                        errdefer self.allocator.free(key);
                         const value = switch (branch.value.?) {
                             .Raw => |data| try self.allocator.dupe(u8, data),
                             .Hash => return TrieError.InvalidNode,
@@ -139,61 +127,52 @@ pub const TrieIterator = struct {
                         return .{ .key = key, .value = value };
                     }
 
-                    // Find next child to explore
                     var found_child = false;
-                    while (current.branch_index < 16) : (current.branch_index += 1) {
-                        const idx: u4 = @intCast(current.branch_index);
-                        if (branch.children_mask.is_set(idx)) {
-                            const child = branch.children[current.branch_index].?;
+                    while (self.stack.items[top_idx].branch_index < 16) {
+                        const branch_idx = self.stack.items[top_idx].branch_index;
+                        const idx: u4 = @intCast(branch_idx);
+                        if (!branch.children_mask.is_set(idx)) {
+                            self.stack.items[top_idx].branch_index += 1;
+                            continue;
+                        }
+                        const child = branch.children[branch_idx].?;
+                        const parent_path = self.stack.items[top_idx].path;
+                        const new_path = try self.allocator.alloc(u8, parent_path.len + 1);
+                        errdefer self.allocator.free(new_path);
+                        @memcpy(new_path[0..parent_path.len], parent_path);
+                        new_path[parent_path.len] = branch_idx;
 
-                            // Create new path with this branch index
-                            const new_path = try self.allocator.alloc(u8, current.path.len + 1);
-                            @memcpy(new_path[0..current.path.len], current.path);
-                            new_path[current.path.len] = current.branch_index;
-
-                            // Move to next child for future iterations
-                            current.branch_index += 1;
-
-                            // Handle child based on type
-                            switch (child) {
-                                .Raw => |data| {
-                                    // Direct value at this branch
-                                    const key = try trie.nibbles_to_key(self.allocator, new_path);
-                                    self.allocator.free(new_path);
-                                    const value = try self.allocator.dupe(u8, data);
-                                    return .{ .key = key, .value = value };
-                                },
-                                .Hash => |hash| {
-                                    // Get the child node
-                                    const child_node = self.builder.nodes.get(hash) orelse {
-                                        self.allocator.free(new_path);
-                                        return TrieError.NonExistentNode;
-                                    };
-
-                                    // Push child onto stack
-                                    try self.stack.append(self.allocator, StackItem{
-                                        .node = child_node,
-                                        .path = new_path,
-                                        .branch_index = 0,
-                                    });
-
-                                    found_child = true;
-                                    break;
-                                },
-                            }
+                        switch (child) {
+                            .Raw => |data| {
+                                const key = try trie.nibbles_to_key(self.allocator, new_path);
+                                errdefer self.allocator.free(key);
+                                const value = try self.allocator.dupe(u8, data);
+                                self.allocator.free(new_path);
+                                self.stack.items[top_idx].branch_index = branch_idx + 1;
+                                return .{ .key = key, .value = value };
+                            },
+                            .Hash => |hash| {
+                                const child_node = self.builder.nodes.get(hash) orelse return TrieError.NonExistentNode;
+                                try self.stack.append(self.allocator, StackItem{
+                                    .node = child_node,
+                                    .path = new_path,
+                                    .branch_index = 0,
+                                });
+                                self.stack.items[top_idx].branch_index = branch_idx + 1;
+                                found_child = true;
+                                break;
+                            },
                         }
                     }
 
-                    // If no more children, pop this branch
                     if (!found_child) {
-                        self.allocator.free(current.path);
+                        self.allocator.free(self.stack.items[top_idx].path);
                         _ = self.stack.pop();
                     }
                 },
             }
         }
 
-        // Stack is empty, iteration complete
         self.finished = true;
         return null;
     }
@@ -235,18 +214,36 @@ pub const HashBuilder = struct {
         self.root_hash = null;
     }
 
-    /// Store a node and return its hash
+    /// Store a node and return its hash. Always takes ownership of `node`,
+    /// freeing it on both duplicate-hash and error paths.
     fn store_node(self: *HashBuilder, node: TrieNode) HashBuilderError![32]u8 {
-        const hash = try node.hash(self.allocator);
+        var owned = node;
+        errdefer owned.deinit(self.allocator);
+        const hash = try owned.hash(self.allocator);
 
         if (self.nodes.contains(hash)) {
-            var duplicate = node;
-            duplicate.deinit(self.allocator);
+            owned.deinit(self.allocator);
             return hash;
         }
 
-        try self.nodes.put(hash, node);
+        try self.nodes.put(hash, owned);
         return hash;
+    }
+
+    fn makeLeafRaw(self: *HashBuilder, nibbles: []const u8, value: []const u8) HashBuilderError!TrieNode {
+        const path_copy = try self.allocator.dupe(u8, nibbles);
+        errdefer self.allocator.free(path_copy);
+        const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
+        return .{ .Leaf = try LeafNode.init(self.allocator, path_copy, .{ .Raw = value_copy }) };
+    }
+
+    fn makeLeafFromHashValue(self: *HashBuilder, nibbles: []const u8, val: HashValue) HashBuilderError!TrieNode {
+        const path_copy = try self.allocator.dupe(u8, nibbles);
+        errdefer self.allocator.free(path_copy);
+        const val_copy = try val.dupe(self.allocator);
+        errdefer val_copy.deinit(self.allocator);
+        return .{ .Leaf = try LeafNode.init(self.allocator, path_copy, val_copy) };
     }
 
     /// Add a key-value pair to the trie
@@ -332,29 +329,21 @@ pub const HashBuilder = struct {
         const max_steps: usize = start_nibbles.len + 2;
         var steps: usize = 0;
 
-        var rebuilt: TrieNode = undefined;
-        var have_rebuilt = false;
+        var rebuilt: ?TrieNode = null;
+        errdefer if (rebuilt) |*owned| owned.deinit(self.allocator);
 
         while (steps < max_steps) : (steps += 1) {
             switch (cur_node) {
                 .Empty => {
-                    const path_copy = try self.allocator.dupe(u8, remaining);
-                    const value_copy = try self.allocator.dupe(u8, value);
-                    const leaf = try LeafNode.init(self.allocator, path_copy, HashValue{ .Raw = value_copy });
-                    rebuilt = TrieNode{ .Leaf = leaf };
-                    have_rebuilt = true;
+                    rebuilt = try self.makeLeafRaw(remaining, value);
                     break;
                 },
                 .Leaf => |leaf| {
                     if (std.mem.eql(u8, leaf.nibbles, remaining)) {
-                        const path_copy = try self.allocator.dupe(u8, remaining);
-                        const value_copy = try self.allocator.dupe(u8, value);
-                        const new_leaf = try LeafNode.init(self.allocator, path_copy, HashValue{ .Raw = value_copy });
-                        rebuilt = TrieNode{ .Leaf = new_leaf };
+                        rebuilt = try self.makeLeafRaw(remaining, value);
                     } else {
                         rebuilt = try self.split_leaf(leaf, remaining, value);
                     }
-                    have_rebuilt = true;
                     break;
                 },
                 .Extension => |extension| {
@@ -369,7 +358,6 @@ pub const HashBuilder = struct {
                         remaining = remaining[common_len..];
                     } else {
                         rebuilt = try self.split_extension(extension, remaining, value, common_len);
-                        have_rebuilt = true;
                         break;
                     }
                 },
@@ -378,10 +366,10 @@ pub const HashBuilder = struct {
                     errdefer new_branch.deinit(self.allocator);
 
                     if (remaining.len == 0) {
+                        const val_copy = try self.allocator.dupe(u8, value);
                         if (new_branch.value) |*old_value| old_value.deinit(self.allocator);
-                        new_branch.value = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
+                        new_branch.value = HashValue{ .Raw = val_copy };
                         rebuilt = TrieNode{ .Branch = new_branch };
-                        have_rebuilt = true;
                         break;
                     }
 
@@ -397,43 +385,41 @@ pub const HashBuilder = struct {
                             continue;
                         }
                         rebuilt = try self.insert_branch_raw_child(&new_branch, key, child.Raw, tail, value);
-                        have_rebuilt = true;
                         break;
                     }
 
                     if (tail.len == 0) {
                         new_branch.children[key] = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
                     } else {
-                        const leaf = try LeafNode.init(
-                            self.allocator,
-                            try self.allocator.dupe(u8, tail),
-                            HashValue{ .Raw = try self.allocator.dupe(u8, value) },
-                        );
-                        const leaf_hash = try self.store_node(TrieNode{ .Leaf = leaf });
+                        const leaf_node = try self.makeLeafRaw(tail, value);
+                        const leaf_hash = try self.store_node(leaf_node);
                         new_branch.children[key] = HashValue{ .Hash = leaf_hash };
                     }
                     new_branch.children_mask.set(@intCast(key));
                     rebuilt = TrieNode{ .Branch = new_branch };
-                    have_rebuilt = true;
                     break;
                 },
             }
         }
-        if (!have_rebuilt) return TrieError.InvalidNode;
+        if (rebuilt == null) return TrieError.InvalidNode;
 
         while (frames.pop()) |frame| {
-            errdefer rebuilt.deinit(self.allocator);
             switch (frame) {
                 .extension => |ext_nibbles| {
-                    const updated_hash = try self.store_node(rebuilt);
                     const path_copy = try self.allocator.dupe(u8, ext_nibbles);
+                    errdefer self.allocator.free(path_copy);
+                    const child_node = rebuilt.?;
+                    rebuilt = null;
+                    const updated_hash = try self.store_node(child_node);
                     const new_ext = try ExtensionNode.init(self.allocator, path_copy, HashValue{ .Hash = updated_hash });
                     rebuilt = TrieNode{ .Extension = new_ext };
                 },
                 .branch => |b| {
                     var branch_node = b.node;
                     errdefer branch_node.deinit(self.allocator);
-                    const updated_hash = try self.store_node(rebuilt);
+                    const child_node = rebuilt.?;
+                    rebuilt = null;
+                    const updated_hash = try self.store_node(child_node);
                     branch_node.children[b.key].?.deinit(self.allocator);
                     branch_node.children[b.key] = HashValue{ .Hash = updated_hash };
                     rebuilt = TrieNode{ .Branch = branch_node };
@@ -441,7 +427,7 @@ pub const HashBuilder = struct {
             }
         }
         frames.deinit(self.allocator);
-        return rebuilt;
+        return rebuilt.?;
     }
 
     fn insert_branch_raw_child(
@@ -459,20 +445,21 @@ pub const HashBuilder = struct {
             return TrieNode{ .Branch = new_branch.* };
         }
 
-        var sub_branch = BranchNode.init();
-        errdefer sub_branch.deinit(self.allocator);
+        var sub_branch: ?BranchNode = BranchNode.init();
+        errdefer if (sub_branch) |*b| b.deinit(self.allocator);
         if (remaining_path.len == 1) {
-            sub_branch.children[remaining_path[0]] = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
-            sub_branch.children_mask.set(@intCast(remaining_path[0]));
+            sub_branch.?.children[remaining_path[0]] = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
+            sub_branch.?.children_mask.set(@intCast(remaining_path[0]));
         } else {
-            const leaf_path = try self.allocator.dupe(u8, remaining_path[1..]);
-            const new_leaf = try LeafNode.init(self.allocator, leaf_path, HashValue{ .Raw = try self.allocator.dupe(u8, value) });
-            const leaf_hash = try self.store_node(TrieNode{ .Leaf = new_leaf });
-            sub_branch.children[remaining_path[0]] = HashValue{ .Hash = leaf_hash };
-            sub_branch.children_mask.set(@intCast(remaining_path[0]));
+            const leaf_node = try self.makeLeafRaw(remaining_path[1..], value);
+            const leaf_hash = try self.store_node(leaf_node);
+            sub_branch.?.children[remaining_path[0]] = HashValue{ .Hash = leaf_hash };
+            sub_branch.?.children_mask.set(@intCast(remaining_path[0]));
         }
-        sub_branch.value = HashValue{ .Raw = try self.allocator.dupe(u8, existing_data) };
-        const updated_hash = try self.store_node(TrieNode{ .Branch = sub_branch });
+        sub_branch.?.value = HashValue{ .Raw = try self.allocator.dupe(u8, existing_data) };
+        const completed_sub = sub_branch.?;
+        sub_branch = null;
+        const updated_hash = try self.store_node(TrieNode{ .Branch = completed_sub });
         new_branch.children[key].?.deinit(self.allocator);
         new_branch.children[key] = HashValue{ .Hash = updated_hash };
         return TrieNode{ .Branch = new_branch.* };
@@ -480,144 +467,103 @@ pub const HashBuilder = struct {
 
     fn split_leaf(self: *HashBuilder, leaf: LeafNode, nibbles: []const u8, value: []const u8) HashBuilderError!TrieNode {
         const common_len = common_prefix_length(leaf.nibbles, nibbles);
+        var branch_opt: ?BranchNode = BranchNode.init();
+        errdefer if (branch_opt) |*b| b.deinit(self.allocator);
 
-        if (common_len == 0) {
-            // No common prefix, create branch
-            var branch = BranchNode.init();
-
-            // Add existing leaf
-            if (leaf.nibbles.len > 0) {
-                const existing_key = leaf.nibbles[0];
-                if (leaf.nibbles.len == 1) {
-                    branch.children[existing_key] = try leaf.value.dupe(self.allocator);
-                    branch.children_mask.set(@intCast(existing_key));
-                } else {
-                    const remaining_path = try self.allocator.dupe(u8, leaf.nibbles[1..]);
-                    const new_leaf = try LeafNode.init(self.allocator, remaining_path, try leaf.value.dupe(self.allocator));
-                    const new_node = TrieNode{ .Leaf = new_leaf };
-                    const hash = try self.store_node(new_node);
-                    branch.children[existing_key] = HashValue{ .Hash = hash };
-                    branch.children_mask.set(@intCast(existing_key));
-                }
-            }
-
-            // Add new value
-            if (nibbles.len > 0) {
-                const new_key = nibbles[0];
-                if (nibbles.len == 1) {
-                    branch.children[new_key] = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
-                    branch.children_mask.set(@intCast(new_key));
-                } else {
-                    const remaining_path = try self.allocator.dupe(u8, nibbles[1..]);
-                    const new_leaf = try LeafNode.init(self.allocator, remaining_path, HashValue{ .Raw = try self.allocator.dupe(u8, value) });
-                    const new_node = TrieNode{ .Leaf = new_leaf };
-                    const hash = try self.store_node(new_node);
-                    branch.children[new_key] = HashValue{ .Hash = hash };
-                    branch.children_mask.set(@intCast(new_key));
-                }
+        if (leaf.nibbles.len > common_len) {
+            const existing_key = leaf.nibbles[common_len];
+            if (leaf.nibbles.len == common_len + 1) {
+                branch_opt.?.children[existing_key] = try leaf.value.dupe(self.allocator);
             } else {
-                branch.value = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
+                const new_node = try self.makeLeafFromHashValue(leaf.nibbles[common_len + 1 ..], leaf.value);
+                branch_opt.?.children[existing_key] = HashValue{ .Hash = try self.store_node(new_node) };
             }
-
-            return TrieNode{ .Branch = branch };
-        } else {
-            // Create extension + branch
-            var branch = BranchNode.init();
-
-            // Add existing leaf remainder
-            if (leaf.nibbles.len > common_len) {
-                const existing_key = leaf.nibbles[common_len];
-                if (leaf.nibbles.len == common_len + 1) {
-                    branch.children[existing_key] = try leaf.value.dupe(self.allocator);
-                    branch.children_mask.set(@intCast(existing_key));
-                } else {
-                    const remaining_path = try self.allocator.dupe(u8, leaf.nibbles[common_len + 1 ..]);
-                    const new_leaf = try LeafNode.init(self.allocator, remaining_path, try leaf.value.dupe(self.allocator));
-                    const new_node = TrieNode{ .Leaf = new_leaf };
-                    const hash = try self.store_node(new_node);
-                    branch.children[existing_key] = HashValue{ .Hash = hash };
-                    branch.children_mask.set(@intCast(existing_key));
-                }
-            } else {
-                branch.value = try leaf.value.dupe(self.allocator);
-            }
-
-            // Add new value remainder
-            if (nibbles.len > common_len) {
-                const new_key = nibbles[common_len];
-                if (nibbles.len == common_len + 1) {
-                    branch.children[new_key] = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
-                    branch.children_mask.set(@intCast(new_key));
-                } else {
-                    const remaining_path = try self.allocator.dupe(u8, nibbles[common_len + 1 ..]);
-                    const new_leaf = try LeafNode.init(self.allocator, remaining_path, HashValue{ .Raw = try self.allocator.dupe(u8, value) });
-                    const new_node = TrieNode{ .Leaf = new_leaf };
-                    const hash = try self.store_node(new_node);
-                    branch.children[new_key] = HashValue{ .Hash = hash };
-                    branch.children_mask.set(@intCast(new_key));
-                }
-            } else {
-                branch.value = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
-            }
-
-            // Store branch and create extension
-            const branch_node = TrieNode{ .Branch = branch };
-            const branch_hash = try self.store_node(branch_node);
-
-            const common_prefix = try self.allocator.dupe(u8, nibbles[0..common_len]);
-            const extension = try ExtensionNode.init(self.allocator, common_prefix, HashValue{ .Hash = branch_hash });
-
-            return TrieNode{ .Extension = extension };
-        }
-    }
-
-    fn split_extension(self: *HashBuilder, extension: ExtensionNode, nibbles: []const u8, value: []const u8, common_len: usize) HashBuilderError!TrieNode {
-        // Create branch at split point
-        var branch = BranchNode.init();
-
-        // Add extension continuation
-        const ext_key = extension.nibbles[common_len];
-        if (extension.nibbles.len == common_len + 1) {
-            branch.children[ext_key] = extension.next;
-            branch.children_mask.set(@intCast(ext_key));
-        } else {
-            const remaining_ext_path = try self.allocator.dupe(u8, extension.nibbles[common_len + 1 ..]);
-            const new_extension = try ExtensionNode.init(self.allocator, remaining_ext_path, extension.next);
-            const ext_node = TrieNode{ .Extension = new_extension };
-            const ext_hash = try self.store_node(ext_node);
-            branch.children[ext_key] = HashValue{ .Hash = ext_hash };
-            branch.children_mask.set(@intCast(ext_key));
+            branch_opt.?.children_mask.set(@intCast(existing_key));
+        } else if (common_len > 0) {
+            branch_opt.?.value = try leaf.value.dupe(self.allocator);
         }
 
-        // Add new value
         if (nibbles.len > common_len) {
             const new_key = nibbles[common_len];
             if (nibbles.len == common_len + 1) {
-                branch.children[new_key] = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
-                branch.children_mask.set(@intCast(new_key));
+                branch_opt.?.children[new_key] = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
             } else {
-                const remaining_path = try self.allocator.dupe(u8, nibbles[common_len + 1 ..]);
-                const new_leaf = try LeafNode.init(self.allocator, remaining_path, HashValue{ .Raw = try self.allocator.dupe(u8, value) });
-                const leaf_node = TrieNode{ .Leaf = new_leaf };
-                const leaf_hash = try self.store_node(leaf_node);
-                branch.children[new_key] = HashValue{ .Hash = leaf_hash };
-                branch.children_mask.set(@intCast(new_key));
+                const new_node = try self.makeLeafRaw(nibbles[common_len + 1 ..], value);
+                branch_opt.?.children[new_key] = HashValue{ .Hash = try self.store_node(new_node) };
             }
+            branch_opt.?.children_mask.set(@intCast(new_key));
         } else {
-            branch.value = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
+            branch_opt.?.value = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
         }
 
-        if (common_len > 0) {
-            const branch_node = TrieNode{ .Branch = branch };
-            const branch_hash = try self.store_node(branch_node);
-
-            const common_prefix = try self.allocator.dupe(u8, nibbles[0..common_len]);
-            const new_extension = try ExtensionNode.init(self.allocator, common_prefix, HashValue{ .Hash = branch_hash });
-
-            return TrieNode{ .Extension = new_extension };
-        } else {
-            return TrieNode{ .Branch = branch };
+        if (common_len == 0) {
+            const completed_branch = branch_opt.?;
+            branch_opt = null;
+            return TrieNode{ .Branch = completed_branch };
         }
+
+        const common_prefix = try self.allocator.dupe(u8, nibbles[0..common_len]);
+        errdefer self.allocator.free(common_prefix);
+        const completed_branch = branch_opt.?;
+        branch_opt = null;
+        const branch_hash = try self.store_node(TrieNode{ .Branch = completed_branch });
+        const extension = try ExtensionNode.init(self.allocator, common_prefix, HashValue{ .Hash = branch_hash });
+        return TrieNode{ .Extension = extension };
+    }
+
+    fn split_extension(
+        self: *HashBuilder,
+        extension: ExtensionNode,
+        nibbles: []const u8,
+        value: []const u8,
+        common_len: usize,
+    ) HashBuilderError!TrieNode {
+        var branch_opt: ?BranchNode = BranchNode.init();
+        errdefer if (branch_opt) |*b| b.deinit(self.allocator);
+
+        const ext_key = extension.nibbles[common_len];
+        if (extension.nibbles.len == common_len + 1) {
+            branch_opt.?.children[ext_key] = try extension.next.dupe(self.allocator);
+            branch_opt.?.children_mask.set(@intCast(ext_key));
+        } else {
+            var remaining_ext_path: ?[]u8 = try self.allocator.dupe(u8, extension.nibbles[common_len + 1 ..]);
+            errdefer if (remaining_ext_path) |p| self.allocator.free(p);
+            var next_copy: ?HashValue = try extension.next.dupe(self.allocator);
+            errdefer if (next_copy) |v| v.deinit(self.allocator);
+            const new_extension = try ExtensionNode.init(self.allocator, remaining_ext_path.?, next_copy.?);
+            remaining_ext_path = null;
+            next_copy = null;
+            const ext_hash = try self.store_node(TrieNode{ .Extension = new_extension });
+            branch_opt.?.children[ext_key] = HashValue{ .Hash = ext_hash };
+            branch_opt.?.children_mask.set(@intCast(ext_key));
+        }
+
+        if (nibbles.len > common_len) {
+            const new_key = nibbles[common_len];
+            if (nibbles.len == common_len + 1) {
+                branch_opt.?.children[new_key] = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
+            } else {
+                const leaf_node = try self.makeLeafRaw(nibbles[common_len + 1 ..], value);
+                branch_opt.?.children[new_key] = HashValue{ .Hash = try self.store_node(leaf_node) };
+            }
+            branch_opt.?.children_mask.set(@intCast(new_key));
+        } else {
+            branch_opt.?.value = HashValue{ .Raw = try self.allocator.dupe(u8, value) };
+        }
+
+        if (common_len == 0) {
+            const completed_branch = branch_opt.?;
+            branch_opt = null;
+            return TrieNode{ .Branch = completed_branch };
+        }
+
+        const common_prefix = try self.allocator.dupe(u8, nibbles[0..common_len]);
+        errdefer self.allocator.free(common_prefix);
+        const completed_branch = branch_opt.?;
+        branch_opt = null;
+        const branch_hash = try self.store_node(TrieNode{ .Branch = completed_branch });
+        const new_extension = try ExtensionNode.init(self.allocator, common_prefix, HashValue{ .Hash = branch_hash });
+        return TrieNode{ .Extension = new_extension };
     }
 
     /// Iteratively look up a key in the trie (zero recursion, zero heap allocations).
@@ -681,6 +627,7 @@ pub const HashBuilder = struct {
         var steps: usize = 0;
 
         var current: ?TrieNode = null;
+        errdefer if (current) |*owned| owned.deinit(self.allocator);
         var settled = false;
 
         while (steps < max_steps) : (steps += 1) {
@@ -694,9 +641,7 @@ pub const HashBuilder = struct {
                     if (std.mem.eql(u8, leaf.nibbles, remaining)) {
                         current = null;
                     } else {
-                        const path_copy = try self.allocator.dupe(u8, leaf.nibbles);
-                        const new_leaf = try LeafNode.init(self.allocator, path_copy, try leaf.value.dupe(self.allocator));
-                        current = TrieNode{ .Leaf = new_leaf };
+                        current = try self.makeLeafFromHashValue(leaf.nibbles, leaf.value);
                     }
                     settled = true;
                     break;
@@ -706,7 +651,10 @@ pub const HashBuilder = struct {
                         !std.mem.eql(u8, extension.nibbles, remaining[0..extension.nibbles.len]))
                     {
                         const path_copy = try self.allocator.dupe(u8, extension.nibbles);
-                        const new_ext = try ExtensionNode.init(self.allocator, path_copy, extension.next);
+                        errdefer self.allocator.free(path_copy);
+                        const next_copy = try extension.next.dupe(self.allocator);
+                        errdefer next_copy.deinit(self.allocator);
+                        const new_ext = try ExtensionNode.init(self.allocator, path_copy, next_copy);
                         current = TrieNode{ .Extension = new_ext };
                         settled = true;
                         break;
@@ -720,13 +668,13 @@ pub const HashBuilder = struct {
                     remaining = remaining[extension.nibbles.len..];
                 },
                 .Branch => |branch| {
-                    var new_branch = try branch.dupe(self.allocator);
-                    errdefer new_branch.deinit(self.allocator);
+                    var new_branch: ?BranchNode = try branch.dupe(self.allocator);
+                    errdefer if (new_branch) |*b| b.deinit(self.allocator);
 
                     if (remaining.len == 0) {
-                        if (new_branch.value) |*value| {
+                        if (new_branch.?.value) |*value| {
                             value.deinit(self.allocator);
-                            new_branch.value = null;
+                            new_branch.?.value = null;
                         }
                         current = try self.collapse_branch(&new_branch);
                         settled = true;
@@ -734,19 +682,21 @@ pub const HashBuilder = struct {
                     }
 
                     const key = remaining[0];
-                    if (new_branch.children_mask.is_set(@intCast(key))) {
-                        const child = new_branch.children[key].?;
+                    if (new_branch.?.children_mask.is_set(@intCast(key))) {
+                        const child = new_branch.?.children[key].?;
                         switch (child) {
                             .Raw => {
                                 if (remaining.len == 1) {
-                                    new_branch.children[key].?.deinit(self.allocator);
-                                    new_branch.children[key] = null;
-                                    new_branch.children_mask.unset(@intCast(key));
+                                    new_branch.?.children[key].?.deinit(self.allocator);
+                                    new_branch.?.children[key] = null;
+                                    new_branch.?.children_mask.unset(@intCast(key));
                                 }
                             },
                             .Hash => |hash| {
                                 const next_node = self.nodes.get(hash) orelse return TrieError.NonExistentNode;
-                                try frames.append(self.allocator, .{ .branch = .{ .node = new_branch, .key = key } });
+                                const owned_branch = new_branch.?;
+                                try frames.append(self.allocator, .{ .branch = .{ .node = owned_branch, .key = key } });
+                                new_branch = null;
                                 cur_node = next_node;
                                 remaining = remaining[1..];
                                 continue;
@@ -763,15 +713,14 @@ pub const HashBuilder = struct {
         if (!settled) return TrieError.InvalidNode;
 
         while (frames.pop()) |frame| {
-            errdefer if (current) |*owned| owned.deinit(self.allocator);
             switch (frame) {
                 .extension => |ext_nibbles| {
-                    current = try self.unwind_delete_extension(ext_nibbles, current);
+                    current = try self.unwind_delete_extension(ext_nibbles, &current);
                 },
                 .branch => |b| {
-                    var branch_node = b.node;
-                    errdefer branch_node.deinit(self.allocator);
-                    current = try self.unwind_delete_branch(&branch_node, b.key, current);
+                    var branch_node: ?BranchNode = b.node;
+                    errdefer if (branch_node) |*owned| owned.deinit(self.allocator);
+                    current = try self.unwind_delete_branch(&branch_node, b.key, &current);
                 },
             }
         }
@@ -779,48 +728,56 @@ pub const HashBuilder = struct {
         return current;
     }
 
-    fn unwind_delete_extension(self: *HashBuilder, ext_nibbles: []const u8, child: ?TrieNode) HashBuilderError!?TrieNode {
-        const new_next = child orelse return null;
+    fn unwind_delete_extension(self: *HashBuilder, ext_nibbles: []const u8, child: *?TrieNode) HashBuilderError!?TrieNode {
+        const new_next = child.* orelse return null;
         return switch (new_next) {
             .Leaf => |child_leaf| {
                 const merged_path = try self.allocator.alloc(u8, ext_nibbles.len + child_leaf.nibbles.len);
+                errdefer self.allocator.free(merged_path);
                 @memcpy(merged_path[0..ext_nibbles.len], ext_nibbles);
                 @memcpy(merged_path[ext_nibbles.len..], child_leaf.nibbles);
+                child.* = null;
                 self.allocator.free(child_leaf.nibbles);
                 return TrieNode{ .Leaf = try LeafNode.init(self.allocator, merged_path, child_leaf.value) };
             },
             .Extension => |child_ext| {
                 const merged_path = try self.allocator.alloc(u8, ext_nibbles.len + child_ext.nibbles.len);
+                errdefer self.allocator.free(merged_path);
                 @memcpy(merged_path[0..ext_nibbles.len], ext_nibbles);
                 @memcpy(merged_path[ext_nibbles.len..], child_ext.nibbles);
+                child.* = null;
                 self.allocator.free(child_ext.nibbles);
                 return TrieNode{ .Extension = try ExtensionNode.init(self.allocator, merged_path, child_ext.next) };
             },
             else => {
-                const new_hash = try self.store_node(new_next);
                 const path_copy = try self.allocator.dupe(u8, ext_nibbles);
+                errdefer self.allocator.free(path_copy);
+                child.* = null;
+                const new_hash = try self.store_node(new_next);
                 return TrieNode{ .Extension = try ExtensionNode.init(self.allocator, path_copy, HashValue{ .Hash = new_hash }) };
             },
         };
     }
 
-    fn unwind_delete_branch(self: *HashBuilder, branch: *BranchNode, key: u8, child: ?TrieNode) HashBuilderError!?TrieNode {
-        if (child) |new_next| {
+    fn unwind_delete_branch(self: *HashBuilder, branch: *?BranchNode, key: u8, child: *?TrieNode) HashBuilderError!?TrieNode {
+        if (child.*) |new_next| {
             if (new_next == .Leaf and new_next.Leaf.nibbles.len == 0 and new_next.Leaf.value == .Raw) {
                 const inline_value = HashValue{ .Raw = try self.allocator.dupe(u8, new_next.Leaf.value.Raw) };
                 var discarded = new_next;
+                child.* = null;
                 discarded.deinit(self.allocator);
-                branch.children[key].?.deinit(self.allocator);
-                branch.children[key] = inline_value;
+                branch.*.?.children[key].?.deinit(self.allocator);
+                branch.*.?.children[key] = inline_value;
             } else {
+                child.* = null;
                 const new_hash = try self.store_node(new_next);
-                branch.children[key].?.deinit(self.allocator);
-                branch.children[key] = HashValue{ .Hash = new_hash };
+                branch.*.?.children[key].?.deinit(self.allocator);
+                branch.*.?.children[key] = HashValue{ .Hash = new_hash };
             }
         } else {
-            branch.children[key].?.deinit(self.allocator);
-            branch.children[key] = null;
-            branch.children_mask.unset(@intCast(key));
+            branch.*.?.children[key].?.deinit(self.allocator);
+            branch.*.?.children[key] = null;
+            branch.*.?.children_mask.unset(@intCast(key));
         }
         return try self.collapse_branch(branch);
     }
@@ -829,7 +786,8 @@ pub const HashBuilder = struct {
     /// - 0 children & no value -> null (empty)
     /// - 0 children & value -> Leaf([], value)
     /// - 1 child & no value -> collapse with remaining child into Leaf/Extension
-    fn collapse_branch(self: *HashBuilder, branch: *BranchNode) TrieError!?TrieNode {
+    fn collapse_branch(self: *HashBuilder, branch_slot: *?BranchNode) TrieError!?TrieNode {
+        var branch = &branch_slot.*.?;
         const child_count = branch.children_mask.bit_count();
         if (child_count == 0) {
             if (branch.value) |val| {
@@ -839,9 +797,11 @@ pub const HashBuilder = struct {
                 errdefer self.allocator.free(empty_path);
                 const leaf = try LeafNode.init(self.allocator, empty_path, val_copy);
                 branch.deinit(self.allocator);
+                branch_slot.* = null;
                 return TrieNode{ .Leaf = leaf };
             }
             branch.deinit(self.allocator);
+            branch_slot.* = null;
             return null;
         }
         if (child_count == 1 and branch.value == null) {
@@ -862,6 +822,7 @@ pub const HashBuilder = struct {
                     path[0] = only_nibble;
                     const leaf = try LeafNode.init(self.allocator, path, HashValue{ .Raw = val_copy });
                     branch.deinit(self.allocator);
+                    branch_slot.* = null;
                     return TrieNode{ .Leaf = leaf };
                 },
                 .Hash => |child_hash| {
@@ -876,6 +837,7 @@ pub const HashBuilder = struct {
                                 errdefer val_copy.deinit(self.allocator);
                                 const leaf = try LeafNode.init(self.allocator, merged, val_copy);
                                 branch.deinit(self.allocator);
+                                branch_slot.* = null;
                                 return TrieNode{ .Leaf = leaf };
                             },
                             .Extension => |child_ext| {
@@ -887,6 +849,7 @@ pub const HashBuilder = struct {
                                 errdefer next_copy.deinit(self.allocator);
                                 const ext = try ExtensionNode.init(self.allocator, merged, next_copy);
                                 branch.deinit(self.allocator);
+                                branch_slot.* = null;
                                 return TrieNode{ .Extension = ext };
                             },
                             else => {
@@ -895,6 +858,7 @@ pub const HashBuilder = struct {
                                 path[0] = only_nibble;
                                 const ext = try ExtensionNode.init(self.allocator, path, HashValue{ .Hash = child_hash });
                                 branch.deinit(self.allocator);
+                                branch_slot.* = null;
                                 return TrieNode{ .Extension = ext };
                             },
                         }
@@ -902,7 +866,9 @@ pub const HashBuilder = struct {
                 },
             }
         }
-        return TrieNode{ .Branch = branch.* };
+        const completed = branch.*;
+        branch_slot.* = null;
+        return TrieNode{ .Branch = completed };
     }
 };
 

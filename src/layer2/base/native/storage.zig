@@ -34,24 +34,25 @@ fn storedLength(context: *Context, value: u256) Error!u64 {
     return length;
 }
 
-pub fn load(context: *Context, base_slot: u256, buffer: []u8) Error![]const u8 {
+pub fn load(context: *Context, base_slot: u256) Error![]const u8 {
     const value = try context.sload(base_slot);
     const length = try storedLength(context, value);
-    if (length > buffer.len) return error.BufferTooSmall;
+    const len_usize = std.math.cast(usize, length) orelse return error.OutOfMemory;
+    const buffer = try context.ensureScratch(len_usize);
     if (!isLong(value)) {
         const word = ctx_mod.u256Word(value);
-        @memcpy(buffer[0..length], word[0..length]);
-        return buffer[0..length];
+        @memcpy(buffer[0..len_usize], word[0..len_usize]);
+        return buffer[0..len_usize];
     }
     const start = dataSlot(base_slot);
     var index: u64 = 0;
     while (index < chunks(length)) : (index += 1) {
         const word = ctx_mod.u256Word(try context.sload(start +% index));
-        const offset = index * 32;
-        const take = @min(32, length - offset);
+        const offset: usize = @intCast(index * 32);
+        const take: usize = @intCast(@min(32, length - index * 32));
         @memcpy(buffer[offset..][0..take], word[0..take]);
     }
-    return buffer[0..length];
+    return buffer[0..len_usize];
 }
 
 pub fn store(context: *Context, base_slot: u256, bytes: []const u8) Error!void {

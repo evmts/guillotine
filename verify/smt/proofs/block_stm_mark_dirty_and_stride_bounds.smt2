@@ -25,18 +25,19 @@
 ;;   |         }
 ;; --- src/block/mv_memory.zig:248 (reset)
 ;;   |     pub fn reset(self: *MVMemory, rows: usize) !void {
-;;   |         const stride = (rows + 63) / 64;
-;;   |         if (self.readers.len < stride * reader_columns) {
-;;   |             const grown = try self.allocator.alloc(std.atomic.Value(u64), stride * reader_columns);
+;;   |         const padded = std.math.add(usize, rows, 63) catch return error.OutOfMemory;
+;;   |         const stride = padded / 64;
+;;   |         const needed = std.math.mul(usize, stride, reader_columns) catch return error.OutOfMemory;
+;;   |         if (self.readers.len < needed) {
+;;   |             const grown = try self.allocator.alloc(std.atomic.Value(u64), needed);
 ;;   |             self.allocator.free(self.readers);
 ;;   |             self.readers = grown;
 ;;   |         }
 ;;   |         self.stride = stride;
-;;   |         @memset(self.readers[0 .. stride * reader_columns], .init(0));
+;;   |         @memset(self.readers[0..needed], .init(0));
 ;;   |         for (&self.shards) |*part| {
-;;   |             if (part.histories.count() == 0) continue;
-;;   |             part.histories.clearRetainingCapacity();
-;;   |             _ = part.arena.reset(.retain_capacity);
+;;   |             if (part.histories.count() != 0) part.histories.clearRetainingCapacity();
+;;   |             if (part.arena.state.used_list != null) _ = part.arena.reset(.retain_capacity);
 ;;   |         }
 ;;   |         for (&self.filter) |*word| word.store(0, .monotonic);
 ;;   |     }

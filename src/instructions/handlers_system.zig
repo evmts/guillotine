@@ -343,15 +343,17 @@ pub fn Handlers(FrameType: type) type {
                 const out_size = sp[6];
                 const in_end = if (in_size == 0) 0 else blk: {
                     if (in_off > mem_len or in_size > mem_len) break :fast;
-                    const e = @as(usize, @intCast(in_off)) + @as(usize, @intCast(in_size));
-                    if (e > mem_len) break :fast;
-                    break :blk e;
+                    const o: usize = @intCast(in_off);
+                    const s: usize = @intCast(in_size);
+                    if (s > mem_len - o) break :fast;
+                    break :blk o + s;
                 };
                 const out_end = if (out_size == 0) 0 else blk: {
                     if (out_off > mem_len or out_size > mem_len) break :fast;
-                    const e = @as(usize, @intCast(out_off)) + @as(usize, @intCast(out_size));
-                    if (e > mem_len) break :fast;
-                    break :blk e;
+                    const o: usize = @intCast(out_off);
+                    const s: usize = @intCast(out_size);
+                    if (s > mem_len - o) break :fast;
+                    break :blk o + s;
                 };
                 const addr = address_utils.fromWord(WordType, sp[1]);
                 if (isZeroHighAddressBytes(addr)) break :fast;
@@ -437,15 +439,17 @@ pub fn Handlers(FrameType: type) type {
                         const out_size = sp[5];
                         const in_end = if (in_size == 0) 0 else blk: {
                             if (in_off > mem_len or in_size > mem_len) break :fast;
-                            const e = @as(usize, @intCast(in_off)) + @as(usize, @intCast(in_size));
-                            if (e > mem_len) break :fast;
-                            break :blk e;
+                            const o: usize = @intCast(in_off);
+                            const s: usize = @intCast(in_size);
+                            if (s > mem_len - o) break :fast;
+                            break :blk o + s;
                         };
                         const out_end = if (out_size == 0) 0 else blk: {
                             if (out_off > mem_len or out_size > mem_len) break :fast;
-                            const e = @as(usize, @intCast(out_off)) + @as(usize, @intCast(out_size));
-                            if (e > mem_len) break :fast;
-                            break :blk e;
+                            const o: usize = @intCast(out_off);
+                            const s: usize = @intCast(out_size);
+                            if (s > mem_len - o) break :fast;
+                            break :blk o + s;
                         };
                         const access_cost = evm.accessNonPrecompileAddress(addr) catch {
                             @branchHint(.cold);
@@ -548,15 +552,17 @@ pub fn Handlers(FrameType: type) type {
                 const out_size = sp[5];
                 const in_end = if (in_size == 0) 0 else blk: {
                     if (in_off > mem_len or in_size > mem_len) break :fast;
-                    const e = @as(usize, @intCast(in_off)) + @as(usize, @intCast(in_size));
-                    if (e > mem_len) break :fast;
-                    break :blk e;
+                    const o: usize = @intCast(in_off);
+                    const s: usize = @intCast(in_size);
+                    if (s > mem_len - o) break :fast;
+                    break :blk o + s;
                 };
                 const out_end = if (out_size == 0) 0 else blk: {
                     if (out_off > mem_len or out_size > mem_len) break :fast;
-                    const e = @as(usize, @intCast(out_off)) + @as(usize, @intCast(out_size));
-                    if (e > mem_len) break :fast;
-                    break :blk e;
+                    const o: usize = @intCast(out_off);
+                    const s: usize = @intCast(out_size);
+                    if (s > mem_len - o) break :fast;
+                    break :blk o + s;
                 };
                 const addr = address_utils.fromWord(WordType, sp[1]);
                 if (isZeroHighAddressBytes(addr)) break :fast;
@@ -796,7 +802,7 @@ pub fn Handlers(FrameType: type) type {
             if (t0 > mem_len or size > mem_len) return null;
             const off: usize = @intCast(t0);
             const sz: usize = @intCast(size);
-            if (off + sz > mem_len) return null;
+            if (sz > mem_len - off) return null;
             self.output_data = self.memory.flat.data[off .. off + sz];
             self.stack.stack_ptr = sp + 2;
             self.gas_remaining = gas;

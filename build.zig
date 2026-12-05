@@ -1168,6 +1168,7 @@ pub fn build(b: *std.Build) void {
         fuzz_tests.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_tests.root_module.addImport("jit", jit_mod);
         fuzz_tests.root_module.addImport("layer2", modules.layer2_mod);
+        fuzz_tests.root_module.addImport("provider", modules.provider_mod);
         if (bn254_lib) |bn254| fuzz_tests.root_module.linkLibrary(bn254);
         fuzz_tests.root_module.link_libc = true;
         if (test_filter) |filter| {
@@ -1200,6 +1201,7 @@ pub fn build(b: *std.Build) void {
         fuzz_fast_tests.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_fast_tests.root_module.addImport("jit", jit_mod);
         fuzz_fast_tests.root_module.addImport("layer2", modules.layer2_mod);
+        fuzz_fast_tests.root_module.addImport("provider", modules.provider_mod);
         if (bn254_lib) |bn254| fuzz_fast_tests.root_module.linkLibrary(bn254);
         fuzz_fast_tests.root_module.link_libc = true;
         if (test_filter) |filter| {
@@ -1231,6 +1233,7 @@ pub fn build(b: *std.Build) void {
         fuzz_campaign_exe.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_campaign_exe.root_module.addImport("jit", jit_mod);
         fuzz_campaign_exe.root_module.addImport("layer2", modules.layer2_mod);
+        fuzz_campaign_exe.root_module.addImport("provider", modules.provider_mod);
         if (bn254_lib) |bn254| fuzz_campaign_exe.root_module.linkLibrary(bn254);
         fuzz_campaign_exe.root_module.link_libc = true;
 
@@ -1300,6 +1303,10 @@ pub fn build(b: *std.Build) void {
         const run_verify_smt = b.addSystemCommand(&.{ "python3", "verify/smt/run_smt_suite.py", "--solver", "auto" });
         const verify_smt_step = b.step("verify-smt", "Run Bitwuzla/Z3 SMT-LIB2 formal proofs for EVM arithmetic, memory, stack, and fusions");
         verify_smt_step.dependOn(&run_verify_smt.step);
+
+        const run_check_memory_audit = b.addSystemCommand(&.{ "python3", "scripts/check-memory-audit.py", "--stats" });
+        const check_memory_audit_step = b.step("check-memory-audit", "Verify every production allocation and free is documented and proved in MEMORY.md");
+        check_memory_audit_step.dependOn(&run_check_memory_audit.step);
 
         const run_verify_lean = b.addSystemCommand(&.{ "bash", "-c", "export PATH=\"$HOME/.elan/bin:$PATH\" && cd verify/lean && lake build GuillotineVerify GuillotineSpec" });
         const verify_lean_step = b.step("verify-lean", "Build and kernel-check hand-authored Lean 4 proofs and executable spec in verify/lean/");

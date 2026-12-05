@@ -261,7 +261,8 @@ pub const TrieNode = union(NodeType) {
 
 /// Converts hex key to nibbles
 pub fn key_to_nibbles(allocator: Allocator, key: []const u8) ![]u8 {
-    const nibbles = try allocator.alloc(u8, key.len * 2);
+    const nibble_len = std.math.mul(usize, key.len, 2) catch return error.OutOfMemory;
+    const nibbles = try allocator.alloc(u8, nibble_len);
     errdefer allocator.free(nibbles);
 
     for (key, 0..) |byte, i| {
@@ -307,8 +308,8 @@ pub fn encode_path(allocator: Allocator, nibbles: []const u8, is_leaf: bool) ![]
         return hex_arr;
     }
 
-    // Create a new array for the encoded path
-    const len = if (nibbles.len % 2 == 0) (nibbles.len / 2) + 1 else (nibbles.len + 1) / 2;
+    // Create a new array for the encoded path (never overflows usize).
+    const len = (nibbles.len / 2) + 1;
     const hex_arr = try allocator.alloc(u8, len);
     errdefer allocator.free(hex_arr);
 
@@ -341,9 +342,9 @@ pub fn decode_path(allocator: Allocator, encoded_path: []const u8) !struct { nib
     const has_odd_nibble = prefix_nibble == 1 or prefix_nibble == 3;
 
     const nibble_count = if (has_odd_nibble)
-        encoded_path.len * 2 - 1
+        (std.math.mul(usize, encoded_path.len, 2) catch return error.OutOfMemory) - 1
     else
-        (encoded_path.len - 1) * 2;
+        std.math.mul(usize, encoded_path.len - 1, 2) catch return error.OutOfMemory;
 
     const nibbles = try allocator.alloc(u8, nibble_count);
     errdefer allocator.free(nibbles);

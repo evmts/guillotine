@@ -17,6 +17,10 @@
 ;;   |     }
 ;; --- src/jit/jit_mem.zig:82 (retire)
 ;;   |     fn retire(self: *ExecSlab) void {
+;;   |         if (self.write_bytes) |rw| {
+;;   |             std.posix.munmap(rw);
+;;   |             self.write_bytes = null;
+;;   |         }
 ;;   |         self.retired = true;
 ;;   |         if (self.live == 0) self.destroy();
 ;;   |     }

@@ -119,9 +119,13 @@ pub const Block = @import("provider.zig").Block;
 pub const transport = struct {
     pub const json_rpc = @import("transport/json_rpc.zig");
     pub const HttpTransport = @import("transport/http_simple.zig").HttpTransport;
+    pub const BoundedAllocatingWriter = @import("transport/http_simple.zig").BoundedAllocatingWriter;
+    pub const computeBackoffMs = @import("transport/http_simple.zig").computeBackoffMs;
 };
 
 // Export utilities for testing
+pub const ProviderConfig = @import("config.zig").ProviderConfig;
+pub const CustomHeader = @import("config.zig").CustomHeader;
 pub const ConnectionPool = @import("connection_pool.zig").ConnectionPool;
 pub const RateLimiter = @import("rate_limiter.zig").RateLimiter;
 

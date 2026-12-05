@@ -1113,6 +1113,17 @@ pub fn fuzzSlabPoolAndArenaAndSafety(_: void, input: []const u8) anyerror!void {
                 },
             }
         }
+
+        // Free all remaining blocks and verify exact slab reclamation (zero leaked live counts).
+        for (live.items) |blk| {
+            a.rawFree(blk.ptr[0..blk.len], std.mem.Alignment.fromByteUnits(blk.align_bytes), @returnAddress());
+        }
+        live.clearRetainingCapacity();
+        try std.testing.expectEqual(pool.slabs, pool.current);
+        if (pool.current) |cur| {
+            try std.testing.expectEqual(@as(usize, 0), cur.live);
+            try std.testing.expect(cur.next == null);
+        }
     }
 
     // 8b. GrowingArenaAllocator stateful model (lazy init, resize, free, trimToInitialCapacity, free_all)

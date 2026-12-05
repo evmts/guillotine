@@ -173,7 +173,7 @@ fn route(context: *Context, tag: Tag, args: *const Arguments) Error![]const u8 {
         .composite_policy_child_ids => return compositePolicyChildIds(context, version, id),
         .inverted_policy_id => return context.writeWord(ctx_mod.u256Word(id ^ INVERTED_BIT)),
     }
-    return context.out[0..0];
+    return &.{};
 }
 
 fn idWord(id: u64) [32]u8 {
@@ -484,13 +484,14 @@ fn compositePolicyChildIds(context: *Context, version: Version, policy_id: u64) 
     const id = baseId(version, policy_id);
     var children = Children{};
     if (isWellFormed(version, id) and isComposite(id)) children = try readChildren(context, id);
-    const out = context.out;
+    const total_len = 64 + 32 * @as(usize, children.count);
+    const out = try context.ensureOut(total_len);
     out[0..32].* = ctx_mod.u256Word(0x20);
     out[32..64].* = ctx_mod.u256Word(children.count);
     for (children.ids[0..children.count], 0..) |child, index| {
         out[64 + 32 * index ..][0..32].* = idWord(child);
     }
-    return out[0 .. 64 + 32 * @as(usize, children.count)];
+    return out[0..total_len];
 }
 
 const testing = std.testing;

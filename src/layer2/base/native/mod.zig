@@ -26,9 +26,6 @@ const Context = context.Context;
 const Error = context.Error;
 const NativeFn = *const fn (*Context, []const u8) Error![]const u8;
 
-/// Scratch output buffer size allocated from the EVM call arena per native call.
-const OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
-
 /// Runtime configuration for Base native precompile dispatch.
 pub const Config = struct {
     spec: OpSpecId,
@@ -70,15 +67,14 @@ pub fn lookup(spec: OpSpecId, address: [20]u8) ?NativeFn {
 /// Execute a Base native precompile call, returning null if `call.address` is not one.
 pub fn execute(cfg: *const Config, call: context.Call) anyerror!?context.Output {
     const handler = lookup(cfg.spec, call.address) orelse return null;
-    const out_buf = try call.allocator.alloc(u8, OUTPUT_BUFFER_BYTES);
     const is_direct = call.kind == .call or call.kind == .staticcall;
     if (!is_direct) {
-        @memcpy(out_buf[0..4], &context.SELECTOR_DELEGATE_CALL_NOT_ALLOWED);
+        const ret = try call.allocator.dupe(u8, &context.SELECTOR_DELEGATE_CALL_NOT_ALLOWED);
         return .{
             .status = .revert,
             .gas_used = 0,
             .refund = 0,
-            .output = out_buf[0..4],
+            .output = ret,
         };
     }
     var native_ctx = Context{
@@ -93,8 +89,9 @@ pub fn execute(cfg: *const Config, call: context.Call) anyerror!?context.Output 
         .gas_limit = call.gas_limit,
         .chain_id = call.chain_id,
         .timestamp = call.timestamp,
-        .out = out_buf,
+        .allocator = call.allocator,
     };
+    defer native_ctx.deinit();
     const output = handler(&native_ctx, call.input) catch |err| switch (err) {
         error.OutOfGas => return .{
             .status = .halt,
@@ -102,19 +99,24 @@ pub fn execute(cfg: *const Config, call: context.Call) anyerror!?context.Output 
             .refund = 0,
             .output = &.{},
         },
-        error.Revert => return .{
-            .status = .revert,
-            .gas_used = native_ctx.gas_used,
-            .refund = 0,
-            .output = native_ctx.out[0..native_ctx.revert_len],
+        error.Revert => {
+            const rev = native_ctx.revertBuffer();
+            const ret = if (rev.len > 0) try call.allocator.dupe(u8, rev) else &.{};
+            return .{
+                .status = .revert,
+                .gas_used = native_ctx.gas_used,
+                .refund = 0,
+                .output = ret,
+            };
         },
         else => |fatal| return fatal,
     };
+    const ret = if (output.len > 0) try call.allocator.dupe(u8, output) else &.{};
     return .{
         .status = .success,
         .gas_used = native_ctx.gas_used,
         .refund = native_ctx.refund,
-        .output = output,
+        .output = ret,
     };
 }
 

@@ -251,23 +251,23 @@ pub const CAdvancedFusion = extern struct {
 
 /// C structure for bytecode analysis result
 pub const CBytecodeAnalysis = extern struct {
-    // Arrays of program counters
-    push_pcs: [*]u32,
+    // Arrays of program counters (NULL when count == 0)
+    push_pcs: ?[*]u32,
     push_pcs_count: u32,
 
-    jumpdests: [*]u32,
+    jumpdests: ?[*]u32,
     jumpdests_count: u32,
 
     // Basic blocks
-    basic_blocks: [*]CBasicBlock,
+    basic_blocks: ?[*]CBasicBlock,
     basic_blocks_count: u32,
 
     // Jump fusions
-    jump_fusions: [*]CJumpFusion,
+    jump_fusions: ?[*]CJumpFusion,
     jump_fusions_count: u32,
 
     // Advanced fusions
-    advanced_fusions: [*]CAdvancedFusion,
+    advanced_fusions: ?[*]CAdvancedFusion,
     advanced_fusions_count: u32,
 };
 
@@ -334,15 +334,15 @@ fn marshalBytecodeAnalysis(alloc: std.mem.Allocator, analysis: anytype) std.mem.
     }
 
     return .{
-        .push_pcs = c_push_pcs.ptr,
+        .push_pcs = if (c_push_pcs.len > 0) c_push_pcs.ptr else null,
         .push_pcs_count = @intCast(c_push_pcs.len),
-        .jumpdests = c_jumpdests.ptr,
+        .jumpdests = if (c_jumpdests.len > 0) c_jumpdests.ptr else null,
         .jumpdests_count = @intCast(c_jumpdests.len),
-        .basic_blocks = c_blocks.ptr,
+        .basic_blocks = if (c_blocks.len > 0) c_blocks.ptr else null,
         .basic_blocks_count = @intCast(c_blocks.len),
-        .jump_fusions = c_jump_fusions.ptr,
+        .jump_fusions = if (c_jump_fusions.len > 0) c_jump_fusions.ptr else null,
         .jump_fusions_count = @intCast(c_jump_fusions.len),
-        .advanced_fusions = c_advanced.ptr,
+        .advanced_fusions = if (c_advanced.len > 0) c_advanced.ptr else null,
         .advanced_fusions_count = @intCast(c_advanced.len),
     };
 }
@@ -394,20 +394,20 @@ pub fn evm_bytecode_free_analysis(analysis: ?*CBytecodeAnalysis) callconv(.c) vo
 
 pub fn evm_bytecode_free_analysis_with_allocator(alloc: std.mem.Allocator, analysis_opt: ?*CBytecodeAnalysis) void {
     const analysis = analysis_opt orelse return;
-    if (analysis.push_pcs_count > 0) {
-        alloc.free(analysis.push_pcs[0..analysis.push_pcs_count]);
+    if (analysis.push_pcs) |ptr| {
+        if (analysis.push_pcs_count > 0) alloc.free(ptr[0..analysis.push_pcs_count]);
     }
-    if (analysis.jumpdests_count > 0) {
-        alloc.free(analysis.jumpdests[0..analysis.jumpdests_count]);
+    if (analysis.jumpdests) |ptr| {
+        if (analysis.jumpdests_count > 0) alloc.free(ptr[0..analysis.jumpdests_count]);
     }
-    if (analysis.basic_blocks_count > 0) {
-        alloc.free(analysis.basic_blocks[0..analysis.basic_blocks_count]);
+    if (analysis.basic_blocks) |ptr| {
+        if (analysis.basic_blocks_count > 0) alloc.free(ptr[0..analysis.basic_blocks_count]);
     }
-    if (analysis.jump_fusions_count > 0) {
-        alloc.free(analysis.jump_fusions[0..analysis.jump_fusions_count]);
+    if (analysis.jump_fusions) |ptr| {
+        if (analysis.jump_fusions_count > 0) alloc.free(ptr[0..analysis.jump_fusions_count]);
     }
-    if (analysis.advanced_fusions_count > 0) {
-        alloc.free(analysis.advanced_fusions[0..analysis.advanced_fusions_count]);
+    if (analysis.advanced_fusions) |ptr| {
+        if (analysis.advanced_fusions_count > 0) alloc.free(ptr[0..analysis.advanced_fusions_count]);
     }
     analysis.* = std.mem.zeroes(CBytecodeAnalysis);
 }
@@ -622,12 +622,13 @@ test "Bytecode C API analysis" {
 
     // Should have detected the constant folding fusion
     try std.testing.expectEqual(@as(u32, 1), analysis.advanced_fusions_count);
-    try std.testing.expectEqual(@as(u32, 0), analysis.advanced_fusions[0].pc);
-    try std.testing.expectEqual(CFusionType.constant_fold, analysis.advanced_fusions[0].info.fusion_type);
-    try std.testing.expectEqual(@as(u32, 5), analysis.advanced_fusions[0].info.original_length);
+    const fusions = analysis.advanced_fusions.?;
+    try std.testing.expectEqual(@as(u32, 0), fusions[0].pc);
+    try std.testing.expectEqual(CFusionType.constant_fold, fusions[0].info.fusion_type);
+    try std.testing.expectEqual(@as(u32, 5), fusions[0].info.original_length);
 
     // Folded value should be 8 (5 + 3)
-    try std.testing.expectEqual(@as(u64, 8), analysis.advanced_fusions[0].info.folded_value_low);
+    try std.testing.expectEqual(@as(u64, 8), fusions[0].info.folded_value_low);
 }
 
 test "Bytecode C API getters treat a NULL handle or buffer as an error value" {

@@ -63,12 +63,20 @@ pub const SlabPool = struct {
         return tag_ptr.*;
     }
 
+    inline fn alignForwardChecked(addr: usize, alignment: usize) ?usize {
+        const mask = alignment - 1;
+        const sum, const ov = @addWithOverflow(addr, mask);
+        if (ov != 0) return null;
+        return sum & ~mask;
+    }
+
     inline fn tryBump(slab: *Slab, len: usize, eff_align: usize) ?[*]u8 {
         const base = @intFromPtr(slab.mem.ptr);
-        const min_start, const ov1 = @addWithOverflow(base + slab.offset, tag_size);
+        const cur, const ov0 = @addWithOverflow(base, slab.offset);
+        if (ov0 != 0) return null;
+        const min_start, const ov1 = @addWithOverflow(cur, tag_size);
         if (ov1 != 0) return null;
-        const start = std.mem.alignForward(usize, min_start, eff_align);
-        if (start < min_start) return null;
+        const start = alignForwardChecked(min_start, eff_align) orelse return null;
         const end, const ov2 = @addWithOverflow(start, len);
         if (ov2 != 0 or end > base + slab.mem.len) return null;
         const tag_ptr: **Slab = @ptrFromInt(start - tag_size);
@@ -80,14 +88,13 @@ pub const SlabPool = struct {
 
     fn allocSlow(self: *Self, len: usize, eff_align: usize) ?[*]u8 {
         @branchHint(.cold);
-        const overhead = slab_header_len + tag_size + eff_align;
-        const min_bytes, const ov = @addWithOverflow(overhead, len);
-        if (ov != 0) return null;
+        const overhead, const ov0 = @addWithOverflow(slab_header_len + tag_size, eff_align);
+        if (ov0 != 0) return null;
+        const min_bytes, const ov1 = @addWithOverflow(overhead, len);
+        if (ov1 != 0) return null;
+        const aligned_min = alignForwardChecked(min_bytes, 4096) orelse return null;
         const dedicated = min_bytes > self.next_slab_size and min_bytes > max_slab_size / 2;
-        const slab_bytes = if (dedicated)
-            std.mem.alignForward(usize, min_bytes, 4096)
-        else
-            @max(self.next_slab_size, std.mem.alignForward(usize, min_bytes, 4096));
+        const slab_bytes = if (dedicated) aligned_min else @max(self.next_slab_size, aligned_min);
         const mem = self.backing.alignedAlloc(u8, .fromByteUnits(header_align), slab_bytes) catch return null;
         const slab: *Slab = @ptrCast(@alignCast(mem.ptr));
         slab.* = .{
@@ -97,19 +104,24 @@ pub const SlabPool = struct {
             .offset = slab_header_len,
             .live = 0,
         };
+        const ptr = tryBump(slab, len, eff_align) orelse {
+            self.backing.free(mem);
+            return null;
+        };
         if (self.slabs) |head| head.prev = slab;
         self.slabs = slab;
         if (!dedicated) {
             self.current = slab;
             self.next_slab_size = @min(self.next_slab_size * 2, max_slab_size);
         }
-        return tryBump(slab, len, eff_align);
+        return ptr;
     }
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         _ = ra;
         const self: *Self = @ptrCast(@alignCast(ctx));
         const eff_align = @max(alignment.toByteUnits(), @alignOf(*Slab));
+        if (len == 0) return @ptrFromInt(eff_align);
         if (self.current) |cur| {
             if (tryBump(cur, len, eff_align)) |ptr| return ptr;
         }
@@ -121,6 +133,7 @@ pub const SlabPool = struct {
         _ = alignment;
         _ = ra;
         if (memory.len == 0) return new_len == 0;
+        if (new_len == 0) return false;
         const slab = slabOf(memory.ptr);
         const base = @intFromPtr(slab.mem.ptr);
         const start = @intFromPtr(memory.ptr);
@@ -188,4 +201,27 @@ test "SlabPool allocates, aligns, resizes, reclaims retired slabs, and deinitial
     try std.testing.expectEqual(@as(usize, 0), pool.current.?.live);
     try std.testing.expect(pool.slabs == pool.current);
     try std.testing.expect(pool.current.?.next == null);
+}
+
+test "SlabPool handles zero-length alloc/resize/realloc and overflow cleanly" {
+    var pool = SlabPool.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+
+    const empty = try a.alloc(u8, 0);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+    try std.testing.expect(pool.slabs == null);
+    a.free(empty);
+
+    const buf = try a.alloc(u8, 64);
+    try std.testing.expect(!SlabPool.resize(&pool, buf, .fromByteUnits(1), 0, 0));
+    try std.testing.expectEqual(@as(usize, 1), pool.current.?.live);
+    const shrunk = try a.realloc(buf, 0);
+    try std.testing.expectEqual(@as(usize, 0), shrunk.len);
+    try std.testing.expectEqual(@as(usize, 0), pool.current.?.live);
+    a.free(shrunk);
+
+    // Extreme lengths near maxInt(usize) must return OutOfMemory, never overflow/panic.
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, std.math.maxInt(usize)));
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, std.math.maxInt(usize) - 64));
 }

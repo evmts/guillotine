@@ -232,20 +232,28 @@ const LogSlabLayout = struct {
     total_bytes: usize,
 };
 
-fn logSlabLayout(logs: []const Log) LogSlabLayout {
+fn alignForwardChecked(addr: usize, alignment: usize) std.mem.Allocator.Error!usize {
+    const mask = alignment - 1;
+    const sum = std.math.add(usize, addr, mask) catch return error.OutOfMemory;
+    return sum & ~mask;
+}
+
+fn logSlabLayout(logs: []const Log) std.mem.Allocator.Error!LogSlabLayout {
     var total_topics: usize = 0;
     var total_data: usize = 0;
     for (logs) |entry| {
-        total_topics += entry.topics.len;
-        total_data += entry.data.len;
+        total_topics = std.math.add(usize, total_topics, entry.topics.len) catch return error.OutOfMemory;
+        total_data = std.math.add(usize, total_data, entry.data.len) catch return error.OutOfMemory;
     }
-    const logs_bytes = logs.len * @sizeOf(Log);
-    const topics_off = std.mem.alignForward(usize, logs_bytes, @alignOf(u256));
-    const data_off = topics_off + total_topics * @sizeOf(u256);
+    const logs_bytes = std.math.mul(usize, logs.len, @sizeOf(Log)) catch return error.OutOfMemory;
+    const topics_off = try alignForwardChecked(logs_bytes, @alignOf(u256));
+    const topics_bytes = std.math.mul(usize, total_topics, @sizeOf(u256)) catch return error.OutOfMemory;
+    const data_off = std.math.add(usize, topics_off, topics_bytes) catch return error.OutOfMemory;
+    const total_bytes = std.math.add(usize, data_off, total_data) catch return error.OutOfMemory;
     return .{
         .topics_off = topics_off,
         .data_off = data_off,
-        .total_bytes = data_off + total_data,
+        .total_bytes = total_bytes,
     };
 }
 
@@ -253,7 +261,7 @@ fn logSlabLayout(logs: []const Log) LogSlabLayout {
 /// allocation and a single free regardless of how many logs were emitted.
 pub fn cloneLogs(allocator: std.mem.Allocator, logs: []const Log) std.mem.Allocator.Error![]Log {
     if (logs.len == 0) return &.{};
-    const layout = logSlabLayout(logs);
+    const layout = try logSlabLayout(logs);
     const raw = try allocator.alignedAlloc(u8, .fromByteUnits(log_slab_align), layout.total_bytes);
     const copies: []Log = @as([*]Log, @ptrCast(@alignCast(raw.ptr)))[0..logs.len];
     const topics_base: [*]u256 = @ptrCast(@alignCast(raw.ptr + layout.topics_off));
@@ -280,7 +288,7 @@ pub fn cloneLogs(allocator: std.mem.Allocator, logs: []const Log) std.mem.Alloca
 /// Free logs made by `cloneLogs`, with the allocator that made them.
 pub fn freeLogs(allocator: std.mem.Allocator, logs: []const Log) void {
     if (logs.len == 0) return;
-    const layout = logSlabLayout(logs);
+    const layout = logSlabLayout(logs) catch return;
     const raw: [*]align(log_slab_align) u8 = @ptrCast(@alignCast(@constCast(logs.ptr)));
     allocator.free(raw[0..layout.total_bytes]);
 }
@@ -376,31 +384,42 @@ pub const StackPool = struct {
     /// SmpAllocator/glibc slab caches without triggering mmap/munmap page faults.
     pub const chunk_words: usize = 1024;
 
-    refcount: usize = 1,
+    allocator: std.mem.Allocator,
+    refcount: std.atomic.Value(usize) = .init(1),
     chunks: std.ArrayList([]u256) = .empty,
     /// Reusable `TraceStep` backing array owned by the pool so repeated transactions
     /// avoid reallocating/unmapping multi-megabyte trace step arrays.
     trace_steps_buf: []TraceStep = &.{},
+    /// Allocator that owns `trace_steps_buf` (may differ from `allocator` when the
+    /// tracer uses a dedicated or fault-injected allocator).
+    trace_steps_allocator: ?std.mem.Allocator = null,
 
     pub fn create(allocator: std.mem.Allocator) !*StackPool {
         const pool = try allocator.create(StackPool);
-        pool.* = .{};
+        pool.* = .{ .allocator = allocator };
         return pool;
     }
 
+    pub inline fn count(self: *const StackPool) usize {
+        return self.refcount.load(.acquire);
+    }
+
     pub inline fn retain(self: *StackPool) void {
-        self.refcount += 1;
+        _ = self.refcount.fetchAdd(1, .monotonic);
     }
 
     pub fn release(self: *StackPool, allocator: std.mem.Allocator) void {
-        self.refcount -= 1;
-        if (self.refcount == 0) {
-            if (self.trace_steps_buf.len > 0) allocator.free(self.trace_steps_buf);
-            for (self.chunks.items) |chunk| {
-                allocator.free(chunk);
+        _ = allocator;
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            if (self.trace_steps_buf.len > 0) {
+                (self.trace_steps_allocator orelse alloc).free(self.trace_steps_buf);
             }
-            self.chunks.deinit(allocator);
-            allocator.destroy(self);
+            for (self.chunks.items) |chunk| {
+                alloc.free(chunk);
+            }
+            self.chunks.deinit(alloc);
+            alloc.destroy(self);
         }
     }
 };

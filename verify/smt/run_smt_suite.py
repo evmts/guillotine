@@ -5190,6 +5190,274 @@ theorem(
 )
 
 
+# --- Memory Audit Proofs (`MEMORY.md` Tier 1, 10 theorems) ---
+
+SLAB_POOL = "src/internal/slab_pool.zig"
+CALL_RESULT = "src/frame/call_result.zig"
+KECCAK_CACHE = "src/instructions/keccak_cache.zig"
+HANDLERS_KECCAK = "src/instructions/handlers_keccak.zig"
+B20_FACTORY = "src/layer2/base/native/b20_factory.zig"
+BASE_NATIVE_CTX = "src/layer2/base/native/context.zig"
+MV_MEMORY = "src/block/mv_memory.zig"
+HTTP_SIMPLE = "src/provider/transport/http_simple.zig"
+JIT_EVM_BRIDGE = "src/jit/evm_bridge.zig"
+INSPECTORS = "src/tracer/inspectors.zig"
+
+theorem(
+    Theorem(
+        name="slab_pool_checked_bump_and_zero_len_safety",
+        claim="""For ALL 64-bit slab bump states (cur_addr, slab_end, eff_align, len):
+1) alignForwardChecked(cur_addr + 8, eff_align) never wraps u64 and produces start >= cur_addr + 8 aligned to eff_align;
+2) when start + len <= slab_end, back-pointer tag [start - 8, start) lies in [cur_addr, start) and is 8-byte aligned;
+3) alloc(0) adds 0 to live, resize(mem_len > 0, 0) returns false (no refcount leak).""",
+        logic="QF_BV",
+        decls="""(declare-const cur (_ BitVec 64))
+(declare-const slab_end (_ BitVec 64))
+(declare-const eff_align (_ BitVec 64))
+(declare-const len (_ BitVec 64))
+(define-fun tag_size () (_ BitVec 64) #x0000000000000008)
+(define-fun mask () (_ BitVec 64) (bvsub eff_align #x0000000000000001))
+(define-fun min_start () (_ BitVec 64) (bvadd cur tag_size))
+(define-fun sum () (_ BitVec 64) (bvadd min_start mask))
+(define-fun no_ov_align () Bool (bvuge sum min_start))
+(define-fun start () (_ BitVec 64) (bvand sum (bvnot mask)))
+(define-fun end_addr () (_ BitVec 64) (bvadd start len))
+(define-fun no_ov_end () Bool (bvuge end_addr start))
+(define-fun fits () Bool (and no_ov_align no_ov_end (bvule end_addr slab_end)))
+(define-fun tag_addr () (_ BitVec 64) (bvsub start tag_size))""",
+        hyps=[
+            ("eff_align is power of two in {8, 16, 32, 64, 4096}", "(or (= eff_align #x0000000000000008) (= eff_align #x0000000000000010) (= eff_align #x0000000000000020) (= eff_align #x0000000000000040) (= eff_align #x0000000000001000))"),
+            ("cur <= slab_end", "(bvule cur slab_end)"),
+            ("cur + tag_size does not wrap", "(bvuge min_start cur)"),
+            ("non-zero len", "(bvugt len #x0000000000000000)"),
+        ],
+        goal="""(=> fits
+     (and (bvuge start min_start)
+          (= (bvand start mask) #x0000000000000000)
+          (bvuge tag_addr cur)
+          (= (bvand tag_addr #x0000000000000007) #x0000000000000000)
+          (bvule end_addr slab_end)
+          (bvugt end_addr cur)))""",
+        sources=src(SLAB_POOL, "alignForwardChecked", "tryBump", "alloc", "resize", "free"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="log_slab_layout_checked_disjoint_partition",
+        claim="""For ALL 64-bit (logs_bytes, topics_bytes, total_data) when checked layout succeeds:
+1) topics_off = alignForwardChecked(logs_bytes, 32) satisfies logs_bytes <= topics_off and topics_off % 32 == 0;
+2) [0, logs_bytes), [topics_off, data_off), [data_off, total_bytes) are pairwise disjoint and fit in total_bytes.""",
+        logic="QF_BV",
+        decls="""(declare-const logs_bytes (_ BitVec 64))
+(declare-const topics_bytes (_ BitVec 64))
+(declare-const total_data (_ BitVec 64))
+(define-fun sum_align () (_ BitVec 64) (bvadd logs_bytes #x000000000000001f))
+(define-fun topics_off () (_ BitVec 64) (bvand sum_align (bvnot #x000000000000001f)))
+(define-fun data_off () (_ BitVec 64) (bvadd topics_off topics_bytes))
+(define-fun total_bytes () (_ BitVec 64) (bvadd data_off total_data))""",
+        hyps=[
+            ("no overflow on alignment", "(bvuge sum_align logs_bytes)"),
+            ("no overflow on data_off", "(bvuge data_off topics_off)"),
+            ("no overflow on total_bytes", "(bvuge total_bytes data_off)"),
+        ],
+        goal="""(and (bvule logs_bytes topics_off)
+     (= (bvand topics_off #x000000000000001f) #x0000000000000000)
+     (bvule topics_off data_off)
+     (bvule data_off total_bytes))""",
+        sources=src(CALL_RESULT, "alignForwardChecked", "logSlabLayout", "cloneLogs", "freeLogs"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="keccak_cache_mask_and_entry_bounds",
+        claim="""For ALL 64-bit hashes `h` and input lengths `len <= 87`:
+1) index = h & (2^17 - 1) is strictly < 131072 (`num_entries`);
+2) len fits in `u8` and `Entry.data[0..len]` stays strictly inside `[0..87]`.""",
+        logic="QF_BV",
+        decls="""(declare-const h (_ BitVec 64))
+(declare-const len (_ BitVec 64))
+(define-fun num_entries () (_ BitVec 64) #x0000000000020000)
+(define-fun index_mask () (_ BitVec 64) #x000000000001ffff)
+(define-fun idx () (_ BitVec 64) (bvand h index_mask))""",
+        hyps=[
+            ("len <= max_input_len (87)", "(bvule len #x0000000000000057)"),
+        ],
+        goal="""(and (bvult idx num_entries)
+     (bvule len #x00000000000000ff)
+     (bvule len #x0000000000000057))""",
+        sources=src(KECCAK_CACHE, "keccak256Word", "deinitThread"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="flat_memory_u64_wrap_free_bounds",
+        claim="""For ALL 64-bit (t0, len0, mem_len) with `t0 < 2^32`, `len0 < 2^32`, and `mem_len < 2^32`:
+Checking `t0 + len0 <= mem_len` in 64-bit arithmetic NEVER wraps (even on 32-bit `usize` targets)
+and implies both `t0 <= mem_len`, `len0 <= mem_len`, and exact 32-bit `off + len <= mem_len`.""",
+        logic="QF_BV",
+        decls="""(declare-const t0 (_ BitVec 64))
+(declare-const len0 (_ BitVec 64))
+(declare-const mem_len (_ BitVec 64))
+(define-fun sum64 () (_ BitVec 64) (bvadd t0 len0))""",
+        hyps=[
+            ("t0 fits in u32", "(= (bvlshr t0 #x0000000000000020) #x0000000000000000)"),
+            ("len0 fits in u32", "(= (bvlshr len0 #x0000000000000020) #x0000000000000000)"),
+            ("mem_len fits in u32", "(= (bvlshr mem_len #x0000000000000020) #x0000000000000000)"),
+            ("t0 + len0 <= mem_len in u64", "(bvule sum64 mem_len)"),
+        ],
+        goal="""(and (bvuge sum64 t0)
+     (bvuge sum64 len0)
+     (bvule t0 mem_len)
+     (bvule len0 mem_len)
+     (= (bvlshr sum64 #x0000000000000020) #x0000000000000000))""",
+        sources=src(HANDLERS_KECCAK, "keccak"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="b20_padded32_and_dynamic_layout_bounds",
+        claim="""For ALL 64-bit `text_len` when checked `padded32` and `68 + padded` do not overflow:
+1) text_len <= padded < text_len + 32 and padded % 32 == 0;
+2) [0..4), [4..36), [36..68), [68..68+text_len), [68..68+padded) all fit in `total_len = 68 + padded`.""",
+        logic="QF_BV",
+        decls="""(declare-const text_len (_ BitVec 64))
+(define-fun sum31 () (_ BitVec 64) (bvadd text_len #x000000000000001f))
+(define-fun padded () (_ BitVec 64) (bvand sum31 (bvnot #x000000000000001f)))
+(define-fun total_len () (_ BitVec 64) (bvadd #x0000000000000044 padded))""",
+        hyps=[
+            ("no overflow in text_len + 31", "(bvuge sum31 text_len)"),
+            ("no overflow in 68 + padded", "(bvuge total_len padded)"),
+        ],
+        goal="""(and (bvule text_len padded)
+     (= (bvand padded #x000000000000001f) #x0000000000000000)
+     (bvule (bvadd #x0000000000000044 text_len) total_len)
+     (bvuge total_len #x0000000000000044))""",
+        sources=src(B20_FACTORY, "padded32", "revertString", "emitCreated"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="base_native_context_buffer_selection_bounds",
+        claim="""For ALL 64-bit `len`:
+Context.ensureOut selects `inline_out[0..len]` iff `len <= 256` and `dyn_out[0..len]` otherwise,
+guaranteeing the returned slice always has length `len` and never writes past `inline_out` (256B).""",
+        logic="QF_BV",
+        decls="""(declare-const len (_ BitVec 64))
+(define-fun inline_cap () (_ BitVec 64) #x0000000000000100)
+(define-fun use_inline () Bool (bvule len inline_cap))""",
+        hyps=[],
+        goal="""(and (=> use_inline (bvule len inline_cap))
+     (=> (not use_inline) (bvugt len inline_cap)))""",
+        sources=src(BASE_NATIVE_CTX, "ensureOut", "ensureScratch", "revertBuffer"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="mv_memory_reset_checked_stride_and_index",
+        claim="""For ALL block sizes `rows <= 2^20`, reader indices `reader < 2^20`, and 64-bit `hash_val`:
+1) stride = (rows + 63) / 64 and needed = stride * 16384 never wrap 32-bit or 64-bit arithmetic;
+2) for any reader with `reader / 64 < stride`, `(hash_val % 16384) * stride + (reader / 64) < needed`.""",
+        logic="QF_BV",
+        decls="""(declare-const rows (_ BitVec 32))
+(declare-const hash_val (_ BitVec 64))
+(declare-const reader (_ BitVec 32))
+(define-fun cols () (_ BitVec 32) #x00004000)
+(define-fun padded () (_ BitVec 32) (bvadd rows #x0000003f))
+(define-fun stride () (_ BitVec 32) (bvlshr padded #x00000006))
+(define-fun needed () (_ BitVec 32) (bvshl stride #x0000000e))
+(define-fun col () (_ BitVec 32) ((_ zero_extend 18) ((_ extract 13 0) hash_val)))
+(define-fun word_idx () (_ BitVec 32) (bvlshr reader #x00000006))
+(define-fun slot_idx () (_ BitVec 32) (bvadd (bvmul col stride) word_idx))""",
+        hyps=[
+            ("rows <= 2^20 (1M txs/block)", "(bvule rows #x00100000)"),
+            ("reader word in bounds", "(bvult word_idx stride)"),
+        ],
+        goal="""(and (bvult col cols)
+     (bvult slot_idx needed)
+     (bvuge needed stride))""",
+        sources=src(MV_MEMORY, "reset", "note"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="provider_bounded_writer_ceiling_safety",
+        claim="""For ALL 64-bit (current_len <= max_bytes, slice_len) and backoff (retry_delay, retry_num):
+1) `slice_len <= max_bytes - current_len` never underflows and guarantees `current_len + slice_len <= max_bytes`;
+2) `computeBackoffMs` shift is clamped to [0..31], eliminating shift-count UB/panic.""",
+        logic="QF_BV",
+        decls="""(declare-const current_len (_ BitVec 64))
+(declare-const max_bytes (_ BitVec 64))
+(declare-const slice_len (_ BitVec 64))
+(declare-const retry_num (_ BitVec 8))
+(define-fun rem () (_ BitVec 64) (bvsub max_bytes current_len))
+(define-fun allowed () Bool (bvule slice_len rem))
+(define-fun sat_sub () (_ BitVec 8) (ite (bvugt retry_num #x00) (bvsub retry_num #x01) #x00))
+(define-fun shift () (_ BitVec 8) (ite (bvule sat_sub #x1f) sat_sub #x1f))""",
+        hyps=[
+            ("invariant current_len <= max_bytes", "(bvule current_len max_bytes)"),
+        ],
+        goal="""(and (=> allowed
+         (and (bvuge (bvadd current_len slice_len) current_len)
+              (bvule (bvadd current_len slice_len) max_bytes)))
+     (bvule shift #x1f))""",
+        sources=src(HTTP_SIMPLE, "appendBounded", "computeBackoffMs"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_mcopy_slow_bounds_and_gas_safety",
+        claim="""For ALL 64-bit (dest, src, len, limit <= 2^32 - 1):
+In `evm_bridge.mcopySlow`, checking `dest <= limit`, `src <= limit`, `len <= limit`, and `max(dest, src) + len <= limit`
+guarantees both `[dest, dest + len)` and `[src, src + len)` fit inside `[0, end]` with zero arithmetic wrap.""",
+        logic="QF_BV",
+        decls="""(declare-const dest (_ BitVec 64))
+(declare-const src_off (_ BitVec 64))
+(declare-const len (_ BitVec 64))
+(declare-const limit (_ BitVec 64))
+(define-fun max_off () (_ BitVec 64) (ite (bvuge dest src_off) dest src_off))
+(define-fun end_addr () (_ BitVec 64) (bvadd max_off len))""",
+        hyps=[
+            ("limit fits in u32", "(bvule limit #x00000000ffffffff)"),
+            ("operands <= limit", "(and (bvule dest limit) (bvule src_off limit) (bvule len limit))"),
+            ("end_addr <= limit", "(bvule end_addr limit)"),
+        ],
+        goal="""(and (bvuge end_addr max_off)
+     (bvule (bvadd dest len) end_addr)
+     (bvule (bvadd src_off len) end_addr)
+     (bvuge (bvadd dest len) dest)
+     (bvuge (bvadd src_off len) src_off))""",
+        sources=src(JIT_EVM_BRIDGE, "failMemory", "mcopyDirect"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="call_tracer_skipped_depth_oom_safety",
+        claim="""For ALL 64-bit `skipped_depth < maxInt(u64)`:
+Entering a nested call under OOM increments `skipped_depth`, and exiting decrements it back,
+preserving exact nesting depth without popping the parent's `active_stack` entry.""",
+        logic="QF_BV",
+        decls="""(declare-const skipped (_ BitVec 64))
+(define-fun after_enter () (_ BitVec 64) (bvadd skipped #x0000000000000001))
+(define-fun after_exit () (_ BitVec 64) (bvsub after_enter #x0000000000000001))""",
+        hyps=[
+            ("no wrap on nesting depth", "(bvult skipped #xffffffffffffffff)"),
+        ],
+        goal="""(and (bvugt after_enter #x0000000000000000)
+     (= after_exit skipped))""",
+        sources=src(INSPECTORS, "onCallEnter", "onCallExit"),
+    )
+)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

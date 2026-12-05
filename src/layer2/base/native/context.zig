@@ -181,9 +181,34 @@ pub const Context = struct {
     timestamp: u64,
     gas_used: u64 = 0,
     refund: i64 = 0,
-    out: []u8,
-    revert_len: u32 = 0,
+    allocator: std.mem.Allocator,
+    inline_out: [256]u8 = undefined,
+    dyn_out: std.ArrayList(u8) = .empty,
+    scratch: std.ArrayList(u8) = .empty,
+    revert_len: usize = 0,
+    revert_in_dyn: bool = false,
     revert_custom: bool = true,
+
+    pub fn deinit(self: *Context) void {
+        self.dyn_out.deinit(self.allocator);
+        self.scratch.deinit(self.allocator);
+    }
+
+    pub fn ensureOut(self: *Context, len: usize) error{OutOfMemory}![]u8 {
+        if (len <= self.inline_out.len) return self.inline_out[0..len];
+        try self.dyn_out.resize(self.allocator, len);
+        return self.dyn_out.items[0..len];
+    }
+
+    pub fn ensureScratch(self: *Context, len: usize) error{OutOfMemory}![]u8 {
+        try self.scratch.resize(self.allocator, len);
+        return self.scratch.items[0..len];
+    }
+
+    pub fn revertBuffer(self: *const Context) []const u8 {
+        if (self.revert_in_dyn) return self.dyn_out.items[0..self.revert_len];
+        return self.inline_out[0..self.revert_len];
+    }
 
     pub fn isCobalt(self: *const Context) bool {
         return self.spec.isAtLeast(.COBALT);
@@ -210,14 +235,21 @@ pub const Context = struct {
     }
 
     pub fn writeWord(self: *Context, word: [32]u8) []const u8 {
-        self.out[0..32].* = word;
-        return self.out[0..32];
+        self.inline_out[0..32].* = word;
+        return self.inline_out[0..32];
     }
 
     pub fn revert(self: *Context, data: []const u8) error{Revert} {
-        const take = @min(data.len, self.out.len);
-        if (data.ptr != self.out.ptr) @memmove(self.out[0..take], data[0..take]);
-        self.revert_len = @intCast(take);
+        if (self.dyn_out.items.len > 0 and data.ptr == self.dyn_out.items.ptr and data.len <= self.dyn_out.items.len) {
+            self.revert_in_dyn = true;
+            self.revert_len = data.len;
+            self.revert_custom = true;
+            return error.Revert;
+        }
+        const take = @min(data.len, self.inline_out.len);
+        if (data.ptr != &self.inline_out) @memmove(self.inline_out[0..take], data[0..take]);
+        self.revert_in_dyn = false;
+        self.revert_len = take;
         self.revert_custom = true;
         return error.Revert;
     }
@@ -227,27 +259,25 @@ pub const Context = struct {
     }
 
     pub fn revertWord(self: *Context, selector: [4]u8, word: [32]u8) error{Revert} {
-        var buffer: [36]u8 = undefined;
-        buffer[0..4].* = selector;
-        buffer[4..36].* = word;
-        const take = @min(buffer.len, self.out.len);
-        @memcpy(self.out[0..take], buffer[0..take]);
-        self.revert_len = @intCast(take);
+        self.inline_out[0..4].* = selector;
+        self.inline_out[4..36].* = word;
+        self.revert_in_dyn = false;
+        self.revert_len = 36;
         self.revert_custom = !std.mem.eql(u8, &selector, &ERROR_PANIC);
         return error.Revert;
     }
 
     pub fn revertUnknown(self: *Context, selector: [4]u8) error{Revert} {
-        const take = @min(selector.len, self.out.len);
-        @memcpy(self.out[0..take], selector[0..take]);
-        self.revert_len = @intCast(take);
+        self.inline_out[0..4].* = selector;
+        self.revert_in_dyn = false;
+        self.revert_len = 4;
         self.revert_custom = false;
         return error.Revert;
     }
 
     pub fn panicked(self: *const Context) bool {
-        if (self.revert_custom or self.revert_len != 36) return false;
-        return std.mem.eql(u8, self.out[0..4], &ERROR_PANIC);
+        if (self.revert_custom or self.revert_in_dyn or self.revert_len != 36) return false;
+        return std.mem.eql(u8, self.inline_out[0..4], &ERROR_PANIC);
     }
 
     pub fn revertDecode(
@@ -259,12 +289,25 @@ pub const Context = struct {
         kinds: []const abi.Kind,
     ) error{Revert} {
         if (self.isCobalt()) return self.revertSelector(selector);
-        var writer = std.Io.Writer.fixed(self.out);
+        var buf: [4096]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buf);
         writeDecodeMessage(&writer, selector, parameters, failure, data, kinds) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         const written = writer.buffered();
-        self.revert_len = @intCast(written.len);
+        if (written.len <= self.inline_out.len) {
+            @memcpy(self.inline_out[0..written.len], written);
+            self.revert_in_dyn = false;
+            self.revert_len = written.len;
+        } else if (self.dyn_out.resize(self.allocator, written.len)) |_| {
+            @memcpy(self.dyn_out.items[0..written.len], written);
+            self.revert_in_dyn = true;
+            self.revert_len = written.len;
+        } else |_| {
+            @memcpy(self.inline_out[0..self.inline_out.len], written[0..self.inline_out.len]);
+            self.revert_in_dyn = false;
+            self.revert_len = self.inline_out.len;
+        }
         self.revert_custom = false;
         return error.Revert;
     }

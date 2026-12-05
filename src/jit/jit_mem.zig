@@ -80,6 +80,10 @@ pub const ExecSlab = struct {
     }
 
     fn retire(self: *ExecSlab) void {
+        if (self.write_bytes) |rw| {
+            std.posix.munmap(rw);
+            self.write_bytes = null;
+        }
         self.retired = true;
         if (self.live == 0) self.destroy();
     }
@@ -186,7 +190,7 @@ pub const ExecPool = struct {
         } else {
             const rw = slab.write_bytes.?[offset .. offset + slot_len];
             @memcpy(rw[0..code.len], code);
-            if (comptime is_aarch64) clearCache(@intFromPtr(dst.ptr), @intFromPtr(dst.ptr) + code.len);
+            if (comptime is_aarch64) clearCache(@intFromPtr(rw.ptr), @intFromPtr(dst.ptr), code.len);
         }
         return .{ .bytes = dst, .code_len = code.len, .slab = slab };
     }
@@ -232,7 +236,7 @@ pub const ExecMemory = struct {
         errdefer std.posix.munmap(bytes);
         @memcpy(bytes[0..code.len], code);
         try protect(bytes, .{ .READ = true, .EXEC = true });
-        if (comptime is_aarch64) clearCache(@intFromPtr(bytes.ptr), @intFromPtr(bytes.ptr) + code.len);
+        if (comptime is_aarch64) clearCache(@intFromPtr(bytes.ptr), @intFromPtr(bytes.ptr), code.len);
         return .{ .bytes = bytes, .code_len = code.len };
     }
 
@@ -257,23 +261,28 @@ pub const ExecMemory = struct {
 };
 
 /// Instruction cache maintenance for aarch64 Linux (macOS uses sys_icache_invalidate).
-fn clearCache(start: usize, end: usize) void {
+/// Cleans D-cache lines on the written RW alias (`rw_start`) and invalidates I-cache
+/// lines on the executable RX alias (`rx_start`), separated by inner-shareable barriers.
+fn clearCache(rw_start: usize, rx_start: usize, len: usize) void {
     if (comptime !(is_aarch64 and is_linux)) return;
+    if (len == 0) return;
     const ctr = asm volatile ("mrs %[ctr], ctr_el0"
         : [ctr] "=r" (-> u64),
     );
     const dline = @as(usize, 4) << @intCast((ctr >> 16) & 0xf);
     const iline = @as(usize, 4) << @intCast(ctr & 0xf);
-    var addr = start & ~(dline - 1);
-    while (addr < end) : (addr += dline) {
+    const rw_end = rw_start + len;
+    var addr = rw_start & ~(dline - 1);
+    while (addr < rw_end) : (addr += dline) {
         asm volatile ("dc cvau, %[a]"
             :
             : [a] "r" (addr),
             : .{ .memory = true });
     }
     asm volatile ("dsb ish" ::: .{ .memory = true });
-    addr = start & ~(iline - 1);
-    while (addr < end) : (addr += iline) {
+    const rx_end = rx_start + len;
+    addr = rx_start & ~(iline - 1);
+    while (addr < rx_end) : (addr += iline) {
         asm volatile ("ic ivau, %[a]"
             :
             : [a] "r" (addr),

@@ -130,18 +130,18 @@ pub const CompactBranchNode = struct {
     /// Convert to regular branch node
     pub fn to_branch_node(self: *const CompactBranchNode, allocator: Allocator) !trie.BranchNode {
         var branch = trie.BranchNode.init();
+        errdefer branch.deinit(allocator);
 
-        // Copy the masks
-        branch.children_mask = self.children_mask;
-
-        // Copy the values
+        // Copy the values and set each mask bit only after its child succeeds so errdefer frees initialized slots.
         for (0..16) |i| {
-            if (self.children_mask.is_set(@intCast(i))) {
-                const child = self.get_child(@intCast(i)).?;
+            const idx: u4 = @intCast(i);
+            if (self.children_mask.is_set(idx)) {
+                const child = self.get_child(idx).?;
                 branch.children[i] = switch (child) {
                     .Raw => |data| HashValue{ .Raw = try allocator.dupe(u8, data) },
                     .Hash => |hash| HashValue{ .Hash = hash },
                 };
+                branch.children_mask.set(idx);
             }
         }
 

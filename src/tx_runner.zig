@@ -716,7 +716,7 @@ pub fn executeFrameTx(
         }
 
         const frame_gas = f.gas_limit;
-        const res = switch (f.mode) {
+        var res = switch (f.mode) {
             .verify => vm.runInnerWithRoots(.{ .staticcall = .{
                 .caller = ENTRY_POINT_ADDRESS,
                 .to = f.target,
@@ -738,6 +738,7 @@ pub fn executeFrameTx(
                 .gas = frame_gas,
             } }),
         };
+        defer if (res.trace) |*t| t.deinit();
         if (vm.host_failure != null) return error.HostFailure;
 
         if (f.mode == .verify) {

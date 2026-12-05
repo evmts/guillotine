@@ -44,6 +44,7 @@ pub const CallTracer = struct {
     allocator: std.mem.Allocator,
     calls: std.ArrayList(CallRecord) = .empty,
     active_stack: std.ArrayList(usize) = .empty,
+    skipped_depth: usize = 0,
     oom: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) CallTracer {
@@ -63,14 +64,20 @@ pub const CallTracer = struct {
         }
         self.calls.clearRetainingCapacity();
         self.active_stack.clearRetainingCapacity();
+        self.skipped_depth = 0;
         self.oom = false;
     }
 
     pub fn onCallEnter(self: *CallTracer, depth: u11, params: anytype) void {
+        if (self.skipped_depth > 0) {
+            self.skipped_depth += 1;
+            return;
+        }
         const info = extractParams(params);
         const input_copy = if (info.input.len > 0)
             self.allocator.dupe(u8, info.input) catch {
                 self.oom = true;
+                self.skipped_depth = 1;
                 return;
             }
         else
@@ -98,14 +105,20 @@ pub const CallTracer = struct {
         }) catch {
             if (input_copy.len > 0) self.allocator.free(input_copy);
             self.oom = true;
+            self.skipped_depth = 1;
             return;
         };
         self.active_stack.append(self.allocator, idx) catch {
             self.oom = true;
+            self.skipped_depth = 1;
         };
     }
 
     pub fn onCallExit(self: *CallTracer, _: u11, _: anytype, result: anytype) void {
+        if (self.skipped_depth > 0) {
+            self.skipped_depth -= 1;
+            return;
+        }
         if (self.active_stack.items.len == 0) return;
         const idx = self.active_stack.pop() orelse return;
         const rec = &self.calls.items[idx];
@@ -121,7 +134,7 @@ pub const CallTracer = struct {
     }
 
     pub fn onLog(self: *CallTracer, _: u11, _: Address, _: []const u256, _: []const u8) void {
-        if (self.active_stack.items.len == 0) return;
+        if (self.skipped_depth > 0 or self.active_stack.items.len == 0) return;
         const idx = self.active_stack.items[self.active_stack.items.len - 1];
         self.calls.items[idx].log_count += 1;
     }

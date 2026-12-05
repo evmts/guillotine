@@ -43,6 +43,7 @@ const layer2_fuzz = @import("layer2_fuzz.zig");
 const tx_eips_pq_fuzz = @import("tx_eips_pq_fuzz.zig");
 const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
 const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
+const memory_oom_audit_fuzz = @import("memory_oom_audit_fuzz.zig");
 
 const TargetFn = *const fn (void, []const u8) anyerror!void;
 
@@ -163,6 +164,13 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "storage_memdb_proxy_model", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzMemoryDatabaseAndProxyModel },
     .{ .name = "storage_db_ephemeral_tcache", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzDatabaseEphemeralSpillAndTransientCache },
     .{ .name = "trie_proofs_codec_compact", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzTrieProofsAndPathCodecAndCompactBranch },
+    // Memory Safety Audit & Exhaustive OOM targets
+    .{ .name = "audit_alloc_oom_reclaim", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzAllocatorOomAndReclamation },
+    .{ .name = "audit_trie_oom_nodoublefree", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzTrieHashBuilderOomNoDoubleFree },
+    .{ .name = "audit_storage_root_journal_oom", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzStorageStateRootAndJournalOom },
+    .{ .name = "audit_provider_pool_jsonrpc_oom", .weight = 5, .max_len = 256, .func = memory_oom_audit_fuzz.fuzzProviderPoolAndJsonRpcOom },
+    .{ .name = "audit_l2_bytecode_tracer_oom", .weight = 5, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzBaseNativeAndBytecodeTracerOom },
+    .{ .name = "audit_jit_blockstm_guards", .weight = 5, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzJitAndBlockStmMemoryGuards },
 };
 
 const MAX_BUF_LEN: usize = 1024;

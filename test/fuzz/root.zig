@@ -43,6 +43,7 @@ pub const layer2_fuzz = @import("layer2_fuzz.zig");
 pub const tx_eips_pq_fuzz = @import("tx_eips_pq_fuzz.zig");
 pub const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
 pub const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
+pub const memory_oom_audit_fuzz = @import("memory_oom_audit_fuzz.zig");
 
 test {
     _ = bytecode_fuzz;
@@ -65,4 +66,5 @@ test {
     _ = tx_eips_pq_fuzz;
     _ = evmc_c_api_ext_fuzz;
     _ = storage_trie_ext_fuzz;
+    _ = memory_oom_audit_fuzz;
 }

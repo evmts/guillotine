@@ -429,7 +429,9 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
             self.last_slot_index = .{ no_last_warm, no_last_warm };
             if (comptime inline_fast) {
                 if (!self.inline_state.spilled) {
-                    self.inline_state.len = @intCast(mark.addresses);
+                    if (mark.addresses < self.inline_state.len) {
+                        self.inline_state.len = @intCast(mark.addresses);
+                    }
                 } else if (self.addresses.count() > mark.addresses) {
                     const drop = self.addresses.count() - mark.addresses;
                     if (drop * 2 <= self.addresses.count()) {
@@ -439,7 +441,9 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
                     }
                 }
                 if (!self.inline_state.slot_spilled) {
-                    self.inline_state.slot_len = @intCast(mark.storage_slots);
+                    if (mark.storage_slots < self.inline_state.slot_len) {
+                        self.inline_state.slot_len = @intCast(mark.storage_slots);
+                    }
                 } else if (self.storage_slots.count() > mark.storage_slots) {
                     const drop = self.storage_slots.count() - mark.storage_slots;
                     if (drop * 2 <= self.storage_slots.count()) {
@@ -450,7 +454,9 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
                 }
                 return;
             }
-            self.addresses.shrinkRetainingCapacity(mark.addresses);
+            if (self.addresses.count() > mark.addresses) {
+                self.addresses.shrinkRetainingCapacity(mark.addresses);
+            }
             if (self.storage_slots.count() > mark.storage_slots) {
                 self.storage_slots.shrinkRetainingCapacity(mark.storage_slots);
             }

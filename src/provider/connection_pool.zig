@@ -40,9 +40,11 @@ pub const PooledConnection = struct {
     }
 
     pub fn is_idle_expired(self: *const PooledConnection, timeout_ms: u64) bool {
+        if (self.in_use) return false;
         const now = clock.milliTimestamp();
-        const elapsed = @as(u64, @intCast(now - self.last_used));
-        return !self.in_use and elapsed > timeout_ms;
+        if (now <= self.last_used) return false;
+        const elapsed: u64 = @intCast(now - self.last_used);
+        return elapsed > timeout_ms;
     }
 
     pub fn mark_used(self: *PooledConnection) void {
@@ -56,21 +58,22 @@ pub const PooledConnection = struct {
     }
 };
 
-/// Thread-safe HTTP connection pool
+/// Thread-safe HTTP connection pool.
+/// Each `PooledConnection` is heap-allocated individually so `*std.http.Client`
+/// pointers returned by `acquire()` remain valid across list growth and `cleanup_idle()`.
 pub const ConnectionPool = struct {
     allocator: Allocator,
-    connections: std.ArrayList(PooledConnection),
+    connections: std.ArrayList(*PooledConnection),
     config: PoolConfig,
     mutex: std.Io.Mutex,
 
     const Self = @This();
 
     pub fn init(allocator: Allocator, config: PoolConfig) Self {
-        var connections = std.ArrayList(PooledConnection).empty;
-        // Pre-allocate to prevent reallocation and pointer invalidation
+        var connections = std.ArrayList(*PooledConnection).empty;
         connections.ensureTotalCapacity(allocator, config.max_connections) catch |err| {
             log.warn(
-                "Failed to pre-allocate connection pool capacity ({d}): {s}. Pool will reallocate as needed.",
+                "Failed to pre-allocate connection pool capacity ({d}): {s}. Pool will grow on demand.",
                 .{ config.max_connections, @errorName(err) },
             );
         };
@@ -86,59 +89,60 @@ pub const ConnectionPool = struct {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
-        for (self.connections.items) |*conn| {
+        for (self.connections.items) |conn| {
             conn.deinit();
+            self.allocator.destroy(conn);
         }
         self.connections.deinit(self.allocator);
     }
 
-    /// Acquire a connection from the pool
-    /// Returns error if pool is exhausted and timeout is reached
+    fn tryAcquireLocked(self: *Self) !?*std.http.Client {
+        std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+        defer std.Io.Threaded.mutexUnlock(&self.mutex);
+
+        for (self.connections.items) |conn| {
+            if (!conn.in_use) {
+                conn.mark_used();
+                return &conn.client;
+            }
+        }
+
+        if (self.connections.items.len < self.config.max_connections) {
+            const conn = try self.allocator.create(PooledConnection);
+            errdefer self.allocator.destroy(conn);
+            conn.* = PooledConnection.init(self.allocator);
+            errdefer conn.deinit();
+            conn.mark_used();
+            try self.connections.append(self.allocator, conn);
+            return &conn.client;
+        }
+        return null;
+    }
+
+    /// Acquire a connection from the pool.
+    /// Returns `error.PoolExhausted` if pool is full and timeout is reached.
     pub fn acquire(self: *Self) !*std.http.Client {
         const start_time = clock.milliTimestamp();
 
         while (true) {
-            std.Io.Threaded.mutexLockUncancelable(&self.mutex);
+            if (try self.tryAcquireLocked()) |client| return client;
 
-            // Try to find an available connection
-            for (self.connections.items) |*conn| {
-                if (!conn.in_use) {
-                    conn.mark_used();
-                    std.Io.Threaded.mutexUnlock(&self.mutex);
-                    return &conn.client;
-                }
-            }
-
-            // Create new connection if under limit
-            if (self.connections.items.len < self.config.max_connections) {
-                var new_conn = PooledConnection.init(self.allocator);
-                new_conn.mark_used();
-                try self.connections.append(self.allocator, new_conn);
-                const client = &self.connections.items[self.connections.items.len - 1].client;
-                std.Io.Threaded.mutexUnlock(&self.mutex);
-                return client;
-            }
-
-            // Check timeout
             const now = clock.milliTimestamp();
-            const elapsed = @as(u64, @intCast(now - start_time));
+            const elapsed: u64 = if (now > start_time) @intCast(now - start_time) else 0;
             if (elapsed > self.config.acquire_timeout_ms) {
-                std.Io.Threaded.mutexUnlock(&self.mutex);
                 return error.PoolExhausted;
             }
 
-            // Release mutex and sleep briefly before retry
-            std.Io.Threaded.mutexUnlock(&self.mutex);
             try clock.sleep(10 * std.time.ns_per_ms);
         }
     }
 
-    /// Release a connection back to the pool
+    /// Release a connection back to the pool.
     pub fn release(self: *Self, client: *std.http.Client) void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
 
-        for (self.connections.items) |*conn| {
+        for (self.connections.items) |conn| {
             if (&conn.client == client) {
                 conn.mark_available();
                 return;
@@ -146,7 +150,7 @@ pub const ConnectionPool = struct {
         }
     }
 
-    /// Clean up idle connections that have exceeded timeout
+    /// Clean up idle connections that have exceeded timeout without moving active clients.
     pub fn cleanup_idle(self: *Self) !void {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -154,16 +158,16 @@ pub const ConnectionPool = struct {
         var i: usize = 0;
         while (i < self.connections.items.len) {
             if (self.connections.items[i].is_idle_expired(self.config.idle_timeout_ms)) {
-                var conn = self.connections.swapRemove(i);
+                const conn = self.connections.swapRemove(i);
                 conn.deinit();
-                // Don't increment i, as we removed an item (and swapped last into this position)
+                self.allocator.destroy(conn);
             } else {
                 i += 1;
             }
         }
     }
 
-    /// Get current pool statistics
+    /// Get current pool statistics.
     pub fn get_stats(self: *Self) PoolStats {
         std.Io.Threaded.mutexLockUncancelable(&self.mutex);
         defer std.Io.Threaded.mutexUnlock(&self.mutex);
@@ -171,7 +175,7 @@ pub const ConnectionPool = struct {
         var active: usize = 0;
         var idle: usize = 0;
 
-        for (self.connections.items) |*conn| {
+        for (self.connections.items) |conn| {
             if (conn.in_use) {
                 active += 1;
             } else {

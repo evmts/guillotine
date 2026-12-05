@@ -20,6 +20,68 @@ const json_rpc = @import("json_rpc.zig");
 /// Largest response body a request accepts.
 const max_response_bytes = 10 * 1024 * 1024;
 
+/// Streaming response accumulator that enforces a strict `max_bytes` ceiling
+/// before allocating memory, preventing unbounded buffering from untrusted peers.
+pub const BoundedAllocatingWriter = struct {
+    allocator: Allocator,
+    buf: std.ArrayList(u8) = .empty,
+    max_bytes: usize,
+    exceeded: bool = false,
+    oom: bool = false,
+    writer: std.Io.Writer,
+
+    pub fn init(allocator: Allocator, max_bytes: usize) BoundedAllocatingWriter {
+        return .{
+            .allocator = allocator,
+            .max_bytes = max_bytes,
+            .writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+        };
+    }
+
+    pub fn deinit(self: *BoundedAllocatingWriter) void {
+        self.buf.deinit(self.allocator);
+    }
+
+    pub fn written(self: *const BoundedAllocatingWriter) []const u8 {
+        return self.buf.items;
+    }
+
+    fn appendBounded(self: *BoundedAllocatingWriter, slice: []const u8) std.Io.Writer.Error!void {
+        if (slice.len > self.max_bytes - self.buf.items.len) {
+            self.exceeded = true;
+            return error.WriteFailed;
+        }
+        self.buf.appendSlice(self.allocator, slice) catch {
+            self.oom = true;
+            return error.WriteFailed;
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *BoundedAllocatingWriter = @alignCast(@fieldParentPtr("writer", w));
+        if (w.end > 0) {
+            try self.appendBounded(w.buffer[0..w.end]);
+            w.end = 0;
+        }
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            try self.appendBounded(slice);
+            n += slice.len;
+        }
+        const tail = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.appendBounded(tail);
+            n += tail.len;
+        }
+        return n;
+    }
+};
+
+pub fn computeBackoffMs(retry_delay_ms: u32, retry_num: u8) u64 {
+    const shift: u5 = @intCast(@min(retry_num -| 1, 31));
+    return @as(u64, retry_delay_ms) *| (@as(u64, 1) << shift);
+}
+
 pub const HttpTransport = struct {
     allocator: Allocator,
     client: http.Client,
@@ -133,9 +195,9 @@ pub const HttpTransport = struct {
                     }
                     retries_remaining -= 1;
                     current_retry += 1;
-                    const delay_ms = self.retry_delay_ms * (@as(u32, 1) << @as(u5, @intCast(current_retry - 1)));
+                    const delay_ms = computeBackoffMs(self.retry_delay_ms, current_retry);
                     // A cancelled wait ends the retry loop with the error that caused it.
-                    clock.sleep(@as(u64, delay_ms) * std.time.ns_per_ms) catch return err;
+                    clock.sleep(delay_ms *| std.time.ns_per_ms) catch return err;
                 },
                 else => {
                     const is_transient = self.is_transient_error(err);
@@ -144,9 +206,9 @@ pub const HttpTransport = struct {
                     }
                     retries_remaining -= 1;
                     current_retry += 1;
-                    const delay_ms = self.retry_delay_ms * (@as(u32, 1) << @as(u5, @intCast(current_retry - 1)));
+                    const delay_ms = computeBackoffMs(self.retry_delay_ms, current_retry);
                     // A cancelled wait ends the retry loop with the error that caused it.
-                    clock.sleep(@as(u64, delay_ms) * std.time.ns_per_ms) catch return err;
+                    clock.sleep(delay_ms *| std.time.ns_per_ms) catch return err;
                 },
             }
         }
@@ -169,7 +231,7 @@ pub const HttpTransport = struct {
         };
         defer self.allocator.free(json_payload);
 
-        var response_buffer: std.Io.Writer.Allocating = .init(self.allocator);
+        var response_buffer = BoundedAllocatingWriter.init(self.allocator, max_response_bytes);
         defer response_buffer.deinit();
 
         const response = self.client.fetch(.{
@@ -182,6 +244,8 @@ pub const HttpTransport = struct {
             .payload = json_payload,
             .response_writer = &response_buffer.writer,
         }) catch |err| {
+            if (response_buffer.oom) return TransportError.OutOfMemory;
+            if (response_buffer.exceeded) return TransportError.InvalidResponse;
             return switch (err) {
                 error.ConnectionRefused => TransportError.ConnectionFailed,
                 error.Timeout => TransportError.Timeout,

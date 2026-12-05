@@ -273,7 +273,9 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         fn reserveBucket(self: *Self) Error!void {
             if ((@as(usize, self.ready) + 1) * 2 <= self.buckets.len) return;
             const initial: usize = if (self.code_len >= 4096) 64 else if (self.code_len >= 1024) 32 else 16;
-            const capacity = @max(initial, self.buckets.len * 2);
+            const doubled = std.math.mul(usize, self.buckets.len, 2) catch return error.AllocationError;
+            const capacity = @max(initial, doubled);
+            if (capacity > (@as(usize, 1) << 31)) return error.AllocationError;
             const grown = self.allocator.alloc(Bucket, capacity) catch return error.AllocationError;
             @memset(grown, .{ .pc = empty_pc, .jump_pc = empty_pc, .cursor = null });
             const shift: u5 = @intCast(32 - @as(u6, @intCast(@ctz(capacity))));

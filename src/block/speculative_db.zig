@@ -96,7 +96,7 @@ pub const SpeculativeDb = struct {
         self.arena.deinit();
     }
 
-    fn note(self: *Self, err: anyerror) void {
+    pub fn note(self: *Self, err: anyerror) void {
         if (self.failure == null) self.failure = err;
     }
 
@@ -392,6 +392,7 @@ pub const SpeculativeDb = struct {
     pub const commit_to_snapshot = commit_snapshot;
 
     pub fn begin_ephemeral_view(self: *Self) Error!void {
+        errdefer self.note(error.OutOfMemory);
         try self.views.ensureUnusedCapacity(self.allocator, 1);
         const depth = self.snapshot_depth();
         _ = try self.create_snapshot();

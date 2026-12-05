@@ -338,21 +338,19 @@ fn announce(context: *Context, args: *const Arguments, privileged: bool) Error!v
     const id = args.bytes(1);
     const id_slot = stringSlot(id, BASE_ANNOUNCEMENT_IDS);
     if (try context.sload(id_slot) != 0) {
-        const len = encodeDynamic(context.out[4..], &.{}, &.{id});
-        context.out[0..4].* = ERROR_ANNOUNCEMENT_ID_USED;
-        return context.revert(context.out[0 .. 4 + len]);
+        return revertWithBytes(context, ERROR_ANNOUNCEMENT_ID_USED, id);
     }
     try context.sstore(id_slot, 1);
     const fields = [3][]const u8{ id, args.bytes(2), args.bytes(3) };
-    const len = encodeDynamic(context.out, &.{}, &fields);
+    const encoded = try encodeDynamic(context, 0, &.{}, &fields);
     const topics = [2][32]u8{ EVENT_ANNOUNCEMENT, addressWord(context.caller) };
-    try context.emit(&topics, context.out[0..len]);
+    try context.emit(&topics, encoded);
     var item: u32 = 0;
     while (item < args.bytesCount(0)) : (item += 1) {
         try internalCall(context, args.bytesItem(0, item), privileged);
     }
-    const end_len = encodeDynamic(context.out, &.{}, &.{id});
-    try context.emit(&.{EVENT_END_ANNOUNCEMENT}, context.out[0..end_len]);
+    const end_encoded = try encodeDynamic(context, 0, &.{}, &.{id});
+    try context.emit(&.{EVENT_END_ANNOUNCEMENT}, end_encoded);
 }
 
 fn internalCall(context: *Context, call: []const u8, privileged: bool) Error!void {
@@ -369,10 +367,15 @@ fn internalCall(context: *Context, call: []const u8, privileged: bool) Error!voi
     };
 }
 
-fn revertWithBytes(context: *Context, selector: [4]u8, bytes: []const u8) error{Revert} {
-    const len = encodeDynamic(context.out[4..], &.{}, &.{bytes});
-    context.out[0..4].* = selector;
-    return context.revert(context.out[0 .. 4 + len]);
+fn padded32(len: usize) error{OutOfMemory}!usize {
+    const sum = std.math.add(usize, len, 31) catch return error.OutOfMemory;
+    return sum & ~@as(usize, 31);
+}
+
+fn revertWithBytes(context: *Context, selector: [4]u8, bytes: []const u8) Error!void {
+    const out = try encodeDynamic(context, 4, &.{}, &.{bytes});
+    out[0..4].* = selector;
+    return context.revert(out);
 }
 
 fn writeU256(context: *Context, value: u256) []const u8 {
@@ -383,27 +386,41 @@ fn writeBool(context: *Context, value: bool) []const u8 {
     return writeU256(context, @intFromBool(value));
 }
 
-fn encodeDynamic(buffer: []u8, heads: []const [32]u8, values: []const []const u8) usize {
-    const head_count = heads.len + values.len;
+fn encodeDynamic(
+    context: *Context,
+    prefix_len: usize,
+    heads: []const [32]u8,
+    values: []const []const u8,
+) error{OutOfMemory}![]u8 {
+    const head_count = std.math.add(usize, heads.len, values.len) catch return error.OutOfMemory;
+    var payload_len = std.math.mul(usize, 32, head_count) catch return error.OutOfMemory;
+    for (values) |value| {
+        const padded = try padded32(value.len);
+        payload_len = std.math.add(usize, payload_len, 32) catch return error.OutOfMemory;
+        payload_len = std.math.add(usize, payload_len, padded) catch return error.OutOfMemory;
+    }
+    const total_len = std.math.add(usize, prefix_len, payload_len) catch return error.OutOfMemory;
+    const out = try context.ensureOut(total_len);
+    const buffer = out[prefix_len..total_len];
     var length: usize = 32 * head_count;
     for (heads, 0..) |head, index| buffer[32 * index ..][0..32].* = head;
     for (values, 0..) |value, index| {
         buffer[32 * (heads.len + index) ..][0..32].* = word(length);
         buffer[length..][0..32].* = word(value.len);
         @memcpy(buffer[length + 32 ..][0..value.len], value);
-        const padded = std.mem.alignForward(usize, value.len, 32);
+        const padded = (value.len + 31) & ~@as(usize, 31);
         @memset(buffer[length + 32 + value.len ..][0 .. padded - value.len], 0);
         length += 32 + padded;
     }
-    return length;
+    return out;
 }
 
-fn writeString(context: *Context, value: []const u8) []const u8 {
-    return context.out[0..encodeDynamic(context.out, &.{}, &.{value})];
+fn writeString(context: *Context, value: []const u8) error{OutOfMemory}![]const u8 {
+    return encodeDynamic(context, 0, &.{}, &.{value});
 }
 
 fn loadString(context: *Context, slot: u256) Error![]const u8 {
-    return storage.load(context, slot, context.out[context.out.len / 2 ..]);
+    return storage.load(context, slot);
 }
 
 fn stringSlot(key: []const u8, base: u256) u256 {
@@ -441,9 +458,9 @@ fn constant(tag: Tag) ?u256 {
 fn view(context: *Context, tag: Tag, args: *const Arguments) Error!?[]const u8 {
     if (constant(tag)) |value| return writeU256(context, value);
     return switch (tag) {
-        .name => writeString(context, try loadString(context, b20.SLOT_NAME)),
-        .symbol => writeString(context, try loadString(context, b20.SLOT_SYMBOL)),
-        .contract_uri => writeString(context, try loadString(context, b20.SLOT_CONTRACT_URI)),
+        .name => try writeString(context, try loadString(context, b20.SLOT_NAME)),
+        .symbol => try writeString(context, try loadString(context, b20.SLOT_SYMBOL)),
+        .contract_uri => try writeString(context, try loadString(context, b20.SLOT_CONTRACT_URI)),
         .decimals => writeU256(context, try decimals(context)),
         .total_supply => writeU256(context, try context.sload(b20.SLOT_TOTAL_SUPPLY)),
         .supply_cap => writeU256(context, try context.sload(b20.SLOT_SUPPLY_CAP)),
@@ -464,7 +481,7 @@ fn viewExtension(context: *Context, tag: Tag, args: *const Arguments) Error!?[]c
         .multiplier, .ui_multiplier => writeU256(context, try multiplier(context)),
         .new_ui_multiplier => writeU256(context, try newUiMultiplier(context)),
         .effective_at => writeU256(context, (try pending(context)).effective_at),
-        .currency => writeString(context, try loadString(context, STABLECOIN_ROOT)),
+        .currency => try writeString(context, try loadString(context, STABLECOIN_ROOT)),
         .domain_separator => context.writeWord(try domainSeparator(context)),
         .eip712_domain => try eip712Domain(context),
         .to_scaled_balance, .to_ui_amount => writeU256(context, try toScaled(context, args.uint256(0))),
@@ -481,7 +498,7 @@ fn viewExtension(context: *Context, tag: Tag, args: *const Arguments) Error!?[]c
             break :blk writeU256(context, product / divisor);
         },
         .scaled_balance_of, .balance_of_ui => writeU256(context, try toScaled(context, try b20.balanceOf(context, args.address(0)))),
-        .extra_metadata => writeString(context, try loadString(context, stringSlot(args.bytes(0), BASE_EXTRA_METADATA))),
+        .extra_metadata => try writeString(context, try loadString(context, stringSlot(args.bytes(0), BASE_EXTRA_METADATA))),
         .is_announcement_id_used => writeBool(context, try context.sload(stringSlot(args.bytes(0), BASE_ANNOUNCEMENT_IDS)) != 0),
         else => null,
     };
@@ -529,8 +546,8 @@ fn toScaled(context: *Context, balance: u256) Error!u256 {
 fn pausedFeatures(context: *Context) Error![]const u8 {
     const flags = try b20.paused(context);
     var count: u8 = 0;
-    const out = context.out;
     const count_max: u8 = if (versionOf(context) == .v1) 3 else 4;
+    const out = try context.ensureOut(64 + 32 * @as(usize, count_max));
     for (0..count_max) |feature| {
         if (flags & (@as(u256, 1) << @intCast(feature)) == 0) continue;
         out[64 + 32 * @as(usize, count) ..][0..32].* = word(feature);
@@ -698,8 +715,8 @@ fn setPause(context: *Context, pause: bool, features: abi.Array, privileged: boo
         flags = if (pause) flags | mask else flags & ~mask;
     }
     try b20.setPaused(context, flags);
-    const out = context.out;
-    const len = 64 + features.words.len;
+    const len = std.math.add(usize, 64, features.words.len) catch return error.OutOfMemory;
+    const out = try context.ensureOut(len);
     out[0..32].* = word(32);
     out[32..64].* = word(features.count());
     @memcpy(out[64..len], features.words);
@@ -730,9 +747,9 @@ fn updateMetadata(context: *Context, tag: Tag, value: []const u8) Error!void {
     };
     try storage.store(context, slot, value);
     if (tag == .update_contract_uri) return context.emit(&.{EVENT_CONTRACT_URI_UPDATED}, &.{});
-    const len = encodeDynamic(context.out, &.{}, &.{value});
+    const encoded = try encodeDynamic(context, 0, &.{}, &.{value});
     const topics = [2][32]u8{ if (tag == .update_name) EVENT_NAME_UPDATED else EVENT_SYMBOL_UPDATED, addressWord(context.caller) };
-    try context.emit(&topics, context.out[0..len]);
+    try context.emit(&topics, encoded);
     if (tag == .update_name) try context.emit(&.{EVENT_DOMAIN_CHANGED}, &.{});
 }
 
@@ -868,8 +885,8 @@ fn cancelUiMultiplierUpdate(context: *Context, privileged: bool) Error!void {
 fn updateExtraMetadata(context: *Context, key: []const u8, value: []const u8) Error!void {
     if (key.len == 0) return context.revertSelector(ERROR_INVALID_METADATA_KEY);
     try storage.store(context, stringSlot(key, BASE_EXTRA_METADATA), value);
-    const len = encodeDynamic(context.out, &.{}, &.{ key, value });
-    try context.emit(&.{EVENT_EXTRA_METADATA_UPDATED}, context.out[0..len]);
+    const encoded = try encodeDynamic(context, 0, &.{}, &.{ key, value });
+    try context.emit(&.{EVENT_EXTRA_METADATA_UPDATED}, encoded);
 }
 
 fn meteredKeccak(context: *Context, bytes: []const u8) Error![32]u8 {
@@ -892,9 +909,12 @@ fn domainSeparator(context: *Context) Error![32]u8 {
 
 fn eip712Domain(context: *Context) Error![]const u8 {
     const name = try loadString(context, b20.SLOT_NAME);
+    const name_pad = try padded32(name.len);
+    const version_pad: usize = 32;
+    const total_len = std.math.add(usize, 7 * 32 + 32 + 32 + version_pad + 32, name_pad) catch return error.OutOfMemory;
+    const out = try context.ensureOut(total_len);
     var fields: [32]u8 = @splat(0);
     fields[0] = 0x0f;
-    const out = context.out;
     out[0..32].* = fields;
     out[96..128].* = word(context.chain_id);
     out[128..160].* = addressWord(context.address);
@@ -904,7 +924,7 @@ fn eip712Domain(context: *Context) Error![]const u8 {
     for (tails, 0..) |tail, index| {
         out[32 * (index + 1) ..][0..32].* = word(length);
         out[length..][0..32].* = word(tail.len);
-        const padded = std.mem.alignForward(usize, tail.len, 32);
+        const padded = (tail.len + 31) & ~@as(usize, 31);
         @memset(out[length + 32 ..][0..padded], 0);
         @memcpy(out[length + 32 ..][0..tail.len], tail);
         length += 32 + padded;

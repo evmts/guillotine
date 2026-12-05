@@ -173,7 +173,7 @@ pub const FrameTxState = struct {
             0 => @backingInt(f.mode),
             1 => f.target.toU256(),
             2 => f.gas_limit,
-            3 => self.frame_statuses[frame_idx],
+            3 => if (frame_idx < self.frame_statuses.len) self.frame_statuses[frame_idx] else 0,
             else => 0,
         };
     }

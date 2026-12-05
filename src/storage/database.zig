@@ -738,6 +738,17 @@ pub const Database = struct {
     fn normalizeDelegation(self: *const Database, account: Account) Account {
         if (!Account.is_code_hash_present(account.code_hash)) return account;
         var normalized = account;
+        if (self.overlay_active and self.overlay_dirty.code) {
+            if (self.overlay_code.get(account.code_hash)) |code| {
+                if (delegationTarget(code)) |target| {
+                    normalized.code_hash = ZERO_CODE_HASH;
+                    normalized.delegated_address = .{ .bytes = target };
+                    return normalized;
+                }
+                normalized.delegated_address = null;
+                return normalized;
+            }
+        }
         if (self.delegation_targets.get(account.code_hash)) |target| {
             normalized.code_hash = ZERO_CODE_HASH;
             normalized.delegated_address = .{ .bytes = target };
@@ -1125,7 +1136,9 @@ pub const Database = struct {
         var hash: [32]u8 = undefined;
         keccak_fast.keccak256Bytes(code, &hash);
 
-        if (delegationTarget(code)) |target| try self.delegation_targets.put(hash, target);
+        if (!self.overlay_active) {
+            if (delegationTarget(code)) |target| try self.delegation_targets.put(hash, target);
+        }
 
         // Code is content-addressed: a hash any visible layer holds needs no new copy.
         if (self.overlay_active) {

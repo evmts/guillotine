@@ -148,6 +148,18 @@ pub unsafe extern "C" fn foundry_get_error_code(error: *const FoundryError) -> i
     (*error).code
 }
 
+unsafe fn write_out<T>(slot: *mut *mut T, value: *mut T) {
+    if !slot.is_null() {
+        *slot = value;
+    }
+}
+
+unsafe fn write_error(slot: *mut *mut FoundryError, code: FoundryErrorCode, message: String) {
+    if !slot.is_null() {
+        *slot = FoundryError::new(code, message);
+    }
+}
+
 /// Compile a single Solidity file
 #[no_mangle]
 pub unsafe extern "C" fn foundry_compile_file(
@@ -156,41 +168,56 @@ pub unsafe extern "C" fn foundry_compile_file(
     out_result: *mut *mut CompilationResult,
     out_error: *mut *mut FoundryError,
 ) -> i32 {
-    // Initialize outputs
-    *out_error = ptr::null_mut();
-    *out_result = ptr::null_mut();
+    write_out(out_error, ptr::null_mut());
+    write_out(out_result, ptr::null_mut());
 
-    // Validate inputs
-    if file_path.is_null() || settings.is_null() {
-        *out_error = FoundryError::new(
-            FoundryErrorCode::InvalidInput,
-            "Invalid input parameters".to_string(),
-        );
-        return 0;
-    }
-
-    // Convert C string to Rust string
-    let file_path_str = match CStr::from_ptr(file_path).to_str() {
-        Ok(s) => s,
-        Err(_) => {
-            *out_error = FoundryError::new(
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if file_path.is_null() || settings.is_null() || out_result.is_null() {
+            write_error(
+                out_error,
                 FoundryErrorCode::InvalidInput,
-                "Invalid file path encoding".to_string(),
+                "Invalid input parameters".to_string(),
             );
             return 0;
         }
-    };
 
-    // Build project configuration
-    let result = build_and_compile_file(file_path_str, &*settings);
+        let file_path_str = match CStr::from_ptr(file_path).to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                write_error(
+                    out_error,
+                    FoundryErrorCode::InvalidInput,
+                    "Invalid file path encoding".to_string(),
+                );
+                return 0;
+            }
+        };
 
-    match result {
-        Ok(compilation_result) => {
-            *out_result = Box::into_raw(Box::new(compilation_result));
-            1
+        match build_and_compile_file(file_path_str, &*settings) {
+            Ok(compilation_result) => {
+                *out_result = Box::into_raw(Box::new(compilation_result));
+                1
+            }
+            Err(err) => {
+                if out_error.is_null() {
+                    foundry_free_error(err);
+                } else {
+                    *out_error = err;
+                }
+                0
+            }
         }
-        Err(err) => {
-            *out_error = err;
+    }));
+
+    match outcome {
+        Ok(rc) => rc,
+        Err(payload) => {
+            std::mem::forget(payload);
+            write_error(
+                out_error,
+                FoundryErrorCode::Unknown,
+                "Internal panic during compilation".to_string(),
+            );
             0
         }
     }
@@ -205,52 +232,72 @@ pub unsafe extern "C" fn foundry_compile_source(
     out_result: *mut *mut CompilationResult,
     out_error: *mut *mut FoundryError,
 ) -> i32 {
-    // Initialize outputs
-    *out_error = ptr::null_mut();
-    *out_result = ptr::null_mut();
+    write_out(out_error, ptr::null_mut());
+    write_out(out_result, ptr::null_mut());
 
-    // Validate inputs
-    if source_name.is_null() || source_content.is_null() || settings.is_null() {
-        *out_error = FoundryError::new(
-            FoundryErrorCode::InvalidInput,
-            "Invalid input parameters".to_string(),
-        );
-        return 0;
-    }
-
-    // Convert C strings to Rust strings
-    let name = match CStr::from_ptr(source_name).to_str() {
-        Ok(s) => s,
-        Err(_) => {
-            *out_error = FoundryError::new(
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if source_name.is_null()
+            || source_content.is_null()
+            || settings.is_null()
+            || out_result.is_null()
+        {
+            write_error(
+                out_error,
                 FoundryErrorCode::InvalidInput,
-                "Invalid source name encoding".to_string(),
+                "Invalid input parameters".to_string(),
             );
             return 0;
         }
-    };
 
-    let content = match CStr::from_ptr(source_content).to_str() {
-        Ok(s) => s,
-        Err(_) => {
-            *out_error = FoundryError::new(
-                FoundryErrorCode::InvalidInput,
-                "Invalid source content encoding".to_string(),
+        let name = match CStr::from_ptr(source_name).to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                write_error(
+                    out_error,
+                    FoundryErrorCode::InvalidInput,
+                    "Invalid source name encoding".to_string(),
+                );
+                return 0;
+            }
+        };
+
+        let content = match CStr::from_ptr(source_content).to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                write_error(
+                    out_error,
+                    FoundryErrorCode::InvalidInput,
+                    "Invalid source content encoding".to_string(),
+                );
+                return 0;
+            }
+        };
+
+        match build_and_compile_source(name, content, &*settings) {
+            Ok(compilation_result) => {
+                *out_result = Box::into_raw(Box::new(compilation_result));
+                1
+            }
+            Err(err) => {
+                if out_error.is_null() {
+                    foundry_free_error(err);
+                } else {
+                    *out_error = err;
+                }
+                0
+            }
+        }
+    }));
+
+    match outcome {
+        Ok(rc) => rc,
+        Err(payload) => {
+            std::mem::forget(payload);
+            write_error(
+                out_error,
+                FoundryErrorCode::Unknown,
+                "Internal panic during compilation".to_string(),
             );
-            return 0;
-        }
-    };
-
-    // Build and compile
-    let result = build_and_compile_source(name, content, &*settings);
-
-    match result {
-        Ok(compilation_result) => {
-            *out_result = Box::into_raw(Box::new(compilation_result));
-            1
-        }
-        Err(err) => {
-            *out_error = err;
             0
         }
     }
@@ -262,42 +309,61 @@ pub unsafe extern "C" fn foundry_install_solc_version(
     version_str: *const c_char,
     out_error: *mut *mut FoundryError,
 ) -> i32 {
-    *out_error = ptr::null_mut();
+    write_out(out_error, ptr::null_mut());
 
-    if version_str.is_null() {
-        *out_error = FoundryError::new(
-            FoundryErrorCode::InvalidInput,
-            "Version string is null".to_string(),
-        );
-        return 0;
-    }
-
-    let version = match CStr::from_ptr(version_str).to_str() {
-        Ok(s) => s,
-        Err(_) => {
-            *out_error = FoundryError::new(
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if version_str.is_null() {
+            write_error(
+                out_error,
                 FoundryErrorCode::InvalidInput,
-                "Invalid version string encoding".to_string(),
+                "Version string is null".to_string(),
             );
             return 0;
         }
-    };
 
-    match version.parse::<semver::Version>() {
-        Ok(ver) => match Solc::find_or_install(&ver) {
-            Ok(_) => 1,
+        let version = match CStr::from_ptr(version_str).to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                write_error(
+                    out_error,
+                    FoundryErrorCode::InvalidInput,
+                    "Invalid version string encoding".to_string(),
+                );
+                return 0;
+            }
+        };
+
+        match version.parse::<semver::Version>() {
+            Ok(ver) => match Solc::find_or_install(&ver) {
+                Ok(_) => 1,
+                Err(e) => {
+                    write_error(
+                        out_error,
+                        FoundryErrorCode::VersionError,
+                        format!("Failed to install solc version {}: {}", version, e),
+                    );
+                    0
+                }
+            },
             Err(e) => {
-                *out_error = FoundryError::new(
+                write_error(
+                    out_error,
                     FoundryErrorCode::VersionError,
-                    format!("Failed to install solc version {}: {}", version, e),
+                    format!("Invalid version string '{}': {}", version, e),
                 );
                 0
             }
-        },
-        Err(e) => {
-            *out_error = FoundryError::new(
-                FoundryErrorCode::VersionError,
-                format!("Invalid version string '{}': {}", version, e),
+        }
+    }));
+
+    match outcome {
+        Ok(rc) => rc,
+        Err(payload) => {
+            std::mem::forget(payload);
+            write_error(
+                out_error,
+                FoundryErrorCode::Unknown,
+                "Internal panic during version install".to_string(),
             );
             0
         }
@@ -368,30 +434,47 @@ pub unsafe extern "C" fn foundry_clear_cache(
     cache_path: *const c_char,
     out_error: *mut *mut FoundryError,
 ) -> i32 {
-    *out_error = ptr::null_mut();
+    write_out(out_error, ptr::null_mut());
 
-    let cache_path_str = if cache_path.is_null() {
-        ".cache"
-    } else {
-        match CStr::from_ptr(cache_path).to_str() {
-            Ok(s) => s,
-            Err(_) => {
-                *out_error = FoundryError::new(
-                    FoundryErrorCode::InvalidInput,
-                    "Invalid cache path encoding".to_string(),
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cache_path_str = if cache_path.is_null() {
+            ".cache"
+        } else {
+            match CStr::from_ptr(cache_path).to_str() {
+                Ok(s) => s,
+                Err(_) => {
+                    write_error(
+                        out_error,
+                        FoundryErrorCode::InvalidInput,
+                        "Invalid cache path encoding".to_string(),
+                    );
+                    return 0;
+                }
+            }
+        };
+
+        match std::fs::remove_dir_all(cache_path_str) {
+            Ok(_) => 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+            Err(e) => {
+                write_error(
+                    out_error,
+                    FoundryErrorCode::IoError,
+                    format!("Failed to clear cache: {}", e),
                 );
-                return 0;
+                0
             }
         }
-    };
+    }));
 
-    match std::fs::remove_dir_all(cache_path_str) {
-        Ok(_) => 1,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1, // Cache didn't exist, that's fine
-        Err(e) => {
-            *out_error = FoundryError::new(
-                FoundryErrorCode::IoError,
-                format!("Failed to clear cache: {}", e),
+    match outcome {
+        Ok(rc) => rc,
+        Err(payload) => {
+            std::mem::forget(payload);
+            write_error(
+                out_error,
+                FoundryErrorCode::Unknown,
+                "Internal panic during cache clear".to_string(),
             );
             0
         }
@@ -649,6 +732,10 @@ fn process_output(
             ),
         };
 
+        if severity != 1 && severity != 2 {
+            continue;
+        }
+
         let compiler_error = CompilerError {
             message: to_c_string_sanitized(message),
             severity,
@@ -658,10 +745,10 @@ fn process_output(
                 .unwrap_or(ptr::null_mut()),
         };
 
-        match severity {
-            2 => errors.push(compiler_error),
-            1 => warnings.push(compiler_error),
-            _ => {}
+        if severity == 2 {
+            errors.push(compiler_error);
+        } else {
+            warnings.push(compiler_error);
         }
     }
 

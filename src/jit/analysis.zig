@@ -412,6 +412,7 @@ pub fn analyze(
     kinds: *const KindTable,
     out: *Analysis,
 ) error{OutOfMemory}!bool {
+    if (code.len > max_code_size) return false;
     // Pass 1: discover whether any dynamic JUMP/JUMPI exists and record all
     // static PUSH-immediate jump targets. When there are no dynamic jumps,
     // non-target JUMPDESTs can only be entered by fallthrough (or are dead

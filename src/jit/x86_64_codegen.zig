@@ -1020,24 +1020,25 @@ pub const Codegen = struct {
         const e = &self.e;
         for (self.mcopy_stubs.items) |stub| {
             self.bind(stub.entry);
-            // 160 = 5 * 32 keeps rsp both 32-byte aligned (for ctx.stack_ptr)
-            // and 16-byte aligned (for the C ABI helper call).
-            try e.aluRI(.sub, .rsp, 160);
+            // 192 = 6 * 32 keeps rsp 32-byte aligned, leaves a 32-byte guard slot
+            // between the 3 MCOPY operands ([rsp+0..95]) and caller-saved registers
+            // ([rsp+128..175]), and preserves 16-byte C ABI alignment for the call.
+            try e.aluRI(.sub, .rsp, 192);
             try lower.Stack.storeSlotTo(e, .rsp, 0, stub.dest_op);
             try lower.Stack.storeSlotTo(e, .rsp, 32, stub.src_op);
             try lower.Stack.emitConstAtReg(e, .rsp, 64, stub.bytes);
             for (lower.caller_saved_alloc, 0..) |r, idx| {
-                try e.store(.rsp, @intCast(96 + idx * 8), r);
+                try e.store(.rsp, @intCast(128 + idx * 8), r);
             }
             try e.store(R.ctx, ctxOffset("stack_ptr"), .rsp);
             try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
             try e.movRR(.rdi, R.ctx);
             try e.callMem(R.helpers, stub.helper);
             for (lower.caller_saved_alloc, 0..) |r, idx| {
-                try e.load(r, .rsp, @intCast(96 + idx * 8));
+                try e.load(r, .rsp, @intCast(128 + idx * 8));
             }
             try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
-            try e.aluRI(.add, .rsp, 160);
+            try e.aluRI(.add, .rsp, 192);
             try e.testRR32(.rax, .rax);
             try self.jcc(.ne, exit_helper_err);
             try self.jmp(stub.done);

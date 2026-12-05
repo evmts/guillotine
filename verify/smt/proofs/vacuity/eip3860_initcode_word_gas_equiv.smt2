@@ -10,9 +10,9 @@
 ;; Modeled Zig source:
 ;; --- src/bytecode/bytecode.zig:434 (calculateInitcodeGas)
 ;;   |         pub fn calculateInitcodeGas(initcode_len: usize) u64 {
-;;   |             // Gas cost is 2 per 32-byte word, rounding up
-;;   |             const words = (initcode_len + BYTES_PER_WORD - 1) / BYTES_PER_WORD;
-;;   |             return words * INITCODE_GAS_PER_WORD;
+;;   |             // Gas cost is 2 per 32-byte word, rounding up (saturating to prevent overflow).
+;;   |             const words: u64 = (@as(u64, initcode_len) +| (BYTES_PER_WORD - 1)) / BYTES_PER_WORD;
+;;   |             return words *| INITCODE_GAS_PER_WORD;
 ;;   |         }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

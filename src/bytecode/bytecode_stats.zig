@@ -301,21 +301,37 @@ pub const BytecodeStats = struct {
             }
         }
 
-        // Extract top 3 patterns for each length
-        const patterns_2 = try extractTopPatterns2(allocator, pattern_map_2);
-        const patterns_3 = try extractTopPatterns3(allocator, pattern_map_3);
-        const patterns_4 = try extractTopPatterns4(allocator, pattern_map_4);
-        const patterns_5 = try extractTopPatterns5(allocator, pattern_map_5);
-        const patterns_6 = try extractTopPatterns6(allocator, pattern_map_6);
-        const patterns_7 = try extractTopPatterns7(allocator, pattern_map_7);
-        const patterns_8 = try extractTopPatterns8(allocator, pattern_map_8);
+        // Extract top 3 patterns for each length, freeing all on any OOM.
+        const patterns_2 = try extractTopPatterns(2, PatternKey2, allocator, pattern_map_2);
+        errdefer freePatterns(allocator, patterns_2);
+        const patterns_3 = try extractTopPatterns(3, PatternKey3, allocator, pattern_map_3);
+        errdefer freePatterns(allocator, patterns_3);
+        const patterns_4 = try extractTopPatterns(4, PatternKey4, allocator, pattern_map_4);
+        errdefer freePatterns(allocator, patterns_4);
+        const patterns_5 = try extractTopPatterns(5, PatternKey5, allocator, pattern_map_5);
+        errdefer freePatterns(allocator, patterns_5);
+        const patterns_6 = try extractTopPatterns(6, PatternKey6, allocator, pattern_map_6);
+        errdefer freePatterns(allocator, patterns_6);
+        const patterns_7 = try extractTopPatterns(7, PatternKey7, allocator, pattern_map_7);
+        errdefer freePatterns(allocator, patterns_7);
+        const patterns_8 = try extractTopPatterns(8, PatternKey8, allocator, pattern_map_8);
+        errdefer freePatterns(allocator, patterns_8);
+
+        const push_values_slice = try push_values.toOwnedSlice(allocator);
+        errdefer allocator.free(push_values_slice);
+        const potential_fusions_slice = try potential_fusions.toOwnedSlice(allocator);
+        errdefer allocator.free(potential_fusions_slice);
+        const jumpdests_slice = try jumpdests.toOwnedSlice(allocator);
+        errdefer allocator.free(jumpdests_slice);
+        const jumps_slice = try jumps.toOwnedSlice(allocator);
+        errdefer allocator.free(jumps_slice);
 
         return BytecodeStats{
             .opcode_counts = opcode_counts,
-            .push_values = try push_values.toOwnedSlice(allocator),
-            .potential_fusions = try potential_fusions.toOwnedSlice(allocator),
-            .jumpdests = try jumpdests.toOwnedSlice(allocator),
-            .jumps = try jumps.toOwnedSlice(allocator),
+            .push_values = push_values_slice,
+            .potential_fusions = potential_fusions_slice,
+            .jumpdests = jumpdests_slice,
+            .jumps = jumps_slice,
             .backwards_jumps = backwards_jumps,
             .is_create_code = is_create_code,
             .patterns_2 = patterns_2,
@@ -328,235 +344,69 @@ pub const BytecodeStats = struct {
         };
     }
 
-    fn extractTopPatterns2(allocator: std.mem.Allocator, map: std.AutoHashMap(PatternKey2, u32)) ![]const Pattern {
-        var patterns = try std.ArrayList(Pattern).initCapacity(allocator, map.count());
-        defer patterns.deinit(allocator);
-
-        var iter = map.iterator();
-        while (iter.next()) |entry| {
-            const opcodes = try allocator.alloc(u8, 2);
-            opcodes[0] = entry.key_ptr.a;
-            opcodes[1] = entry.key_ptr.b;
-            try patterns.append(allocator, .{ .opcodes = opcodes, .count = entry.value_ptr.* });
-        }
-
-        // Sort by count descending
-        std.mem.sort(Pattern, patterns.items, {}, struct {
-            fn lessThan(_: void, a: Pattern, b: Pattern) bool {
-                return a.count > b.count;
-            }
-        }.lessThan);
-
-        // Return top 3 and clean up the rest
-        const top_count = @min(3, patterns.items.len);
-        const result = try allocator.alloc(Pattern, top_count);
-        for (0..top_count) |i| {
-            result[i] = patterns.items[i];
-        }
-        // Free the opcodes that we're not keeping
-        for (patterns.items[top_count..]) |pattern| {
-            allocator.free(pattern.opcodes);
-        }
-        return result;
+    fn freePatterns(allocator: std.mem.Allocator, patterns: []const Pattern) void {
+        for (patterns) |pattern| allocator.free(pattern.opcodes);
+        allocator.free(patterns);
     }
 
-    fn extractTopPatterns3(allocator: std.mem.Allocator, map: std.AutoHashMap(PatternKey3, u32)) ![]const Pattern {
-        var patterns = try std.ArrayList(Pattern).initCapacity(allocator, map.count());
-        defer patterns.deinit(allocator);
-
-        var iter = map.iterator();
-        while (iter.next()) |entry| {
-            const opcodes = try allocator.alloc(u8, 3);
-            opcodes[0] = entry.key_ptr.a;
-            opcodes[1] = entry.key_ptr.b;
-            opcodes[2] = entry.key_ptr.c;
-            try patterns.append(allocator, .{ .opcodes = opcodes, .count = entry.value_ptr.* });
-        }
-
-        std.mem.sort(Pattern, patterns.items, {}, struct {
-            fn lessThan(_: void, a: Pattern, b: Pattern) bool {
-                return a.count > b.count;
-            }
-        }.lessThan);
-
-        const top_count = @min(3, patterns.items.len);
-        const result = try allocator.alloc(Pattern, top_count);
-        for (0..top_count) |i| {
-            result[i] = patterns.items[i];
-        }
-        // Free the opcodes that we're not keeping
-        for (patterns.items[top_count..]) |pattern| {
-            allocator.free(pattern.opcodes);
-        }
-        return result;
+    fn keyToBytes(comptime N: usize, key: anytype) [N]u8 {
+        return switch (N) {
+            2 => .{ key.a, key.b },
+            3 => .{ key.a, key.b, key.c },
+            4 => .{ key.a, key.b, key.c, key.d },
+            5 => .{ key.a, key.b, key.c, key.d, key.e },
+            6 => .{ key.a, key.b, key.c, key.d, key.e, key.f },
+            7 => .{ key.a, key.b, key.c, key.d, key.e, key.f, key.g },
+            8 => .{ key.a, key.b, key.c, key.d, key.e, key.f, key.g, key.h },
+            else => @compileError("unsupported pattern length"),
+        };
     }
 
-    fn extractTopPatterns4(allocator: std.mem.Allocator, map: std.AutoHashMap(PatternKey4, u32)) ![]const Pattern {
-        var patterns = try std.ArrayList(Pattern).initCapacity(allocator, map.count());
-        defer patterns.deinit(allocator);
+    fn extractTopPatterns(
+        comptime N: usize,
+        comptime Key: type,
+        allocator: std.mem.Allocator,
+        map: std.AutoHashMap(Key, u32),
+    ) ![]const Pattern {
+        const TopEntry = struct { bytes: [N]u8, count: u32 };
+        var top: [3]TopEntry = undefined;
+        var top_count: usize = 0;
 
         var iter = map.iterator();
         while (iter.next()) |entry| {
-            const opcodes = try allocator.alloc(u8, 4);
-            opcodes[0] = entry.key_ptr.a;
-            opcodes[1] = entry.key_ptr.b;
-            opcodes[2] = entry.key_ptr.c;
-            opcodes[3] = entry.key_ptr.d;
-            try patterns.append(allocator, .{ .opcodes = opcodes, .count = entry.value_ptr.* });
+            const count = entry.value_ptr.*;
+            const bytes = keyToBytes(N, entry.key_ptr.*);
+            if (top_count < 3) {
+                top[top_count] = .{ .bytes = bytes, .count = count };
+                top_count += 1;
+            } else {
+                var min_idx: usize = 0;
+                for (1..3) |i| {
+                    if (top[i].count < top[min_idx].count) min_idx = i;
+                }
+                if (count > top[min_idx].count) {
+                    top[min_idx] = .{ .bytes = bytes, .count = count };
+                }
+            }
         }
 
-        std.mem.sort(Pattern, patterns.items, {}, struct {
-            fn lessThan(_: void, a: Pattern, b: Pattern) bool {
+        std.mem.sort(TopEntry, top[0..top_count], {}, struct {
+            fn lessThan(_: void, a: TopEntry, b: TopEntry) bool {
                 return a.count > b.count;
             }
         }.lessThan);
 
-        const top_count = @min(3, patterns.items.len);
         const result = try allocator.alloc(Pattern, top_count);
+        var built: usize = 0;
+        errdefer {
+            for (result[0..built]) |pattern| allocator.free(pattern.opcodes);
+            allocator.free(result);
+        }
         for (0..top_count) |i| {
-            result[i] = patterns.items[i];
-        }
-        // Free the opcodes that we're not keeping
-        for (patterns.items[top_count..]) |pattern| {
-            allocator.free(pattern.opcodes);
-        }
-        return result;
-    }
-
-    fn extractTopPatterns5(allocator: std.mem.Allocator, map: std.AutoHashMap(PatternKey5, u32)) ![]const Pattern {
-        var patterns = try std.ArrayList(Pattern).initCapacity(allocator, map.count());
-        defer patterns.deinit(allocator);
-
-        var iter = map.iterator();
-        while (iter.next()) |entry| {
-            const opcodes = try allocator.alloc(u8, 5);
-            opcodes[0] = entry.key_ptr.a;
-            opcodes[1] = entry.key_ptr.b;
-            opcodes[2] = entry.key_ptr.c;
-            opcodes[3] = entry.key_ptr.d;
-            opcodes[4] = entry.key_ptr.e;
-            try patterns.append(allocator, .{ .opcodes = opcodes, .count = entry.value_ptr.* });
-        }
-
-        std.mem.sort(Pattern, patterns.items, {}, struct {
-            fn lessThan(_: void, a: Pattern, b: Pattern) bool {
-                return a.count > b.count;
-            }
-        }.lessThan);
-
-        const top_count = @min(3, patterns.items.len);
-        const result = try allocator.alloc(Pattern, top_count);
-        for (0..top_count) |i| {
-            result[i] = patterns.items[i];
-        }
-        // Free the opcodes that we're not keeping
-        for (patterns.items[top_count..]) |pattern| {
-            allocator.free(pattern.opcodes);
-        }
-        return result;
-    }
-
-    fn extractTopPatterns6(allocator: std.mem.Allocator, map: std.AutoHashMap(PatternKey6, u32)) ![]const Pattern {
-        var patterns = try std.ArrayList(Pattern).initCapacity(allocator, map.count());
-        defer patterns.deinit(allocator);
-
-        var iter = map.iterator();
-        while (iter.next()) |entry| {
-            const opcodes = try allocator.alloc(u8, 6);
-            opcodes[0] = entry.key_ptr.a;
-            opcodes[1] = entry.key_ptr.b;
-            opcodes[2] = entry.key_ptr.c;
-            opcodes[3] = entry.key_ptr.d;
-            opcodes[4] = entry.key_ptr.e;
-            opcodes[5] = entry.key_ptr.f;
-            try patterns.append(allocator, .{ .opcodes = opcodes, .count = entry.value_ptr.* });
-        }
-
-        std.mem.sort(Pattern, patterns.items, {}, struct {
-            fn lessThan(_: void, a: Pattern, b: Pattern) bool {
-                return a.count > b.count;
-            }
-        }.lessThan);
-
-        const top_count = @min(3, patterns.items.len);
-        const result = try allocator.alloc(Pattern, top_count);
-        for (0..top_count) |i| {
-            result[i] = patterns.items[i];
-        }
-        // Free the opcodes that we're not keeping
-        for (patterns.items[top_count..]) |pattern| {
-            allocator.free(pattern.opcodes);
-        }
-        return result;
-    }
-
-    fn extractTopPatterns7(allocator: std.mem.Allocator, map: std.AutoHashMap(PatternKey7, u32)) ![]const Pattern {
-        var patterns = try std.ArrayList(Pattern).initCapacity(allocator, map.count());
-        defer patterns.deinit(allocator);
-
-        var iter = map.iterator();
-        while (iter.next()) |entry| {
-            const opcodes = try allocator.alloc(u8, 7);
-            opcodes[0] = entry.key_ptr.a;
-            opcodes[1] = entry.key_ptr.b;
-            opcodes[2] = entry.key_ptr.c;
-            opcodes[3] = entry.key_ptr.d;
-            opcodes[4] = entry.key_ptr.e;
-            opcodes[5] = entry.key_ptr.f;
-            opcodes[6] = entry.key_ptr.g;
-            try patterns.append(allocator, .{ .opcodes = opcodes, .count = entry.value_ptr.* });
-        }
-
-        std.mem.sort(Pattern, patterns.items, {}, struct {
-            fn lessThan(_: void, a: Pattern, b: Pattern) bool {
-                return a.count > b.count;
-            }
-        }.lessThan);
-
-        const top_count = @min(3, patterns.items.len);
-        const result = try allocator.alloc(Pattern, top_count);
-        for (0..top_count) |i| {
-            result[i] = patterns.items[i];
-        }
-        // Free the opcodes that we're not keeping
-        for (patterns.items[top_count..]) |pattern| {
-            allocator.free(pattern.opcodes);
-        }
-        return result;
-    }
-
-    fn extractTopPatterns8(allocator: std.mem.Allocator, map: std.AutoHashMap(PatternKey8, u32)) ![]const Pattern {
-        var patterns = try std.ArrayList(Pattern).initCapacity(allocator, map.count());
-        defer patterns.deinit(allocator);
-
-        var iter = map.iterator();
-        while (iter.next()) |entry| {
-            const opcodes = try allocator.alloc(u8, 8);
-            opcodes[0] = entry.key_ptr.a;
-            opcodes[1] = entry.key_ptr.b;
-            opcodes[2] = entry.key_ptr.c;
-            opcodes[3] = entry.key_ptr.d;
-            opcodes[4] = entry.key_ptr.e;
-            opcodes[5] = entry.key_ptr.f;
-            opcodes[6] = entry.key_ptr.g;
-            opcodes[7] = entry.key_ptr.h;
-            try patterns.append(allocator, .{ .opcodes = opcodes, .count = entry.value_ptr.* });
-        }
-
-        std.mem.sort(Pattern, patterns.items, {}, struct {
-            fn lessThan(_: void, a: Pattern, b: Pattern) bool {
-                return a.count > b.count;
-            }
-        }.lessThan);
-
-        const top_count = @min(3, patterns.items.len);
-        const result = try allocator.alloc(Pattern, top_count);
-        for (0..top_count) |i| {
-            result[i] = patterns.items[i];
-        }
-        // Free the opcodes that we're not keeping
-        for (patterns.items[top_count..]) |pattern| {
-            allocator.free(pattern.opcodes);
+            const opcodes = try allocator.alloc(u8, N);
+            @memcpy(opcodes, &top[i].bytes);
+            result[i] = .{ .opcodes = opcodes, .count = top[i].count };
+            built = i + 1;
         }
         return result;
     }
@@ -606,11 +456,9 @@ pub const BytecodeStats = struct {
 
         try writer.writeAll("\n=== Bytecode Statistics ===\n");
         try writer.writeAll("Opcode counts:\n");
-        var total_opcodes: u32 = 0;
+        var total_opcodes: u64 = 0;
         for (self.opcode_counts, 0..) |count, op| {
             if (count > 0) {
-                // https://ziglang.org/documentation/master/std/#std.meta.intToEnum
-                // Converts an integer to an enum value, returns error if invalid
                 total_opcodes += count;
                 const opcode_enum = std.enums.fromInt(Opcode, op) orelse {
                     try writer.print("  UNKNOWN(0x{x:0>2}): {}\n", .{ op, count });

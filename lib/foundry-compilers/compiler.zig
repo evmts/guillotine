@@ -92,17 +92,15 @@ pub const Compiler = struct {
         const c_file_path = try allocator.dupeZ(u8, file_path);
         defer allocator.free(c_file_path);
 
-        var c_settings = create_c_settings(&settings, allocator) catch |err| {
-            return err;
-        };
-        defer free_c_settings(&c_settings, allocator);
+        var owned_settings = try OwnedCSettings.init(&settings, allocator);
+        defer owned_settings.deinit(allocator);
 
         var result_ptr: ?*c.foundry_CompilationResult = null;
         var error_ptr: ?*c.foundry_FoundryError = null;
 
         const success = c.foundry_compile_file(
             c_file_path.ptr,
-            &c_settings,
+            &owned_settings.raw,
             &result_ptr,
             &error_ptr,
         );
@@ -134,8 +132,8 @@ pub const Compiler = struct {
         const c_source_content = try allocator.dupeZ(u8, source_content);
         defer allocator.free(c_source_content);
 
-        var c_settings = try create_c_settings(&settings, allocator);
-        defer free_c_settings(&c_settings, allocator);
+        var owned_settings = try OwnedCSettings.init(&settings, allocator);
+        defer owned_settings.deinit(allocator);
 
         var result_ptr: ?*c.foundry_CompilationResult = null;
         var error_ptr: ?*c.foundry_FoundryError = null;
@@ -143,7 +141,7 @@ pub const Compiler = struct {
         const success = c.foundry_compile_source(
             c_source_name.ptr,
             c_source_content.ptr,
-            &c_settings,
+            &owned_settings.raw,
             &result_ptr,
             &error_ptr,
         );
@@ -207,110 +205,136 @@ pub const Compiler = struct {
 
     // Helper functions
 
-    fn create_c_settings(settings: *const CompilerSettings, allocator: std.mem.Allocator) !c.foundry_CompilerSettings {
-        var c_settings = c.foundry_CompilerSettings{
-            .optimizer_enabled = settings.optimizer_enabled,
-            .optimizer_runs = settings.optimizer_runs,
-            .evm_version = null,
-            .remappings = null,
-            .cache_enabled = settings.cache_enabled,
-            .cache_path = null,
-            .output_abi = settings.output_abi,
-            .output_bytecode = settings.output_bytecode,
-            .output_deployed_bytecode = settings.output_deployed_bytecode,
-            .output_ast = settings.output_ast,
-        };
+    const OwnedCSettings = struct {
+        raw: c.foundry_CompilerSettings,
+        evm_version: ?[:0]u8 = null,
+        cache_path: ?[:0]u8 = null,
+        remapping_strs: [][]u8 = &.{},
+        remapping_ptrs: [][*c]const u8 = &.{},
 
-        // Set EVM version
-        if (settings.evm_version) |version| {
-            const c_version = try allocator.dupeZ(u8, version);
-            c_settings.evm_version = c_version.ptr;
-        }
+        fn init(settings: *const CompilerSettings, allocator: std.mem.Allocator) !OwnedCSettings {
+            var out = OwnedCSettings{
+                .raw = .{
+                    .optimizer_enabled = settings.optimizer_enabled,
+                    .optimizer_runs = settings.optimizer_runs,
+                    .evm_version = null,
+                    .remappings = null,
+                    .cache_enabled = settings.cache_enabled,
+                    .cache_path = null,
+                    .output_abi = settings.output_abi,
+                    .output_bytecode = settings.output_bytecode,
+                    .output_deployed_bytecode = settings.output_deployed_bytecode,
+                    .output_ast = settings.output_ast,
+                },
+            };
+            errdefer out.deinit(allocator);
 
-        // Set cache path
-        if (settings.cache_path) |path| {
-            const c_path = try allocator.dupeZ(u8, path);
-            c_settings.cache_path = c_path.ptr;
-        }
-
-        // Set remappings
-        if (settings.remappings.len > 0) {
-            const remapping_ptrs = try allocator.alloc([*c]const u8, settings.remappings.len + 1);
-            for (settings.remappings, 0..) |remapping, i| {
-                const c_remapping = try allocator.dupeZ(u8, remapping);
-                remapping_ptrs[i] = c_remapping.ptr;
+            if (settings.evm_version) |version| {
+                const c_version = try allocator.dupeZ(u8, version);
+                out.evm_version = c_version;
+                out.raw.evm_version = c_version.ptr;
             }
-            remapping_ptrs[settings.remappings.len] = null; // NULL terminator
-            c_settings.remappings = remapping_ptrs.ptr;
-        }
-
-        return c_settings;
-    }
-
-    fn free_c_settings(settings: *c.foundry_CompilerSettings, allocator: std.mem.Allocator) void {
-        if (settings.evm_version) |version| {
-            allocator.free(std.mem.span(version));
-        }
-
-        if (settings.cache_path) |path| {
-            allocator.free(std.mem.span(path));
-        }
-
-        if (settings.remappings) |remappings| {
-            var i: usize = 0;
-            while (remappings[i] != null) : (i += 1) {
-                allocator.free(std.mem.span(remappings[i]));
+            if (settings.cache_path) |path| {
+                const c_path = try allocator.dupeZ(u8, path);
+                out.cache_path = c_path;
+                out.raw.cache_path = c_path.ptr;
             }
-            // Cast to get the slice and free it
-            const slice = @as([*][*c]const u8, @constCast(@ptrCast(remappings)))[0 .. i + 1];
-            allocator.free(slice);
+            if (settings.remappings.len > 0) {
+                const strs = try allocator.alloc([]u8, settings.remappings.len);
+                @memset(strs, &.{});
+                out.remapping_strs = strs;
+                const ptrs = try allocator.alloc([*c]const u8, settings.remappings.len + 1);
+                out.remapping_ptrs = ptrs;
+                for (settings.remappings, 0..) |remapping, i| {
+                    const c_remapping = try allocator.dupeZ(u8, remapping);
+                    strs[i] = c_remapping[0 .. c_remapping.len + 1];
+                    ptrs[i] = c_remapping.ptr;
+                }
+                ptrs[settings.remappings.len] = null;
+                out.raw.remappings = ptrs.ptr;
+            }
+            return out;
         }
+
+        fn deinit(self: *OwnedCSettings, allocator: std.mem.Allocator) void {
+            if (self.evm_version) |version| allocator.free(version);
+            if (self.cache_path) |path| allocator.free(path);
+            for (self.remapping_strs) |s| {
+                if (s.len > 0) allocator.free(s);
+            }
+            if (self.remapping_strs.len > 0) allocator.free(self.remapping_strs);
+            if (self.remapping_ptrs.len > 0) allocator.free(self.remapping_ptrs);
+        }
+    };
+
+    fn safeCSpan(ptr: [*c]const u8) []const u8 {
+        if (ptr == null) return "";
+        return std.mem.span(ptr);
     }
 
     fn convert_c_result(allocator: std.mem.Allocator, c_result: *c.foundry_CompilationResult) !CompilationResult {
         const contracts = try allocator.alloc(CompiledContract, c_result.contracts_count);
-        errdefer allocator.free(contracts);
+        var built_contracts: usize = 0;
+        errdefer {
+            for (contracts[0..built_contracts]) |*contract| contract.deinit();
+            allocator.free(contracts);
+        }
 
         for (contracts, 0..) |*contract, i| {
             const c_contract = c_result.contracts[i];
 
-            // Parse the ABI JSON string into zabi types
-            const abi_json_str = std.mem.span(c_contract.abi);
+            const abi_json_str = safeCSpan(c_contract.abi);
             const parsed_json = try std.json.parseFromSlice(std.json.Value, allocator, abi_json_str, .{});
             defer parsed_json.deinit();
 
-            // TODO: Convert JSON to proper Abi type when zabi integration is fixed
-            // const abi_items = try std.json.parseFromValueLeaky(zabi_abitypes.Abi, allocator, parsed_json.value, .{});
+            const name = try allocator.dupe(u8, safeCSpan(c_contract.name));
+            errdefer allocator.free(name);
+            const abi = try allocator.dupe(u8, abi_json_str);
+            errdefer allocator.free(abi);
+            const bytecode = try allocator.dupe(u8, safeCSpan(c_contract.bytecode));
+            errdefer allocator.free(bytecode);
+            const deployed_bytecode = try allocator.dupe(u8, safeCSpan(c_contract.deployed_bytecode));
 
             contract.* = CompiledContract{
-                .name = try allocator.dupe(u8, std.mem.span(c_contract.name)),
-                .abi = try allocator.dupe(u8, abi_json_str),
-                .bytecode = try allocator.dupe(u8, std.mem.span(c_contract.bytecode)),
-                .deployed_bytecode = try allocator.dupe(u8, std.mem.span(c_contract.deployed_bytecode)),
+                .name = name,
+                .abi = abi,
+                .bytecode = bytecode,
+                .deployed_bytecode = deployed_bytecode,
                 .allocator = allocator,
             };
+            built_contracts = i + 1;
         }
 
         const errors = try allocator.alloc(CompilerError, c_result.errors_count);
-        errdefer allocator.free(errors);
+        var built_errors: usize = 0;
+        errdefer {
+            for (errors[0..built_errors]) |*err| err.deinit(allocator);
+            allocator.free(errors);
+        }
 
         for (errors, 0..) |*err, i| {
             const c_error = c_result.errors[i];
             err.* = CompilerError{
                 .code = @as(ErrorCode, @enumFromInt(@as(i32, @intCast(c_error.severity)))),
-                .message = try allocator.dupe(u8, std.mem.span(c_error.message)),
+                .message = try allocator.dupe(u8, safeCSpan(c_error.message)),
             };
+            built_errors = i + 1;
         }
 
         const warnings = try allocator.alloc(CompilerError, c_result.warnings_count);
-        errdefer allocator.free(warnings);
+        var built_warnings: usize = 0;
+        errdefer {
+            for (warnings[0..built_warnings]) |*warning| warning.deinit(allocator);
+            allocator.free(warnings);
+        }
 
         for (warnings, 0..) |*warning, i| {
             const c_warning = c_result.warnings[i];
             warning.* = CompilerError{
                 .code = @as(ErrorCode, @enumFromInt(@as(i32, @intCast(c_warning.severity)))),
-                .message = try allocator.dupe(u8, std.mem.span(c_warning.message)),
+                .message = try allocator.dupe(u8, safeCSpan(c_warning.message)),
             };
+            built_warnings = i + 1;
         }
 
         return CompilationResult{

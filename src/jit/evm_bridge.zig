@@ -348,6 +348,12 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             return keccak256Slow(ctx);
         }
 
+        inline fn failMemory(state: *State, err: anytype) u32 {
+            const exit = handler_abi.exitFromError(Frame.Error, Frame.memoryHalt(err));
+            state.exit = exit;
+            return haltCode(exit);
+        }
+
         noinline fn mstoreSlow(ctx: *JitContext) callconv(.c) u32 {
             const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
             const frame = state.frame;
@@ -360,8 +366,8 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < mem_cost) {
                 return exitCode(.out_of_gas);
             }
-            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch {
-                return exitCode(.fallback);
+            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch |err| {
+                return failMemory(state, err);
             };
             ctx.gas_remaining -= @intCast(mem_cost);
             memory_mod.storeWordBigEndian(frame.memory.flat.data[off_u..][0..32], sp[1]);
@@ -412,8 +418,8 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < mem_cost) {
                 return exitCode(.out_of_gas);
             }
-            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch {
-                return exitCode(.fallback);
+            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 32) catch |err| {
+                return failMemory(state, err);
             };
             ctx.gas_remaining -= @intCast(mem_cost);
             sp[0] = memory_mod.loadWordBigEndian(frame.memory.flat.data[off_u..][0..32]);
@@ -433,8 +439,8 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < mem_cost) {
                 return exitCode(.out_of_gas);
             }
-            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 1) catch {
-                return exitCode(.fallback);
+            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), off_u + 1) catch |err| {
+                return failMemory(state, err);
             };
             ctx.gas_remaining -= @intCast(mem_cost);
             frame.memory.flat.data[off_u] = @truncate(sp[1]);
@@ -997,43 +1003,99 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         };
 
         fn mcopyDirect(ctx: *JitContext) callconv(.c) u32 {
-            if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat) fast: {
+            if (comptime Frame.Memory.is_flat) {
                 const sp = ctx.stack_ptr;
                 const len_word = sp[2];
                 if (len_word == 0) {
                     ctx.stack_ptr = sp + 3;
                     return 0;
                 }
-                const mem_len = ctx.memory_len;
-                if (len_word > mem_len) break :fast;
                 const dest_word = sp[0];
                 const src_word = sp[1];
-                if (dest_word > mem_len or src_word > mem_len) break :fast;
-                const len: usize = @intCast(len_word);
-                const dest: usize = @intCast(dest_word);
-                const src: usize = @intCast(src_word);
-                if (dest + len > mem_len or src + len > mem_len) break :fast;
-                const mem_ptr = ctx.memory_ptr orelse break :fast;
-                const words: u64 = (@as(u64, len) + 31) >> 5;
-                const copy_gas: u64 = words * 3;
-                if (@as(u64, @intCast(ctx.gas_remaining)) < copy_gas) {
-                    @branchHint(.cold);
-                    if (ctx.host_ctx) |raw| {
-                        const state: *State = @ptrCast(@alignCast(raw));
-                        state.exit = .out_of_gas;
+                const mem_len = ctx.memory_len;
+                if (comptime !Frame.gas_checks_disabled) {
+                    if (len_word <= mem_len and dest_word <= mem_len and src_word <= mem_len) {
+                        const len: usize = @intCast(len_word);
+                        const dest: usize = @intCast(dest_word);
+                        const src: usize = @intCast(src_word);
+                        if (len <= mem_len - dest and len <= mem_len - src) {
+                            if (ctx.memory_ptr) |mem_ptr| {
+                                const words: u64 = (@as(u64, len) + 31) >> 5;
+                                const copy_gas: u64 = words * 3;
+                                if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < copy_gas) {
+                                    @branchHint(.cold);
+                                    if (ctx.host_ctx) |raw| {
+                                        const state: *State = @ptrCast(@alignCast(raw));
+                                        state.exit = .out_of_gas;
+                                    }
+                                    return exitCode(.out_of_gas);
+                                }
+                                ctx.gas_remaining -= @intCast(copy_gas);
+                                copyMemoryRegion(mem_ptr, dest, src, len);
+                                ctx.stack_ptr = sp + 3;
+                                return 0;
+                            }
+                        }
                     }
-                    return exitCode(.out_of_gas);
                 }
-                ctx.gas_remaining -= @intCast(copy_gas);
-                if (dest < src) {
-                    std.mem.copyForwards(u8, mem_ptr[dest .. dest + len], mem_ptr[src .. src + len]);
-                } else if (dest > src) {
-                    std.mem.copyBackwards(u8, mem_ptr[dest .. dest + len], mem_ptr[src .. src + len]);
-                }
-                ctx.stack_ptr = sp + 3;
-                return 0;
+                return mcopySlow(ctx);
             }
             return MemoryTrampoline(0x5E).call(ctx);
+        }
+
+        inline fn copyMemoryRegion(mem_ptr: [*]u8, dest: usize, src: usize, len: usize) void {
+            if (dest < src) {
+                std.mem.copyForwards(u8, mem_ptr[dest .. dest + len], mem_ptr[src .. src + len]);
+            } else if (dest > src) {
+                std.mem.copyBackwards(u8, mem_ptr[dest .. dest + len], mem_ptr[src .. src + len]);
+            }
+        }
+
+        noinline fn mcopySlow(ctx: *JitContext) u32 {
+            const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+            const frame = state.frame;
+            syncMemoryFromCtx(frame, ctx);
+            const sp = ctx.stack_ptr;
+            const dest_word = sp[0];
+            const src_word = sp[1];
+            const len_word = sp[2];
+            const limit: u64 = @min(Frame.Memory.MEMORY_LIMIT, std.math.maxInt(u32));
+            if (dest_word > limit or src_word > limit or len_word > limit) {
+                state.exit = .out_of_bounds;
+                return exitCode(.out_of_bounds);
+            }
+            const dest: usize = @intCast(dest_word);
+            const src: usize = @intCast(src_word);
+            const len: usize = @intCast(len_word);
+            const max_off = @max(dest, src);
+            const end_u64: u64 = @as(u64, max_off) + @as(u64, len);
+            if (end_u64 > limit) {
+                state.exit = .out_of_bounds;
+                return exitCode(.out_of_bounds);
+            }
+            const end: usize = @intCast(end_u64);
+            if (comptime !Frame.gas_checks_disabled) {
+                const words: u64 = (@as(u64, len) + 31) >> 5;
+                const copy_gas: u64 = words *| 3;
+                const mem_cost = frame.memory.get_expansion_cost(end);
+                const total_gas = copy_gas +| mem_cost;
+                if (ctx.gas_remaining < 0 or @as(u64, @intCast(ctx.gas_remaining)) < total_gas) {
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), end) catch |err| {
+                    return failMemory(state, err);
+                };
+                ctx.gas_remaining -= @intCast(total_gas);
+            } else {
+                frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), end) catch |err| {
+                    return failMemory(state, err);
+                };
+            }
+            copyMemoryRegion(frame.memory.flat.data, dest, src, len);
+            syncMemoryToCtx(frame, ctx);
+            ctx.stack_ptr = sp + 3;
+            return 0;
         }
 
         fn extcodesizeDirect(raw: *anyopaque) callconv(.c) u32 {

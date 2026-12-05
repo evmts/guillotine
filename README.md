@@ -142,10 +142,18 @@ $ zig build bench-rust-bridge bench-l2-arbitrum               # remade Rust, CLI
 | Full formal verification suite (LLVM IR + SMT + Lean + Zean/EthLib) | `40 / 40` IR pairs, `141` SMT, `17` Lean, `6` Zean & `24` EthLib modules | `zig build verify` (`verify-ir`, `verify-smt`, `verify-lean`, `verify-zean`) |
 | Core Zig suites (unit, opcodes, fusions, precompiles, L2, fuzz, JIT) | 100% passing (incl. `20` Zig fuzz modules / `126` fuzz test blocks, AArch64+x86_64 JIT, L2) | `zig build test` |
 | Multi-threaded havoc fuzz campaign | 0 open crashes (`.fuzz-crashes/`) | `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` |
+| Memory safety audit linter (`MEMORY.md`) | `693 / 693` Zig scopes (`1,868` ops) + `30 / 30` Rust FFI exports (`0` drift) | `zig build check-memory-audit` |
 | C SDK, EVMC v12 & Rust workspace E2E | 100% passing | `make -f sdks/c/Makefile -o build-core test && zig build test-evmc && cargo test --locked` |
 | TypeScript SDK (`@tevm/guillotine`, Node-API & Bun FFI) | `353` Bun tests + Node.js E2E + N-API parity | `cd sdks/typescript && bun test && npm run test:node && bun run test:napi && bun run test:fuzz` |
 
 16,907 Amsterdam EEST cases are skipped because Amsterdam is not yet finalized/implemented. Fetch the pinned fixtures first with `./scripts/fetch-eest-fixtures.sh`. Full methodology and CI coverage are documented in [Testing and verification](docs/src/pages/guides/testing-and-verification.mdx) and [Benchmarks and native JIT](docs/src/pages/guides/benchmarks-and-jit.mdx).
+
+## Memory Safety
+
+Every single allocation, reallocation, container growth, OS virtual-memory mapping (`mmap`/`VirtualAlloc`), thread spawn, FFI heap transfer, and free/deinit/unmap across Guillotine's production Zig codebase (`122` files, `693` scopes, `1,868` operations) and Rust FFI crates (`30` `extern "C" fn` exports) is audited in **[`MEMORY.md`](MEMORY.md)** and published in the docs at **[guillotine.tevm.sh/guides/memory-safety](https://guillotine.tevm.sh/guides/memory-safety)**.
+
+- **4-tier proof hierarchy**: **`[FV]`** Lean `4.35.0` (`GuillotineVerify.MemoryAudit`, `MemorySafety`, `Memory`, `JitRuntime`, `BlockSTM`, `GuillotineZean`) + Bitwuzla/Z3 SMT-LIB2 (`151` source-pinned theorems) → **`[FUZZ]`** leak-checked `std.testing.allocator` & `FailingAllocator` OOM fuzzing (`test/fuzz/memory_oom_audit_fuzz.zig` + 20 fuzz suites) → **`[TEST]`** deterministic unit/integration/EEST suites → **`[ARG]`** mandatory structured English safety argument for 100% of allocations and frees.
+- **Zero-allocation-without-audit CI linter**: [`scripts/check-memory-audit.py`](scripts/check-memory-audit.py) (`zig build check-memory-audit`) runs in CI on every push and PR, failing immediately if any new allocation or free is added anywhere in production code without an exact entry, proof links, and safety argument in [`MEMORY.md`](MEMORY.md).
 
 ## Usage
 
@@ -315,6 +323,7 @@ Incremental subsystem builds and benchmarks are also wired as Smithers targets (
 ## Documentation
 
 - Site: [guillotine.tevm.sh](https://guillotine.tevm.sh)
+- Memory safety audit & proof registry: [MEMORY.md](MEMORY.md) · [guillotine.tevm.sh/guides/memory-safety](https://guillotine.tevm.sh/guides/memory-safety)
 - Live benchmarks: [benchmarks.tevm.sh](https://benchmarks.tevm.sh)
 - Architecture & internals: [docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)

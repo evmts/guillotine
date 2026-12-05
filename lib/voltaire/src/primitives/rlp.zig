@@ -179,6 +179,7 @@ pub fn encode(allocator: Allocator, input: anytype) EncodeError![]u8 {
         var total_len: usize = 0;
         for (input) |item| {
             const encoded_item = try encode(allocator, item);
+            errdefer allocator.free(encoded_item);
             try encoded_items.append(allocator, encoded_item);
             total_len += encoded_item.len;
         }
@@ -417,6 +418,7 @@ fn _decode(allocator: Allocator, input: []const u8, depth: u32) !Decoded {
         var remaining = input[1 .. 1 + length];
         while (remaining.len > 0) {
             const decoded = try _decode(allocator, remaining, depth + 1);
+            errdefer decoded.data.deinit(allocator);
             try items.append(allocator, decoded.data);
             remaining = decoded.remainder;
         }
@@ -466,6 +468,7 @@ fn _decode(allocator: Allocator, input: []const u8, depth: u32) !Decoded {
         var remaining = input[1 + length_of_length .. 1 + length_of_length + total_length];
         while (remaining.len > 0) {
             const decoded = try _decode(allocator, remaining, depth + 1);
+            errdefer decoded.data.deinit(allocator);
             try items.append(allocator, decoded.data);
             remaining = decoded.remainder;
         }

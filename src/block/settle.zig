@@ -103,6 +103,7 @@ pub fn hasStorage(db: *SpeculativeDb, addr: Addr) Error!bool {
 
 /// Materialize the visible view only for hosts explicitly requesting a trie root.
 pub fn stateRoot(db: *SpeculativeDb) Error!Hash {
+    errdefer db.note(error.OutOfMemory);
     var state = Database.init(db.allocator);
     defer state.deinit();
     var accounts: std.ArrayList(Addr) = .empty;

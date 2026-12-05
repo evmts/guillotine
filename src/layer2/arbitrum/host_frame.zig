@@ -216,6 +216,8 @@ fn runAt(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !FrameRes
     host.database.failure = null;
     const depth = host.database.snapshot_depth();
     const arbos_mark = try arbos.snapshot();
+    var arbos_settled = false;
+    errdefer if (!arbos_settled) arbos.rollback(arbos_mark);
     var result = try op_host.innerCallOnFrameStack(host.allocator, Evm, &instance, params);
     defer if (result.trace) |*trace| trace.deinit();
     if (instance.host_failure) |err| return err;
@@ -224,12 +226,14 @@ fn runAt(host: *Host, comptime version: ArbOsVersion, call: FrameCall) !FrameRes
 
     if (!result.success) {
         arbos.rollback(arbos_mark);
+        arbos_settled = true;
         try instance.pruneTouchedEmptyAccounts();
         const outcome: Outcome = if (result.reverted) .revert else .halt;
         const used = @max(intrinsic + (execution_gas - result.gas_left), floor_gas);
         return .{ .outcome = outcome, .gas_used = used, .refund_counter = 0 };
     }
     arbos.commit(arbos_mark);
+    arbos_settled = true;
     for (instance.logs.items) |log| try host.appendLog(log.address, log.topics, log.data);
     var destructions = instance.self_destruct.iterator();
     while (destructions.next()) |entry| try host.database.delete_account(entry.key_ptr.bytes);

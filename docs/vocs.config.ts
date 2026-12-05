@@ -86,6 +86,7 @@ export default defineConfig({
         { text: 'Layer 2 (OP Stack, Base & Arbitrum)', link: '/guides/layer2' },
         { text: 'Tracing and debugging', link: '/guides/tracing' },
         { text: 'Testing and verification', link: '/guides/testing-and-verification' },
+        { text: 'Memory safety and audit', link: '/guides/memory-safety' },
         { text: 'TigerStyle and safety guarantees', link: '/guides/tigerstyle' },
         { text: 'Benchmarks and native JIT', link: '/guides/benchmarks-and-jit' },
         { text: 'evm2 stable and nightly on Linux', link: '/guides/evm2-stable-nightly' },

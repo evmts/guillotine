@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/preprocessor/dispatch_jump_table.zig:97 (slot)
+;; --- src/preprocessor/dispatch_jump_table.zig:100 (slot)
 ;;   |         inline fn slot(self: Table, key: u32) usize {
 ;;   |             return @intCast((key *% HASH_MULT) >> self.shift);
 ;;   |         }

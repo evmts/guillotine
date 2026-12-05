@@ -203,6 +203,7 @@ pub fn expand(ctx: *JitContext, offset: u256, size: u256) u32 {
             if (rc != ok) return rc;
         }
         const ptr = ctx.memory_ptr orelse return @backingInt(ExitCode.fallback);
+        if (ctx.memory_cap < new_len or ctx.memory_len > new_len) return @backingInt(ExitCode.fallback);
         @memset(ptr[ctx.memory_len..new_len], 0);
         ctx.memory_len = new_len;
     }

@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/preprocessor/dispatch_jump_table.zig:97 (slot)
+;; --- src/preprocessor/dispatch_jump_table.zig:100 (slot)
 ;;   |         inline fn slot(self: Table, key: u32) usize {
 ;;   |             return @intCast((key *% HASH_MULT) >> self.shift);
 ;;   |         }

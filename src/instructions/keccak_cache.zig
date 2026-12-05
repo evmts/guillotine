@@ -9,7 +9,26 @@
 //! positives possible). Set `GUILLOTINE_NO_KECCAK_CACHE=1` to bypass at runtime.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const keccak_fast = @import("crypto").keccak_fast;
+
+const is_wasm = builtin.target.cpu.arch.isWasm();
+const use_pthread_cleanup = builtin.link_libc and
+    (builtin.target.os.tag.isDarwin() or
+        builtin.target.os.tag == .linux or
+        builtin.target.os.tag == .freebsd or
+        builtin.target.os.tag == .netbsd or
+        builtin.target.os.tag == .openbsd);
+const PthreadKey = if (builtin.target.os.tag.isDarwin()) c_ulong else c_uint;
+
+extern "c" fn pthread_key_create(
+    key: *PthreadKey,
+    destructor: ?*const fn (?*anyopaque) callconv(.c) void,
+) c_int;
+extern "c" fn pthread_setspecific(key: PthreadKey, value: ?*const anyopaque) c_int;
+
+var cleanup_key_state: std.atomic.Value(u8) = .init(0);
+var cleanup_key: PthreadKey = 0;
 
 /// Maximum cached input length: 87 bytes covers 32B/64B Solidity mapping keys
 /// and 85B CREATE2 preimages while packing each entry into exactly 128 bytes
@@ -38,21 +57,73 @@ const CacheState = enum(u8) {
 threadlocal var cache_state: CacheState = .uninitialized;
 threadlocal var cache_table: ?[*]Entry = null;
 
+inline fn tableAllocator() std.mem.Allocator {
+    return if (comptime is_wasm) std.heap.wasm_allocator else std.heap.page_allocator;
+}
+
+fn destroyThreadTable(raw: ?*anyopaque) callconv(.c) void {
+    const ptr = raw orelse return;
+    const entries: [*]Entry = @ptrCast(@alignCast(ptr));
+    if (cache_table == entries) {
+        cache_table = null;
+        cache_state = .uninitialized;
+    }
+    tableAllocator().free(entries[0..num_entries]);
+}
+
+fn ensureCleanupKey() ?PthreadKey {
+    if (comptime !use_pthread_cleanup) return null;
+    const state = cleanup_key_state.load(.acquire);
+    if (state == 2) return cleanup_key;
+    if (state == 3) return null;
+    if (cleanup_key_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        var key: PthreadKey = 0;
+        if (pthread_key_create(&key, destroyThreadTable) == 0) {
+            cleanup_key = key;
+            cleanup_key_state.store(2, .release);
+            return key;
+        }
+        cleanup_key_state.store(3, .release);
+        return null;
+    }
+    while (cleanup_key_state.load(.acquire) == 1) std.atomic.spinLoopHint();
+    return if (cleanup_key_state.load(.acquire) == 2) cleanup_key else null;
+}
+
+/// Release the calling thread's cached Keccak table, if allocated.
+/// On POSIX platforms with libc this also runs automatically on thread exit.
+pub fn deinitThread() void {
+    const ptr = cache_table orelse return;
+    cache_table = null;
+    cache_state = .uninitialized;
+    if (comptime use_pthread_cleanup) {
+        if (cleanup_key_state.load(.acquire) == 2) {
+            _ = pthread_setspecific(cleanup_key, null);
+        }
+    }
+    tableAllocator().free(ptr[0..num_entries]);
+}
+
 noinline fn initTable() ?[*]Entry {
-    if (comptime @import("builtin").target.os.tag != .freestanding) {
+    if (comptime builtin.link_libc and builtin.target.os.tag != .freestanding) {
         if (std.c.getenv("GUILLOTINE_NO_KECCAK_CACHE") != null) {
             cache_state = .disabled;
             return null;
         }
     }
-    const alloc = if (comptime @import("builtin").target.cpu.arch == .wasm32) std.heap.wasm_allocator else std.heap.page_allocator;
+    const alloc = tableAllocator();
     const slice = alloc.alloc(Entry, num_entries) catch {
         cache_state = .disabled;
         return null;
     };
     // POSIX anonymous mmap pages from page_allocator are kernel-zeroed on first
     // touch (entry.len == 0 means empty), avoiding faulting untouched pages.
-    if (comptime @import("builtin").target.cpu.arch == .wasm32) @memset(std.mem.sliceAsBytes(slice), 0);
+    if (comptime is_wasm) @memset(std.mem.sliceAsBytes(slice), 0);
+    if (comptime use_pthread_cleanup) {
+        if (ensureCleanupKey()) |key| {
+            _ = pthread_setspecific(key, slice.ptr);
+        }
+    }
     cache_table = slice.ptr;
     cache_state = .active;
     return slice.ptr;

@@ -432,9 +432,9 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// Calculate the gas cost for initcode (EIP-3860)
         /// Returns 2 gas per 32-byte word of initcode
         pub fn calculateInitcodeGas(initcode_len: usize) u64 {
-            // Gas cost is 2 per 32-byte word, rounding up
-            const words = (initcode_len + BYTES_PER_WORD - 1) / BYTES_PER_WORD;
-            return words * INITCODE_GAS_PER_WORD;
+            // Gas cost is 2 per 32-byte word, rounding up (saturating to prevent overflow).
+            const words: u64 = (@as(u64, initcode_len) +| (BYTES_PER_WORD - 1)) / BYTES_PER_WORD;
+            return words *| INITCODE_GAS_PER_WORD;
         }
 
         pub fn deinit(self: *Self) void {
@@ -767,11 +767,12 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             const expected_push = 0x60 + (size - 1); // PUSH1 = 0x60, PUSH2 = 0x61, etc.
             if (opcode != expected_push) return null;
 
-            var value: @Int(.unsigned, size * 8) = 0;
-            const end_pc = @min(pc + 1 + size, self.len());
-            if (pc + 1 + size > self.len()) return null;
+            const start: usize = @as(usize, pc) + 1;
+            const end_pc = start + size;
+            if (end_pc > self.len()) return null;
 
-            for (pc + 1..end_pc) |i| {
+            var value: @Int(.unsigned, size * 8) = 0;
+            for (start..end_pc) |i| {
                 value = std.math.shl(@TypeOf(value), value, 8) | self.get_unsafe(@intCast(i));
             }
             return value;
@@ -780,16 +781,19 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// Read a PUSH value at the given PC with dynamic size (returns u256)
         pub fn readPushValueN(self: Self, pc: PcType, size: u8) ?u256 {
             const opcode = self.get(pc) orelse return null;
+            if (size == 0) return if (opcode == 0x5F) 0 else null;
+            if (size > 32) return null;
             const expected_push = 0x60 + (size - 1); // PUSH1 = 0x60, PUSH2 = 0x61, etc.
             if (opcode != expected_push and opcode != 0x5F) return null; // Also allow PUSH0
 
             if (opcode == 0x5F) return 0; // PUSH0
 
-            var value: u256 = 0;
-            const end_pc = @min(pc + 1 + size, self.len());
-            if (pc + 1 + size > self.len()) return null;
+            const start: usize = @as(usize, pc) + 1;
+            const end_pc = start + size;
+            if (end_pc > self.len()) return null;
 
-            for (pc + 1..end_pc) |i| {
+            var value: u256 = 0;
+            for (start..end_pc) |i| {
                 value = std.math.shl(u256, value, 8) | self.get_unsafe(@intCast(i));
             }
             return value;

@@ -3187,11 +3187,14 @@ pub fn Evm(config: EvmConfig) type {
             const shared_pool = if (@hasField(@TypeOf(tracer.*), "stack_pool")) tracer.stack_pool else null;
             var owns_steps_slice = true;
             const trace_steps: []call_result.TraceStep = if (shared_pool) |pool| blk: {
-                if (pool.refcount == 1) {
+                if (pool.count() == 1) {
                     if (pool.trace_steps_buf.len < tracer_steps.len) {
                         const new_buf = try allocator.alloc(call_result.TraceStep, tracer_steps.len);
-                        if (pool.trace_steps_buf.len > 0) allocator.free(pool.trace_steps_buf);
+                        if (pool.trace_steps_buf.len > 0) {
+                            (pool.trace_steps_allocator orelse pool.allocator).free(pool.trace_steps_buf);
+                        }
                         pool.trace_steps_buf = new_buf;
+                        pool.trace_steps_allocator = allocator;
                     }
                     owns_steps_slice = false;
                     break :blk pool.trace_steps_buf[0..tracer_steps.len];

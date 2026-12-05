@@ -66,6 +66,7 @@ pub const ProviderConfig = struct {
         errdefer allocator.free(url_copy);
 
         const user_agent_copy = allocator.dupe(u8, DEFAULT_USER_AGENT) catch return ConfigError.OutOfMemory;
+        errdefer allocator.free(user_agent_copy);
 
         const empty_headers = allocator.alloc(CustomHeader, 0) catch return ConfigError.OutOfMemory;
 
@@ -147,13 +148,23 @@ pub const ProviderConfig = struct {
 
         const headers = if (custom_headers) |h| blk: {
             const headers_copy = allocator.alloc(CustomHeader, h.len) catch return ConfigError.OutOfMemory;
+            var copied: usize = 0;
+            errdefer {
+                for (headers_copy[0..copied]) |header| {
+                    allocator.free(header.name);
+                    allocator.free(header.value);
+                }
+                allocator.free(headers_copy);
+            }
             for (h, 0..) |header, i| {
                 const name_copy = allocator.dupe(u8, header.name) catch return ConfigError.OutOfMemory;
+                errdefer allocator.free(name_copy);
                 const value_copy = allocator.dupe(u8, header.value) catch return ConfigError.OutOfMemory;
                 headers_copy[i] = CustomHeader{
                     .name = name_copy,
                     .value = value_copy,
                 };
+                copied = i + 1;
             }
             break :blk headers_copy;
         } else allocator.alloc(CustomHeader, 0) catch return ConfigError.OutOfMemory;

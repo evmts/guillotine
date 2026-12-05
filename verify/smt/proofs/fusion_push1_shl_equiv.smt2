@@ -48,7 +48,7 @@
 ;;   |             const s = N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]);
 ;;   |             return N.next(self, .PUSH_SHL_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1218 (handleShiftFusion)
+;; --- src/preprocessor/dispatch.zig:1222 (handleShiftFusion)
 ;;   |         fn handleShiftFusion(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,

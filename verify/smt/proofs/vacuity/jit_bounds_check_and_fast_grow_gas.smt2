@@ -67,7 +67,10 @@
 ;;   |     try e.ldr(T.a, R.ctx, ctxOffset("memory_ptr"));
 ;;   |     try cg.cbz(T.a, fallback);
 ;;   |     // Charge exact quadratic memory expansion gas: (3*nw + (nw*nw >> 9)) - memory_cost.
+;;   |     // Guard `nw <= 0xFFFF_FFFF` so `nw * nw` never wraps 64-bit arithmetic in standalone runs.
 ;;   |     try e.lsrImm(T.c, T.b, 5);
+;;   |     try e.lsrImm(T.a, T.c, 32);
+;;   |     try cg.cbnz(T.a, fallback);
 ;;   |     try e.mul(T.a, T.c, T.c);
 ;;   |     try e.lsrImm(T.a, T.a, 9);
 ;;   |     try e.add(T.a, T.a, T.c);

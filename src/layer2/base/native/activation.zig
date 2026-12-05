@@ -81,7 +81,7 @@ pub fn dispatch(context: *Context, input: []const u8) Error![]const u8 {
         const new_admin = ctx_mod.argumentAddress(word) orelse
             return context.revertDecode(selector, "(address)", .type_check, input[4..], &kinds);
         try setAdmin(context, new_admin);
-        return context.out[0..0];
+        return &.{};
     }
     const is_known = eql(u8, &selector, &SELECTOR_IS_ACTIVATED) or
         eql(u8, &selector, &SELECTOR_CHECK_ACTIVATED) or
@@ -97,7 +97,7 @@ pub fn dispatch(context: *Context, input: []const u8) Error![]const u8 {
         return context.writeWord(ctx_mod.u256Word(@intFromBool(activated)));
     }
     if (!activated) return context.revertWord(ERROR_FEATURE_NOT_ACTIVATED, feature);
-    return context.out[0..0];
+    return &.{};
 }
 
 fn admin(context: *Context) Error![20]u8 {
@@ -134,7 +134,7 @@ fn setActivated(context: *Context, feature: [32]u8, activated: bool) Error![]con
     if (activated) try context.installMarker();
     try context.sstore(slot, @intFromBool(activated));
     try context.emit(&topics, &.{});
-    return context.out[0..0];
+    return &.{};
 }
 
 fn setAdmin(context: *Context, new_admin: [20]u8) Error!void {

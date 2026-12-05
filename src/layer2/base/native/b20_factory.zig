@@ -219,19 +219,39 @@ fn validateCurrency(context: *Context, currency: []const u8) Error!void {
     }
 }
 
-fn revertString(context: *Context, selector: [4]u8, text: []const u8) error{Revert} {
-    const out = context.out;
+fn padded32(len: usize) error{OutOfMemory}!usize {
+    const sum = std.math.add(usize, len, 31) catch return error.OutOfMemory;
+    return sum & ~@as(usize, 31);
+}
+
+fn revertString(context: *Context, selector: [4]u8, text: []const u8) Error!void {
+    const padded = try padded32(text.len);
+    const total_len = std.math.add(usize, 68, padded) catch return error.OutOfMemory;
+    const out = try context.ensureOut(total_len);
     out[0..4].* = selector;
     out[4..36].* = word(0x20);
     out[36..68].* = word(text.len);
-    const padded = std.mem.alignForward(usize, text.len, 32);
     @memset(out[68..][0..padded], 0);
     @memcpy(out[68..][0..text.len], text);
-    return context.revert(out[0 .. 68 + padded]);
+    return context.revert(out[0..total_len]);
 }
 
 fn emitCreated(context: *Context, token: [20]u8, variant: ctx_mod.B20Variant, params: *const Params) Error!void {
-    const out = context.out;
+    const name_pad = try padded32(params.name.len);
+    const sym_pad = try padded32(params.symbol.len);
+    var total_len: usize = 4 * 32;
+    total_len = std.math.add(usize, total_len, 32) catch return error.OutOfMemory;
+    total_len = std.math.add(usize, total_len, name_pad) catch return error.OutOfMemory;
+    total_len = std.math.add(usize, total_len, 32) catch return error.OutOfMemory;
+    total_len = std.math.add(usize, total_len, sym_pad) catch return error.OutOfMemory;
+    if (variant == .asset) {
+        total_len = std.math.add(usize, total_len, 32) catch return error.OutOfMemory;
+    } else {
+        const cur_pad = try padded32(params.currency.len);
+        total_len = std.math.add(usize, total_len, 160) catch return error.OutOfMemory;
+        total_len = std.math.add(usize, total_len, cur_pad) catch return error.OutOfMemory;
+    }
+    const out = try context.ensureOut(total_len);
     out[64..96].* = word(params.decimals);
     var length: usize = 4 * 32;
     length = appendBytes(out, 0, length, params.name);
@@ -241,7 +261,7 @@ fn emitCreated(context: *Context, token: [20]u8, variant: ctx_mod.B20Variant, pa
         out[length..][0..32].* = word(0);
         length += 32;
     } else {
-        const padded = std.mem.alignForward(usize, params.currency.len, 32);
+        const padded = try padded32(params.currency.len);
         out[length..][0..32].* = word(4 * 32 + padded);
         out[length + 32 ..][0..32].* = word(0x20);
         out[length + 64 ..][0..32].* = word(1);

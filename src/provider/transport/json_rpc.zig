@@ -1,6 +1,30 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+fn parseJsonU64(val: std.json.Value) ?u64 {
+    return switch (val) {
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        .float => |f| blk: {
+            if (!std.math.isFinite(f) or f < 0.0 or f >= 18446744073709551616.0) break :blk null;
+            if (@trunc(f) != f) break :blk null;
+            break :blk @intFromFloat(f);
+        },
+        else => null,
+    };
+}
+
+fn parseJsonI32(val: std.json.Value) ?i32 {
+    return switch (val) {
+        .integer => |i| std.math.cast(i32, i),
+        .float => |f| blk: {
+            if (!std.math.isFinite(f) or f < -2147483648.0 or f > 2147483647.0) break :blk null;
+            if (@trunc(f) != f) break :blk null;
+            break :blk @intFromFloat(f);
+        },
+        else => null,
+    };
+}
+
 // JSON-RPC 2.0 implementation with comprehensive validation
 
 /// Standard JSON-RPC 2.0 error codes
@@ -80,6 +104,7 @@ pub const JsonRpcRequest = struct {
         };
         defer parsed.deinit();
 
+        if (parsed.value != .object) return error.InvalidRequest;
         const root = parsed.value.object;
 
         const jsonrpc = root.get("jsonrpc") orelse return error.InvalidRequest;
@@ -95,11 +120,7 @@ pub const JsonRpcRequest = struct {
         const params = root.get("params") orelse return error.InvalidParams;
 
         const id = root.get("id") orelse return error.InvalidRequest;
-        const id_value = switch (id) {
-            .integer => |i| @as(u64, @intCast(i)),
-            .float => |f| @as(u64, @intFromFloat(f)),
-            else => return error.InvalidRequest,
-        };
+        const id_value = parseJsonU64(id) orelse return error.InvalidRequest;
 
         const params_json = try std.json.Stringify.valueAlloc(allocator, params, .{});
         errdefer allocator.free(params_json);
@@ -189,6 +210,7 @@ pub const JsonRpcResponse = struct {
         };
         defer parsed.deinit();
 
+        if (parsed.value != .object) return error.InvalidResponse;
         const root = parsed.value.object;
 
         const jsonrpc = root.get("jsonrpc") orelse return error.InvalidResponse;
@@ -197,11 +219,7 @@ pub const JsonRpcResponse = struct {
         }
 
         const id = if (root.get("id")) |id_val|
-            switch (id_val) {
-                .integer => |i| @as(u64, @intCast(i)),
-                .float => |f| @as(u64, @intFromFloat(f)),
-                else => return error.InvalidResponse,
-            }
+            parseJsonU64(id_val) orelse return error.InvalidResponse
         else
             return error.InvalidResponse;
 
@@ -212,11 +230,7 @@ pub const JsonRpcResponse = struct {
             const error_obj = error_val.object;
 
             const code = if (error_obj.get("code")) |code_val|
-                switch (code_val) {
-                    .integer => |i| @as(i32, @intCast(i)),
-                    .float => |f| @as(i32, @intFromFloat(f)),
-                    else => return error.InvalidResponse,
-                }
+                parseJsonI32(code_val) orelse return error.InvalidResponse
             else
                 return error.InvalidResponse;
 

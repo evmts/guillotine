@@ -421,7 +421,7 @@ pub const Tracer = struct {
     /// keeping list capacity for the next transaction.
     pub fn clearSteps(self: *Tracer) void {
         if (self.stack_pool) |pool| {
-            if (pool.refcount > 1) {
+            if (pool.count() > 1) {
                 pool.release(self.allocator);
                 self.stack_pool = null;
             }
@@ -1695,7 +1695,7 @@ test "Tracer: StackPool reuses hot chunks and survives clearSteps while Executio
     const first = try tracer.dupeStack(&sample);
     try testing.expectEqualSlices(u256, &sample, first);
     const pool1 = tracer.stack_pool.?;
-    try testing.expectEqual(@as(usize, 1), pool1.refcount);
+    try testing.expectEqual(@as(usize, 1), pool1.count());
 
     // Rewind while sole owner: reuses the exact same chunk and pointer without freeing.
     tracer.clearSteps();
@@ -1705,10 +1705,10 @@ test "Tracer: StackPool reuses hot chunks and survives clearSteps while Executio
 
     // Simulate an ExecutionTrace retaining pool1 across clearSteps and tracer.deinit.
     pool1.retain();
-    try testing.expectEqual(@as(usize, 2), pool1.refcount);
+    try testing.expectEqual(@as(usize, 2), pool1.count());
     tracer.clearSteps();
     try testing.expect(tracer.stack_pool == null);
-    try testing.expectEqual(@as(usize, 1), pool1.refcount);
+    try testing.expectEqual(@as(usize, 1), pool1.count());
     // Retained slice remains readable and valid even after a new pool is allocated.
     const second = try tracer.dupeStack(&[_]u256{ 0xaa, 0xbb });
     try testing.expectEqualSlices(u256, &sample, reused);

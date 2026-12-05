@@ -461,10 +461,10 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 }
                 const sl = handler_abi.toLimbs(Word, size);
                 if ((t1 | t2 | t3 | (t0 >> 32) | sl[1] | sl[2] | sl[3] | (sl[0] >> 32)) == 0) {
-                    const off: usize = @intCast(t0);
-                    const len: usize = @intCast(sl[0]);
-                    if (off + len <= ctx.frame.memory.flat.len) {
+                    if (t0 + sl[0] <= @as(u64, ctx.frame.memory.flat.len)) {
                         @branchHint(.likely);
+                        const off: usize = @intCast(t0);
+                        const len: usize = @intCast(sl[0]);
                         const word_gas: u64 = ((@as(u64, len) + 31) >> 5) * 6;
                         const gas_after = verified_ops.chargeGasChecked(Gas, gas, word_gas) orelse {
                             @branchHint(.cold);
@@ -637,11 +637,11 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 const ol = handler_abi.toLimbs(Word, sp[1]);
                 const ll = handler_abi.toLimbs(Word, len_word);
                 if ((t1 | t2 | t3 | (t0 >> 32) | ol[1] | ol[2] | ol[3] | (ol[0] >> 32) | ll[1] | ll[2] | ll[3] | (ll[0] >> 32)) == 0) {
-                    const dst: usize = @intCast(t0);
-                    const src: usize = @intCast(ol[0]);
-                    const len: usize = @intCast(ll[0]);
-                    if (dst + len <= ctx.frame.memory.flat.len and src + len <= ctx.code_len) {
+                    if (t0 + ll[0] <= @as(u64, ctx.frame.memory.flat.len) and ol[0] + ll[0] <= @as(u64, ctx.code_len)) {
                         @branchHint(.likely);
+                        const dst: usize = @intCast(t0);
+                        const src: usize = @intCast(ol[0]);
+                        const len: usize = @intCast(ll[0]);
                         const copy_gas: u64 = ((@as(u64, len) + 31) >> 5) * 3;
                         const gas_after = verified_ops.chargeGasChecked(Gas, gas, copy_gas) orelse {
                             @branchHint(.cold);
@@ -1689,7 +1689,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                             const empty = length == 0;
                             const in_bounds = empty or
                                 ((t1 | t2 | t3 | (t0 >> 32) | ll[1] | ll[2] | ll[3] | (ll[0] >> 32)) == 0 and
-                                    @as(usize, @intCast(t0)) + @as(usize, @intCast(ll[0])) <= ctx.frame.memory.flat.len);
+                                    t0 + ll[0] <= @as(u64, ctx.frame.memory.flat.len));
                             if (in_bounds) {
                                 @branchHint(.likely);
                                 const len_usize: usize = if (empty) 0 else @intCast(ll[0]);

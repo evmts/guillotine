@@ -99,4 +99,4 @@ Guillotine intentionally uses audited consensus cryptography rather than re-impl
 | **`foundry-compilers`** | `lib/foundry-compilers` | Solidity compilation for tests/benchmarks only (not linked into production EVM builds) |
 | **`zbench`, `clap`** | `build.zig.zon` (`.lazy = true`) | Optional CLI/benchmark tooling, never fetched by library consumers |
 
-See [`docs/dev/TIGERSTYLE.md`](https://github.com/evmts/guillotine/blob/main/docs/dev/TIGERSTYLE.md) for the full developer specification.
+See [`docs/dev/TIGERSTYLE.md`](https://github.com/evmts/guillotine/blob/main/docs/dev/TIGERSTYLE.md) for the full developer specification, and [Memory safety and audit](/guides/memory-safety) ([`MEMORY.md`](https://github.com/evmts/guillotine/blob/main/MEMORY.md)) for the CI-enforced allocation and free audit across the entire codebase.

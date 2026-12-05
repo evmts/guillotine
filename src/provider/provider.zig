@@ -2,6 +2,7 @@ const std = @import("std");
 const Address = @import("voltaire").Address;
 const validation = @import("validation.zig");
 const clock = @import("clock.zig");
+const BoundedAllocatingWriter = @import("transport/http_simple.zig").BoundedAllocatingWriter;
 
 pub const ProviderError = error{
     JsonRpcError,
@@ -71,7 +72,7 @@ pub const Provider = struct {
         const body = try std.json.Stringify.valueAlloc(self.allocator, payload, .{});
         defer self.allocator.free(body);
 
-        var response_body: std.Io.Writer.Allocating = .init(self.allocator);
+        var response_body = BoundedAllocatingWriter.init(self.allocator, max_response_bytes);
         defer response_body.deinit();
 
         const response = self.client.fetch(.{
@@ -81,12 +82,16 @@ pub const Provider = struct {
             .headers = .{ .content_type = .{ .override = "application/json" } },
             .extra_headers = &.{.{ .name = "Accept", .value = "application/json" }},
             .response_writer = &response_body.writer,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                std.log.debug("JSON-RPC transport error: {t}", .{err});
-                return error.JsonRpcError;
-            },
+        }) catch |err| {
+            if (response_body.oom) return error.OutOfMemory;
+            if (response_body.exceeded) return error.InvalidResponse;
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => {
+                    std.log.debug("JSON-RPC transport error: {t}", .{err});
+                    return error.JsonRpcError;
+                },
+            };
         };
         if (response.status.class() != .success) return error.InvalidResponse;
         const responseBody = response_body.written();
@@ -340,38 +345,43 @@ pub const Provider = struct {
         var callObj = std.json.ObjectMap.init(self.allocator);
         defer callObj.deinit();
 
+        var fromHex: ?[]u8 = null;
+        defer if (fromHex) |buf| self.allocator.free(buf);
         if (from) |f| {
-            const fromHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&f.bytes});
-            defer self.allocator.free(fromHex);
-            try callObj.put("from", std.json.Value{ .string = fromHex });
+            fromHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&f.bytes});
+            try callObj.put("from", std.json.Value{ .string = fromHex.? });
         }
 
         const toHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{&to.bytes});
         defer self.allocator.free(toHex);
         try callObj.put("to", std.json.Value{ .string = toHex });
 
+        var gasHex: ?[]u8 = null;
+        defer if (gasHex) |buf| self.allocator.free(buf);
         if (gas) |g| {
-            const gasHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{g});
-            defer self.allocator.free(gasHex);
-            try callObj.put("gas", std.json.Value{ .string = gasHex });
+            gasHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{g});
+            try callObj.put("gas", std.json.Value{ .string = gasHex.? });
         }
 
+        var gasPriceHex: ?[]u8 = null;
+        defer if (gasPriceHex) |buf| self.allocator.free(buf);
         if (gasPrice) |gp| {
-            const gasPriceHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{gp});
-            defer self.allocator.free(gasPriceHex);
-            try callObj.put("gasPrice", std.json.Value{ .string = gasPriceHex });
+            gasPriceHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{gp});
+            try callObj.put("gasPrice", std.json.Value{ .string = gasPriceHex.? });
         }
 
+        var valueHex: ?[]u8 = null;
+        defer if (valueHex) |buf| self.allocator.free(buf);
         if (value) |v| {
-            const valueHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{v});
-            defer self.allocator.free(valueHex);
-            try callObj.put("value", std.json.Value{ .string = valueHex });
+            valueHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{v});
+            try callObj.put("value", std.json.Value{ .string = valueHex.? });
         }
 
+        var dataHex: ?[]u8 = null;
+        defer if (dataHex) |buf| self.allocator.free(buf);
         if (data.len > 0) {
-            const dataHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{data});
-            defer self.allocator.free(dataHex);
-            try callObj.put("data", std.json.Value{ .string = dataHex });
+            dataHex = try std.fmt.allocPrint(self.allocator, "0x{x}", .{data});
+            try callObj.put("data", std.json.Value{ .string = dataHex.? });
         }
 
         var params = std.json.Array.init(self.allocator);

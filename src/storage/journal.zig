@@ -358,6 +358,7 @@ pub fn Journal(comptime config: JournalConfig) type {
             allocator: std.mem.Allocator,
         ) ![]Entry {
             var result = std.ArrayList(Entry).empty;
+            errdefer result.deinit(allocator);
             for (self.entries.items) |entry| {
                 if (entry.snapshot_id == snapshot_id) {
                     try result.append(allocator, entry);

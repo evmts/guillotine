@@ -162,7 +162,7 @@ pub fn Handlers(FrameType: type) type {
                             const empty = length == 0;
                             const in_bounds = empty or
                                 ((t1 | t2 | t3 | (t0 >> 32) | len_limbs[1] | len_limbs[2] | len_limbs[3] | (len_limbs[0] >> 32)) == 0 and
-                                    @as(usize, @intCast(t0)) + @as(usize, @intCast(len_limbs[0])) <= self.memory.flat.len);
+                                    t0 + len_limbs[0] <= @as(u64, self.memory.flat.len));
                             if (in_bounds) {
                                 @branchHint(.likely);
                                 const len_usize: usize = if (empty) 0 else @intCast(len_limbs[0]);

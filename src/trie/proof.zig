@@ -60,6 +60,7 @@ pub const ProofNodes = struct {
         var it = self.nodes.valueIterator();
         while (it.next()) |value| {
             const node_copy = try allocator.dupe(u8, value.*);
+            errdefer allocator.free(node_copy);
             try node_list.append(node_copy);
         }
 
