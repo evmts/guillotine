@@ -33,6 +33,7 @@ import GuillotineEthLib.StepRefinement
 import GuillotineEthLib.MemCapAnalysis
 import GuillotineEthLib.HostComposition
 import GuillotineEthLib.MessageRefinement
+import GuillotineEthLib.NonVacuity
 
 /-! ## 1. Zean-captured Zig 0.17.1 AIR decoding correspondence certificates -/
 
@@ -191,3 +192,13 @@ import GuillotineEthLib.MessageRefinement
 #audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processMessage_mainnet_sound" from ["GuillotineEthLib.MessageRefinement"]
 #audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processCreateMessage_mainnet_refines_ethlib" from ["GuillotineEthLib.MessageRefinement"]
 #audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processCreateMessage_mainnet_sound" from ["GuillotineEthLib.MessageRefinement"]
+
+/-! ## 7. Constructive non-vacuity, Zean `markJumpDests` bootstrap, and concrete E2E witness -/
+
+#audit_proof "GuillotineEthLib.NonVacuity.frameRel_mkFrameState" from ["GuillotineEthLib.NonVacuity"]
+#audit_proof "GuillotineEthLib.NonVacuity.frameRel_init_via_markJumpDests" from ["GuillotineEthLib.NonVacuity"]
+#audit_proof "GuillotineEthLib.NonVacuity.refWorldRel_local" from ["GuillotineEthLib.NonVacuity"]
+#audit_proof "GuillotineEthLib.NonVacuity.reconstructEvm_eq" from ["GuillotineEthLib.NonVacuity"]
+#audit_proof "GuillotineEthLib.NonVacuity.hostRefinesEthLibFixedCap_inhabited" from ["GuillotineEthLib.NonVacuity"]
+#audit_proof "GuillotineEthLib.NonVacuity.memGrowRefinesEthLib_mainnet_inhabited" from ["GuillotineEthLib.NonVacuity"]
+#audit_proof "GuillotineEthLib.NonVacuity.e2e_mixed_host_and_zig_program" from ["GuillotineEthLib.NonVacuity"]

@@ -391,14 +391,16 @@ def HostRefinesEthLib {H : Type} {bound : Nat}
           OutcomeRefinesEthLib WorldRel out (.ok e')
 
 /-- Fixed-capacity specialization of `HostRefinesEthLib` for mainnet 16 MiB execution:
-    same host contract plus preservation of `b'.memCap = cap` on continuation. -/
-def HostRefinesEthLibFixedCap {H : Type} {bound : Nat} (cap : Nat)
+    same host contract plus preservation of `b'.memCap = cap` on continuation, given
+    the frame's gas + memory-cost budget is bounded by `maxBudget`. -/
+def HostRefinesEthLibFixedCap {H : Type} {bound : Nat} (cap maxBudget : Nat)
     (WorldRel : H → Evm .fusaka Nat → Prop)
     (runChild : MessageRunner .fusaka Nat bound)
     (hostStep : ConcreteHostStep H) : Prop :=
   ∀ (st : State) (b : FrameBuffers) (h : H) (e : Evm .fusaka Nat),
     FrameRel st b e 4096 →
     b.memCap = cap →
+    e.gas + memoryGasCost e.memory.size ≤ maxBudget →
     WorldRel h e →
     ∀ (hwithin : GasMeter.gasHeld e.gas ≤ bound),
     e.pc < e.code.size →
@@ -957,7 +959,7 @@ theorem guillotine_runFrame_mainnet_refines_ethlib {H : Type} {bound : Nat}
     (runChild : MessageRunner .fusaka Nat bound)
     (hostStep : ConcreteHostStep H)
     (hlocal : WorldRelLocal WorldRel)
-    (hhost : HostRefinesEthLibFixedCap maxAlignedMemCap WorldRel runChild hostStep)
+    (hhost : HostRefinesEthLibFixedCap maxAlignedMemCap mainnetMaxGas WorldRel runChild hostStep)
     (st : State) (b : FrameBuffers) (h : H) (e : Evm .fusaka Nat)
     (hrel : FrameRel st b e 4096)
     (hcap : b.memCap = maxAlignedMemCap)
@@ -1038,7 +1040,7 @@ theorem guillotine_runFrame_mainnet_refines_ethlib {H : Type} {bound : Nat}
                 show (10 : Nat) ≠ 0 by decide, show (10 : Nat) ≠ 1 by decide,
                 show (10 : Nat) ≠ 2 by decide, show (10 : Nat) ≠ 3 by decide, ↓reduceIte] at houtLast
               obtain ⟨hpcL, hhbL, hrelA, _⟩ := houtLast
-              have hhspec := hhost after b h eLast hrelA hcap hworldL hwithinL hpcL hhbL
+              have hhspec := hhost after b h eLast hrelA hcap hbudgetL hworldL hwithinL hpcL hhbL
               have hrfS := runFrame_of_hostSingleStep runChild hwithinL hrelLast.running hrelLast.memAligned
               cases hhs : EthLibHostSingleStep runChild eLast hwithinL with
               | error err =>
@@ -1092,7 +1094,7 @@ theorem guillotine_runFrame_mainnet_sound {H : Type} {bound : Nat}
     (runChild : MessageRunner .fusaka Nat bound)
     (hostStep : ConcreteHostStep H)
     (hlocal : WorldRelLocal WorldRel)
-    (hhost : HostRefinesEthLibFixedCap maxAlignedMemCap WorldRel runChild hostStep)
+    (hhost : HostRefinesEthLibFixedCap maxAlignedMemCap mainnetMaxGas WorldRel runChild hostStep)
     (st : State) (b : FrameBuffers) (h : H) (e : Evm .fusaka Nat)
     (hrel : FrameRel st b e 4096)
     (hcap : b.memCap = maxAlignedMemCap)

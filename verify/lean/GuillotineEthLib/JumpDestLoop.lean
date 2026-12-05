@@ -685,6 +685,7 @@ private structure Loop2Inv (st0 st : State) (codeView destsView : ByteArray.View
     (code : ByteArray) (pc : Nat) (flags : Vector Bool code.size) : Prop where
   valid : st.valid = true
   nextId_eq : st.nextId = st0.nextId + 4
+  nextAddr_le : st.nextAddress ≤ st0.nextAddress + 64
   code_reg : ByteArray.Region st codeView false
   dests_reg : ByteArray.Region st destsView true
   code_rep : ByteArray.Represents st codeView (fun k => (EthLib.Base.byteAt code k).toBitVec)
@@ -719,6 +720,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
       ∃ stF envF,
         stF.valid = true ∧
         stF.nextId = st0.nextId + 4 ∧
+        stF.nextAddress ≤ st0.nextAddress + 64 ∧
         ByteArray.Region stF codeView false ∧
         ByteArray.Region stF destsView true ∧
         ByteArray.Represents stF codeView (fun k => (EthLib.Base.byteAt code k).toBitVec) ∧
@@ -745,7 +747,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
         (by simp only [Scalar.Comparison.eval]; exact decide_eq_false (by omega))
     let env37 := env36.set 37 (.scalar (.bool false))
     let env33 := env37.set 33 (.scalar .unit)
-    refine ⟨st, env33, hinv.valid, hinv.nextId_eq, hinv.code_reg, hinv.dests_reg, hinv.code_rep, ?_, hinv.pres, ?_⟩
+    refine ⟨st, env33, hinv.valid, hinv.nextId_eq, hinv.nextAddr_le, hinv.code_reg, hinv.dests_reg, hinv.code_rep, ?_, hinv.pres, ?_⟩
     · simpa only [hfin] using hinv.dests_rep
     · unfold loop2Body
       apply steps_block
@@ -819,12 +821,12 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
         let env49 := env48.set 49 (destsView.pointer true false pc)
         obtain ⟨st1, hst1⟩ := ByteArray.Region.write hinv.valid hinv.dests_reg (by rw [hdests_len]; exact hpc_lt) 1
         have hst1_val := Memory.store_preserves_valid st _ _ st1 hinv.valid hst1
-        obtain ⟨hst1_nid, _, hst1_other⟩ := store_byte_meta hst1
+        obtain ⟨hst1_nid, hst1_na, hst1_other⟩ := store_byte_meta hst1
         have hst1_slot_pc : Memory.load st1 (.pointer (.pointer true false u64Ty) ⟨st0.nextId + 3, 0⟩) = .ok (u64Val pc) :=
           (Memory.load_eq_of_lookup st st1 true false u64Ty ⟨st0.nextId + 3, 0⟩ (hst1_other _ (by dsimp [ByteArray.View.at]; omega))).trans hinv.slot_pc
         have hst1_cell_pc : ∃ c, st1.heap.lookup (st0.nextId + 3) = some c ∧ c.type = u64Ty ∧ c.writable = true := by
           rw [hst1_other _ (by dsimp [ByteArray.View.at]; omega)]; exact hinv.cell_pc
-        obtain ⟨st2, hst2, hst2_val, hst2_nid, _, hst2_lpc, _, hst2_other, hst2_cpc⟩ :=
+        obtain ⟨st2, hst2, hst2_val, hst2_nid, hst2_na, hst2_lpc, _, hst2_other, hst2_cpc⟩ :=
           store_word8_root_ok st1 (st0.nextId + 3) u64Ty (u64Val (pc + 1)) rfl hst1_val
             (u64_val_valid hpc1_lt64) rfl rfl (by decide) rfl hst1_cell_pc
         let env50 := env49.set 50 (.scalar .unit)
@@ -842,6 +844,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
         have hinv2 : Loop2Inv st0 st2 codeView destsView code (pc + 1) (flags.set pc true hpc_lt) := {
           valid := hst2_val
           nextId_eq := by have := hinv.nextId_eq; omega
+          nextAddr_le := by have := hinv.nextAddr_le; omega
           code_reg := (hinv.code_reg.stored hst1).stored hst2
           dests_reg := (hinv.dests_reg.stored hst1).stored hst2
           code_rep := represents_of_lookup_eq (hinv.code_rep.stored hdisj (by rw [hdests_len]; exact hpc_lt) hst1)
@@ -874,14 +877,14 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
           pres := fun id hid hne =>
             (hst2_other id (by omega)).trans ((hst1_other id (by dsimp [ByteArray.View.at]; exact hne)).trans (hinv.pres id hid hne))
         }
-        obtain ⟨stF, envF, hvF, hnidF, hcrF, hdrF, hcrepF, hdrepF, hpresF, htail⟩ :=
+        obtain ⟨stF, envF, hvF, hnidF, hnaF, hcrF, hdrF, hcrepF, hdrepF, hpresF, htail⟩ :=
           ih (pc + 1) (flags.set pc true hpc_lt) st2 env35 (by omega) (by omega)
             (by simp [env35, env44, env53, env52, env51, env50, env49, env48, env47, env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he1])
             (by simp [env35, env44, env53, env52, env51, env50, env49, env48, env47, env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he6])
             (by simp [env35, env44, env53, env52, env51, env50, env49, env48, env47, env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he9])
             (by simp [env35, env44, env53, env52, env51, env50, env49, env48, env47, env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31])
             hinv2
-        refine ⟨stF, envF, hvF, hnidF, hcrF, hdrF, hcrepF, by simpa only [hfin_eq] using hdrepF, hpresF, ?_⟩
+        refine ⟨stF, envF, hvF, hnidF, hnaF, hcrF, hdrF, hcrepF, by simpa only [hfin_eq] using hdrepF, hpresF, ?_⟩
         unfold loop2Body
         apply steps_block
         apply steps_bind (prim_load_eval (ref_local_eval he31 (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
@@ -997,7 +1000,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
                 (by simp only [Scalar.Comparison.eval, decide_eq_true_eq]; omega)
             let env68 := env67.set 68 (.scalar (.bool true))
             let env33 := env68.set 33 (.scalar .unit)
-            refine ⟨st, env33, hinv.valid, hinv.nextId_eq, hinv.code_reg, hinv.dests_reg, hinv.code_rep,
+            refine ⟨st, env33, hinv.valid, hinv.nextId_eq, hinv.nextAddr_le, hinv.code_reg, hinv.dests_reg, hinv.code_rep,
               by simpa only [hfin_eq] using hinv.dests_rep, hinv.pres, ?_⟩
             unfold loop2Body
             apply steps_block
@@ -1056,7 +1059,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
                 (scalar_ref_local_eval (scalarEnv_of_env (env_set_self env65 72 _)) (u64_scalar_valid hpc_lt64))
                 (scalar_ref_local_eval (scalarEnv_of_env he72_64) (u64_scalar_valid hstep_lt64))
                 (by simp [Scalar.Arithmetic.eval]) (by omega) (by omega)
-            obtain ⟨st2, hst2, hst2_val, hst2_nid, _, hst2_lpc, _, hst2_other, hst2_cpc⟩ :=
+            obtain ⟨st2, hst2, hst2_val, hst2_nid, hst2_na, hst2_lpc, _, hst2_other, hst2_cpc⟩ :=
               store_word8_root_ok st (st0.nextId + 3) u64Ty (u64Val (pc + step)) rfl hinv.valid
                 (u64_val_valid hpc_next_lt64) rfl rfl (by decide) rfl hinv.cell_pc
             let env73 := env72.set 73 (u64Val (pc + step))
@@ -1067,6 +1070,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
             have hinv2 : Loop2Inv st0 st2 codeView destsView code (pc + step) flags := {
               valid := hst2_val
               nextId_eq := by have := hinv.nextId_eq; omega
+              nextAddr_le := by have := hinv.nextAddr_le; omega
               code_reg := hinv.code_reg.stored hst2
               dests_reg := hinv.dests_reg.stored hst2
               code_rep := represents_of_lookup_eq hinv.code_rep (hst2_other _ (by omega))
@@ -1077,14 +1081,14 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
               cell_pc := hst2_cpc
               pres := fun id hid hne => (hst2_other id (by omega)).trans (hinv.pres id hid hne)
             }
-            obtain ⟨stF, envF, hvF, hnidF, hcrF, hdrF, hcrepF, hdrepF, hpresF, htail⟩ :=
+            obtain ⟨stF, envF, hvF, hnidF, hnaF, hcrF, hdrF, hcrepF, hdrepF, hpresF, htail⟩ :=
               ih (pc + step) flags st2 env35 hpc_next_le (by omega)
                 (by simp [env35, env44, env55, env74, env73, env72, env65, env68, env67, env66, env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he1])
                 (by simp [env35, env44, env55, env74, env73, env72, env65, env68, env67, env66, env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he6])
                 (by simp [env35, env44, env55, env74, env73, env72, env65, env68, env67, env66, env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he9])
                 (by simp [env35, env44, env55, env74, env73, env72, env65, env68, env67, env66, env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31])
                 hinv2
-            refine ⟨stF, envF, hvF, hnidF, hcrF, hdrF, hcrepF, by simpa only [hfin_eq] using hdrepF, hpresF, ?_⟩
+            refine ⟨stF, envF, hvF, hnidF, hnaF, hcrF, hdrF, hcrepF, by simpa only [hfin_eq] using hdrepF, hpresF, ?_⟩
             unfold loop2Body
             apply steps_block
             apply steps_bind (prim_load_eval (ref_local_eval he31 (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
@@ -1135,7 +1139,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
             rw [hrem_pos]
             simp only [EthLib.Execution.Evm.markJumpDestsFrom, hpc_lt, ↓reduceDIte, hnop, hop_njd, ↓reduceIte]
             exact markJumpDestsFrom_fuel_irrel code _ _ (pc + 1) flags (by omega) (by omega)
-          obtain ⟨st2, hst2, hst2_val, hst2_nid, _, hst2_lpc, _, hst2_other, hst2_cpc⟩ :=
+          obtain ⟨st2, hst2, hst2_val, hst2_nid, hst2_na, hst2_lpc, _, hst2_other, hst2_cpc⟩ :=
             store_word8_root_ok st (st0.nextId + 3) u64Ty (u64Val (pc + 1)) rfl hinv.valid
               (u64_val_valid hpc1_lt64) rfl rfl (by decide) rfl hinv.cell_pc
           have hshort : ∃ env57,
@@ -1204,6 +1208,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
           have hinv2 : Loop2Inv st0 st2 codeView destsView code (pc + 1) flags := {
             valid := hst2_val
             nextId_eq := by have := hinv.nextId_eq; omega
+            nextAddr_le := by have := hinv.nextAddr_le; omega
             code_reg := hinv.code_reg.stored hst2
             dests_reg := hinv.dests_reg.stored hst2
             code_rep := represents_of_lookup_eq hinv.code_rep (hst2_other _ (by omega))
@@ -1214,14 +1219,14 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
             cell_pc := hst2_cpc
             pres := fun id hid hne => (hst2_other id (by omega)).trans (hinv.pres id hid hne)
           }
-          obtain ⟨stF, envF, hvF, hnidF, hcrF, hdrF, hcrepF, hdrepF, hpresF, htail⟩ :=
+          obtain ⟨stF, envF, hvF, hnidF, hnaF, hcrF, hdrF, hcrepF, hdrepF, hpresF, htail⟩ :=
             ih (pc + 1) flags st2 env35 (by omega) (by omega)
               (by simp [env35, env44, env55, env78, env77, env76, env_set_ne, he57_1])
               (by simp [env35, env44, env55, env78, env77, env76, env_set_ne, he57_6])
               (by simp [env35, env44, env55, env78, env77, env76, env_set_ne, he57_9])
               (by simp [env35, env44, env55, env78, env77, env76, env_set_ne, he57_31])
               hinv2
-          refine ⟨stF, envF, hvF, hnidF, hcrF, hdrF, hcrepF, by simpa only [hfin_eq] using hdrepF, hpresF, ?_⟩
+          refine ⟨stF, envF, hvF, hnidF, hnaF, hcrF, hdrF, hcrepF, by simpa only [hfin_eq] using hdrepF, hpresF, ?_⟩
           unfold loop2Body
           apply steps_block
           apply steps_bind (prim_load_eval (ref_local_eval he31 (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
@@ -1265,7 +1270,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
           (by simp only [Scalar.Comparison.eval]; exact decide_eq_false (by omega))
       let env37 := env36.set 37 (.scalar (.bool false))
       let env33 := env37.set 33 (.scalar .unit)
-      refine ⟨st, env33, hinv.valid, hinv.nextId_eq, hinv.code_reg, hinv.dests_reg, hinv.code_rep,
+      refine ⟨st, env33, hinv.valid, hinv.nextId_eq, hinv.nextAddr_le, hinv.code_reg, hinv.dests_reg, hinv.code_rep,
         by simpa only [hfin] using hinv.dests_rep, hinv.pres, ?_⟩
       unfold loop2Body
       apply steps_block
@@ -1291,6 +1296,8 @@ theorem mark_jump_dests_eq_ethlib (state : State) (codeView destsView : ByteArra
     ∃ fuel after,
       Generated.fn_mark_jump_dests.runFuel fuel args state = .finished (.ok (.scalar .unit)) after ∧
       after.valid = true ∧
+      after.nextAddress ≤ state.nextAddress + 64 ∧
+      ByteArray.Region after destsView true ∧
       ByteArray.Represents after codeView (fun k => (EthLib.Base.byteAt code k).toBitVec) ∧
       ByteArray.Represents after destsView
         (fun k => if EthLib.Execution.Evm.isValidJumpDest (EthLib.Execution.Evm.validJumpDestinations code) k
@@ -1385,9 +1392,9 @@ theorem mark_jump_dests_eq_ethlib (state : State) (codeView destsView : ByteArra
       (by simp [env11, env10, env_set_ne, env_set_self])
       hinv1_0
   -- Allocate & initialize slot 31 (pc = 0)
-  obtain ⟨stA4, ha4, hvA4, hnidA4, _, _, hluA4, hcA4⟩ :=
+  obtain ⟨stA4, ha4, hvA4, hnidA4, hnaA4, _, hluA4, hcA4⟩ :=
     alloc_word8_ok stL1 u64Ty rfl hinvL1.valid hinvL1.nextAddr_pos (by have := hinvL1.nextAddr_le; omega)
-  obtain ⟨stS4, hs4, hvS4, hnidS4, _, hlwS4, _, hluS4, hcS4⟩ :=
+  obtain ⟨stS4, hs4, hvS4, hnidS4, hnaS4, hlwS4, _, hluS4, hcS4⟩ :=
     store_word8_root_ok stA4 (state.nextId + 3) u64Ty (u64Val 0) rfl hvA4
       (u64_val_valid (by omega : 0 < 2 ^ 64)) rfl rfl (by decide) rfl
       (by rw [hinvL1.nextId_eq] at hcA4; exact hcA4)
@@ -1397,6 +1404,7 @@ theorem mark_jump_dests_eq_ethlib (state : State) (codeView destsView : ByteArra
   have hinv2_0 : Loop2Inv state stS4 codeView destsView code 0 (Vector.replicate code.size false) := {
     valid := hvS4
     nextId_eq := by have := hinvL1.nextId_eq; omega
+    nextAddr_le := by have := hinvL1.nextAddr_le; omega
     code_reg := region_of_lookup_eq hinvL1.code_reg (hpres_S4_L1 _ (by omega))
     dests_reg := region_of_lookup_eq hinvL1.dests_reg (hpres_S4_L1 _ (by omega))
     code_rep := represents_of_lookup_eq hinvL1.code_rep (hpres_S4_L1 _ (by omega))
@@ -1416,7 +1424,7 @@ theorem mark_jump_dests_eq_ethlib (state : State) (codeView destsView : ByteArra
   let env31 := envL1.set 31 (.pointer (.pointer true false u64Ty) ⟨state.nextId + 3, 0⟩)
   let env32 := env31.set 32 (.scalar .unit)
   -- Execute Loop 2 to completion
-  obtain ⟨stF, envF, hvF, hnidF, hcrF, hdrF, hcrepF, hdrepF, hpresF, hstepsL2⟩ :=
+  obtain ⟨stF, envF, hvF, hnidF, hnaF, hcrF, hdrF, hcrepF, hdrepF, hpresF, hstepsL2⟩ :=
     loop2_exec state codeView destsView code args (.ret (.constant (.scalar .unit))) []
       hcode_len hdests_len hlen_lt hdisj hcode_lt hdests_lt code.size 0 (Vector.replicate code.size false)
       stS4 env32 (Nat.zero_le _) (by omega)
@@ -1474,8 +1482,11 @@ theorem mark_jump_dests_eq_ethlib (state : State) (codeView destsView : ByteArra
       simp [EthLib.Execution.Evm.isValidJumpDest, EthLib.Execution.Evm.validJumpDestinations,
         Array.getD, hk_lt]
     simpa only [hk_lt, ↓reduceDIte, his] using hd
+  have hafter_na : after.nextAddress ≤ state.nextAddress + 64 := hnaF
+  have hafter_dests_reg : ByteArray.Region after destsView true :=
+    region_of_lookup_eq hdrF (cleanup_state_lookup_lt stF state.nextId _ hdests_lt)
   have hafter_pres : ∀ id < state.nextId, id ≠ destsView.address.allocation → after.heap.lookup id = state.heap.lookup id :=
     fun id hid hne => (cleanup_state_lookup_lt stF state.nextId id hid).trans (hpresF id hid hne)
-  exact ⟨fuel, after, hrun, hafter_val, hafter_code, hafter_dests, hafter_pres⟩
+  exact ⟨fuel, after, hrun, hafter_val, hafter_na, hafter_dests_reg, hafter_code, hafter_dests, hafter_pres⟩
 
 end GuillotineEthLib.JumpDestLoop

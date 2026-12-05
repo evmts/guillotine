@@ -85,7 +85,7 @@ def hostCategoryOfByte (op : UInt8) : Option HostCategory :=
   else none
 
 /-- EthLib's own instruction-table classification for a decoded Fusaka opcode. -/
-private def ethLibHostCategoryOfOp (op : Op) : Option HostCategory :=
+def ethLibHostCategoryOfOp (op : Op) : Option HostCategory :=
   if (environmentStep (Meter := Nat) .fusaka op).isSome then some .envRead
   else if op == .keccak256 then some .keccak
   else if (accountStep (Meter := Nat) .fusaka op).isSome then some .accountRead
@@ -199,13 +199,14 @@ theorem hostRefinesEthLib_iff_categories {H : Type} {bound : Nat}
       exact hcats cat st b h e hrel hworld hwithin hpc hcat
 
 /-- Fixed-capacity host refinement obligation restricted to a single opcode category `cat`. -/
-def HostCategoryRefinesFixedCap (cap : Nat) (cat : HostCategory) {H : Type} {bound : Nat}
+def HostCategoryRefinesFixedCap (cap maxBudget : Nat) (cat : HostCategory) {H : Type} {bound : Nat}
     (WorldRel : H → Evm .fusaka Nat → Prop)
     (runChild : MessageRunner .fusaka Nat bound)
     (hostStep : ConcreteHostStep H) : Prop :=
   ∀ (st : State) (b : FrameBuffers) (h : H) (e : Evm .fusaka Nat),
     FrameRel st b e 4096 →
     b.memCap = cap →
+    e.gas + memoryGasCost e.memory.size ≤ maxBudget →
     WorldRel h e →
     ∀ (hwithin : GasMeter.gasHeld e.gas ≤ bound),
     e.pc < e.code.size →
@@ -225,26 +226,26 @@ def HostCategoryRefinesFixedCap (cap : Nat) (cat : HostCategory) {H : Type} {bou
           OutcomeRefinesEthLib WorldRel out (.ok e')
 
 /-- Fixed-capacity modular decomposition of `HostRefinesEthLibFixedCap` across the 6 categories. -/
-theorem hostRefinesEthLibFixedCap_iff_categories (cap : Nat) {H : Type} {bound : Nat}
+theorem hostRefinesEthLibFixedCap_iff_categories (cap maxBudget : Nat) {H : Type} {bound : Nat}
     (WorldRel : H → Evm .fusaka Nat → Prop)
     (runChild : MessageRunner .fusaka Nat bound)
     (hostStep : ConcreteHostStep H) :
-    HostRefinesEthLibFixedCap cap WorldRel runChild hostStep ↔
-      (∀ cat : HostCategory, HostCategoryRefinesFixedCap cap cat WorldRel runChild hostStep) := by
+    HostRefinesEthLibFixedCap cap maxBudget WorldRel runChild hostStep ↔
+      (∀ cat : HostCategory, HostCategoryRefinesFixedCap cap maxBudget cat WorldRel runChild hostStep) := by
   constructor
-  · intro hhost cat st b h e hrel hcap hworld hwithin hpc hcat
+  · intro hhost cat st b h e hrel hcap hbud hworld hwithin hpc hcat
     have hpart := (host_opcode_partition (byteAt e.code e.pc)).1
     have hhb : isHostByte (byteAt e.code e.pc) = true := by
       rw [← hpart, hcat]; rfl
-    exact hhost st b h e hrel hcap hworld hwithin hpc hhb
-  · intro hcats st b h e hrel hcap hworld hwithin hpc hhb
+    exact hhost st b h e hrel hcap hbud hworld hwithin hpc hhb
+  · intro hcats st b h e hrel hcap hbud hworld hwithin hpc hhb
     have hpart := (host_opcode_partition (byteAt e.code e.pc)).1
     cases hcat : hostCategoryOfByte (byteAt e.code e.pc) with
     | none =>
       rw [hcat] at hpart
       simp [hhb] at hpart
     | some cat =>
-      exact hcats cat st b h e hrel hcap hworld hwithin hpc hcat
+      exact hcats cat st b h e hrel hcap hbud hworld hwithin hpc hcat
 
 /-! ## 3. Pure Concrete Multi-Frame Operational Semantics (Zero `EthLib` Types) -/
 
