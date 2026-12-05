@@ -1367,7 +1367,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         voltaire.ZERO_ADDRESS,
     );
     defer vm.deinit();
-    try configureJit(Vm, vm, opts.jit_threshold, opts.jit_capacity);
+    try configureJit(Vm, vm, opts.jit_threshold, opts.jit_capacity, opts.jit_cost_weighted);
 
     var out_buf: [16384]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
@@ -1590,7 +1590,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     if (opts.json_out) |path| {
         const json_data = try std.fmt.allocPrint(
             allocator,
-            "{{\"threads\":{d},\"jit\":{},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1}}}\n",
+            "{{\"threads\":{d},\"jit\":{},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"realistic_warm_ms\":{d:.2},\"realistic_warm_gas\":{d},\"realistic_warm_mgas\":{d:.1},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1}}}\n",
             .{
                 opts.threads,
                 opts.jit,
@@ -1605,6 +1605,9 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
                 last_stats.actual_gas_total,
                 last_stats.expected_gas_total,
                 cold_ms,
+                realistic_warm_ms,
+                rw_stats.realistic_warm_gas,
+                realistic_warm_mgas,
                 median_ms,
                 mean_ms,
                 min_ms,
