@@ -1,14 +1,16 @@
 # Guillotine ↔ `ethereum/EthLib` Formal Verification Audit Guide
 
-This document is the reviewer guide for `GuillotineEthLib`: a machine-checked Lean 4 (`v4.35.0`) refinement proof connecting Guillotine's actual **Zean-lifted Zig 0.17.1** non-JIT EVM interpreter (`src/core/verified_evm*.zig`) directly to the canonical Ethereum Foundation Lean 4 EVM specification (**`ethereum/EthLib`**, `EthLib.Execution.Evm.step .fusaka`).
+This document is the technical audit guide for `GuillotineEthLib`: a machine-checked Lean 4 (`v4.35.0`) refinement proof connecting Guillotine's actual **Zean-lifted Zig 0.17.1** non-JIT EVM interpreter (`src/core/verified_evm*.zig` and `markJumpDests`) directly to the canonical Ethereum Foundation Lean 4 EVM specification (**`ethereum/EthLib`**, `EthLib.Execution.Evm`, `Fork.fusaka`).
 
-An external Lean reviewer does **not** need to read the ~34,000 lines of proof tactics to audit what is proved. Everything that affects soundness sits in:
+An external Lean reviewer does **not** need to read the ~42,000 lines of proof tactics to audit what is proved. Everything that affects soundness sits in five compact, self-contained files:
 
-1. **Pinned dependencies** ([`lakefile.toml`](../lakefile.toml))
-2. **Zean AIR capture & correspondence check** ([`zean.json`](../../../zean.json), `zean . --check`, and `GuillotineZean.EvmStep.Generated.functions_correspondence`)
-3. **The 251-line connecting specification** ([`RefinementSpec.lean`](RefinementSpec.lean))
-4. **The top-level theorem statements** ([`StepRefinement.lean`](StepRefinement.lean))
-5. **The kernel axiom audit** ([`GuillotineEthLib.lean`](../GuillotineEthLib.lean))
+1. **Flagship theorem statements (2-minute entrypoint)**: [`MainTheorem.lean`](MainTheorem.lean) (389 LOC)
+2. **Connecting specification**: [`RefinementSpec.lean`](RefinementSpec.lean) (289 LOC)
+3. **Pure concrete operational semantics & assume-guarantee host contracts**:
+   - Single-frame: [`HostComposition.lean`](HostComposition.lean) (`GuillotineFrameExec`, `HostRefinesEthLib`, `HostRefinesEthLibFixedCap`, `MemGrowRefinesEthLib`)
+   - Multi-frame call/create tree: [`MessageRefinement.lean`](MessageRefinement.lean) (`ConcreteExec`, `GuillotineMessageExec`, `GuillotineCreateExec`, `MessageSystemRefinesEthLib`, 6-category host decomposition)
+4. **Constructive non-vacuity & concrete end-to-end witness**: [`NonVacuity.lean`](NonVacuity.lean) (`frameRel_init_via_markJumpDests`, `hostRefinesEthLibFixedCap_inhabited`, `memGrowRefinesEthLib_mainnet_inhabited`, `e2e_mixed_host_and_zig_program`)
+5. **Pinned dependencies, AIR freshness, and kernel axiom audit**: [`lakefile.toml`](../lakefile.toml), [`zean.json`](../../../zean.json) (`zean . --check`), and [`GuillotineEthLib.lean`](../GuillotineEthLib.lean) (164 `#audit_proof` theorems, zero `sorryAx`, zero custom axioms)
 
 ---
 
@@ -23,121 +25,109 @@ An external Lean reviewer does **not** need to read the ~34,000 lines of proof t
 
 ---
 
-## 2. What Is Proved (End-to-End Statements)
+## 2. Architecture of the Guarantee (Addressing the Host-Boundary Critique)
 
-All 28 functions in `GuillotineZean.EvmStep.Generated.functions` (captured directly from `src/core/verified_evm.zig`, `src/core/verified_evm_ops.zig`, `src/core/verified_evm_mem.zig`, and `verify/zean/evm_step.zig`) are proved with **zero `sorry`** and **zero custom axioms** (only Lean's standard logical axioms: `propext`, `Classical.choice`, `Quot.sound`).
+An earlier revision stopped at the first `statusHostOp` / `statusMemCapExceeded` yield, leaving the host boundary open ("once you reach a host op, the theorem stops"). The current proof closes that gap end-to-end via an **assume-guarantee composition** directly against vanilla `EthLib.Execution.Evm.runFrame`, `EthLib.Execution.Evm.processMessage`, and `EthLib.Execution.Evm.processCreateMessage`:
 
-### 2.1 Single-Step Refinement (`fn_evm_step`, id 25)
+### 2.1 Zero-`EthLib` Concrete Operational Semantics
 
-In [`StepRefinement.lean`](StepRefinement.lean):
+Both [`HostComposition.lean`](HostComposition.lean) (`GuillotineFrameExec`) and [`MessageRefinement.lean`](MessageRefinement.lean) (`ConcreteExec`, `GuillotineMessageExec`, `GuillotineCreateExec`) define the operational semantics of the composed machine using **only concrete Zean AIR execution (`Steps Generated.functions ... fn_evm_run ...`), concrete buffer loads, and abstract host/memory-grower callbacks (`H`, `M`, `W`)**. No `EthLib` types appear anywhere in the concrete operational semantics.
 
-```lean
-theorem zig_evm_step_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
-    (hrel : FrameRel st b e 4096) :
-    ∃ status after,
-      status < 256 ∧
-      Steps Generated.functions
-        (start Generated.functions FunctionId.fn_evm_step (stepArgs b) st .reuse)
-        (.finished (.ok (u8Val status)) after) ∧
-      StepOutcomeRel st after b status e 4096
-```
+Every concrete operational semantics relation is proved **deterministic** (`frame_exec_deterministic`, `message_exec_deterministic`, `create_exec_deterministic`), and Zean-lifted Zig `fn_evm_run` is proved **fault-free / memory-safe** (`evm_run_safe` via `MemoryCallMachine.Safe`).
 
-A fuel-indexed `MemoryCallMachine.run` corollary (`zig_evm_step_run_refines_ethlib`) is also proved.
+### 2.2 Single-Frame Refinement Against Vanilla `EthLib.Execution.Evm.runFrame`
 
-### 2.2 Multi-Step Execution Loop Refinement & Guaranteed Termination (`fn_evm_run`, id 27)
+Assuming the concrete host callback refines a single EthLib step at host opcodes (`HostRefinesEthLib`, equivalently decomposed by `host_contract_iff_six_categories` into 6 orthogonal opcode categories):
 
-In [`StepRefinement.lean`](StepRefinement.lean):
+- **General dynamic-buffer version (`frame_refines_ethlib_runFrame`)**: Composing Zean-lifted Zig `fn_evm_run` with any `HostRefinesEthLib` handler and any `MemGrowRefinesEthLib` grower terminates and produces the exact `EthLib.Execution.Evm.runFrame` outcome (remaining gas, output bytes, normal/revert/exceptional/abort status, and host world state).
+- **Mainnet fixed-16 MiB version (`frame_mainnet_refines_ethlib_runFrame`, `frame_mainnet_sound`)**: With a fixed 16 MiB buffer (`b.memCap = maxAlignedMemCap = 0xFFFFE0`) and frame gas budget `e.gas + memoryGasCost e.memory.size ≤ mainnetMaxGas = 538_443_775` (~15× mainnet's 36M block gas limit), **no dynamic memory-grower assumption is needed**: `fixedCapOogMemGrower` (which simply returns `.outOfGas` on `statusMemCapExceeded`) suffices because `mainnet_mem_cap_exceeded_is_outOfGas` proves any memory growth past `0xFFFFE0` requires strictly more than `538_443_775` gas under Ethereum's quadratic memory cost formula.
 
-```lean
-inductive EthLibRunRel : Evm .fusaka Nat → Evm .fusaka Nat → Prop where
-  | refl (e : Evm .fusaka Nat) : EthLibRunRel e e
-  | step {e e1 e2 : Evm .fusaka Nat} :
-      EthLib.Execution.Evm.step .fusaka e = .ok (.next e1) →
-      EthLibRunRel e1 e2 →
-      EthLibRunRel e e2
+### 2.3 Recursive Multi-Frame `processMessage` / `processCreateMessage` Refinement
 
-theorem zig_evm_run_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
-    (hrel : FrameRel st b e 4096) :
-    ∃ status after eLast sLast,
-      status < 256 ∧
-      status ≠ statusRunning ∧
-      Steps Generated.functions
-        (start Generated.functions FunctionId.fn_evm_run (stepArgs b) st .reuse)
-        (.finished (.ok (u8Val status)) after) ∧
-      EthLibRunRel e eLast ∧
-      FrameRel sLast b eLast 4096 ∧
-      StepOutcomeRel sLast after b status eLast 4096
-```
+In [`MessageRefinement.lean`](MessageRefinement.lean), `processMessage_refines_ethlib`, `processCreateMessage_refines_ethlib`, and their zero-reallocation mainnet counterparts `processMessage_mainnet_refines_ethlib` / `processCreateMessage_mainnet_refines_ethlib` prove by strong mutual induction on `2 * m.gas` / `2 * m.gas + 1` that composing Zean-lifted Zig `fn_evm_run` with a local single-step multi-frame host system (`MessageSystemRefinesEthLib`) refines canonical:
 
-Termination is proved by strong induction on `EthLib.Execution.Evm.measure` (`2 * e.gas + e.running.toNat`) using EthLib's `EthLib.Execution.Evm.step_decreases .fusaka`. A fuel-indexed corollary (`zig_evm_run_fuel_refines_ethlib`) is also proved.
+- `EthLib.Execution.Evm.processMessage .fusaka` (arbitrary nested `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`/`CREATE`/`CREATE2`, precompiles, and state rollback on revert or exceptional halt), and
+- `EthLib.Execution.Evm.processCreateMessage .fusaka` (`prepareCreation`, nested initcode execution, and `depositCode` EIP-2/170/3541).
 
-### 2.3 Complete Fusaka/Osaka 256-Opcode Partition
+### 2.4 Exact Kernel-Certified 256-Byte Fusaka Partition & 6 Host Categories
 
-`GuillotineEthLib.StepBase.fusaka_opcode_partition` (`decide +kernel` over all `Fin 256`) certifies that `verified_evm.evmStep` classifies every byte `0x00..0xff` identically to `EthLib.Execution.Evm.Op.ofByte .fusaka`:
+`fusaka_256_opcode_accounting` and `host_category_partition` (`decide +kernel` over all `Fin 256`) certify an exact partition of all 256 opcode bytes in exact agreement with `EthLib.Execution.Evm.Op.ofByte .fusaka` and EthLib's own instruction dispatch tables:
 
-- **Verified in-kernel (117 opcodes + implicit OOB `STOP`)**:
-  - Halting: `STOP` (`0x00`), implicit OOB `STOP` (`pc ≥ code.size`), `RETURN` (`0xf3`), `REVERT` (`0xfd`), and every invalid opcode byte (`Op.ofByte .fusaka byte = none`).
-  - Arithmetic (`0x01..0x0b`): `ADD`, `MUL`, `SUB`, `DIV`, `SDIV`, `MOD`, `SMOD`, `ADDMOD`, `MULMOD`, `EXP` (including Fusaka byte-length gas), `SIGNEXTEND`.
-  - Comparison & Bitwise (`0x10..0x1e`): `LT`, `GT`, `SLT`, `SGT`, `EQ`, `ISZERO`, `AND`, `OR`, `XOR`, `NOT`, `BYTE`, `SHL`, `SHR`, `SAR`, `CLZ` (EIP-7939 / Osaka-Fusaka).
-  - Stack (`0x50`, `0x5f..0x9f`): `POP`, `PUSH0..PUSH32`, `DUP1..DUP16`, `SWAP1..SWAP16`.
-  - Control Flow (`0x56..0x5b`): `JUMP`, `JUMPI`, `PC`, `MSIZE`, `GAS`, `JUMPDEST`.
-  - Memory (`0x51..0x53`, `0x5e`): `MLOAD`, `MSTORE`, `MSTORE8`, `MCOPY` (EIP-5656, overlapping forward/backward moves).
-  - Call/Code/Return Data (`0x35..0x39`, `0x3d..0x3e`): `CALLDATALOAD`, `CALLDATASIZE`, `CALLDATACOPY`, `CODESIZE`, `CODECOPY`, `RETURNDATASIZE`, `RETURNDATACOPY` (including EIP-211 out-of-bounds halt).
-- **Delegated to host boundary (`statusHostOp = 10`, caller heap bit-for-bit unchanged)**:
-  - `KECCAK256` (`0x20`), environment/account/block queries (`0x30..0x34`, `0x3a..0x3c`, `0x3f`, `0x40..0x4a`), storage & transient storage (`0x54`, `0x55`, `0x5c`, `0x5d`), logs (`0xa0..0xa4`), calls/creates/selfdestruct (`0xf0..0xf2`, `0xf4`, `0xf5`, `0xfa`, `0xff`).
+| Partition Class | Byte Count | Details |
+|---|---:|---|
+| **In-kernel (Zean-lifted Zig `verified_evm`)** | **112** | `STOP` (plus implicit OOB `STOP`), `ADD..SIGNEXTEND`, `LT..CLZ` (EIP-7939), `CALLDATALOAD..CODECOPY`, `RETURNDATASIZE/COPY` (EIP-211), `POP`, `MLOAD/MSTORE/MSTORE8`, `JUMP/JUMPI/PC/MSIZE/GAS/JUMPDEST`, `MCOPY` (EIP-5656), `PUSH0..PUSH32`, `DUP1..DUP16`, `SWAP1..SWAP16`, `RETURN`, `REVERT` |
+| **Host boundary (`statusHostOp = 10`)** | **37** | Decomposed via `host_contract_iff_six_categories` into 6 orthogonal categories: `envRead` (15), `keccak` (1), `accountRead` (5), `storage` (4: `SLOAD`/`SSTORE`/`TLOAD`/`TSTORE`), `log` (5: `LOG0..LOG4`), `callOrSelfdestruct` (7: `CREATE`, `CALL`, `CALLCODE`, `DELEGATECALL`, `CREATE2`, `STATICCALL`, `SELFDESTRUCT`) |
+| **Invalid opcodes (in-kernel halt)** | **107** | Every byte where `Op.ofByte .fusaka b = none` halts in-kernel with `statusInvalidOpcode = 8` and `regs[regGas] = 0` |
+| **Total** | **256** | `112 + 37 + 107 = 256` and `15 + 1 + 5 + 4 + 5 + 7 = 37` |
 
-### 2.4 Standalone Kernel Equivalences & JUMPDEST Analysis
+### 2.5 Constructive Non-Vacuity & Concrete End-to-End Witness
 
-In addition to the 28-function `EvmStep` call-machine refinement, `GuillotineEthLib` proves direct Zean-lifted Zig AIR → EthLib equivalences for standalone kernels (`CoreOps`, `WordOps`, `WordOpsExt`, `WordOpsClz`, `LoopOps`, `JumpDestLoop`), including `mark_jump_dests_eq_ethlib` which proves Guillotine's `markJumpDests` loop computes the exact `EthLib.Execution.Evm.validJumpDestinations` bitmap required by `FrameRel.jdConsistent` / `FrameRel.jdEq`.
+Assume-guarantee theorems can hide vacuously false hypotheses. [`NonVacuity.lean`](NonVacuity.lean) constructively rules out vacuity across every single assumption in the stack (using zero choice in the concrete constructions):
+
+1. **`frameRel_mkFrameState`**: Constructs a concrete 7-allocation, aligned, pairwise-disjoint Zean `Memory.State` satisfying `FrameRel` for any valid `EthLib` frame.
+2. **`init_frame_via_zig_markJumpDests`**: Starts from an **uninitialized** `validJd` buffer (`cells := []`), executes Guillotine's actual Zean-lifted Zig `fn_mark_jump_dests`, and proves the resulting heap satisfies `FrameRel` for `EthLib.Execution.Evm.startFrame`.
+3. **`host_contract_inhabited_37_opcodes`**: Constructs an explicit choice-free `refHostStep` (via `reconstructEvm` + `mkFrameState`) and proves it satisfies `WorldRelLocal RefWorldRel` and `HostRefinesEthLibFixedCap maxAlignedMemCap mainnetMaxGas` across **all 37 Fusaka host opcodes**.
+4. **`memGrow_contract_inhabited_mainnet`**: Proves both `fixedCapOogMemGrower` (at 16 MiB) and a concrete dynamic resizer (from any cap `< 16 MiB` to `16 MiB`) inhabit the memory-growth contract for all mainnet frames.
+5. **`concrete_mixed_host_and_zig_witness`**: Executes the concrete mixed Host + Zig program `CALLVALUE; PUSH1 42; ADD; PUSH0; MSTORE; PUSH1 32; PUSH0; RETURN` (`callvalue = 100`, `gas = 1000`) starting from raw uninitialized `validJd` through actual Zean-lifted Zig `fn_mark_jump_dests` and `GuillotineFrameExec`, proving it terminates with exact output `142` (`0x00..008e`, 32 bytes) and exact remaining gas `979`.
 
 ---
 
-## 3. Reviewer Walkthrough of `RefinementSpec.lean` (251 LOC)
+## 3. Spec Bugs & Weaknesses Surfaced and Fixed During Verification
 
-Reviewers should inspect [`RefinementSpec.lean`](RefinementSpec.lean) line by line to check for vacuity or overly weak postconditions:
+A key question for any formal-verification effort is what issues the verification process actually uncovered. While Guillotine's extensive differential fuzzing and EEST suites meant no runtime EVM bugs were found in `src/core/verified_evm*.zig`, tightening the proof against `EthLib` surfaced **four real specification/documentation weaknesses** that we fixed and closed in Lean:
+
+1. **Vacuous `statusMemCapExceeded` postcondition (closed in `RefinementSpec.lean` & `MemCapAnalysis.lean`)**:
+   The initial `StepOutcomeRel` only required `FrameRel s' b e` and `CallerHeapUnchanged s s'` when Zig returned `statusMemCapExceeded (11)`. That meant a broken interpreter that always returned `11` without changing state would trivially satisfy `StepOutcomeRel`! We closed this hole by adding `MemNeedsGrowth e b.memCap` to `StepOutcomeRel`: Zig may only return `11` when the current instruction is an in-kernel memory opcode whose requested range actually exceeds `b.memCap` (`inKernelMemRanges e = some rs ∧ b.memCap < ceil32 (off + sz)`). Combined with `MemCapAnalysis.mainnet_memNeedsGrowth_is_outOfGas`, this also proves `11` is mathematically equivalent to `OutOfGas` at 16 MiB on mainnet.
+2. **Coarse exceptional-halt postcondition (closed in `RefinementSpec.lean` & all step dispatchers)**:
+   The initial `StepOutcomeRel` only required `∃ err, step = .error err ∧ ¬ err.aborts` for statuses `4..9`, without checking that Zig's status code matched EthLib's error constructor. We added `ExceptionalStatusMatches status err` enforcing exact 1-to-1 classification (`4 ↔ .outOfGas`, `5 ↔ .stackUnderflow`, `6 ↔ .stackOverflow`, `7 ↔ .invalidJumpDestination`, `8 ↔ .invalidOpcode _`, `9 ↔ .outOfBoundsRead`) across every dispatcher proof.
+3. **Unrealizable `HostRefinesEthLibFixedCap` hypothesis caught during non-vacuity proof (fixed in `HostComposition.lean` & `MessageRefinement.lean`)**:
+   While constructively proving `hostRefinesEthLibFixedCap_inhabited` in `NonVacuity.lean`, we discovered that the first draft of `HostRefinesEthLibFixedCap` omitted the frame budget precondition `e.gas + memoryGasCost e.memory.size ≤ maxBudget`. Without that precondition, a hostile state with `e.gas = 2^64 - 1` can legally expand memory past 16 MiB in a single host opcode (`KECCAK256`, `EXTCODECOPY`, `LOG*`, `CALL*`, `CREATE*`), making fixed-16 MiB `FrameRel` preservation mathematically impossible (`memLen ≤ maxAlignedMemCap` fails)! Adding the budget precondition (already conserved universally by `MemCapAnalysis.ethlib_step_preserves_gas_plus_memCost`) made the contract both sound and constructively inhabited.
+4. **Inaccurate hand-counted opcode count in prior `AUDIT.md` (fixed via kernel certificate)**:
+   The earlier `AUDIT.md` informally stated "117 non-host opcodes" by hand-counting. Certifying the exact Fusaka 256-byte table with `decide +kernel` (`fusaka_opcode_counts`) established the exact counts: **112** in-kernel opcodes + **37** host opcodes + **107** invalid opcode bytes = **256** (plus implicit OOB `STOP` when `pc ≥ code.size`).
+
+---
+
+## 4. Reviewer Walkthrough of `RefinementSpec.lean` (289 LOC)
+
+Reviewers should inspect [`RefinementSpec.lean`](RefinementSpec.lean) line by line:
 
 1. **Concrete memory layout (`FrameBuffers`, `regPtr`, `stackPtr`, `*BytePtr`, lines 54–105)**:
    Maps the 7 raw Zig pointers (`regs: [*]u64`, `stack: [*]u256`, `mem: [*]u8`, `code: [*]const u8`, `validJd: [*]const u8`, `calldata: [*]const u8`, `returndata: [*]const u8`) to Zean's typed memory addresses (`u64` stride 8B, `u256` stride 32B, `u8` stride 1B).
 2. **Abstraction invariant (`FrameRel`, lines 143–208)**:
-   - Explicit bounds: `e.pc < 2^32`, `e.gas < 2^64`, `e.memory.size % 32 = 0`, `e.memory.size ≤ b.memCap ≤ 0xFFFFFF`, `b.memCap % 32 = 0`, `e.code.size ≤ 0xFFFFFF`, `e.message.data.size < 2^32`, `e.returnData.size < 2^32`.
+   - Bounds: `e.pc < 2^32`, `e.gas < 2^64`, `e.memory.size % 32 = 0`, `e.memory.size ≤ b.memCap ≤ 0xFFFFFF`, `b.memCap % 32 = 0`, `e.code.size ≤ 0xFFFFFF`, `e.message.data.size < 2^32`, `e.returnData.size < 2^32`.
    - Live typed Zean memory regions for all 7 buffers, with pairwise disjointness between mutable allocations (`regs`, `stack`, `mem`) and all read-only buffers.
    - Exact LIFO stack correspondence: Zig `stack[sp - 1 - i]` = EthLib `e.stack.val[i]` for all `i < e.stack.val.length`.
    - Exact byte-for-byte correspondence for `memory`, `code`, `validJumpDestinations`, `calldata`, and `returndata`.
-   - Stack allocation headroom: `s.nextAddress + 4096 < Memory.addressLimit` (Zean's `.reuse` resource policy reclaims callee stack allocations on return).
-3. **Step outcome relation (`StepOutcomeRel`, lines 217–250)**:
-   - `statusRunning (0)`: `EthLib.Execution.Evm.step .fusaka e = .ok (.next e')` AND full `FrameRel s' b e' headroom` is re-established.
-   - `statusStop (1)`: `step = .ok (.next e')`, `e'.running = false`, `e'.error = none`, `e'.output = .empty`, and Zig `regs[regGas] = e'.gas`.
-   - `statusRet (2)` / `statusRevert (3)`: `step = .ok (.next e')`, `e'.running = false`, `e'.error = none` (resp. `some .revert`), `regs[regGas] = e'.gas`, `regs[regOutOffset] = off`, `regs[regOutSize] = sz`, and `MemSliceEq s' b off sz e'.output` (byte-for-byte output match).
-   - `statusHostOp (10)`: `e.pc < e.code.size`, `isHostByte (byteAt e.code e.pc) = true`, `FrameRel s' b e headroom`, AND `CallerHeapUnchanged s s'` (zero caller-heap side effects before handing off to host).
-   - `statusMemCapExceeded (11)`: `FrameRel s' b e headroom` AND `CallerHeapUnchanged s s'` (zero caller-heap side effects, allowing the caller to grow `mem` past `b.memCap` and retry the step).
-   - Any other status (`4..9`: OOG, stack underflow/overflow, invalid jump, invalid opcode, `RETURNDATACOPY` OOB): `∃ err, step .fusaka e = .error err ∧ ¬ err.aborts` AND `regs[regGas] = 0`.
-   - **Notable subtlety for reviewers**: In the exceptional-halt branch (`4..9`), `StepOutcomeRel` asserts that `step` returned a non-aborting `.error err` and that Zig zeroed remaining gas (`regs[regGas] = 0`), matching EVM consensus semantics where all exceptional halts are observationally indistinguishable at the frame boundary (consume all gas, revert state changes, empty return data). It does **not** assert bijection between Zig's internal diagnostic codes `4..9` and EthLib's `EvmError` constructors (though each dispatcher proof actually derives the matching EthLib `EvmError` constructor).
+   - Stack allocation headroom: `s.nextAddress + 4096 < Memory.addressLimit` (Zean's `.reuse` resource policy reclaims callee stack frames on return).
+3. **Tightened outcome relation (`ExceptionalStatusMatches`, `MemNeedsGrowth`, `StepOutcomeRel`, lines 212–288)**:
+   - `statusRunning (0)`: `EthLib.Execution.Evm.step .fusaka e = .ok (.next e')` and `FrameRel s' b e' headroom`.
+   - `statusStop (1)`: `step = .ok (.next e')`, `e'.running = false`, `e'.error = none`, `e'.output = .empty`, and `regs[regGas] = e'.gas`.
+   - `statusRet (2)` / `statusRevert (3)`: `step = .ok (.next e')`, `e'.running = false`, `e'.error = none` (resp. `some .revert`), `regs[regGas] = e'.gas`, `regs[regOutOffset] = off`, `regs[regOutSize] = sz`, and `MemSliceEq s' b off sz e'.output`.
+   - `statusHostOp (10)`: `e.pc < e.code.size`, `isHostByte (byteAt e.code e.pc) = true`, `FrameRel s' b e headroom`, and `CallerHeapUnchanged s s'`.
+   - `statusMemCapExceeded (11)`: **`MemNeedsGrowth e b.memCap`**, `FrameRel s' b e headroom`, and `CallerHeapUnchanged s s'`.
+   - Exceptional halt (`4..9`): `∃ err, step .fusaka e = .error err ∧ ¬ err.aborts ∧ ExceptionalStatusMatches status err` and `regs[regGas] = 0`.
 
 ---
 
-## 4. Complete `#audit_proof` Inventory (104 Kernel-Audited Theorems)
+## 5. Complete `#audit_proof` Inventory (164 Kernel-Audited Theorems)
 
-[`verify/lean/GuillotineEthLib.lean`](../GuillotineEthLib.lean) runs Zean's `#audit_proof` command over:
+[`verify/lean/GuillotineEthLib.lean`](../GuillotineEthLib.lean) runs Zean's `#audit_proof` command (verifying existence + dependence solely on Lean's standard axioms `propext`, `Classical.choice`, `Quot.sound`) over **164 theorems**:
 
-- **30 AIR decoding correspondence certificates** (`EvmStep.Generated.functions_correspondence` covering all 28 functions + 27 `EvmWordOps` + 3 `EvmLoopOps`).
-- **43 standalone kernel equivalence theorems** (`CoreOps` 14, `WordOps` 19, `WordOpsExt` 5, `WordOpsClz` 2, `LoopOps` 2, `JumpDestLoop` 1).
-- **31 full EVM step & run refinement theorems** covering every single function id `0..27` in `EvmStep.Generated.functions`:
-  - `StepBase`: `fusaka_opcode_partition`, `call_haltError` (0), `call_chargeGas` (1)
-  - `StepPureOpsA`: `call_opSdiv` (2), `call_opSmod` (3), `call_opAddmod` (5), `call_opSignextend` (9), `call_opSar` (12)
-  - `StepPureOpsB`: `call_opMulmod` (6), `call_opExpByteLen` (7), `call_opExp` (8), `call_opClz` (11)
-  - `StepArithCmp`: `call_stepArithBasic` (4), `call_stepArithExt` (10)
-  - `StepCmpBitwise`: `call_stepCmpBitwise` (13)
-  - `StepStackCtrl`: `call_loadBeWord` (14)
-  - `StepStack`: `call_stepStack` (15)
-  - `StepCtrl`: `call_stepControlFlow` (16)
-  - `StepMemHelpers`: `call_chargeGasAndGrowMem` (17), `call_storeBeWord` (18), `call_memmoveBytes` (19), `call_copyFromBufZeroPadded` (22)
-  - `StepMemData`: `call_stepMcopy` (20), `call_stepMemory` (21)
-  - `StepDataOps`: `call_stepDataOps` (23)
-  - `StepRefinement`: `call_evmStep` (24), `zig_evm_step_refines_ethlib` (25), `zig_evm_step_run_refines_ethlib` (25), `call_evmRun` (26), `zig_evm_run_refines_ethlib` (27), `zig_evm_run_fuel_refines_ethlib` (27)
+| Section | Count | Modules & Coverage |
+|---|---:|---|
+| 1. Zean AIR decoding correspondence | 30 | `EvmStep.Generated.functions_correspondence` (all 28 functions, 1) + 26 `EvmWordOps` + 3 `EvmLoopOps` |
+| 2. Standalone kernel equivalences | 43 | `CoreOps` (14), `WordOps` (19), `WordOpsExt` (5), `WordOpsClz` (2), `LoopOps` (2), `JumpDestLoop` (`mark_jump_dests_eq_ethlib`, 1) |
+| 3. Full 28-function `verified_evm` → `step .fusaka` refinement | 31 | `StepBase` (3), `StepPureOpsA` (5), `StepPureOpsB` (4), `StepArithCmp` (2), `StepCmpBitwise` (1), `StepStackCtrl` (1), `StepStack` (1), `StepCtrl` (1), `StepMemHelpers` (4), `StepMemData` (2), `StepDataOps` (1), `StepRefinement` (6: `call_evmStep`, `zig_evm_step_refines_ethlib`, `zig_evm_step_run_refines_ethlib`, `call_evmRun`, `zig_evm_run_refines_ethlib`, `zig_evm_run_fuel_refines_ethlib`) |
+| 4. Quadratic memory-gas bounds & locality | 8 | `MemCapAnalysis` (`memoryGasCost_past_maxAlignedMemCap`, `extendMemory_cost_and_aligned`, `extendMemory_covers`, `memNeedsGrowth_gas_lower_bound`, `memNeedsGrowth_implies_ethlib_outOfGas`, `mainnet_memNeedsGrowth_is_outOfGas`, `inKernel_step_preserves_hostFields`, `ethlib_step_preserves_gas_plus_memCost`) |
+| 5. Host-composed single-frame refinement | 8 | `HostComposition` (`memSliceEq_unique`, `steps_finished_unique`, `guillotineFrameExec_deterministic`, `evm_run_fault_free`, `guillotine_runFrame_refines_ethlib`, `guillotine_runFrame_sound`, `guillotine_runFrame_mainnet_refines_ethlib`, `guillotine_runFrame_mainnet_sound`) |
+| 6. 6-category host decomposition & multi-frame trees | 15 | `MessageRefinement` (`host_opcode_partition`, `fusaka_opcode_counts`, `hostRefinesEthLib_iff_categories`, `hostRefinesEthLibFixedCap_iff_categories`, 3 determinism theorems, 8 `processMessage`/`processCreateMessage` general + mainnet refinement & soundness theorems) |
+| 7. Constructive non-vacuity & concrete E2E witness | 7 | `NonVacuity` (`frameRel_mkFrameState`, `frameRel_init_via_markJumpDests`, `refWorldRel_local`, `reconstructEvm_eq`, `hostRefinesEthLibFixedCap_inhabited`, `memGrowRefinesEthLib_mainnet_inhabited`, `e2e_mixed_host_and_zig_program`) |
+| 8. Reviewer entrypoint re-exports | 22 | `MainTheorem` (all 22 flagship theorems re-exported in one clean file) |
+| **Total** | **164** | **0 `sorry`, 0 custom axioms** |
 
 ---
 
-## 5. Trusted Computing Base (Explicit Assumptions)
+## 6. Trusted Computing Base (Explicit Assumptions)
 
 A proof is only as strong as its trusted base. We trust:
 
@@ -147,30 +137,30 @@ A proof is only as strong as its trusted base. We trust:
    - Its Zig 0.17.1 AIR capture hook (`after-sema-before-legalize`) and JSON schema decoder.
    - Its Lean `MemoryCallMachine` / `MemoryAir` / `Scalar` operational semantics (including `ResourcePolicy.reuse` stack reclamation).
 4. **Zig 0.17.1 backend / LLVM codegen**: Zean captures AIR before LLVM legalization and native code generation; backend miscompilations in Zig/LLVM are outside scope.
-5. **Caller buffer contract**: The host invoking `verified_evm.evmStep` / `evmRun` must supply valid, disjoint, aligned buffers satisfying `FrameRel`, handle `statusMemCapExceeded` by growing `mem` and retrying, and execute host opcodes (`statusHostOp`) faithfully against EthLib's state/call/create/log/keccak semantics.
+5. **Assume-guarantee host interface**: For the host-composed single-frame and multi-frame theorems, the concrete host implementation handling the 37 host opcodes (`envRead`, `keccak`, `accountRead`, `storage`, `log`, `callOrSelfdestruct`) and message setup/rollback/code-deposit is assumed to satisfy `HostRefinesEthLib` / `MessageSystemRefinesEthLib` (constructively proved satisfiable by `NonVacuity.lean`, and empirically checked by 3-way differential tests in `test/differential/verified_evm_differential_test.zig`).
 
 ---
 
-## 6. Explicit Non-Claims (What This Proof Does NOT Cover)
+## 7. Explicit Non-Claims (What This Proof Does NOT Cover)
 
 To avoid overstating our guarantees, this verification explicitly does **NOT** prove:
 
-- **Tier 1 TCO dispatch schedule (`src/frame/frame.zig`, `src/preprocessor/dispatch.zig`, fused synthetic handlers)**: Guillotine's high-throughput production interpreter uses a preprocessed dispatch schedule with fused superinstructions. Only `src/core/verified_evm*.zig` is directly lifted and proved against EthLib; equivalence between `verified_evm` and `DefaultEvm`/`MinimalEvm` is currently checked by differential tests and fuzzing, not Lean proof.
-- **Tier 2 native JIT (`src/jit/`)**: The AArch64 / x86_64 register-allocated JIT emits native machine code at runtime. Verifying it would require formal AArch64 + x86_64 ISA semantics and OS/W^X memory models in Lean 4, which are out of scope.
-- **Host-boundary opcodes & multi-frame call tree**: `KECCAK256`, state/storage/transient-storage access, warm/cold EIP-2929 accounting, logs, `CALL`/`STATICCALL`/`DELEGATECALL`/`CALLCODE`/`CREATE`/`CREATE2`/`SELFDESTRUCT`, and transaction/block envelope rules live outside `verified_evm` (handled by the enclosing host `Evm`).
+- **Concrete Zig host implementation of the 37 host opcodes**: `HostComposition.lean` and `MessageRefinement.lean` prove exact refinement against `EthLib.runFrame` / `processMessage` / `processCreateMessage` *assuming* the host satisfies the local single-step contract (and `NonVacuity.lean` proves that contract is constructively inhabited), but Guillotine's actual Zig `Database`/`Journal`/`AccessList`/EIP-2929 host code in `src/storage/` and `src/evm.zig` is not yet Zean-lifted into Lean.
+- **Tier 1 TCO dispatch schedule (`src/frame/frame.zig`, `src/preprocessor/dispatch.zig`, fused synthetic handlers)**: Guillotine's high-throughput production interpreter uses a preprocessed dispatch schedule with fused superinstructions. Only `src/core/verified_evm*.zig` and `markJumpDests` are directly Zean-lifted and proved against EthLib; equivalence between `verified_evm`, `DefaultEvm`, and `MinimalEvm` is tested via 3-way differential tests and fuzzing.
+- **Tier 2 native JIT (`src/jit/`)**: The AArch64 / x86_64 register-allocated JIT emits native machine code at runtime; verifying it would require formal AArch64 + x86_64 ISA semantics and OS/W^X memory models in Lean 4.
 - **Precompiles (`lib/voltaire`)**: Rust/C FFI cryptographic precompiles (ecrecover, sha256, ripemd160, modexp, bn254, blake2f, kzg, bls12-381) are outside Zean's Zig AIR model.
 
 ---
 
-## 7. How to Reproduce Independently
+## 8. How to Reproduce Independently
 
 ```bash
-# 1. Verify fresh Zig 0.17.1 AIR matches committed Generated.lean across all 9 Zean clients (zero drift)
+# 1. Verify fresh Zig 0.17.1 AIR matches committed Generated.lean across all Zean clients (zero drift)
 zean . --check --toolchain <path-to-zig-0.17.1-toolchain-report.json>
 
-# 2. Build and kernel-audit all 104 theorems in GuillotineEthLib (Lean v4.35.0)
-lake -d verify/lean build GuillotineEthLib
+# 2. Build and kernel-audit all 164 theorems in GuillotineEthLib (Lean v4.35.0)
+elan run leanprover/lean4:v4.35.0 lake -d verify/lean build --no-cache GuillotineEthLib
 
-# 3. Run Zig build, opcode differential tests, and verified_evm vs MinimalEvm differential tests
-zig build && zig build test-opcodes && zig build test-unit -Dtest-filter='verified_evm'
+# 3. Run Zig build, opcode differential tests, and 3-way verified_evm differential tests
+zig build && zig build test-opcodes && zig build test-integration -Dtest-filter='verified_evm'
 ```

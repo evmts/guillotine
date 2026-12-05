@@ -34,6 +34,7 @@ import GuillotineEthLib.MemCapAnalysis
 import GuillotineEthLib.HostComposition
 import GuillotineEthLib.MessageRefinement
 import GuillotineEthLib.NonVacuity
+import GuillotineEthLib.MainTheorem
 
 /-! ## 1. Zean-captured Zig 0.17.1 AIR decoding correspondence certificates -/
 
@@ -202,3 +203,28 @@ import GuillotineEthLib.NonVacuity
 #audit_proof "GuillotineEthLib.NonVacuity.hostRefinesEthLibFixedCap_inhabited" from ["GuillotineEthLib.NonVacuity"]
 #audit_proof "GuillotineEthLib.NonVacuity.memGrowRefinesEthLib_mainnet_inhabited" from ["GuillotineEthLib.NonVacuity"]
 #audit_proof "GuillotineEthLib.NonVacuity.e2e_mixed_host_and_zig_program" from ["GuillotineEthLib.NonVacuity"]
+
+/-! ## 8. Reviewer entrypoint (`MainTheorem.lean` flagship re-exports) -/
+
+#audit_proof "GuillotineEthLib.MainTheorem.evm_step_refines_ethlib" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.evm_run_refines_ethlib" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.evm_run_safe" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.mainnet_mem_cap_exceeded_is_outOfGas" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.frame_exec_deterministic" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.frame_refines_ethlib_runFrame" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.frame_mainnet_refines_ethlib_runFrame" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.frame_mainnet_sound" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.fusaka_256_opcode_accounting" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.host_category_partition" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.host_contract_iff_six_categories" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.host_fixed_cap_contract_iff_six_categories" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.message_exec_deterministic" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.create_exec_deterministic" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.processMessage_refines_ethlib" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.processCreateMessage_refines_ethlib" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.processMessage_mainnet_refines_ethlib" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.processCreateMessage_mainnet_refines_ethlib" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.init_frame_via_zig_markJumpDests" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.host_contract_inhabited_37_opcodes" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.memGrow_contract_inhabited_mainnet" from ["GuillotineEthLib.MainTheorem"]
+#audit_proof "GuillotineEthLib.MainTheorem.concrete_mixed_host_and_zig_witness" from ["GuillotineEthLib.MainTheorem"]
