@@ -1,7 +1,7 @@
 /* EVMC ABI v12 factory header for Guillotine (`libguillotine_evmc`).
  *
  * Compatible with EVMC v12 hosts (Erigon, Nethermind, Silkworm, Besu, evmc-vmtester).
- * If <evmc/evmc.h> is already included, this header declares only `evmc_create_guillotine`.
+ * If <evmc/evmc.h> is already included, this header only declares the factory functions.
  */
 #ifndef GUILLOTINE_EVMC_H
 #define GUILLOTINE_EVMC_H
@@ -137,6 +137,8 @@ struct evmc_vm {
 #endif
 
 struct evmc_vm *evmc_create_guillotine(void);
+/* Filename-derived factory used by evmc_load("libguillotine_evmc.so"). */
+struct evmc_vm *evmc_create_guillotine_evmc(void);
 
 #ifdef __cplusplus
 }

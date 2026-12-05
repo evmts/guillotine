@@ -62,6 +62,8 @@ pub const EvmConfig = struct {
     track_state_dump: bool = true,
     /// Maximum cached analyzed bytecode entries in DispatchCache (default 256).
     dispatch_cache_entries: usize = 256,
+    /// Let an embedding lend a same-type dispatch cache across message lifetimes.
+    borrow_dispatch_cache: bool = false,
     /// Maximum total bytes kept by DispatchCache (default 32 MiB).
     dispatch_cache_bytes: usize = 32 * 1024 * 1024,
 

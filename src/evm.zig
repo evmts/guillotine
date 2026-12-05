@@ -242,6 +242,7 @@ pub fn Evm(config: EvmConfig) type {
         large_stack_worker: ?*native_stack.Worker = null,
         /// Analyzed deployed code by code hash. See `DispatchCache`.
         dispatch_cache: DispatchCache,
+        borrowed_dispatch: if (config.borrow_dispatch_cache) ?*DispatchCache else void,
         /// Buffers for publishing one block of a block schedule; see `BlockScratch`.
         block_scratch: BlockScratch,
         /// Contracts marked for self-destruction (cold - only used in old hardforks)
@@ -363,6 +364,7 @@ pub fn Evm(config: EvmConfig) type {
             self.native_stack_limit = 0;
             self.large_stack_worker = null;
             self.dispatch_cache.initInPlace(allocator);
+            self.borrowed_dispatch = if (config.borrow_dispatch_cache) null else {};
             self.block_scratch = if (comptime cold_tier0_enabled) BlockScratch.init(allocator) else {};
             self.self_destruct = SelfDestruct.init(allocator);
             self.touched_addresses = std.AutoHashMap(primitives.Address, void).init(allocator);
@@ -3126,6 +3128,11 @@ pub fn Evm(config: EvmConfig) type {
 
         /// Analyses of deployed code, keyed by code hash.
         ///
+        inline fn activeDispatch(self: *Self) *DispatchCache {
+            if (comptime config.borrow_dispatch_cache) return self.borrowed_dispatch orelse &self.dispatch_cache;
+            return &self.dispatch_cache;
+        }
+
         /// A call to a contract whose code hash is cached skips bytecode validation,
         /// schedule construction and jump table construction entirely. Entries are
         /// allocated from the EVM's general allocator, not the call arena, so they
@@ -3672,13 +3679,13 @@ pub fn Evm(config: EvmConfig) type {
         ) Baseline.Blocks.Error!PromotedSchedule {
             if (comptime cold_tier0_enabled) {
                 if (code_hash) |hash| {
-                    const entry = self.dispatch_cache.acquire(hash, code, null) catch |err| return switch (err) {
+                    const entry = self.activeDispatch().acquire(hash, code, null) catch |err| return switch (err) {
                         error.AllocationError => error.AllocationError,
                         else => error.AnalysisInvariant,
                     };
                     if (entry) |hit| {
                         const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
-                        self.dispatch_cache.hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
+                        self.activeDispatch().hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
                         return .{ .blocks = &hit.blocks, .cached_entry = @ptrCast(hit), .local_owned = false };
                     }
                 }
@@ -3689,7 +3696,7 @@ pub fn Evm(config: EvmConfig) type {
 
         pub fn releasePromotedSchedule(self: *Self, entry_ptr: *anyopaque) void {
             const entry: *DispatchCache.Entry = @ptrCast(@alignCast(entry_ptr));
-            self.dispatch_cache.release(entry);
+            self.activeDispatch().release(entry);
         }
 
         const FrameTermination = error{ Stop, Return, SelfDestruct };
@@ -3760,6 +3767,21 @@ pub fn Evm(config: EvmConfig) type {
             is_static: bool,
             initial_depth: u11,
         ) CallResult {
+            return self.executePreFundedCode(.{ .bytes = code_bytes, .hash = null }, input, gas, address, caller, value, is_static, initial_depth);
+        }
+
+        /// Execute code whose optional hash the caller obtained from the same bytes.
+        pub fn executePreFundedCode(
+            self: *Self,
+            code: Code,
+            input: []const u8,
+            gas: u64,
+            address: primitives.Address,
+            caller: primitives.Address,
+            value: u256,
+            is_static: bool,
+            initial_depth: u11,
+        ) CallResult {
             if (initial_depth > config.max_call_depth) return CallResult.failed(gas);
             const saved_depth = self.depth;
             self.depth = initial_depth;
@@ -3774,7 +3796,7 @@ pub fn Evm(config: EvmConfig) type {
                 return CallResult.failed(0);
             };
             const result = self.execute_frame(
-                .{ .bytes = code_bytes, .hash = null },
+                code,
                 input,
                 gas,
                 address,
@@ -3876,35 +3898,35 @@ pub fn Evm(config: EvmConfig) type {
                 }
                 const hash = code.hash orelse break :cached null;
                 const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
-                if (self.dispatch_cache.hints_initialized) {
-                    const hint = self.dispatch_cache.hints[index];
+                if (self.activeDispatch().hints_initialized) {
+                    const hint = self.activeDispatch().hints[index];
                     if (hint != DispatchCache.no_hint) {
-                        if (self.dispatch_cache.slots[hint]) |entry| {
+                        if (self.activeDispatch().slots[hint]) |entry| {
                             if (std.mem.eql(u8, &entry.hash, &hash) and entry.code_len == code.bytes.len) {
                                 entry.pins += 1;
                                 entry.referenced = true;
-                                self.dispatch_cache.hits += 1;
+                                self.activeDispatch().hits += 1;
                                 break :cached entry;
                             }
                         }
                     }
                 }
                 if (comptime cold_tier0_enabled) {
-                    if (self.dispatch_cache.lookupOnly(hash, code.bytes.len)) |hit| {
-                        self.dispatch_cache.hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
+                    if (self.activeDispatch().lookupOnly(hash, code.bytes.len)) |hit| {
+                        self.activeDispatch().hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
                         break :cached hit;
                     }
-                    if (!self.dispatch_cache.seenColdBefore(hash)) break :cached null;
+                    if (!self.activeDispatch().seenColdBefore(hash)) break :cached null;
                 }
                 // The first call of a code caches its entry: an empty block schedule
                 // in builds that start in Tier 0, the whole schedule otherwise.
-                const entry = try self.dispatch_cache.acquire(hash, code.bytes, null);
+                const entry = try self.activeDispatch().acquire(hash, code.bytes, null);
                 if (entry) |hit| {
-                    self.dispatch_cache.hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
+                    self.activeDispatch().hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
                 }
                 break :cached entry;
             };
-            defer if (cached) |entry| self.dispatch_cache.release(entry);
+            defer if (cached) |entry| self.activeDispatch().release(entry);
 
             var frame_analysis: ?Analysis = null;
             defer if (frame_analysis) |*owned| owned.deinit();
@@ -4025,15 +4047,15 @@ pub fn Evm(config: EvmConfig) type {
             code_hash: [32]u8,
             code_bytes: []const u8,
         ) ?*DispatchCache.Entry {
-            if (!self.dispatch_cache.hints_initialized) return null;
+            if (!self.activeDispatch().hints_initialized) return null;
             const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
-            const hint = self.dispatch_cache.hints[index];
+            const hint = self.activeDispatch().hints[index];
             if (hint == DispatchCache.no_hint) return null;
-            const entry = self.dispatch_cache.slots[hint] orelse return null;
+            const entry = self.activeDispatch().slots[hint] orelse return null;
             if (!std.mem.eql(u8, &entry.hash, &code_hash) or entry.code_len != code_bytes.len) return null;
             entry.pins += 1;
             entry.referenced = true;
-            self.dispatch_cache.hits += 1;
+            self.activeDispatch().hits += 1;
             return entry;
         }
 
@@ -4080,13 +4102,13 @@ pub fn Evm(config: EvmConfig) type {
                 if (comptime cold_tier0_enabled) {
                     if (entry.blocks.start == null) {
                         @branchHint(.cold);
-                        self.dispatch_cache.release(entry);
+                        self.activeDispatch().release(entry);
                         return self.nestedStaticFallback(caller, to, input, gas, out_buf);
                     }
                 }
                 break :blk entry;
             } else null;
-            defer if (cached) |entry| self.dispatch_cache.release(entry);
+            defer if (cached) |entry| self.activeDispatch().release(entry);
 
             const gas_cast = std.math.cast(Frame.GasType, gas) orelse {
                 self.failHost(error.GasExceedsFrameCapacity);
