@@ -115,11 +115,23 @@ pub const Emitter = struct {
         return self.buf.items;
     }
 
-    fn byte(self: *Emitter, b: u8) Error!void {
+    inline fn byte(self: *Emitter, b: u8) Error!void {
+        const len = self.buf.items.len;
+        if (len < self.buf.capacity) {
+            self.buf.items.ptr[len] = b;
+            self.buf.items.len = len + 1;
+            return;
+        }
         try self.buf.append(self.allocator, b);
     }
 
-    fn imm32(self: *Emitter, value: i32) Error!void {
+    inline fn imm32(self: *Emitter, value: i32) Error!void {
+        const len = self.buf.items.len;
+        if (len + 4 <= self.buf.capacity) {
+            std.mem.writeInt(i32, self.buf.items.ptr[len..][0..4], value, .little);
+            self.buf.items.len = len + 4;
+            return;
+        }
         var raw: [4]u8 = undefined;
         std.mem.writeInt(i32, &raw, value, .little);
         try self.buf.appendSlice(self.allocator, &raw);

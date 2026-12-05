@@ -70,7 +70,7 @@ const Tier1OnlyWorkerEvm = WorkerEvmOf(Tier1OnlyEvmConfig);
 /// chosen on the command line. `Evm` would otherwise create the cache on first
 /// use with the comptime `jit_hot_threshold`. Does nothing for an `Evm` without
 /// the JIT.
-fn configureJit(comptime Vm: type, vm: *Vm, threshold: u32, capacity: usize) !void {
+fn configureJit(comptime Vm: type, vm: *Vm, threshold: u32, capacity: usize, cost_weighted: bool) !void {
     if (comptime Vm.JitBridge == void) return;
     const Bridge = Vm.JitBridge;
     if (comptime !Bridge.supported) return error.JitUnsupported;
@@ -78,6 +78,8 @@ fn configureJit(comptime Vm: type, vm: *Vm, threshold: u32, capacity: usize) !vo
     vm.jit_bridge.cache = try Bridge.jit.JitCache.init(vm.allocator, .{
         .capacity = capacity,
         .hot_threshold = @max(threshold, 1),
+        .bytes_per_hit = if (cost_weighted) 128 else 0,
+        .min_code_bytes = if (cost_weighted) 64 else 0,
         .options = Bridge.options,
         // The database stores code under its keccak256.
         .content_addressed = true,
@@ -98,7 +100,7 @@ fn createWorker(
     errdefer allocator.destroy(vm);
     vm.* = try W.init(allocator, db, info, context, 0, voltaire.ZERO_ADDRESS);
     errdefer vm.deinit();
-    try configureJit(W, vm, jit_threshold, jit_capacity);
+    try configureJit(W, vm, jit_threshold, jit_capacity, false);
     return vm;
 }
 const Address = voltaire.Address.Address;
@@ -289,6 +291,7 @@ const CliOpts = struct {
     jit_threshold: u32 = JitEvmConfig.jit_hot_threshold,
     /// Maximum compiled programs retained per VM JIT cache.
     jit_capacity: usize = JitEvmConfig.jit_cache_capacity,
+    jit_cost_weighted: bool = false,
     /// Disable bytecode fusion optimizations (interpreter ablation).
     no_fusion: bool = false,
     /// Disable Tier 0 cold baseline interpreter (always compile Tier 1 dispatch).
@@ -402,6 +405,9 @@ fn parseCli(args: []const []const u8) !CliOpts {
             opts.json_out = args[i];
         } else if (std.mem.eql(u8, a, "--jit")) {
             opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-cost-weighted")) {
+            opts.jit = true;
+            opts.jit_cost_weighted = true;
         } else if (std.mem.eql(u8, a, "--jit-threshold")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -607,6 +613,8 @@ fn populateFromTruePrestate(db: *evm.Database, bundle: *const Bundle, pre: *cons
 
 const ReplayStats = struct {
     elapsed_ns: u64,
+    realistic_warm_ns: u64 = 0,
+    realistic_warm_gas: u64 = 0,
     reexecutions: u64,
     tx_count: usize,
     status_matches: usize,
@@ -1178,9 +1186,13 @@ fn replayAllBlocks(
     var err_buf: [4096]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(io, &err_buf);
 
+    const split_idx = bundle.blocks.len / 2;
+    var t_split: u64 = 0;
+    var realistic_warm_gas: u64 = 0;
     const t0 = nowNs(io);
 
     for (bundle.blocks, 0..) |blk, bi| {
+        if (bi == split_idx) t_split = nowNs(io);
         if (bi > 0) {
             std.mem.copyBackwards([32]u8, block_hashes[1..], block_hashes[0..255]);
             block_hashes[0] = blk.parent_hash;
@@ -1220,6 +1232,7 @@ fn replayAllBlocks(
 
             tx_count += 1;
             actual_gas_total += r.gas_used;
+            if (bi >= split_idx) realistic_warm_gas += r.gas_used;
             expected_gas_total += tx.expected_gas_used;
             const s_ok = r.success == tx.expected_status;
             const g_ok = r.gas_used == tx.expected_gas_used;
@@ -1248,9 +1261,13 @@ fn replayAllBlocks(
         }
     }
 
-    const elapsed_ns = nowNs(io) -| t0;
+    const t_end = nowNs(io);
+    const elapsed_ns = t_end -| t0;
+    const realistic_warm_ns = if (t_split > 0) t_end -| t_split else elapsed_ns;
     return .{
         .elapsed_ns = elapsed_ns,
+        .realistic_warm_ns = realistic_warm_ns,
+        .realistic_warm_gas = realistic_warm_gas,
         .reexecutions = phases.reexecutions,
         .phases = phases,
         .tx_count = tx_count,
@@ -1457,7 +1474,10 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     const median_ms: f64 = @as(f64, @floatFromInt(median_ns)) / 1_000_000.0;
     const mean_ms: f64 = mean_ns / 1_000_000.0;
     const min_ms: f64 = @as(f64, @floatFromInt(times_ns[0])) / 1_000_000.0;
-    const cold_ms: f64 = if (have_cold) @as(f64, @floatFromInt(cold_stats.elapsed_ns)) / 1_000_000.0 else median_ms;
+    const cold_ms: f64 = if (have_cold) @as(f64, @floatFromInt(cold_stats.elapsed_ns)) / 1_000_000.0 else @as(f64, @floatFromInt(last_stats.elapsed_ns)) / 1_000_000.0;
+    const rw_stats = if (have_cold) cold_stats else last_stats;
+    const realistic_warm_ms: f64 = @as(f64, @floatFromInt(rw_stats.realistic_warm_ns)) / 1_000_000.0;
+    const realistic_warm_mgas: f64 = if (rw_stats.realistic_warm_ns > 0) (@as(f64, @floatFromInt(rw_stats.realistic_warm_gas)) * 1_000.0) / @as(f64, @floatFromInt(rw_stats.realistic_warm_ns)) else 0;
     const ms_per_block: f64 = median_ms / @as(f64, @floatFromInt(bundle.blocks.len));
     const mgas_per_sec: f64 = (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(median_ns));
     const txs_per_sec: f64 = (@as(f64, @floatFromInt(last_stats.tx_count)) * 1_000_000_000.0) / @as(f64, @floatFromInt(median_ns));

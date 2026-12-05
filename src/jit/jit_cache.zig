@@ -30,6 +30,12 @@ pub const Program = compiler.Program;
 pub const Config = struct {
     capacity: usize = 64,
     hot_threshold: u32 = 2,
+    /// Optional bytecode-size cost scaling: when > 0, effective admission threshold is
+    /// `hot_threshold + code.len / bytes_per_hit` so large cold contracts wait until
+    /// reuse amortizes synchronous compile cost, while compact hot loops promote fast.
+    bytes_per_hit: u32 = 0,
+    /// Optional minimum bytecode length for JIT admission (skips tiny forwarding stubs).
+    min_code_bytes: u32 = 0,
     options: Options = .{},
     /// The caller guarantees that the hash it presents is a collision-resistant
     /// digest of the code (the EVM stores code under its keccak256). A compiled
@@ -476,8 +482,17 @@ pub fn Cache(comptime Backend: type) type {
             const htag = makeHotTag(hash, options_bits);
             const hot_slot = self.touchHot(htag);
             if (hot_slot.ineligible) return null;
+            if (self.config.min_code_bytes > 0 and code.len < self.config.min_code_bytes) {
+                hot_slot.ineligible = true;
+                return null;
+            }
             const candidate_hits = hot_slot.hits;
-            if (candidate_hits < self.config.hot_threshold) return null;
+            const size_penalty: u32 = if (self.config.bytes_per_hit > 0)
+                @intCast(code.len / self.config.bytes_per_hit)
+            else
+                0;
+            const eff_threshold: u32 = self.config.hot_threshold +| size_penalty;
+            if (candidate_hits < eff_threshold) return null;
 
             const is_full = self.count == self.entries.len;
             const victim_idx: u32 = if (is_full) self.selectVictim(candidate_hits) orelse {
@@ -517,7 +532,7 @@ pub fn Cache(comptime Backend: type) type {
 
         fn compile(self: *Self, code: []const u8, options: Options) Backend.Error!?Backend.Program {
             if (comptime !Backend.scratch_compiles) return Backend.compile(self.allocator, code, options);
-            defer _ = self.scratch.reset(.{ .retain_with_limit = 256 * 1024 });
+            defer _ = self.scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
             if (comptime Backend == NativeBackend) {
                 return compiler.compileInPool(self.scratch.allocator(), code, options, &self.exec_pool);
             }
