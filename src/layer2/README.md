@@ -1,15 +1,15 @@
 # `src/layer2`
 
-Base, OP Stack and Arbitrum Layer 2 execution rules running on fork-configured Guillotine `Evm` instances (Bedrock through Jovian).
+Base, OP Stack and Arbitrum Layer 2 execution rules running on fork-configured Guillotine `Evm` instances (Bedrock through Base Denim mainnet tip).
 
 ## Modules
 
 - **`layer2_config.zig`** — Comptime `Layer2Config` (`none | optimism | base | arbitrum`) so L1-only builds compile out all L2 code at zero cost.
 - **`mod.zig`** — Public module exports re-exported from `src/root.zig` as `layer2`.
-- **`executor.zig`** — Transaction boundary handling deposits, L1 data fees, operator fees, nonces, and host contracts.
-- **`evm_host.zig`** — Real EVM host driving `Evm.inner_call` across Bedrock through Jovian, including EIP-2930 access lists, EIP-7702 authorization lists on Isthmus/Jovian, fee-vault settlement, and EIP-7623 floors.
+- **`executor.zig`** — Transaction boundary handling deposits, L1 data fees, operator fees, nonces, automatic `L1Block` state loading (`executeFromState`/`executeBaseFromState`), and host contracts.
+- **`evm_host.zig`** — Real EVM host driving `Evm.inner_call` across Bedrock through Azul (Osaka), including EIP-2930 access lists, EIP-7702 authorization lists on Isthmus+, EIP-7825 gas caps (exempting deposits) and EIP-7951 P256VERIFY on Azul, fee-vault settlement, Canyon transitions, and EIP-7623 floors.
 - **`optimism/`** — OP Stack hardfork schedule, DA footprint, L1 cost, and system rules.
-- **`base/`** — Base Mainnet (`8453`) and Sepolia (`84532`) activation timestamps, fee settlement, and precompile overrides.
+- **`base/`** — Base Mainnet (`8453`) and Sepolia (`84532`) activation timestamps (through Azul), fee settlement, precompile overrides, full 25-contract predeploy registry (`predeploys.zig`), and irregular fork transitions (`transitions.zig`: Canyon CREATE2 deployer + Denim 200 ms `BaseTimeSchedule`).
 - **`arbitrum/`** — Arbitrum One (`42161`), Sepolia (`421614`) and Nova (`42170`): ArbOS versions, L1→L2 address aliasing, the ArbOS state model, the eight ArbOS precompiles, the 2D gas model, the six Arbitrum transaction types, and a real-EVM host (`arbitrum/host.zig`, reached as `evm_host.arbitrum_host`).
 - **`test_root.zig`** — Aggregator for `zig build test-layer2`.
 
@@ -37,5 +37,5 @@ Limits of the Arbitrum host:
 ## Invariants
 
 - Every fee and state-transition formula matches `op-revm` (OP Stack) and `base/base` (Base). For the configured chain IDs and ArbOS versions, the `arbChainID()` and `arbOSVersion()` methods follow the [pinned Nitro implementation](https://github.com/OffchainLabs/nitro/blob/ccc5c828d9ea22f161efc784bac4d4a6559b7e59/precompiles/ArbSys.go#L61-L69). Broader compatibility with Nitro fixtures remains unverified.
-- Unmodeled future Base upgrades (`Azul`, `Beryl`, `Cobalt`, `Denim`) return `error.UnmodeledBaseUpgrade` instead of silently falling back to Jovian.
+- Unmodeled future Base upgrades (`Everest`) return `error.UnmodeledBaseUpgrade` when scheduled instead of silently falling back to Denim.
 - `evm_host.zig` stays its own test artifact (never imported from `mod.zig` or `test_root.zig`). Run `zig build test-layer2` from repository root.

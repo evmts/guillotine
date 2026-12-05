@@ -36,6 +36,16 @@ pub const OpSpecId = enum(u8) {
     /// EIP-7951 P256VERIFY at 6900 gas, EIP-7883 ModExp, EIP-7939 CLZ) with Jovian
     /// L1/operator fees and precompile input limits. Maps to OSAKA.
     AZUL = 109,
+    /// Base Beryl. Adds native stateful precompiles (ActivationRegistry, PolicyRegistry V1,
+    /// B-20 factory and Asset/Stablecoin V1 tokens). Maps to OSAKA.
+    BERYL = 110,
+    /// Base Cobalt. Adds PolicyRegistry V2 (composite policies), B-20 V2 (seize & UI
+    /// multiplier), TxContext (0x8130..aa02), and NonceManager (0x8130..aa01) getters.
+    /// Maps to OSAKA.
+    COBALT = 111,
+    /// Base Denim (mainnet tip). Adds 200 ms subsecond blocks (BaseTime predeploy),
+    /// PolicyRegistry V3 (inverted policies), and B-20 V3 rules. Maps to OSAKA.
+    DENIM = 112,
 
     /// Latest modeled OP Stack spec. Matches op-revm's `#[default]`.
     pub const DEFAULT = OpSpecId.JOVIAN;
@@ -52,16 +62,19 @@ pub const OpSpecId = enum(u8) {
         .ISTHMUS,
         .JOVIAN,
         .AZUL,
+        .BERYL,
+        .COBALT,
+        .DENIM,
     };
 
-    /// Underlying Ethereum hardfork (op-revm `into_eth_spec` + base/base Azul -> Osaka).
+    /// Underlying Ethereum hardfork (op-revm `into_eth_spec` + base/base Azul+ -> Osaka).
     pub fn toEthHardfork(self: OpSpecId) Hardfork {
         return switch (self) {
             .BEDROCK, .REGOLITH => Hardfork.MERGE,
             .CANYON => Hardfork.SHANGHAI,
             .ECOTONE, .FJORD, .GRANITE, .HOLOCENE => Hardfork.CANCUN,
             .ISTHMUS, .JOVIAN => Hardfork.PRAGUE,
-            .AZUL => Hardfork.OSAKA,
+            .AZUL, .BERYL, .COBALT, .DENIM => Hardfork.OSAKA,
         };
     }
 
@@ -92,6 +105,9 @@ pub const OpSpecId = enum(u8) {
             .ISTHMUS => "isthmus",
             .JOVIAN => "jovian",
             .AZUL => "azul",
+            .BERYL => "beryl",
+            .COBALT => "cobalt",
+            .DENIM => "denim",
         };
     }
 };
@@ -107,6 +123,9 @@ test "OpSpecId discriminants match op-revm" {
     try std.testing.expectEqual(@as(u8, 107), OpSpecId.ISTHMUS.toInt());
     try std.testing.expectEqual(@as(u8, 108), OpSpecId.JOVIAN.toInt());
     try std.testing.expectEqual(@as(u8, 109), OpSpecId.AZUL.toInt());
+    try std.testing.expectEqual(@as(u8, 110), OpSpecId.BERYL.toInt());
+    try std.testing.expectEqual(@as(u8, 111), OpSpecId.COBALT.toInt());
+    try std.testing.expectEqual(@as(u8, 112), OpSpecId.DENIM.toInt());
 }
 
 test "OpSpecId ALL is strictly increasing" {
@@ -133,6 +152,9 @@ test "OpSpecId toEthHardfork matches op-revm into_eth_spec" {
     try std.testing.expectEqual(Hardfork.PRAGUE, OpSpecId.ISTHMUS.toEthHardfork());
     try std.testing.expectEqual(Hardfork.PRAGUE, OpSpecId.JOVIAN.toEthHardfork());
     try std.testing.expectEqual(Hardfork.OSAKA, OpSpecId.AZUL.toEthHardfork());
+    try std.testing.expectEqual(Hardfork.OSAKA, OpSpecId.BERYL.toEthHardfork());
+    try std.testing.expectEqual(Hardfork.OSAKA, OpSpecId.COBALT.toEthHardfork());
+    try std.testing.expectEqual(Hardfork.OSAKA, OpSpecId.DENIM.toEthHardfork());
 }
 
 test "OpSpecId isAtLeast is reflexive" {
@@ -146,4 +168,5 @@ test "OpSpecId names" {
     try std.testing.expectEqualStrings("bedrock", OpSpecId.BEDROCK.name());
     try std.testing.expectEqualStrings("jovian", OpSpecId.JOVIAN.name());
     try std.testing.expectEqualStrings("azul", OpSpecId.AZUL.name());
+    try std.testing.expectEqualStrings("denim", OpSpecId.DENIM.name());
 }

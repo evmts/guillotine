@@ -6,6 +6,7 @@ pub const fees = @import("fees.zig");
 pub const precompiles = @import("precompiles.zig");
 pub const predeploys = @import("predeploys.zig");
 pub const transitions = @import("transitions.zig");
+pub const native = @import("native/mod.zig");
 
 pub const BaseConfig = config.BaseConfig;
 pub const BaseChain = config.BaseChain;

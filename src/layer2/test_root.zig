@@ -15,6 +15,16 @@ comptime {
     _ = @import("base/precompiles.zig");
     _ = @import("base/predeploys.zig");
     _ = @import("base/transitions.zig");
+    _ = @import("base/native/mod.zig");
+    _ = @import("base/native/abi.zig");
+    _ = @import("base/native/context.zig");
+    _ = @import("base/native/storage.zig");
+    _ = @import("base/native/activation.zig");
+    _ = @import("base/native/policy.zig");
+    _ = @import("base/native/tx_context.zig");
+    _ = @import("base/native/b20_core.zig");
+    _ = @import("base/native/b20_factory.zig");
+    _ = @import("base/native/b20_token.zig");
     _ = @import("arbitrum/mod.zig");
     _ = @import("arbitrum/chain_config.zig");
     _ = @import("arbitrum/abi.zig");

@@ -36,6 +36,78 @@ pub const PrecompileOutput = struct {
     success: bool,
 };
 
+/// Call kind observed by a stateful native precompile.
+pub const StatefulCallKind = enum { call, staticcall, delegatecall, callcode };
+
+/// Execution outcome of a stateful native precompile.
+pub const StatefulPrecompileStatus = enum { success, revert, halt };
+
+/// Result of a stateful native precompile invocation.
+pub const StatefulPrecompileOutput = struct {
+    status: StatefulPrecompileStatus,
+    gas_used: u64,
+    refund: i64 = 0,
+    output: []const u8 = &.{},
+};
+
+/// Storage slot read returned by `StatefulHost.sload`.
+pub const StatefulSlotRead = struct {
+    value: u256,
+    original: u256,
+    is_cold: bool,
+};
+
+/// Account existence/code read returned by `StatefulHost.account_has_code`.
+pub const StatefulAccountRead = struct {
+    has_code: bool,
+    is_cold: bool,
+};
+
+/// Snapshot handle pairing EVM journal, database, access list, logs, and refund checkpoints.
+pub const StatefulSnapshot = struct {
+    journal_id: u64,
+    db_depth: usize,
+    logs_len: usize,
+    refund: u64,
+};
+
+/// Host operations exposed to stateful native precompiles (e.g. Base Beryl+ precompiles).
+pub const StatefulHost = struct {
+    context: *anyopaque,
+    sload: *const fn (ctx: *anyopaque, address: Address, slot: u256) anyerror!StatefulSlotRead,
+    sstore: *const fn (ctx: *anyopaque, address: Address, slot: u256, value: u256) anyerror!void,
+    tload: *const fn (ctx: *anyopaque, address: Address, slot: u256) anyerror!u256,
+    tstore: *const fn (ctx: *anyopaque, address: Address, slot: u256, value: u256) anyerror!void,
+    account_has_code: *const fn (ctx: *anyopaque, address: Address) anyerror!StatefulAccountRead,
+    install_marker: *const fn (ctx: *anyopaque, address: Address, code: []const u8) anyerror!bool,
+    emit_log: *const fn (ctx: *anyopaque, address: Address, topics: []const u256, data: []const u8) anyerror!void,
+    create_snapshot: *const fn (ctx: *anyopaque) anyerror!StatefulSnapshot,
+    revert_snapshot: *const fn (ctx: *anyopaque, snap: StatefulSnapshot) anyerror!void,
+};
+
+/// Full call context passed to a `StatefulPrecompileDispatcher`.
+pub const StatefulPrecompileCall = struct {
+    kind: StatefulCallKind,
+    address: Address,
+    caller: Address,
+    origin: Address,
+    value: u256,
+    is_static: bool,
+    gas_limit: u64,
+    chain_id: u64,
+    timestamp: u64,
+    input: []const u8,
+    allocator: std.mem.Allocator,
+    host: StatefulHost,
+};
+
+/// Optional per-instance dispatcher for stateful native precompiles (zero overhead when null).
+/// Returns null when `call.address` is not a stateful precompile.
+pub const StatefulPrecompileDispatcher = struct {
+    context: ?*anyopaque = null,
+    execute: *const fn (ctx: ?*anyopaque, call: StatefulPrecompileCall) anyerror!?StatefulPrecompileOutput,
+};
+
 pub const EvmConfig = struct {
     // Comptime known configuration of Eip and hardfork information
     // Default to the latest mainnet hardfork, OSAKA (Fusaka, December 2025).

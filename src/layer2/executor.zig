@@ -532,8 +532,15 @@ test "executor Base chain resolution covers both networks and fails closed" {
         const tx = Transaction{ .sender = Address.fromU256(1), .envelope = &.{1}, .gas_limit = 100, .fee = .{ .legacy = 3 }, .base_fee = 2, .to = Address.fromU256(2) };
         _ = try executeBase(&host, info, chain_id, chain.schedule().jovian, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
         try std.testing.expectEqual(OpSpecId.JOVIAN, host.configured.?);
+        var azul_tx = tx;
+        azul_tx.nonce = 1;
+        _ = try executeBase(&host, info, chain_id, chain.schedule().azul.?, azul_tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        try std.testing.expectEqual(OpSpecId.AZUL, host.configured.?);
+        var denim_tx = tx;
+        denim_tx.nonce = 2;
+        _ = try executeBase(&host, info, chain_id, chain.schedule().denim.?, denim_tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        try std.testing.expectEqual(OpSpecId.DENIM, host.configured.?);
         try std.testing.expectError(error.BeforeGenesis, executeBase(&host, info, chain_id, 0, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
-        try std.testing.expectError(error.UnmodeledBaseUpgrade, executeBase(&host, info, chain_id, chain.schedule().azul.?, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
         try std.testing.expectError(error.UnsupportedChain, executeBase(&host, info, 1, 0, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS));
     }
 }

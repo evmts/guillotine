@@ -315,12 +315,13 @@ test "seeded fuzz: EIP-1559 base fee bounds and Holocene/Jovian/Azul extraData r
         }
 
         // Holocene extraData roundtrip (9 bytes, version 0).
-        var holocene_buf: [HOLOCENE_EXTRA_DATA_LEN]u8 = undefined;
+        var holocene_buf: [JOVIAN_EXTRA_DATA_LEN]u8 = undefined;
         const h_encoded = encodeExtraData(&holocene_buf, .{
             .denominator = denominator,
             .elasticity = elasticity,
             .min_base_fee = null,
         });
+        try testing.expectEqual(@as(usize, HOLOCENE_EXTRA_DATA_LEN), h_encoded.len);
         const h_decoded = (try decodeExtraData(.HOLOCENE, h_encoded)).?;
         try testing.expectEqual(denominator, h_decoded.denominator);
         try testing.expectEqual(elasticity, h_decoded.elasticity);

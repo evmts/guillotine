@@ -4,7 +4,6 @@
 //! and needlefish `src/execution/evm/op.zig` + `src/execution/node/base_time.zig`.
 
 const std = @import("std");
-const primitives = @import("voltaire");
 const predeploys = @import("predeploys.zig");
 const hardforks = @import("hardforks.zig");
 
@@ -88,6 +87,48 @@ pub fn applyCanyonCreate2Deployer(db: anytype, comptime Account: type) !void {
 /// Denim subsecond block interval (200 ms).
 pub const DENIM_BLOCK_INTERVAL_MS: u64 = 200;
 
+/// EIP-1967 proxy storage slots for BaseTime (0x4200...0030).
+pub const BASE_TIME_IMPLEMENTATION_SLOT: u256 =
+    0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
+pub const BASE_TIME_ADMIN_SLOT: u256 =
+    0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
+pub const BASE_TIME_MILLIS_PART_SLOT: u256 = 0;
+
+const base_time_hex = @embedFile("base_time.hex");
+/// Canonical BaseTime implementation runtime bytecode (base/base `bytecode/base-time.hex`).
+pub const BASE_TIME_IMPLEMENTATION_CODE: [base_time_hex.len / 2]u8 = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: [base_time_hex.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, base_time_hex) catch @compileError("invalid base_time.hex");
+    break :blk out;
+};
+
+pub const BaseTimeTransitionError = error{
+    BaseTimeMissingProxy,
+    BaseTimeCodelessProxy,
+    BaseTimeUnexpectedProxyAdmin,
+};
+
+fn addressWord(bytes: [20]u8) u256 {
+    return std.mem.readInt(u160, &bytes, .big);
+}
+
+/// Denim pre-block transition: install BaseTime implementation at `0xc0d3...0030` and
+/// link the proxy at `0x4200...0030` once (idempotent if already linked).
+pub fn ensureBaseTimePredeploy(db: anytype, comptime Account: type) !void {
+    const proxy_bytes = predeploys.BASE_TIME.bytes;
+    if ((try db.get_storage(proxy_bytes, BASE_TIME_IMPLEMENTATION_SLOT)) != 0) return;
+    const proxy = (try db.get_account(proxy_bytes)) orelse return error.BaseTimeMissingProxy;
+    if (!proxy.has_code()) return error.BaseTimeCodelessProxy;
+    const admin = try db.get_storage(proxy_bytes, BASE_TIME_ADMIN_SLOT);
+    if (admin != addressWord(predeploys.PROXY_ADMIN.bytes)) return error.BaseTimeUnexpectedProxyAdmin;
+    const impl_bytes = predeploys.BASE_TIME_IMPLEMENTATION.bytes;
+    var impl = (try db.get_account(impl_bytes)) orelse Account.zero();
+    impl.code_hash = try db.set_code(&BASE_TIME_IMPLEMENTATION_CODE);
+    try db.set_account(impl_bytes, impl);
+    try db.set_storage(proxy_bytes, BASE_TIME_IMPLEMENTATION_SLOT, addressWord(impl_bytes));
+}
+
 /// Legacy-to-Denim deterministic timestamp schedule for a Base chain.
 pub const BaseTimeSchedule = struct {
     genesis_block_number: u64,
@@ -100,7 +141,7 @@ pub const BaseTimeSchedule = struct {
     pub fn activationOffset(self: BaseTimeSchedule) error{ZeroLegacyInterval}!u64 {
         if (self.legacy_interval_seconds == 0) return error.ZeroLegacyInterval;
         const since = self.denim_activation_timestamp -| self.genesis_timestamp;
-        return std.math.divCeil(u64, since, self.legacy_interval_seconds);
+        return std.math.divCeil(u64, since, self.legacy_interval_seconds) catch return error.ZeroLegacyInterval;
     }
 
     pub fn subsecondAt(self: BaseTimeSchedule, number: u64) error{ZeroLegacyInterval}!bool {
@@ -133,8 +174,9 @@ test "Canyon CREATE2 deployer bytecode length and hash" {
     try testing.expectEqual(@as(usize, 1584), CREATE2_DEPLOYER_CODE.len);
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha3.Keccak256.hash(&CREATE2_DEPLOYER_CODE, &hash, .{});
-    const expected = primitives.Hash.fromHex("0xb0550b5b431e30d38000efb7107aaa0ade03d48a7198a140edda9d27134468b2") catch return error.InvalidHex;
-    try testing.expectEqualSlices(u8, &expected.bytes, &hash);
+    var expected: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "b0550b5b431e30d38000efb7107aaa0ade03d48a7198a140edda9d27134468b2");
+    try testing.expectEqualSlices(u8, &expected, &hash);
 }
 
 test "isCanyonActivationBlock fires only on the activation window" {
@@ -170,4 +212,12 @@ test "BaseTimeSchedule transitions from 2s to 200ms cadence at Denim" {
         .denim_activation_timestamp = 10,
     };
     try testing.expectError(error.ZeroLegacyInterval, bad.activationOffset());
+}
+
+test "BaseTime implementation bytecode hash matches base/base" {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(&BASE_TIME_IMPLEMENTATION_CODE, &hash, .{});
+    var expected: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&expected, "9c4c8a497a69d0b8f2ba67be0bee7a1373186055978c3be6ec3068e0ec27f32a");
+    try testing.expectEqualSlices(u8, &expected, &hash);
 }

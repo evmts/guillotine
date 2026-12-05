@@ -69,16 +69,26 @@ pub const BaseChain = enum {
     }
 
     /// Base fee of the block at `child_timestamp` whose parent block was at
-    /// `parent_timestamp` (op-geth `CalcBaseFee`; Holocene/Jovian read the parent extraData).
+    /// `parent_timestamp` (op-geth `CalcBaseFee`; Holocene/Jovian+ read the parent extraData).
+    /// Denim subsecond blocks allow `child_timestamp == parent_timestamp` when both are Denim.
     pub fn nextBaseFee(self: BaseChain, parent_timestamp: u64, child_timestamp: u64, parent: eip1559.Parent) !u256 {
-        if (child_timestamp <= parent_timestamp) return error.TimestampNotIncreasing;
         const schedule_ = self.schedule();
+        if (!schedule_.timestampFollows(parent_timestamp, child_timestamp)) return error.TimestampNotIncreasing;
         return eip1559.nextBaseFee(
             self.eip1559Constants(),
             try schedule_.specAt(parent_timestamp),
             try schedule_.specAt(child_timestamp),
             parent,
         );
+    }
+
+    /// Chain-configured Beryl ActivationRegistry admin address.
+    pub fn berylActivationAdmin(self: BaseChain) Address {
+        const predeploys = @import("predeploys.zig");
+        return switch (self) {
+            .mainnet => predeploys.MAINNET_BERYL_ACTIVATION_ADMIN,
+            .sepolia => predeploys.SEPOLIA_BERYL_ACTIVATION_ADMIN,
+        };
     }
 
     pub fn name(self: BaseChain) []const u8 {
@@ -113,10 +123,10 @@ pub const BaseConfig = struct {
     chain: BaseChain,
     spec: OpSpecId,
 
-    /// Base Mainnet with the latest modeled spec.
-    pub const MAINNET = BaseConfig{ .chain = .mainnet, .spec = .AZUL };
-    /// Base Sepolia with the latest modeled spec.
-    pub const SEPOLIA = BaseConfig{ .chain = .sepolia, .spec = .AZUL };
+    /// Base Mainnet with the latest modeled spec (Denim mainnet tip).
+    pub const MAINNET = BaseConfig{ .chain = .mainnet, .spec = .DENIM };
+    /// Base Sepolia with the latest modeled spec (Denim).
+    pub const SEPOLIA = BaseConfig{ .chain = .sepolia, .spec = .DENIM };
     pub const DEFAULT = MAINNET;
 
     /// Configuration for the block at `timestamp` on `chain`.
@@ -183,8 +193,8 @@ test "Base next base fee: Holocene and Jovian read the parent extraData" {
         // 1e8 * 10M / 15M = 66,666,666; / 250 = 266,666.
         try testing.expectEqual(@as(u256, 100_266_666), try chain.nextBaseFee(s.jovian, s.jovian + 2, above_min));
         try testing.expectEqual(@as(u256, 100_266_666), try chain.nextBaseFee(s.azul.? - 2, s.azul.?, above_min));
+        try testing.expectEqual(@as(u256, 100_266_666), try chain.nextBaseFee(s.denim.?, s.denim.?, above_min));
         try testing.expectError(error.TimestampNotIncreasing, chain.nextBaseFee(s.jovian, s.jovian, jovian));
-        try testing.expectError(error.UnmodeledBaseUpgrade, chain.nextBaseFee(s.beryl.? - 2, s.beryl.?, jovian));
     }
 }
 
@@ -211,13 +221,14 @@ test "BaseConfig.atTimestamp resolves mainnet and sepolia specs" {
 
     const mainnet_azul = try BaseConfig.atTimestamp(.mainnet, hardforks.MAINNET.azul.?);
     try testing.expectEqual(OpSpecId.AZUL, mainnet_azul.spec);
-    try testing.expectError(error.UnmodeledBaseUpgrade, BaseConfig.atTimestamp(.mainnet, hardforks.MAINNET.beryl.?));
+    const mainnet_denim = try BaseConfig.atTimestamp(.mainnet, hardforks.MAINNET.denim.?);
+    try testing.expectEqual(OpSpecId.DENIM, mainnet_denim.spec);
 }
 
 test "BaseConfig defaults are comptime" {
     comptime {
         const cfg = BaseConfig.DEFAULT;
         if (cfg.chain.chainId() != 8453) @compileError("default Base chain must be mainnet");
-        if (cfg.spec != .AZUL) @compileError("default Base spec must be AZUL");
+        if (cfg.spec != .DENIM) @compileError("default Base spec must be DENIM");
     }
 }

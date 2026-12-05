@@ -98,7 +98,7 @@ test "BN254 and BLS12-381 limits follow Base Granite, Isthmus, Jovian, and Azul"
 }
 
 test "unmodeled Base upgrades surface as errors" {
-    try testing.expectError(error.UnmodeledBaseUpgrade, hasP256Verify(.mainnet, hardforks.MAINNET.beryl.?));
+    try testing.expectEqual(@as(?u64, 6900), try p256VerifyGas(.mainnet, hardforks.MAINNET.denim.?));
     try testing.expectError(error.BeforeGenesis, hasP256Verify(.sepolia, 0));
 }
 

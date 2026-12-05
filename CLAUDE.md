@@ -29,6 +29,12 @@ Every line of code must be correct. Zero error tolerance.
 
 Follow TDD
 
+### Commit & Push to `main`
+
+- Always commit and push verified work directly to `main` early and often (using `jj`).
+- Do **not** treat `main` as protected or hesitate to push to it — leaving work uncommitted, unpushed, or stranded in limbo on a separate branch is dangerous and creates merge conflicts.
+- Never stop with completed work unpushed or sitting on its own branch unless there is an explicit good reason.
+
 ### Debugging
 
 - Bug not obvious = improve visibility first

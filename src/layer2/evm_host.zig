@@ -97,6 +97,111 @@ pub fn innerCallOnFrameStack(
     return instance.runInnerWithRoots(params);
 }
 
+fn baseNativeDispatcher(cfg: *const layer2.base.native.Config) evm.StatefulPrecompileDispatcher {
+    const Adapter = struct {
+        fn bridgeHost(h: *const evm.StatefulHost) layer2.base.native.context.StatefulHost {
+            const Inner = struct {
+                fn sload(ctx: *anyopaque, addr: [20]u8, slot: u256) anyerror!layer2.base.native.context.SlotRead {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    const r = try host_ptr.sload(host_ptr.context, Address{ .bytes = addr }, slot);
+                    return .{ .value = r.value, .original = r.original, .is_cold = r.is_cold };
+                }
+                fn sstore(ctx: *anyopaque, addr: [20]u8, slot: u256, value: u256) anyerror!void {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    try host_ptr.sstore(host_ptr.context, Address{ .bytes = addr }, slot, value);
+                }
+                fn tload(ctx: *anyopaque, addr: [20]u8, slot: u256) anyerror!u256 {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    return host_ptr.tload(host_ptr.context, Address{ .bytes = addr }, slot);
+                }
+                fn tstore(ctx: *anyopaque, addr: [20]u8, slot: u256, value: u256) anyerror!void {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    try host_ptr.tstore(host_ptr.context, Address{ .bytes = addr }, slot, value);
+                }
+                fn accountHasCode(ctx: *anyopaque, addr: [20]u8) anyerror!layer2.base.native.context.AccountRead {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    const r = try host_ptr.account_has_code(host_ptr.context, Address{ .bytes = addr });
+                    return .{ .has_code = r.has_code, .is_cold = r.is_cold };
+                }
+                fn installMarker(ctx: *anyopaque, addr: [20]u8, code: []const u8) anyerror!bool {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    return host_ptr.install_marker(host_ptr.context, Address{ .bytes = addr }, code);
+                }
+                fn emitLog(ctx: *anyopaque, addr: [20]u8, topics: []const u256, data: []const u8) anyerror!void {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    try host_ptr.emit_log(host_ptr.context, Address{ .bytes = addr }, topics, data);
+                }
+                fn createSnapshot(ctx: *anyopaque) anyerror!layer2.base.native.context.Snapshot {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    const s = try host_ptr.create_snapshot(host_ptr.context);
+                    return .{ .journal_id = s.journal_id, .db_depth = s.db_depth, .logs_len = s.logs_len, .refund = s.refund };
+                }
+                fn revertSnapshot(ctx: *anyopaque, snap: layer2.base.native.context.Snapshot) anyerror!void {
+                    const host_ptr: *const evm.StatefulHost = @ptrCast(@alignCast(ctx));
+                    try host_ptr.revert_snapshot(host_ptr.context, .{
+                        .journal_id = snap.journal_id,
+                        .db_depth = snap.db_depth,
+                        .logs_len = snap.logs_len,
+                        .refund = snap.refund,
+                    });
+                }
+            };
+            return .{
+                .context = @ptrCast(@constCast(h)),
+                .sload = Inner.sload,
+                .sstore = Inner.sstore,
+                .tload = Inner.tload,
+                .tstore = Inner.tstore,
+                .account_has_code = Inner.accountHasCode,
+                .install_marker = Inner.installMarker,
+                .emit_log = Inner.emitLog,
+                .create_snapshot = Inner.createSnapshot,
+                .revert_snapshot = Inner.revertSnapshot,
+            };
+        }
+
+        fn execute(ctx_ptr: ?*anyopaque, call: evm.StatefulPrecompileCall) anyerror!?evm.StatefulPrecompileOutput {
+            const config_ptr: *const layer2.base.native.Config = @ptrCast(@alignCast(ctx_ptr orelse return null));
+            const host_copy = call.host;
+            const kind: layer2.base.native.context.CallKind = switch (call.kind) {
+                .call => .call,
+                .staticcall => .staticcall,
+                .delegatecall => .delegatecall,
+                .callcode => .callcode,
+            };
+            const maybe_out = try layer2.base.native.execute(config_ptr, .{
+                .kind = kind,
+                .address = call.address.bytes,
+                .caller = call.caller.bytes,
+                .origin = call.origin.bytes,
+                .value = call.value,
+                .is_static = call.is_static,
+                .gas_limit = call.gas_limit,
+                .chain_id = call.chain_id,
+                .timestamp = call.timestamp,
+                .input = call.input,
+                .allocator = call.allocator,
+                .host = bridgeHost(&host_copy),
+            });
+            const out = maybe_out orelse return null;
+            return .{
+                .status = switch (out.status) {
+                    .success => .success,
+                    .revert => .revert,
+                    .halt => .halt,
+                },
+                .gas_used = out.gas_used,
+                .refund = out.refund,
+                .output = out.output,
+            };
+        }
+    };
+    return .{
+        .context = @ptrCast(@constCast(cfg)),
+        .execute = Adapter.execute,
+    };
+}
+
 fn evmConfig(comptime spec: OpSpecId) evm.EvmConfig {
     return .{
         .eips = .{ .hardfork = spec.toEthHardfork() },
@@ -141,6 +246,12 @@ pub const Host = struct {
     /// `self.database` (irregular Canyon activation-block transition).
     pub fn applyCanyonTransition(self: *Host) !void {
         try layer2.base.transitions.applyCanyonCreate2Deployer(self.database, Account);
+    }
+
+    /// Install the Denim BaseTime implementation (`0xc0d3...0030`) and link the proxy
+    /// (`0x4200...0030`) once (idempotent if already linked).
+    pub fn ensureBaseTimePredeploy(self: *Host) !void {
+        try layer2.base.transitions.ensureBaseTimePredeploy(self.database, Account);
     }
 
     /// True when the database's open snapshots are exactly this host's checkpoints.
@@ -379,8 +490,19 @@ pub const Host = struct {
         // EIP-1153: transient storage lives in the database and ends with the transaction.
         defer self.database.clear_transient_storage();
 
+        const native_cfg: layer2.base.native.Config = .{
+            .spec = spec,
+            .activation_admin = if (layer2.base.BaseChain.fromChainId(self.block.chain_id)) |chain|
+                chain.berylActivationAdmin().bytes
+            else
+                null,
+        };
+        if (comptime spec.isAtLeast(.BERYL)) {
+            instance.setStatefulPrecompileDispatcher(baseNativeDispatcher(&native_cfg));
+        }
+
         // EIP-2929 warm set: sender, destination, coinbase (EIP-3651), this spec's
-        // precompiles including the OP overrides, then the EIP-2930 access list.
+        // precompiles including the OP overrides and Base native singletons, then the EIP-2930 access list.
         try eips.pre_warm_transaction_addresses(&instance.access_list, tx.sender, tx.to, self.block.coinbase);
         const last_precompile = comptime evm.precompiles.lastContiguousPrecompile(hardfork);
         var precompile: u16 = 0x01;
@@ -389,6 +511,9 @@ pub const Host = struct {
         }
         if (comptime hardfork.isAtLeast(.OSAKA)) {
             try instance.access_list.pre_warm_addresses(&[_]Address{evm.precompiles.P256VERIFY_ADDRESS});
+        }
+        if (comptime spec.isAtLeast(.BERYL)) {
+            try instance.access_list.pre_warm_addresses(layer2.base.native.warmAddresses(spec));
         }
         if (comptime config.enable_precompiles) {
             inline for (config.precompile_overrides) |override| {
@@ -1576,6 +1701,979 @@ test "touched empty fee recipient is pruned only after OP fee settlement" {
         try testing.expectEqual(@as(u256, 21_000) * tip, try db.get_balance(miner.bytes));
         try testing.expectEqual(@as(u256, if (tip == 0) 0 else 17), try db.get_storage(miner.bytes, 1));
     }
+}
+
+test "Base Azul: EIP-7951 reprices P256VERIFY from 3450 (Jovian) to 6900 gas (Azul)" {
+    const schedule = hardforks.MAINNET;
+    const sender = Address.fromU256(0xA11CE);
+    var p256_input: [160]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&p256_input, "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d" ++
+        "a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac" ++
+        "36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d60" ++
+        "4aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff3" ++
+        "7618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e");
+    // Contract calls P256VERIFY(0x100) with CALLDATA and stores the 32-byte result at slot 0.
+    // CALLDATASIZE PUSH1 0 PUSH1 0 CALLDATACOPY
+    // PUSH1 32 PUSH1 0 CALLDATASIZE PUSH1 0 PUSH2 0x0100 GAS STATICCALL
+    // PUSH1 0 MLOAD PUSH1 0 SSTORE STOP
+    const caller_code = [_]u8{
+        0x36, 0x60, 0x00, 0x60, 0x00, 0x37,
+        0x60, 0x20, 0x60, 0x00, 0x36, 0x60,
+        0x00, 0x61, 0x01, 0x00, 0x5a, 0xfa,
+        0x60, 0x00, 0x51, 0x60, 0x00, 0x55,
+        0x00,
+    };
+    const target = Address.fromU256(0xC0DE);
+    var info = L1BlockInfo.empty();
+    info.operator_fee_scalar = 0;
+    info.operator_fee_constant = 0;
+
+    var jovian_gas: u64 = 0;
+    var azul_gas: u64 = 0;
+    for ([_]struct { ts: u64, out: *u64 }{
+        .{ .ts = schedule.jovian, .out = &jovian_gas },
+        .{ .ts = schedule.azul.?, .out = &azul_gas },
+    }) |case| {
+        var db = Database.init(testing.allocator);
+        defer db.deinit();
+        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&caller_code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_balance(sender.bytes, ETHER);
+        var host = Host.init(testing.allocator, &db, .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = case.ts,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        });
+        defer host.deinit();
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{ 0x01, 0x20 },
+            .gas_limit = 100_000,
+            .base_fee = 0,
+            .to = target,
+            .input = &p256_input,
+        };
+        const result = try executor.executeBase(&host, info, 8453, case.ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        try testing.expectEqual(deposits.Outcome.success, result.outcome);
+        try testing.expectEqual(@as(u256, 1), try db.get_storage(target.bytes, 0));
+        case.out.* = result.gas_used;
+    }
+    try testing.expectEqual(jovian_gas + 3450, azul_gas);
+}
+
+test "Base Azul: EIP-7825 caps user txs at 16,777,216 gas while exempting deposits" {
+    const schedule = hardforks.MAINNET;
+    const sender = Address.fromU256(0xA11CE);
+    const receiver = Address.fromU256(0xB0B);
+    const cap: u64 = 1 << 24; // EIP-7825 TX_GAS_LIMIT_CAP (16,777,216)
+    var info = L1BlockInfo.empty();
+    info.operator_fee_scalar = 0;
+    info.operator_fee_constant = 0;
+
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_balance(sender.bytes, ETHER);
+    var host = Host.init(testing.allocator, &db, .{
+        .chain_id = 8453,
+        .number = 1,
+        .timestamp = schedule.azul.?,
+        .gas_limit = 30_000_000,
+        .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        .base_fee = 1,
+    });
+    defer host.deinit();
+
+    // Above cap: user tx rejected and rolled back cleanly.
+    const over_cap = executor.Transaction{
+        .sender = sender,
+        .envelope = &.{ 0x01, 0x21 },
+        .gas_limit = cap + 1,
+        .fee = .{ .legacy = 1 },
+        .base_fee = 1,
+        .to = receiver,
+    };
+    try testing.expectError(
+        error.GasLimitExceedsCap,
+        executor.executeBase(&host, info, 8453, schedule.azul.?, over_cap, constants.SEQUENCER_FEE_VAULT_ADDRESS),
+    );
+    try testing.expectEqual(ETHER, try db.get_balance(sender.bytes));
+    try testing.expectEqual(@as(u64, 0), try db.get_nonce(sender.bytes));
+    try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+
+    // At cap: user tx succeeds on Azul.
+    var at_cap = over_cap;
+    at_cap.gas_limit = cap;
+    const ok = try executor.executeBase(&host, info, 8453, schedule.azul.?, at_cap, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, ok.outcome);
+    try testing.expectEqual(@as(u64, 21_000), ok.gas_used);
+
+    // Above cap: deposit tx is exempt from EIP-7825 and succeeds on Azul.
+    const big_deposit = executor.Transaction{
+        .sender = sender,
+        .envelope = &.{ 0x7E, 0x22 },
+        .gas_limit = cap + 1,
+        .base_fee = 1,
+        .to = receiver,
+        .value = 5,
+        .deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(0x55), 10, false),
+    };
+    const dep_res = try executor.executeBase(&host, info, 8453, schedule.azul.?, big_deposit, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, dep_res.outcome);
+    try testing.expectEqual(@as(u256, 5), try db.get_balance(receiver.bytes));
+}
+
+test "Base Azul: EIP-7939 CLZ opcode executes on Azul and halts on Jovian" {
+    const schedule = hardforks.MAINNET;
+    // PUSH1 0x01, CLZ (0x1e), PUSH1 0x00, SSTORE, STOP
+    const code = [_]u8{ 0x60, 0x01, 0x1e, 0x60, 0x00, 0x55, 0x00 };
+    const sender = Address.fromU256(0xA11CE);
+    const target = Address.fromU256(0xC0DE);
+    var info = L1BlockInfo.empty();
+    info.operator_fee_scalar = 0;
+    info.operator_fee_constant = 0;
+
+    for ([_]struct { ts: u64, expect_ok: bool }{
+        .{ .ts = schedule.jovian, .expect_ok = false },
+        .{ .ts = schedule.azul.?, .expect_ok = true },
+    }) |case| {
+        var db = Database.init(testing.allocator);
+        defer db.deinit();
+        try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+        try db.set_balance(sender.bytes, ETHER);
+        var host = Host.init(testing.allocator, &db, .{
+            .chain_id = 8453,
+            .number = 1,
+            .timestamp = case.ts,
+            .gas_limit = 30_000_000,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = 0,
+        });
+        defer host.deinit();
+        const tx = executor.Transaction{
+            .sender = sender,
+            .envelope = &.{ 0x01, 0x23 },
+            .gas_limit = 100_000,
+            .base_fee = 0,
+            .to = target,
+        };
+        const result = try executor.executeBase(&host, info, 8453, case.ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        if (case.expect_ok) {
+            try testing.expectEqual(deposits.Outcome.success, result.outcome);
+            try testing.expectEqual(@as(u256, 255), try db.get_storage(target.bytes, 0));
+        } else {
+            try testing.expectEqual(deposits.Outcome.halt, result.outcome);
+            try testing.expectEqual(@as(u256, 0), try db.get_storage(target.bytes, 0));
+        }
+    }
+}
+
+test "Base Sepolia block 57122811 tx 2 regression: deposit value above balance + mint fails with full gas" {
+    // Regression from needlefish op_test.zig: a deposit whose value exceeds balance + mint
+    // halts, consumes its entire gas limit, keeps the mint and nonce bump, and transfers 0.
+    const ts = hardforks.SEPOLIA.jovian;
+    const depositor = Address.fromU256(0xDE9051);
+    const target = Address.fromU256(0x7A9E7);
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_account(depositor.bytes, .{
+        .balance = 3,
+        .nonce = 7,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+    var host = Host.init(testing.allocator, &db, .{
+        .chain_id = 84532,
+        .number = 57_122_811,
+        .timestamp = ts,
+        .gas_limit = 30_000_000,
+        .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        .base_fee = 0,
+    });
+    defer host.deinit();
+
+    var tx = executor.Transaction{
+        .sender = depositor,
+        .envelope = &.{ 0x7E, 0x01 },
+        .gas_limit = 100_000,
+        .base_fee = 0,
+        .to = target,
+        .value = 5,
+        .deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(0x11), 1, false),
+    };
+    const failed = try executor.executeBaseFromState(&host, &db, 57_122_811, 84532, ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.halt, failed.outcome);
+    try testing.expectEqual(@as(u64, 100_000), failed.gas_used);
+    try testing.expectEqual(@as(u256, 4), try db.get_balance(depositor.bytes));
+    try testing.expectEqual(@as(u64, 8), try db.get_nonce(depositor.bytes));
+    try testing.expectEqual(@as(u256, 0), try db.get_balance(target.bytes));
+
+    // A second deposit minting 1 brings balance to 5 == value, so the transfer succeeds at 21,000 gas.
+    tx.deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(0x22), 1, false);
+    const paid = try executor.executeBaseFromState(&host, &db, 57_122_811, 84532, ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, paid.outcome);
+    try testing.expectEqual(@as(u64, 21_000), paid.gas_used);
+    try testing.expectEqual(@as(u256, 0), try db.get_balance(depositor.bytes));
+    try testing.expectEqual(@as(u64, 9), try db.get_nonce(depositor.bytes));
+    try testing.expectEqual(@as(u256, 5), try db.get_balance(target.bytes));
+}
+
+test "Base block sequence: L1 attributes deposit updates L1Block storage read by executeBaseFromState" {
+    const ts = hardforks.MAINNET.azul.?;
+    const l1_block = layer2.base.predeploys.L1_BLOCK_INFO;
+    const depositor = layer2.base.predeploys.DEPOSITOR_ACCOUNT;
+    const sender = Address.fromU256(0xA11CE);
+    const receiver = Address.fromU256(0xB0B);
+
+    // Minimal L1Block updater: reads 4 words from calldata into slots 1, 3, 7, 8.
+    // PUSH1 0 CALLDATALOAD PUSH1 1 SSTORE
+    // PUSH1 32 CALLDATALOAD PUSH1 3 SSTORE
+    // PUSH1 64 CALLDATALOAD PUSH1 7 SSTORE
+    // PUSH1 96 CALLDATALOAD PUSH1 8 SSTORE STOP
+    const l1_updater = [_]u8{
+        0x60, 0x00, 0x35, 0x60, 0x01, 0x55,
+        0x60, 0x20, 0x35, 0x60, 0x03, 0x55,
+        0x60, 0x40, 0x35, 0x60, 0x07, 0x55,
+        0x60, 0x60, 0x35, 0x60, 0x08, 0x55,
+        0x00,
+    };
+    var calldata: [128]u8 = @splat(0);
+    // Slot 1: l1_base_fee = 1_000_000_000 (1 gwei)
+    std.mem.writeInt(u256, calldata[0..32], 1_000_000_000, .big);
+    // Slot 3: base_fee_scalar = 2_000 at [16..20), blob_base_fee_scalar = 1_000_000 at [20..24)
+    const slot3: u256 = (@as(u256, 2_000) << (12 * 8)) | (@as(u256, 1_000_000) << (8 * 8));
+    std.mem.writeInt(u256, calldata[32..64], slot3, .big);
+    // Slot 7: l1_blob_base_fee = 1
+    std.mem.writeInt(u256, calldata[64..96], 1, .big);
+    // Slot 8: da_footprint_scalar = 400 at [18..20), operator_scalar = 3 at [20..24), operator_constant = 500 at [24..32)
+    const slot8: u256 = (@as(u256, 400) << (12 * 8)) | (@as(u256, 3) << (8 * 8)) | 500;
+    std.mem.writeInt(u256, calldata[96..128], slot8, .big);
+
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_account(l1_block.bytes, .{ .balance = 0, .code_hash = try db.set_code(&l1_updater), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    try db.set_balance(sender.bytes, ETHER);
+    var host = Host.init(testing.allocator, &db, .{
+        .chain_id = 8453,
+        .number = 50_000_000,
+        .timestamp = ts,
+        .gas_limit = 30_000_000,
+        .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        .base_fee = 100,
+    });
+    defer host.deinit();
+
+    // Tx 0: L1 attributes deposit updates L1Block storage.
+    const l1_tx = executor.Transaction{
+        .sender = depositor,
+        .envelope = &.{ 0x7E, 0x00 },
+        .gas_limit = 1_000_000,
+        .base_fee = 100,
+        .to = l1_block,
+        .input = &calldata,
+        .deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(0xAA), 0, false),
+    };
+    const l1_res = try executor.executeBaseFromState(&host, &db, 50_000_000, 8453, ts, l1_tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, l1_res.outcome);
+
+    // Tx 1: User EIP-1559 tx reads the updated L1Block slots automatically and settles all four vaults.
+    const user_env = [_]u8{0x02} ++ @as([110]u8, @splat(0x42));
+    const user_tx = executor.Transaction{
+        .sender = sender,
+        .envelope = &user_env,
+        .gas_limit = 50_000,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 150, .max_priority_fee_per_gas = 50 } },
+        .base_fee = 100,
+        .value = 123,
+        .to = receiver,
+    };
+    const user_res = try executor.executeBaseFromState(&host, &db, 50_000_000, 8453, ts, user_tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, user_res.outcome);
+    try testing.expectEqual(@as(u64, 21_000), user_res.gas_used);
+    try testing.expectEqual(@as(u256, 21_000 * 50), try db.get_balance(constants.SEQUENCER_FEE_VAULT_ADDRESS.bytes));
+    try testing.expectEqual(@as(u256, 21_000 * 100), try db.get_balance(constants.BASE_FEE_VAULT_ADDRESS.bytes));
+    try testing.expect((try db.get_balance(constants.L1_FEE_VAULT_ADDRESS.bytes)) > 0);
+    // Jovian/Azul operator fee: 21_000 * 3 * 100 + 500
+    try testing.expectEqual(@as(u256, 21_000 * 3 * 100 + 500), try db.get_balance(constants.OPERATOR_FEE_VAULT_ADDRESS.bytes));
+    try testing.expectEqual(@as(u256, 123), try db.get_balance(receiver.bytes));
+}
+
+test "Canyon irregular transition deploys canonical CREATE2 deployer executable on real EVM" {
+    const ts = hardforks.MAINNET.canyon;
+    const sender = Address.fromU256(0xA11CE);
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_balance(sender.bytes, ETHER);
+    var host = Host.init(testing.allocator, &db, .{
+        .chain_id = 8453,
+        .number = 9_101_527,
+        .timestamp = ts,
+        .gas_limit = 30_000_000,
+        .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        .base_fee = 0,
+    });
+    defer host.deinit();
+
+    try testing.expect(layer2.base.transitions.isCanyonActivationBlock(hardforks.MAINNET, ts));
+    try host.applyCanyonTransition();
+    // Calling the CREATE2 deployer with empty calldata executes its receive() path cleanly.
+    const tx = executor.Transaction{
+        .sender = sender,
+        .envelope = &.{ 0x01, 0x30 },
+        .gas_limit = 100_000,
+        .base_fee = 0,
+        .to = layer2.base.predeploys.CREATE2_DEPLOYER,
+    };
+    const result = try executor.executeBaseFromState(&host, &db, 9_101_527, 8453, ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, result.outcome);
+    try testing.expect(result.gas_used > 21_000);
+}
+
+test "E2E multi-block OP Stack/Base lifecycle: L1Block slots 0..8, tryFetch, Jovian DA footprint, and Holocene->Isthmus->Jovian extraData chaining" {
+    const schedule = hardforks.MAINNET;
+    const e1559 = layer2.optimism.eip1559;
+    const daf = layer2.optimism.da_footprint;
+    const base_chain = layer2.base.BaseChain.mainnet;
+    const l1_block = constants.L1_BLOCK_ADDRESS;
+    const depositor = layer2.base.predeploys.DEPOSITOR_ACCOUNT;
+    const sender = Address.fromU256(0xA11CE);
+    const receiver = Address.fromU256(0xB0B);
+
+    // L1Block updater writing slots 0..8 from 9 32-byte calldata words.
+    const l1_updater = [_]u8{
+        0x60, 0x00, 0x35, 0x60, 0x00, 0x55,
+        0x60, 0x20, 0x35, 0x60, 0x01, 0x55,
+        0x60, 0x40, 0x35, 0x60, 0x02, 0x55,
+        0x60, 0x60, 0x35, 0x60, 0x03, 0x55,
+        0x60, 0x80, 0x35, 0x60, 0x04, 0x55,
+        0x60, 0xa0, 0x35, 0x60, 0x05, 0x55,
+        0x60, 0xc0, 0x35, 0x60, 0x06, 0x55,
+        0x60, 0xe0, 0x35, 0x60, 0x07, 0x55,
+        0x61, 0x01, 0x00, 0x35, 0x60, 0x08,
+        0x55, 0x00,
+    };
+
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_account(l1_block.bytes, .{
+        .balance = 0,
+        .code_hash = try db.set_code(&l1_updater),
+        .storage_root = @as([32]u8, @splat(0)),
+        .nonce = 1,
+    });
+    try db.set_balance(sender.bytes, 10 * ETHER);
+
+    // Block 1 (Holocene) -> Block 2 (Isthmus) -> Block 3 (Jovian)
+    const block_gas_limit: u64 = 30_000_000;
+    var holo_extra_buf: [e1559.JOVIAN_EXTRA_DATA_LEN]u8 = undefined;
+    const holo_extra = e1559.encodeExtraData(&holo_extra_buf, .{ .denominator = 250, .elasticity = 6 });
+    var jov_extra_buf: [e1559.JOVIAN_EXTRA_DATA_LEN]u8 = undefined;
+    const jov_extra = e1559.encodeExtraData(&jov_extra_buf, .{ .denominator = 250, .elasticity = 6, .min_base_fee = 50_000_000 });
+
+    const BlockStep = struct {
+        number: u64,
+        ts: u64,
+        spec: OpSpecId,
+        l1_base_fee: u64,
+        base_scalar: u32,
+        blob_scalar: u32,
+        blob_base_fee: u64,
+        op_scalar: u32,
+        op_const: u64,
+        da_scalar: u16,
+    };
+    const steps = [_]BlockStep{
+        .{ .number = 100, .ts = schedule.holocene, .spec = .HOLOCENE, .l1_base_fee = 1_000_000_000, .base_scalar = 1_500, .blob_scalar = 800_000, .blob_base_fee = 10, .op_scalar = 0, .op_const = 0, .da_scalar = 0 },
+        .{ .number = 101, .ts = schedule.isthmus, .spec = .ISTHMUS, .l1_base_fee = 1_200_000_000, .base_scalar = 1_800, .blob_scalar = 900_000, .blob_base_fee = 20, .op_scalar = 2_000_000, .op_const = 500, .da_scalar = 0 },
+        .{ .number = 102, .ts = schedule.jovian, .spec = .JOVIAN, .l1_base_fee = 1_500_000_000, .base_scalar = 2_200, .blob_scalar = 1_000_000, .blob_base_fee = 30, .op_scalar = 4, .op_const = 750, .da_scalar = 400 },
+    };
+
+    var cur_base_fee: u256 = 1_000_000_000;
+    var prev_ts: ?u64 = null;
+    var prev_parent: ?e1559.Parent = null;
+    var sender_nonce: u64 = 0;
+
+    for (steps) |st| {
+        if (prev_ts) |p_ts| {
+            cur_base_fee = try base_chain.nextBaseFee(p_ts, st.ts, prev_parent.?);
+        }
+        try testing.expectEqual(st.spec, try schedule.specAt(st.ts));
+
+        var calldata: [9 * 32]u8 = @splat(0);
+        // Slot 0: number/timestamp packed marker
+        std.mem.writeInt(u256, calldata[0..32], (@as(u256, st.ts) << 64) | st.number, .big);
+        // Slot 1: l1_base_fee
+        std.mem.writeInt(u256, calldata[32..64], st.l1_base_fee, .big);
+        // Slot 2: l1_block_hash marker
+        std.mem.writeInt(u256, calldata[64..96], 0xdeadbeef0000 + st.number, .big);
+        // Slot 3: base_fee_scalar at [16..20), blob_base_fee_scalar at [20..24)
+        var s3: [32]u8 = @splat(0);
+        std.mem.writeInt(u32, s3[constants.BASE_FEE_SCALAR_OFFSET..][0..4], st.base_scalar, .big);
+        std.mem.writeInt(u32, s3[constants.BLOB_BASE_FEE_SCALAR_OFFSET..][0..4], st.blob_scalar, .big);
+        @memcpy(calldata[96..128], &s3);
+        // Slot 4..6: sequence number, overhead, scalar
+        std.mem.writeInt(u256, calldata[128..160], st.number, .big);
+        std.mem.writeInt(u256, calldata[160..192], 188, .big);
+        std.mem.writeInt(u256, calldata[192..224], 1_000, .big);
+        // Slot 7: l1_blob_base_fee
+        std.mem.writeInt(u256, calldata[224..256], st.blob_base_fee, .big);
+        // Slot 8: da_footprint_scalar at [18..20), operator_scalar at [20..24), operator_constant at [24..32)
+        var s8: [32]u8 = @splat(0);
+        std.mem.writeInt(u16, s8[constants.DA_FOOTPRINT_GAS_SCALAR_OFFSET..][0..2], st.da_scalar, .big);
+        std.mem.writeInt(u32, s8[constants.OPERATOR_FEE_SCALAR_OFFSET..][0..4], st.op_scalar, .big);
+        std.mem.writeInt(u64, s8[constants.OPERATOR_FEE_CONSTANT_OFFSET..][0..8], st.op_const, .big);
+        @memcpy(calldata[256..288], &s8);
+
+        var host = Host.init(testing.allocator, &db, .{
+            .chain_id = 8453,
+            .number = st.number,
+            .timestamp = st.ts,
+            .gas_limit = block_gas_limit,
+            .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+            .base_fee = @intCast(cur_base_fee),
+        });
+        defer host.deinit();
+
+        const l1_env = [_]u8{ 0x7E, @truncate(st.number) };
+        const l1_res = try executor.executeBaseFromState(&host, &db, st.number, 8453, st.ts, .{
+            .sender = depositor,
+            .envelope = &l1_env,
+            .gas_limit = 1_000_000,
+            .base_fee = cur_base_fee,
+            .to = l1_block,
+            .input = &calldata,
+            .deposit = layer2.optimism.transaction.DepositTransactionParts.deposit(@splat(@truncate(st.number)), 0, false),
+        }, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        try testing.expectEqual(deposits.Outcome.success, l1_res.outcome);
+
+        // Verify L1BlockInfo.tryFetch reads back every slot written to evm.Database.
+        const fetched = try L1BlockInfo.tryFetch(Database, &db, st.number, st.spec);
+        try testing.expectEqual(@as(u256, st.l1_base_fee), fetched.l1_base_fee);
+        try testing.expectEqual(@as(u256, st.base_scalar), fetched.l1_base_fee_scalar);
+        try testing.expectEqual(@as(?u256, st.blob_scalar), fetched.l1_blob_base_fee_scalar);
+        try testing.expectEqual(@as(?u256, st.blob_base_fee), fetched.l1_blob_base_fee);
+        if (st.spec.isAtLeast(.ISTHMUS)) {
+            try testing.expectEqual(@as(?u256, st.op_scalar), fetched.operator_fee_scalar);
+            try testing.expectEqual(@as(?u256, st.op_const), fetched.operator_fee_constant);
+        }
+        if (st.spec.isAtLeast(.JOVIAN)) {
+            try testing.expectEqual(@as(?u16, st.da_scalar), fetched.da_footprint_gas_scalar);
+        }
+
+        // Execute user EIP-1559 tx in this block.
+        const user_env = [_]u8{0x02} ++ @as([120]u8, @splat(@truncate(st.number)));
+        const user_res = try executor.executeBaseFromState(&host, &db, st.number, 8453, st.ts, .{
+            .sender = sender,
+            .envelope = &user_env,
+            .gas_limit = 100_000,
+            .fee = .{ .dynamic = .{ .max_fee_per_gas = cur_base_fee + 50, .max_priority_fee_per_gas = 50 } },
+            .base_fee = cur_base_fee,
+            .value = 100,
+            .nonce = sender_nonce,
+            .to = receiver,
+        }, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+        try testing.expectEqual(deposits.Outcome.success, user_res.outcome);
+        sender_nonce += 1;
+
+        const block_txs = [_][]const u8{ &l1_env, &user_env };
+        const block_fp: ?u64 = if (st.spec.isAtLeast(.JOVIAN)) blk: {
+            const fp = daf.blockDaFootprint(&block_txs, fetched.da_footprint_gas_scalar.?);
+            try testing.expectEqual(@as(u64, 100 * 400), fp);
+            try daf.validateBlockDaFootprint(fp, block_gas_limit);
+            break :blk fp;
+        } else null;
+
+        prev_ts = st.ts;
+        prev_parent = .{
+            .gas_limit = block_gas_limit,
+            .gas_used = l1_res.gas_used + user_res.gas_used,
+            .blob_gas_used = block_fp,
+            .base_fee = cur_base_fee,
+            .extra_data = if (st.spec.isAtLeast(.JOVIAN)) jov_extra else holo_extra,
+        };
+    }
+
+    // Chain one more Jovian child block to verify Jovian min_base_fee floor and blob_gas_used metering.
+    const next_jovian_base_fee = try base_chain.nextBaseFee(schedule.jovian, schedule.jovian + 2, prev_parent.?);
+    try testing.expect(next_jovian_base_fee >= 50_000_000);
+    try testing.expectEqual(@as(u256, 300), try db.get_balance(receiver.bytes));
+    try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+}
+
+test "E2E OP Stack EIP-7702 + P256VERIFY (3450 gas) + SELFDESTRUCT targeting SEQUENCER_FEE_VAULT" {
+    const crypto = primitives.crypto.Crypto;
+    const schedule = hardforks.MAINNET;
+    const ts = schedule.jovian;
+    try testing.expectEqual(OpSpecId.JOVIAN, try schedule.specAt(ts));
+
+    // RIP-7212 reference vector.
+    var p256_in: [160]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&p256_in, "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d" ++
+        "a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac" ++
+        "36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d60" ++
+        "4aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff3" ++
+        "7618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e");
+
+    // Delegate bytecode:
+    //   CALLDATACOPY(0x40, 0, CALLDATASIZE)
+    //   STATICCALL(3450, 0x100, 0x40, CALLDATASIZE, 0, 32)
+    //   SSTORE(0, success)
+    //   SSTORE(1, MLOAD(0))
+    //   PUSH20 SEQUENCER_FEE_VAULT_ADDRESS
+    //   SELFDESTRUCT
+    const seq_bytes = constants.SEQUENCER_FEE_VAULT_ADDRESS.bytes;
+    const delegate_code = [_]u8{
+        0x36, 0x60, 0x00, 0x60, 0x40, 0x37,
+        0x60, 0x20, 0x60, 0x00, 0x36, 0x60,
+        0x40,
+        0x61, 0x01, 0x00, // PUSH2 0x0100 (P256VERIFY)
+        0x61, 0x0d, 0x7a, // PUSH2 3450 (exact RIP-7212 gas)
+        0xfa, // STATICCALL
+        0x60, 0x00, 0x55, // SSTORE(0, success)
+        0x60, 0x00, 0x51, 0x60, 0x01, 0x55, // SSTORE(1, result)
+        0x73, // PUSH20 SEQUENCER_FEE_VAULT_ADDRESS
+    } ++ seq_bytes ++ [_]u8{
+        0xff, // SELFDESTRUCT
+    };
+
+    const key: crypto.PrivateKey = @splat(0x77);
+    const authority = (try crypto.unaudited_getPublicKey(key)).toAddress();
+    const sponsor = Address.fromU256(0xA11CE);
+    const delegate = Address.fromU256(0xDE1E);
+
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_account(delegate.bytes, .{
+        .balance = 0,
+        .code_hash = try db.set_code(&delegate_code),
+        .storage_root = @as([32]u8, @splat(0)),
+        .nonce = 1,
+    });
+    const sponsor_init: u256 = 2 * ETHER;
+    const auth_init: u256 = 50_000;
+    try db.set_account(sponsor.bytes, .{
+        .balance = sponsor_init,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+        .nonce = 0,
+    });
+    try db.set_account(authority.bytes, .{
+        .balance = auth_init,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+        .nonce = 2,
+    });
+
+    const base_fee: u64 = 100;
+    const priority_fee: u64 = 25;
+    var host = Host.init(testing.allocator, &db, .{
+        .chain_id = 8453,
+        .number = 500,
+        .timestamp = ts,
+        .gas_limit = 30_000_000,
+        .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        .base_fee = base_fee,
+    });
+    defer host.deinit();
+
+    var info = L1BlockInfo.empty();
+    info.l1_base_fee = 1_000_000_000;
+    info.l1_base_fee_scalar = 2_000;
+    info.l1_blob_base_fee = 10;
+    info.l1_blob_base_fee_scalar = 1_000_000;
+    info.operator_fee_scalar = 3;
+    info.operator_fee_constant = 200;
+    info.da_footprint_gas_scalar = 400;
+
+    var auth = try primitives.Authorization.createAuthorization(testing.allocator, 8453, delegate, 2, key);
+    auth.v -= 27;
+    const auths = [_]executor.Authorization{auth};
+    const env = [_]u8{0x04} ++ @as([80]u8, @splat(0x55));
+    const tx_value: u256 = 12_345;
+    const tx = executor.Transaction{
+        .sender = sponsor,
+        .envelope = &env,
+        .gas_limit = 300_000,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = base_fee + priority_fee, .max_priority_fee_per_gas = priority_fee } },
+        .base_fee = base_fee,
+        .value = tx_value,
+        .to = authority,
+        .input = &p256_in,
+        .authorization_list = &auths,
+    };
+
+    const total_before = sponsor_init + auth_init;
+    const result = try executor.executeBase(&host, info, 8453, ts, tx, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, result.outcome);
+
+    // P256VERIFY verified at exact 3450 gas inside EIP-7702 delegated code.
+    try testing.expectEqual(@as(u256, 1), try db.get_storage(authority.bytes, 0));
+    try testing.expectEqual(@as(u256, 1), try db.get_storage(authority.bytes, 1));
+
+    // SELFDESTRUCT swept authority's balance + tx_value into SEQUENCER_FEE_VAULT,
+    // and deferred fee finalization credited priority fee on top of it.
+    try testing.expectEqual(@as(u256, 0), try db.get_balance(authority.bytes));
+    const seq_bal = try db.get_balance(constants.SEQUENCER_FEE_VAULT_ADDRESS.bytes);
+    const base_bal = try db.get_balance(constants.BASE_FEE_VAULT_ADDRESS.bytes);
+    const l1_bal = try db.get_balance(constants.L1_FEE_VAULT_ADDRESS.bytes);
+    const op_bal = try db.get_balance(constants.OPERATOR_FEE_VAULT_ADDRESS.bytes);
+    try testing.expectEqual(auth_init + tx_value + @as(u256, result.gas_used) * priority_fee, seq_bal);
+    try testing.expectEqual(@as(u256, result.gas_used) * base_fee, base_bal);
+    try testing.expect(l1_bal > 0);
+    try testing.expectEqual(@as(u256, result.gas_used) * 3 * 100 + 200, op_bal);
+
+    // Exact total ETH conservation across all accounts + 4 vaults.
+    const total_after = (try db.get_balance(sponsor.bytes)) +
+        (try db.get_balance(authority.bytes)) +
+        (try db.get_balance(delegate.bytes)) +
+        seq_bal + base_bal + l1_bal + op_bal;
+    try testing.expectEqual(total_before, total_after);
+    try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+}
+
+test "Base Denim: ActivationRegistry activates features, rejects non-admin, value, and DELEGATECALL" {
+    const ts = hardforks.MAINNET.denim.?;
+    const admin = layer2.base.predeploys.MAINNET_BERYL_ACTIVATION_ADMIN;
+    const other = Address.fromU256(0xA11CE);
+    const act = layer2.base.native.activation;
+    const act_addr = Address{ .bytes = act.ADDRESS };
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_balance(admin.bytes, ETHER);
+    try db.set_balance(other.bytes, ETHER);
+    var host = Host.init(testing.allocator, &db, .{
+        .chain_id = 8453,
+        .number = 55_000_000,
+        .timestamp = ts,
+        .gas_limit = 30_000_000,
+        .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        .base_fee = 0,
+    });
+    defer host.deinit();
+
+    // activate(FEATURE_POLICY_REGISTRY)
+    var activate_cd: [36]u8 = undefined;
+    activate_cd[0..4].* = act.SELECTOR_ACTIVATE;
+    std.mem.writeInt(u256, activate_cd[4..36], act.FEATURE_POLICY_REGISTRY, .big);
+
+    // Non-admin reverts.
+    const bad = try executor.executeBaseFromState(&host, &db, 55_000_000, 8453, ts, .{
+        .sender = other,
+        .envelope = &.{ 0x01, 0x40 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .to = act_addr,
+        .input = &activate_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.revert, bad.outcome);
+
+    // Admin with non-zero ETH value reverts on Cobalt/Denim (NonPayable).
+    const payable = try executor.executeBaseFromState(&host, &db, 55_000_000, 8453, ts, .{
+        .sender = admin,
+        .envelope = &.{ 0x01, 0x41 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .value = 1,
+        .to = act_addr,
+        .input = &activate_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.revert, payable.outcome);
+
+    // Admin with 0 value succeeds, installs 0xef marker, and activates the feature.
+    const ok = try executor.executeBaseFromState(&host, &db, 55_000_000, 8453, ts, .{
+        .sender = admin,
+        .envelope = &.{ 0x01, 0x42 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .nonce = 1,
+        .to = act_addr,
+        .input = &activate_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, ok.outcome);
+    const feat_slot = act.featureSlot(layer2.base.native.context.u256Word(act.FEATURE_POLICY_REGISTRY));
+    try testing.expectEqual(@as(u256, 1), try db.get_storage(act.ADDRESS, feat_slot));
+
+    // Contract doing DELEGATECALL into ActivationRegistry must observe revert (success=0) and DelegateCallNotAllowed().
+    // PUSH1 4 PUSH1 0 PUSH1 0 PUSH1 0 PUSH20 <act> GAS DELEGATECALL PUSH1 0 SSTORE
+    // PUSH1 4 PUSH1 0 PUSH1 0 RETURNDATACOPY PUSH1 0 MLOAD PUSH1 1 SSTORE STOP
+    var dcall_code: [54]u8 = undefined;
+    var p: usize = 0;
+    const prefix = [_]u8{ 0x60, 0x04, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73 };
+    @memcpy(dcall_code[p..][0..prefix.len], &prefix);
+    p += prefix.len;
+    @memcpy(dcall_code[p..][0..20], &act.ADDRESS);
+    p += 20;
+    const suffix = [_]u8{
+        0x5a, 0xf4, 0x60, 0x00, 0x55,
+        0x60, 0x04, 0x60, 0x00, 0x60,
+        0x00, 0x3e, 0x60, 0x00, 0x51,
+        0x60, 0x01, 0x55, 0x00,
+    };
+    @memcpy(dcall_code[p..][0..suffix.len], &suffix);
+    p += suffix.len;
+    const caller_contract = Address.fromU256(0xDCA11);
+    try db.set_account(caller_contract.bytes, .{ .balance = 0, .code_hash = try db.set_code(dcall_code[0..p]), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    const dcall_res = try executor.executeBaseFromState(&host, &db, 55_000_000, 8453, ts, .{
+        .sender = other,
+        .envelope = &.{ 0x01, 0x43 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .nonce = 1,
+        .to = caller_contract,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.success, dcall_res.outcome);
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(caller_contract.bytes, 0));
+    const expected_err = @as(u256, std.mem.readInt(u32, &layer2.base.native.context.SELECTOR_DELEGATE_CALL_NOT_ALLOWED, .big)) << (28 * 8);
+    try testing.expectEqual(expected_err, try db.get_storage(caller_contract.bytes, 1));
+}
+
+test "Base Denim: PolicyRegistry V3, TxContext, NonceManager, and BaseTime predeploy work end-to-end" {
+    const ts = hardforks.MAINNET.denim.?;
+    const admin = layer2.base.predeploys.MAINNET_BERYL_ACTIVATION_ADMIN;
+    const user = Address.fromU256(0xA11CE);
+    const act = layer2.base.native.activation;
+    const pol = layer2.base.native.policy;
+    const txc = layer2.base.native.tx_context;
+
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_balance(admin.bytes, ETHER);
+    try db.set_balance(user.bytes, ETHER);
+    // Seed BaseTime proxy so ensureBaseTimePredeploy can install and link it.
+    const bt_proxy = layer2.base.predeploys.BASE_TIME.bytes;
+    try db.set_account(bt_proxy, .{ .balance = 0, .code_hash = try db.set_code(&.{0x00}), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+    try db.set_storage(bt_proxy, layer2.base.transitions.BASE_TIME_ADMIN_SLOT, std.mem.readInt(u160, &layer2.base.predeploys.PROXY_ADMIN.bytes, .big));
+    // Seed a 2D nonce for (user, key=7) -> 42 in NonceManager storage.
+    try db.set_storage(txc.NONCE_MANAGER_ADDRESS, txc.nonceSlot(user.bytes, 7), 42);
+
+    var host = Host.init(testing.allocator, &db, .{
+        .chain_id = 8453,
+        .number = 55_000_001,
+        .timestamp = ts,
+        .gas_limit = 30_000_000,
+        .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        .base_fee = 0,
+    });
+    defer host.deinit();
+
+    // Denim pre-block BaseTime install is idempotent.
+    try host.ensureBaseTimePredeploy();
+    try host.ensureBaseTimePredeploy();
+    const impl_addr = layer2.base.predeploys.BASE_TIME_IMPLEMENTATION.bytes;
+    try testing.expectEqual(
+        @as(u256, std.mem.readInt(u160, &impl_addr, .big)),
+        try db.get_storage(bt_proxy, layer2.base.transitions.BASE_TIME_IMPLEMENTATION_SLOT),
+    );
+
+    // Activate PolicyRegistry, then create an allowlist policy (id = (1 << 56) | 2).
+    var activate_cd: [36]u8 = undefined;
+    activate_cd[0..4].* = act.SELECTOR_ACTIVATE;
+    std.mem.writeInt(u256, activate_cd[4..36], act.FEATURE_POLICY_REGISTRY, .big);
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_001, 8453, ts, .{
+        .sender = admin,
+        .envelope = &.{ 0x01, 0x50 },
+        .gas_limit = 300_000,
+        .base_fee = 0,
+        .to = Address{ .bytes = act.ADDRESS },
+        .input = &activate_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+
+    var create_pol_cd: [4 + 64]u8 = @splat(0);
+    create_pol_cd[0..4].* = pol.FUNCTIONS[0].selector; // createPolicy(address,uint8)
+    create_pol_cd[4 + 12 .. 4 + 32].* = user.bytes;
+    create_pol_cd[4 + 63] = pol.TYPE_ALLOWLIST;
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_001, 8453, ts, .{
+        .sender = user,
+        .envelope = &.{ 0x01, 0x51 },
+        .gas_limit = 300_000,
+        .base_fee = 0,
+        .to = Address{ .bytes = pol.ADDRESS },
+        .input = &create_pol_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+
+    // Verify NonceManager.getNonce(user, 7) returns 42 and TxContext.getTransactionSender() returns user via a probe contract.
+    // Probe contract: calls target = calldata[0..20] with calldata[20..], stores 32-byte returndata in slot 0.
+    // CALLDATASIZE PUSH1 20 SWAP1 SUB DUP1 PUSH1 20 PUSH1 0 CALLDATACOPY
+    // PUSH1 32 PUSH1 0 DUP3 PUSH1 0 PUSH1 0 CALLDATALOAD PUSH1 96 SHR GAS STATICCALL
+    // POP PUSH1 0 MLOAD PUSH1 0 SSTORE STOP
+    const probe_code = [_]u8{
+        0x36, 0x60, 0x14, 0x90, 0x03, 0x80, 0x60, 0x14, 0x60, 0x00, 0x37,
+        0x60, 0x20, 0x60, 0x00, 0x82, 0x60, 0x00, 0x60, 0x00, 0x35, 0x60,
+        0x60, 0x1c, 0x5a, 0xfa, 0x50, 0x60, 0x00, 0x51, 0x60, 0x00, 0x55,
+        0x00,
+    };
+    const probe = Address.fromU256(0x9808E);
+    try db.set_account(probe.bytes, .{ .balance = 0, .code_hash = try db.set_code(&probe_code), .storage_root = @as([32]u8, @splat(0)), .nonce = 1 });
+
+    // 1. TxContext.getTransactionSender() -> user
+    var txc_call: [24]u8 = undefined;
+    txc_call[0..20].* = txc.TX_CONTEXT_ADDRESS;
+    txc_call[20..24].* = txc.SELECTOR_GET_TRANSACTION_SENDER;
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_001, 8453, ts, .{
+        .sender = user,
+        .envelope = &.{ 0x01, 0x52 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .nonce = 1,
+        .to = probe,
+        .input = &txc_call,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+    try testing.expectEqual(@as(u256, std.mem.readInt(u160, &user.bytes, .big)), try db.get_storage(probe.bytes, 0));
+
+    // 2. NonceManager.getNonce(user, 7) -> 42
+    var nm_call: [20 + 68]u8 = @splat(0);
+    nm_call[0..20].* = txc.NONCE_MANAGER_ADDRESS;
+    nm_call[20..24].* = txc.SELECTOR_GET_NONCE;
+    nm_call[24 + 12 .. 24 + 32].* = user.bytes;
+    nm_call[24 + 63] = 7;
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_001, 8453, ts, .{
+        .sender = user,
+        .envelope = &.{ 0x01, 0x53 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .nonce = 2,
+        .to = probe,
+        .input = &nm_call,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+    try testing.expectEqual(@as(u256, 42), try db.get_storage(probe.bytes, 0));
+}
+
+test "Base Denim: B20Factory creates Asset token, mints, transfers, and rejects V3 self-receiver" {
+    const ts = hardforks.MAINNET.denim.?;
+    const admin = layer2.base.predeploys.MAINNET_BERYL_ACTIVATION_ADMIN;
+    const creator = Address.fromU256(0xA11CE);
+    const bob = Address.fromU256(0xB0B);
+    const act = layer2.base.native.activation;
+    const factory = layer2.base.native.b20_factory;
+    const token_mod = layer2.base.native.b20_token;
+    const b20 = layer2.base.native.b20_core;
+
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    try db.set_balance(admin.bytes, ETHER);
+    try db.set_balance(creator.bytes, ETHER);
+    var host = Host.init(testing.allocator, &db, .{
+        .chain_id = 8453,
+        .number = 55_000_002,
+        .timestamp = ts,
+        .gas_limit = 30_000_000,
+        .coinbase = constants.SEQUENCER_FEE_VAULT_ADDRESS,
+        .base_fee = 0,
+    });
+    defer host.deinit();
+
+    // Activate FEATURE_B20_ASSET.
+    var activate_cd: [36]u8 = undefined;
+    activate_cd[0..4].* = act.SELECTOR_ACTIVATE;
+    std.mem.writeInt(u256, activate_cd[4..36], act.FEATURE_B20_ASSET, .big);
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_002, 8453, ts, .{
+        .sender = admin,
+        .envelope = &.{ 0x01, 0x60 },
+        .gas_limit = 300_000,
+        .base_fee = 0,
+        .to = Address{ .bytes = act.ADDRESS },
+        .input = &activate_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+
+    // Build createB20(variant=0 (asset), salt=0x01.., params=abi.encode(B20AssetCreateParams{1,"BaseUSD","BUSD",creator,6}), initCalls=[])
+    const salt: [32]u8 = @splat(0x01);
+    const token_addr = Address{ .bytes = factory.tokenAddress(.asset, creator.bytes, &salt) };
+    // Inner params: offset(0x20), version(1), name_off(0xa0), sym_off(0xe0), admin(creator), decimals(6), name("BaseUSD"), sym("BUSD")
+    var params_bytes: [10 * 32]u8 = @splat(0);
+    params_bytes[31] = 0x20;
+    params_bytes[32 + 31] = 1; // version
+    params_bytes[64 + 31] = 0xa0; // name offset in tuple
+    params_bytes[96 + 31] = 0xe0; // symbol offset in tuple
+    params_bytes[128 + 12 .. 128 + 32].* = creator.bytes;
+    params_bytes[160 + 31] = 6; // decimals
+    params_bytes[192 + 31] = 7; // "BaseUSD".len
+    params_bytes[224 .. 224 + 7].* = "BaseUSD".*;
+    params_bytes[256 + 31] = 4; // "BUSD".len
+    params_bytes[288 .. 288 + 4].* = "BUSD".*;
+
+    var create_cd: [4 + 4 * 32 + 32 + params_bytes.len + 32]u8 = @splat(0);
+    create_cd[0..4].* = factory.selectorOf(.create_b20);
+    // arg 0: variant = 0 (asset)
+    // arg 1: salt
+    create_cd[4 + 32 .. 4 + 64].* = salt;
+    // arg 2: params offset = 0x80
+    create_cd[4 + 64 + 31] = 0x80;
+    // arg 3: initCalls offset = 0x80 + 32 + params_bytes.len = 480 (0x1e0)
+    std.mem.writeInt(u64, create_cd[4 + 96 + 24 .. 4 + 128], 0x80 + 32 + params_bytes.len, .big);
+    // params length + bytes
+    std.mem.writeInt(u64, create_cd[4 + 128 + 24 .. 4 + 160], params_bytes.len, .big);
+    @memcpy(create_cd[4 + 160 .. 4 + 160 + params_bytes.len], &params_bytes);
+    // initCalls length = 0 (already zeroed)
+
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_002, 8453, ts, .{
+        .sender = creator,
+        .envelope = &.{ 0x01, 0x61 },
+        .gas_limit = 500_000,
+        .base_fee = 0,
+        .to = Address{ .bytes = factory.ADDRESS },
+        .input = &create_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+
+    // Grant MINT_ROLE to creator, then mint 1000 to creator.
+    var grant_cd: [4 + 64]u8 = @splat(0);
+    grant_cd[0..4].* = token_mod.selectorOf(.grant_role);
+    std.mem.writeInt(u256, grant_cd[4..36], b20.ROLE_MINT, .big);
+    grant_cd[36 + 12 .. 36 + 32].* = creator.bytes;
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_002, 8453, ts, .{
+        .sender = creator,
+        .envelope = &.{ 0x01, 0x62 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .nonce = 1,
+        .to = token_addr,
+        .input = &grant_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+
+    var mint_cd: [4 + 64]u8 = @splat(0);
+    mint_cd[0..4].* = token_mod.selectorOf(.mint);
+    mint_cd[4 + 12 .. 4 + 32].* = creator.bytes;
+    std.mem.writeInt(u256, mint_cd[36..68], 1_000, .big);
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_002, 8453, ts, .{
+        .sender = creator,
+        .envelope = &.{ 0x01, 0x63 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .nonce = 2,
+        .to = token_addr,
+        .input = &mint_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+
+    // Transfer 250 to bob -> succeeds.
+    var xfer_cd: [4 + 64]u8 = @splat(0);
+    xfer_cd[0..4].* = token_mod.selectorOf(.transfer);
+    xfer_cd[4 + 12 .. 4 + 32].* = bob.bytes;
+    std.mem.writeInt(u256, xfer_cd[36..68], 250, .big);
+    try testing.expectEqual(deposits.Outcome.success, (try executor.executeBaseFromState(&host, &db, 55_000_002, 8453, ts, .{
+        .sender = creator,
+        .envelope = &.{ 0x01, 0x64 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .nonce = 3,
+        .to = token_addr,
+        .input = &xfer_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS)).outcome);
+    try testing.expectEqual(@as(u256, 750), try db.get_storage(token_addr.bytes, b20.balanceSlot(creator.bytes)));
+    try testing.expectEqual(@as(u256, 250), try db.get_storage(token_addr.bytes, b20.balanceSlot(bob.bytes)));
+
+    // Denim V3: transferring to the token's own address reverts with InvalidReceiver.
+    xfer_cd[4 + 12 .. 4 + 32].* = token_addr.bytes;
+    const self_xfer = try executor.executeBaseFromState(&host, &db, 55_000_002, 8453, ts, .{
+        .sender = creator,
+        .envelope = &.{ 0x01, 0x65 },
+        .gas_limit = 200_000,
+        .base_fee = 0,
+        .nonce = 4,
+        .to = token_addr,
+        .input = &xfer_cd,
+    }, constants.SEQUENCER_FEE_VAULT_ADDRESS);
+    try testing.expectEqual(deposits.Outcome.revert, self_xfer.outcome);
+    try testing.expectEqual(@as(u256, 750), try db.get_storage(token_addr.bytes, b20.balanceSlot(creator.bytes)));
 }
 
 /// Arbitrum host over the same EVM (`Host`, `Transaction`, `Result`); see arbitrum/host.zig.

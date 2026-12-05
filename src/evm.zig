@@ -15,7 +15,15 @@ const verified_ops = @import("core/verified_ops.zig");
 const Hardfork = @import("eips_and_hardforks/eips.zig").Hardfork;
 const precompiles = @import("precompiles");
 const kzg_setup = @import("crypto").kzg_setup;
-const EvmConfig = @import("evm_config.zig").EvmConfig;
+const evm_config_mod = @import("evm_config.zig");
+const EvmConfig = evm_config_mod.EvmConfig;
+const StatefulCallKind = evm_config_mod.StatefulCallKind;
+const StatefulHost = evm_config_mod.StatefulHost;
+const StatefulPrecompileCall = evm_config_mod.StatefulPrecompileCall;
+const StatefulPrecompileDispatcher = evm_config_mod.StatefulPrecompileDispatcher;
+const StatefulSlotRead = evm_config_mod.StatefulSlotRead;
+const StatefulAccountRead = evm_config_mod.StatefulAccountRead;
+const StatefulSnapshot = evm_config_mod.StatefulSnapshot;
 const TransactionContext = @import("block/transaction_context.zig").TransactionContext;
 const AuthorizationProcessorFor = @import("eips_and_hardforks/authorization_processor.zig").AuthorizationProcessorFor;
 const GrowingArenaAllocator = @import("evm_arena_allocator.zig").GrowingArenaAllocator;
@@ -282,6 +290,8 @@ pub fn Evm(config: EvmConfig) type {
         tracer: @import("tracer/tracer.zig").Tracer,
         /// Optional per-instance runtime precompile overrides (zero overhead when empty).
         runtime_precompile_overrides: []const RuntimePrecompileOverride = &.{},
+        /// Optional per-instance stateful native precompile dispatcher (zero overhead when null).
+        stateful_precompile_dispatcher: ?StatefulPrecompileDispatcher = null,
         /// Optional zero-cost comptime execution inspector (0 bytes when `InspectorType == void`).
         inspector: if (config.InspectorType == void) void else ?*config.InspectorType =
             if (config.InspectorType == void) {} else null,
@@ -380,6 +390,7 @@ pub fn Evm(config: EvmConfig) type {
             self.consensus_touched = .empty;
             self.tracer = @import("tracer/tracer.zig").Tracer.init(allocator, config.tracer_config);
             self.runtime_precompile_overrides = &.{};
+            self.stateful_precompile_dispatcher = null;
             self.inspector = if (config.InspectorType == void) {} else null;
             self.jit_bridge = if (config.enable_jit) .{} else {};
             self.skip_balance_checks = false;
@@ -730,6 +741,12 @@ pub fn Evm(config: EvmConfig) type {
             self.runtime_precompile_overrides = overrides;
         }
 
+        /// Install a stateful native precompile dispatcher (e.g. Base Beryl+ native precompiles).
+        /// Pass null to clear.
+        pub fn setStatefulPrecompileDispatcher(self: *Self, dispatcher: ?StatefulPrecompileDispatcher) void {
+            self.stateful_precompile_dispatcher = dispatcher;
+        }
+
         /// Attach or detach the comptime-configured execution inspector.
         pub fn setInspector(self: *Self, inspector: if (config.InspectorType == void) void else ?*config.InspectorType) void {
             self.inspector = inspector;
@@ -786,7 +803,8 @@ pub fn Evm(config: EvmConfig) type {
             self.simulation_return = &scratch;
             defer self.simulation_return = previous_buffer;
             const previous = self.suppress_dump;
-            if (config.InspectorType == void and self.runtime_precompile_overrides.len == 0 and config.precompile_overrides.len == 0)
+            if (config.InspectorType == void and self.runtime_precompile_overrides.len == 0 and
+                self.stateful_precompile_dispatcher == null and config.precompile_overrides.len == 0)
                 self.suppress_dump = true;
             defer self.suppress_dump = previous;
             var isolation = SimulationIsolation.begin(self) catch |err| {
@@ -2194,13 +2212,147 @@ pub fn Evm(config: EvmConfig) type {
             return null;
         }
 
+        fn statefulHost(self: *Self) StatefulHost {
+            const Adapter = struct {
+                fn sload(ctx: *anyopaque, address: primitives.Address, slot: u256) anyerror!StatefulSlotRead {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    const cost = try evm_self.access_list.access_storage_slot(address, slot);
+                    const value = evm_self.get_storage(address, slot);
+                    const original = evm_self.get_original_storage(address, slot) orelse value;
+                    return .{ .value = value, .original = original, .is_cold = cost > 100 };
+                }
+                fn sstore(ctx: *anyopaque, address: primitives.Address, slot: u256, value: u256) anyerror!void {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    try evm_self.set_storage(address, slot, value);
+                }
+                fn tload(ctx: *anyopaque, address: primitives.Address, slot: u256) anyerror!u256 {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    return evm_self.database.get_transient_storage(address.bytes, slot);
+                }
+                fn tstore(ctx: *anyopaque, address: primitives.Address, slot: u256, value: u256) anyerror!void {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    try evm_self.database.set_transient_storage(address.bytes, slot, value);
+                }
+                fn accountHasCode(ctx: *anyopaque, address: primitives.Address) anyerror!StatefulAccountRead {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    const cost = try evm_self.access_list.access_address(address);
+                    const acc = try evm_self.database.get_account(address.bytes);
+                    const has_code = if (acc) |a| a.has_code() else false;
+                    return .{ .has_code = has_code, .is_cold = cost > 100 };
+                }
+                fn installMarker(ctx: *anyopaque, address: primitives.Address, code: []const u8) anyerror!bool {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    var acc = (try evm_self.database.get_account(address.bytes)) orelse Account.zero();
+                    if (acc.has_code()) return false;
+                    acc.code_hash = try evm_self.database.set_code(code);
+                    try evm_self.database.set_account(address.bytes, acc);
+                    try evm_self.touchAddress(address);
+                    try evm_self.touchForPruning(address);
+                    return true;
+                }
+                fn emitLog(ctx: *anyopaque, address: primitives.Address, topics: []const u256, data: []const u8) anyerror!void {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    try evm_self.emit_log(address, topics, data);
+                }
+                fn createSnapshot(ctx: *anyopaque) anyerror!StatefulSnapshot {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    const db_depth = evm_self.database.snapshot_depth();
+                    _ = try evm_self.database.create_snapshot();
+                    return .{
+                        .journal_id = try evm_self.journal.create_snapshot(),
+                        .db_depth = db_depth,
+                        .logs_len = evm_self.logs.items.len,
+                        .refund = evm_self.gas_refund_counter,
+                    };
+                }
+                fn revertSnapshot(ctx: *anyopaque, snap: StatefulSnapshot) anyerror!void {
+                    const evm_self: *Self = @ptrCast(@alignCast(ctx));
+                    evm_self.journal.revert_to_snapshot(@intCast(snap.journal_id));
+                    evm_self.database.revert_to_depth(snap.db_depth);
+                    evm_self.logs.shrinkRetainingCapacity(snap.logs_len);
+                    evm_self.gas_refund_counter = snap.refund;
+                }
+            };
+            return .{
+                .context = @ptrCast(self),
+                .sload = Adapter.sload,
+                .sstore = Adapter.sstore,
+                .tload = Adapter.tload,
+                .tstore = Adapter.tstore,
+                .account_has_code = Adapter.accountHasCode,
+                .install_marker = Adapter.installMarker,
+                .emit_log = Adapter.emitLog,
+                .create_snapshot = Adapter.createSnapshot,
+                .revert_snapshot = Adapter.revertSnapshot,
+            };
+        }
+
+        fn executeStatefulPrecompile(
+            self: *Self,
+            kind: StatefulCallKind,
+            address: primitives.Address,
+            caller: primitives.Address,
+            value: u256,
+            input: []const u8,
+            gas: u64,
+            is_static: bool,
+        ) ?CallResult {
+            const dispatcher = self.stateful_precompile_dispatcher orelse return null;
+            const maybe_out = dispatcher.execute(dispatcher.context, .{
+                .kind = kind,
+                .address = address,
+                .caller = caller,
+                .origin = self.origin,
+                .value = value,
+                .is_static = is_static,
+                .gas_limit = gas,
+                .chain_id = self.block_info.chain_id,
+                .timestamp = self.block_info.timestamp,
+                .input = input,
+                .allocator = self.getCallArenaAllocator(),
+                .host = self.statefulHost(),
+            }) catch |err| {
+                log.debug("Stateful precompile at {x} failed: {s}", .{ address.bytes, @errorName(err) });
+                self.noteHostFailure(err);
+                return CallResult.failed(0);
+            };
+            const out = maybe_out orelse return null;
+            if (out.gas_used > gas) return CallResult.failed(0);
+            const gas_left = gas - out.gas_used;
+            return switch (out.status) {
+                .success => blk: {
+                    if (out.refund > 0) {
+                        self.gas_refund_counter +|= @intCast(out.refund);
+                    } else if (out.refund < 0) {
+                        const sub: u64 = @intCast(-out.refund);
+                        self.gas_refund_counter -|= sub;
+                    }
+                    break :blk CallResult{ .success = true, .gas_left = gas_left, .output = out.output };
+                },
+                .revert => CallResult.revert_adopting(gas_left, out.output),
+                .halt => CallResult.failed(0),
+            };
+        }
+
         /// The precompile result of a call whose code is at `code_address`, or null when
         /// that address runs ordinary code. `delegated` is true when `code_address` came
         /// from an EIP-7702 delegation: a delegation to a precompile address runs that
         /// account's code (normally empty), never the precompile.
-        fn executePrecompileAt(self: *Self, code_address: primitives.Address, delegated: bool, input: []const u8, gas: u64, is_static: bool, snapshot_id: Journal.SnapshotIdType) ?CallResult {
+        fn executePrecompileAt(
+            self: *Self,
+            kind: StatefulCallKind,
+            code_address: primitives.Address,
+            caller: primitives.Address,
+            value: u256,
+            delegated: bool,
+            input: []const u8,
+            gas: u64,
+            is_static: bool,
+            snapshot_id: Journal.SnapshotIdType,
+        ) ?CallResult {
             if (comptime !config.enable_precompiles) return null;
             if (delegated) return null;
+            if (self.executeStatefulPrecompile(kind, code_address, caller, value, input, gas, is_static)) |result| return result;
             if (self.executePrecompileOverride(code_address, input, gas)) |result| return result;
             if (!precompiles.isPrecompile(code_address, config.eips.hardfork)) return null;
             return self.executePrecompileInline(code_address, input, gas, is_static, snapshot_id) catch |err| {
@@ -2216,10 +2368,20 @@ pub fn Evm(config: EvmConfig) type {
         /// apply to the resolved code address. System contracts (EIP-4788 beacon roots,
         /// EIP-2935 block hashes) are ordinary accounts: their deployed bytecode runs
         /// from state like any other contract's.
-        fn performCallPreflight(self: *Self, to: primitives.Address, input: []const u8, gas: u64, is_static: bool, snapshot_id: Journal.SnapshotIdType) !PreflightResult {
+        fn performCallPreflight(
+            self: *Self,
+            kind: StatefulCallKind,
+            to: primitives.Address,
+            caller: primitives.Address,
+            value: u256,
+            input: []const u8,
+            gas: u64,
+            is_static: bool,
+            snapshot_id: Journal.SnapshotIdType,
+        ) !PreflightResult {
             if (comptime Db == @import("storage/database.zig").Database) {
                 if (self.database.cachedCode(to.bytes)) |hit| {
-                    if (self.executePrecompileAt(to, false, input, gas, is_static, snapshot_id)) |result| {
+                    if (self.executePrecompileAt(kind, to, caller, value, false, input, gas, is_static, snapshot_id)) |result| {
                         return .{ .precompile_result = result };
                     }
                     return .{ .execute_with_code = .{ .hash = hit.hash, .bytes = hit.bytes } };
@@ -2236,7 +2398,7 @@ pub fn Evm(config: EvmConfig) type {
                 to;
             const delegated = !code_address.equals(to);
 
-            if (self.executePrecompileAt(code_address, delegated, input, gas, is_static, snapshot_id)) |result| {
+            if (self.executePrecompileAt(kind, code_address, caller, value, delegated, input, gas, is_static, snapshot_id)) |result| {
                 return PreflightResult{ .precompile_result = result };
             }
 
@@ -2283,7 +2445,7 @@ pub fn Evm(config: EvmConfig) type {
         /// owns nonce, fee settlement, gas floors, and end-of-transaction pruning.
         pub fn plainTransfer(self: *Self, from: primitives.Address, to: primitives.Address, value: u256, gas: u64) !?CallResult {
             if (comptime !eip161_active or tracing_enabled or config.InspectorType != void) return null;
-            if (self.depth != 0 or self.runtime_precompile_overrides.len != 0) return null;
+            if (self.depth != 0 or self.runtime_precompile_overrides.len != 0 or self.stateful_precompile_dispatcher != null) return null;
             inline for (config.precompile_overrides) |override| if (to.equals(override.address)) return null;
             if (comptime Db == @import("storage/database.zig").Database) {
                 if (self.database.cachedCode(to.bytes) != null) return null;
@@ -2352,7 +2514,7 @@ pub fn Evm(config: EvmConfig) type {
                 }
             }
 
-            const preflight = self.performCallPreflight(params.to, params.input, params.gas, self.is_static_context(), snapshot_id) catch |err| {
+            const preflight = self.performCallPreflight(.call, params.to, params.caller, params.value, params.input, params.gas, self.is_static_context(), snapshot_id) catch |err| {
                 self.tracer.onCallPreflight("CALL", @errorName(err));
                 self.noteHostFailure(err);
                 self.journal.revert_to_snapshot(snapshot_id);
@@ -2450,7 +2612,7 @@ pub fn Evm(config: EvmConfig) type {
             else
                 params.to;
             const delegated = !code_address.equals(params.to);
-            if (self.executePrecompileAt(code_address, delegated, params.input, params.gas, self.is_static_context(), snapshot_id)) |result| {
+            if (self.executePrecompileAt(.callcode, code_address, params.caller, params.value, delegated, params.input, params.gas, self.is_static_context(), snapshot_id)) |result| {
                 if (!result.success) {
                     self.journal.revert_to_snapshot(snapshot_id);
                     try self.database.revert_to_snapshot(db_snapshot_id);
@@ -2500,7 +2662,7 @@ pub fn Evm(config: EvmConfig) type {
             const snapshot_id = try self.journal.create_snapshot();
             const db_snapshot_id = try self.database.create_snapshot();
 
-            const preflight = self.performCallPreflight(params.to, params.input, params.gas, self.is_static_context(), snapshot_id) catch |err| {
+            const preflight = self.performCallPreflight(.delegatecall, params.to, params.caller, 0, params.input, params.gas, self.is_static_context(), snapshot_id) catch |err| {
                 @branchHint(.cold);
                 log.debug("Delegatecall preflight failed: {}", .{err});
                 self.noteHostFailure(err);
@@ -2552,7 +2714,7 @@ pub fn Evm(config: EvmConfig) type {
 
         pub fn canSkipStaticSnapshot(self: *const Self) bool {
             return !tracing_enabled and eip161_active and config.InspectorType == void and config.precompile_overrides.len == 0 and
-                self.runtime_precompile_overrides.len == 0;
+                self.runtime_precompile_overrides.len == 0 and self.stateful_precompile_dispatcher == null;
         }
 
         fn innerReadonly(self: *Self, params: CallParams) CallResult {
@@ -2586,8 +2748,14 @@ pub fn Evm(config: EvmConfig) type {
                 else => to,
             };
             const value = if (params == .delegatecall and self.depth > 0) (if (self.callStackAt(self.depth - 1)) |e| e.value else 0) else 0;
+            const call_kind: StatefulCallKind = switch (params) {
+                .staticcall => .staticcall,
+                .delegatecall => .delegatecall,
+                .callcode => .callcode,
+                else => .call,
+            };
             const should_touch = params == .staticcall or params == .call;
-            return switch (try self.performCallPreflight(to, params.getInput(), params.getGas(), true, self.current_snapshot_id)) {
+            return switch (try self.performCallPreflight(call_kind, to, caller, value, params.getInput(), params.getGas(), true, self.current_snapshot_id)) {
                 .precompile_result => |result| blk: {
                     if (should_touch) try self.touchForPruning(to);
                     break :blk result;
@@ -2603,7 +2771,7 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         fn runStaticCode(self: *Self, to: primitives.Address, address: primitives.Address, caller: primitives.Address, value: u256, input: []const u8, gas: u64, snapshot: Journal.SnapshotIdType) !CallResult {
-            return switch (try self.performCallPreflight(to, input, gas, true, snapshot)) {
+            return switch (try self.performCallPreflight(.staticcall, to, caller, value, input, gas, true, snapshot)) {
                 .precompile_result => |result| result,
                 .empty_account => |remaining| CallResult.succeeded_empty(remaining),
                 .execute_with_code => |code| try self.execute_frame(code, input, gas, address, caller, value, true, snapshot),
@@ -5224,6 +5392,11 @@ pub fn Evm(config: EvmConfig) type {
         /// from `block_info.block_hashes`. EIP-2935 leaves the opcode unchanged, so it
         /// never reads the history contract.
         pub fn get_block_hash(self: *Self, block_number: u64) ?[32]u8 {
+            if (comptime @hasDecl(@TypeOf(self.database.*), "evmc_get_block_hash")) {
+                if (block_number >= self.block_info.number) return null;
+                if (self.block_info.number - block_number > 256) return null;
+                if (self.database.evmc_get_block_hash(block_number)) |hash| return hash;
+            }
             return block_info_mod.recentBlockHash(self.block_info.block_hashes, self.block_info.number, block_number);
         }
 

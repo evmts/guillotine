@@ -51,7 +51,7 @@ pub const Schedule = struct {
 
     /// First Base upgrade this module does not model, if scheduled.
     pub fn firstUnmodeled(self: Schedule) ?u64 {
-        return self.beryl;
+        return self.everest;
     }
 
     /// True if `child` is a valid block timestamp following `parent`.
@@ -69,6 +69,15 @@ pub const Schedule = struct {
         if (timestamp < self.genesis_time) return error.BeforeGenesis;
         if (self.firstUnmodeled()) |t| {
             if (timestamp >= t) return error.UnmodeledBaseUpgrade;
+        }
+        if (self.denim) |t| {
+            if (timestamp >= t) return .DENIM;
+        }
+        if (self.cobalt) |t| {
+            if (timestamp >= t) return .COBALT;
+        }
+        if (self.beryl) |t| {
+            if (timestamp >= t) return .BERYL;
         }
         if (self.azul) |t| {
             if (timestamp >= t) return .AZUL;
@@ -97,6 +106,9 @@ pub const Schedule = struct {
             .ISTHMUS => self.isthmus,
             .JOVIAN => self.jovian,
             .AZUL => self.azul,
+            .BERYL => self.beryl,
+            .COBALT => self.cobalt,
+            .DENIM => self.denim,
         };
     }
 
@@ -163,7 +175,13 @@ test "Base mainnet spec at each activation boundary" {
     try testing.expectEqual(OpSpecId.JOVIAN, try s.specAt(s.azul.? - 1));
     try testing.expectEqual(OpSpecId.AZUL, try s.specAt(s.azul.?));
     try testing.expectEqual(OpSpecId.AZUL, try s.specAt(s.beryl.? - 1));
-    try testing.expectError(error.UnmodeledBaseUpgrade, s.specAt(s.beryl.?));
+    try testing.expectEqual(OpSpecId.BERYL, try s.specAt(s.beryl.?));
+    try testing.expectEqual(OpSpecId.COBALT, try s.specAt(s.cobalt.?));
+    try testing.expectEqual(OpSpecId.DENIM, try s.specAt(s.denim.?));
+    try testing.expectEqual(OpSpecId.DENIM, try s.specAt(std.math.maxInt(u64)));
+    var with_everest = s;
+    with_everest.everest = s.denim.? + 100;
+    try testing.expectError(error.UnmodeledBaseUpgrade, with_everest.specAt(with_everest.everest.?));
 }
 
 test "Base Sepolia spec at each activation boundary" {
@@ -179,7 +197,9 @@ test "Base Sepolia spec at each activation boundary" {
     try testing.expectEqual(OpSpecId.ISTHMUS, try s.specAt(s.isthmus));
     try testing.expectEqual(OpSpecId.JOVIAN, try s.specAt(s.jovian));
     try testing.expectEqual(OpSpecId.AZUL, try s.specAt(s.azul.?));
-    try testing.expectError(error.UnmodeledBaseUpgrade, s.specAt(s.beryl.?));
+    try testing.expectEqual(OpSpecId.BERYL, try s.specAt(s.beryl.?));
+    try testing.expectEqual(OpSpecId.COBALT, try s.specAt(s.cobalt.?));
+    try testing.expectEqual(OpSpecId.DENIM, try s.specAt(s.denim.?));
 }
 
 test "schedules are strictly increasing" {
