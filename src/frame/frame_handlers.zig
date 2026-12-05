@@ -154,8 +154,8 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.MCOPY)] = handler_abi.wrap(FrameType, MemoryHandlers.mcopy);
     h[@backingInt(Opcode.GAS)] = &ContextHandlers.gas;
     h[@backingInt(Opcode.JUMPDEST)] = &JumpHandlers.jumpdest;
-    h[@backingInt(Opcode.TLOAD)] = handler_abi.wrap(FrameType, StorageHandlers.tload);
-    h[@backingInt(Opcode.TSTORE)] = handler_abi.wrap(FrameType, StorageHandlers.tstore);
+    h[@backingInt(Opcode.TLOAD)] = &StorageHandlers.tload;
+    h[@backingInt(Opcode.TSTORE)] = &StorageHandlers.tstore;
     // PUSH
     h[@backingInt(Opcode.PUSH0)] = &StackHandlers.push0;
     inline for (1..33) |i| {

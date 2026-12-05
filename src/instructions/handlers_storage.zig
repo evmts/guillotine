@@ -683,66 +683,60 @@ pub fn Handlers(FrameType: type) type {
         }
 
         /// TLOAD opcode (0x5c) - Load from transient storage (EIP-1153).
-        /// Loads value from transient storage slot and pushes it onto the stack.
-        pub fn tload(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
-            self.beforeInstruction(.TLOAD, cursor);
-            self.validateOpcodeHandler(.TLOAD, cursor);
-            const slot = self.stack.peek_unsafe();
-
-            // Use the currently executing contract's address
-            const contract_addr = self.contract_address;
-
-            // Load value from transient storage through direct database pointer
+        /// Native preserve_none handler avoiding handler_abi.wrap spill/reload.
+        pub fn tload(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .TLOAD, cursor, s, gas);
             const database = self.getDatabase();
-            const value = database.get_transient_storage(contract_addr.bytes, slot) catch |err| switch (err) {
-                else => {
-                    self.afterComplete(.TLOAD);
-                    return Error.AllocationError;
-                },
+            const value = database.get_transient_storage(self.contract_address.bytes, s.tos) catch {
+                @branchHint(.cold);
+                return N.exit(self, .TLOAD, s, gas, .allocation_error);
             };
-
-            self.stack.set_top_unsafe(value);
-
-            return dispatch_next.nextInstruction(FrameType, self, cursor, .TLOAD);
+            s.tos = value;
+            return N.next(self, .TLOAD, cursor, s, gas);
         }
 
         /// TSTORE opcode (0x5d) - Store to transient storage (EIP-1153).
-        /// Stores value to transient storage slot (cleared after transaction).
-        pub fn tstore(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
-            self.beforeInstruction(.TSTORE, cursor);
-
-            // EIP-214: WriteProtection is handled by host interface for static calls
-
-            // TSTORE expects stack: [..., key, value] where key is at top
-            self.validateOpcodeHandler(.TSTORE, cursor);
-            const slot = self.stack.pop_unsafe(); // Pop key/slot first (top of stack)
-            const value = self.stack.pop_unsafe(); // Pop value second
-
-            // Use the currently executing contract's address
-            const contract_addr = self.contract_address;
-
-            // TSTORE's fixed 100 gas (EIP-1153) is static and charged with the basic block.
-
-            // EIP-1153: TSTORE in a static context is an exceptional halt.
+        /// Native preserve_none handler avoiding handler_abi.wrap spill/reload.
+        pub fn tstore(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .TSTORE, cursor, s, gas);
+            const slot = s.tos;
+            const value = s.sp[1];
             if (self.getEvm().is_static_context()) {
-                self.afterComplete(.TSTORE);
-                return Error.WriteProtection;
+                @branchHint(.cold);
+                s.sp += 2;
+                s.tos = s.sp[0];
+                return N.exit(self, .TSTORE, s, gas, .write_protection);
             }
-
-            // Store the value in transient storage through direct database pointer
             const database = self.getDatabase();
-            database.set_transient_storage(contract_addr.bytes, slot, value) catch |err| switch (err) {
-                error.WriteProtection => {
-                    self.afterComplete(.TSTORE);
-                    return Error.WriteProtection;
-                },
-                else => {
-                    self.afterComplete(.TSTORE);
-                    return Error.AllocationError;
-                },
+            database.set_transient_storage(self.contract_address.bytes, slot, value) catch |err| {
+                @branchHint(.cold);
+                s.sp += 2;
+                s.tos = s.sp[0];
+                return N.exit(self, .TSTORE, s, gas, if (err == error.WriteProtection) .write_protection else .allocation_error);
             };
-
-            return dispatch_next.nextInstruction(FrameType, self, cursor, .TSTORE);
+            s.sp += 2;
+            s.tos = s.sp[0];
+            return N.next(self, .TSTORE, cursor, s, gas);
         }
     };
 }
