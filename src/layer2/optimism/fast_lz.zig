@@ -244,3 +244,34 @@ test "flz_compress_len - boundary cases" {
     const result_14 = flzCompressLen(&input_14);
     try std.testing.expect(result_14 > 0);
 }
+
+test "seeded fuzz: flzCompressLen determinism and bounds" {
+    var prng = std.Random.DefaultPrng.init(0xf120_ba5e);
+    const rand = prng.random();
+    var buf: [512]u8 = undefined;
+
+    for (0..500) |_| {
+        const len = rand.intRangeAtMost(usize, 0, buf.len);
+        const mode = rand.intRangeLessThan(u8, 0, 3);
+        switch (mode) {
+            0 => rand.bytes(buf[0..len]),
+            1 => @memset(buf[0..len], rand.int(u8)),
+            else => {
+                // Mix of zeros and small alphabet (typical ABI calldata).
+                for (buf[0..len]) |*b| {
+                    b.* = if (rand.intRangeLessThan(u8, 0, 3) == 0) 0 else rand.intRangeAtMost(u8, 1, 15);
+                }
+            },
+        }
+        const a = flzCompressLen(buf[0..len]);
+        const b = flzCompressLen(buf[0..len]);
+        try std.testing.expectEqual(a, b);
+        if (len == 0) {
+            try std.testing.expectEqual(@as(u32, 0), a);
+        } else {
+            try std.testing.expect(a > 0);
+            // Worst-case FastLZ literal overhead is at most 1 header byte per 32 bytes + 1.
+            try std.testing.expect(a <= len + (len / 32) + 4);
+        }
+    }
+}

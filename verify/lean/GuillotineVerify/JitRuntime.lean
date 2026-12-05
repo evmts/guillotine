@@ -131,16 +131,23 @@ theorem runGuard_fallback_contract (g : RunGuard) (ctx ctx' : JitContext)
       · cases h
     · split at h
       · cases h; simp [applyFallback, snapshot]
-      · dsimp only at h
-        split at h
-        · cases h; simp [applyFallback, snapshot]
-        · split at h
-          · cases h; simp [applyFallback, snapshot]
-          · split at h
-            · cases h
-            · rename_i _ _ _ hne _ _
-              cases h
-              exact absurd rfl (by simpa [beq_iff_eq] using hne)
+      · cases heng : engine { ctx with outputOffset := 0, outputLen := 0 } with
+        | mk ctx1 exit =>
+          simp only [heng] at h
+          by_cases hfb : exit == .fallback
+          · simp only [hfb, ↓reduceIte] at h
+            cases h; simp [applyFallback, snapshot]
+          · simp only [hfb, ↓reduceIte] at h
+            by_cases hrep : (g.replayExceptionalHalts && exit.isExceptional) = true
+            · simp only [hrep, ↓reduceIte] at h
+              cases h; simp [applyFallback, snapshot]
+            · simp only [hrep, ↓reduceIte] at h
+              by_cases hexc : exit.isExceptional = true
+              · simp only [hexc, ↓reduceIte] at h
+                cases h; simp [ExitCode.isExceptional] at hexc
+              · simp only [hexc, ↓reduceIte] at h
+                cases h
+                simp at hfb
 
 /-- Exceptional-halt contract: whenever `runGuardStep` returns an exceptional exit code,
     `stackPtr` is restored to its entry value. -/
@@ -158,16 +165,23 @@ theorem runGuard_exceptional_restores_sp (g : RunGuard) (ctx ctx' : JitContext)
       · cases h; rfl
     · split at h
       · cases h; simp [ExitCode.isExceptional] at hexc
-      · dsimp only at h
-        split at h
-        · cases h; simp [ExitCode.isExceptional] at hexc
-        · split at h
-          · cases h; simp [ExitCode.isExceptional] at hexc
-          · split at h
-            · cases h; rfl
-            · rename_i _ _ _ _ _ hnotexc
-              cases h
-              exact absurd hexc hnotexc
+      · cases heng : engine { ctx with outputOffset := 0, outputLen := 0 } with
+        | mk ctx1 exit =>
+          simp only [heng] at h
+          by_cases hfb : exit == .fallback
+          · simp only [hfb, ↓reduceIte] at h
+            cases h; simp [ExitCode.isExceptional] at hexc
+          · simp only [hfb, ↓reduceIte] at h
+            by_cases hrep : (g.replayExceptionalHalts && exit.isExceptional) = true
+            · simp only [hrep, ↓reduceIte] at h
+              cases h; simp [ExitCode.isExceptional] at hexc
+            · simp only [hrep, ↓reduceIte] at h
+              by_cases hex : exit.isExceptional = true
+              · simp only [hex, ↓reduceIte] at h
+                cases h; rfl
+              · simp only [hex, ↓reduceIte] at h
+                cases h
+                exact absurd hexc hex
 
 -- ============================================================================
 -- 2. `jit_cache.zig:Cache` Probing & Pinning Invariants
@@ -176,19 +190,17 @@ theorem runGuard_exceptional_restores_sp (g : RunGuard) (ctx ctx' : JitContext)
 /-- If an open-addressed table of `slotCount` slots has strictly fewer than `slotCount`
     occupied entries (guaranteed by `count ≤ capacity` and `2 * capacity ≤ slotCount`),
     there exists at least one empty slot, so linear probing terminates. -/
-theorem open_addressed_has_empty_slot (slots : List Nat) (hocc : (slots.filter (· ≠ 0)).length < slots.length) :
+theorem open_addressed_has_empty_slot (slots : List Nat)
+    (hocc : (slots.filter (fun x => decide (x ≠ 0))).length < slots.length) :
     ∃ i : Fin slots.length, slots[i] = 0 := by
-  by_contra hnone
-  have hall : ∀ i : Fin slots.length, slots[i] ≠ 0 := by
-    intro i hi; exact hnone ⟨i, hi⟩
-  have hmem : ∀ x ∈ slots, x ≠ 0 := by
-    intro x hx
-    obtain ⟨i, hi⟩ := List.getElem_of_mem hx
-    exact hi ▸ hall ⟨i, by omega⟩
-  have hfilt : slots.filter (fun x => decide (x ≠ 0)) = slots :=
-    List.filter_eq_self.mpr (fun x hx => decide_eq_true (hmem x hx))
-  rw [hfilt] at hocc
-  exact Nat.lt_irrefl _ hocc
+  induction slots with
+  | nil => simp at hocc
+  | cons x xs ih =>
+    by_cases hx : x = 0
+    · exact ⟨⟨0, by simp⟩, hx⟩
+    · simp only [List.filter_cons, decide_eq_true hx, ↓reduceIte, List.length_cons] at hocc
+      obtain ⟨⟨i, hi⟩, hzi⟩ := ih (by omega)
+      exact ⟨⟨i + 1, by simp; omega⟩, hzi⟩
 
 /-- Pinning invariant: victim selection filters exclusively to entries with `pins == 0`,
     so a pinned entry (`pins > 0`) is never selected for eviction. -/
@@ -227,11 +239,11 @@ private theorem foldl_preserves_pred (P : CacheEntry → Prop)
       simp only at hb
       cases hb
       exact hxs x (List.Mem.head rest)
-    | some a =>
+    | some prev =>
       simp only at hb
       split at hb
       · cases hb; exact hxs x (List.Mem.head rest)
-      · cases hb; exact hacc a rfl
+      · cases hb; exact hacc prev rfl
 
 theorem selectVictim_never_pinned (sample : List CacheEntry) (v : CacheEntry)
     (h : selectVictim sample = some v) :

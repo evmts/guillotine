@@ -13,6 +13,8 @@ comptime {
     _ = @import("base/hardforks.zig");
     _ = @import("base/fees.zig");
     _ = @import("base/precompiles.zig");
+    _ = @import("base/predeploys.zig");
+    _ = @import("base/transitions.zig");
     _ = @import("arbitrum/mod.zig");
     _ = @import("arbitrum/chain_config.zig");
     _ = @import("arbitrum/abi.zig");

@@ -193,3 +193,45 @@ test "Jovian DA footprint on a Base block" {
     try validateBlockDaFootprint(footprint, 150_000_000);
     try testing.expectError(error.DaFootprintExceedsGasLimit, validateBlockDaFootprint(footprint, footprint - 1));
 }
+
+test "seeded fuzz: fee conservation across every spec including Azul" {
+    var prng = std.Random.DefaultPrng.init(0xba5e_fee5);
+    const rand = prng.random();
+    var env_buf: [256]u8 = undefined;
+
+    for (0..1_000) |_| {
+        const len = rand.intRangeAtMost(usize, 1, env_buf.len);
+        rand.bytes(env_buf[0..len]);
+        // Pick a non-deposit transaction type byte (0x00, 0x01, 0x02, 0x04).
+        const types = [_]u8{ 0x00, 0x01, 0x02, 0x04 };
+        env_buf[0] = types[rand.intRangeLessThan(usize, 0, types.len)];
+        const envelope = env_buf[0..len];
+
+        var info = L1BlockInfo.empty();
+        info.l1_base_fee = rand.intRangeAtMost(u64, 0, 50_000_000_000);
+        info.l1_fee_overhead = rand.intRangeAtMost(u32, 0, 2_100);
+        info.l1_base_fee_scalar = rand.intRangeAtMost(u32, 0, 2_000_000);
+        info.l1_blob_base_fee = rand.intRangeAtMost(u64, 0, 50_000_000_000);
+        info.l1_blob_base_fee_scalar = rand.intRangeAtMost(u32, 0, 2_000_000);
+        info.operator_fee_scalar = rand.intRangeAtMost(u32, 0, 5_000_000);
+        info.operator_fee_constant = rand.intRangeAtMost(u64, 0, 1_000_000);
+        info.da_footprint_gas_scalar = rand.intRangeAtMost(u16, 0, 2_000);
+
+        const gas_limit = rand.intRangeAtMost(u64, 21_000, 16_777_216);
+        const gas_used = rand.intRangeAtMost(u64, 0, gas_limit);
+        const base_fee: u256 = rand.intRangeAtMost(u64, 0, 10_000_000_000);
+        const tip: u256 = rand.intRangeAtMost(u64, 0, 10_000_000_000);
+        const gas_price = base_fee + tip;
+        const value: u256 = rand.intRangeAtMost(u64, 0, 1_000_000_000_000);
+
+        for (OpSpecId.ALL) |spec| {
+            info.clearTxL1Cost();
+            const upfront = try upfrontCost(&info, spec, envelope, gas_limit, gas_price, value);
+            const settlement = try settle(&info, spec, envelope, gas_limit, gas_used, base_fee, gas_price);
+            try testing.expectEqual(upfront, settlement.total() + value);
+            if (spec.isBefore(.ISTHMUS)) {
+                try testing.expectEqual(@as(u256, 0), settlement.operator_fee_vault);
+            }
+        }
+    }
+}

@@ -226,6 +226,40 @@ pub fn executeBase(
     return execute(host, info, try chain.schedule().specAt(timestamp), tx, coinbase);
 }
 
+/// Execute a transaction while reading `L1BlockInfo` directly from `L1Block` storage
+/// (`0x4200...0015`) for non-deposit transactions, matching needlefish `op.load_params`.
+/// Deposits skip the L1Block storage read because they pay no L1 or operator fees.
+pub fn executeFromState(
+    host: anytype,
+    db: anytype,
+    l2_block: u256,
+    spec: OpSpecId,
+    tx: Transaction,
+    coinbase: Address,
+) !Result {
+    const info = if (tx.deposit != null)
+        fees.L1BlockInfo.empty()
+    else
+        try fees.L1BlockInfo.tryFetch(@TypeOf(db.*), db, l2_block, spec);
+    return execute(host, info, spec, tx, coinbase);
+}
+
+/// Base variant of `executeFromState`: resolves `OpSpecId` from `(chain_id, timestamp)`
+/// and fetches `L1BlockInfo` from `db` for non-deposit transactions.
+pub fn executeBaseFromState(
+    host: anytype,
+    db: anytype,
+    l2_block: u256,
+    chain_id: u64,
+    timestamp: u64,
+    tx: Transaction,
+    coinbase: Address,
+) !Result {
+    const chain = @import("base/config.zig").BaseChain.fromChainId(chain_id) orelse return error.UnsupportedChain;
+    const spec = try chain.schedule().specAt(timestamp);
+    return executeFromState(host, db, l2_block, spec, tx, coinbase);
+}
+
 const TestHost = struct {
     state: deposits.CallerState = .{ .balance = 1_000_000, .nonce = 0 },
     saved: deposits.CallerState = undefined,

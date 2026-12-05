@@ -270,3 +270,60 @@ test "nextBaseFee fails closed on malformed parents" {
     const zero_constants = Constants{ .elasticity = 0, .denominator = 50, .denominator_canyon = 250 };
     try testing.expectError(error.ZeroElasticity, nextBaseFee(zero_constants, .CANYON, .CANYON, empty));
 }
+
+test "seeded fuzz: EIP-1559 base fee bounds and Holocene/Jovian/Azul extraData roundtrip" {
+    var prng = std.Random.DefaultPrng.init(0x1559_ba5e);
+    const rand = prng.random();
+    for (0..2_000) |_| {
+        const elasticity = rand.intRangeAtMost(u32, 1, 64);
+        const denominator = rand.intRangeAtMost(u32, 1, 1_000);
+        const min_base_fee = rand.intRangeAtMost(u64, 0, 1_000_000_000);
+        const gas_limit = rand.intRangeAtMost(u64, elasticity, 100_000_000);
+        const gas_used = rand.intRangeAtMost(u64, 0, gas_limit);
+        const blob_gas_used = rand.intRangeAtMost(u64, 0, gas_limit);
+        const base_fee = rand.intRangeAtMost(u64, 1, 100_000_000_000);
+
+        // Jovian / Azul extraData roundtrip + min_base_fee floor + monotonicity.
+        var jovian_buf: [JOVIAN_EXTRA_DATA_LEN]u8 = undefined;
+        const encoded = encodeExtraData(&jovian_buf, .{
+            .denominator = denominator,
+            .elasticity = elasticity,
+            .min_base_fee = min_base_fee,
+        });
+        const decoded = (try decodeExtraData(.AZUL, encoded)).?;
+        try testing.expectEqual(denominator, decoded.denominator);
+        try testing.expectEqual(elasticity, decoded.elasticity);
+        try testing.expectEqual(@as(?u64, min_base_fee), decoded.min_base_fee);
+
+        const parent = Parent{
+            .gas_limit = gas_limit,
+            .gas_used = gas_used,
+            .blob_gas_used = blob_gas_used,
+            .base_fee = base_fee,
+            .extra_data = encoded,
+        };
+        const next = try nextBaseFee(op_constants, .AZUL, .AZUL, parent);
+        try testing.expect(next >= min_base_fee);
+        const effective_used = @max(gas_used, blob_gas_used);
+        const target = gas_limit / elasticity;
+        if (effective_used > target) {
+            try testing.expect(next > base_fee or next == min_base_fee);
+        } else if (effective_used == target) {
+            try testing.expectEqual(@max(@as(u256, base_fee), @as(u256, min_base_fee)), next);
+        } else {
+            try testing.expect(next <= @max(@as(u256, base_fee), @as(u256, min_base_fee)));
+        }
+
+        // Holocene extraData roundtrip (9 bytes, version 0).
+        var holocene_buf: [HOLOCENE_EXTRA_DATA_LEN]u8 = undefined;
+        const h_encoded = encodeExtraData(&holocene_buf, .{
+            .denominator = denominator,
+            .elasticity = elasticity,
+            .min_base_fee = null,
+        });
+        const h_decoded = (try decodeExtraData(.HOLOCENE, h_encoded)).?;
+        try testing.expectEqual(denominator, h_decoded.denominator);
+        try testing.expectEqual(elasticity, h_decoded.elasticity);
+        try testing.expect(h_decoded.min_base_fee == null);
+    }
+}

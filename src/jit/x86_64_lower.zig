@@ -2378,6 +2378,7 @@ pub fn shiftOp(cg: *Codegen, instr: Instr) Error!void {
 }
 
 pub fn byteOp(cg: *Codegen, instr: Instr) Error!void {
+    _ = instr;
     const st = &cg.st;
     const e = &cg.e;
     if (try foldTop(st, 0x1A)) return;
@@ -2408,7 +2409,31 @@ pub fn byteOp(cg: *Codegen, instr: Instr) Error!void {
         st.releaseSlot(val);
         return st.pushSlotOwned(.{ .reg64 = r });
     }
-    return pureHelper(cg, instr);
+    // Inline dynamic BYTE: zero C helper call, stays in .reg64.
+    const src = try st.materializeToMem(1);
+    const top = try st.popRaw();
+    const val = try st.popRaw();
+    const r = try st.allocRegAvoiding(src, null);
+    const done = try cg.newLabel();
+    try e.movImm(r, 0);
+    if (!top.isNarrow()) {
+        try loadLimb(e, .rax, top, 1);
+        try aluLimb(e, .@"or", .rax, top, 2);
+        try aluLimb(e, .@"or", .rax, top, 3);
+        try cg.jcc(.ne, done);
+    }
+    try loadLimb(e, .rcx, top, 0);
+    try e.aluRI(.cmp, .rcx, 32);
+    try cg.jcc(.ae, done);
+    try e.movImm(.rax, 31);
+    try e.aluRR(.sub, .rax, .rcx);
+    try e.lea(.rdx, R.sp, src);
+    try e.aluRR(.add, .rax, .rdx);
+    try e.loadByteZero(r, .rax, 0);
+    cg.bind(done);
+    st.releaseSlot(top);
+    st.releaseSlot(val);
+    return st.pushSlotOwned(.{ .reg64 = r });
 }
 
 pub fn signExtendOp(cg: *Codegen, instr: Instr) Error!void {
@@ -2493,7 +2518,53 @@ pub fn signExtendOp(cg: *Codegen, instr: Instr) Error!void {
         try st.drop(2);
         return st.pushMemAt(dest);
     }
-    return pureHelper(cg, instr);
+    // Inline dynamic SIGNEXTEND fast path for b < 8 (int8..int64) and b >= 31 (no-op);
+    // falls back to C helper only for 8 <= b <= 30.
+    try st.spillAllRegs();
+    const top = try st.materializeToMem(0);
+    const second = try st.materializeToMem(1);
+    const keep_len = st.slots.items.len - 2;
+    const dest = if (!st.isUsedBelow(keep_len, second)) second else try st.allocDisp(keep_len, st.disp(1), null, null);
+    const slow = try cg.newLabel();
+    const unchanged = try cg.newLabel();
+    const done = try cg.newLabel();
+    try e.load(.rax, R.sp, limbDisp(top, 1));
+    try e.aluRM(.@"or", .rax, R.sp, limbDisp(top, 2));
+    try e.aluRM(.@"or", .rax, R.sp, limbDisp(top, 3));
+    try cg.jcc(.ne, unchanged);
+    try e.load(.rcx, R.sp, top);
+    try e.aluRI(.cmp, .rcx, 31);
+    try cg.jcc(.ae, unchanged);
+    try e.aluRI(.cmp, .rcx, 8);
+    try cg.jcc(.ae, slow);
+    // 0 <= b <= 7: shift = 56 - b * 8
+    try e.shlImm(.rcx, 3);
+    try e.movImm(.rdx, 56);
+    try e.aluRR(.sub, .rdx, .rcx);
+    try e.movRR(.rcx, .rdx);
+    try e.load(.rax, R.sp, second);
+    try e.shlCl(.rax);
+    try e.sarCl(.rax);
+    try e.store(R.sp, dest, .rax);
+    try e.sarImm(.rax, 63);
+    for (1..4) |limb| try e.store(R.sp, limbDisp(dest, limb), .rax);
+    try cg.jmp(done);
+    cg.bind(unchanged);
+    if (dest != second) {
+        for (0..4) |limb| {
+            try e.load(.rax, R.sp, limbDisp(second, limb));
+            try e.store(R.sp, limbDisp(dest, limb), .rax);
+        }
+    }
+    try cg.jmp(done);
+    cg.bind(slow);
+    try e.lea(.rdi, R.sp, top);
+    try e.lea(.rsi, R.sp, second);
+    try e.lea(.rdx, R.sp, dest);
+    try e.callMem(R.helpers, instr.shape().helper);
+    cg.bind(done);
+    try st.drop(2);
+    return st.pushMemAt(dest);
 }
 
 /// Emits signed 64-bit division or remainder of `rcx` by positive constant `d`

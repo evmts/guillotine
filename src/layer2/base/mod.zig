@@ -1,13 +1,17 @@
-//! Base (Coinbase OP Stack L2) support: chain configs, hardfork schedules, fees, precompiles.
+//! Base (Coinbase OP Stack L2) support: chain configs, hardfork schedules, fees, precompiles,
+//! predeploys, and irregular fork transitions.
 pub const config = @import("config.zig");
 pub const hardforks = @import("hardforks.zig");
 pub const fees = @import("fees.zig");
 pub const precompiles = @import("precompiles.zig");
+pub const predeploys = @import("predeploys.zig");
+pub const transitions = @import("transitions.zig");
 
 pub const BaseConfig = config.BaseConfig;
 pub const BaseChain = config.BaseChain;
 pub const SystemContracts = config.SystemContracts;
 pub const Schedule = hardforks.Schedule;
+pub const BaseTimeSchedule = transitions.BaseTimeSchedule;
 pub const MAINNET_SCHEDULE = hardforks.MAINNET;
 pub const SEPOLIA_SCHEDULE = hardforks.SEPOLIA;
 

@@ -11,10 +11,11 @@
 //!
 //! | Concern                         | Handling                                                    |
 //! |---------------------------------|-------------------------------------------------------------|
-//! | Specs                           | Bedrock through Jovian. One comptime `Evm` per `OpSpecId`:  |
+//! | Specs                           | Bedrock through Azul. One comptime `Evm` per `OpSpecId`:    |
 //! |                                 | specs that share an Ethereum fork (Fjord and Granite on     |
 //! |                                 | CANCUN, Isthmus and Jovian on PRAGUE) differ in precompiles |
-//! | Ethereum fork                   | `spec.toEthHardfork()`: MERGE, SHANGHAI, CANCUN, PRAGUE     |
+//! | Ethereum fork                   | `spec.toEthHardfork()`: MERGE, SHANGHAI, CANCUN, PRAGUE,    |
+//! |                                 | OSAKA (Azul: EIP-7825 user tx gas cap, EIP-7951 6900 gas)   |
 //! | OP precompiles (Fjord+:         | `optimism/precompiles.zig` `overrides(spec)` installed as   |
 //! | P256VERIFY, BN254/BLS limits)   | `EvmConfig.precompile_overrides`; `Evm` consults them       |
 //! |                                 | before its fork's own set in every frame, nested included   |
@@ -134,6 +135,12 @@ pub const Host = struct {
     /// instantiation with the spec's Ethereum fork and OP precompile overrides.
     pub fn configure(self: *Host, spec: OpSpecId) !void {
         self.spec = spec;
+    }
+
+    /// Force-deploy the Canyon CREATE2 deployer bytecode (`0x13b0d85c...ef2`) into
+    /// `self.database` (irregular Canyon activation-block transition).
+    pub fn applyCanyonTransition(self: *Host) !void {
+        try layer2.base.transitions.applyCanyonCreate2Deployer(self.database, Account);
     }
 
     /// True when the database's open snapshots are exactly this host's checkpoints.
@@ -293,9 +300,6 @@ pub const Host = struct {
     /// applied outside the message call's snapshot, so a reverting call keeps it.
     fn runFrame(self: *Host, comptime spec: OpSpecId, tx: executor.Transaction, effects: *Finalization) !executor.Result {
         const hardfork = comptime spec.toEthHardfork();
-        // `Evm.call` applies Osaka's transaction rules (EIP-7825 gas cap); this path
-        // does not. Add them here before an OP spec maps to Osaka.
-        comptime if (hardfork.isAtLeast(.OSAKA)) @compileError("runFrame does not apply Osaka transaction rules");
         const config = comptime evmConfig(spec);
         const Evm = evm.Evm(config);
         const eips = evm.Eips{ .hardfork = hardfork };
@@ -304,6 +308,9 @@ pub const Host = struct {
         const price = try executor.gasPrice(tx);
         if (tx.base_fee != self.block.base_fee) return error.BaseFeeMismatch;
         if (tx.gas_limit > EVM_GAS_CAPACITY) return error.GasLimitExceedsEvmCapacity;
+        // EIP-7825 (Osaka / Base Azul): per-transaction gas limit cap applies to user
+        // transactions only; L1-originated deposits are exempt (base/base handler).
+        if (!is_deposit) try eips.validate_transaction_gas_limit(tx.gas_limit);
         if (tx.is_call != (tx.to != null)) return error.CallTargetMismatch;
         if (tx.authorization_list.len != 0 and (comptime !hardfork.isAtLeast(.PRAGUE))) {
             return error.AuthorizationListUnsupported;

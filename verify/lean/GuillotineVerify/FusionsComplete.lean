@@ -263,15 +263,45 @@ theorem ltLimbs_eq_word_lt (a b : Word) :
   change decide _ = decide (a.toNat < b.toNat)
   congr 1
   apply propext
-  split_ifs <;> omega
+  by_cases h0 : (limb0 a).toNat < (limb0 b).toNat
+  · by_cases h1 : (limb1 a).toNat < (limb1 b).toNat + 1
+    · by_cases h2 : (limb2 a).toNat < (limb2 b).toNat + 1
+      · simp [h0, h1, h2]; omega
+      · simp [h0, h1, h2]; omega
+    · by_cases h2 : (limb2 a).toNat < (limb2 b).toNat
+      · simp [h0, h1, h2]; omega
+      · simp [h0, h1, h2]; omega
+  · by_cases h1 : (limb1 a).toNat < (limb1 b).toNat
+    · by_cases h2 : (limb2 a).toNat < (limb2 b).toNat + 1
+      · simp [h0, h1, h2]; omega
+      · simp [h0, h1, h2]; omega
+    · by_cases h2 : (limb2 a).toNat < (limb2 b).toNat
+      · simp [h0, h1, h2]; omega
+      · simp [h0, h1, h2]; omega
 
 /-- `handlers_arithmetic_synthetic.zig:push_mul_inline` u64*u64 fast path. -/
 theorem push_mul_inline_u64_fast (factor : Limb) (top : Word)
     (hnarrow : (limb1 top ||| limb2 top ||| limb3 top) = 0#64) :
     (factor.zeroExtend 128 * (limb0 top).zeroExtend 128).zeroExtend 256 =
     factor.zeroExtend 256 * top := by
-  unfold limb0 limb1 limb2 limb3 at *
-  bv_decide
+  have h1 : limb1 top = 0#64 := by bv_decide
+  have h2 : limb2 top = 0#64 := by bv_decide
+  have h3 : limb3 top = 0#64 := by bv_decide
+  have hdecomp := word_toNat_decomp top
+  have htop : top.toNat = (limb0 top).toNat := by
+    simp [h1, h2, h3] at hdecomp; exact hdecomp
+  have hf := factor.isLt
+  have ht := (limb0 top).isLt
+  have hprod : factor.toNat * (limb0 top).toNat < 2^128 := by
+    have h128 : (2^64 - 1) * (2^64 - 1) < 2^128 := by decide
+    have hmul := Nat.mul_le_mul (show factor.toNat ≤ 2^64 - 1 by omega)
+                                (show (limb0 top).toNat ≤ 2^64 - 1 by omega)
+    omega
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.toNat_mul, htop]
+  rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega),
+      Nat.mod_eq_of_lt hprod, Nat.mod_eq_of_lt (by omega),
+      Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
 
 /-- `verified_ops.pushDivU64` fast path used by `PUSH_DIV_INLINE`. -/
 def pushDivU64 (dividend : Limb) (divisor : Word) : Word :=
@@ -288,28 +318,21 @@ theorem pushDivU64_eq_evmDiv (dividend : Limb) (divisor : Word) :
   by_cases hz : divisor == 0#256
   · simp [hz]
   · simp only [hz, ↓reduceIte]
-    have hnz : divisor.toNat ≠ 0 := by
-      intro h0
-      apply hz
-      rw [beq_iff_eq]
-      exact BitVec.eq_of_toNat_eq (by simpa using h0)
     have hdecomp := word_toNat_decomp divisor
     have hd0 := (limb0 divisor).isLt
     have hdiv := dividend.isLt
     by_cases hhi : (limb1 divisor ||| limb2 divisor ||| limb3 divisor) = 0#64
     · simp only [hhi, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-      have hhi0 : (limb1 divisor).toNat = 0 ∧ (limb2 divisor).toNat = 0 ∧ (limb3 divisor).toNat = 0 := by
-        have h1 : limb1 divisor = 0#64 := by bv_decide
-        have h2 : limb2 divisor = 0#64 := by bv_decide
-        have h3 : limb3 divisor = 0#64 := by bv_decide
-        exact ⟨by simp [h1], by simp [h2], by simp [h3]⟩
-      have hdeq : divisor.toNat = (limb0 divisor).toNat := by omega
+      have h1 : limb1 divisor = 0#64 := by bv_decide
+      have h2 : limb2 divisor = 0#64 := by bv_decide
+      have h3 : limb3 divisor = 0#64 := by bv_decide
+      have hdeq : divisor.toNat = (limb0 divisor).toNat := by
+        simp [h1, h2, h3] at hdecomp; exact hdecomp
       apply BitVec.eq_of_toNat_eq
       simp only [BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.toNat_udiv, hdeq]
-      have hlt1 : dividend.toNat / (limb0 divisor).toNat < 2^64 := by
-        exact Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hdiv
-      have hlt2 : dividend.toNat / (limb0 divisor).toNat < 2^256 := by omega
-      rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt hlt2]
+      have hlt1 : dividend.toNat / (limb0 divisor).toNat < 2^64 :=
+        Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hdiv
+      rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
     · have hne : ((limb1 divisor ||| limb2 divisor ||| limb3 divisor) != 0#64) = true := by
         simpa [bne_iff_ne] using hhi
       simp only [hne, ↓reduceIte]
@@ -723,58 +746,40 @@ theorem execSynthetic_eq_execFullSeq (instr : SyntheticInstr) (s : FullState)
   obtain ⟨stack, cap, mem, memLen, memLimit, gas, validJump, jumpTarget⟩ := s
   cases instr with
   | pushBin k enc =>
-    by_cases full : cap ≤ stack.length
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · cases stack with
-      | nil =>
+    cases stack with
+    | nil =>
+      by_cases full : cap ≤ 0 <;>
         cases k <;> simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
           PushBinKind.toOp, full]
-      | cons a tail =>
-        cases k with
+    | cons a tail =>
+      by_cases full : cap ≤ tail.length + 1
+      · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
+      · cases k with
         | div =>
           cases enc <;>
             simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
               PushBinKind.toOp, PushBinKind.eval, OperandEnc.word, pushDivU64_eq_evmDiv, full]
-        | add =>
-          cases enc <;>
-            simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
-              PushBinKind.toOp, PushBinKind.eval, full]
-        | mul =>
-          cases enc <;>
-            simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
-              PushBinKind.toOp, PushBinKind.eval, full]
-        | sub =>
-          cases enc <;>
-            simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
-              PushBinKind.toOp, PushBinKind.eval, full]
-        | and =>
-          cases enc <;>
-            simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
-              PushBinKind.toOp, PushBinKind.eval, full]
-        | or =>
-          cases enc <;>
-            simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
-              PushBinKind.toOp, PushBinKind.eval, full]
-        | xor =>
+        | add | mul | sub | and | or | xor =>
           cases enc <;>
             simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
               PushBinKind.toOp, PushBinKind.eval, full]
   | pushAddDup1 enc =>
-    by_cases full : cap ≤ stack.length
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · cases stack with
-      | nil =>
+    cases stack with
+    | nil =>
+      by_cases full : cap ≤ 0 <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-      | cons a tail =>
+    | cons a tail =>
+      by_cases full : cap ≤ tail.length + 1 <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
   | andMask160 =>
-    by_cases full : cap ≤ stack.length
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · cases stack with
-      | nil =>
+    cases stack with
+    | nil =>
+      by_cases full : cap ≤ 0 <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-      | cons a tail =>
-        have hcomm : mask160 &&& a = a &&& mask160 := by bv_decide
+    | cons a tail =>
+      by_cases full : cap ≤ tail.length + 1
+      · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
+      · have hcomm : mask160 &&& a = a &&& mask160 := by bv_decide
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
           maskAddressLimbs_eq_and_mask160, hcomm, full]
   | pushShlInline sh =>
@@ -787,12 +792,12 @@ theorem execSynthetic_eq_execFullSeq (instr : SyntheticInstr) (s : FullState)
       have hsh := sh.isLt
       simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
       omega
-    by_cases full : cap ≤ stack.length
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · cases stack with
-      | nil =>
+    cases stack with
+    | nil =>
+      by_cases full : cap ≤ 0 <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-      | cons a tail =>
+    | cons a tail =>
+      by_cases full : cap ≤ tail.length + 1 <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full, hge, hval]
   | pushShrInline sh =>
     have hlt : (sh.zeroExtend 256).toNat < 256 := by
@@ -804,12 +809,12 @@ theorem execSynthetic_eq_execFullSeq (instr : SyntheticInstr) (s : FullState)
       have hsh := sh.isLt
       simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
       omega
-    by_cases full : cap ≤ stack.length
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · cases stack with
-      | nil =>
+    cases stack with
+    | nil =>
+      by_cases full : cap ≤ 0 <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-      | cons a tail =>
+    | cons a tail =>
+      by_cases full : cap ≤ tail.length + 1 <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full, hge, hval]
   | iszeroJumpi dest =>
     cases stack with
@@ -831,64 +836,86 @@ theorem execSynthetic_eq_execFullSeq (instr : SyntheticInstr) (s : FullState)
             CmpJumpiKind.toOp, full]
         · cases k with
           | eq =>
-            rw [CmpJumpiKind.evalLimbs, eqLimbs_eq_word_eq]
+            simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+              CmpJumpiKind.evalLimbs, CmpJumpiKind.toOp, eqLimbs_eq_word_eq, full, ↓reduceIte,
+              List.length_cons]
             by_cases h : a == b <;> by_cases ok : validJump dest = true <;>
-              simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, fjump,
-                CmpJumpiKind.toOp, full, h, ok]
+              simp [fjump, h, ok]
           | lt =>
-            rw [CmpJumpiKind.evalLimbs, ltLimbs_eq_word_lt]
+            simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+              CmpJumpiKind.evalLimbs, CmpJumpiKind.toOp, ltLimbs_eq_word_lt, full, ↓reduceIte,
+              List.length_cons]
             by_cases h : a < b <;> by_cases ok : validJump dest = true <;>
-              simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, fjump,
-                CmpJumpiKind.toOp, full, h, ok]
+              simp [fjump, h, ok]
           | gt =>
-            rw [CmpJumpiKind.evalLimbs, ltLimbs_eq_word_lt]
+            simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush,
+              CmpJumpiKind.evalLimbs, CmpJumpiKind.toOp, ltLimbs_eq_word_lt, full, ↓reduceIte,
+              List.length_cons]
             by_cases h : b < a <;> by_cases ok : validJump dest = true <;>
-              simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, fjump,
-                CmpJumpiKind.toOp, full, h, ok]
+              simp [fjump, h, ok]
   | jumpStatic dest =>
-    by_cases full : cap ≤ stack.length
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
+    by_cases full : cap ≤ stack.length <;>
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
   | jumpiStatic dest =>
-    by_cases full : cap ≤ stack.length
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · cases stack <;>
+    cases stack with
+    | nil =>
+      by_cases full : cap ≤ 0 <;>
+        simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
+    | cons cond tail =>
+      by_cases full : cap ≤ tail.length + 1 <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
   | invalidJumpTarget dest _ =>
     simp only [dispatchPrecond] at hpre
-    by_cases full : cap ≤ stack.length
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, fjump, full, hpre]
+    by_cases full : cap ≤ stack.length <;>
+      simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, fjump, full, hpre]
   | blockBegin g minS maxS =>
     simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm]
   | pushMemInline k off =>
-    by_cases full : cap ≤ stack.length
-    · cases k <;> simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · cases k with
-      | mload =>
+    cases k with
+    | mload =>
+      by_cases full : cap ≤ stack.length <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-      | mstore =>
-        cases stack <;>
+    | mstore =>
+      cases stack with
+      | nil =>
+        by_cases full : cap ≤ 0 <;>
           simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-      | mstore8 =>
-        cases stack <;>
+      | cons val tail =>
+        by_cases full : cap ≤ tail.length + 1 <;>
+          simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
+    | mstore8 =>
+      cases stack with
+      | nil =>
+        by_cases full : cap ≤ 0 <;>
+          simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
+      | cons val tail =>
+        by_cases full : cap ≤ tail.length + 1 <;>
           simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
   | pushMemOob k off =>
     simp only [dispatchPrecond] at hpre
     obtain ⟨hoff, hlim⟩ := hpre
-    by_cases full : cap ≤ stack.length
-    · cases k <;> simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full]
-    · cases k with
-      | mload =>
-        have hoob : off.toNat + 32 > memLimit := by omega
+    cases k with
+    | mload =>
+      have hoob : off.toNat + 32 > memLimit := by omega
+      by_cases full : cap ≤ stack.length <;>
         simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, expandMem, full, hoob]
-      | mstore =>
-        have hoob : off.toNat + 32 > memLimit := by omega
-        cases stack <;>
+    | mstore =>
+      have hoob : off.toNat + 32 > memLimit := by omega
+      cases stack with
+      | nil =>
+        by_cases full : cap ≤ 0 <;>
           simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, expandMem, full, hoob]
-      | mstore8 =>
-        have hoob : off.toNat + 1 > memLimit := by omega
-        cases stack <;>
+      | cons val tail =>
+        by_cases full : cap ≤ tail.length + 1 <;>
+          simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, expandMem, full, hoob]
+    | mstore8 =>
+      have hoob : off.toNat + 1 > memLimit := by omega
+      cases stack with
+      | nil =>
+        by_cases full : cap ≤ 0 <;>
+          simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, expandMem, full, hoob]
+      | cons val tail =>
+        by_cases full : cap ≤ tail.length + 1 <;>
           simp [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, expandMem, full, hoob]
 
 /-- Completeness certificate: every one of the 47 `OpcodeSynthetic` tags is covered by

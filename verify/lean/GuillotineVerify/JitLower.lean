@@ -78,7 +78,21 @@ theorem add4Limbs_eq_add (a b : Word) :
   unfold add4Limbs addCarry
   rw [word_toNat_pack, BitVec.toNat_add]
   simp only [BitVec.toNat_ofNat]
-  split_ifs <;> omega
+  by_cases c0 : (limb0 a).toNat + (limb0 b).toNat ≥ 2^64
+  · by_cases c1 : (limb1 a).toNat + (limb1 b).toNat + 1 ≥ 2^64
+    · by_cases c2 : (limb2 a).toNat + (limb2 b).toNat + 1 ≥ 2^64
+      · simp [c0, c1, c2]; omega
+      · simp [c0, c1, c2]; omega
+    · by_cases c2 : (limb2 a).toNat + (limb2 b).toNat ≥ 2^64
+      · simp [c0, c1, c2]; omega
+      · simp [c0, c1, c2]; omega
+  · by_cases c1 : (limb1 a).toNat + (limb1 b).toNat ≥ 2^64
+    · by_cases c2 : (limb2 a).toNat + (limb2 b).toNat + 1 ≥ 2^64
+      · simp [c0, c1, c2]; omega
+      · simp [c0, c1, c2]; omega
+    · by_cases c2 : (limb2 a).toNat + (limb2 b).toNat ≥ 2^64
+      · simp [c0, c1, c2]; omega
+      · simp [c0, c1, c2]; omega
 
 /-- `lower.zig:addSmall` (12-bit immediate) equals 256-bit `ADD`. -/
 theorem addSmall_eq_add (a : Word) (small : BitVec 12) :
@@ -115,7 +129,21 @@ theorem sub4Limbs_eq_sub (a b : Word) :
   unfold sub4Limbs subBorrowStep
   rw [word_toNat_pack, BitVec.toNat_sub]
   simp only [BitVec.toNat_ofNat]
-  split_ifs <;> omega
+  by_cases b0 : (limb0 a).toNat < (limb0 b).toNat
+  · by_cases b1 : (limb1 a).toNat < (limb1 b).toNat + 1
+    · by_cases b2 : (limb2 a).toNat < (limb2 b).toNat + 1
+      · simp [b0, b1, b2]; omega
+      · simp [b0, b1, b2]; omega
+    · by_cases b2 : (limb2 a).toNat < (limb2 b).toNat
+      · simp [b0, b1, b2]; omega
+      · simp [b0, b1, b2]; omega
+  · by_cases b1 : (limb1 a).toNat < (limb1 b).toNat
+    · by_cases b2 : (limb2 a).toNat < (limb2 b).toNat + 1
+      · simp [b0, b1, b2]; omega
+      · simp [b0, b1, b2]; omega
+    · by_cases b2 : (limb2 a).toNat < (limb2 b).toNat
+      · simp [b0, b1, b2]; omega
+      · simp [b0, b1, b2]; omega
 
 /-- `lower.zig:subSmall` (12-bit immediate) equals 256-bit `SUB`. -/
 theorem subSmall_eq_sub (a : Word) (small : BitVec 12) :

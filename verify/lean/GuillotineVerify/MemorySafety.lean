@@ -121,6 +121,7 @@ theorem alignUp_ge (n g : Nat) (hg : g > 0) : n ≤ alignUp n g := by
   unfold alignUp
   have hdiv := Nat.div_add_mod (n + g - 1) g
   have hmod := Nat.mod_lt (n + g - 1) hg
+  rw [Nat.mul_comm] at hdiv
   omega
 
 theorem alignUp_mod (n g : Nat) : alignUp n g % g = 0 := by
@@ -142,7 +143,7 @@ theorem reservation_commit_safe (r : ReservationState) (needed : Nat)
   have hmod := alignUp_mod needed r.granule
   have hres_div : r.reserved = (r.reserved / r.granule) * r.granule := by
     have h := Nat.div_add_mod r.reserved r.granule
-    rw [r.inv_res_aligned, Nat.add_zero] at h
+    rw [r.inv_res_aligned, Nat.add_zero, Nat.mul_comm] at h
     omega
   have htle : target ≤ r.reserved := by
     unfold target alignUp
@@ -171,22 +172,31 @@ def poolAcquire (p : PoolState) : PoolState :=
   if h : p.inUse < p.total then
     { p with inUse := p.inUse + 1, inv_inUse_le_total := by omega }
   else
-    { p with total := p.total + 1, inUse := p.inUse + 1, inv_inUse_le_total := by
-        have := p.inv_inUse_le_total; omega }
+    { p with
+      total := p.total + 1
+      inUse := p.inUse + 1
+      inv_inUse_le_total := Nat.add_le_add_right p.inv_inUse_le_total 1 }
 
 def poolRelease (p : PoolState) (unmap : Bool) (hpos : p.inUse > 0) : PoolState :=
   let newInUse := p.inUse - 1
   if unmap || (p.total - newInUse > p.maxRetained) then
-    { p with total := p.total - 1, inUse := newInUse, inv_inUse_le_total := by
-        have := p.inv_inUse_le_total; omega }
+    { p with
+      total := p.total - 1
+      inUse := newInUse
+      inv_inUse_le_total := Nat.sub_le_sub_right p.inv_inUse_le_total 1 }
   else
-    { p with inUse := newInUse, inv_inUse_le_total := by
-        have := p.inv_inUse_le_total; omega }
+    { p with
+      inUse := newInUse
+      inv_inUse_le_total := Nat.le_trans (Nat.sub_le _ _) p.inv_inUse_le_total }
 
 /-- Acquiring then releasing preserves `inUse` and never underflows or double-frees. -/
 theorem pool_acquire_release_balanced (p : PoolState) (unmap : Bool) :
     let p1 := poolAcquire p
-    let p2 := poolRelease p1 unmap (by unfold p1 poolAcquire; split <;> omega)
+    let p2 := poolRelease p1 unmap (by
+      unfold p1 poolAcquire
+      split
+      · omega
+      · omega)
     p2.inUse = p.inUse := by
   dsimp only [poolAcquire, poolRelease]
   split <;> split <;> simp
@@ -235,14 +245,14 @@ theorem linuxDualMap_strict_WX :
     let rw : PageProt := ⟨true, true, false⟩
     let rx : PageProt := ⟨true, false, true⟩
     isWX rw ∧ isWX rx := by
-  decide
+  simp [isWX]
 
 /-- Generic POSIX `mmap(RW) -> mprotect(RX)` satisfies W^X in both phases. -/
 theorem genericMprotect_strict_WX :
     let rwPhase : PageProt := ⟨true, true, false⟩
     let rxPhase : PageProt := ⟨true, false, true⟩
     isWX rwPhase ∧ isWX rxPhase := by
-  decide
+  simp [isWX]
 
 /-- `jit_mem.zig:mappedLen` overflow-freedom and page alignment. -/
 def mappedLen (codeLen page : Nat) (maxUsize : Nat) : Option Nat :=

@@ -189,10 +189,10 @@ theorem VVal.eval_write_unused (rf : RegFile) (ms : MemStack) (v : VVal)
     simp [VVal.eval, RegFile.write, hne]
   | reg256 ls =>
     simp only [VVal.refCount] at hunused
-    have h0 : ls.l0 ≠ r := by intro h; subst h; omega
-    have h1 : ls.l1 ≠ r := by intro h; subst h; omega
-    have h2 : ls.l2 ≠ r := by intro h; subst h; omega
-    have h3 : ls.l3 ≠ r := by intro h; subst h; omega
+    have h0 : ls.l0 ≠ r := by intro h; subst h; simp at hunused
+    have h1 : ls.l1 ≠ r := by intro h; subst h; simp at hunused
+    have h2 : ls.l2 ≠ r := by intro h; subst h; simp at hunused
+    have h3 : ls.l3 ≠ r := by intro h; subst h; simp at hunused
     simp [VVal.eval, RegFile.write, h0, h1, h2, h3]
 
 private theorem foldl_add_zero (r : Reg) (xs : List VVal) (init : Nat) :
@@ -297,18 +297,25 @@ def isAllocatable (r : Reg) : Bool :=
 
 def carryRegs (pos : Fin maxCarry) : Limbs :=
   let base := 4 * pos.val
+  have hp : pos.val < 3 := pos.isLt
   ⟨⟨base, by omega⟩, ⟨base + 1, by omega⟩, ⟨base + 2, by omega⟩, ⟨base + 3, by omega⟩⟩
 
 theorem carryRegs_all_allocatable (pos : Fin maxCarry) :
     let ls := carryRegs pos
     isAllocatable ls.l0 = true ∧ isAllocatable ls.l1 = true ∧
     isAllocatable ls.l2 = true ∧ isAllocatable ls.l3 = true := by
-  fin_cases pos <;> decide
+  rcases pos with ⟨p, hp⟩
+  match p, hp with
+  | 0, _ | 1, _ | 2, _ => decide
 
 theorem carryRegs_pairwise_disjoint (p1 p2 : Fin maxCarry) (hne : p1 ≠ p2) :
     let a := carryRegs p1
     let b := carryRegs p2
     [a.l0, a.l1, a.l2, a.l3].all (fun r => r ∉ [b.l0, b.l1, b.l2, b.l3]) = true := by
-  fin_cases p1 <;> fin_cases p2 <;> simp_all <;> decide
+  rcases p1 with ⟨i, hi⟩
+  rcases p2 with ⟨j, hj⟩
+  match i, hi, j, hj with
+  | 0, _, 0, _ | 1, _, 1, _ | 2, _, 2, _ => exact absurd rfl hne
+  | 0, _, 1, _ | 0, _, 2, _ | 1, _, 0, _ | 1, _, 2, _ | 2, _, 0, _ | 2, _, 1, _ => decide
 
 end GuillotineVerify.JitVStack
