@@ -48,6 +48,13 @@ const Fixup = struct { at: u32, label: Label };
 
 pub const MemSlowKind = enum { mload, calldataload, mstore, mstore8 };
 
+pub const PostShift = struct {
+    signed: bool,
+    amount: u6,
+    dest_r0: ?lower.Reg = null,
+    dest_r1: ?lower.Reg = null,
+};
+
 pub const MemSlowStub = struct {
     entry: Label,
     done: Label,
@@ -57,6 +64,7 @@ pub const MemSlowStub = struct {
     val_op: lower.Operand,
     dest: i32,
     rem_gas: u64 = 0,
+    post_shift: ?PostShift = null,
 };
 
 pub const BinarySlowStub = struct {
@@ -631,8 +639,20 @@ pub const Codegen = struct {
             },
             .unary_helper => try lower.clz(self),
             .ternary_helper => try lower.pureHelper(self, instr),
-            .calldataload => try lower.loadWord(self, .calldataload, helper),
-            .mload => try lower.loadWord(self, .mload, helper),
+            .calldataload => {
+                if (self.peekProjectedShift(instr, end_pc)) |proj| {
+                    try lower.loadWordProjected(self, .calldataload, helper, proj.signed, proj.amount);
+                    return proj.next_pc;
+                }
+                try lower.loadWord(self, .calldataload, helper);
+            },
+            .mload => {
+                if (self.peekProjectedShift(instr, end_pc)) |proj| {
+                    try lower.loadWordProjected(self, .mload, helper, proj.signed, proj.amount);
+                    return proj.next_pc;
+                }
+                try lower.loadWord(self, .mload, helper);
+            },
             .mstore => try lower.storeWord(self, .mstore, helper),
             .mstore8 => try lower.storeWord(self, .mstore8, helper),
             .exp => try self.emitExp(helper),
@@ -643,6 +663,32 @@ pub const Codegen = struct {
             .unsupported => return error.UnsupportedOpcode,
         }
         return instr.next();
+    }
+
+    const ProjectedShift = struct {
+        signed: bool,
+        amount: u6,
+        next_pc: u32,
+    };
+
+    /// Matches `MLOAD/CALLDATALOAD; PUSH (192..255); SHR/SAR` within the current block.
+    fn peekProjectedShift(self: *const Codegen, instr: Instr, end_pc: u32) ?ProjectedShift {
+        const p1 = instr.next();
+        if (p1 >= end_pc) return null;
+        const push_instr = Instr.decode(self.code, self.kinds, p1);
+        if (push_instr.kind != .push) return null;
+        const p2 = push_instr.next();
+        if (p2 >= end_pc) return null;
+        const shift_instr = Instr.decode(self.code, self.kinds, p2);
+        if (shift_instr.kind != .binary_helper) return null;
+        if (shift_instr.op != 0x1C and shift_instr.op != 0x1D) return null;
+        const shift_val = push_instr.immediate(self.code);
+        if (shift_val < 192 or shift_val > 255) return null;
+        return .{
+            .signed = shift_instr.op == 0x1D,
+            .amount = @intCast(shift_val - 192),
+            .next_pc = shift_instr.next(),
+        };
     }
 
     fn expByteLen(e: u256) u64 {
@@ -914,7 +960,32 @@ pub const Codegen = struct {
                 try self.chargeGas(stub.rem_gas);
             }
             if (stub.kind == .mload or stub.kind == .calldataload) {
-                try lower.copySlotBetween(e, R.sp, stub.dest, .rsp, 0);
+                if (stub.post_shift) |ps| {
+                    try e.load(.rax, .rsp, 24);
+                    if (ps.signed) {
+                        if (ps.amount != 0) try e.sarImm(.rax, ps.amount);
+                        if (ps.dest_r0) |r0| {
+                            const r1 = ps.dest_r1.?;
+                            try e.movRR(r0, .rax);
+                            try e.movRR(r1, .rax);
+                            try e.sarImm(r1, 63);
+                        } else {
+                            try e.store(R.sp, stub.dest, .rax);
+                            try e.sarImm(.rax, 63);
+                            for (1..4) |limb| try e.store(R.sp, stub.dest + @as(i32, @intCast(8 * limb)), .rax);
+                        }
+                    } else {
+                        if (ps.amount != 0) try e.shrImm(.rax, ps.amount);
+                        if (ps.dest_r0) |r0| {
+                            try e.movRR(r0, .rax);
+                        } else {
+                            try e.store(R.sp, stub.dest, .rax);
+                            for (1..4) |limb| try e.storeImm32(R.sp, stub.dest + @as(i32, @intCast(8 * limb)), 0);
+                        }
+                    }
+                } else {
+                    try lower.copySlotBetween(e, R.sp, stub.dest, .rsp, 0);
+                }
             }
             try self.jmp(stub.done);
         }

@@ -185,6 +185,13 @@ pub const Emitter = struct {
         try self.modrmMem(dst.low(), base, disp);
     }
 
+    /// MOV dst32, dword [base + disp] (zero-extends to 64 bits).
+    pub fn load32(self: *Emitter, dst: Reg, base: Reg, disp: i32) Error!void {
+        if (dst.ext() != 0 or base.ext() != 0) try self.rex(false, dst.ext(), 0, base.ext());
+        try self.byte(0x8B);
+        try self.modrmMem(dst.low(), base, disp);
+    }
+
     /// MOV [base + disp], src.
     pub fn store(self: *Emitter, base: Reg, disp: i32, src: Reg) Error!void {
         try self.rex(true, src.ext(), 0, base.ext());
@@ -402,6 +409,13 @@ pub const Emitter = struct {
     /// BSWAP reg (64-bit).
     pub fn bswap(self: *Emitter, reg: Reg) Error!void {
         try self.rex(true, 0, 0, reg.ext());
+        try self.byte(0x0F);
+        try self.byte(0xC8 + reg.low());
+    }
+
+    /// BSWAP reg32 (zero-extends to 64 bits).
+    pub fn bswap32(self: *Emitter, reg: Reg) Error!void {
+        if (reg.ext() != 0) try self.rex(false, 0, 0, reg.ext());
         try self.byte(0x0F);
         try self.byte(0xC8 + reg.low());
     }

@@ -49,6 +49,11 @@ pub const Operand = union(enum) {
 
 pub const SlowKind = enum { mload, calldataload, mstore, mstore8, mcopy, binary };
 
+pub const PostShift = struct {
+    signed: bool,
+    amount: u6,
+};
+
 pub const Slow = struct {
     kind: SlowKind,
     /// Byte offset of the helper in `RuntimeHelpers`.
@@ -68,6 +73,8 @@ pub const Slow = struct {
     /// Prepaid gas for instructions after this op in the same gas segment;
     /// restored before calling a `.ctx` helper and re-charged afterwards.
     rem_gas: u64 = 0,
+    /// Optional high-limb shift fused with `MLOAD` / `CALLDATALOAD` (`SHR`/`SAR` >= 192).
+    post_shift: ?PostShift = null,
 };
 
 /// Constant offsets up to this are bounds-checked at compile time against
@@ -260,6 +267,69 @@ pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
         }
     }
     try vs.pushLimbs(dest);
+}
+
+/// Fused `MLOAD; PUSH (192..255); SHR/SAR` or `CALLDATALOAD; PUSH (192..255); SHR/SAR`.
+/// Loads only the top 4 or 8 bytes on the fast path while preserving full `off + 32`
+/// memory-expansion bounds for `MLOAD` and zero-padded short-calldata semantics via
+/// the slow path for `CALLDATALOAD`.
+pub fn loadProjected(cg: *Codegen, kind: SlowKind, signed: bool, amount: u6) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const memory = kind == .mload;
+    const narrow32 = !memory and !signed and amount >= 32;
+    const check_width: u32 = if (memory) 32 else if (narrow32) 4 else 8;
+    const ptr_field = if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr");
+    const offset = try offsetOf(cg, try cg.popVal());
+    const r0 = try vs.alloc();
+    errdefer vs.releaseReg(r0);
+    const r1: Reg = if (signed) try vs.alloc() else zr;
+    errdefer if (signed) vs.releaseReg(r1);
+    const dest: Limbs = if (signed) .{ r0, r1, zr, zr } else .{ r0, zr, zr, zr };
+    const checked = memory and offset == .constant and @as(u64, @intCast(offset.constant)) + 32 <= cg.known_mem_bound;
+    const slow: ?Label = if (checked) null else try cg.newLabel();
+    const done: ?Label = if (checked) null else try cg.newLabel();
+    const ptr_loaded = if (slow) |s| try boundsCheckWithPtr(cg, offset, check_width, ptr_field, s) else false;
+    try addressWithLoaded(cg, offset, ptr_field, ptr_loaded);
+    if (narrow32) {
+        try e.ldrW(r0, T.b, 0);
+        try e.revW(r0, r0);
+        const rem: u6 = amount - 32;
+        if (rem != 0) try e.lsrImm(r0, r0, rem);
+    } else {
+        try e.ldr(r0, T.b, 0);
+        try e.rev(r0, r0);
+        if (signed) {
+            if (amount != 0) try e.asrImm(r0, r0, amount);
+            try e.asrImm(r1, r0, 63);
+        } else if (amount != 0) {
+            try e.lsrImm(r0, r0, amount);
+        }
+    }
+    releaseOperand(cg, offset);
+    if (slow) |s| {
+        try cg.slows.append(cg.allocator, .{
+            .kind = kind,
+            .helper = if (memory) helperOffset("mload") else helperOffset("calldataload"),
+            .entry = s,
+            .done = done.?,
+            .count = 1,
+            .operands = .{ offset, .{ .constant = 0 }, .{ .constant = 0 } },
+            .dest = dest,
+            .top_home = vs.home(vs.len()),
+            .rem_gas = if (memory) cg.seg_remaining_gas else 0,
+            .post_shift = .{ .signed = signed, .amount = amount },
+        });
+        cg.bind(done.?);
+        if (memory and offset == .constant) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(offset.constant)) + 32);
+        }
+    }
+    if (signed) {
+        try vs.pushLimbs(.{ r0, r1, vs.retain(r1), vs.retain(r1) });
+    } else {
+        try vs.push(.{ .reg64 = r0 });
+    }
 }
 
 /// The byte-swapped limb `index` of `value` in a register: `zr`, or `scratch`.
@@ -827,7 +897,19 @@ pub fn emitSlow(cg: *Codegen, slow: Slow) Error!void {
         try cg.chargeGas(slow.rem_gas);
     }
     switch (slow.kind) {
-        .mload, .calldataload => try vs.loadInto(slow.dest, slow.top_home),
+        .mload, .calldataload => {
+            if (slow.post_shift) |ps| {
+                try vs.loadLimb3Into(slow.dest[0], slow.top_home);
+                if (ps.signed) {
+                    if (ps.amount != 0) try cg.e.asrImm(slow.dest[0], slow.dest[0], ps.amount);
+                    try cg.e.asrImm(slow.dest[1], slow.dest[0], 63);
+                } else if (ps.amount != 0) {
+                    try cg.e.lsrImm(slow.dest[0], slow.dest[0], ps.amount);
+                }
+            } else {
+                try vs.loadInto(slow.dest, slow.top_home);
+            }
+        },
         .binary => try vs.loadInto(slow.dest, slow.top_home + 32),
         .mstore, .mstore8, .mcopy => {},
     }

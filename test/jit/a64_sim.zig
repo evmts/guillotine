@@ -198,6 +198,9 @@ fn step(m: *Machine, word: u32) Error!void {
     if (word & 0xFFE0F800 == 0x9AC00800) return divide(m, word);
     if (word & 0xFFE0F000 == 0x9AC02000) return shiftRegister(m, word);
     if (word & 0xFFFFFC00 == 0xDAC00C00) return m.setReg(r5(word, 0), @byteSwap(m.reg(r5(word, 5))));
+    if (word & 0xFFFFFC00 == 0x5AC00800) {
+        return m.setReg(r5(word, 0), @byteSwap(@as(u32, @truncate(m.reg(r5(word, 5))))));
+    }
     if (word & 0xFFFFFC00 == 0xDAC01000) return m.setReg(r5(word, 0), @clz(m.reg(r5(word, 5))));
     if (word & 0xFFE00C10 == 0xFA400000) return conditionalCompare(m, word);
     if (word & 0x1F800000 == 0x13000000) return bitfield(m, word);

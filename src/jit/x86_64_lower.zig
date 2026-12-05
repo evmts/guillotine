@@ -2440,6 +2440,111 @@ pub fn loadWord(cg: *Codegen, which: WordLoad, helper: u16) Error!void {
     try st.pushMemAt(dest);
 }
 
+fn emitProjectedFastLoad(
+    e: *Emitter,
+    disp: i32,
+    dest: i32,
+    narrow32: bool,
+    signed: bool,
+    amount: u6,
+    r0: ?Reg,
+    r1: ?Reg,
+) Error!void {
+    const dst_reg: Reg = r0 orelse .rcx;
+    if (narrow32) {
+        try e.load32(dst_reg, .rax, disp);
+        try e.bswap32(dst_reg);
+        const rem: u6 = amount - 32;
+        if (rem != 0) try e.shrImm(dst_reg, rem);
+    } else {
+        try e.load(dst_reg, .rax, disp);
+        try e.bswap(dst_reg);
+        if (amount != 0) {
+            if (signed) try e.sarImm(dst_reg, amount) else try e.shrImm(dst_reg, amount);
+        }
+    }
+    if (signed) {
+        if (r1) |sign_reg| {
+            try e.movRR(sign_reg, dst_reg);
+            try e.sarImm(sign_reg, 63);
+        } else {
+            try e.store(R.sp, dest, dst_reg);
+            try e.sarImm(dst_reg, 63);
+            for (1..4) |limb| try e.store(R.sp, limbDisp(dest, limb), dst_reg);
+        }
+    } else if (r0 == null) {
+        try e.store(R.sp, dest, dst_reg);
+        for (1..4) |limb| try e.storeImm32(R.sp, limbDisp(dest, limb), 0);
+    }
+}
+
+/// Fused `MLOAD; PUSH (192..255); SHR/SAR` or `CALLDATALOAD; PUSH (192..255); SHR/SAR`.
+/// Loads only 4 or 8 bytes into registers on the fast path while preserving full `off + 32`
+/// memory-expansion checks for `MLOAD` and zero-padded short-calldata via the slow stub.
+pub fn loadWordProjected(
+    cg: *Codegen,
+    which: WordLoad,
+    helper: u16,
+    signed: bool,
+    amount: u6,
+) Error!void {
+    const st = &cg.st;
+    const memory = which == .mload;
+    const narrow32 = !memory and !signed and amount >= 32;
+    const check_width: u32 = if (memory) 32 else if (narrow32) 4 else 8;
+    const off_op = try st.operand(0);
+    const use_regs = @popCount(st.free_mask) >= (if (signed) @as(usize, 2) else 1);
+    const r0: ?Reg = if (use_regs) st.tryAllocFreeReg().? else null;
+    const r1: ?Reg = if (use_regs and signed) st.tryAllocFreeReg().? else null;
+    const keep_len = st.slots.items.len - 1;
+    const dest: i32 = if (use_regs) 0 else if (off_op == .mem and !st.isUsedBelow(keep_len, off_op.mem))
+        off_op.mem
+    else
+        try st.allocDisp(keep_len, st.disp(0), null, null);
+    const checked = memory and off_op == .constant and off_op.constant <= std.math.maxInt(u32) and
+        @as(u64, @intCast(off_op.constant)) + 32 <= cg.known_mem_bound;
+    const slow: ?codegen.Label = if (checked) null else try cg.newLabel();
+    const done: ?codegen.Label = if (checked) null else try cg.newLabel();
+    if (slow) |s| {
+        try boundRange(cg, off_op, check_width, s, if (memory) ctxOffset("memory_len") else ctxOffset("calldata_len"));
+    }
+    const disp = try addressForMem(
+        cg,
+        off_op,
+        if (narrow32) 4 else 8,
+        if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr"),
+        slow != null and off_op != .constant,
+    );
+    try emitProjectedFastLoad(&cg.e, disp, dest, narrow32, signed, amount, r0, r1);
+    if (slow) |s| {
+        cg.bind(done.?);
+        try cg.addMemSlowStub(.{
+            .entry = s,
+            .done = done.?,
+            .kind = if (memory) .mload else .calldataload,
+            .helper = helper,
+            .off_op = off_op,
+            .val_op = .{ .constant = 0 },
+            .dest = dest,
+            .rem_gas = if (memory) cg.seg_remaining_gas else 0,
+            .post_shift = .{ .signed = signed, .amount = amount, .dest_r0 = r0, .dest_r1 = r1 },
+        });
+        if (memory and off_op == .constant and off_op.constant <= std.math.maxInt(u32)) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(off_op.constant)) + 32);
+        }
+    }
+    try st.drop(1);
+    if (r0) |lo| {
+        if (r1) |hi| {
+            st.retainReg(hi);
+            st.retainReg(hi);
+            return st.pushSlotOwned(.{ .reg256 = .{ lo, hi, hi, hi } });
+        }
+        return st.pushSlotOwned(.{ .reg64 = lo });
+    }
+    try st.pushMemAt(dest);
+}
+
 pub const WordStore = enum { mstore, mstore8 };
 
 pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {

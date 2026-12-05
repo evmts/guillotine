@@ -232,9 +232,13 @@ pub const Emitter = struct {
     pub fn msub(self: *Emitter, rd: Reg, rn: Reg, rm: Reg, ra: Reg) Error!void {
         try self.emit(0x9B008000 | @as(u32, rm) << 16 | @as(u32, ra) << 10 | @as(u32, rn) << 5 | rd);
     }
-    /// REV Xd, Xn: byte-reverses the register.
+    /// REV Xd, Xn: byte-reverses the 64-bit register.
     pub fn rev(self: *Emitter, rd: Reg, rn: Reg) Error!void {
         try self.emit(0xDAC00C00 | @as(u32, rn) << 5 | rd);
+    }
+    /// REV Wd, Wn: byte-reverses the low 32 bits and zero-extends to 64 bits.
+    pub fn revW(self: *Emitter, rd: Reg, rn: Reg) Error!void {
+        try self.emit(0x5AC00800 | @as(u32, rn) << 5 | rd);
     }
     /// CLZ Xd, Xn: 64 for a zero register.
     pub fn clz(self: *Emitter, rd: Reg, rn: Reg) Error!void {

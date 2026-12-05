@@ -384,6 +384,13 @@ pub const VStack = struct {
         try self.e.ldp(limbs[2], limbs[3], at.base, at.offset + 16, .offset);
     }
 
+    /// Loads limb 3 (the most significant 64 bits) of the slot at `offset` into `reg`.
+    /// Clobbers `T.a`.
+    pub fn loadLimb3Into(self: *VStack, reg: Reg, offset: i32) Error!void {
+        const at = try self.slot(offset);
+        try self.e.ldp(T.a, reg, at.base, at.offset + 16, .offset);
+    }
+
     pub fn alloc4(self: *VStack) Error!Limbs {
         var limbs: Limbs = zero_limbs;
         errdefer self.release(limbs);

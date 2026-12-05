@@ -672,8 +672,20 @@ pub const Codegen = struct {
             },
             .unary_helper => try ops.emitClz(self),
             .ternary_helper => try ops.pureHelper(self, instr),
-            .calldataload => try fast_paths.load(self, .calldataload),
-            .mload => try fast_paths.load(self, .mload),
+            .calldataload => {
+                if (self.peekProjectedShift(instr, end_pc)) |proj| {
+                    try fast_paths.loadProjected(self, .calldataload, proj.signed, proj.amount);
+                    return proj.next_pc;
+                }
+                try fast_paths.load(self, .calldataload);
+            },
+            .mload => {
+                if (self.peekProjectedShift(instr, end_pc)) |proj| {
+                    try fast_paths.loadProjected(self, .mload, proj.signed, proj.amount);
+                    return proj.next_pc;
+                }
+                try fast_paths.load(self, .mload);
+            },
             .mstore => try fast_paths.store(self, .mstore),
             .mstore8 => try fast_paths.store(self, .mstore8),
             .exp => try ops.emitExp(self, instr),
@@ -684,6 +696,32 @@ pub const Codegen = struct {
             .unsupported => return error.UnsupportedOpcode,
         }
         return instr.next();
+    }
+
+    const ProjectedShift = struct {
+        signed: bool,
+        amount: u6,
+        next_pc: u32,
+    };
+
+    /// Matches `MLOAD/CALLDATALOAD; PUSH (192..255); SHR/SAR` within the current block.
+    fn peekProjectedShift(self: *const Codegen, instr: Instr, end_pc: u32) ?ProjectedShift {
+        const p1 = instr.next();
+        if (p1 >= end_pc) return null;
+        const push_instr = Instr.decode(self.code, self.kinds, p1);
+        if (push_instr.kind != .push) return null;
+        const p2 = push_instr.next();
+        if (p2 >= end_pc) return null;
+        const shift_instr = Instr.decode(self.code, self.kinds, p2);
+        if (shift_instr.kind != .binary_helper) return null;
+        if (shift_instr.op != 0x1C and shift_instr.op != 0x1D) return null;
+        const shift_val = push_instr.immediate(self.code);
+        if (shift_val < 192 or shift_val > 255) return null;
+        return .{
+            .signed = shift_instr.op == 0x1D,
+            .amount = @intCast(shift_val - 192),
+            .next_pc = shift_instr.next(),
+        };
     }
 
     fn emitControl(self: *Codegen, kind: Kind) Error!void {

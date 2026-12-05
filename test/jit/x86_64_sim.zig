@@ -293,8 +293,15 @@ const Machine = struct {
                 store(u32, m.rm.mem, @truncate(self.r[m.reg]));
             },
             0x8B => {
-                const m = try self.operands(rex, true);
-                self.r[m.reg] = self.read(m.rm);
+                const m = try self.operands(rex, false);
+                if (wide) {
+                    self.r[m.reg] = self.read(m.rm);
+                } else {
+                    self.r[m.reg] = switch (m.rm) {
+                        .reg => |r| @as(u32, @truncate(self.r[r])),
+                        .mem => |addr| load(u32, addr),
+                    };
+                }
             },
             0x8D => {
                 if (!wide) return error.UnsupportedInstruction;
@@ -485,9 +492,8 @@ const Machine = struct {
                 self.flags_defined = false;
             },
             0xC8...0xCF => {
-                if (!wide) return error.UnsupportedInstruction;
                 const reg = (op & 7) | (rex & 1) << 3;
-                self.r[reg] = @byteSwap(self.r[reg]);
+                self.r[reg] = if (wide) @byteSwap(self.r[reg]) else @byteSwap(@as(u32, @truncate(self.r[reg])));
             },
             else => return error.UnsupportedInstruction,
         }
