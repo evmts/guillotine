@@ -121,13 +121,22 @@ test "pq_precompiles all_overrides verify ML-DSA-44, NTT, and LeanSphincs" {
     try testing.expectEqual(@as(usize, 32), ls_out.output.len);
     try testing.expectEqual(@as(u8, 1), ls_out.output[31]);
 
-    // 3. NTT via override
-    var ntt_in: [3 + 8 * 4]u8 = undefined;
-    ntt_in[0] = 0;
-    std.mem.writeInt(u16, ntt_in[1..3], 8, .big);
-    for (0..8) |i| std.mem.writeInt(u32, ntt_in[3 + i * 4 ..][0..4], @intCast(i + 1), .big);
+    // 3. NTT via override (Falcon ring_id=0, forward then inverse roundtrip)
+    var ntt_in: [2 + 512 * 2]u8 = undefined;
+    ntt_in[0] = 0; // Falcon ring (q=12289, n=512, 2B/coeff)
+    ntt_in[1] = 0; // forward
+    for (0..512) |i| std.mem.writeInt(u16, ntt_in[2 + i * 2 ..][0..2], @intCast((i * 17 + 1) % 12289), .big);
     const ntt_out = try ntt_override.execute(allocator, &ntt_in, 100_000);
     defer if (ntt_out.output.len > 0) allocator.free(ntt_out.output);
     try testing.expect(ntt_out.success);
-    try testing.expectEqual(@as(usize, 32), ntt_out.output.len);
+    try testing.expectEqual(@as(usize, 1024), ntt_out.output.len);
+
+    var intt_in: [2 + 512 * 2]u8 = undefined;
+    intt_in[0] = 0;
+    intt_in[1] = 1; // inverse
+    @memcpy(intt_in[2..], ntt_out.output);
+    const intt_out = try ntt_override.execute(allocator, &intt_in, 100_000);
+    defer if (intt_out.output.len > 0) allocator.free(intt_out.output);
+    try testing.expect(intt_out.success);
+    try testing.expectEqualSlices(u8, ntt_in[2..], intt_out.output);
 }

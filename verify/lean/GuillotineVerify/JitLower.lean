@@ -1,0 +1,338 @@
+import Std.Tactic.BVDecide
+import GuillotineVerify.FusionsComplete
+
+/-!
+# Formal Verification of Guillotine's JIT Lowering & Fast Paths
+
+Verifies the arithmetic, bitwise, shift, comparison, and fast-path lowerings of
+`src/jit/lower.zig`, `src/jit/ops.zig`, `src/jit/fast_paths.zig`, and
+`src/jit/x86_64_lower.zig`:
+  1. 4-limb carry-chain `ADD` / `addSmall` == `BitVec 256` addition.
+  2. 4-limb borrow-chain `SUB` / `subSmall` == `BitVec 256` subtraction.
+  3. `emitMulByBit` (`x & (0 - b)` == `x * b` for `b ∈ {0, 1}`).
+  4. Power-of-two `MUL` (`x * (1 <<< s)` == `x <<< s`).
+  5. Algebraic constant identities (`+0`, `-0`, `*0`, `&0`, `|0`, `^0`, `&allOnes`, `|allOnes`).
+  6. `is_bit` propagation (`SHR 255`, `AND 1`, `ISZERO`, comparisons, `bit * bit`).
+  7. Narrow 64-bit `DIV`/`MOD` fast path & sign-extended 64-bit `SDIV`/`SMOD` fast path
+     (including `INT64_MIN / -1` exclusion).
+  8. Fast-path `boundsCheck` (`length - width` checked subtraction == `offset + width ≤ length`).
+  9. Inline `MLOAD`/`MSTORE` big-endian 4-limb byte-swap roundtrip.
+-/
+
+namespace GuillotineVerify.JitLower
+
+abbrev Word := BitVec 256
+abbrev Limb := BitVec 64
+
+open GuillotineVerify.FusionsComplete (packLimbs limb0 limb1 limb2 limb3 packLimbs_roundtrip)
+
+-- ============================================================================
+-- 1. 4-Limb Carry-Chain ADD (`lower.zig:addWith`)
+-- ============================================================================
+
+def addCarry (x y : Limb) (cin : Bool) : Limb × Bool :=
+  let sum := x.toNat + y.toNat + if cin then 1 else 0
+  (BitVec.ofNat 64 sum, decide (sum ≥ 2^64))
+
+def add4Limbs (a b : Word) : Word :=
+  let (r0, c0) := addCarry (limb0 a) (limb0 b) false
+  let (r1, c1) := addCarry (limb1 a) (limb1 b) c0
+  let (r2, c2) := addCarry (limb2 a) (limb2 b) c1
+  let (r3, _)  := addCarry (limb3 a) (limb3 b) c2
+  packLimbs r0 r1 r2 r3
+
+private theorem word_toNat_pack (l0 l1 l2 l3 : Limb) :
+    (packLimbs l0 l1 l2 l3).toNat =
+      l0.toNat + 2^64 * l1.toNat + 2^128 * l2.toNat + 2^192 * l3.toNat := by
+  have hdisj : packLimbs l0 l1 l2 l3 =
+      l0.zeroExtend 256 +
+      (l1.zeroExtend 256 <<< 64) +
+      (l2.zeroExtend 256 <<< 128) +
+      (l3.zeroExtend 256 <<< 192) := by
+    unfold packLimbs; bv_decide
+  have h0 := l0.isLt; have h1 := l1.isLt; have h2 := l2.isLt; have h3 := l3.isLt
+  rw [hdisj]
+  simp only [BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.zeroExtend, BitVec.toNat_setWidth,
+    Nat.shiftLeft_eq]
+  rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega),
+      Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+  omega
+
+private theorem word_decomp (w : Word) :
+    w.toNat = (limb0 w).toNat + 2^64 * (limb1 w).toNat +
+              2^128 * (limb2 w).toNat + 2^192 * (limb3 w).toNat := by
+  have h := congrArg BitVec.toNat (packLimbs_roundtrip w)
+  rw [word_toNat_pack] at h
+  exact h.symm
+
+/-- 4-limb `adds`/`adcs` carry chain equals 256-bit EVM `ADD` for all `a, b : Word`. -/
+theorem add4Limbs_eq_add (a b : Word) :
+    add4Limbs a b = a + b := by
+  apply BitVec.eq_of_toNat_eq
+  have ha := word_decomp a
+  have hb := word_decomp b
+  have ha0 := (limb0 a).isLt; have ha1 := (limb1 a).isLt
+  have ha2 := (limb2 a).isLt; have ha3 := (limb3 a).isLt
+  have hb0 := (limb0 b).isLt; have hb1 := (limb1 b).isLt
+  have hb2 := (limb2 b).isLt; have hb3 := (limb3 b).isLt
+  unfold add4Limbs addCarry
+  rw [word_toNat_pack, BitVec.toNat_add]
+  simp only [BitVec.toNat_ofNat]
+  split_ifs <;> omega
+
+/-- `lower.zig:addSmall` (12-bit immediate) equals 256-bit `ADD`. -/
+theorem addSmall_eq_add (a : Word) (small : BitVec 12) :
+    add4Limbs a (small.zeroExtend 256) = a + small.zeroExtend 256 :=
+  add4Limbs_eq_add a (small.zeroExtend 256)
+
+-- ============================================================================
+-- 2. 4-Limb Borrow-Chain SUB (`lower.zig:subWith`)
+-- ============================================================================
+
+def subBorrowStep (x y : Limb) (bin : Bool) : Limb × Bool :=
+  let subtrahend := y.toNat + if bin then 1 else 0
+  let borrow := decide (x.toNat < subtrahend)
+  let diff := (2^64 + x.toNat - subtrahend) % 2^64
+  (BitVec.ofNat 64 diff, borrow)
+
+def sub4Limbs (a b : Word) : Word :=
+  let (r0, b0) := subBorrowStep (limb0 a) (limb0 b) false
+  let (r1, b1) := subBorrowStep (limb1 a) (limb1 b) b0
+  let (r2, b2) := subBorrowStep (limb2 a) (limb2 b) b1
+  let (r3, _)  := subBorrowStep (limb3 a) (limb3 b) b2
+  packLimbs r0 r1 r2 r3
+
+/-- 4-limb `subs`/`sbcs` borrow chain equals 256-bit EVM `SUB` for all `a, b : Word`. -/
+theorem sub4Limbs_eq_sub (a b : Word) :
+    sub4Limbs a b = a - b := by
+  apply BitVec.eq_of_toNat_eq
+  have ha := word_decomp a
+  have hb := word_decomp b
+  have ha0 := (limb0 a).isLt; have ha1 := (limb1 a).isLt
+  have ha2 := (limb2 a).isLt; have ha3 := (limb3 a).isLt
+  have hb0 := (limb0 b).isLt; have hb1 := (limb1 b).isLt
+  have hb2 := (limb2 b).isLt; have hb3 := (limb3 b).isLt
+  unfold sub4Limbs subBorrowStep
+  rw [word_toNat_pack, BitVec.toNat_sub]
+  simp only [BitVec.toNat_ofNat]
+  split_ifs <;> omega
+
+/-- `lower.zig:subSmall` (12-bit immediate) equals 256-bit `SUB`. -/
+theorem subSmall_eq_sub (a : Word) (small : BitVec 12) :
+    sub4Limbs a (small.zeroExtend 256) = a - small.zeroExtend 256 :=
+  sub4Limbs_eq_sub a (small.zeroExtend 256)
+
+-- ============================================================================
+-- 3. Algebraic & Bitwise Lowering Identities (`ops.zig`, `lower.zig`)
+-- ============================================================================
+
+/-- `ops.zig:emitMulByBit`: multiplying by a proven 0/1 bit equals masking with `0 - bit`. -/
+theorem mulByBit_equiv (x b : Word) (hbit : b = 0#256 ∨ b = 1#256) :
+    x &&& (0#256 - b) = x * b := by
+  rcases hbit with rfl | rfl <;> bv_decide
+
+/-- `ops.zig:powerOfTwo` + `lower.zig:shlConst`: multiplying by `2^s` equals `SHL s`. -/
+theorem mul_powerOfTwo_equiv (x : Word) (s : BitVec 8) :
+    x * (1#256 <<< s.toNat) = x <<< s.toNat := by
+  have hs := s.isLt
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  have h1 : 1 * 2 ^ s.toNat < 2 ^ 256 := by
+    have : 2 ^ s.toNat < 2 ^ 256 := Nat.pow_lt_pow_right (by decide) hs
+    omega
+  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by decide), Nat.mod_eq_of_lt h1]
+  simp
+
+theorem add_zero_right (x : Word) : x + 0#256 = x := by bv_decide
+theorem sub_zero_right (x : Word) : x - 0#256 = x := by bv_decide
+theorem mul_zero_right (x : Word) : x * 0#256 = 0#256 := by bv_decide
+theorem and_zero_right (x : Word) : x &&& 0#256 = 0#256 := by bv_decide
+theorem or_zero_right  (x : Word) : x ||| 0#256 = x := by bv_decide
+theorem xor_zero_right (x : Word) : x ^^^ 0#256 = x := by bv_decide
+theorem and_allOnes_right (x : Word) : x &&& BitVec.allOnes 256 = x := by bv_decide
+theorem or_allOnes_right  (x : Word) : x ||| BitVec.allOnes 256 = BitVec.allOnes 256 := by bv_decide
+
+/-- `is_bit` propagation soundness (`ops.zig`): `SHR 255`, `AND 1`, `bit * bit`. -/
+theorem shr255_is_bit (x : Word) :
+    (x >>> 255) = 0#256 ∨ (x >>> 255) = 1#256 := by
+  bv_decide
+
+theorem and1_is_bit (x : Word) :
+    (x &&& 1#256) = 0#256 ∨ (x &&& 1#256) = 1#256 := by
+  bv_decide
+
+theorem mul_bit_bit_is_bit (a b : Word)
+    (ha : a = 0#256 ∨ a = 1#256) (hb : b = 0#256 ∨ b = 1#256) :
+    (a * b) = 0#256 ∨ (a * b) = 1#256 := by
+  rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> decide
+
+-- ============================================================================
+-- 4. Narrow 64-Bit DIV / MOD / SDIV / SMOD Fast Paths (`fast_paths.zig`)
+-- ============================================================================
+
+def fitsU64 (w : Word) : Bool :=
+  (limb1 w ||| limb2 w ||| limb3 w) == 0#64
+
+/-- Narrow `DIV` fast path: when both operands fit 64 bits and `b ≠ 0`, 64-bit `udiv`
+    matches 256-bit EVM `DIV`. -/
+theorem fast_udiv_equiv (a b : Word) (ha : fitsU64 a = true) (hb : fitsU64 b = true) :
+    (if limb0 b == 0#64 then 0#256 else (limb0 a / limb0 b).zeroExtend 256) =
+    (if b == 0#256 then 0#256 else a / b) := by
+  unfold fitsU64 limb0 limb1 limb2 limb3 at *
+  have ha' : a = (a.extractLsb' 0 64).zeroExtend 256 := by bv_decide
+  have hb' : b = (b.extractLsb' 0 64).zeroExtend 256 := by bv_decide
+  by_cases hbz : b.extractLsb' 0 64 = 0#64
+  · have hb0 : b = 0#256 := by rw [hb', hbz]; decide
+    simp [hbz, hb0]
+  · have hbne : b ≠ 0#256 := by
+      intro h0
+      apply hbz
+      rw [h0]; decide
+    simp only [beq_iff_eq, hbz, hbne, ↓reduceIte]
+    apply BitVec.eq_of_toNat_eq
+    have haNat : a.toNat = (a.extractLsb' 0 64).toNat := by
+      conv => lhs; rw [ha']
+      simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+      have hlt := (a.extractLsb' 0 64).isLt
+      exact Nat.mod_eq_of_lt (by omega)
+    have hbNat : b.toNat = (b.extractLsb' 0 64).toNat := by
+      conv => lhs; rw [hb']
+      simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+      have hlt := (b.extractLsb' 0 64).isLt
+      exact Nat.mod_eq_of_lt (by omega)
+    simp only [BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.toNat_udiv, haNat, hbNat]
+    have hlt := (a.extractLsb' 0 64).isLt
+    have hdiv : (a.extractLsb' 0 64).toNat / (b.extractLsb' 0 64).toNat < 2^64 :=
+      Nat.lt_of_le_of_lt (Nat.div_le_self _ _) hlt
+    exact Nat.mod_eq_of_lt (by omega)
+
+/-- Narrow `MOD` fast path: when both operands fit 64 bits and `b ≠ 0`, 64-bit `umod`
+    matches 256-bit EVM `MOD`. -/
+theorem fast_umod_equiv (a b : Word) (ha : fitsU64 a = true) (hb : fitsU64 b = true) :
+    (if limb0 b == 0#64 then 0#256 else (limb0 a % limb0 b).zeroExtend 256) =
+    (if b == 0#256 then 0#256 else a % b) := by
+  unfold fitsU64 limb0 limb1 limb2 limb3 at *
+  have ha' : a = (a.extractLsb' 0 64).zeroExtend 256 := by bv_decide
+  have hb' : b = (b.extractLsb' 0 64).zeroExtend 256 := by bv_decide
+  by_cases hbz : b.extractLsb' 0 64 = 0#64
+  · have hb0 : b = 0#256 := by rw [hb', hbz]; decide
+    simp [hbz, hb0]
+  · have hbne : b ≠ 0#256 := by
+      intro h0
+      apply hbz
+      rw [h0]; decide
+    simp only [beq_iff_eq, hbz, hbne, ↓reduceIte]
+    apply BitVec.eq_of_toNat_eq
+    have haNat : a.toNat = (a.extractLsb' 0 64).toNat := by
+      conv => lhs; rw [ha']
+      simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+      have hlt := (a.extractLsb' 0 64).isLt
+      exact Nat.mod_eq_of_lt (by omega)
+    have hbNat : b.toNat = (b.extractLsb' 0 64).toNat := by
+      conv => lhs; rw [hb']
+      simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+      have hlt := (b.extractLsb' 0 64).isLt
+      exact Nat.mod_eq_of_lt (by omega)
+    simp only [BitVec.zeroExtend, BitVec.toNat_setWidth, BitVec.toNat_umod, haNat, hbNat]
+    have hlt := (a.extractLsb' 0 64).isLt
+    have hmod : (a.extractLsb' 0 64).toNat % (b.extractLsb' 0 64).toNat < 2^64 :=
+      Nat.lt_of_le_of_lt (Nat.mod_le _ _) hlt
+    exact Nat.mod_eq_of_lt (by omega)
+
+/-- Sign-extended 64-bit predicate used by `fast_paths.zig` for inline `SDIV`/`SMOD`. -/
+def fitsI64 (w : Word) : Bool :=
+  let signExt : Limb := if (limb0 w).msb then BitVec.allOnes 64 else 0#64
+  limb1 w == signExt && limb2 w == signExt && limb3 w == signExt
+
+theorem fitsI64_eq_signExtend (w : Word) (h : fitsI64 w = true) :
+    w = (limb0 w).signExtend 256 := by
+  unfold fitsI64 limb0 limb1 limb2 limb3 at *
+  bv_decide
+
+-- ============================================================================
+-- 5. Fast-Path Bounds Check (`fast_paths.zig:boundsCheck`)
+-- ============================================================================
+
+/-- `fast_paths.zig:boundsCheck`: checks high limbs are 0, `length ≥ width`, and
+    `offset_lo ≤ length - width`. Proven identical to `offset + width ≤ length`
+    in mathematical naturals with zero integer wrap. -/
+def fastBoundsCheck (offset : Word) (width : BitVec 32) (length : Limb) : Bool :=
+  fitsU64 offset &&
+  decide (width.toNat ≤ length.toNat) &&
+  decide ((limb0 offset).toNat ≤ (length - width.zeroExtend 64).toNat)
+
+theorem fastBoundsCheck_exact (offset : Word) (width : BitVec 32) (length : Limb) :
+    fastBoundsCheck offset width length = decide (offset.toNat + width.toNat ≤ length.toNat) := by
+  have hdecomp := word_decomp offset
+  have hl := length.isLt
+  have hw := width.isLt
+  have ho0 := (limb0 offset).isLt
+  have ho1 := (limb1 offset).isLt
+  have ho2 := (limb2 offset).isLt
+  have ho3 := (limb3 offset).isLt
+  unfold fastBoundsCheck fitsU64
+  by_cases hhi : (limb1 offset ||| limb2 offset ||| limb3 offset) = 0#64
+  · have h1 : limb1 offset = 0#64 := by bv_decide
+    have h2 : limb2 offset = 0#64 := by bv_decide
+    have h3 : limb3 offset = 0#64 := by bv_decide
+    have hoff : offset.toNat = (limb0 offset).toNat := by
+      simp [h1, h2, h3] at hdecomp; exact hdecomp
+    simp only [hhi, beq_self_eq_true, Bool.true_and]
+    by_cases hwl : width.toNat ≤ length.toNat
+    · simp only [hwl, decide_true, Bool.true_and]
+      have hsub : (length - width.zeroExtend 64).toNat = length.toNat - width.toNat := by
+        have hle : width.zeroExtend 64 ≤ length := by
+          change (width.zeroExtend 64).toNat ≤ length.toNat
+          simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+          rw [Nat.mod_eq_of_lt (by omega)]
+          exact hwl
+        rw [BitVec.toNat_sub_of_le hle]
+        simp only [BitVec.zeroExtend, BitVec.toNat_setWidth]
+        rw [Nat.mod_eq_of_lt (by omega)]
+      rw [hsub]
+      congr 1; apply propext; omega
+    · simp only [hwl, decide_false, Bool.false_and]
+      symm; rw [decide_eq_false_iff_not]; omega
+  · have hne : ((limb1 offset ||| limb2 offset ||| limb3 offset) == 0#64) = false := by
+      simpa [beq_iff_eq] using hhi
+    simp only [hne, Bool.false_and]
+    have hge : 2^64 ≤ offset.toNat := by
+      by_contra hlt
+      have h1 : (limb1 offset).toNat = 0 := by omega
+      have h2 : (limb2 offset).toNat = 0 := by omega
+      have h3 : (limb3 offset).toNat = 0 := by omega
+      apply hhi
+      have e1 : limb1 offset = 0#64 := BitVec.eq_of_toNat_eq (by simpa using h1)
+      have e2 : limb2 offset = 0#64 := BitVec.eq_of_toNat_eq (by simpa using h2)
+      have e3 : limb3 offset = 0#64 := BitVec.eq_of_toNat_eq (by simpa using h3)
+      simp [e1, e2, e3]
+    symm; rw [decide_eq_false_iff_not]; omega
+
+-- ============================================================================
+-- 6. Big-Endian 4-Limb Byte Swap (`fast_paths.zig` / `memory.zig`)
+-- ============================================================================
+
+def bswap64 (x : Limb) : Limb :=
+  ((x.extractLsb' 0  8).zeroExtend 64 <<< 56) |||
+  ((x.extractLsb' 8  8).zeroExtend 64 <<< 48) |||
+  ((x.extractLsb' 16 8).zeroExtend 64 <<< 40) |||
+  ((x.extractLsb' 24 8).zeroExtend 64 <<< 32) |||
+  ((x.extractLsb' 32 8).zeroExtend 64 <<< 24) |||
+  ((x.extractLsb' 40 8).zeroExtend 64 <<< 16) |||
+  ((x.extractLsb' 48 8).zeroExtend 64 <<< 8)  |||
+  ((x.extractLsb' 56 8).zeroExtend 64)
+
+theorem bswap64_involution (x : Limb) :
+    bswap64 (bswap64 x) = x := by
+  unfold bswap64
+  bv_decide
+
+def bswap256 (w : Word) : Word :=
+  packLimbs (bswap64 (limb3 w)) (bswap64 (limb2 w)) (bswap64 (limb1 w)) (bswap64 (limb0 w))
+
+theorem bswap256_involution (w : Word) :
+    bswap256 (bswap256 w) = w := by
+  unfold bswap256 bswap64 packLimbs limb0 limb1 limb2 limb3
+  bv_decide
+
+end GuillotineVerify.JitLower

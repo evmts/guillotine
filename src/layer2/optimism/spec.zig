@@ -3,8 +3,11 @@
 /// Mirrors `OpSpecId` in op-revm:
 /// https://github.com/ethereum-optimism/optimism/blob/develop/rust/op-revm/src/spec.rs
 ///
-/// Discriminants match op-revm (`BEDROCK = 100`, then sequential). Upgrades after
-/// JOVIAN (Karst, Lagoon) are not modeled in this module.
+/// Discriminants match op-revm (`BEDROCK = 100`, then sequential). Base's Azul
+/// upgrade (`AZUL = 109`) maps to Ethereum Osaka (EIP-7825, EIP-7951, EIP-7883,
+/// EIP-7939) while keeping Jovian L1/operator fees and precompile input caps.
+/// Later Base upgrades (Beryl, Cobalt, Denim, Everest) and post-Jovian OP Stack
+/// upgrades (Karst, Lagoon) are not modeled in this enum.
 const std = @import("std");
 const primitives = @import("voltaire");
 const Hardfork = primitives.Hardfork;
@@ -29,8 +32,12 @@ pub const OpSpecId = enum(u8) {
     /// Jovian. Operator fee x100, DA footprint block limit, tighter precompile input limits.
     /// Maps to PRAGUE.
     JOVIAN = 108,
+    /// Base Azul (May 2026). Ethereum Osaka features (EIP-7825 gas cap for user txs,
+    /// EIP-7951 P256VERIFY at 6900 gas, EIP-7883 ModExp, EIP-7939 CLZ) with Jovian
+    /// L1/operator fees and precompile input limits. Maps to OSAKA.
+    AZUL = 109,
 
-    /// Latest modeled spec. Matches op-revm's `#[default]`.
+    /// Latest modeled OP Stack spec. Matches op-revm's `#[default]`.
     pub const DEFAULT = OpSpecId.JOVIAN;
 
     /// All modeled specs in activation order.
@@ -44,15 +51,17 @@ pub const OpSpecId = enum(u8) {
         .HOLOCENE,
         .ISTHMUS,
         .JOVIAN,
+        .AZUL,
     };
 
-    /// Underlying Ethereum hardfork (op-revm `into_eth_spec`).
+    /// Underlying Ethereum hardfork (op-revm `into_eth_spec` + base/base Azul -> Osaka).
     pub fn toEthHardfork(self: OpSpecId) Hardfork {
         return switch (self) {
             .BEDROCK, .REGOLITH => Hardfork.MERGE,
             .CANYON => Hardfork.SHANGHAI,
             .ECOTONE, .FJORD, .GRANITE, .HOLOCENE => Hardfork.CANCUN,
             .ISTHMUS, .JOVIAN => Hardfork.PRAGUE,
+            .AZUL => Hardfork.OSAKA,
         };
     }
 
@@ -82,6 +91,7 @@ pub const OpSpecId = enum(u8) {
             .HOLOCENE => "holocene",
             .ISTHMUS => "isthmus",
             .JOVIAN => "jovian",
+            .AZUL => "azul",
         };
     }
 };
@@ -96,6 +106,7 @@ test "OpSpecId discriminants match op-revm" {
     try std.testing.expectEqual(@as(u8, 106), OpSpecId.HOLOCENE.toInt());
     try std.testing.expectEqual(@as(u8, 107), OpSpecId.ISTHMUS.toInt());
     try std.testing.expectEqual(@as(u8, 108), OpSpecId.JOVIAN.toInt());
+    try std.testing.expectEqual(@as(u8, 109), OpSpecId.AZUL.toInt());
 }
 
 test "OpSpecId ALL is strictly increasing" {
@@ -121,6 +132,7 @@ test "OpSpecId toEthHardfork matches op-revm into_eth_spec" {
     try std.testing.expectEqual(Hardfork.CANCUN, OpSpecId.HOLOCENE.toEthHardfork());
     try std.testing.expectEqual(Hardfork.PRAGUE, OpSpecId.ISTHMUS.toEthHardfork());
     try std.testing.expectEqual(Hardfork.PRAGUE, OpSpecId.JOVIAN.toEthHardfork());
+    try std.testing.expectEqual(Hardfork.OSAKA, OpSpecId.AZUL.toEthHardfork());
 }
 
 test "OpSpecId isAtLeast is reflexive" {
@@ -133,4 +145,5 @@ test "OpSpecId isAtLeast is reflexive" {
 test "OpSpecId names" {
     try std.testing.expectEqualStrings("bedrock", OpSpecId.BEDROCK.name());
     try std.testing.expectEqualStrings("jovian", OpSpecId.JOVIAN.name());
+    try std.testing.expectEqualStrings("azul", OpSpecId.AZUL.name());
 }

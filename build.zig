@@ -1162,8 +1162,11 @@ pub fn build(b: *std.Build) void {
         fuzz_tests.root_module.addImport("evm", modules.evm_mod);
         fuzz_tests.root_module.addImport("voltaire", modules.primitives_mod);
         fuzz_tests.root_module.addImport("crypto", modules.crypto_mod);
+        fuzz_tests.root_module.addImport("precompiles", modules.precompiles_mod);
         fuzz_tests.root_module.addImport("build_options", options_mod);
         fuzz_tests.root_module.addImport("evm_c_api", shared_lib_mod);
+        fuzz_tests.root_module.addImport("evmc_c_api", evmc_mod);
+        fuzz_tests.root_module.addImport("jit", jit_mod);
         if (bn254_lib) |bn254| fuzz_tests.root_module.linkLibrary(bn254);
         fuzz_tests.root_module.link_libc = true;
         if (test_filter) |filter| {
@@ -1174,6 +1177,37 @@ pub fn build(b: *std.Build) void {
         const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
         const fuzz_test_step = b.step("test-fuzz", "Run all Zig fuzz targets (pass --fuzz on Linux for LLVM coverage-guided fuzzing)");
         fuzz_test_step.dependOn(&run_fuzz_tests.step);
+
+        // ReleaseFast fuzz corpus check: exercises `!N.traced` untraced fast paths
+        // (mstore_grow, push_mstore_inline_grow, haltFast, takeStaticJump, executeNested*Code).
+        const fuzz_fast_tests = b.addTest(.{
+            .name = "fuzz-tests-fast",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/fuzz/root.zig"),
+                .target = target,
+                .optimize = .fast,
+                .strip = strip_debug,
+            }),
+            .use_llvm = true,
+        });
+        fuzz_fast_tests.root_module.addImport("evm", modules.evm_mod);
+        fuzz_fast_tests.root_module.addImport("voltaire", modules.primitives_mod);
+        fuzz_fast_tests.root_module.addImport("crypto", modules.crypto_mod);
+        fuzz_fast_tests.root_module.addImport("precompiles", modules.precompiles_mod);
+        fuzz_fast_tests.root_module.addImport("build_options", options_mod);
+        fuzz_fast_tests.root_module.addImport("evm_c_api", shared_lib_mod);
+        fuzz_fast_tests.root_module.addImport("evmc_c_api", evmc_mod);
+        fuzz_fast_tests.root_module.addImport("jit", jit_mod);
+        if (bn254_lib) |bn254| fuzz_fast_tests.root_module.linkLibrary(bn254);
+        fuzz_fast_tests.root_module.link_libc = true;
+        if (test_filter) |filter| {
+            const filters = b.allocator.alloc([]const u8, 1) catch @panic("OOM");
+            filters[0] = filter;
+            fuzz_fast_tests.filters = filters;
+        }
+        const run_fuzz_fast_tests = b.addRunArtifact(fuzz_fast_tests);
+        const fuzz_fast_step = b.step("test-fuzz-fast", "Run all Zig fuzz targets in ReleaseFast to exercise untraced fast paths");
+        fuzz_fast_step.dependOn(&run_fuzz_fast_tests.step);
 
         // Standalone multi-threaded cross-platform fuzz campaign runner (macOS + Linux)
         const fuzz_campaign_exe = b.addExecutable(.{
@@ -1189,8 +1223,11 @@ pub fn build(b: *std.Build) void {
         fuzz_campaign_exe.root_module.addImport("evm", modules.evm_mod);
         fuzz_campaign_exe.root_module.addImport("voltaire", modules.primitives_mod);
         fuzz_campaign_exe.root_module.addImport("crypto", modules.crypto_mod);
+        fuzz_campaign_exe.root_module.addImport("precompiles", modules.precompiles_mod);
         fuzz_campaign_exe.root_module.addImport("build_options", options_mod);
         fuzz_campaign_exe.root_module.addImport("evm_c_api", shared_lib_mod);
+        fuzz_campaign_exe.root_module.addImport("evmc_c_api", evmc_mod);
+        fuzz_campaign_exe.root_module.addImport("jit", jit_mod);
         if (bn254_lib) |bn254| fuzz_campaign_exe.root_module.linkLibrary(bn254);
         fuzz_campaign_exe.root_module.link_libc = true;
 

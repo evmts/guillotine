@@ -114,9 +114,9 @@ pub const BaseConfig = struct {
     spec: OpSpecId,
 
     /// Base Mainnet with the latest modeled spec.
-    pub const MAINNET = BaseConfig{ .chain = .mainnet, .spec = .JOVIAN };
+    pub const MAINNET = BaseConfig{ .chain = .mainnet, .spec = .AZUL };
     /// Base Sepolia with the latest modeled spec.
-    pub const SEPOLIA = BaseConfig{ .chain = .sepolia, .spec = .JOVIAN };
+    pub const SEPOLIA = BaseConfig{ .chain = .sepolia, .spec = .AZUL };
     pub const DEFAULT = MAINNET;
 
     /// Configuration for the block at `timestamp` on `chain`.
@@ -182,8 +182,9 @@ test "Base next base fee: Holocene and Jovian read the parent extraData" {
         above_min.base_fee = 100_000_000;
         // 1e8 * 10M / 15M = 66,666,666; / 250 = 266,666.
         try testing.expectEqual(@as(u256, 100_266_666), try chain.nextBaseFee(s.jovian, s.jovian + 2, above_min));
+        try testing.expectEqual(@as(u256, 100_266_666), try chain.nextBaseFee(s.azul.? - 2, s.azul.?, above_min));
         try testing.expectError(error.TimestampNotIncreasing, chain.nextBaseFee(s.jovian, s.jovian, jovian));
-        try testing.expectError(error.UnmodeledBaseUpgrade, chain.nextBaseFee(s.azul.? - 2, s.azul.?, jovian));
+        try testing.expectError(error.UnmodeledBaseUpgrade, chain.nextBaseFee(s.beryl.? - 2, s.beryl.?, jovian));
     }
 }
 
@@ -208,13 +209,15 @@ test "BaseConfig.atTimestamp resolves mainnet and sepolia specs" {
     const sepolia_granite = try BaseConfig.atTimestamp(.sepolia, hardforks.SEPOLIA.granite);
     try testing.expectEqual(OpSpecId.GRANITE, sepolia_granite.spec);
 
-    try testing.expectError(error.UnmodeledBaseUpgrade, BaseConfig.atTimestamp(.mainnet, hardforks.MAINNET.azul.?));
+    const mainnet_azul = try BaseConfig.atTimestamp(.mainnet, hardforks.MAINNET.azul.?);
+    try testing.expectEqual(OpSpecId.AZUL, mainnet_azul.spec);
+    try testing.expectError(error.UnmodeledBaseUpgrade, BaseConfig.atTimestamp(.mainnet, hardforks.MAINNET.beryl.?));
 }
 
 test "BaseConfig defaults are comptime" {
     comptime {
         const cfg = BaseConfig.DEFAULT;
         if (cfg.chain.chainId() != 8453) @compileError("default Base chain must be mainnet");
-        if (cfg.spec != .JOVIAN) @compileError("default Base spec must be JOVIAN");
+        if (cfg.spec != .AZUL) @compileError("default Base spec must be AZUL");
     }
 }

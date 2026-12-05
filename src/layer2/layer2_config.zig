@@ -95,7 +95,7 @@ test "Layer2Config base mainnet and sepolia" {
     const mainnet: Layer2Config = .{ .base = BaseConfig.MAINNET };
     try std.testing.expect(mainnet.isL2());
     try std.testing.expect(mainnet.isOpStack());
-    try std.testing.expectEqual(OpSpecId.JOVIAN, mainnet.opSpec().?);
+    try std.testing.expectEqual(OpSpecId.AZUL, mainnet.opSpec().?);
     try std.testing.expectEqualStrings("base", mainnet.name());
     try std.testing.expectEqual(@as(u64, 8453), mainnet.base.chainId());
 

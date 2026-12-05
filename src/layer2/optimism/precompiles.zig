@@ -35,6 +35,8 @@ pub const BLS12_PAIRING_ADDRESS: Address = Address.fromU256(0x0F);
 
 /// RIP-7212 gas on OP Stack Fjord through Jovian.
 pub const P256_VERIFY_GAS: u64 = p256verify.GAS_COST_RIP7212;
+/// EIP-7951 gas on Base Azul (Osaka) and later.
+pub const P256_VERIFY_GAS_OSAKA: u64 = p256verify.GAS_COST_EIP7951;
 
 pub const BN254_PAIRING_MAX_INPUT_GRANITE: usize = 112_687;
 pub const BN254_PAIRING_MAX_INPUT_JOVIAN: usize = 81_984;
@@ -77,13 +79,21 @@ pub const Entry = struct {
     execute: *const RawFn,
 };
 
+/// P256VERIFY gas cost under `spec`, or null before Fjord.
+pub fn p256VerifyGas(spec: OpSpecId) ?u64 {
+    if (spec.isAtLeast(.AZUL)) return P256_VERIFY_GAS_OSAKA;
+    if (spec.isAtLeast(.FJORD)) return P256_VERIFY_GAS;
+    return null;
+}
+
 /// OP-specific precompile entries for `spec`. Each entry adds or replaces the
 /// mainnet precompile at its address for the underlying Ethereum hardfork
-/// (`spec.toEthHardfork()`).
+/// (`spec.toEthHardfork()`). On Azul (Osaka), P256VERIFY uses Osaka's native
+/// EIP-7951 (6900 gas) rather than the RIP-7212 (3450 gas) override.
 pub fn entries(comptime spec: OpSpecId) []const Entry {
     const table = comptime blk: {
         var list: []const Entry = &.{};
-        if (spec.isAtLeast(.FJORD)) {
+        if (spec.isAtLeast(.FJORD) and spec.isBefore(.AZUL)) {
             list = list ++ [_]Entry{.{ .address = P256_VERIFY_ADDRESS, .execute = &p256Verify }};
         }
         if (spec.isAtLeast(.JOVIAN)) {
@@ -284,17 +294,26 @@ test "entries per spec" {
     try testing.expectEqual(@as(usize, 2), entries(.HOLOCENE).len);
     try testing.expectEqual(@as(usize, 5), entries(.ISTHMUS).len);
     try testing.expectEqual(@as(usize, 5), entries(.JOVIAN).len);
+    // Azul delegates P256VERIFY to Osaka's native EIP-7951 (6900 gas) while keeping Jovian caps.
+    try testing.expectEqual(@as(usize, 4), entries(.AZUL).len);
     try testing.expect(entries(.GRANITE)[1].execute == &bn254PairingGranite);
     try testing.expect(entries(.JOVIAN)[1].execute == &bn254PairingJovian);
+    try testing.expect(entries(.AZUL)[0].execute == &bn254PairingJovian);
     try testing.expect(entries(.ISTHMUS)[2].execute == &bls12G1MsmIsthmus);
     try testing.expect(entries(.JOVIAN)[2].execute == &bls12G1MsmJovian);
+    try testing.expect(entries(.AZUL)[1].execute == &bls12G1MsmJovian);
 }
 
-test "isOpPrecompile gates 0x100 on Fjord" {
+test "isOpPrecompile and p256VerifyGas gate 0x100 across Fjord, Jovian, and Azul" {
     try testing.expect(!isOpPrecompile(P256_VERIFY_ADDRESS, .ECOTONE));
     try testing.expect(isOpPrecompile(P256_VERIFY_ADDRESS, .FJORD));
     try testing.expect(isOpPrecompile(P256_VERIFY_ADDRESS, .JOVIAN));
+    try testing.expect(isOpPrecompile(P256_VERIFY_ADDRESS, .AZUL));
     try testing.expect(!isOpPrecompile(BN254_PAIRING_ADDRESS, .JOVIAN));
+    try testing.expectEqual(@as(?u64, null), p256VerifyGas(.ECOTONE));
+    try testing.expectEqual(@as(?u64, 3450), p256VerifyGas(.FJORD));
+    try testing.expectEqual(@as(?u64, 3450), p256VerifyGas(.JOVIAN));
+    try testing.expectEqual(@as(?u64, 6900), p256VerifyGas(.AZUL));
 }
 
 test "overrides adapter: P256 success, out of gas, and limit failure" {

@@ -965,7 +965,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             table.mload = &mloadDirect;
             table.mstore = &mstoreDirect;
             table.mstore8 = &mstore8Direct;
-            table.mcopy = &MemoryTrampoline(0x5E).call;
+            table.mcopy = &mcopyDirect;
             table.keccak256 = &keccak256Direct;
             table.ret = &ret;
             table.memory_grow = &refuseGrow;
@@ -989,8 +989,176 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             table.host.staticcall = &staticcallDirect;
             table.host.call = &callDirect;
             table.host.delegatecall = &delegatecallDirect;
+            table.host.extcodesize = &extcodesizeDirect;
+            table.host.extcodehash = &extcodehashDirect;
+            table.host.balance = &balanceDirect;
+            table.host.selfbalance = &selfbalanceDirect;
             break :blk table;
         };
+
+        fn mcopyDirect(ctx: *JitContext) callconv(.c) u32 {
+            if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat) fast: {
+                const sp = ctx.stack_ptr;
+                const len_word = sp[2];
+                if (len_word == 0) {
+                    ctx.stack_ptr = sp + 3;
+                    return 0;
+                }
+                const mem_len = ctx.memory_len;
+                if (len_word > mem_len) break :fast;
+                const dest_word = sp[0];
+                const src_word = sp[1];
+                if (dest_word > mem_len or src_word > mem_len) break :fast;
+                const len: usize = @intCast(len_word);
+                const dest: usize = @intCast(dest_word);
+                const src: usize = @intCast(src_word);
+                if (dest + len > mem_len or src + len > mem_len) break :fast;
+                const mem_ptr = ctx.memory_ptr orelse break :fast;
+                const words: u64 = (@as(u64, len) + 31) >> 5;
+                const copy_gas: u64 = words * 3;
+                if (@as(u64, @intCast(ctx.gas_remaining)) < copy_gas) {
+                    @branchHint(.cold);
+                    if (ctx.host_ctx) |raw| {
+                        const state: *State = @ptrCast(@alignCast(raw));
+                        state.exit = .out_of_gas;
+                    }
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= @intCast(copy_gas);
+                if (dest < src) {
+                    std.mem.copyForwards(u8, mem_ptr[dest .. dest + len], mem_ptr[src .. src + len]);
+                } else if (dest > src) {
+                    std.mem.copyBackwards(u8, mem_ptr[dest .. dest + len], mem_ptr[src .. src + len]);
+                }
+                ctx.stack_ptr = sp + 3;
+                return 0;
+            }
+            return MemoryTrampoline(0x5E).call(ctx);
+        }
+
+        fn extcodesizeDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                const evm = frame.getEvm();
+                const sp = ctx.stack_ptr;
+                const addr_int: u160 = @truncate(sp[0]);
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                const access_cost = evm.access_address(addr) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= @intCast(access_cost);
+                const code = evm.get_code(addr) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                sp[0] = code.len;
+                return 0;
+            }
+            return runOp(ctx, 0x3B, true);
+        }
+
+        fn extcodehashDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                const evm = frame.getEvm();
+                const sp = ctx.stack_ptr;
+                const addr_int: u160 = @truncate(sp[0]);
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                const access_cost = evm.access_address(addr) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= @intCast(access_cost);
+                const acc = frame.getDatabase().get_account(addr.bytes) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                if (acc) |a| {
+                    sp[0] = if (a.is_empty()) 0 else std.mem.readInt(u256, &a.code_hash, .big);
+                } else {
+                    sp[0] = 0;
+                }
+                return 0;
+            }
+            return runOp(ctx, 0x3F, true);
+        }
+
+        fn balanceDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.BERLIN)) {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                const evm = frame.getEvm();
+                const sp = ctx.stack_ptr;
+                const addr_int: u160 = @truncate(sp[0]);
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                const access_cost = evm.access_address(addr) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= @intCast(access_cost);
+                const acc = frame.getDatabase().get_account(addr.bytes) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                sp[0] = if (acc) |a| a.balance else 0;
+                return 0;
+            }
+            return runOp(ctx, 0x31, true);
+        }
+
+        fn selfbalanceDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.ISTANBUL)) {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                if (@as(u64, @intCast(ctx.gas_remaining)) < 5) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                ctx.gas_remaining -= 5;
+                const acc = frame.getDatabase().get_account(frame.contract_address.bytes) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                const new_sp = ctx.stack_ptr - 1;
+                new_sp[0] = if (acc) |a| a.balance else 0;
+                ctx.stack_ptr = new_sp;
+                return 0;
+            }
+            return runOp(ctx, 0x47, true);
+        }
 
         fn staticcallDirect(raw: *anyopaque) callconv(.c) u32 {
             const ctx: *JitContext = @ptrCast(@alignCast(raw));
