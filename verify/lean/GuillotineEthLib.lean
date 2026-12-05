@@ -32,6 +32,7 @@ import GuillotineEthLib.StepDataOps
 import GuillotineEthLib.StepRefinement
 import GuillotineEthLib.MemCapAnalysis
 import GuillotineEthLib.HostComposition
+import GuillotineEthLib.MessageRefinement
 
 /-! ## 1. Zean-captured Zig 0.17.1 AIR decoding correspondence certificates -/
 
@@ -172,3 +173,21 @@ import GuillotineEthLib.HostComposition
 #audit_proof "GuillotineEthLib.HostComposition.guillotine_runFrame_sound" from ["GuillotineEthLib.HostComposition"]
 #audit_proof "GuillotineEthLib.HostComposition.guillotine_runFrame_mainnet_refines_ethlib" from ["GuillotineEthLib.HostComposition"]
 #audit_proof "GuillotineEthLib.HostComposition.guillotine_runFrame_mainnet_sound" from ["GuillotineEthLib.HostComposition"]
+
+/-! ## 6. 6-category host decomposition & recursive multi-frame `processMessage` / `processCreateMessage` refinement -/
+
+#audit_proof "GuillotineEthLib.MessageRefinement.host_opcode_partition" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.fusaka_opcode_counts" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.hostRefinesEthLib_iff_categories" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.hostRefinesEthLibFixedCap_iff_categories" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.concreteExec_deterministic" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotineMessageExec_deterministic" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotineCreateExec_deterministic" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processMessage_refines_ethlib" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processMessage_sound" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processCreateMessage_refines_ethlib" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processCreateMessage_sound" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processMessage_mainnet_refines_ethlib" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processMessage_mainnet_sound" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processCreateMessage_mainnet_refines_ethlib" from ["GuillotineEthLib.MessageRefinement"]
+#audit_proof "GuillotineEthLib.MessageRefinement.guillotine_processCreateMessage_mainnet_sound" from ["GuillotineEthLib.MessageRefinement"]
