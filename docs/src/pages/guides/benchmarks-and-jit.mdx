@@ -37,7 +37,7 @@ Guillotine ships **four benchmark suites** directly inside `bench/`:
 
 Guillotine also ships a zero-dependency native JIT compiler targeting both
 **AArch64** and **x86_64** under `src/jit/`, wired directly into `Evm` via
-`EvmConfig.enable_jit`.
+`EvmConfig.enable_jit`. For a walkthrough of when a call compiles and how it preserves EVM gas and state, see [How the native JIT works](/concepts/native-jit).
 
 ---
 

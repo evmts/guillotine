@@ -80,6 +80,7 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Contribute code | [dev/CONTRIBUTING.md](./dev/CONTRIBUTING.md) |
 | Deep dive into three-tier adaptive execution | [performance/THREE-TIER-EXECUTION.md](./performance/THREE-TIER-EXECUTION.md) · [src/pages/concepts/three-tier-execution.mdx](./src/pages/concepts/three-tier-execution.mdx) |
 | Deep dive into precompiles, state & hot-paths | [performance/PRECOMPILES-AND-STATE.md](./performance/PRECOMPILES-AND-STATE.md) |
+| Follow a contract call through the native JIT | [How the native JIT works](https://guillotine.tevm.sh/concepts/native-jit) |
 | Deep dive into native JIT architecture (ARM64 + x86_64) | [performance/JIT-ARCHITECTURE.md](./performance/JIT-ARCHITECTURE.md) |
 | Deep dive into opt-in parallel block execution (Block-STM) | [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
 | Deep dive into dispatch | [performance/DISPATCH.md](./performance/DISPATCH.md) |

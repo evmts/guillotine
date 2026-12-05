@@ -77,6 +77,8 @@ See [Dispatch](/concepts/dispatch) and [Synthetic opcodes](/concepts/synthetic-o
 
 ## Tier 2 — Sub-millisecond stateful native JIT
 
+Follow a contract from cache lookup through compilation and execution in [How the native JIT works](/concepts/native-jit).
+
 Instead of pulling in LLVM (which costs seconds per contract to compile), Guillotine ships a **zero-dependency direct machine-code emitter** (`src/jit/`) targeting both **AArch64** and **x86_64**:
 
 - **Sub-millisecond compile time (`2–1,100 µs`):** `1,000×–13,000×` faster compilation than LLVM, using a refcounted 4 KiB-aligned 256 KiB `MAP_JIT` `ExecPool` to eliminate per-contract mmap/mprotect churn on macOS and Linux.
