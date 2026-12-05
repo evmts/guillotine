@@ -1,8 +1,8 @@
 # Guillotine Cross-EVM Benchmark Report
 
-**Generated:** 2026-12-04T18:50:45.283387+00:00  
+**Generated:** 2026-12-05T16:15:00Z  
 **Hardware:** AMD EPYC 7443P 24-Core Processor (48 cores, 251.6 GB RAM), Linux 7.0.0-38-generic (x64)  
-**Guillotine commit:** `a6fdbea38547`  
+**Guillotine commit:** `26535097`  
 **Compilers:** Zig `0.17.1` · Rust `rustc 1.98.0 (88d9e12ae 2026-08-18)` · C++ `unknown` · Go `unknown` · LLVM `unknown` (evm2-jit) / `unknown` (revmc)
 
 > **Methodology & Fairness Guarantee:** All engines run **in-process** with zero CLI startup overhead, strictly sequentially on the same machine, against the **exact same canonical JSON workloads** (45 canonical workloads: real mainnet & precompile fixtures from `alloy-rs/evm2@3f3238d4ec87` + targeted hot-loop & critique-addressing stress workloads, with per-process Peak RSS `ru_maxrss`). Gas accounting is **enabled** and tracing is **disabled** for every engine. Every timed sample must pass a **0-tolerance differential verification gate** (`success == true`, exact `gas_used` match, byte-for-byte `output` match). Any mismatched cell is disqualified (`MISMATCH`) rather than reported.
@@ -16,9 +16,9 @@
 
 | Engine | Language | Tier | Source / Pinned Revision | Build Flags |
 | :--- | :--- | :--- | :--- | :--- |
-| **Guillotine** (`guillotine`) | Zig | interpreter | local (evmts/guillotine) @ `a6fdbea38547` | -OReleaseFast (native CPU, LLVM backend) |
-| **Guillotine (no fusion)** (`guillotine-nofusion`) | Zig | interpreter | local (evmts/guillotine) @ `a6fdbea38547` | -OReleaseFast (native CPU, LLVM backend) |
-| **Guillotine JIT** (`guillotine-jit`) | Zig | jit | local (evmts/guillotine) @ `a6fdbea38547` | -OReleaseFast (native CPU, LLVM backend) |
+| **Guillotine** (`guillotine`) | Zig | interpreter | local (evmts/guillotine) @ `26535097` | -OReleaseFast (native CPU, LLVM backend) |
+| **Guillotine (no fusion)** (`guillotine-nofusion`) | Zig | interpreter | local (evmts/guillotine) @ `26535097` | -OReleaseFast (native CPU, LLVM backend) |
+| **Guillotine JIT** (`guillotine-jit`) | Zig | jit | local (evmts/guillotine) @ `26535097` | -OReleaseFast (native CPU, LLVM backend) |
 | **evm2 stable** (`evm2`) | Rust | interpreter | https://github.com/alloy-rs/evm2 @ `3f3238d4ec87` | opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native' |
 | **evm2 nightly** (`evm2-nightly`) | Rust | interpreter | https://github.com/alloy-rs/evm2 @ `3f3238d4ec87` | opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native' |
 | **evm2 JIT** (`evm2-jit`) | Rust | jit | https://github.com/alloy-rs/evm2 @ `3f3238d4ec87` | opt-level=3, lto=thin, codegen-units=1, panic=abort, RUSTFLAGS='-C target-cpu=native' |
@@ -36,7 +36,7 @@ Higher is faster (`> 1.00×` means faster than baseline). Only workloads passing
 
 | Engine | Lang | Overall vs `revm` | Overall vs `evm2` | Classic vs `revm` | Mainnet DeFi vs `revm` | Precompiles vs `revm` | Hot-Loops vs `revm` | Stress/Critique vs `revm` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Guillotine** | Zig | **2.33×** (45) | **1.63×** | 2.50× | 2.22× | 2.02× | 3.76× | 2.10× |
+| **Guillotine** | Zig | **2.38×** (45) | **1.66×** | 2.56× | 2.30× | 2.02× | 3.79× | 2.10× |
 | **evm2 nightly** | Rust | **1.43×** (45) | 1.00× | 1.59× | 1.35× | 1.68× | 1.71× | 1.09× |
 | **evm2 stable** | Rust | **1.43×** (45) | 1.00× | 1.50× | 1.37× | 1.69× | 1.68× | 1.09× |
 | **revm** | Rust | **1.00×** (45) | 0.70× | 1.00× | 1.00× | 1.00× | 1.00× | 1.00× |
@@ -47,51 +47,51 @@ Bytecode pre-loaded/analyzed where supported; fresh clean state snapshot per tra
 
 | Workload | Cat | Fork | Gas | Guillotine | evm2 stable | evm2 nightly | revm | Guillotine vs `revm` | Guillotine vs `evm2` |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `snailtracer` | classic | CANCUN | 205,087,902 | **35.45 ms** | 48.11 ms | 44.25 ms | 105.03 ms | 2.96× | 1.25× |
-| `erc20_transfer` | classic | OSAKA | 13,529,850 | **4.94 ms** | 6.40 ms | 6.32 ms | 8.29 ms | 1.68× | 1.28× |
-| `hash_10k` | classic | OSAKA | 2,572,907 | **2.78 ms** | 3.80 ms | 3.79 ms | 4.46 ms | 1.61× | 1.36× |
-| `fibonacci` | classic | OSAKA | 84,203 | **14.17 µs** | 21.80 µs | 20.32 µs | 50.70 µs | 3.58× | 1.43× |
-| `factorial` | classic | OSAKA | 87,203 | **11.08 µs** | 27.44 µs | 24.83 µs | 57.00 µs | 5.14× | 2.24× |
-| `bswap64` | classic | OSAKA | 21,986 | **800 ns** | 1.30 µs | 1.31 µs | 1.75 µs | 2.19× | 1.64× |
-| `counter` | classic | OSAKA | 43,363 | **675 ns** | 1.31 µs | 1.35 µs | 1.24 µs | 1.83× | 2.01× |
-| `weth` | mainnet | OSAKA | 51,318 | **1.85 µs** | 2.68 µs | 2.62 µs | 3.18 µs | 1.72× | 1.42× |
-| `usdc_proxy` | mainnet | OSAKA | 25,644 | **640 ns** | 1.45 µs | 1.42 µs | 1.39 µs | 2.17× | 2.22× |
-| `fiat_token` | mainnet | OSAKA | 23,445 | **575 ns** | 1.27 µs | 1.31 µs | 1.21 µs | 2.10× | 2.28× |
-| `uniswap_v2_pair` | mainnet | OSAKA | 23,568 | **680 ns** | 1.41 µs | 1.47 µs | 1.40 µs | 2.06× | 2.16× |
-| `uniswap_v3_pool` | mainnet | OSAKA | 79,765 | **10.46 µs** | 16.56 µs | 16.59 µs | 28.05 µs | 2.68× | 1.59× |
-| `seaport` | mainnet | OSAKA | 24,051 | **900 ns** | 1.58 µs | 1.63 µs | 2.08 µs | 2.31× | 1.81× |
-| `curve_stableswap` | mainnet | CANCUN | 157,780 | **40.10 µs** | 58.05 µs | 57.15 µs | 124.44 µs | 3.10× | 1.43× |
-| `burntpix` | mainnet | CANCUN | 92,399,448 | **26.19 ms** | 38.02 ms | 36.65 ms | 78.24 ms | 2.99× | 1.40× |
-| `push0_proxy` | mainnet | OSAKA | 23,652 | **450 ns** | 1.39 µs | 1.40 µs | 1.54 µs | 3.43× | 3.11× |
-| `precompile_ecrecover` | precompile | OSAKA | 25,676 | **26.09 µs** | 35.03 µs | 34.90 µs | 37.53 µs | 1.44× | 1.34× |
-| `precompile_sha256` | precompile | OSAKA | 61,900 | **920 ns** | 1.33 µs | 1.38 µs | 1.51 µs | 1.64× | 1.50× |
-| `precompile_modexp` | precompile | OSAKA | 3,699,628 | 1.25 ms | **1.24 ms** | 1.24 ms | 2.60 ms | 2.08× | 0.99× |
-| `precompile_bn254_pairing` | precompile | OSAKA | 140,120 | **513.46 µs** | 637.73 µs | 635.58 µs | 1.18 ms | 2.29× | 1.24× |
-| `precompile_bls12_381` | precompile | OSAKA | 29,320 | **3.22 µs** | 4.26 µs | 4.36 µs | 4.36 µs | 1.35× | 1.35× |
-| `precompile_kzg` | precompile | OSAKA | 73,988 | **803.60 µs** | 826.22 µs | 827.67 µs | 1.19 ms | 1.48× | 1.03× |
-| `precompile_p256verify` | precompile | OSAKA | 30,460 | **46.99 µs** | 48.62 µs | 49.20 µs | 280.74 µs | 5.97× | 1.05× |
-| `onchain_lm_v2` | mainnet | CANCUN | 456,640,284 | **170.83 ms** | 255.46 ms | 245.41 ms | 414.81 ms | 2.43× | 1.44× |
-| `aggregation_router_v6` | mainnet | OSAKA | 321,324 | **123.92 µs** | 170.44 µs | 162.17 µs | 213.02 µs | 1.72× | 1.31× |
-| `universal_router` | mainnet | OSAKA | 116,932 | **35.96 µs** | 50.45 µs | 50.84 µs | 68.12 µs | 1.89× | 1.41× |
-| `entry_point_v0_7` | mainnet | OSAKA | 251,245 | **132.24 µs** | 180.69 µs | 181.91 µs | 216.83 µs | 1.64× | 1.38× |
-| `curve_tricrypto2` | mainnet | OSAKA | 100,307 | **33.56 µs** | 47.68 µs | 50.85 µs | 95.57 µs | 2.85× | 1.52× |
-| `balancer_vault` | mainnet | OSAKA | 77,348 | **32.95 µs** | 46.68 µs | 45.63 µs | 66.65 µs | 2.02× | 1.38× |
-| `succinct_staking` | mainnet | OSAKA | 49,735 | **5.50 µs** | 7.76 µs | 8.12 µs | 11.52 µs | 2.09× | 1.48× |
-| `uniswap_v4_pool_manager` | mainnet | OSAKA | 100,521 | 10.37 µs | **9.79 µs** | 11.40 µs | 14.35 µs | 1.38× | 1.10× |
-| `curve_3pool` | mainnet | OSAKA | 55,057 | **12.98 µs** | 18.91 µs | 19.76 µs | 38.37 µs | 2.96× | 1.52× |
-| `usdt` | mainnet | OSAKA | 41,285 | **2.95 µs** | 4.64 µs | 4.63 µs | 5.45 µs | 1.85× | 1.57× |
-| `univ2_router` | mainnet | OSAKA | 22,601 | **790 ns** | 1.43 µs | 1.49 µs | 1.92 µs | 2.42× | 1.88× |
+| `snailtracer` | classic | CANCUN | 205,087,902 | **34.32 ms** | 48.11 ms | 44.25 ms | 105.03 ms | 3.06× | 1.29× |
+| `erc20_transfer` | classic | OSAKA | 13,529,850 | **4.90 ms** | 6.40 ms | 6.32 ms | 8.29 ms | 1.69× | 1.29× |
+| `hash_10k` | classic | OSAKA | 2,572,907 | **2.75 ms** | 3.80 ms | 3.79 ms | 4.46 ms | 1.62× | 1.38× |
+| `fibonacci` | classic | OSAKA | 84,203 | **12.17 µs** | 21.80 µs | 20.32 µs | 50.70 µs | 4.17× | 1.67× |
+| `factorial` | classic | OSAKA | 87,203 | **10.85 µs** | 27.44 µs | 24.83 µs | 57.00 µs | 5.25× | 2.29× |
+| `bswap64` | classic | OSAKA | 21,986 | **820 ns** | 1.30 µs | 1.31 µs | 1.75 µs | 2.13× | 1.60× |
+| `counter` | classic | OSAKA | 43,363 | **685 ns** | 1.31 µs | 1.35 µs | 1.24 µs | 1.80× | 1.98× |
+| `weth` | mainnet | OSAKA | 51,318 | **1.90 µs** | 2.68 µs | 2.62 µs | 3.18 µs | 1.67× | 1.38× |
+| `usdc_proxy` | mainnet | OSAKA | 25,644 | **655 ns** | 1.45 µs | 1.42 µs | 1.39 µs | 2.12× | 2.17× |
+| `fiat_token` | mainnet | OSAKA | 23,445 | **580 ns** | 1.27 µs | 1.31 µs | 1.21 µs | 2.09× | 2.26× |
+| `uniswap_v2_pair` | mainnet | OSAKA | 23,568 | **670 ns** | 1.41 µs | 1.47 µs | 1.40 µs | 2.09× | 2.19× |
+| `uniswap_v3_pool` | mainnet | OSAKA | 79,765 | **9.66 µs** | 16.56 µs | 16.59 µs | 28.05 µs | 2.90× | 1.72× |
+| `seaport` | mainnet | OSAKA | 24,051 | **920 ns** | 1.58 µs | 1.63 µs | 2.08 µs | 2.26× | 1.77× |
+| `curve_stableswap` | mainnet | CANCUN | 157,780 | **38.06 µs** | 58.05 µs | 57.15 µs | 124.44 µs | 3.27× | 1.50× |
+| `burntpix` | mainnet | CANCUN | 92,399,448 | **25.81 ms** | 38.02 ms | 36.65 ms | 78.24 ms | 3.03× | 1.42× |
+| `push0_proxy` | mainnet | OSAKA | 23,652 | **460 ns** | 1.39 µs | 1.40 µs | 1.54 µs | 3.36× | 3.04× |
+| `precompile_ecrecover` | precompile | OSAKA | 25,676 | **26.36 µs** | 35.03 µs | 34.90 µs | 37.53 µs | 1.42× | 1.32× |
+| `precompile_sha256` | precompile | OSAKA | 61,900 | **1.03 µs** | 1.33 µs | 1.38 µs | 1.51 µs | 1.47× | 1.34× |
+| `precompile_modexp` | precompile | OSAKA | 3,699,628 | **1.16 ms** | 1.24 ms | 1.24 ms | 2.60 ms | 2.23× | 1.07× |
+| `precompile_bn254_pairing` | precompile | OSAKA | 140,120 | **491.81 µs** | 637.73 µs | 635.58 µs | 1.18 ms | 2.39× | 1.29× |
+| `precompile_bls12_381` | precompile | OSAKA | 29,320 | **3.12 µs** | 4.26 µs | 4.36 µs | 4.36 µs | 1.40× | 1.40× |
+| `precompile_kzg` | precompile | OSAKA | 73,988 | **801.33 µs** | 826.22 µs | 827.67 µs | 1.19 ms | 1.49× | 1.03× |
+| `precompile_p256verify` | precompile | OSAKA | 30,460 | **47.32 µs** | 48.62 µs | 49.20 µs | 280.74 µs | 5.93× | 1.04× |
+| `onchain_lm_v2` | mainnet | CANCUN | 456,640,284 | **151.08 ms** | 255.46 ms | 245.41 ms | 414.81 ms | 2.75× | 1.62× |
+| `aggregation_router_v6` | mainnet | OSAKA | 321,324 | **123.04 µs** | 170.44 µs | 162.17 µs | 213.02 µs | 1.73× | 1.32× |
+| `universal_router` | mainnet | OSAKA | 116,932 | **36.37 µs** | 50.45 µs | 50.84 µs | 68.12 µs | 1.87× | 1.40× |
+| `entry_point_v0_7` | mainnet | OSAKA | 251,245 | **131.85 µs** | 180.69 µs | 181.91 µs | 216.83 µs | 1.64× | 1.38× |
+| `curve_tricrypto2` | mainnet | OSAKA | 100,307 | **32.12 µs** | 47.68 µs | 50.85 µs | 95.57 µs | 2.98× | 1.58× |
+| `balancer_vault` | mainnet | OSAKA | 77,348 | **31.19 µs** | 46.68 µs | 45.63 µs | 66.65 µs | 2.14× | 1.46× |
+| `succinct_staking` | mainnet | OSAKA | 49,735 | **4.63 µs** | 7.76 µs | 8.12 µs | 11.52 µs | 2.49× | 1.75× |
+| `uniswap_v4_pool_manager` | mainnet | OSAKA | 100,521 | **9.74 µs** | 9.79 µs | 11.40 µs | 14.35 µs | 1.47× | 1.17× |
+| `curve_3pool` | mainnet | OSAKA | 55,057 | **11.20 µs** | 18.91 µs | 19.76 µs | 38.37 µs | 3.43× | 1.77× |
+| `usdt` | mainnet | OSAKA | 41,285 | **2.88 µs** | 4.64 µs | 4.63 µs | 5.45 µs | 1.89× | 1.61× |
+| `univ2_router` | mainnet | OSAKA | 22,601 | **755 ns** | 1.43 µs | 1.49 µs | 1.92 µs | 2.54× | 1.97× |
 | `airdrop` | mainnet | OSAKA | 23,435 | **590 ns** | 1.31 µs | 1.38 µs | 1.23 µs | 2.08× | 2.34× |
 | `bswap64_opt` | classic | OSAKA | 21,836 | **770 ns** | 1.61 µs | 1.26 µs | 2.02 µs | 2.63× | 1.64× |
-| `loop_arithmetic` | opcode | OSAKA | 154,141 | **50.03 µs** | 111.01 µs | 113.58 µs | 169.98 µs | 3.40× | 2.27× |
-| `loop_memory` | opcode | OSAKA | 143,910 | **36.31 µs** | 51.79 µs | 48.86 µs | 128.88 µs | 3.55× | 1.35× |
-| `loop_storage` | opcode | OSAKA | 427,409 | **24.23 µs** | 77.01 µs | 80.90 µs | 140.54 µs | 5.80× | 3.34× |
-| `loop_staticcall` | opcode | OSAKA | 68,576 | **22.20 µs** | 55.09 µs | 51.31 µs | 63.26 µs | 2.85× | 2.31× |
-| `cold_large_contract` | stress | OSAKA | 21,036 | **420 ns** | 885 ns | 940 ns | 930 ns | 2.21× | 2.24× |
-| `loop_keccak_unique` | stress | OSAKA | 199,200 | **511.26 µs** | 682.64 µs | 687.69 µs | 734.33 µs | 1.44× | 1.35× |
-| `loop_transient_storage` | stress | OSAKA | 540,116 | **81.05 µs** | 127.19 µs | 129.88 µs | 188.62 µs | 2.33× | 1.60× |
-| `deep_call_revert` | stress | OSAKA | 745,513 | **13.50 µs** | 68.90 µs | 65.74 µs | 71.37 µs | 5.29× | 4.87× |
-| `loop_create2_deploy` | stress | OSAKA | 1,103,743 | **55.28 µs** | 64.01 µs | 62.78 µs | 57.10 µs | 1.03× | 1.14× |
+| `loop_arithmetic` | opcode | OSAKA | 154,141 | **49.63 µs** | 111.01 µs | 113.58 µs | 169.98 µs | 3.42× | 2.29× |
+| `loop_memory` | opcode | OSAKA | 143,910 | **36.88 µs** | 51.79 µs | 48.86 µs | 128.88 µs | 3.49× | 1.32× |
+| `loop_storage` | opcode | OSAKA | 427,409 | **23.70 µs** | 77.01 µs | 80.90 µs | 140.54 µs | 5.93× | 3.41× |
+| `loop_staticcall` | opcode | OSAKA | 68,576 | **21.86 µs** | 55.09 µs | 51.31 µs | 63.26 µs | 2.89× | 2.35× |
+| `cold_large_contract` | stress | OSAKA | 21,036 | **410 ns** | 885 ns | 940 ns | 930 ns | 2.27× | 2.29× |
+| `loop_keccak_unique` | stress | OSAKA | 199,200 | **514.71 µs** | 682.64 µs | 687.69 µs | 734.33 µs | 1.43× | 1.34× |
+| `loop_transient_storage` | stress | OSAKA | 540,116 | **79.20 µs** | 127.19 µs | 129.88 µs | 188.62 µs | 2.38× | 1.64× |
+| `deep_call_revert` | stress | OSAKA | 745,513 | **13.46 µs** | 68.90 µs | 65.74 µs | 71.37 µs | 5.30× | 4.89× |
+| `loop_create2_deploy` | stress | OSAKA | 1,103,743 | **57.06 µs** | 64.01 µs | 62.78 µs | 57.10 µs | 1.00× | 1.10× |
 
 ## 3. Cold First-Run Latency (Includes Bytecode Analysis + EVM Init)
 
@@ -99,58 +99,58 @@ Every sample constructs a fresh EVM with unanalyzed raw bytecode (empty dispatch
 
 | Engine | Overall Cold vs `revm` | Overall Cold vs `evm2` | Classic | Mainnet DeFi | Precompiles | Hot-Loops |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Guillotine** | **2.04×** | 1.42× | 2.43× | 2.03× | 1.71× | 3.15× |
+| **Guillotine** | **2.16×** | 1.48× | 2.50× | 1.94× | 2.18× | 3.73× |
 | **evm2 nightly** | **1.46×** | 1.02× | 1.69× | 1.33× | 1.79× | 1.73× |
 | **evm2 stable** | **1.44×** | 1.00× | 1.66× | 1.32× | 1.80× | 1.58× |
 | **revm** | **1.00×** | 0.70× | 1.00× | 1.00× | 1.00× | 1.00× |
 
 | Workload | Cat | Guillotine | evm2 stable | evm2 nightly | revm |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `snailtracer` | classic | **40.01 ms** | 46.73 ms | 44.91 ms | 89.01 ms |
-| `erc20_transfer` | classic | **5.35 ms** | 6.53 ms | 6.65 ms | 8.30 ms |
-| `hash_10k` | classic | **3.01 ms** | 3.85 ms | 3.82 ms | 4.52 ms |
+| `snailtracer` | classic | **38.94 ms** | 46.73 ms | 44.91 ms | 89.01 ms |
+| `erc20_transfer` | classic | **5.29 ms** | 6.53 ms | 6.65 ms | 8.30 ms |
+| `hash_10k` | classic | **2.98 ms** | 3.85 ms | 3.82 ms | 4.52 ms |
 | `fibonacci` | classic | **12.83 µs** | 22.37 µs | 20.83 µs | 52.24 µs |
-| `factorial` | classic | **11.37 µs** | 27.74 µs | 25.08 µs | 59.28 µs |
-| `bswap64` | classic | **1.24 µs** | 1.66 µs | 1.74 µs | 3.17 µs |
-| `counter` | classic | **940 ns** | 1.67 µs | 1.73 µs | 2.54 µs |
-| `weth` | mainnet | **2.47 µs** | 3.39 µs | 3.30 µs | 5.19 µs |
-| `usdc_proxy` | mainnet | **1.21 µs** | 2.09 µs | 2.11 µs | 2.99 µs |
-| `fiat_token` | mainnet | **890 ns** | 3.94 µs | 3.99 µs | 4.31 µs |
-| `uniswap_v2_pair` | mainnet | **1.07 µs** | 2.81 µs | 2.87 µs | 3.35 µs |
-| `uniswap_v3_pool` | mainnet | **18.30 µs** | 19.48 µs | 18.91 µs | 26.28 µs |
-| `seaport` | mainnet | **1.24 µs** | 4.96 µs | 4.95 µs | 5.38 µs |
-| `curve_stableswap` | mainnet | **53.58 µs** | 59.95 µs | 57.04 µs | 96.64 µs |
-| `burntpix` | mainnet | **29.06 ms** | 38.79 ms | 37.88 ms | 62.29 ms |
-| `push0_proxy` | mainnet | **610 ns** | 1.68 µs | 1.72 µs | 2.15 µs |
-| `precompile_ecrecover` | precompile | **26.18 µs** | 35.26 µs | 35.15 µs | 38.44 µs |
-| `precompile_sha256` | precompile | **1.01 µs** | 1.53 µs | 1.57 µs | 2.98 µs |
-| `precompile_modexp` | precompile | 1.25 ms | **1.24 ms** | 1.24 ms | 2.65 ms |
-| `precompile_bn254_pairing` | precompile | **496.55 µs** | 635.61 µs | 635.56 µs | 1.18 ms |
-| `precompile_bls12_381` | precompile | **3.33 µs** | 4.52 µs | 4.59 µs | 5.28 µs |
-| `precompile_kzg` | precompile | **803.92 µs** | 826.02 µs | 829.26 µs | 1.17 ms |
-| `precompile_p256verify` | precompile | **47.01 µs** | 49.42 µs | 49.07 µs | 220.07 µs |
-| `onchain_lm_v2` | mainnet | **174.18 ms** | 263.76 ms | 242.15 ms | 412.78 ms |
-| `aggregation_router_v6` | mainnet | 262.30 µs | 199.52 µs | **197.18 µs** | 242.56 µs |
-| `universal_router` | mainnet | 75.45 µs | 65.97 µs | **62.93 µs** | 94.18 µs |
-| `entry_point_v0_7` | mainnet | **190.85 µs** | 193.45 µs | 195.71 µs | 226.78 µs |
-| `curve_tricrypto2` | mainnet | 78.70 µs | **52.41 µs** | 54.91 µs | 84.77 µs |
-| `balancer_vault` | mainnet | 69.06 µs | 53.51 µs | **52.99 µs** | 73.70 µs |
-| `succinct_staking` | mainnet | 19.42 µs | 16.88 µs | **15.82 µs** | 19.10 µs |
-| `uniswap_v4_pool_manager` | mainnet | **10.54 µs** | 15.12 µs | 15.07 µs | 18.61 µs |
-| `curve_3pool` | mainnet | 28.24 µs | 23.50 µs | **23.07 µs** | 37.32 µs |
+| `factorial` | classic | **11.56 µs** | 27.74 µs | 25.08 µs | 59.28 µs |
+| `bswap64` | classic | **1.26 µs** | 1.66 µs | 1.74 µs | 3.17 µs |
+| `counter` | classic | **950 ns** | 1.67 µs | 1.73 µs | 2.54 µs |
+| `weth` | mainnet | **2.44 µs** | 3.39 µs | 3.30 µs | 5.19 µs |
+| `usdc_proxy` | mainnet | **1.20 µs** | 2.09 µs | 2.11 µs | 2.99 µs |
+| `fiat_token` | mainnet | **920 ns** | 3.94 µs | 3.99 µs | 4.31 µs |
+| `uniswap_v2_pair` | mainnet | **1.10 µs** | 2.81 µs | 2.87 µs | 3.35 µs |
+| `uniswap_v3_pool` | mainnet | **17.97 µs** | 19.48 µs | 18.91 µs | 26.28 µs |
+| `seaport` | mainnet | **1.26 µs** | 4.96 µs | 4.95 µs | 5.38 µs |
+| `curve_stableswap` | mainnet | **48.42 µs** | 59.95 µs | 57.04 µs | 96.64 µs |
+| `burntpix` | mainnet | **28.77 ms** | 38.79 ms | 37.88 ms | 62.29 ms |
+| `push0_proxy` | mainnet | **580 ns** | 1.68 µs | 1.72 µs | 2.15 µs |
+| `precompile_ecrecover` | precompile | **26.43 µs** | 35.26 µs | 35.15 µs | 38.44 µs |
+| `precompile_sha256` | precompile | **1.15 µs** | 1.53 µs | 1.57 µs | 2.98 µs |
+| `precompile_modexp` | precompile | **1.13 ms** | 1.24 ms | 1.24 ms | 2.65 ms |
+| `precompile_bn254_pairing` | precompile | **492.06 µs** | 635.61 µs | 635.56 µs | 1.18 ms |
+| `precompile_bls12_381` | precompile | **3.32 µs** | 4.52 µs | 4.59 µs | 5.28 µs |
+| `precompile_kzg` | precompile | **801.11 µs** | 826.02 µs | 829.26 µs | 1.17 ms |
+| `precompile_p256verify` | precompile | **46.87 µs** | 49.42 µs | 49.07 µs | 220.07 µs |
+| `onchain_lm_v2` | mainnet | **160.58 ms** | 263.76 ms | 242.15 ms | 412.78 ms |
+| `aggregation_router_v6` | mainnet | 266.51 µs | 199.52 µs | **197.18 µs** | 242.56 µs |
+| `universal_router` | mainnet | 76.51 µs | 65.97 µs | **62.93 µs** | 94.18 µs |
+| `entry_point_v0_7` | mainnet | 195.04 µs | **193.45 µs** | 195.71 µs | 226.78 µs |
+| `curve_tricrypto2` | mainnet | 77.11 µs | **52.41 µs** | 54.91 µs | 84.77 µs |
+| `balancer_vault` | mainnet | 64.51 µs | 53.51 µs | **52.99 µs** | 73.70 µs |
+| `succinct_staking` | mainnet | 19.14 µs | 16.88 µs | **15.82 µs** | 19.10 µs |
+| `uniswap_v4_pool_manager` | mainnet | **10.22 µs** | 15.12 µs | 15.07 µs | 18.61 µs |
+| `curve_3pool` | mainnet | 28.40 µs | 23.50 µs | **23.07 µs** | 37.32 µs |
 | `usdt` | mainnet | **3.92 µs** | 6.27 µs | 6.50 µs | 7.25 µs |
-| `univ2_router` | mainnet | **1.58 µs** | 3.91 µs | 3.97 µs | 4.83 µs |
+| `univ2_router` | mainnet | **1.59 µs** | 3.91 µs | 3.97 µs | 4.83 µs |
 | `airdrop` | mainnet | **1.07 µs** | 2.25 µs | 2.32 µs | 2.64 µs |
 | `bswap64_opt` | classic | **1.18 µs** | 1.66 µs | 1.65 µs | 2.37 µs |
-| `loop_arithmetic` | opcode | **50.64 µs** | 110.73 µs | 113.26 µs | 171.76 µs |
-| `loop_memory` | opcode | **37.08 µs** | 51.96 µs | 49.19 µs | 127.95 µs |
-| `loop_storage` | opcode | **25.54 µs** | 75.64 µs | 77.08 µs | 157.03 µs |
-| `loop_staticcall` | opcode | **23.05 µs** | 79.19 µs | 55.44 µs | 62.00 µs |
-| `cold_large_contract` | stress | **530 ns** | 3.06 µs | 3.10 µs | 3.48 µs |
-| `loop_keccak_unique` | stress | **512.74 µs** | 683.47 µs | 685.39 µs | 729.34 µs |
-| `loop_transient_storage` | stress | **82.06 µs** | 143.30 µs | 131.45 µs | 192.18 µs |
-| `deep_call_revert` | stress | 102.44 µs | 73.82 µs | 71.97 µs | **71.44 µs** |
-| `loop_create2_deploy` | stress | 58.59 µs | 65.27 µs | 63.55 µs | **57.60 µs** |
+| `loop_arithmetic` | opcode | **50.18 µs** | 110.73 µs | 113.26 µs | 171.76 µs |
+| `loop_memory` | opcode | **37.89 µs** | 51.96 µs | 49.19 µs | 127.95 µs |
+| `loop_storage` | opcode | **25.28 µs** | 75.64 µs | 77.08 µs | 157.03 µs |
+| `loop_staticcall` | opcode | **23.07 µs** | 79.19 µs | 55.44 µs | 62.00 µs |
+| `cold_large_contract` | stress | **551 ns** | 3.06 µs | 3.10 µs | 3.48 µs |
+| `loop_keccak_unique` | stress | **516.58 µs** | 683.47 µs | 685.39 µs | 729.34 µs |
+| `loop_transient_storage` | stress | **79.67 µs** | 143.30 µs | 131.45 µs | 192.18 µs |
+| `deep_call_revert` | stress | 102.78 µs | 73.82 µs | 71.97 µs | **71.44 µs** |
+| `loop_create2_deploy` | stress | 58.88 µs | 65.27 µs | 63.55 µs | **57.60 µs** |
 
 ## 4b. Peak Memory Footprint — Child Process Peak RSS (`ru_maxrss`, MiB)
 

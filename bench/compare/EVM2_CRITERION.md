@@ -2,16 +2,16 @@
 
 Live interactive dashboard & full multi-suite results: **[benchmarks.tevm.sh](https://benchmarks.tevm.sh)**
 
-Direct, apples-to-apples execution of **Guillotine (`a6fdbea3`)** inside **`alloy-rs/evm2` v1.0.0 (`3f3238d4`)**'s own Rust Criterion harness (`benches/evm.rs`, `cargo bench --bench evm --features guillotine`), with **100% 0-tolerance differential parity** (`success`, `gas_used`, `output`, `logs_count`, `logs_digest`) verified before timing.
+Direct, apples-to-apples execution of **Guillotine (`26535097`, refreshed from `a6fdbea3`)** inside **`alloy-rs/evm2` v1.0.0 (`3f3238d4`)**'s own Rust Criterion harness (`benches/evm.rs`, `cargo bench --bench evm --features guillotine`), with **100% 0-tolerance differential parity** (`success`, `gas_used`, `output`, `logs_count`, `logs_digest`) verified before timing.
 
 ## Executive Summary
 
-| Category | Guillotine Result (`a6fdbea3`) | Details |
+| Category | Guillotine Result (`26535097`) | Details |
 |---|---|---|
 | **31-Contract Interpreter Suite** (`evm2` nightly `--cfg tco`, symmetric 131k Keccak cache ON) | **31 / 31 wins · 1.60× geomean vs `evm2` · 2.82× vs `revm`** | Fastest warm interpreter on all 31 contracts (`1.12×`–`2.42×` vs `evm2`); cold geomean sped up **2.91×** vs `10f305e3` (`fiat_token` 10.5×, `seaport` 8.8×) |
-| **10-Block Mainnet Replay** (`mainnet_25347446_25347455`, 2,279 txs, 276.6M gas) | **#1 (129.89 ms ON · 139.56 ms OFF)** | Beats `evm2` (`136.15 ms` ON / `145.60 ms` OFF) and `revm` (`177.31 ms`, **1.37× faster**); `126.91 ms` on `nyc-02`; 100% cold analysis |
-| **Symmetric Cache-OFF A/B** (Keccak cache disabled for all 3 engines) | **4 / 4 wins vs `evm2` & `revm`** | `weth` **1.51×**, `hash_10k` **1.32×**, `erc20_transfer` **1.27×**, 10-block **1.04×** |
-| **Expanded 66-Workload JIT vs `evm2` LLVM 23.1.7** (x86_64) | **52 / 66 warm wins (`1.04×` geomean) · 65 / 66 cold · 673× faster compile** | Pure-bytecode 59 workloads: **45 / 59 warm (`1.01×`)**, **59 / 59 cold (`132×`)**; Criterion 31 subset: **28 / 31 warm (`1.60×`)**, **31 / 31 cold (`191×`)**; Apple M3 Max ARM64: **15 / 15 clean sweep (`1.41×` run, `2,649×` compile)** |
+| **10-Block Mainnet Replay** (`mainnet_25347446_25347455`, 2,279 txs, 276.6M gas) | **#1 (132.52 ms ON · 141.23 ms OFF)** | Beats `evm2` (`136.15 ms` ON / `145.60 ms` OFF) and `revm` (`177.31 ms`, **1.34× faster**); 100% cold analysis, 0 gas diffs |
+| **Symmetric Cache-OFF A/B** (Keccak cache disabled for all 3 engines) | **4 / 4 wins vs `evm2` & `revm`** | `weth` **1.51×**, `hash_10k` **1.32×**, `erc20_transfer` **1.27×**, 10-block **1.03×** |
+| **Expanded 66-Workload JIT vs `evm2` LLVM 23.1.7** (x86_64) | **51 / 66 warm wins (`1.03×` geomean) · 66 / 66 cold · 727× faster compile** | Pure-bytecode 59 workloads: **44 / 59 warm (`1.003×`)**, **59 / 59 cold (`104.3×`)**; Criterion Chart 6 `onchain_lm_v2` recovered **114.20 → 96.47 ms (`1.18×`)**; Apple M3 Max ARM64: **15 / 15 clean sweep (`1.44×` run, `2,649×` compile)** |
 | **Isolated Peak RSS (`ru_maxrss`)** | **11.7–20.3 MiB single contracts · 124.3–139.7 MiB 10-block** | **39–45% less RAM** than `evm2` on single contracts (`snailtracer` `20.3` vs `33.4 MiB`, `burntpix` `18.7` vs `31.9 MiB`, `onchain_lm_v2` `16.2` vs `29.2 MiB`); **17–26% less than `revm`** on 10-block (`168.7 MiB`; `evm2` `84.7 MiB`) |
 | **Differential Parity** | **100% Exact (0 diffs)** | 0 mismatches across all 31 contracts (warm, cold, JIT), all 66 expanded JIT workloads, and all 2,279 mainnet replay transactions |
 
@@ -41,7 +41,7 @@ mainnet 10-block*    ██████████               1.05x  Guillot
 ## Environment
 
 - **Host**: `nyc-01` — AMD EPYC 7443P (24c/48t, Zen 3), 251 GiB RAM, Ubuntu Linux x86_64, pinned single core (`taskset -c 8`)
-- **Guillotine**: [`evmts/guillotine` @ `a6fdbea3`](https://github.com/evmts/guillotine/commit/a6fdbea3), Zig `0.17.1`, `-Doptimize=ReleaseFast -Dcpu=native`
+- **Guillotine**: [`evmts/guillotine` @ `26535097`](https://github.com/evmts/guillotine/commit/26535097), Zig `0.17.1`, `-Doptimize=ReleaseFast -Dcpu=native`
 - **evm2**: `alloy-rs/evm2` v1.0.0 (`3f3238d4`), `rustc 1.102.0-nightly` (`--cfg tco -C target-cpu=native`) and `rustc 1.100.1` + LLVM `23.1.7` (`--features jit`)
 - **revm**: `revm` v43.0.3 (`asm-keccak`, `-C target-cpu=native`)
 
@@ -93,7 +93,7 @@ Comparison of the 4 Keccak-sensitive benchmarks in **both** symmetric configurat
 | `weth` | **1.83 µs** | 2.78 µs | **1.52×** | **2.34 µs** | 3.54 µs | **1.51×** |
 | `hash_10k` | **820.04 µs** | 1.31 ms | **1.60×** | **2.84 ms** | 3.76 ms | **1.32×** |
 | `erc20_transfer` | **1.19 ms** | 1.88 ms | **1.57×** | **4.90 ms** | 6.24 ms | **1.27×** |
-| `mainnet_25347446_25347455` (10 blocks, 2,279 txs)* | **129.89 ms** | 136.15 ms | **1.05×** | **139.56 ms** | 145.60 ms | **1.04×** |
+| `mainnet_25347446_25347455` (10 blocks, 2,279 txs)* | **132.52 ms** | 136.15 ms | **1.03×** | **141.23 ms** | 145.60 ms | **1.03×** |
 
 *\*`mainnet_25347446_25347455` parity: 10 blocks, 2,279 transactions, 276,625,341 total gas, **0 mismatches vs `evm2`**. `revm` v43 took **177.31 ms** ON / **206.15 ms** OFF (Guillotine is **1.37× / 1.48× faster**). Guillotine runs 100% cold (fresh `Evm` + empty `DispatchCache` inside the timer).*
 
@@ -101,25 +101,25 @@ Comparison of the 4 Keccak-sensitive benchmarks in **both** symmetric configurat
 
 All 31/31 Criterion contracts compile and execute 100% natively in Guillotine x86_64 JIT (`native_frames > 0, interpreted_frames == 0, compile_failures == 0`).
 
-### 3A. Criterion Chart 6 (`benches/evm.rs` `--features guillotine,jit`)
+### 3A. Criterion Chart 6 (`benches/evm.rs` `--features guillotine,jit`, commit `26535097`)
 
 | Contract | Guillotine JIT Compile | `evm2` LLVM 23 Compile | Compile Speedup | Guillotine JIT Run | `evm2` LLVM 23 Run | Run Ratio | First-Shot Cold (`compile+run`) Winner |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `factorial` | **13.40 µs** | 3.89 ms | **290× faster** | **3.01 µs** | 5.60 µs | **1.86×** | **Guillotine 237.4×** (16.41 µs vs 3.90 ms) |
-| `curve_stableswap` | **303.15 µs** | 82.41 ms | **272× faster** | **23.12 µs** | 25.79 µs | **1.12×** | **Guillotine 252.7×** (326.27 µs vs 82.44 ms) |
-| `fibonacci-calldata` | **12.28 µs** | 3.45 ms | **281× faster** | **2.72 µs** | 2.80 µs | **1.03×** | **Guillotine 230.3×** (15.00 µs vs 3.45 ms) |
-| `snailtracer` | **1.02 ms** | 50.00 ms | **49× faster** | 19.71 ms | **15.75 ms** | 0.80× | **Guillotine 3.2×** (20.73 ms vs 65.75 ms) |
-| `onchain_lm_v2` | **1.02 ms** | 307.48 ms | **302× faster** | 114.20 ms | **65.80 ms** | 0.58× | **Guillotine 3.2×** (115.22 ms vs 373.28 ms) |
-| `burntpix` | **2.49 ms** | 45.38 ms | **18× faster** | 14.38 ms | **8.61 ms** | 0.60× | **Guillotine 3.2×** (16.87 ms vs 53.99 ms) |
+| `factorial` | **24.34 µs** | 3.89 ms | **160× faster** | **3.98 µs** | 5.60 µs | **1.41×** | **Guillotine 137.6×** (28.32 µs vs 3.90 ms) |
+| `curve_stableswap` | **315.06 µs** | 82.41 ms | **262× faster** | **23.32 µs** | 25.79 µs | **1.11×** | **Guillotine 243.6×** (338.38 µs vs 82.44 ms) |
+| `fibonacci-calldata` | **29.24 µs** | 3.45 ms | **118× faster** | **2.72 µs** | 2.80 µs | **1.03×** | **Guillotine 108.0×** (31.97 µs vs 3.45 ms) |
+| `snailtracer` | **1.00 ms** | 50.00 ms | **50× faster** | 20.04 ms | **15.75 ms** | 0.79× | **Guillotine 3.12×** (21.04 ms vs 65.75 ms) |
+| `onchain_lm_v2` | **1.03 ms** | 307.48 ms | **299× faster** | 96.47 ms | **65.80 ms** | 0.68× | **Guillotine 3.83×** (97.50 ms vs 373.28 ms) |
+| `burntpix` | **2.52 ms** | 45.38 ms | **18× faster** | 14.23 ms | **8.61 ms** | 0.61× | **Guillotine 3.22×** (16.75 ms vs 53.99 ms) |
 
 ### 3B. Expanded 66-Workload x86_64 & Apple M3 Max ARM64 JIT Summary
 
 | Slice | Warm Wins vs LLVM 23 | Warm Geomean | Cold Wins (compile+run) | Compile Speedup |
 |---|---:|---:|---:|---:|
-| **All 66 x86_64 Workloads** (45 canonical + 5 `evm-bench` + 14 `ipsilon` + precompiles) | **52 / 66** | **1.04×** | **65 / 66** (`81.8×`) | **673× faster** |
-| **59 Pure-Bytecode x86_64 Workloads** | **45 / 59** | **1.01×** | **59 / 59** (`131.7×`) | **673× faster** |
-| **31 Criterion Contracts (x86_64 JIT)** | **28 / 31** | **1.60×** | **31 / 31** (`190.5×`) | **643× faster** |
-| **15 Workloads on Apple M3 Max ARM64** (vs `evm2` LLVM 23.1.6) | **15 / 15 (100%)** | **1.41×** | **15 / 15** | **2,649× faster** |
+| **All 66 x86_64 Workloads** (45 canonical @ `26535097` + 19 3rd-party) | **51 / 66** | **1.03×** | **66 / 66** (`66.4×`) | **727× faster** |
+| **59 Pure-Bytecode x86_64 Workloads** | **44 / 59** | **1.003×** | **59 / 59** (`104.3×`) | **727× faster** |
+| **31 Criterion Contracts (x86_64 JIT)** | **27 / 31** | **1.56×** | **31 / 31** (`138.2×`) | **673× faster** |
+| **15 Workloads on Apple M3 Max ARM64** (vs `evm2` LLVM 23.1.6) | **15 / 15 (100%)** | **1.44×** | **15 / 15** | **2,649× faster** |
 
 ## 4. Isolated Peak Memory Footprint (OS Kernel `ru_maxrss`)
 
