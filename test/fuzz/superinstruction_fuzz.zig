@@ -309,3 +309,365 @@ test "superinstruction_fuzz: every wide width and every shift amount agrees" {
         try fuzzSuperinstructions({}, &input);
     }
 }
+
+// ============================================================================
+// Extended synthetic fusion, control-flow, memory-inline, and constantFold fuzzing
+// ============================================================================
+
+/// Emit `PUSH0..PUSH8` encoding the lowest `width` bytes of `value` (big-endian).
+fn appendInlinePush(out: *std.ArrayList(u8), allocator: std.mem.Allocator, width: u8, value: u64) !void {
+    const w: u8 = width % 9; // 0..8
+    if (w == 0) {
+        try out.append(allocator, 0x5f); // PUSH0
+        return;
+    }
+    try out.append(allocator, 0x5f + w);
+    var shift_bytes: u8 = w;
+    while (shift_bytes > 0) {
+        shift_bytes -= 1;
+        const shift_bits: u6 = @intCast(shift_bytes * 8);
+        try out.append(allocator, @truncate(value >> shift_bits));
+    }
+}
+
+/// Select an inline memory offset spanning word boundaries, `u32::MAX - 32..u32::MAX`, and `u64::MAX`.
+fn selectMemoryOffset(sel: u8, imm: u8) struct { width: u8, offset: u64 } {
+    return switch (sel % 16) {
+        0 => .{ .width = 0, .offset = 0 },
+        1 => .{ .width = 1, .offset = 1 },
+        2 => .{ .width = 1, .offset = 31 },
+        3 => .{ .width = 1, .offset = 32 },
+        4 => .{ .width = 1, .offset = 33 },
+        5 => .{ .width = 1, .offset = 63 },
+        6 => .{ .width = 1, .offset = 64 },
+        7 => .{ .width = 2, .offset = 96 + @as(u64, imm & 0x3f) },
+        8 => .{ .width = 4, .offset = std.math.maxInt(u32) - 32 },
+        9 => .{ .width = 4, .offset = std.math.maxInt(u32) - 31 },
+        10 => .{ .width = 4, .offset = std.math.maxInt(u32) - 1 },
+        11 => .{ .width = 4, .offset = std.math.maxInt(u32) },
+        12 => .{ .width = 5, .offset = @as(u64, std.math.maxInt(u32)) + 1 },
+        13 => .{ .width = 8, .offset = std.math.maxInt(u64) - 32 },
+        14 => .{ .width = 8, .offset = std.math.maxInt(u64) },
+        else => .{ .width = 1 + (imm % 8), .offset = @as(u64, imm) & 0x7f },
+    };
+}
+
+/// Push one of `{0, 1, maxInt(u256), DUP1}` onto the stack as a branch condition.
+fn appendCondition(out: *std.ArrayList(u8), allocator: std.mem.Allocator, kind: u8) !void {
+    switch (kind % 4) {
+        0 => try out.append(allocator, 0x5f), // 0
+        1 => try out.appendSlice(allocator, &.{ 0x60, 0x01 }), // 1
+        2 => { // maxInt(u256)
+            try out.append(allocator, 0x7f);
+            try out.appendNTimes(allocator, 0xff, 32);
+        },
+        else => try out.append(allocator, 0x80), // DUP1 (accumulator)
+    }
+}
+
+/// Append one extended control-flow, memory-inline, single-limb arithmetic/bitwise,
+/// PUSH_ADD_DUP1_INLINE, or SHL+SUB constant-fold gadget.
+/// Leaves the accumulator on top of the stack (unless it halts).
+fn appendExtendedGadget(out: *std.ArrayList(u8), allocator: std.mem.Allocator, sel: u8, imm: u8, extra: u8) !void {
+    const arith_ops = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x16, 0x17, 0x18 };
+    const start = out.items.len;
+    switch (sel % 10) {
+        0 => { // PUSH_MLOAD_INLINE (0xE8) across PUSH0..PUSH8 and boundary offsets
+            const mo = selectMemoryOffset(imm, extra);
+            try appendInlinePush(out, allocator, mo.width, mo.offset);
+            try out.appendSlice(allocator, &.{ 0x51, 0x18 }); // MLOAD; XOR into acc
+        },
+        1 => { // PUSH_MSTORE_INLINE (0xE9) across PUSH0..PUSH8 and boundary offsets
+            const mo = selectMemoryOffset(imm, extra);
+            try out.append(allocator, 0x80); // DUP1
+            try appendInlinePush(out, allocator, mo.width, mo.offset);
+            try out.append(allocator, 0x52); // MSTORE
+        },
+        2 => { // PUSH_MSTORE8_INLINE (0xBB) across PUSH0..PUSH8 and boundary offsets
+            const mo = selectMemoryOffset(imm, extra);
+            try out.append(allocator, 0x80); // DUP1
+            try appendInlinePush(out, allocator, mo.width, mo.offset);
+            try out.append(allocator, 0x53); // MSTORE8
+        },
+        3 => { // ISZERO_JUMPI (0xC3) with cond in {0, 1, maxInt(u256), acc} and valid/invalid/push-data targets
+            try appendCondition(out, allocator, imm);
+            const cond_end = out.items.len;
+            // Emit: ISZERO; PUSH2 target; JUMPI; PUSH2 0x5b5b; POP; JUMPDEST
+            // Fallthrough starts at cond_end + 5 (BLOCK_BEGIN), PUSH2 immediate bytes at cond_end + 6..7 (0x5b),
+            // valid JUMPDEST at cond_end + 9.
+            const target: usize = switch (extra % 4) {
+                0, 1 => cond_end + 9, // valid JUMPDEST
+                2 => cond_end + 5, // invalid: lands on PUSH2 opcode
+                else => cond_end + 6, // invalid: lands on 0x5b byte inside PUSH2 immediate
+            };
+            try out.append(allocator, 0x15); // ISZERO
+            try appendPush2(out, allocator, target);
+            try out.appendSlice(allocator, &.{ 0x57, 0x61, 0x5b, 0x5b, 0x50, 0x5b });
+        },
+        4 => { // Single-limb PUSH0..PUSH8 + ADD/SUB/MUL/DIV/AND/OR/XOR (including push_mul_inline fast & slow paths)
+            const op = arith_ops[imm % arith_ops.len];
+            // Half the time mask accumulator to u64 so (t1|t2|t3)==0 fast path triggers in push_mul_inline.
+            if ((extra & 1) == 0) {
+                try appendInlinePush(out, allocator, 8, std.math.maxInt(u64));
+                try out.append(allocator, 0x16); // AND
+            }
+            const width: u8 = (imm / 7) % 9;
+            const val: u64 = switch (extra & 0x0e) {
+                0x00 => 0,
+                0x02 => 1,
+                0x04 => std.math.maxInt(u64),
+                0x06 => 0x8000_0000_0000_0000,
+                else => (@as(u64, imm) << 56) | (@as(u64, extra) << 24) | @as(u64, imm ^ extra),
+            };
+            try appendInlinePush(out, allocator, width, val);
+            try out.append(allocator, op);
+        },
+        5 => { // PUSH_ADD_DUP1_INLINE (0xCB): wraparound +% and stack-height boundary
+            const width: u8 = imm % 9;
+            const val: u64 = if ((extra & 1) == 0) std.math.maxInt(u64) else (@as(u64, extra) *% 0x0101_0101_0101_0101);
+            // Force accumulator near maxInt(u256) half the time to trigger +% overflow wrap.
+            if ((extra & 2) != 0) {
+                try out.append(allocator, 0x19); // NOT
+            }
+            try appendInlinePush(out, allocator, width, val);
+            try out.appendSlice(allocator, &.{ 0x01, 0x80, 0x18 }); // ADD; DUP1; XOR (keeps net stack 0)
+            // Occasionally stress stack-height boundary via a small burst of PUSH_ADD_DUP1_INLINE.
+            if ((extra & 0x1c) == 0x1c) {
+                const reps: usize = 8 + (imm % 16);
+                for (0..reps) |_| {
+                    try out.appendSlice(allocator, &.{ 0x60, 0x01, 0x01, 0x80 });
+                }
+                for (0..reps) |_| {
+                    try out.append(allocator, 0x50); // POP
+                }
+            }
+        },
+        6 => { // JUMP_TO_STATIC_LOCATION (0xBD) + INVALID_JUMP_TARGET (0xCF)
+            // PUSH2 target; JUMP; PUSH1 0x5b; POP; JUMPDEST
+            // valid JUMPDEST is at start + 7; invalid PUSH1 data byte 0x5b is at start + 5.
+            const target: usize = switch (imm % 4) {
+                0, 1, 2 => start + 7, // valid static jump
+                else => start + 5, // INVALID_JUMP_TARGET into PUSH1 immediate 0x5b
+            };
+            try appendPush2(out, allocator, target);
+            try out.appendSlice(allocator, &.{ 0x56, 0x60, 0x5b, 0x50, 0x5b });
+        },
+        7 => { // JUMPI_TO_STATIC_LOCATION (0xBE) + BLOCK_BEGIN (0xCE) + INVALID_JUMP_TARGET (0xCF)
+            try appendCondition(out, allocator, imm);
+            const cond_end = out.items.len;
+            // PUSH2 target; JUMPI; <BLOCK_BEGIN: PUSH1 imm; ADD; PUSH1 0x5b; POP>; JUMPDEST
+            // Fallthrough block begins at cond_end + 4; PUSH1 0x5b immediate at cond_end + 8; JUMPDEST at cond_end + 10.
+            const target: usize = switch (extra % 4) {
+                0, 1 => cond_end + 10, // valid JUMPDEST
+                2 => cond_end + 4, // invalid: lands on fallthrough PUSH1
+                else => cond_end + 8, // invalid: lands on 0x5b immediate
+            };
+            try appendPush2(out, allocator, target);
+            try out.appendSlice(allocator, &.{ 0x57, 0x60, imm, 0x01, 0x60, 0x5b, 0x50, 0x5b });
+        },
+        8 => { // 8-byte constantFold (PUSH1 a; PUSH1 b; PUSH1 s; SHL; SUB) + jump into folded span
+            const a: u8 = if ((extra & 1) != 0) 0x5b else imm;
+            const b: u8 = if ((extra & 2) != 0) 0x5b else extra;
+            const s: u8 = if ((extra & 4) != 0) 0x5b else (imm ^ extra);
+            const fold_start = out.items.len;
+            try out.appendSlice(allocator, &.{ 0x60, a, 0x60, b, 0x60, s, 0x1b, 0x03, 0x18 }); // XOR result into acc
+            if ((extra & 0x18) == 0x18) {
+                // Conditional jump targeting inside the 8-byte folded span (offset 1..7)
+                const inner_offset: usize = 1 + (imm % 7);
+                try appendCondition(out, allocator, extra >> 5);
+                try appendPush2(out, allocator, fold_start + inner_offset);
+                try out.append(allocator, 0x57); // JUMPI
+            }
+        },
+        else => { // Stack-overflow boundary check for PUSH_ADD_DUP1_INLINE when stack is deep
+            const push_count: usize = if (imm == 0xff) 1024 else 4;
+            for (0..push_count) |_| {
+                try out.appendSlice(allocator, &.{ 0x60, 0x01, 0x01, 0x80 });
+            }
+            for (0..push_count) |_| {
+                try out.append(allocator, 0x50);
+            }
+        },
+    }
+}
+
+const ConstantFoldBlock = struct { start: u16, end: u16 };
+const ConstantFoldInfo = struct {
+    fusion_type: enum { constant_fold, iszero_jumpi },
+    original_length: u16,
+    folded_value: u256 = 0,
+};
+
+/// Verify `bytecode_analyze.bytecodeAnalyze` invariants on `code`:
+/// every 8-byte `SHL+SUB` constant fold matches `(@as(u256, b) << s) -% a`,
+/// and no JUMPDEST is ever recorded inside PUSH immediate bytes.
+fn verifyBytecodeAnalyzeInvariants(allocator: std.mem.Allocator, code: []const u8) !void {
+    if (code.len > std.math.maxInt(u16)) return;
+    var analysis = try evm.bytecode_analyze.bytecodeAnalyze(u16, ConstantFoldBlock, ConstantFoldInfo, allocator, code);
+    defer analysis.deinit(allocator);
+
+    // Build ground-truth JUMPDEST map by walking instructions linearly.
+    const is_jd = try allocator.alloc(bool, code.len);
+    defer allocator.free(is_jd);
+    @memset(is_jd, false);
+    var pc: usize = 0;
+    while (pc < code.len) {
+        const op = code[pc];
+        if (op == 0x5b) {
+            is_jd[pc] = true;
+            pc += 1;
+        } else if (op >= 0x60 and op <= 0x7f) {
+            pc = @min(pc + 2 + @as(usize, op - 0x60), code.len);
+        } else {
+            pc += 1;
+        }
+    }
+
+    // Every reported JUMPDEST must be a true JUMPDEST (never inside PUSH data or folded PUSH immediates).
+    for (analysis.jumpdests) |jd| {
+        try std.testing.expect(jd < code.len);
+        try std.testing.expect(is_jd[jd]);
+    }
+
+    // Every reported constant_fold must match EVM semantics.
+    var it = analysis.advanced_fusions.iterator();
+    while (it.next()) |entry| {
+        const start: usize = entry.key_ptr.*;
+        const info = entry.value_ptr.*;
+        if (info.fusion_type == .constant_fold) {
+            try std.testing.expect(start + info.original_length <= code.len);
+            const a: u256 = code[start + 1];
+            const b: u256 = code[start + 3];
+            if (info.original_length == 8) {
+                try std.testing.expectEqual(@as(u8, 0x60), code[start + 4]);
+                try std.testing.expectEqual(@as(u8, 0x1b), code[start + 6]);
+                try std.testing.expectEqual(@as(u8, 0x03), code[start + 7]);
+                const shift: u8 = code[start + 5];
+                const expected: u256 = (b << shift) -% a;
+                try std.testing.expectEqual(expected, info.folded_value);
+            } else {
+                try std.testing.expectEqual(@as(u16, 5), info.original_length);
+                const expected: u256 = switch (code[start + 4]) {
+                    0x01 => a +% b,
+                    0x03 => b -% a,
+                    0x02 => a *% b,
+                    else => unreachable,
+                };
+                try std.testing.expectEqual(expected, info.folded_value);
+            }
+        }
+    }
+}
+
+/// Focused differential fuzzer for memory-inline fusions (`PUSH_MLOAD_INLINE`,
+/// `PUSH_MSTORE_INLINE`, `PUSH_MSTORE8_INLINE`), control-flow fusions (`ISZERO_JUMPI`,
+/// `JUMP_TO_STATIC_LOCATION`, `JUMPI_TO_STATIC_LOCATION`, `BLOCK_BEGIN`, `INVALID_JUMP_TARGET`),
+/// single-limb `PUSH_*_INLINE` arithmetic/bitwise fusions, `PUSH_ADD_DUP1_INLINE`,
+/// and `bytecode_analyze.constantFold` 8-byte `SHL+SUB` folds.
+pub fn fuzzControlFlowAndMemoryFusions(_: void, input: []const u8) anyerror!void {
+    if (input.len < 5) return;
+    const allocator = fuzz_alloc.get();
+
+    const gas: u64 = switch (input[0] % 6) {
+        0 => 21_550,
+        1 => 21_700,
+        2 => 22_000,
+        3 => 25_000,
+        4 => 100_000,
+        else => 3_000_000,
+    };
+    var calldata: [32]u8 = @splat(0);
+    const word = input[2..@min(input.len, 34)];
+    @memcpy(calldata[0..word.len], word);
+
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, &.{ 0x60, 0x00, 0x35 }); // PUSH1 0; CALLDATALOAD
+
+    const body = input[@min(input.len, 34)..];
+    var idx: usize = 0;
+    while (idx + 2 < body.len and out.items.len < 1200) : (idx += 3) {
+        try appendExtendedGadget(&out, allocator, body[idx], body[idx + 1], body[idx + 2]);
+    }
+    try out.appendSlice(allocator, &.{ 0x60, 0x40, 0x52, 0x60, 0x60, 0x5f, 0xf3 });
+
+    try verifyBytecodeAnalyzeInvariants(allocator, out.items);
+
+    switch (input[1] % 4) {
+        0, 1 => {
+            const plain = try runOn(CancunPlain, allocator, out.items, &calldata, gas);
+            try expectSameOutcome(plain, try runOn(CancunFused, allocator, out.items, &calldata, gas));
+            const traced = try runOn(CancunTraced, allocator, out.items, &calldata, gas);
+            try expectSameOutcome(plain, traced);
+            try std.testing.expectEqual(@as(u64, 0), traced.failed_checks);
+        },
+        2 => {
+            const plain = try runOn(LondonPlain, allocator, out.items, &calldata, gas);
+            try expectSameOutcome(plain, try runOn(LondonFused, allocator, out.items, &calldata, gas));
+        },
+        else => {
+            const plain = try runOn(ByzantiumPlain, allocator, out.items, &calldata, gas);
+            try expectSameOutcome(plain, try runOn(ByzantiumFused, allocator, out.items, &calldata, gas));
+        },
+    }
+}
+
+/// Combined entry point that dispatches to both the original superinstruction generator
+/// and the extended control-flow / memory / constant-fold fusion generator.
+pub fn fuzzAllSyntheticFusions(_: void, input: []const u8) anyerror!void {
+    if (input.len < 6) return;
+    if ((input[0] & 1) == 0) {
+        try fuzzSuperinstructions({}, input[1..]);
+    } else {
+        try fuzzControlFlowAndMemoryFusions({}, input[1..]);
+    }
+}
+
+const extended_fusion_corpus: []const []const u8 = &.{
+    // PUSH_MLOAD_INLINE / PUSH_MSTORE_INLINE / PUSH_MSTORE8_INLINE across word boundaries, u32::MAX, u64::MAX
+    seed(5, 0, 0xaa, &.{ 0, 0, 0, 1, 2, 0, 2, 3, 0, 0, 4, 0, 1, 5, 0, 2, 6, 0 }),
+    seed(5, 0, 0xbb, &.{ 0, 8, 0 }), // u32::MAX - 32 MLOAD
+    seed(5, 0, 0xbb, &.{ 1, 9, 0 }), // u32::MAX - 31 MSTORE
+    seed(5, 0, 0xbb, &.{ 2, 11, 0 }), // u32::MAX MSTORE8
+    seed(5, 0, 0xbb, &.{ 0, 14, 0 }), // u64::MAX MLOAD
+    seed(5, 0, 0xbb, &.{ 1, 14, 0 }), // u64::MAX MSTORE
+    // ISZERO_JUMPI with cond in {0, 1, maxInt(u256)} and valid/invalid/push-data targets
+    seed(5, 0, 0x00, &.{ 3, 0, 0, 3, 1, 0, 3, 2, 0, 3, 3, 0 }),
+    seed(5, 0, 0xff, &.{ 3, 0, 2 }), // taken jump to invalid PUSH2
+    seed(5, 0, 0xff, &.{ 3, 0, 3 }), // taken jump to 0x5b inside PUSH2 immediate
+    seed(5, 0, 0xff, &.{ 3, 1, 3, 3, 2, 3 }), // not-taken jump to invalid target -> continues
+    // Single-limb PUSH_*_INLINE arithmetic & bitwise including push_mul_inline fast & slow paths
+    seed(5, 0, 0x55, &.{ 4, 0, 0, 4, 1, 0, 4, 1, 1, 4, 2, 4, 4, 3, 2, 4, 4, 6, 4, 5, 8, 4, 6, 10 }),
+    seed(5, 0, 0xff, &.{ 4, 8, 0, 4, 8, 1, 4, 15, 4, 4, 22, 6 }), // PUSH_MUL_INLINE fast (u64) & slow (u256)
+    // PUSH_ADD_DUP1_INLINE wraparound and stack-height boundary
+    seed(5, 0, 0xff, &.{ 5, 1, 2, 5, 8, 3, 5, 4, 0x1c }),
+    seed(5, 0, 0x01, &.{ 9, 0xff, 0 }), // stack overflow via PUSH_ADD_DUP1_INLINE
+    // JUMP_TO_STATIC_LOCATION, JUMPI_TO_STATIC_LOCATION, BLOCK_BEGIN, INVALID_JUMP_TARGET
+    seed(5, 0, 0x12, &.{ 6, 0, 0, 7, 0, 0, 7, 1, 0, 7, 2, 0 }),
+    seed(5, 0, 0x12, &.{ 6, 3, 0 }), // static jump to invalid 0x5b immediate
+    seed(5, 0, 0x12, &.{ 7, 1, 3 }), // taken static jumpi to invalid 0x5b immediate
+    seed(5, 0, 0x12, &.{ 7, 0, 3 }), // not-taken static jumpi -> BLOCK_BEGIN
+    // 8-byte SHL+SUB constantFold + jumps into folded span
+    seed(5, 0, 0x33, &.{ 8, 0x01, 0x02, 8, 0xff, 0x07, 8, 0x5b, 0x1f }),
+    seed(5, 0, 0x33, &.{ 8, 0x02, 0x3b }), // jump into folded span taken
+    seed(2, 0, 0x77, &.{ 0, 3, 0, 3, 0, 0, 4, 1, 0, 5, 2, 2, 7, 1, 0, 8, 0x10, 0x05 }),
+    seed(5, 2, 0x44, &.{ 0, 0, 0, 4, 0, 0, 8, 0x05, 0x03 }), // London fork
+    seed(5, 3, 0x44, &.{ 3, 1, 0, 6, 0, 0, 8, 0x05, 0x03 }), // Byzantium fork
+};
+
+test "fuzz control-flow, memory-inline, single-limb, and constant-fold fusions" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzControlFlowAndMemoryFusions), .{ .corpus = extended_fusion_corpus });
+}
+
+fn prefixedSeed(comptime prefix: u8, comptime gas_bucket: u8, comptime fork: u8, comptime word_byte: u8, comptime gadgets: []const u8) []const u8 {
+    const head = [_]u8{ prefix, gas_bucket, fork } ++ @as([32]u8, @splat(word_byte));
+    return &(head ++ gadgets[0..gadgets.len].*);
+}
+
+test "fuzz all synthetic fusions combined" {
+    const combined_corpus: []const []const u8 = &.{
+        prefixedSeed(0, 5, 0, 0xff, &.{ 0, 0, 1, 4, 7, 1 }),
+        prefixedSeed(1, 5, 0, 0xaa, &.{ 0, 3, 0, 3, 0, 0, 4, 1, 0, 5, 1, 2, 7, 0, 0, 8, 0x04, 0x05 }),
+    };
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzAllSyntheticFusions), .{ .corpus = combined_corpus });
+}

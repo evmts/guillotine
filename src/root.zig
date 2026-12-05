@@ -50,6 +50,12 @@ pub const GuillotineHostAccount = callback_host_db.GuillotineHostAccount;
 pub const GuillotineHostVTable = callback_host_db.GuillotineHostVTable;
 pub const layer2 = @import("layer2/mod.zig");
 pub const verified_evm = @import("core/verified_evm.zig");
+pub const wide_arith = @import("core/wide_arith.zig");
+pub const address_utils = @import("instructions/address_utils.zig");
+pub const keccak_cache = @import("instructions/keccak_cache.zig");
+pub const slab_pool = @import("internal/slab_pool.zig");
+pub const frame_tx_state = @import("frame/frame_tx_state.zig");
+pub const handler_abi = @import("preprocessor/handler_abi.zig");
 
 // Build-configured EVM: `zig build -Devm-hardfork=... -Devm-enable-fusion=...`
 // select the configuration of DefaultEvm. Modules created without these

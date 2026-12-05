@@ -181,53 +181,26 @@ pub const CompactBranchNode = struct {
 
     /// RLP encode the branch node
     pub fn encode(self: *const CompactBranchNode, allocator: Allocator) ![]u8 {
-        var encoded_children = std.array_list.AlignedManaged([]u8, null).init(allocator);
-        defer {
-            for (encoded_children.items) |item| {
-                allocator.free(item);
-            }
-            encoded_children.deinit();
-        }
-
-        // Encode each child or an empty string
+        // 17 RLP strings: 16 children, then the value. Each item is encoded once,
+        // by the list encoder; absent entries are the empty string.
+        var items: [17][]const u8 = undefined;
+        var pos: usize = 0;
         for (0..16) |i| {
             if (self.children_mask.is_set(@intCast(i))) {
-                const child = self.get_child(@intCast(i)).?;
-                switch (child) {
-                    .Raw => |data| {
-                        const encoded = try primitives.Rlp.encode(allocator, data);
-                        try encoded_children.append(encoded);
-                    },
-                    .Hash => |hash| {
-                        const encoded = try primitives.Rlp.encode(allocator, &hash);
-                        try encoded_children.append(encoded);
-                    },
-                }
+                items[i] = switch (self.children.items[pos]) {
+                    .Raw => |data| data,
+                    .Hash => |*hash| hash[0..],
+                };
+                pos += 1;
             } else {
-                const empty = try primitives.Rlp.encode(allocator, "");
-                try encoded_children.append(empty);
+                items[i] = "";
             }
         }
-
-        // Encode value or empty string
-        if (self.value) |value| {
-            switch (value) {
-                .Raw => |data| {
-                    const encoded = try primitives.Rlp.encode(allocator, data);
-                    try encoded_children.append(encoded);
-                },
-                .Hash => |hash| {
-                    const encoded = try primitives.Rlp.encode(allocator, &hash);
-                    try encoded_children.append(encoded);
-                },
-            }
-        } else {
-            const empty = try primitives.Rlp.encode(allocator, "");
-            try encoded_children.append(empty);
-        }
-
-        // Encode the entire node as a list
-        return try primitives.Rlp.encode(allocator, encoded_children.items);
+        items[16] = if (self.value) |*val| switch (val.*) {
+            .Raw => |data| data,
+            .Hash => |*hash| hash[0..],
+        } else "";
+        return try primitives.Rlp.encode(allocator, items[0..]);
     }
 };
 

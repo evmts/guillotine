@@ -496,3 +496,353 @@ test "EVMC Berlin+ delegates SLOAD warm/cold access status to host across reused
     try testing.expectEqual(evmc.EvmcStatusCode.success, warm_res.status_code);
     try testing.expectEqual(@as(i64, 100_000 - (2 + 100 + 2)), warm_res.gas_left);
 }
+
+/// Full-featured EVMC v12 mock host for E2E roundtrip tests: tracks selfdestructs,
+/// block hashes, custom tx context, and storage writes.
+const FullRoundtripHost = struct {
+    allocator: std.mem.Allocator,
+    storage: std.AutoHashMap(MockHost.SlotKey, evmc.EvmcBytes32),
+    selfdestruct_count: usize = 0,
+    last_sd_contract: evmc.EvmcAddress = .{ .bytes = @splat(0) },
+    last_sd_beneficiary: evmc.EvmcAddress = .{ .bytes = @splat(0) },
+    block_hash_queries: usize = 0,
+
+    fn init(allocator: std.mem.Allocator) FullRoundtripHost {
+        return .{
+            .allocator = allocator,
+            .storage = std.AutoHashMap(MockHost.SlotKey, evmc.EvmcBytes32).init(allocator),
+        };
+    }
+
+    fn deinit(self: *FullRoundtripHost) void {
+        self.storage.deinit();
+    }
+
+    fn fromCtx(ctx: ?*evmc.EvmcHostContext) *FullRoundtripHost {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn getStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+        const self = fromCtx(ctx);
+        return self.storage.get(.{ .addr = addr.bytes, .key = key.bytes }) orelse .{ .bytes = @splat(0) };
+    }
+
+    fn setStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32, val: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcStorageStatus {
+        const self = fromCtx(ctx);
+        self.storage.put(.{ .addr = addr.bytes, .key = key.bytes }, val.*) catch return .assigned;
+        return .modified;
+    }
+
+    fn selfdestruct(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, beneficiary: *const evmc.EvmcAddress) callconv(.c) bool {
+        const self = fromCtx(ctx);
+        self.selfdestruct_count += 1;
+        self.last_sd_contract = addr.*;
+        self.last_sd_beneficiary = beneficiary.*;
+        return true;
+    }
+
+    fn getTxContext(_: ?*evmc.EvmcHostContext) callconv(.c) evmc.EvmcTxContext {
+        var gas_price: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+        gas_price.bytes[31] = 0x15;
+        var chain_id: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+        chain_id.bytes[31] = 0x05;
+        var base_fee: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+        base_fee.bytes[31] = 0x07;
+        var blob_base_fee: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+        blob_base_fee.bytes[31] = 0x09;
+        var randao: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+        randao.bytes[31] = 0x42;
+        return .{
+            .tx_gas_price = gas_price,
+            .tx_origin = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xAA} },
+            .block_coinbase = .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xBB} },
+            .block_number = 500,
+            .block_timestamp = 1_700_000_123,
+            .block_gas_limit = 30_000_000,
+            .block_prev_randao = randao,
+            .chain_id = chain_id,
+            .block_base_fee = base_fee,
+            .blob_base_fee = blob_base_fee,
+            .blob_hashes = null,
+            .blob_hashes_count = 0,
+            .initcodes = null,
+            .initcodes_count = 0,
+        };
+    }
+
+    fn getBlockHash(ctx: ?*evmc.EvmcHostContext, number: i64) callconv(.c) evmc.EvmcBytes32 {
+        const self = fromCtx(ctx);
+        self.block_hash_queries += 1;
+        var out: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+        if (number >= 0) {
+            out.bytes[0] = 0xB1;
+            std.mem.writeInt(u64, out.bytes[24..32], @intCast(number), .big);
+        }
+        return out;
+    }
+
+    const vtable = evmc.EvmcHostInterface{
+        .account_exists = MockHost.accountExists,
+        .get_storage = getStorage,
+        .set_storage = setStorage,
+        .get_balance = MockHost.getBalance,
+        .get_code_size = MockHost.getCodeSize,
+        .get_code_hash = MockHost.getCodeHash,
+        .copy_code = MockHost.copyCode,
+        .selfdestruct = selfdestruct,
+        .call = MockHost.call,
+        .get_tx_context = getTxContext,
+        .get_block_hash = getBlockHash,
+        .emit_log = MockHost.emitLog,
+        .access_account = MockHost.accessAccount,
+        .access_storage = MockHost.accessStorage,
+        .get_transient_storage = MockHost.getTransient,
+        .set_transient_storage = MockHost.setTransient,
+    };
+};
+
+test "EVMC v12 E2E: CREATE, CREATE2, and EVMC_STATIC rejection" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+
+    var host = FullRoundtripHost.init(testing.allocator);
+    defer host.deinit();
+
+    var sender: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    sender.bytes[19] = 0xA1;
+    var salt: evmc.EvmcBytes32 = .{ .bytes = @splat(0) };
+    salt.bytes[31] = 0x77;
+
+    // Initcode returning 2-byte runtime code [0x60, 0x00] (PUSH1 0):
+    // PUSH2 0x6000, PUSH0, MSTORE, PUSH1 2, PUSH1 30, RETURN
+    const initcode = [_]u8{ 0x61, 0x60, 0x00, 0x5f, 0x52, 0x60, 0x02, 0x60, 0x1e, 0xf3 };
+
+    var msg = evmc.EvmcMessage{
+        .kind = .create,
+        .flags = 0,
+        .depth = 0,
+        .gas = 200_000,
+        .recipient = .{ .bytes = @splat(0) },
+        .sender = sender,
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = salt,
+        .code_address = .{ .bytes = @splat(0) },
+        .code = null,
+        .code_size = 0,
+    };
+
+    // 1. CREATE succeeds and returns a non-zero created address + deployed runtime code.
+    const r_create = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .osaka, &msg, &initcode, initcode.len);
+    defer if (r_create.release) |rel| rel(&r_create);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_create.status_code);
+    try testing.expect(!std.mem.eql(u8, &r_create.create_address.bytes, &@as([20]u8, @splat(0))));
+
+    // 2. CREATE2 succeeds deterministically with the same salt.
+    msg.kind = .create2;
+    const r_create2_a = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .osaka, &msg, &initcode, initcode.len);
+    defer if (r_create2_a.release) |rel| rel(&r_create2_a);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_create2_a.status_code);
+    try testing.expect(!std.mem.eql(u8, &r_create2_a.create_address.bytes, &@as([20]u8, @splat(0))));
+
+    const r_create2_b = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .osaka, &msg, &initcode, initcode.len);
+    defer if (r_create2_b.release) |rel| rel(&r_create2_b);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r_create2_b.status_code);
+    try testing.expectEqualSlices(u8, &r_create2_a.create_address.bytes, &r_create2_b.create_address.bytes);
+
+    // 3. EVMC_STATIC rejects both CREATE and CREATE2 with static_mode_violation.
+    msg.flags = evmc.EVMC_STATIC;
+    msg.kind = .create;
+    const r_static_c = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .osaka, &msg, &initcode, initcode.len);
+    defer if (r_static_c.release) |rel| rel(&r_static_c);
+    try testing.expectEqual(evmc.EvmcStatusCode.static_mode_violation, r_static_c.status_code);
+
+    msg.kind = .create2;
+    const r_static_c2 = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .osaka, &msg, &initcode, initcode.len);
+    defer if (r_static_c2.release) |rel| rel(&r_static_c2);
+    try testing.expectEqual(evmc.EvmcStatusCode.static_mode_violation, r_static_c2.status_code);
+}
+
+test "EVMC v12 E2E: DELEGATECALL and CALLCODE context and storage flushing" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+
+    var host = FullRoundtripHost.init(testing.allocator);
+    defer host.deinit();
+
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xD1;
+    var code_addr: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    code_addr.bytes[19] = 0xD2;
+    var sender: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    sender.bytes[19] = 0xD3;
+
+    // ADDRESS -> MSTORE(0), CALLER -> MSTORE(32), PUSH1 0x55, PUSH0, SSTORE, RETURN(0, 64)
+    const code = [_]u8{
+        0x30, 0x5f, 0x52,
+        0x33, 0x60, 0x20, 0x52,
+        0x60, 0x55, 0x5f, 0x55,
+        0x60, 0x40, 0x5f, 0xf3,
+    };
+
+    for ([_]evmc.EvmcCallKind{ .delegatecall, .callcode }) |kind| {
+        host.storage.clearRetainingCapacity();
+        const msg = evmc.EvmcMessage{
+            .kind = kind,
+            .flags = 0,
+            .depth = 1,
+            .gas = 200_000,
+            .recipient = recipient,
+            .sender = sender,
+            .input_data = null,
+            .input_size = 0,
+            .value = .{ .bytes = @splat(0) },
+            .create2_salt = .{ .bytes = @splat(0) },
+            .code_address = code_addr,
+            .code = null,
+            .code_size = 0,
+        };
+        const res = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .osaka, &msg, &code, code.len);
+        defer if (res.release) |rel| rel(&res);
+
+        try testing.expectEqual(evmc.EvmcStatusCode.success, res.status_code);
+        try testing.expectEqual(@as(usize, 64), res.output_size);
+        // ADDRESS must be recipient (0xD1), CALLER must be sender (0xD3).
+        try testing.expectEqual(@as(u8, 0xD1), res.output_data.?[31]);
+        try testing.expectEqual(@as(u8, 0xD3), res.output_data.?[63]);
+        // Storage write must land on recipient (0xD1), not code_addr (0xD2).
+        const written = host.storage.get(.{ .addr = recipient.bytes, .key = @splat(0) });
+        try testing.expect(written != null);
+        try testing.expectEqual(@as(u8, 0x55), written.?.bytes[31]);
+        try testing.expect(host.storage.get(.{ .addr = code_addr.bytes, .key = @splat(0) }) == null);
+    }
+}
+
+test "EVMC v12 E2E: SELFDESTRUCT forwarding on success and suppression on revert" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+
+    var host = FullRoundtripHost.init(testing.allocator);
+    defer host.deinit();
+
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xE1;
+
+    // PUSH1 0xEE, SELFDESTRUCT
+    const sd_code = [_]u8{ 0x60, 0xEE, 0xFF };
+    const msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 200_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    const res = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .shanghai, &msg, &sd_code, sd_code.len);
+    defer if (res.release) |rel| rel(&res);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, res.status_code);
+    try testing.expectEqual(@as(usize, 1), host.selfdestruct_count);
+    try testing.expectEqual(@as(u8, 0xE1), host.last_sd_contract.bytes[19]);
+    try testing.expectEqual(@as(u8, 0xEE), host.last_sd_beneficiary.bytes[19]);
+
+    // Static mode must reject SELFDESTRUCT without invoking host.selfdestruct.
+    var static_msg = msg;
+    static_msg.flags = evmc.EVMC_STATIC;
+    const res_static = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .shanghai, &static_msg, &sd_code, sd_code.len);
+    defer if (res_static.release) |rel| rel(&res_static);
+    try testing.expect(res_static.status_code != .success);
+    try testing.expectEqual(@as(usize, 1), host.selfdestruct_count);
+}
+
+test "EVMC v12 E2E: BLOCKHASH and tx context propagation" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+
+    var host = FullRoundtripHost.init(testing.allocator);
+    defer host.deinit();
+
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xF1;
+
+    // Pack tx context + block hashes into memory[0..352]:
+    // [0]   ORIGIN (0x32)
+    // [32]  GASPRICE (0x3a)
+    // [64]  COINBASE (0x41)
+    // [96]  TIMESTAMP (0x42)
+    // [128] NUMBER (0x43)
+    // [160] PREVRANDAO (0x44)
+    // [192] GASLIMIT (0x45)
+    // [224] CHAINID (0x46)
+    // [256] BASEFEE (0x48)
+    // [288] BLOBBASEFEE (0x4a)
+    // [320] BLOCKHASH(499) -> valid recent ancestor
+    // [352] BLOCKHASH(500) -> current block, must be 0
+    // [384] BLOCKHASH(200) -> >256 blocks ago, must be 0
+    const code = [_]u8{
+        0x32, 0x60, 0x00, 0x52,
+        0x3a, 0x60, 0x20, 0x52,
+        0x41, 0x60, 0x40, 0x52,
+        0x42, 0x60, 0x60, 0x52,
+        0x43, 0x60, 0x80, 0x52,
+        0x44, 0x60, 0xa0, 0x52,
+        0x45, 0x60, 0xc0, 0x52,
+        0x46, 0x60, 0xe0, 0x52,
+        0x48, 0x61, 0x01, 0x00, 0x52,
+        0x4a, 0x61, 0x01, 0x20, 0x52,
+        0x61, 0x01, 0xf3, 0x40, 0x61, 0x01, 0x40, 0x52, // BLOCKHASH(499)
+        0x61, 0x01, 0xf4, 0x40, 0x61, 0x01, 0x60, 0x52, // BLOCKHASH(500)
+        0x60, 0xc8, 0x40, 0x61, 0x01, 0x80, 0x52, // BLOCKHASH(200)
+        0x61, 0x01, 0xa0, 0x5f, 0xf3, // RETURN(0, 416)
+    };
+
+    const msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 200_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    const res = vm.execute(vm, &FullRoundtripHost.vtable, @ptrCast(&host), .osaka, &msg, &code, code.len);
+    defer if (res.release) |rel| rel(&res);
+
+    try testing.expectEqual(evmc.EvmcStatusCode.success, res.status_code);
+    try testing.expectEqual(@as(usize, 416), res.output_size);
+    const out = res.output_data.?[0..416];
+
+    try testing.expectEqual(@as(u8, 0xAA), out[31]); // ORIGIN
+    try testing.expectEqual(@as(u8, 0x15), out[63]); // GASPRICE
+    try testing.expectEqual(@as(u8, 0xBB), out[95]); // COINBASE
+    try testing.expectEqual(@as(u64, 1_700_000_123), std.mem.readInt(u64, out[120..128], .big)); // TIMESTAMP
+    try testing.expectEqual(@as(u64, 500), std.mem.readInt(u64, out[152..160], .big)); // NUMBER
+    try testing.expectEqual(@as(u8, 0x42), out[191]); // PREVRANDAO
+    try testing.expectEqual(@as(u64, 30_000_000), std.mem.readInt(u64, out[216..224], .big)); // GASLIMIT
+    try testing.expectEqual(@as(u8, 0x05), out[255]); // CHAINID
+    try testing.expectEqual(@as(u8, 0x07), out[287]); // BASEFEE
+    try testing.expectEqual(@as(u8, 0x09), out[319]); // BLOBBASEFEE
+
+    // BLOCKHASH(499): returned from host (0xB1 ... 499)
+    try testing.expectEqual(@as(u8, 0xB1), out[320]);
+    try testing.expectEqual(@as(u64, 499), std.mem.readInt(u64, out[344..352], .big));
+    // BLOCKHASH(500) and BLOCKHASH(200): out of range -> 0
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), out[352..384]);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), out[384..416]);
+    try testing.expectEqual(@as(usize, 1), host.block_hash_queries);
+}

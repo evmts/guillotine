@@ -42,6 +42,9 @@ const ALL_HARDFORKS = [_]Hardfork{
     .SHANGHAI,
     .CANCUN,
     .PRAGUE,
+    .OSAKA,
+    .AMSTERDAM,
+    .BOGOTA,
 };
 
 pub fn fuzzBlobGasAndEip1559Invariants(_: void, input: []const u8) !void {
@@ -75,16 +78,34 @@ pub fn fuzzBlobGasAndEip1559Invariants(_: void, input: []const u8) !void {
         }
     }
 
-    // EIP-7918 (Osaka): reserve-price excess update never decreases below classic formula
-    const eips_osaka = Eips{ .hardfork = .OSAKA };
-    const osaka_used = std.mem.readInt(u64, input[16..24], .little) % (eips_osaka.max_blob_gas() + 1);
-    const osaka_next = eips_osaka.excess_blob_gas(lo, osaka_used, parent_base_fee);
-    const osaka_target = eips_osaka.target_blob_gas();
-    if (@as(u128, lo) + osaka_used < osaka_target) {
-        try std.testing.expectEqual(@as(u64, 0), osaka_next);
-    } else {
-        const classic = @as(u128, lo) + osaka_used - osaka_target;
-        try std.testing.expect(@as(u128, osaka_next) >= classic);
+    // EIP-7918 (Osaka / Amsterdam / Bogota): exact reserve-price excess update model
+    for ([_]Hardfork{ .OSAKA, .AMSTERDAM, .BOGOTA }) |hf| {
+        const eips_post = Eips{ .hardfork = hf };
+        const p_lo = eips_post.blob_gas_price(lo);
+        const p_hi = eips_post.blob_gas_price(hi);
+        try std.testing.expect(p_lo >= 1);
+        try std.testing.expect(p_hi >= p_lo);
+
+        const used = std.mem.readInt(u64, input[16..24], .little) % (eips_post.max_blob_gas() + 1);
+        const next_ex = eips_post.excess_blob_gas(lo, used, parent_base_fee);
+        const target = eips_post.target_blob_gas();
+        if (@as(u128, lo) + used < target) {
+            try std.testing.expectEqual(@as(u64, 0), next_ex);
+        } else {
+            const classic = @as(u128, lo) + used - target;
+            try std.testing.expect(@as(u128, next_ex) >= classic);
+            const schedule = eips_post.blob_schedule().?;
+            const exec_cost = std.math.mulWide(u256, evm.eips.BLOB_BASE_COST, parent_base_fee);
+            const blob_cost = std.math.mulWide(u256, evm.eips.GAS_PER_BLOB, p_lo);
+            if (exec_cost > blob_cost) {
+                const growth = @as(u128, used) * (schedule.max - schedule.target) / schedule.max;
+                const expected_reserve: u64 = std.math.cast(u64, @as(u128, lo) + growth) orelse std.math.maxInt(u64);
+                try std.testing.expectEqual(expected_reserve, next_ex);
+            } else {
+                const expected_classic: u64 = std.math.cast(u64, classic) orelse std.math.maxInt(u64);
+                try std.testing.expectEqual(expected_classic, next_ex);
+            }
+        }
     }
 
     // EIP-1559 effective gas price invariants
@@ -450,6 +471,7 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
     const shanghai = comptime hardfork.isAtLeast(.SHANGHAI);
     const cancun = comptime hardfork.isAtLeast(.CANCUN);
     const prague = comptime hardfork.isAtLeast(.PRAGUE);
+    const osaka = comptime hardfork.isAtLeast(.OSAKA);
 
     // ---- The transaction, decoded from the input.
     const is_create = input[1] & 1 == 1;
@@ -472,7 +494,7 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
     const blob_transaction = input[8] % 4 == 0;
     const max_fee_per_blob_gas: u256 = ([_]u256{ 1, (@as(u256, 1) << 239) - 1, @as(u256, 1) << 239, std.math.maxInt(u256) })[input[9] % 4];
     const rich_sender = input[10] % 4 != 0;
-    const gas_delta: i64 = ([_]i64{ -1, 0, 1, 50_000 })[input[11] % 4];
+    const gas_selector = input[11] % 6;
 
     // ---- The model: intrinsic gas.
     var intrinsic: u64 = 21_000;
@@ -482,7 +504,14 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
         if (shanghai) intrinsic += 2; // EIP-3860: one word
     }
     if (berlin) intrinsic += @as(u64, list_addresses) * 2_400 + @as(u64, list_addresses * list_keys) * 1_900;
-    const gas_limit: u64 = @intCast(@as(i64, @intCast(intrinsic)) + gas_delta);
+    const gas_limit: u64 = switch (gas_selector) {
+        0 => intrinsic - 1,
+        1 => intrinsic,
+        2 => intrinsic + 1,
+        3 => intrinsic + 50_000,
+        4 => evm.eips.TX_GAS_LIMIT_CAP, // EIP-7825 exact 16M cap
+        else => evm.eips.TX_GAS_LIMIT_CAP + 1, // EIP-7825 1 gas above cap
+    };
 
     // ---- The model: validity.
     const blob_gas: u256 = 131_072;
@@ -492,6 +521,7 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
     const gas_cost: u256 = @as(u256, gas_limit) * gas_price;
     const cost_overflows = @addWithOverflow(gas_cost, max_blob_fee)[1] != 0;
     var valid = true;
+    if (osaka and gas_limit > evm.eips.TX_GAS_LIMIT_CAP) valid = false; // EIP-7825
     if (gas_limit < intrinsic) valid = false;
     if (list_addresses != 0 and !berlin) valid = false; // EIP-2930
     if (tx_nonce) |nonce| {
@@ -595,14 +625,17 @@ fn checkAdmission(comptime hardfork: Hardfork, input: []const u8) !void {
 /// Transaction admission and finalization on a fork chosen by the first byte.
 pub fn fuzzTransactionAdmission(_: void, input: []const u8) !void {
     if (input.len < 12) return;
-    switch (input[0] % 7) {
+    switch (input[0] % 10) {
         0 => try checkAdmission(.FRONTIER, input),
         1 => try checkAdmission(.HOMESTEAD, input),
         2 => try checkAdmission(.SPURIOUS_DRAGON, input),
         3 => try checkAdmission(.BERLIN, input),
         4 => try checkAdmission(.LONDON, input),
         5 => try checkAdmission(.CANCUN, input),
-        else => try checkAdmission(.PRAGUE, input),
+        6 => try checkAdmission(.PRAGUE, input),
+        7 => try checkAdmission(.OSAKA, input),
+        8 => try checkAdmission(.AMSTERDAM, input),
+        else => try checkAdmission(.BOGOTA, input),
     }
 }
 
@@ -651,6 +684,13 @@ const admission_corpus: []const []const u8 = &.{
     &.{ 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 3 }, // Spurious Dragon: touched empty target deleted
     &.{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 3 }, // Homestead: zero-fee coinbase created
     &.{ 4, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 3 }, // sender cannot pay for the gas
+    &.{ 6, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 5 }, // Prague: gas > 16M cap is allowed
+    &.{ 7, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 4 }, // Osaka: gas == 16M cap is allowed
+    &.{ 7, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 5 }, // Osaka: gas > 16M cap is rejected (EIP-7825)
+    &.{ 8, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 4 }, // Amsterdam: gas == 16M cap is allowed
+    &.{ 8, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 5 }, // Amsterdam: gas > 16M cap is rejected (EIP-7825)
+    &.{ 9, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 4 }, // Bogota: gas == 16M cap is allowed
+    &.{ 9, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 5 }, // Bogota: gas > 16M cap is rejected (EIP-7825)
 };
 
 const blob_fee_corpus: []const []const u8 = &.{

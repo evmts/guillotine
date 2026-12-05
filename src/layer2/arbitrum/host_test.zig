@@ -462,3 +462,209 @@ test "deposit, contract and internal transactions: mint, sender aliasing, startB
         .input = &.{ 1, 2, 3, 4 },
     }));
 }
+
+test "E2E multi-block Arbitrum congestion pricing, retryable + ArbSys.sendTxToL1, and atomic rollback" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    var arbos = ArbOsState.init(testing.allocator, arb.ArbitrumConfig.ARBITRUM_ONE);
+    defer arbos.deinit();
+    arbos.network_fee_account = Address.fromU256(0xFEE);
+    // Use a modest speed limit & tolerance so a few high-gas blocks trigger congestion pricing.
+    arbos.speed_limit_per_second = 100_000;
+    arbos.backlog_tolerance = 1;
+    arbos.pricing_inertia = 2;
+    arbos.l2_base_fee = arbos.min_l2_base_fee;
+    var host = Host.init(testing.allocator, &db, &arbos);
+    defer host.deinit();
+
+    const sender = Address.fromU256(0xA11CE);
+    const l1_dest = Address.fromU256(0xD057);
+    try db.set_account(sender.bytes, .{ .balance = 10 * ETHER, .code_hash = ZERO32, .storage_root = ZERO32, .nonce = 0 });
+
+    // Contract that burns ~300,000 gas via ArbosTest.burnArbGas(300_000) to push gas_backlog above tolerance.
+    const gas_burner = Address.fromU256(0xB001);
+    const burn_code = forwarder(0x69, false);
+    try db.set_account(gas_burner.bytes, .{ .balance = 0, .code_hash = try db.set_code(&burn_code), .storage_root = ZERO32, .nonce = 1 });
+
+    const gas_info_reader = Address.fromU256(0xB002);
+    // CALLDATACOPY(0, 0, CALLDATASIZE); STATICCALL(GAS, 0x6c, 0, CALLDATASIZE, 0, 192);
+    // SSTORE(0, success); SSTORE(1, MLOAD(160)) (6th word of getPricesInWei = l2_base_fee); STOP.
+    const prices_reader_code = [_]u8{
+        0x36, 0x60, 0x00, 0x60, 0x00, 0x37,
+        0x60, 0xc0, 0x60, 0x00, 0x36, 0x60,
+        0x00, 0x60, 0x6c, 0x5a, 0xfa, 0x60,
+        0x00, 0x55, 0x60, 0xa0, 0x51, 0x60,
+        0x01, 0x55, 0x00,
+    };
+    try db.set_account(gas_info_reader.bytes, .{ .balance = 0, .code_hash = try db.set_code(&prices_reader_code), .storage_root = ZERO32, .nonce = 1 });
+
+    // 1. High-gas block: burn 400k gas so backlog > tolerance * speed_limit (100k).
+    const burn_call = try abi.encodeCall(testing.allocator, sys.SEL_BURN_ARB_GAS, &.{400_000});
+    defer testing.allocator.free(burn_call);
+    const burn_res = try host.execute(.{
+        .sender = sender,
+        .to = gas_burner,
+        .input = burn_call,
+        .gas_limit = 800_000,
+        .max_fee_per_gas = arbos.l2_base_fee * 10,
+        .nonce = 0,
+    });
+    try testing.expectEqual(Outcome.success, burn_res.outcome);
+    try testing.expect(arbos.gas_backlog > arbos.backlog_tolerance * arbos.speed_limit_per_second);
+
+    // 2. startBlock(0x6a) with 1s elapsed raises l2_base_fee above min_l2_base_fee.
+    const start_congested = try abi.encodeCall(testing.allocator, abi.selector("startBlock(uint256,uint64,uint64,uint64)"), &.{ 20_000_000_000, 2, 2, 1 });
+    defer testing.allocator.free(start_congested);
+    _ = try host.execute(.{ .arb_type = .internal, .sender = chain_config.ARBOS_ADDRESS, .input = start_congested });
+    const raised_base_fee = arbos.l2_base_fee;
+    try testing.expect(raised_base_fee > arbos.min_l2_base_fee);
+
+    // 3. ArbGasInfo.getPricesInWei() reflects the increased l2_base_fee in word 5.
+    const prices_res = try host.execute(.{
+        .sender = sender,
+        .to = gas_info_reader,
+        .input = &ops.SEL_GET_PRICES_IN_WEI,
+        .gas_limit = 200_000,
+        .max_fee_per_gas = raised_base_fee,
+        .nonce = 1,
+    });
+    try testing.expectEqual(Outcome.success, prices_res.outcome);
+    try testing.expectEqual(@as(u256, 1), try db.get_storage(gas_info_reader.bytes, 0));
+    try testing.expectEqual(raised_base_fee, try db.get_storage(gas_info_reader.bytes, 1));
+
+    // 4. Idle block (100s elapsed) drains gas_backlog to 0 and returns l2_base_fee to min_l2_base_fee.
+    const start_idle = try abi.encodeCall(testing.allocator, abi.selector("startBlock(uint256,uint64,uint64,uint64)"), &.{ 20_000_000_000, 3, 3, 100 });
+    defer testing.allocator.free(start_idle);
+    _ = try host.execute(.{ .arb_type = .internal, .sender = chain_config.ARBOS_ADDRESS, .input = start_idle });
+    try testing.expectEqual(@as(u64, 0), arbos.gas_backlog);
+    try testing.expectEqual(arbos.min_l2_base_fee, arbos.l2_base_fee);
+
+    // 5. Retryable submit + auto-redeem + direct ArbSys.sendTxToL1.
+    const target = Address.fromU256(0xB003);
+    const store_val = [_]u8{ 0x34, 0x60, 0x00, 0x55, 0x00 };
+    try db.set_account(target.bytes, .{ .balance = 0, .code_hash = try db.set_code(&store_val), .storage_root = ZERO32, .nonce = 1 });
+    const tid: [32]u8 = @splat(0x77);
+    const sub_fee: u256 = 1_400 * arbos.l1_base_fee_estimate;
+    const retry_res = try host.execute(.{
+        .arb_type = .submit_retryable,
+        .sender = chain_config.applyL1ToL2Alias(Address.fromU256(0x9999)),
+        .to = target,
+        .value = 123,
+        .gas_limit = 100_000,
+        .max_fee_per_gas = arbos.l2_base_fee,
+        .ticket_id = tid,
+        .deposit_value = ETHER,
+        .max_submission_fee = 2 * sub_fee,
+    });
+    try testing.expectEqual(Outcome.success, retry_res.outcome);
+    try testing.expectEqual(@as(u32, 1), retry_res.retries_succeeded);
+    try testing.expectEqual(@as(u256, 123), try db.get_storage(target.bytes, 0));
+
+    const send_args = try abi.encodeHeadAndBytes(testing.allocator, &.{l1_dest.toU256()}, "bridge-msg");
+    defer testing.allocator.free(send_args);
+    const send_call = try testing.allocator.alloc(u8, 4 + send_args.len);
+    defer testing.allocator.free(send_call);
+    @memcpy(send_call[0..4], &sys.SEL_SEND_TX_TO_L1);
+    @memcpy(send_call[4..], send_args);
+    const send_res = try host.execute(.{
+        .sender = sender,
+        .to = chain_config.ARBSYS_ADDRESS,
+        .value = 500,
+        .input = send_call,
+        .gas_limit = 150_000,
+        .max_fee_per_gas = arbos.l2_base_fee,
+        .nonce = 2,
+    });
+    try testing.expectEqual(Outcome.success, send_res.outcome);
+    try testing.expectEqual(@as(usize, 1), arbos.l2_to_l1_sends.items.len);
+
+    // 6. Reverted / halted direct precompile call rolls back ArbOsState atomically (unknown selector or insufficient gas).
+    const sends_before = arbos.l2_to_l1_sends.items.len;
+    const bad_send = try host.execute(.{
+        .sender = sender,
+        .to = chain_config.ARBSYS_ADDRESS,
+        .value = 500,
+        .input = &.{ 0xde, 0xad, 0xbe, 0xef },
+        .gas_limit = 100_000,
+        .max_fee_per_gas = arbos.l2_base_fee,
+        .nonce = 3,
+    });
+    try testing.expectEqual(Outcome.halt, bad_send.outcome);
+    try testing.expectEqual(sends_before, arbos.l2_to_l1_sends.items.len);
+    try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+}
+
+test "E2E ArbOS version progression (arbos_11..arbos_40_callisto): ArbSys.arbOSVersion and P256VERIFY activation at arbos_31_bianca" {
+    // RIP-7212 reference vector.
+    var p256_in: [160]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&p256_in, "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d" ++
+        "a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac" ++
+        "36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d60" ++
+        "4aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff3" ++
+        "7618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e");
+
+    // Contract that STATICCALLs 0x100 (P256VERIFY) and stores success, word0, returndatasize.
+    const p256_caller = [_]u8{
+        0x36, 0x60, 0x00, 0x60, 0x40, 0x37,
+        0x60, 0x20, 0x60, 0x00, 0x36, 0x60,
+        0x40, 0x61, 0x01, 0x00, 0x5a, 0xfa,
+        0x60, 0x00, 0x55, 0x60, 0x00, 0x51,
+        0x60, 0x01, 0x55, 0x3d, 0x60, 0x02,
+        0x55, 0x00,
+    };
+
+    const arbsys_reader = forwarder(0x64, true);
+
+    for (arb.ArbOsVersion.ALL) |ver| {
+        var db = Database.init(testing.allocator);
+        defer db.deinit();
+        var arbos = ArbOsState.init(testing.allocator, .{
+            .chain = .arbitrum_one,
+            .arbos_version = ver,
+        });
+        defer arbos.deinit();
+        arbos.network_fee_account = Address.fromU256(0xFEE);
+        var host = Host.init(testing.allocator, &db, &arbos);
+        defer host.deinit();
+
+        const sender = Address.fromU256(0xA11CE);
+        const sys_contract = Address.fromU256(0xC001);
+        const p256_contract = Address.fromU256(0xC002);
+        try db.set_account(sender.bytes, .{ .balance = ETHER, .code_hash = ZERO32, .storage_root = ZERO32, .nonce = 0 });
+        try db.set_account(sys_contract.bytes, .{ .balance = 0, .code_hash = try db.set_code(&arbsys_reader), .storage_root = ZERO32, .nonce = 1 });
+        try db.set_account(p256_contract.bytes, .{ .balance = 0, .code_hash = try db.set_code(&p256_caller), .storage_root = ZERO32, .nonce = 1 });
+
+        // 1. ArbSys.arbOSVersion() returns 55 + versionNumber.
+        const ver_res = try host.execute(.{
+            .sender = sender,
+            .to = sys_contract,
+            .input = &sys.SEL_ARBOS_VERSION,
+            .gas_limit = 200_000,
+            .max_fee_per_gas = arbos.l2_base_fee,
+            .nonce = 0,
+        });
+        try testing.expectEqual(Outcome.success, ver_res.outcome);
+        try testing.expectEqual(@as(u256, 1), try db.get_storage(sys_contract.bytes, 0));
+        try testing.expectEqual(@as(u256, ver.arbSysVersion()), try db.get_storage(sys_contract.bytes, 1));
+
+        // 2. P256VERIFY (0x100) activates at arbos_31_bianca.
+        const p256_res = try host.execute(.{
+            .sender = sender,
+            .to = p256_contract,
+            .input = &p256_in,
+            .gas_limit = 200_000,
+            .max_fee_per_gas = arbos.l2_base_fee,
+            .nonce = 1,
+        });
+        try testing.expectEqual(Outcome.success, p256_res.outcome);
+        try testing.expectEqual(@as(u256, 1), try db.get_storage(p256_contract.bytes, 0));
+        if (ver.hasP256Verify()) {
+            try testing.expectEqual(@as(u256, 1), try db.get_storage(p256_contract.bytes, 1));
+            try testing.expectEqual(@as(u256, 32), try db.get_storage(p256_contract.bytes, 2));
+        } else {
+            try testing.expectEqual(@as(u256, 0), try db.get_storage(p256_contract.bytes, 1));
+            try testing.expectEqual(@as(u256, 0), try db.get_storage(p256_contract.bytes, 2));
+        }
+        try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+    }
+}

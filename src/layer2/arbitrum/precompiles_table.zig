@@ -128,7 +128,7 @@ fn handleAddressDecompress(
     return Result.ok(try abi.encodeWords(allocator, &.{ addr.toU256(), decoded.next_offset }), GAS_TABLE_LOOKUP);
 }
 
-fn encodeRlpU64(out: *[21]u8, value: u64) usize {
+pub fn encodeRlpU64(out: *[21]u8, value: u64) usize {
     if (value == 0) {
         out[0] = 0x80;
         return 1;
@@ -147,7 +147,7 @@ fn encodeRlpU64(out: *[21]u8, value: u64) usize {
     return 1 + n;
 }
 
-fn decodeRlpU64(buf: []const u8, offset: usize) ?struct { value: u64, next_offset: usize } {
+pub fn decodeRlpU64(buf: []const u8, offset: usize) ?struct { value: u64, next_offset: usize } {
     if (offset >= buf.len) return null;
     const tag = buf[offset];
     if (tag == 0x80) return .{ .value = 0, .next_offset = offset + 1 };

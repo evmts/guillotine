@@ -37,6 +37,12 @@ pub const superinstruction_fuzz = @import("superinstruction_fuzz.zig");
 pub const limb_fast_paths_fuzz = @import("limb_fast_paths_fuzz.zig");
 pub const block_stm_fuzz = @import("block_stm_fuzz.zig");
 pub const jump_table_undo_fuzz = @import("jump_table_undo_fuzz.zig");
+pub const jit_tier0_fuzz = @import("jit_tier0_fuzz.zig");
+pub const core_caches_fuzz = @import("core_caches_fuzz.zig");
+pub const layer2_fuzz = @import("layer2_fuzz.zig");
+pub const tx_eips_pq_fuzz = @import("tx_eips_pq_fuzz.zig");
+pub const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
+pub const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
 
 test {
     _ = bytecode_fuzz;
@@ -53,4 +59,10 @@ test {
     _ = limb_fast_paths_fuzz;
     _ = block_stm_fuzz;
     _ = jump_table_undo_fuzz;
+    _ = jit_tier0_fuzz;
+    _ = core_caches_fuzz;
+    _ = layer2_fuzz;
+    _ = tx_eips_pq_fuzz;
+    _ = evmc_c_api_ext_fuzz;
+    _ = storage_trie_ext_fuzz;
 }

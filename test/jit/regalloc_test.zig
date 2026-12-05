@@ -455,3 +455,40 @@ test "more live values than registers: spills and reloads keep every value" {
     try testing.expectEqual(jit.ExitCode.stop, out.code);
     try testing.expectEqual(@as(usize, 12), out.stack.len);
 }
+
+test "a64 deep register pressure: DUP1..16, SWAP1..16, spills and multi-word carry cycles" {
+    const allocator = testing.allocator;
+    var calldata: [24 * 32]u8 = undefined;
+    for (0..24) |idx| {
+        // Alternate all-ones-limb carry triggers and shifted sparse values.
+        const val: u256 = if ((idx & 1) == 0)
+            (max - @as(u256, idx * 7))
+        else
+            ((@as(u256, 0x8000_0000_0000_0001) << @intCast((idx * 13) % 192)) | (@as(u256, idx) + 1));
+        std.mem.writeInt(u256, calldata[idx * 32 ..][0..32], val, .big);
+    }
+    var a = support.Asm{ .allocator = allocator };
+    defer a.deinit();
+    for (0..24) |idx| {
+        try a.push(idx * 32);
+        try a.op(&.{0x35});
+    }
+    for (0..16) |k| {
+        const dup_op: u8 = @intCast(0x80 + k);
+        const swap_op: u8 = @intCast(0x90 + k);
+        const op: u8 = switch (k % 3) {
+            0 => 0x01, // ADD carry across all 4 limbs
+            1 => 0x03, // SUB borrow across all 4 limbs
+            else => 0x02, // MUL full 256-bit
+        };
+        try a.op(&.{ dup_op, swap_op, op });
+    }
+    for (0..23) |k| {
+        try a.op(&.{if ((k & 1) == 0) @as(u8, 0x01) else @as(u8, 0x03)});
+    }
+    try a.op(&.{0x00});
+    var out = try support.expectSame(allocator, try a.finish(), 1_000_000, &calldata, .{});
+    defer out.deinit(allocator);
+    try testing.expectEqual(jit.ExitCode.stop, out.code);
+    try testing.expectEqual(@as(usize, 1), out.stack.len);
+}

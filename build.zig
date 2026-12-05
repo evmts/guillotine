@@ -1167,6 +1167,7 @@ pub fn build(b: *std.Build) void {
         fuzz_tests.root_module.addImport("evm_c_api", shared_lib_mod);
         fuzz_tests.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_tests.root_module.addImport("jit", jit_mod);
+        fuzz_tests.root_module.addImport("layer2", modules.layer2_mod);
         if (bn254_lib) |bn254| fuzz_tests.root_module.linkLibrary(bn254);
         fuzz_tests.root_module.link_libc = true;
         if (test_filter) |filter| {
@@ -1198,6 +1199,7 @@ pub fn build(b: *std.Build) void {
         fuzz_fast_tests.root_module.addImport("evm_c_api", shared_lib_mod);
         fuzz_fast_tests.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_fast_tests.root_module.addImport("jit", jit_mod);
+        fuzz_fast_tests.root_module.addImport("layer2", modules.layer2_mod);
         if (bn254_lib) |bn254| fuzz_fast_tests.root_module.linkLibrary(bn254);
         fuzz_fast_tests.root_module.link_libc = true;
         if (test_filter) |filter| {
@@ -1228,6 +1230,7 @@ pub fn build(b: *std.Build) void {
         fuzz_campaign_exe.root_module.addImport("evm_c_api", shared_lib_mod);
         fuzz_campaign_exe.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_campaign_exe.root_module.addImport("jit", jit_mod);
+        fuzz_campaign_exe.root_module.addImport("layer2", modules.layer2_mod);
         if (bn254_lib) |bn254| fuzz_campaign_exe.root_module.linkLibrary(bn254);
         fuzz_campaign_exe.root_module.link_libc = true;
 

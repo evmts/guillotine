@@ -483,3 +483,126 @@ test "x86_64 differential: seeded random programs agree in the JIT, Frame and Mi
         try testing.expect(successes > 60);
     }
 }
+
+test "x86_64 differential: multi-segment control flow, jump table, EXP, MCOPY and CLZ across forks and starved gas" {
+    const allocator = testing.allocator;
+    // Dispatch on calldata[0] (0=EXP loop, 1=MCOPY, 2=CLZ, else=fallback) via a dynamic jump table
+    // stored in memory, exercising multi-segment blocks, dynamic JUMP, and fork-gated opcodes.
+    var program = support.Asm{ .allocator = allocator };
+    defer program.deinit();
+
+    // Store jump table targets in memory[0..96]: [0]=L0, [32]=L1, [64]=L2.
+    try program.pushLabel(0);
+    try program.op(&.{ 0x60, 0x00, 0x52 });
+    try program.pushLabel(1);
+    try program.op(&.{ 0x60, 0x20, 0x52 });
+    try program.pushLabel(2);
+    try program.op(&.{ 0x60, 0x40, 0x52 });
+
+    // idx = calldata[0] % 3; target = mload(idx * 32); JUMP target
+    try program.op(&.{ 0x60, 0x03, 0x60, 0x00, 0x35, 0x06, 0x60, 0x20, 0x02, 0x51, 0x56 });
+
+    // L0: Bounded EXP + accumulation loop (n = (calldata[32] % 5) + 1)
+    try program.mark(0);
+    try program.op(&.{ 0x60, 0x01, 0x60, 0x05, 0x60, 0x20, 0x35, 0x06, 0x60, 0x01, 0x01 }); // acc=1, n
+    try program.mark(3);
+    try program.op(&.{ 0x80, 0x15 });
+    try program.pushLabel(4);
+    try program.op(&.{ 0x57 });
+    // acc = acc + (calldata[64] ** n)
+    try program.op(&.{ 0x80, 0x60, 0x40, 0x35, 0x0A, 0x91, 0x01, 0x90 });
+    try program.op(&.{ 0x60, 0x01, 0x90, 0x03 });
+    try program.pushLabel(3);
+    try program.op(&.{0x56});
+    try program.mark(4);
+    try program.op(&.{ 0x50, 0x60, 0x60, 0x52, 0x60, 0x20, 0x60, 0x60, 0xF3 });
+
+    // L1: Overlapping MCOPY (fork-gated: Cancun+)
+    try program.mark(1);
+    try program.op(&.{
+        0x60, 0x20, 0x35, 0x60, 0x80, 0x52, // mem[128] = calldata[32]
+        0x60, 0x40, 0x35, 0x60, 0xA0, 0x52, // mem[160] = calldata[64]
+        0x60, 0x2A, 0x60, 0x83, 0x60, 0x80, 0x5E, // MCOPY(128, 131, 42)
+        0x60, 0x40, 0x60, 0x80, 0xF3,
+    });
+
+    // L2: CLZ + XOR (fork-gated: Osaka+)
+    try program.mark(2);
+    try program.op(&.{
+        0x60, 0x20, 0x35, 0x1E, // CLZ(calldata[32])
+        0x60, 0x40, 0x35, 0x1E, // CLZ(calldata[64])
+        0x18, 0x60, 0x60, 0x52,
+        0x60, 0x20, 0x60, 0x60, 0xF3,
+    });
+
+    const code = try program.finish();
+    inline for (engines.forks) |fork| {
+        for ([_]u256{ 0, 1, 2 }) |branch| {
+            const calldata = calldataOf(.{ branch, 0x0000_0000_0000_0001_0000_0000_0000_0003, 0x0000_0000_0000_0000_0000_0000_0000_00FF });
+            // Starved gas sweep + comfortable gas
+            for ([_]u64{ 0, 15, 45, 90, 180, 350, 700, 1500, 100_000 }) |gas| {
+                const status = try expectAgreement(fork, allocator, code, gas, &calldata);
+                if (gas == 100_000) {
+                    if (branch == 1 and comptime !fork.isAtLeast(.CANCUN)) {
+                        try testing.expectEqual(Status.halt, status);
+                    } else if (branch == 2 and comptime !fork.isAtLeast(.OSAKA)) {
+                        try testing.expectEqual(Status.halt, status);
+                    } else {
+                        try testing.expectEqual(Status.success, status);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "x86_64 differential: deep register pressure, DUP/SWAP, spills and carry chains" {
+    const allocator = testing.allocator;
+    // Load 24 distinct full-width 256-bit words from calldata (forcing heavy spilling),
+    // exercise DUP1..DUP16, SWAP1..SWAP16, and multi-word carry-propagating ADD/SUB/MUL chains.
+    var calldata: [24 * 32]u8 = undefined;
+    for (0..24) |idx| {
+        const base: u256 = (@as(u256, 0xFFFF_FFFF_FFFF_FFFF) << 192) |
+            (@as(u256, 0xFFFF_FFFF_FFFF_FFFF) << 128) |
+            (@as(u256, 0xFFFF_FFFF_FFFF_FFFF) << 64) |
+            @as(u256, 0xFFFF_FFFF_FFFF_FF00 + idx);
+        const val: u256 = if ((idx & 1) == 0) base else (@as(u256, idx + 1) << @intCast((idx * 11) % 240)) | 1;
+        std.mem.writeInt(u256, calldata[idx * 32 ..][0..32], val, .big);
+    }
+
+    var program = support.Asm{ .allocator = allocator };
+    defer program.deinit();
+
+    for (0..24) |idx| {
+        try program.push(idx * 32);
+        try program.op(&.{0x35});
+    }
+    // Exercise every DUP1..DUP16 and SWAP1..SWAP16 interleaved with carry-heavy ADD/SUB/MUL.
+    for (0..16) |k| {
+        const dup_op: u8 = @intCast(0x80 + k);
+        const swap_op: u8 = @intCast(0x90 + k);
+        const arith_op: u8 = switch (k % 3) {
+            0 => 0x01, // ADD (carry chain)
+            1 => 0x03, // SUB (borrow chain)
+            else => 0x02, // MUL (cross-limb carries)
+        };
+        try program.op(&.{ dup_op, swap_op, arith_op });
+    }
+    // Collapse remaining stack items via ADD/XOR/SUB into one word and return it.
+    for (0..23) |k| {
+        const fold_op: u8 = switch (k % 3) {
+            0 => 0x01,
+            1 => 0x18,
+            else => 0x03,
+        };
+        try program.op(&.{fold_op});
+    }
+    try program.op(&.{ 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 });
+    const code = try program.finish();
+
+    inline for (engines.forks) |fork| {
+        for ([_]u64{ 50, 200, 1_000_000 }) |gas| {
+            _ = try expectAgreement(fork, allocator, code, gas, &calldata);
+        }
+    }
+}

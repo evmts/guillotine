@@ -292,6 +292,13 @@ pub const EvmcHostDb = struct {
         self.host_refund += delta;
     }
 
+    /// Delegate BLOCKHASH (0x40) to the EVMC host for recent ancestor blocks.
+    pub fn evmc_get_block_hash(self: *EvmcHostDb, block_number: u64) ?[32]u8 {
+        const host = self.host orelse return null;
+        if (block_number > std.math.maxInt(i64)) return null;
+        return host.get_block_hash(self.ctx, @intCast(block_number)).bytes;
+    }
+
     /// Restore all live host storage mutations when the top-level EVMC message fails or reverts.
     pub fn rollbackAllHostWrites(self: *EvmcHostDb) void {
         while (self.host_storage_undo.items.len > 0) {

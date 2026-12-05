@@ -41,6 +41,10 @@ const EvmShanghai = evm.Evm(.{ .enable_fusion = true, .eips = .{ .hardfork = .SH
 const EvmShanghaiNoFusion = evm.Evm(.{ .enable_fusion = false, .eips = .{ .hardfork = .SHANGHAI } });
 const EvmPrague = evm.Evm(.{ .enable_fusion = true, .eips = .{ .hardfork = .PRAGUE } });
 const EvmPragueNoFusion = evm.Evm(.{ .enable_fusion = false, .eips = .{ .hardfork = .PRAGUE } });
+const EvmOsaka = evm.Evm(.{ .enable_fusion = true, .eips = .{ .hardfork = .OSAKA } });
+const EvmOsakaNoFusion = evm.Evm(.{ .enable_fusion = false, .eips = .{ .hardfork = .OSAKA } });
+const EvmAmsterdam = evm.Evm(.{ .enable_fusion = true, .eips = .{ .hardfork = .AMSTERDAM } });
+const EvmAmsterdamNoFusion = evm.Evm(.{ .enable_fusion = false, .eips = .{ .hardfork = .AMSTERDAM } });
 
 const CALLER = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xaa} };
 // Use ordinary contract addresses well clear of precompile addresses (0x01..0x11, 0x0100)
@@ -329,7 +333,7 @@ fn buildStructuredProgram(allocator: std.mem.Allocator, mode: u8, bytes: []const
             }
             try out.appendSlice(allocator, &.{ 0x60, 0x40, 0x60, 0x00, 0xf3 });
         },
-        else => { // Fork-specific opcodes (PUSH0, MCOPY, TLOAD/TSTORE, BASEFEE, BLOBBASEFEE, CHAINID, SELFBALANCE, SHL/SHR/SAR)
+        else => { // Fork-specific opcodes (PUSH0, MCOPY, TLOAD/TSTORE, BASEFEE, BLOBBASEFEE, CHAINID, SELFBALANCE, CLZ, P256VERIFY)
             const fork_ops = [_]u8{
                 0x5f, // PUSH0 (Shanghai+)
                 0x48, // BASEFEE (London+)
@@ -343,8 +347,25 @@ fn buildStructuredProgram(allocator: std.mem.Allocator, mode: u8, bytes: []const
                 0x43, // NUMBER
             };
             for (bytes[0..@min(bytes.len, 32)]) |b| {
-                const opc = fork_ops[b % fork_ops.len];
-                try out.appendSlice(allocator, &.{ opc, 0x60, 0x00, 0x52 });
+                if (b % 12 == 10) {
+                    // CLZ (0x1e, Osaka+ EIP-7939): PUSH1 b, CLZ, PUSH1 0, MSTORE
+                    try out.appendSlice(allocator, &.{ 0x60, b, 0x1e, 0x60, 0x00, 0x52 });
+                } else if (b % 12 == 11) {
+                    // P256VERIFY precompile (0x0100, Osaka+ EIP-7951) via STATICCALL
+                    try out.appendSlice(allocator, &.{
+                        0x60, 0x20, // retSize
+                        0x60, 0x00, // retOffset
+                        0x60, 0xa0, // argsSize (160 bytes)
+                        0x60, 0x00, // argsOffset
+                        0x61, 0x01, 0x00, // address 0x0100 (P256VERIFY)
+                        0x61, 0x75, 0x30, // gas = 30000
+                        0xfa, // STATICCALL
+                        0x60, 0x00, 0x52, // store success
+                    });
+                } else {
+                    const opc = fork_ops[b % fork_ops.len];
+                    try out.appendSlice(allocator, &.{ opc, 0x60, 0x00, 0x52 });
+                }
             }
             try out.appendSlice(allocator, &.{ 0x60, 0x20, 0x60, 0x00, 0xf3 });
         },
@@ -539,7 +560,7 @@ pub fn fuzzMultiHardforkDifferential(_: void, input: []const u8) !void {
     if (input.len < 3) return;
     const allocator = fuzz_alloc.get();
 
-    const fork_sel = input[0] % 4;
+    const fork_sel = input[0] % 6;
     const mode: u8 = if ((input[1] & 1) == 0) 7 else (input[1] % 6);
     const seed_byte = input[2];
     const code_a = try buildStructuredProgram(allocator, mode, input[3..]);
@@ -550,7 +571,9 @@ pub fn fuzzMultiHardforkDifferential(_: void, input: []const u8) !void {
         0 => try assertDifferentialParity(EvmFrontier, EvmFrontierNoFusion, allocator, code_a, code_b, &.{}, 500_000, 0, seed_byte),
         1 => try assertDifferentialParity(EvmBerlin, EvmBerlinNoFusion, allocator, code_a, code_b, &.{}, 500_000, 0, seed_byte),
         2 => try assertDifferentialParity(EvmShanghai, EvmShanghaiNoFusion, allocator, code_a, code_b, &.{}, 500_000, 0, seed_byte),
-        else => try assertDifferentialParity(EvmPrague, EvmPragueNoFusion, allocator, code_a, code_b, &.{}, 500_000, 0, seed_byte),
+        3 => try assertDifferentialParity(EvmPrague, EvmPragueNoFusion, allocator, code_a, code_b, &.{}, 500_000, 0, seed_byte),
+        4 => try assertDifferentialParity(EvmOsaka, EvmOsakaNoFusion, allocator, code_a, code_b, &.{}, 500_000, 0, seed_byte),
+        else => try assertDifferentialParity(EvmAmsterdam, EvmAmsterdamNoFusion, allocator, code_a, code_b, &.{}, 500_000, 0, seed_byte),
     }
 }
 
@@ -781,4 +804,191 @@ test "differential_evm: gadget programs agree for every selector pair" {
             }
         }
     }
+}
+
+/// Multi-contract EIP-1153 transient storage (`TLOAD`/`TSTORE`) differential fuzzer
+/// across `CALL`, `DELEGATECALL`, `CALLCODE`, `STATICCALL`, and inner `REVERT`.
+pub fn fuzzTransientStorageMultiContract(_: void, input: []const u8) !void {
+    if (input.len < 4) return;
+    const allocator = fuzz_alloc.get();
+
+    var code_a = std.ArrayList(u8).empty;
+    defer code_a.deinit(allocator);
+
+    // Build CONTRACT_A: interleaved TSTORE/TLOAD and CALL/DELEGATECALL/CALLCODE/STATICCALL to CONTRACT_B.
+    var i: usize = 2;
+    while (i + 2 <= input.len and code_a.items.len < 320) : (i += 2) {
+        const op = input[i];
+        const arg = input[i + 1];
+        const slot = arg & 0x03;
+        switch (op % 7) {
+            0 => try code_a.appendSlice(allocator, &.{ 0x60, arg, 0x60, slot, 0x5d }), // TSTORE(slot, arg)
+            1 => try code_a.appendSlice(allocator, &.{ 0x60, slot, 0x5c, 0x60, 0x00, 0x52 }), // TLOAD(slot) -> mem[0]
+            2 => { // CALL CONTRACT_B (passes arg as 1-byte selector in mem[0])
+                try code_a.appendSlice(allocator, &.{
+                    0x60, arg, 0x60, 0x00, 0x53, // MSTORE8(0, arg)
+                    0x60, 0x20, 0x60, 0x20, 0x60, 0x01, 0x60, 0x00, // retSize, retOff, argsSize, argsOff
+                    0x60, 0x00, 0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf1, // value, addr, gas, CALL
+                    0x60, 0x40, 0x52, // store call success
+                });
+            },
+            3 => { // DELEGATECALL CONTRACT_B (shares CONTRACT_A's transient storage!)
+                try code_a.appendSlice(allocator, &.{
+                    0x60, arg, 0x60, 0x00, 0x53,
+                    0x60, 0x20, 0x60, 0x20, 0x60, 0x01, 0x60, 0x00,
+                    0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf4, // DELEGATECALL
+                    0x60, 0x40, 0x52,
+                });
+            },
+            4 => { // CALLCODE CONTRACT_B (shares CONTRACT_A's transient storage!)
+                try code_a.appendSlice(allocator, &.{
+                    0x60, arg, 0x60, 0x00, 0x53,
+                    0x60, 0x20, 0x60, 0x20, 0x60, 0x01, 0x60, 0x00,
+                    0x60, 0x00, 0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf2, // CALLCODE
+                    0x60, 0x40, 0x52,
+                });
+            },
+            5 => { // STATICCALL CONTRACT_B (TSTORE inside must fail; TLOAD must succeed!)
+                try code_a.appendSlice(allocator, &.{
+                    0x60, arg, 0x60, 0x00, 0x53,
+                    0x60, 0x20, 0x60, 0x20, 0x60, 0x01, 0x60, 0x00,
+                    0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xfa, // STATICCALL
+                    0x60, 0x40, 0x52,
+                });
+            },
+            else => { // Read slots 0..3 into mem[0..128]
+                try code_a.appendSlice(allocator, &.{
+                    0x60, 0x00, 0x5c, 0x60, 0x00, 0x52,
+                    0x60, 0x01, 0x5c, 0x60, 0x20, 0x52,
+                });
+            },
+        }
+    }
+    // Return TLOAD(0), TLOAD(1), and last call status
+    try code_a.appendSlice(allocator, &.{
+        0x60, 0x00, 0x5c, 0x60, 0x00, 0x52,
+        0x60, 0x01, 0x5c, 0x60, 0x20, 0x52,
+        0x60, 0x60, 0x60, 0x00, 0xf3,
+    });
+
+    // CONTRACT_B: performs TLOAD/TSTORE and optionally REVERTs based on input[0]
+    const code_b: []const u8 = switch (input[0] % 4) {
+        // TLOAD(0) + 1 -> TSTORE(0), RETURN(TLOAD(0))
+        0 => &.{ 0x60, 0x00, 0x5c, 0x60, 0x01, 0x01, 0x80, 0x60, 0x00, 0x5d, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 },
+        // TSTORE(0, 0x77), TSTORE(1, 0x88), then REVERT -> transient writes must roll back!
+        1 => &.{ 0x60, 0x77, 0x60, 0x00, 0x5d, 0x60, 0x88, 0x60, 0x01, 0x5d, 0x60, 0x04, 0x60, 0x00, 0xfd },
+        // Pure TLOAD(0) + RETURN (STATICCALL-safe!)
+        2 => &.{ 0x60, 0x00, 0x5c, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 },
+        // TSTORE(1, 0xaa) + SSTORE(0, TLOAD(0)) + RETURN
+        else => &.{ 0x60, 0xaa, 0x60, 0x01, 0x5d, 0x60, 0x00, 0x5c, 0x60, 0x00, 0x55, 0x60, 0x20, 0x60, 0x00, 0xf3 },
+    };
+
+    try assertDifferentialParity(EvmOsaka, EvmOsakaNoFusion, allocator, code_a.items, code_b, &.{}, 1_000_000, 0, input[1]);
+}
+
+/// Multi-contract CREATE2 collision + EIP-6780 SELFDESTRUCT (same-tx vs pre-existing)
+/// + re-creation across SHANGHAI (pre-6780), CANCUN (6780), and OSAKA (6780).
+pub fn fuzzCreate2SelfDestructMultiFork(_: void, input: []const u8) !void {
+    if (input.len < 4) return;
+    const allocator = fuzz_alloc.get();
+
+    const fork_sel = input[0] % 3;
+    const salt_byte = input[1];
+    const flags = input[2];
+    const seed_byte = input[3];
+
+    var code_a = std.ArrayList(u8).empty;
+    defer code_a.deinit(allocator);
+
+    // Initcode for child deployed via CREATE2:
+    // Runtime code (4 bytes): PUSH1 0xbb, SELFDESTRUCT (60 bb ff -> 3 bytes).
+    // Initcode (11 bytes): PUSH3 0x60bbff, PUSH1 0, MSTORE, PUSH1 3, PUSH1 29, RETURN
+    //   = 62 60 bb ff 60 00 52 60 03 60 1d f3 (12 bytes)
+    try code_a.appendSlice(allocator, &.{
+        0x6b, 0x62, 0x60, 0xbb, 0xff, 0x60, 0x00, 0x52, 0x60, 0x03, 0x60, 0x1d, 0xf3,
+        0x60, 0x00, 0x52, // mem[0..32] has initcode at offset 20..32 (len 12)
+    });
+
+    // 1. First CREATE2 with salt_byte -> pushes created addr
+    try code_a.appendSlice(allocator, &.{
+        0x60, salt_byte, // salt
+        0x60, 0x0c, // size = 12
+        0x60, 0x14, // offset = 20
+        0x60, 0x01, // value = 1 wei
+        0xf5, // CREATE2 -> addr
+        0x80, // DUP1
+        0x60, 0x40, 0x52, // mem[0x40] = addr1
+    });
+
+    // 2. Optionally attempt immediate CREATE2 collision with same salt before selfdestruct
+    if ((flags & 1) != 0) {
+        try code_a.appendSlice(allocator, &.{
+            0x60, salt_byte, 0x60, 0x0c, 0x60, 0x14, 0x60, 0x00, 0xf5, // CREATE2 collision -> must return 0!
+            0x60, 0x60, 0x52,
+        });
+    }
+
+    // 3. Call the same-tx created contract to trigger SELFDESTRUCT (EIP-6780: same-tx MUST destroy!)
+    if ((flags & 2) != 0) {
+        try code_a.appendSlice(allocator, &.{
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+            0x60, 0x40, 0x51, // MLOAD(0x40) = addr1
+            0x61, 0xc3, 0x50, 0xf1, // CALL addr1 -> executes SELFDESTRUCT
+            0x50, // POP success
+        });
+    }
+
+    // 4. Call pre-existing CONTRACT_B (which executes SELFDESTRUCT: destroyed in SHANGHAI, kept in CANCUN/OSAKA!)
+    if ((flags & 4) != 0) {
+        try code_a.appendSlice(allocator, &.{
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+            0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf1,
+            0x50,
+        });
+    }
+
+    // 5. Re-attempt CREATE2 with the same salt (tests collision vs re-creation behavior)
+    if ((flags & 8) != 0) {
+        try code_a.appendSlice(allocator, &.{
+            0x60, salt_byte, 0x60, 0x0c, 0x60, 0x14, 0x60, 0x00, 0xf5,
+            0x60, 0x80, 0x52,
+        });
+    }
+
+    // Check EXTCODESIZE of addr1 and CONTRACT_B and return them
+    try code_a.appendSlice(allocator, &.{
+        0x60, 0x40, 0x51, 0x3b, 0x60, 0xa0, 0x52, // EXTCODESIZE(addr1) -> mem[0xa0]
+        0x60, CONTRACT_B.bytes[19], 0x3b, 0x60, 0xc0, 0x52, // EXTCODESIZE(CONTRACT_B) -> mem[0xc0]
+        0x60, 0xe0, 0x60, 0x00, 0xf3, // RETURN mem[0..0xe0]
+    });
+
+    // Pre-existing CONTRACT_B: SSTORE(0, 0x42) then SELFDESTRUCT(BENEFICIARY)
+    const code_b: []const u8 = &.{ 0x60, 0x42, 0x60, 0x00, 0x55, 0x60, BENEFICIARY.bytes[19], 0xff };
+
+    switch (fork_sel) {
+        0 => try assertDifferentialParity(EvmShanghai, EvmShanghaiNoFusion, allocator, code_a.items, code_b, &.{}, 1_000_000, 0, seed_byte),
+        1 => try assertDifferentialParity(EvmFusionOn, EvmFusionOff, allocator, code_a.items, code_b, &.{}, 1_000_000, 0, seed_byte),
+        else => try assertDifferentialParity(EvmOsaka, EvmOsakaNoFusion, allocator, code_a.items, code_b, &.{}, 1_000_000, 0, seed_byte),
+    }
+}
+
+const transient_corpus: []const []const u8 = &.{
+    &.{ 0, 1, 0, 0x11, 2, 0x01, 3, 0x02, 4, 0x03, 5, 0x04, 1, 0x00 },
+    &.{ 1, 2, 0, 0x22, 3, 0x00, 1, 0x00, 2, 0x01, 6, 0x00 }, // DELEGATECALL + inner REVERT rollback
+    &.{ 2, 3, 0, 0x33, 5, 0x00, 4, 0x01, 1, 0x00 }, // STATICCALL TLOAD
+};
+
+const create2_sd_corpus: []const []const u8 = &.{
+    &.{ 0, 0x01, 0x0f, 0 }, // SHANGHAI: CREATE2 + collision + same-tx SD + pre-existing SD + re-CREATE2
+    &.{ 1, 0x02, 0x0f, 1 }, // CANCUN: EIP-6780 semantics
+    &.{ 2, 0x03, 0x0f, 2 }, // OSAKA: EIP-6780 semantics
+    &.{ 2, 0x04, 0x07, 3 },
+};
+
+test "fuzz multi-contract EIP-1153 transient storage across CALL/DELEGATECALL/CALLCODE/STATICCALL/REVERT" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzTransientStorageMultiContract), .{ .corpus = transient_corpus });
+}
+
+test "fuzz multi-contract CREATE2 collision and EIP-6780 SELFDESTRUCT across SHANGHAI, CANCUN, OSAKA" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzCreate2SelfDestructMultiFork), .{ .corpus = create2_sd_corpus });
 }
