@@ -207,13 +207,50 @@ structure FrameRel (s : State) (b : FrameBuffers) (e : Evm .fusaka Nat) (headroo
   returndataEq : ∀ i (_hi : i < e.returnData.size),
     Memory.load s (returndataBytePtr b i) = .ok (.scalar (.int false 8 (byteAt e.returnData i).toNat))
 
+/-- Exact bijection between Zig's exceptional-halt status codes (`4..9`) and
+    `EthLib.Execution.Evm.EvmError` constructors. -/
+def ExceptionalStatusMatches (status : Nat) (err : EvmError) : Prop :=
+  match err with
+  | .outOfGas              => status = statusOutOfGas
+  | .stackUnderflow        => status = statusStackUnderflow
+  | .stackOverflow         => status = statusStackOverflow
+  | .invalidJumpDest _     => status = statusInvalidJump
+  | .invalidOpcode _       => status = statusInvalidOpcode
+  | .outOfBoundsRead _ _ _ => status = statusOutOfBounds
+  | _                      => False
+
+/-- Memory ranges `(offset, size)` accessed by an in-kernel memory-expanding opcode,
+    or `none` if the current instruction is not one of the 9 in-kernel memory opcodes
+    (or lacks its required stack operands). -/
+def inKernelMemRanges (e : Evm .fusaka Nat) : Option (List (U256 × U256)) :=
+  if e.pc < e.code.size then
+    match (byteAt e.code e.pc).toNat, e.stack.val with
+    | 0x51, start :: _             => some [(start, 32)]
+    | 0x52, start :: _ :: _        => some [(start, 32)]
+    | 0x53, start :: _ :: _        => some [(start, 1)]
+    | 0x5e, dst :: src :: len :: _ => some [(src, len), (dst, len)]
+    | 0xf3, start :: size :: _     => some [(start, size)]
+    | 0xfd, start :: size :: _     => some [(start, size)]
+    | 0x37, dst :: _ :: size :: _  => some [(dst, size)]
+    | 0x39, dst :: _ :: size :: _  => some [(dst, size)]
+    | 0x3e, dst :: _ :: size :: _  => some [(dst, size)]
+    | _, _                         => none
+  else none
+
+/-- Non-vacuous guard for `statusMemCapExceeded`: the current instruction is one of the
+    9 in-kernel memory-expanding opcodes and EthLib's own `extendMemory` strictly exceeds `cap`. -/
+def MemNeedsGrowth (e : Evm .fusaka Nat) (cap : Nat) : Prop :=
+  ∃ ranges, inKernelMemRanges e = some ranges ∧
+    cap < e.memory.size + (extendMemory e.memory.size ranges).expandBy
+
 /-- Step-outcome relation linking a Zean-lifted Zig `evmStep` return `(status, s')`
     directly to `EthLib.Execution.Evm.step .fusaka e`.
 
-    Note on `statusMemCapExceeded`:
-      When a memory-expanding opcode requests a target past the caller-supplied flat buffer
-      `b.memCap`, Zig returns `statusMemCapExceeded` with the caller heap completely unchanged
-      so the host can grow the flat memory buffer and retry the step. -/
+    Every one of the 12 status codes `0..11` has an exact, non-vacuous specification:
+    - `0..3`: exact normal step, `STOP`, `RETURN`, `REVERT` match against `EthLib.step .fusaka`.
+    - `4..9`: exact 1-to-1 `ExceptionalStatusMatches` bijection with `EthLib.EvmError` and gas = 0.
+    - `10`: exact host-opcode yield (`isHostByte (byteAt e.code e.pc) = true`), caller heap unchanged.
+    - `11`: exact memory-capacity yield (`MemNeedsGrowth e b.memCap`), caller heap unchanged. -/
 def StepOutcomeRel (s s' : State) (b : FrameBuffers) (status : Nat) (e : Evm .fusaka Nat)
     (headroom : Nat := 4096) : Prop :=
   if status = statusRunning then
@@ -240,12 +277,13 @@ def StepOutcomeRel (s s' : State) (b : FrameBuffers) (status : Nat) (e : Evm .fu
     e.pc < e.code.size ∧ isHostByte (byteAt e.code e.pc) = true ∧
       FrameRel s' b e headroom ∧ CallerHeapUnchanged s s'
   else if status = statusMemCapExceeded then
-    FrameRel s' b e headroom ∧ CallerHeapUnchanged s s'
+    MemNeedsGrowth e b.memCap ∧ FrameRel s' b e headroom ∧ CallerHeapUnchanged s s'
   else
     -- Exceptional halt (`out_of_gas`, `stack_underflow`, `stack_overflow`,
     -- `invalid_jump`, `invalid_opcode`, `out_of_bounds` for `RETURNDATACOPY`):
-    -- matches `EthLib.Execution.Evm.step .fusaka e = .error err` with gas exhausted (`0`).
-    (∃ err, EthLib.Execution.Evm.step .fusaka e = .error err ∧ ¬ err.aborts) ∧
+    -- exact 1-to-1 match with `EthLib.Execution.Evm.step .fusaka e = .error err` and gas = 0.
+    (∃ err, EthLib.Execution.Evm.step .fusaka e = .error err ∧ ¬ err.aborts ∧
+      ExceptionalStatusMatches status err) ∧
     Memory.load s' (regPtr b regGas) = .ok (.scalar (.int false 64 0))
 
 end GuillotineEthLib.RefinementSpec

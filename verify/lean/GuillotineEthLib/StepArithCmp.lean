@@ -307,11 +307,12 @@ theorem stepOutcomeRel_error {st after : State} {b : FrameBuffers} {status H : N
     (h3 : status ≠ statusRevert) (h10 : status ≠ statusHostOp) (h11 : status ≠ statusMemCapExceeded)
     (hstep : EthLib.Execution.Evm.step .fusaka e = .error err)
     (hnoabort : ¬ err.aborts)
-    (hgas0 : Memory.load after (regPtr b regGas) = .ok (.scalar (.int false 64 0))) :
+    (hgas0 : Memory.load after (regPtr b regGas) = .ok (.scalar (.int false 64 0)))
+    (hmatch : ExceptionalStatusMatches status err := by rfl) :
     StepOutcomeRel st after b status e H := by
   unfold StepOutcomeRel
   simp only [h0, h1, h2, h3, h10, h11, ↓reduceIte]
-  exact ⟨⟨err, hstep, hnoabort⟩, hgas0⟩
+  exact ⟨⟨err, hstep, hnoabort, hmatch⟩, hgas0⟩
 
 theorem frameRel_of_regs_stack_update {st stEnd : State} {b : FrameBuffers} {e : Evm .fusaka Nat}
     {newStack : Stack} {newGas newPc H : Nat}

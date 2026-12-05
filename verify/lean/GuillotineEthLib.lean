@@ -30,6 +30,7 @@ import GuillotineEthLib.StepMemHelpers
 import GuillotineEthLib.StepMemData
 import GuillotineEthLib.StepDataOps
 import GuillotineEthLib.StepRefinement
+import GuillotineEthLib.MemCapAnalysis
 
 /-! ## 1. Zean-captured Zig 0.17.1 AIR decoding correspondence certificates -/
 
@@ -148,3 +149,14 @@ import GuillotineEthLib.StepRefinement
 #audit_proof "GuillotineEthLib.StepRefinement.call_evmRun" from ["GuillotineEthLib.StepRefinement"]
 #audit_proof "GuillotineEthLib.StepRefinement.zig_evm_run_refines_ethlib" from ["GuillotineEthLib.StepRefinement"]
 #audit_proof "GuillotineEthLib.StepRefinement.zig_evm_run_fuel_refines_ethlib" from ["GuillotineEthLib.StepRefinement"]
+
+/-! ## 4. Quadratic memory-gas bounds, host-field locality, and universal budget conservation -/
+
+#audit_proof "GuillotineEthLib.MemCapAnalysis.memoryGasCost_past_maxAlignedMemCap" from ["GuillotineEthLib.MemCapAnalysis"]
+#audit_proof "GuillotineEthLib.MemCapAnalysis.extendMemory_cost_and_aligned" from ["GuillotineEthLib.MemCapAnalysis"]
+#audit_proof "GuillotineEthLib.MemCapAnalysis.extendMemory_covers" from ["GuillotineEthLib.MemCapAnalysis"]
+#audit_proof "GuillotineEthLib.MemCapAnalysis.memNeedsGrowth_gas_lower_bound" from ["GuillotineEthLib.MemCapAnalysis"]
+#audit_proof "GuillotineEthLib.MemCapAnalysis.memNeedsGrowth_implies_ethlib_outOfGas" from ["GuillotineEthLib.MemCapAnalysis"]
+#audit_proof "GuillotineEthLib.MemCapAnalysis.mainnet_memNeedsGrowth_is_outOfGas" from ["GuillotineEthLib.MemCapAnalysis"]
+#audit_proof "GuillotineEthLib.MemCapAnalysis.inKernel_step_preserves_hostFields" from ["GuillotineEthLib.MemCapAnalysis"]
+#audit_proof "GuillotineEthLib.MemCapAnalysis.ethlib_step_preserves_gas_plus_memCost" from ["GuillotineEthLib.MemCapAnalysis"]

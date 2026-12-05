@@ -1450,8 +1450,11 @@ private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : E
       have hunch : CallerHeapUnchanged st after := fun id hid => by
         rw [cleanupReusing_lookup_lt stP st.nextId id hid, hpres0P id hid]
       refine ⟨11, after, ?_,
-        stepOutcomeRel_memCap (frameRel_of_unchanged hrel (cleanupReusing_valid stP st.nextId hvP)
-          (cleanupReusing_nextAddress_pos st.nextId stP) (cleanupReusing_nextAddress_le hbP) hunch) hunch⟩
+        stepOutcomeRel_memCap
+          (memNeedsGrowth_datacopy hpc (by rw [← hop]; exact hcopyOp) hrel.memAligned hrel.memLeCap hsp3'
+            hszCap.1 (by change b.memCap < dst.toNat + sz.toNat; omega))
+          (frameRel_of_unchanged hrel (cleanupReusing_valid stP st.nextId hvP)
+            (cleanupReusing_nextAddress_pos st.nextId stP) (cleanupReusing_nextAddress_le hbP) hunch) hunch⟩
       apply run_to_136
       apply mc_block
       apply mc_bind (prim_cmp_u_eval (op := .eq)
@@ -1755,8 +1758,11 @@ private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : E
           have hunch0C : CallerHeapUnchanged st (Memory.cleanupReusing st.nextId stC) := fun id hid => by
             rw [cleanupReusing_lookup_lt stC st.nextId id hid, hunchC id (by omega), hpres0P id hid]
           refine ⟨11, Memory.cleanupReusing st.nextId stC, ?_,
-            stepOutcomeRel_memCap (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
-              (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
+            stepOutcomeRel_memCap
+              (memNeedsGrowth_datacopy hpc (by rw [← hop]; exact hcopyOp) hrel.memAligned hrel.memLeCap hsp3'
+                hcap.1 hcap.2)
+              (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
+                (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
           apply mc_bind (prim_mul_nat_eval (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64)))
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [h137_val, u64Val])) (u64_scalar_valid hwords_lt64)) h3w_lt64) (u64_val_hasType h3w_lt64)
           apply mc_bind (prim_add_nat_eval (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64)))

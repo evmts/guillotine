@@ -688,7 +688,7 @@ private theorem stepOutcomeRel_reclaim {sLast st1 : State} {b : FrameBuffers}
           · simp only [h4, ↓reduceIte] at hout ⊢
             by_cases h5 : status = statusMemCapExceeded
             · simp only [h5, ↓reduceIte] at hout ⊢
-              rcases hout with ⟨hr, hunch⟩; exact ⟨hframe_rec hr, hunch⟩
+              rcases hout with ⟨hmg, hr, hunch⟩; exact ⟨hmg, hframe_rec hr, hunch⟩
             · simp only [h5, ↓reduceIte] at hout ⊢; exact hout
 
 /-! ## `fn_evmStep` (id 24) single-step refinement -/
@@ -1683,7 +1683,8 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           show (8 : Nat) ≠ 0 by decide, show (8 : Nat) ≠ 1 by decide, show (8 : Nat) ≠ 2 by decide,
           show (8 : Nat) ≠ 3 by decide, show (8 : Nat) ≠ 10 by decide, show (8 : Nat) ≠ 11 by decide,
           ↓reduceIte]
-        exact ⟨⟨.invalidOpcode (byteAt e.code e.pc), ethlib_step_invalid e hpc hnone_op, by simp [EvmError.aborts]⟩, hgas_after⟩
+        exact ⟨⟨.invalidOpcode (byteAt e.code e.pc), ethlib_step_invalid e hpc hnone_op,
+          by simp [EvmError.aborts], rfl⟩, hgas_after⟩
 
 /-! ## `fn_evm_step` (id 25) top-level single-step refinement -/
 

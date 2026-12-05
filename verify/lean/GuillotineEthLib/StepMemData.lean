@@ -295,12 +295,159 @@ theorem frameRel_of_regs_stack_mem_update {st stEnd : State} {b : FrameBuffers} 
     returndataEq := fun i hi => by rw [returndataBytePtr, load_eq_of_lookup' hlu_rd]; exact hrel.returndataEq i hi
   }
 
+theorem ceil32_ge_self (n : Nat) : n ≤ ceil32 n := by
+  unfold ceil32 WORD_BYTES
+  split <;> omega
+
+theorem ceil32_of_mod_zero {n : Nat} (h : n % 32 = 0) : ceil32 n = n := by
+  unfold ceil32 WORD_BYTES
+  simp [h]
+
+theorem extendMemory_single_gt_cap {cur cap : Nat} {off sz : U256}
+    (hmod : cur % 32 = 0) (hle : cur ≤ cap) (hsz : sz ≠ 0) (hgt : cap < off.toNat + sz.toNat) :
+    cap < cur + (extendMemory cur [(off, sz)]).expandBy := by
+  have hcb : ceil32 cur = cur := ceil32_of_mod_zero hmod
+  have hca : off.toNat + sz.toNat ≤ ceil32 (off.toNat + sz.toNat) := ceil32_ge_self _
+  have hlt : ¬ ceil32 (off.toNat + sz.toNat) ≤ cur := by omega
+  simp only [extendMemory, hsz, ↓reduceIte, hcb, hlt]
+  omega
+
+theorem extendMemory_pair_gt_cap {cur cap : Nat} {src dst len : U256}
+    (hmod : cur % 32 = 0) (hle : cur ≤ cap) (hlen : len ≠ 0)
+    (hgt : cap < max dst.toNat src.toNat + len.toNat) :
+    cap < cur + (extendMemory cur [(src, len), (dst, len)]).expandBy := by
+  have hcb : ceil32 cur = cur := ceil32_of_mod_zero hmod
+  have hcs : src.toNat + len.toNat ≤ ceil32 (src.toNat + len.toNat) := ceil32_ge_self _
+  have hcd : dst.toNat + len.toNat ≤ ceil32 (dst.toNat + len.toNat) := ceil32_ge_self _
+  have hceils_mod : ceil32 (src.toNat + len.toNat) % 32 = 0 := by
+    unfold ceil32 WORD_BYTES; split <;> omega
+  simp only [extendMemory, hlen, ↓reduceIte, hcb]
+  by_cases hs : ceil32 (src.toNat + len.toNat) ≤ cur
+  · simp only [hs, ↓reduceIte, hcb]
+    have hgt_d : ¬ ceil32 (dst.toNat + len.toNat) ≤ cur := by omega
+    simp only [hgt_d, ↓reduceIte]
+    omega
+  · simp only [hs, ↓reduceIte, ceil32_of_mod_zero hceils_mod]
+    by_cases hd : ceil32 (dst.toNat + len.toNat) ≤ ceil32 (src.toNat + len.toNat)
+    · simp only [hd, ↓reduceIte]
+      omega
+    · simp only [hd, ↓reduceIte]
+      omega
+
+theorem memNeedsGrowth_mcopy {e : Evm .fusaka Nat} {cap : Nat}
+    (hpc : e.pc < e.code.size) (hop : (byteAt e.code e.pc).toNat = 94)
+    (hmod : e.memory.size % 32 = 0) (hle : e.memory.size ≤ cap)
+    (hsp : 3 ≤ e.stack.val.length)
+    (hlen : e.stack.val[2]'(by omega) ≠ 0)
+    (hgt : cap < max (e.stack.val[0]'(by omega)).toNat (e.stack.val[1]'(by omega)).toNat +
+      (e.stack.val[2]'(by omega)).toNat) :
+    MemNeedsGrowth e cap := by
+  cases hs : e.stack.val with
+  | nil => simp [hs] at hsp
+  | cons a r1 =>
+    cases r1 with
+    | nil => simp [hs] at hsp
+    | cons b r2 =>
+      cases r2 with
+      | nil => simp [hs] at hsp
+      | cons c rest =>
+        simp only [hs, List.getElem_cons_zero, List.getElem_cons_succ] at hlen hgt
+        exact ⟨[(b, c), (a, c)], by simp [inKernelMemRanges, hpc, hop, hs],
+          extendMemory_pair_gt_cap hmod hle hlen hgt⟩
+
+theorem memNeedsGrowth_mload {e : Evm .fusaka Nat} {cap : Nat}
+    (hpc : e.pc < e.code.size) (hop : (byteAt e.code e.pc).toNat = 81)
+    (hmod : e.memory.size % 32 = 0) (hle : e.memory.size ≤ cap)
+    (hsp : 1 ≤ e.stack.val.length)
+    (hgt : cap < (e.stack.val[0]'(by omega)).toNat + (32 : U256).toNat) :
+    MemNeedsGrowth e cap := by
+  cases hs : e.stack.val with
+  | nil => simp [hs] at hsp
+  | cons a rest =>
+    simp only [hs, List.getElem_cons_zero] at hgt
+    exact ⟨[(a, 32)], by simp [inKernelMemRanges, hpc, hop, hs],
+      extendMemory_single_gt_cap hmod hle (by decide) hgt⟩
+
+theorem memNeedsGrowth_mstore {e : Evm .fusaka Nat} {cap : Nat}
+    (hpc : e.pc < e.code.size) (hop : (byteAt e.code e.pc).toNat = 82)
+    (hmod : e.memory.size % 32 = 0) (hle : e.memory.size ≤ cap)
+    (hsp : 2 ≤ e.stack.val.length)
+    (hgt : cap < (e.stack.val[0]'(by omega)).toNat + (32 : U256).toNat) :
+    MemNeedsGrowth e cap := by
+  cases hs : e.stack.val with
+  | nil => simp [hs] at hsp
+  | cons a r1 =>
+    cases r1 with
+    | nil => simp [hs] at hsp
+    | cons b rest =>
+      simp only [hs, List.getElem_cons_zero] at hgt
+      exact ⟨[(a, 32)], by simp [inKernelMemRanges, hpc, hop, hs],
+        extendMemory_single_gt_cap hmod hle (by decide) hgt⟩
+
+theorem memNeedsGrowth_mstore8 {e : Evm .fusaka Nat} {cap : Nat}
+    (hpc : e.pc < e.code.size) (hop : (byteAt e.code e.pc).toNat = 83)
+    (hmod : e.memory.size % 32 = 0) (hle : e.memory.size ≤ cap)
+    (hsp : 2 ≤ e.stack.val.length)
+    (hgt : cap < (e.stack.val[0]'(by omega)).toNat + (1 : U256).toNat) :
+    MemNeedsGrowth e cap := by
+  cases hs : e.stack.val with
+  | nil => simp [hs] at hsp
+  | cons a r1 =>
+    cases r1 with
+    | nil => simp [hs] at hsp
+    | cons b rest =>
+      simp only [hs, List.getElem_cons_zero] at hgt
+      exact ⟨[(a, 1)], by simp [inKernelMemRanges, hpc, hop, hs],
+        extendMemory_single_gt_cap hmod hle (by decide) hgt⟩
+
+theorem memNeedsGrowth_retrev {e : Evm .fusaka Nat} {cap : Nat}
+    (hpc : e.pc < e.code.size)
+    (hop : (byteAt e.code e.pc).toNat = 243 ∨ (byteAt e.code e.pc).toNat = 253)
+    (hmod : e.memory.size % 32 = 0) (hle : e.memory.size ≤ cap)
+    (hsp : 2 ≤ e.stack.val.length)
+    (hsz : e.stack.val[1]'(by omega) ≠ 0)
+    (hgt : cap < (e.stack.val[0]'(by omega)).toNat + (e.stack.val[1]'(by omega)).toNat) :
+    MemNeedsGrowth e cap := by
+  cases hs : e.stack.val with
+  | nil => simp [hs] at hsp
+  | cons a r1 =>
+    cases r1 with
+    | nil => simp [hs] at hsp
+    | cons b rest =>
+      simp only [hs, List.getElem_cons_zero, List.getElem_cons_succ] at hsz hgt
+      rcases hop with h | h <;>
+        exact ⟨[(a, b)], by simp [inKernelMemRanges, hpc, h, hs],
+          extendMemory_single_gt_cap hmod hle hsz hgt⟩
+
+theorem memNeedsGrowth_datacopy {e : Evm .fusaka Nat} {cap : Nat}
+    (hpc : e.pc < e.code.size)
+    (hop : (byteAt e.code e.pc).toNat = 55 ∨ (byteAt e.code e.pc).toNat = 57 ∨ (byteAt e.code e.pc).toNat = 62)
+    (hmod : e.memory.size % 32 = 0) (hle : e.memory.size ≤ cap)
+    (hsp : 3 ≤ e.stack.val.length)
+    (hsz : e.stack.val[2]'(by omega) ≠ 0)
+    (hgt : cap < (e.stack.val[0]'(by omega)).toNat + (e.stack.val[2]'(by omega)).toNat) :
+    MemNeedsGrowth e cap := by
+  cases hs : e.stack.val with
+  | nil => simp [hs] at hsp
+  | cons a r1 =>
+    cases r1 with
+    | nil => simp [hs] at hsp
+    | cons b r2 =>
+      cases r2 with
+      | nil => simp [hs] at hsp
+      | cons c rest =>
+        simp only [hs, List.getElem_cons_zero, List.getElem_cons_succ] at hsz hgt
+        rcases hop with h | h | h <;>
+          exact ⟨[(a, c)], by simp [inKernelMemRanges, hpc, h, hs],
+            extendMemory_single_gt_cap hmod hle hsz hgt⟩
+
 theorem stepOutcomeRel_memCap {st after : State} {b : FrameBuffers} {e : Evm .fusaka Nat} {H : Nat}
+    (hgrow : MemNeedsGrowth e b.memCap)
     (hrel : FrameRel after b e H) (hunch : CallerHeapUnchanged st after) :
     StepOutcomeRel st after b statusMemCapExceeded e H := by
   unfold StepOutcomeRel
   simp only [statusMemCapExceeded, statusRunning, statusStop, statusRet, statusRevert, statusHostOp]
-  exact ⟨hrel, hunch⟩
+  exact ⟨hgrow, hrel, hunch⟩
 
 theorem stepOutcomeRel_return {st after : State} {b : FrameBuffers} {e e' : Evm .fusaka Nat}
     {off sz H : Nat}
@@ -956,7 +1103,12 @@ theorem call_stepMcopy (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           frameRel_of_unchanged hrel (cleanupReusing_valid stP st.nextId hvP)
             (cleanupReusing_nextAddress_pos st.nextId stP)
             (cleanupReusing_nextAddress_le (hpb_0_P.2 st.nextId (Nat.le_refl _) st.nextAddress hb0)) hunch
-        refine ⟨11, after, by decide, ?_, stepOutcomeRel_memCap hrelA hunch⟩
+        refine ⟨11, after, by decide, ?_,
+          stepOutcomeRel_memCap
+            (memNeedsGrowth_mcopy hpc hop_eq hrel.memAligned hrel.memLeCap (by omega)
+              (by intro h0; change len = 0 at h0; rw [h0] at hlen_gt; simp at hlen_gt)
+              (by change b.memCap < max dst.toNat src.toNat + len.toNat; omega))
+            hrelA hunch⟩
         apply hto60 _ _ rfl
         apply mc_block
         apply mc_bind (u256_cast_from_u64_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [he60_60, u64Val])) (u64_scalar_valid hcap_lt64)) hcap_lt64)
@@ -1085,7 +1237,14 @@ theorem call_stepMcopy (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
             frameRel_of_unchanged hrel (cleanupReusing_valid stCG st.nextId hvCG)
               (cleanupReusing_nextAddress_pos st.nextId stCG)
               (cleanupReusing_nextAddress_le (hpb_0_CG.2 st.nextId (Nat.le_refl _) st.nextAddress hb0)) hunch
-          refine ⟨11, after, by decide, ?_, stepOutcomeRel_memCap hrelA hunch⟩
+          refine ⟨11, after, by decide, ?_,
+            stepOutcomeRel_memCap
+              (memNeedsGrowth_mcopy hpc hop_eq hrel.memAligned hrel.memLeCap (by omega)
+                hcapExc.1 (by
+                  have hmo : maxOff.toNat = max dst.toNat src.toNat := by
+                    dsimp only [maxOff]; split <;> omega
+                  have := hcapExc.2; rw [hmo] at this; exact this))
+              hrelA hunch⟩
           apply hto75 (by decide) hstepsCG
           apply mc_block
           apply mc_bind (prim_cmp_u_eval (op := .ne)
@@ -1730,8 +1889,8 @@ theorem stepOutcomeRel_lift_cleanup {st stP stC : State} {b : FrameBuffers} {e :
           · simp only [h10, ↓reduceIte] at hout ⊢
             by_cases h11 : status = statusMemCapExceeded
             · simp only [h11, ↓reduceIte] at hout ⊢
-              obtain ⟨hfr, hunchC⟩ := hout
-              exact ⟨liftFrame hfr, fun id hid => by
+              obtain ⟨hmg, hfr, hunchC⟩ := hout
+              exact ⟨hmg, liftFrame hfr, fun id hid => by
                 rw [cleanupReusing_lookup_lt stC st.nextId id hid, hunchC id (by have := hpbP.1; omega), hpresP id hid]⟩
             · simp only [h11, ↓reduceIte] at hout ⊢
               obtain ⟨herr, hgas0⟩ := hout
@@ -2379,8 +2538,11 @@ private theorem stepMemory_retrev_core (st st3 : State) (b : FrameBuffers) (e : 
       have hunch0C : CallerHeapUnchanged st (Memory.cleanupReusing st.nextId stC) := fun id hid => by
         rw [cleanupReusing_lookup_lt stC st.nextId id hid, hunchC id (by omega), hpres03 id hid]
       refine ⟨11, Memory.cleanupReusing st.nextId stC, ?_,
-        stepOutcomeRel_memCap (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
-          (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
+        stepOutcomeRel_memCap
+          (memNeedsGrowth_retrev hpc (by rw [← hop]; exact hrr) hrel.memAligned hrel.memLeCap hsp2'
+            hcap.1 hcap.2)
+          (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
+            (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
       apply run_to_134
       apply mc_call hargs_cg hstepsC (u8_val_hasType (by decide))
       apply mc_block
@@ -2845,8 +3007,10 @@ theorem call_stepMemory (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat) (o
         have hunch0C : CallerHeapUnchanged st (Memory.cleanupReusing st.nextId stC) := fun id hid => by
           rw [cleanupReusing_lookup_lt stC st.nextId id hid, hunchC id (by omega), hpres03 id hid]
         refine ⟨11, Memory.cleanupReusing st.nextId stC, ?_,
-          stepOutcomeRel_memCap (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
-            (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
+          stepOutcomeRel_memCap
+            (memNeedsGrowth_mload hpc hop.symm hrel.memAligned hrel.memLeCap hsp1' hcap.2)
+            (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
+              (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
         apply run_prologue _ _ rfl
         apply mc_block
         apply mc_bind (prim_cmp_u_eval (op := .eq)
@@ -3258,8 +3422,10 @@ theorem call_stepMemory (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat) (o
         have hunch0C : CallerHeapUnchanged st (Memory.cleanupReusing st.nextId stC) := fun id hid => by
           rw [cleanupReusing_lookup_lt stC st.nextId id hid, hunchC id (by omega), hpres03 id hid]
         refine ⟨11, Memory.cleanupReusing st.nextId stC, ?_,
-          stepOutcomeRel_memCap (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
-            (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
+          stepOutcomeRel_memCap
+            (memNeedsGrowth_mstore hpc hop.symm hrel.memAligned hrel.memLeCap hsp2' hcap.2)
+            (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
+              (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
         apply run_prologue _ _ rfl
         apply mc_block
         apply mc_bind (prim_cmp_u_eval (op := .eq)
@@ -3702,8 +3868,10 @@ theorem call_stepMemory (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat) (o
         have hunch0C : CallerHeapUnchanged st (Memory.cleanupReusing st.nextId stC) := fun id hid => by
           rw [cleanupReusing_lookup_lt stC st.nextId id hid, hunchC id (by omega), hpres03 id hid]
         refine ⟨11, Memory.cleanupReusing st.nextId stC, ?_,
-          stepOutcomeRel_memCap (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
-            (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
+          stepOutcomeRel_memCap
+            (memNeedsGrowth_mstore8 hpc hop.symm hrel.memAligned hrel.memLeCap hsp2' hcap.2)
+            (frameRel_of_unchanged hrel (cleanupReusing_valid stC st.nextId hvC)
+              (cleanupReusing_nextAddress_pos st.nextId stC) (cleanupReusing_nextAddress_le hbC) hunch0C) hunch0C⟩
         apply run_prologue _ _ rfl
         apply mc_block
         apply mc_bind (prim_cmp_u_eval (op := .eq)
