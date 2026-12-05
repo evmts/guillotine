@@ -6,7 +6,7 @@
 
 An Ethereum Virtual Machine written in Zig, built around a register-passing tailcall dispatch engine.
 
-**Status**: `v0.1.1` (Beta). Passes 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `55` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (24 real Zig kernels), `129` hand-authored Lean 4 theorems across `9` `GuillotineVerify` modules, `101 / 101` SMT proofs (`132` source pins), and `23 / 23` LLVM IR proofs.
+**Status**: `v0.1.1` (Beta). Passes 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `219` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (`55` in `GuillotineZean` + `164` in `GuillotineEthLib` against canonical `ethereum/EthLib`), `246` public (`290` total) hand-authored Lean 4 theorems across `17` `GuillotineVerify` modules, `141 / 141` SMT proofs (`197` source pins), and `40 / 40` LLVM IR proofs.
 
 ## How does it work?
 
@@ -19,7 +19,7 @@ Each opcode handler is a `preserve_none` tailcall (`@call(.always_tail, ...)`, n
 - **Full mainnet hardfork coverage**: Frontier through Prague/Pectra, Osaka/Fusaka (EIP-7702, EIP-7623, EIP-4844, EIP-2537 BLS12-381, EIP-2935, EIP-7951 P256VERIFY, EIP-7610, Osaka CLZ & ModExp), Amsterdam/Glamsterdam, and **Bogotá/Hegotá post-quantum readiness** (`EIP-8141` Frame Transactions `0x06`, `EIP-8250` keyed nonces, `EIP-8288` `ProofVerifier` hook, opt-in PQ precompiles `0x0200`–`0x0204` for FIPS-204 `ML-DSA`, negacyclic `NTT`, and 128-bit Keccak-256 `LeanSphincs` V2, plus Bitwuzla SMT approval proofs; see [Post-Quantum & Hegotá Guide](docs/src/pages/guides/post-quantum.mdx)).
 - **Base, OP Stack & Arbitrum L2 execution**: Base & OP Stack (Bedrock through Jovian) plus experimental Arbitrum Nitro (`src/layer2/`) running on fork-configured Guillotine `Evm` instances, including EIP-2930 access lists, EIP-7702 authorization lists on Isthmus/Jovian, L1 data fees, operator fees, and deposit transactions.
 - **Fast native precompiles**: Pure-Zig GLV + 5×62-bit Safegcd secp256k1 `ECRECOVER` (`26.6 µs`), hardware-accelerated `SHA256` (`0.96 µs`), CIOS-squaring `MODEXP` (`945 µs`), pure-Zig BN254 multi-Miller loop (`459 µs`), all 7 EIP-2537 BLS12-381 ops directly on `blst` (`3.67 µs`), custom `<0.3 ms` `blst` KZG 4844 point-evaluation verifier with lazy setup init, pluggable assembly-backed `aws-lc-rs` `P256VERIFY` (`0x100`) with pure-Zig fallback, ARMv8.2 SHA3 Keccak, opt-in 131k-entry `KeccakCache` (`EvmConfig.enable_keccak_cache`), and SIMD calldata token counting.
-- **Dual Lean `4.35.0` formal verification (Zean + Lean 4) + SMT + LLVM IR**: Direct Zig `0.17.1` AIR → Lean 4 proofs via **Zean** (`verify/zean/`, `verify/lean/GuillotineZean/`, 24 real functions / 55 `#audit_proof`-audited theorems), hand-authored Lean 4 models & executable spec (`verify/lean/GuillotineVerify/` — 9 modules / 129 theorems, `GuillotineSpec/` — 9 modules), 116,384-vector Zig↔Lean differential fuzzer, 101 fail-closed SMT theorems across 132 source pins (`verify/smt/`), and 23 `ReleaseFast` LLVM IR equivalence & poison/UB proofs (`verify/llvm/`).
+- **Dual Lean `4.35.0` formal verification (Zean + EthLib + Lean 4) + SMT + LLVM IR**: Direct Zig `0.17.1` AIR → Lean 4 proofs via **Zean** (`verify/zean/`, `verify/lean/GuillotineZean/` — 24 kernels / 55 `#audit_proof` theorems, plus `verify/lean/GuillotineEthLib/` — 164 `#audit_proof` refinement theorems directly against canonical `ethereum/EthLib` Fusaka including multi-frame `processMessage`/`processCreateMessage` and constructive non-vacuity), hand-authored Lean 4 models & executable spec (`verify/lean/GuillotineVerify/` — 17 modules / 246 public theorems, `GuillotineSpec/` — 9 modules), 116,384-vector Zig↔Lean differential fuzzer, 141 fail-closed SMT theorems across 197 source pins (`verify/smt/`), and 40 `ReleaseFast` LLVM IR equivalence & poison/UB proofs (`verify/llvm/`).
 - **Four supported surfaces**: Native Zig package (`dep.module("evm")`), C ABI v4 (`libguillotine_ffi` + `sdks/c/include/guillotine.h`), EVMC v12 (`zig build evmc`), and TypeScript SDK (`@tevm/guillotine`, Node.js ≥ 20 Node-API + Bun ≥ 1.1 FFI, `353` Bun tests + Node.js E2E + N-API parity).
 - **Three-Tier Adaptive Execution & Deterministic Block-STM**: Tier 0 zero-allocation `preserve_none` TCO cold baseline interpreter (`src/frame/tco_tier0.zig`, `baseline_interpreter.zig`), Tier 1 block-by-block `preserve_none` fused dispatch (`src/frame/block_schedule.zig`, `src/preprocessor/dispatch.zig`), Tier 2 zero-LLVM native AArch64 + x86_64 JIT (`src/jit/`), and opt-in deterministic Block-STM parallel block execution (`src/block/`). See [`docs/performance/THREE-TIER-EXECUTION.md`](docs/performance/THREE-TIER-EXECUTION.md).
 
@@ -136,11 +136,11 @@ $ zig build bench-rust-bridge bench-l2-arbitrum               # remade Rust, CLI
 | --- | --- | --- |
 | Official EEST state tests (`tests@v21.0.3`, fusions ON) | `66,652 / 66,652` (`100.00%`) | `zig build state-tests -Doptimize=ReleaseSafe` |
 | Official EEST state tests (`tests@v21.0.3`, fusions OFF) | `66,652 / 66,652` (`100.00%`) | `zig build state-tests -Doptimize=ReleaseSafe -Devm-enable-fusion=false` |
-| Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs | `24` captured kernels / `55` `#audit_proof` theorems (`0` `sorry`) | `zig build verify-zean` |
-| Hand-authored Lean `4.35.0` proofs & differential fuzzer | `9` proof modules (`129` theorems) + `116,384 / 116,384` (`0` mismatches) | `zig build verify-lean && FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` |
-| SMT bitvector proofs (Bitwuzla + Z3) | `101 / 101` theorems proved (`unsat`, `132` source pins) | `zig build verify-smt` |
-| Full formal verification suite (LLVM IR + SMT + Lean + Zean) | `23 / 23` IR pairs, `101` SMT, `9` Lean & `6` Zean modules | `zig build verify` (`verify-ir`, `verify-smt`, `verify-lean`, `verify-zean`) |
-| Core Zig suites (unit, opcodes, fusions, precompiles, L2, fuzz, JIT) | 100% passing (incl. `14` Zig fuzz targets, AArch64+x86_64 JIT, L2) | `zig build test` |
+| Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs | `55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems (`0` `sorry`) | `zig build verify-zean` |
+| Hand-authored Lean `4.35.0` proofs & differential fuzzer | `17` `GuillotineVerify` modules (`246` public / `290` total theorems) + `116,384 / 116,384` (`0` mismatches) | `zig build verify-lean && FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` |
+| SMT bitvector proofs (Bitwuzla + Z3) | `141 / 141` theorems (+ opcode-table audit, `197` source pins) | `zig build verify-smt` |
+| Full formal verification suite (LLVM IR + SMT + Lean + Zean/EthLib) | `40 / 40` IR pairs, `141` SMT, `17` Lean, `6` Zean & `24` EthLib modules | `zig build verify` (`verify-ir`, `verify-smt`, `verify-lean`, `verify-zean`) |
+| Core Zig suites (unit, opcodes, fusions, precompiles, L2, fuzz, JIT) | 100% passing (incl. `20` Zig fuzz modules / `126` fuzz test blocks, AArch64+x86_64 JIT, L2) | `zig build test` |
 | Multi-threaded havoc fuzz campaign | 0 open crashes (`.fuzz-crashes/`) | `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` |
 | C SDK, EVMC v12 & Rust workspace E2E | 100% passing | `make -f sdks/c/Makefile -o build-core test && zig build test-evmc && cargo test --locked` |
 | TypeScript SDK (`@tevm/guillotine`, Node-API & Bun FFI) | `353` Bun tests + Node.js E2E + N-API parity | `cd sdks/typescript && bun test && npm run test:node && bun run test:napi && bun run test:fuzz` |
@@ -286,6 +286,7 @@ Rather than maintaining stale wrapper packages for every language, Guillotine sh
 
 - Guide: [docs/building-custom-sdks.md](docs/building-custom-sdks.md)
 - Agent skill: [.agents/skills/guillotine-sdk-builder/SKILL.md](.agents/skills/guillotine-sdk-builder/SKILL.md)
+- Rust REVM-compatible adapter (backed by vendored [`guillotine-mini`](https://github.com/evmts/guillotine-mini)): [`evmts/guillotine-rs`](https://github.com/evmts/guillotine-rs)
 
 ## Compiling / Developing
 

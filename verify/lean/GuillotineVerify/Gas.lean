@@ -223,4 +223,26 @@ theorem sloadCost_warm_le_cold (w : Bool) : sloadCost true ≤ sloadCost w := by
 theorem sloadCost_le_cold (w : Bool) : sloadCost w ≤ sloadCost false := by
   cases w <;> decide
 
+/-- EIP-1559 effective gas price: `min(maxFeePerGas, baseFee + maxPriorityFeePerGas)`. -/
+def eip1559EffectiveGasPrice (baseFee maxFee maxPriorityFee : Nat) : Nat :=
+  min maxFee (baseFee + maxPriorityFee)
+
+/-- For every valid EIP-1559 transaction (`baseFee ≤ maxFee`), the effective gas price lies
+    in `[baseFee, maxFee]`, the coinbase priority tip never exceeds `maxPriorityFee`, and
+    `baseFee + priorityTip = effectiveGasPrice` (exact wei conservation per unit of gas). -/
+theorem eip1559_effectiveGasPrice_invariants (baseFee maxFee maxPriorityFee : Nat)
+    (hvalid : baseFee ≤ maxFee) :
+    let eff := eip1559EffectiveGasPrice baseFee maxFee maxPriorityFee
+    let tip := eff - baseFee
+    baseFee ≤ eff ∧ eff ≤ maxFee ∧ tip ≤ maxPriorityFee ∧ baseFee + tip = eff := by
+  unfold eip1559EffectiveGasPrice
+  omega
+
+/-- EIP-1559 effective gas price is monotone in `baseFee`, `maxFee`, and `maxPriorityFee`. -/
+theorem eip1559_effectiveGasPrice_mono (b1 b2 m1 m2 p1 p2 : Nat)
+    (hb : b1 ≤ b2) (hm : m1 ≤ m2) (hp : p1 ≤ p2) :
+    eip1559EffectiveGasPrice b1 m1 p1 ≤ eip1559EffectiveGasPrice b2 m2 p2 := by
+  unfold eip1559EffectiveGasPrice
+  omega
+
 end GuillotineVerify.Gas

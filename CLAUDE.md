@@ -231,7 +231,7 @@ zig build test-unit -Dtest-filter='stack'
 - `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=N --threads=M` - Multi-threaded havoc fuzz campaign; failing inputs land in `.fuzz-crashes/`
 - `zig build test-jit` - Native JIT tests (`src/jit`)
 - `zig build state-tests` - Official EEST state fixtures (`scripts/fetch-eest-fixtures.sh` first)
-- `zig build verify-zean` - Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`verify/lean/GuillotineZean`, 24 functions / 55 `#audit_proof` theorems; set `ZEAN_BIN` + `ZEAN_TOOLCHAIN` to also enforce `zean --check` AIR freshness)
+- `zig build verify-zean` - Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`verify/lean/GuillotineZean`, 24 functions / 55 `#audit_proof` theorems + `verify/lean/GuillotineEthLib`, 164 `#audit_proof` canonical `ethereum/EthLib` refinement theorems; set `ZEAN_BIN` + `ZEAN_TOOLCHAIN` to also enforce `zean --check` AIR freshness)
 - `zig build verify-lean` - Hand-authored Lean `4.35.0` proofs & executable spec (`verify/lean/GuillotineVerify` + `GuillotineSpec`)
 - `zig build verify-smt` - Bitwuzla/Z3 SMT proofs (`model_pins.json` must exist; refresh with `--update-pins` after review)
 
@@ -494,7 +494,7 @@ Key Steps:
   test-precompiles             Run precompile integration tests (SHA256..KZG point evaluation)
   test-fusions                 Run focused fusion tests (unit + dispatch + differential)
   test-layer2                  Run Layer 2 (OP Stack, Base & Arbitrum) unit tests
-  test-fuzz                    Run all 14 Zig fuzz targets (--fuzz on Linux for coverage-guided fuzzing)
+  test-fuzz                    Run all 20 Zig fuzz modules / 126 test blocks (--fuzz on Linux for coverage-guided fuzzing)
   fuzz-campaign                Run the multi-threaded fuzz campaign (-- --seconds=N --threads=M)
   test-jit                     Run native AArch64 & x86_64 JIT tests (src/jit, test/jit)
   test-evmc                    Run EVMC ABI v12 integration tests
@@ -507,7 +507,7 @@ Key Steps:
   bench-jit                    Run the JIT compile-side benchmark
   test-bench                   Check benchmark statistics, CLI, and workload construction
   shared / static / evmc / napi  Build C FFI shared/static, EVMC v12, and Node-API libraries
-  verify / verify-smt / verify-ir / verify-lean / verify-zean   Formal verification suite (24 Zean kernels / 55 audited theorems, 9 GuillotineVerify modules / 129 theorems, 101 SMT proofs / 132 pins, 23 LLVM IR pairs)
+  verify / verify-smt / verify-ir / verify-lean / verify-zean   Formal verification suite (55 Zean + 164 EthLib audited theorems, 17 GuillotineVerify modules / 246 public theorems, 141 SMT proofs / 197 pins, 40 LLVM IR pairs)
 
 Options:
   --release[=mode]             Release mode: fast, safe, small

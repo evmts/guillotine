@@ -136,7 +136,7 @@
           "type": "hero",
           "title": "Guillotine",
           "tagline": "An ultra-fast, formally verified Ethereum Virtual Machine written in Zig 0.17.1 with register-passing tailcall dispatch.",
-          "text": "Passes 66,652 / 66,652 official Ethereum Execution Spec Tests (Frontier through Osaka), 55 Zean Lean 4 proofs, 101 SMT theorems, 23 LLVM IR proofs, and ships native Zig, C ABI, EVMC v12, and Node-API / Bun TypeScript surfaces.",
+          "text": "Passes 66,652 / 66,652 official Ethereum Execution Spec Tests (Frontier through Osaka), 219 audited Zean and EthLib Lean 4 proofs, 141 SMT theorems, 40 LLVM IR proofs, and ships native Zig, C ABI, EVMC v12, and Node-API / Bun TypeScript surfaces.",
           "install": "zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz",
           "actions": [
             {
@@ -161,7 +161,7 @@
           "type": "code",
           "file": "execute.zig",
           "language": "zig",
-          "code": "const std = @import(\"std\");\nconst evm = @import(\"evm\");\nconst primitives = @import(\"voltaire\");\n\npub fn main() !void {\n    var gpa = std.heap.GeneralPurposeAllocator(.{}){};\n    defer _ = gpa.deinit();\n    const allocator = gpa.allocator();\n\n    var db = evm.Database.init(allocator);\n    defer db.deinit();\n\n    const code = [_]u8{ 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };\n    const target = try primitives.Address.fromHex(\n        \"0x2000000000000000000000000000000000000002\",\n    );\n    try db.set_code(target.bytes, &code);\n\n    var instance = try evm.MainnetEvm.init(allocator, &db, .{}, .{}, 0, null);\n    defer instance.deinit();\n    const res = instance.call(.{ .call = .{\n        .caller = @splat(0),\n        .to = target.bytes,\n        .value = 0,\n        .input = &.{},\n        .gas = 100_000,\n    } });\n    std.debug.print(\"success={} output={x}\\n\", .{ res.success, res.output });\n}"
+          "code": "const std = @import(\"std\");\nconst evm = @import(\"evm\");\nconst voltaire = @import(\"voltaire\");\n\npub fn main() !void {\n    var gpa = std.heap.DebugAllocator(.{}){};\n    defer _ = gpa.deinit();\n    const allocator = gpa.allocator();\n\n    var db = evm.Database.init(allocator);\n    defer db.deinit();\n\n    const target = voltaire.Address.fromU256(0xc0);\n    const code = [_]u8{ 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };\n    const code_hash = try db.set_code(&code);\n    var acct = evm.Account.zero();\n    acct.code_hash = code_hash;\n    try db.set_account(target.bytes, acct);\n\n    var instance = try evm.MainnetEvm.init(allocator, &db, .{}, .{}, 0, voltaire.ZERO_ADDRESS);\n    defer instance.deinit();\n    var res = instance.call(.{ .call = .{\n        .caller = voltaire.ZERO_ADDRESS,\n        .to = target,\n        .value = 0,\n        .input = &.{},\n        .gas = 100_000,\n    } });\n    defer res.deinit(allocator);\n    std.debug.print(\"success={} output={x}\\n\", .{ res.success, res.output });\n}"
         },
         {
           "type": "stats",
@@ -175,7 +175,7 @@
               "label": "Cross-EVM warm geomean (#1 on 25/25, 1.06s 100-block 1T)"
             },
             {
-              "value": "55 Zean + 101 SMT",
+              "value": "219 Zean + 141 SMT",
               "label": "Machine-checked Lean 4 & SMT formal proofs"
             },
             {
@@ -222,7 +222,7 @@
             },
             {
               "title": "Fast native precompiles",
-              "text": "Pure-Zig secp256k1 ECRECOVER at 0.171 ms, adaptive Montgomery MODEXP, BN254 GLV, BLS12-381 via blst, KZG 4844, and SIMD calldata counting.",
+              "text": "Pure-Zig secp256k1 ECRECOVER at 26.6 µs, adaptive Montgomery MODEXP, BN254 GLV, BLS12-381 via blst, KZG 4844, and SIMD calldata counting.",
               "label": "Crypto",
               "url": "https://guillotine.tevm.sh/guides/benchmarks-and-jit"
             },

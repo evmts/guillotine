@@ -5,11 +5,11 @@
     "path": "docs/src/pages/status.mdx",
     "digest": "9c33ab35ab4429940207b23bdbed9f88bc369fc6b76d5f22757b3e42fd0165ce"
   },
-  "closure": "0a13632cb88117ee577e22412a74c471c085fa14617b8625078978474a8bc114",
+  "closure": "3a4c8982666f285983bb6db950fea02d7f0b3846176247dfc1070c4517323c56",
   "inputs": [
     {
       "path": "src/layer2/README.md",
-      "digest": "e29ce9cb3c1f5b5a110633c21530ec1c8b88a64c3072154c208d267b1dfc96af"
+      "digest": "ca58c17646e91dd8775c183f7ee588867308c22764188645a136352a53fdea3f"
     },
     {
       "path": "src/layer2/arbitrum/chain_config.zig",

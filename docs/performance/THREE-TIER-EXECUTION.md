@@ -132,7 +132,7 @@ Every tier MUST satisfy Guillotine's zero-tolerance mission-critical correctness
    - Tier 1 fused & unfused (`ReleaseSafe` + `ReleaseFast`),
    - Tier 2 JIT enabled (`enable_jit = true`, `jit_hot_threshold = 1`).
 2. **100-Block Mainnet Parity:** `29,560 / 29,560` (`100.00%`, `0` gas diff across `2,973,053,521` gas) in cold, warm, JIT, and parallel modes.
-3. **Differential Fuzz & Formal Proofs:** `zig build test`, `test-jit`, `test-fuzz` (`14` targets), `test-lean-diff` (`116,384 / 116,384`), `verify-zean` (`55` `#audit_proof` theorems), `verify-lean` (`9` `GuillotineVerify` modules / `129` theorems), `verify-smt` (`101 / 101`, `132` pins), and `verify-ir` (`23 / 23`) all green with zero `@panic`/`unreachable`/`catch {}`.
+3. **Differential Fuzz & Formal Proofs:** `zig build test`, `test-jit`, `test-fuzz` (`20` modules / `126` test blocks), `test-lean-diff` (`116,384 / 116,384`), `verify-zean` (`55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems), `verify-lean` (`17` `GuillotineVerify` modules / `246` public theorems), `verify-smt` (`141` theorems, `197` pins), and `verify-ir` (`40 / 40`) all green with zero `@panic`/`unreachable`/`catch {}`.
 
 ### Measured Benchmarks (Commit `e2a19f64`, `ReleaseFast`, 3 Interleaved Rounds)
 

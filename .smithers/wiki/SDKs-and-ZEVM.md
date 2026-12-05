@@ -21,6 +21,7 @@ For Python, Go, Rust, Swift, or Kotlin bindings, use the Custom SDK Builder skil
 - **`evmts/voltaire`** (`https://smithers.sh/evmts/voltaire`): Supplies core Ethereum primitives and native cryptography (`blst`, `c-kzg-4844`, `libcrypto_wrappers.a`) vendored into `lib/voltaire/`.
 - **`evmts/zevm`** (`https://smithers.sh/evmts/zevm`): Embeddable Zig Ethereum node with JSON-RPC, beacon light client, and N-API bindings sharing the same `smthrs` incremental graph and `build.smithers.sh` cloud object store.
 - **`evmts/guillotine-mini`**: Standalone readable reference EVM for spec clarity and cross-checking.
+- **`evmts/guillotine-rs`**: REVM 30-compatible Rust EVM adapter backed by vendored `guillotine-mini`.
 
 All agents operating across these repositories connect to their respective `https://smithers.sh/evmts/<repo>/mcp` endpoints using one-time PKCE auth (`scripts/smithers-auth.mjs`) to create issues, draft TODOs, inspect PRs, and land stacked changesets cleanly (`[[Trust-Model-and-Factory]]`).
 

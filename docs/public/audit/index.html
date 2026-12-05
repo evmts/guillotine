@@ -496,8 +496,8 @@
       <a class="lh-gauge-card" href="#cat-footprint" data-category="footprint">
         <svg class="lh-gauge-svg lh-band-fail" width="96" height="96" viewBox="0 0 120 120" aria-hidden="true">
     <circle class="lh-gauge-base" cx="60" cy="60" r="48" />
-    <circle class="lh-gauge-arc" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="186.99" transform="rotate(-90 60 60)" />
-    <text class="lh-gauge-num" x="60" y="66" text-anchor="middle">38</text>
+    <circle class="lh-gauge-arc" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="190.00" transform="rotate(-90 60 60)" />
+    <text class="lh-gauge-num" x="60" y="66" text-anchor="middle">37</text>
   </svg>
         <div class="lh-gauge-label">Footprint &amp; Modularity</div>
         <div class="lh-gauge-sub">2 audits</div>
@@ -549,10 +549,10 @@
         </div>
         <div class="opp-list">
           
-            <a class="opp-row" href="#metric-safety-rust-unsafe-blocks">
+            <a class="opp-row" href="#metric-style-line-length">
               <div class="opp-meta">
-                <span class="opp-cat">safety</span>
-                <span class="opp-name">rust-unsafe-blocks (lib/foundry-compilers/src/lib.rs)</span>
+                <span class="opp-cat">style</span>
+                <span class="opp-name">line-length (56 items)</span>
               </div>
               <div class="opp-bar-wrap">
                 <div class="opp-bar" style="width:100%"></div>
@@ -560,10 +560,10 @@
               <div class="opp-gain">+4 pts</div>
             </a>
 
-            <a class="opp-row" href="#metric-style-line-length">
+            <a class="opp-row" href="#metric-safety-rust-unsafe-blocks">
               <div class="opp-meta">
-                <span class="opp-cat">style</span>
-                <span class="opp-name">line-length (48 items)</span>
+                <span class="opp-cat">safety</span>
+                <span class="opp-name">rust-unsafe-blocks (lib/foundry-compilers/src/lib.rs)</span>
               </div>
               <div class="opp-bar-wrap">
                 <div class="opp-bar" style="width:100%"></div>
@@ -588,9 +588,9 @@
                 <span class="opp-name">function-length (26 items)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:100%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+4 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -599,9 +599,9 @@
                 <span class="opp-name">file-lines (src/evm.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -610,20 +610,9 @@
                 <span class="opp-name">file-lines (src/storage/database.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
-            </a>
-
-            <a class="opp-row" href="#metric-footprint-file-lines">
-              <div class="opp-meta">
-                <span class="opp-cat">footprint</span>
-                <span class="opp-name">file-lines (src/tracer/minimal_frame.zig)</span>
-              </div>
-              <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
-              </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -632,20 +621,31 @@
                 <span class="opp-name">file-lines (src/jit/x86_64_lower.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
               <div class="opp-meta">
                 <span class="opp-cat">footprint</span>
-                <span class="opp-name">file-lines (src/bytecode/bytecode.zig)</span>
+                <span class="opp-name">file-lines (src/tracer/minimal_frame.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
+            </a>
+
+            <a class="opp-row" href="#metric-footprint-file-lines">
+              <div class="opp-meta">
+                <span class="opp-cat">footprint</span>
+                <span class="opp-name">file-lines (src/layer2/evm_host.zig)</span>
+              </div>
+              <div class="opp-bar-wrap">
+                <div class="opp-bar" style="width:25%"></div>
+              </div>
+              <div class="opp-gain">+1 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -654,9 +654,20 @@
                 <span class="opp-name">file-lines (src/evm_c_api.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
+            </a>
+
+            <a class="opp-row" href="#metric-footprint-file-lines">
+              <div class="opp-meta">
+                <span class="opp-cat">footprint</span>
+                <span class="opp-name">file-lines (src/bytecode/bytecode.zig)</span>
+              </div>
+              <div class="opp-bar-wrap">
+                <div class="opp-bar" style="width:25%"></div>
+              </div>
+              <div class="opp-gain">+1 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -665,9 +676,9 @@
                 <span class="opp-name">file-lines (src/instructions/handlers_system.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -676,9 +687,9 @@
                 <span class="opp-name">file-lines (src/eips_and_hardforks/eips.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -687,20 +698,9 @@
                 <span class="opp-name">file-lines (src/frame/tco_tier0.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
-            </a>
-
-            <a class="opp-row" href="#metric-footprint-file-lines">
-              <div class="opp-meta">
-                <span class="opp-cat">footprint</span>
-                <span class="opp-name">file-lines (src/instructions/handlers_context.zig)</span>
-              </div>
-              <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
-              </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
             </a>
 
             <a class="opp-row" href="#metric-footprint-file-lines">
@@ -709,9 +709,9 @@
                 <span class="opp-name">file-lines (src/instructions/handlers_storage.zig)</span>
               </div>
               <div class="opp-bar-wrap">
-                <div class="opp-bar" style="width:75%"></div>
+                <div class="opp-bar" style="width:25%"></div>
               </div>
-              <div class="opp-gain">+3 pts</div>
+              <div class="opp-gain">+1 pts</div>
             </a>
         </div>
       </section>
@@ -729,18 +729,18 @@
           </div>
           <div class="kpi-box">
             <div class="kpi-label">Lean 4 Theorems</div>
-            <div class="kpi-val lh-text-pass">258</div>
-            <div class="kpi-sub">33 / 33 pass (zero sorry)</div>
+            <div class="kpi-val lh-text-pass">810</div>
+            <div class="kpi-sub">69 / 69 pass (zero sorry)</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">SMT-LIB2 Proofs</div>
-            <div class="kpi-val">136</div>
+            <div class="kpi-val">200</div>
             <div class="kpi-sub">Bitwuzla & Z3 pinned</div>
           </div>
           <div class="kpi-box">
             <div class="kpi-label">Lean Diff Vectors</div>
             <div class="kpi-val lh-text-pass">116,384 / 116,384</div>
-            <div class="kpi-sub">Inline Zig tests 98.50%</div>
+            <div class="kpi-sub">Inline Zig tests 97.70%</div>
           </div>
         </div>
       </section>
@@ -817,7 +817,7 @@
       <div class="changes-grid"><div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
               <span class="change-metric">safety/zig-assertion-density</span>
-              <span class="change-val">0.87 -&gt; 0.54</span>
+              <span class="change-val">0.87 -&gt; 0.49</span>
             </div>
 <div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
@@ -837,7 +837,7 @@
 <div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
               <span class="change-metric">style/function-length src/evm_c_api.zig</span>
-              <span class="change-val">79 -&gt; 86</span>
+              <span class="change-val">79 -&gt; 114</span>
             </div>
 <div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
@@ -927,12 +927,22 @@
 <div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
               <span class="change-metric">style/function-length src/jit/jit_mem.zig</span>
-              <span class="change-val">36 -&gt; 40</span>
+              <span class="change-val">36 -&gt; 49</span>
+            </div>
+<div class="change-pill">
+              <span class="delta-tag delta-worse">worse</span>
+              <span class="change-metric">style/function-length src/layer2/base/hardforks.zig</span>
+              <span class="change-val">15 -&gt; 27</span>
+            </div>
+<div class="change-pill">
+              <span class="delta-tag delta-worse">worse</span>
+              <span class="change-metric">style/function-length src/layer2/base/precompiles.zig</span>
+              <span class="change-val">6 -&gt; 18</span>
             </div>
 <div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
               <span class="change-metric">style/function-length src/layer2/evm_host.zig</span>
-              <span class="change-val">149 -&gt; 159</span>
+              <span class="change-val">149 -&gt; 173</span>
             </div>
 <div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
@@ -946,23 +956,13 @@
             </div>
 <div class="change-pill">
               <span class="delta-tag delta-worse">worse</span>
+              <span class="change-metric">style/function-length src/layer2/optimism/spec.zig</span>
+              <span class="change-val">13 -&gt; 17</span>
+            </div>
+<div class="change-pill">
+              <span class="delta-tag delta-worse">worse</span>
               <span class="change-metric">style/function-length src/log.zig</span>
-              <span class="change-val">725 -&gt; 792</span>
-            </div>
-<div class="change-pill">
-              <span class="delta-tag delta-worse">worse</span>
-              <span class="change-metric">style/function-length src/modules.build.zig</span>
-              <span class="change-val">98 -&gt; 106</span>
-            </div>
-<div class="change-pill">
-              <span class="delta-tag delta-worse">worse</span>
-              <span class="change-metric">style/function-length src/native_stack.zig</span>
-              <span class="change-val">20 -&gt; 27</span>
-            </div>
-<div class="change-pill">
-              <span class="delta-tag delta-worse">worse</span>
-              <span class="change-metric">style/function-length src/opcodes/opcode_synthetic.zig</span>
-              <span class="change-val">20 -&gt; 31</span>
+              <span class="change-val">725 -&gt; 799</span>
             </div></div>
     </section>
 
@@ -1007,7 +1007,7 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">200 / 201 pass</span>
+                <span class="metric-pill lh-text-pass">218 / 219 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
@@ -1037,14 +1037,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">201 / 201 pass</span>
+                <span class="metric-pill lh-text-pass">219 / 219 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 201 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 219 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
@@ -1058,14 +1058,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">201 / 201 pass</span>
+                <span class="metric-pill lh-text-pass">219 / 219 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 201 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 219 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
@@ -1079,10 +1079,10 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-average">0.54</span>
+                <span class="metric-pill lh-text-average">0.49</span>
                 <span class="metric-target">Target &gt;= 25</span>
                 <span class="metric-weight">w1</span>
-                <span class="metric-score lh-pill-average">53</span>
+                <span class="metric-score lh-pill-average">52</span>
               </div>
             </summary>
             <div class="audit-body">
@@ -1172,18 +1172,18 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">227 / 227 pass</span>
+                <span class="metric-pill lh-text-pass">245 / 245 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 227 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 245 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
-          <details class="audit-item" id="metric-style-function-length" data-band="average" data-search="style function-length function length keep every production zig runtime function at or below 70 lines (tigerstyle limit), decompose large handlers. src/tracer/minimal_frame.zig src/log.zig src/preprocessor/dispatch_pretty_print.zig src/jit/x86_64_lower.zig src/bytecode/bytecode_stats.zig src/preprocessor/dispatch_opcode_data.zig src/bytecode/bytecode_bench_simple.zig src/layer2/evm_host.zig src/frame/frame_handlers.zig src/tx_runner.zig src/trie/hash_builder_complete.zig src/tracer/tracer.zig src/jit/x86_64_codegen.zig src/layer2/arbitrum/host_frame.zig src/modules.build.zig src/layer2/executor.zig src/jit/ops.zig src/jit/fast_paths.zig src/provider/config.zig src/evm_c_api.zig src/evm_c_api_block.zig src/provider/provider.zig src/evmc_c_api.zig src/jit/analysis.zig src/trie/proof.zig src/provider/transport/json_rpc.zig" open>
+          <details class="audit-item" id="metric-style-function-length" data-band="average" data-search="style function-length function length keep every production zig runtime function at or below 70 lines (tigerstyle limit), decompose large handlers. src/tracer/minimal_frame.zig src/log.zig src/preprocessor/dispatch_pretty_print.zig src/jit/x86_64_lower.zig src/bytecode/bytecode_stats.zig src/preprocessor/dispatch_opcode_data.zig src/tx_runner.zig src/layer2/evm_host.zig src/bytecode/bytecode_bench_simple.zig src/frame/frame_handlers.zig src/trie/hash_builder_complete.zig src/jit/x86_64_codegen.zig src/jit/ops.zig src/tracer/tracer.zig src/evm_c_api.zig src/layer2/arbitrum/host_frame.zig src/modules.build.zig src/jit/analysis.zig src/layer2/executor.zig src/jit/fast_paths.zig src/provider/config.zig src/evmc_c_api.zig src/evm_c_api_block.zig src/provider/provider.zig src/trie/proof.zig src/provider/transport/json_rpc.zig" open>
             <summary class="audit-summary">
               <div class="audit-left">
                 <span class="lh-shape lh-shape-average" title="Needs improvement (50 to 89)" aria-label="Average"></span>
@@ -1193,10 +1193,10 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-average">103</span>
+                <span class="metric-pill lh-text-average">104</span>
                 <span class="metric-target">Target &lt;= 70</span>
                 <span class="metric-weight">w2</span>
-                <span class="metric-score lh-pill-average">80</span>
+                <span class="metric-score lh-pill-average">79</span>
               </div>
             </summary>
             <div class="audit-body">
@@ -1205,13 +1205,13 @@
                   <tbody>
                     <tr>
                           <td class="mono">src/tracer/minimal_frame.zig</td>
-                          <td class="mono">1182</td>
-                          <td>executeOpcode() is 1182 lines (TigerStyle limit 70)</td>
+                          <td class="mono">1325</td>
+                          <td>executeOpcode() is 1325 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/log.zig</td>
-                          <td class="mono">792</td>
-                          <td>before_instruction() is 792 lines (TigerStyle limit 70)</td>
+                          <td class="mono">799</td>
+                          <td>before_instruction() is 799 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/preprocessor/dispatch_pretty_print.zig</td>
@@ -1220,8 +1220,8 @@
                         </tr>
 <tr>
                           <td class="mono">src/jit/x86_64_lower.zig</td>
-                          <td class="mono">373</td>
-                          <td>binaryCg() is 373 lines (TigerStyle limit 70)</td>
+                          <td class="mono">442</td>
+                          <td>binaryCg() is 442 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/bytecode/bytecode_stats.zig</td>
@@ -1230,8 +1230,18 @@
                         </tr>
 <tr>
                           <td class="mono">src/preprocessor/dispatch_opcode_data.zig</td>
-                          <td class="mono">232</td>
-                          <td>getOpData() is 232 lines (TigerStyle limit 70)</td>
+                          <td class="mono">239</td>
+                          <td>getOpData() is 239 lines (TigerStyle limit 70)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/tx_runner.zig</td>
+                          <td class="mono">211</td>
+                          <td>executeFrameTx() is 211 lines (TigerStyle limit 70)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/layer2/evm_host.zig</td>
+                          <td class="mono">173</td>
+                          <td>runFrame() is 173 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/bytecode/bytecode_bench_simple.zig</td>
@@ -1239,19 +1249,9 @@
                           <td>main() is 162 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
-                          <td class="mono">src/layer2/evm_host.zig</td>
-                          <td class="mono">159</td>
-                          <td>runFrame() is 159 lines (TigerStyle limit 70)</td>
-                        </tr>
-<tr>
                           <td class="mono">src/frame/frame_handlers.zig</td>
-                          <td class="mono">147</td>
-                          <td>getOpcodeHandlers() is 147 lines (TigerStyle limit 70)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/tx_runner.zig</td>
-                          <td class="mono">147</td>
-                          <td>executeTxWithOptions() is 147 lines (TigerStyle limit 70)</td>
+                          <td class="mono">156</td>
+                          <td>getOpcodeHandlers() is 156 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/trie/hash_builder_complete.zig</td>
@@ -1259,14 +1259,24 @@
                           <td>next() is 134 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
-                          <td class="mono">src/tracer/tracer.zig</td>
-                          <td class="mono">130</td>
-                          <td>recordSteps() is 130 lines (TigerStyle limit 70)</td>
-                        </tr>
-<tr>
                           <td class="mono">src/jit/x86_64_codegen.zig</td>
                           <td class="mono">126</td>
                           <td>emitBlock() is 126 lines (TigerStyle limit 70)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/jit/ops.zig</td>
+                          <td class="mono">124</td>
+                          <td>emitBinary() is 124 lines (TigerStyle limit 70)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/tracer/tracer.zig</td>
+                          <td class="mono">117</td>
+                          <td>recordFusedSteps() is 117 lines (TigerStyle limit 70)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/evm_c_api.zig</td>
+                          <td class="mono">114</td>
+                          <td>executeTxOnInstance() is 114 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/layer2/arbitrum/host_frame.zig</td>
@@ -1279,14 +1289,14 @@
                           <td>createModules() is 106 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
+                          <td class="mono">src/jit/analysis.zig</td>
+                          <td class="mono">104</td>
+                          <td>analyze() is 104 lines (TigerStyle limit 70)</td>
+                        </tr>
+<tr>
                           <td class="mono">src/layer2/executor.zig</td>
                           <td class="mono">103</td>
                           <td>execute() is 103 lines (TigerStyle limit 70)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/jit/ops.zig</td>
-                          <td class="mono">102</td>
-                          <td>emitBinary() is 102 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/jit/fast_paths.zig</td>
@@ -1299,9 +1309,9 @@
                           <td>initWithOptions() is 88 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
-                          <td class="mono">src/evm_c_api.zig</td>
-                          <td class="mono">86</td>
-                          <td>execute() is 86 lines (TigerStyle limit 70)</td>
+                          <td class="mono">src/evmc_c_api.zig</td>
+                          <td class="mono">85</td>
+                          <td>executeForFork() is 85 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/evm_c_api_block.zig</td>
@@ -1312,16 +1322,6 @@
                           <td class="mono">src/provider/provider.zig</td>
                           <td class="mono">82</td>
                           <td>call() is 82 lines (TigerStyle limit 70)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/evmc_c_api.zig</td>
-                          <td class="mono">78</td>
-                          <td>executeForFork() is 78 lines (TigerStyle limit 70)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/jit/analysis.zig</td>
-                          <td class="mono">73</td>
-                          <td>shapeOf() is 73 lines (TigerStyle limit 70)</td>
                         </tr>
 <tr>
                           <td class="mono">src/trie/proof.zig</td>
@@ -1338,7 +1338,7 @@
             </div>
           </details>
 
-          <details class="audit-item" id="metric-style-line-length" data-band="average" data-search="style line-length line length keep production zig lines at or below 120 characters (tigerstyle limit). src/block/parallel_executor.zig src/block/settle.zig src/block/speculative_db.zig src/bytecode/bytecode.zig src/eips_and_hardforks/eips.zig src/evm.zig src/evm_arena_allocator.zig src/evm_c_api.zig src/evm_c_api_block.zig src/frame/baseline_interpreter.zig src/frame/block_schedule.zig src/frame/call_result.zig src/frame/frame.zig src/frame/frame_config.zig src/frame/tco_tier0.zig src/instructions/handlers_context.zig src/instructions/handlers_jump.zig src/instructions/handlers_jump_synthetic.zig src/instructions/handlers_keccak.zig src/instructions/handlers_log.zig src/instructions/handlers_memory_synthetic.zig src/instructions/handlers_storage.zig src/instructions/handlers_system.zig src/jit/compiler.zig src/jit/evm_bridge.zig src/jit/fast_paths.zig src/jit/x86_64_lower.zig src/layer2/arbitrum/precompiles_sys.zig src/layer2/evm_host.zig src/log.zig src/memory/frame_memory_pool.zig src/memory/memory.zig src/preprocessor/dispatch.zig src/preprocessor/dispatch_jump_table.zig src/preprocessor/dispatch_opcode_data.zig src/preprocessor/dispatch_pretty_print.zig src/root.zig src/storage/access_list.zig src/storage/database.zig src/storage/journal.zig" open>
+          <details class="audit-item" id="metric-style-line-length" data-band="average" data-search="style line-length line length keep production zig lines at or below 120 characters (tigerstyle limit). src/block/parallel_executor.zig src/block/settle.zig src/block/speculative_db.zig src/bytecode/bytecode.zig src/eips_and_hardforks/eips.zig src/evm.zig src/evm_arena_allocator.zig src/evm_c_api.zig src/evm_c_api_block.zig src/evmc_c_api.zig src/frame/baseline_interpreter.zig src/frame/block_schedule.zig src/frame/call_result.zig src/frame/frame.zig src/frame/frame_config.zig src/frame/frame_tx_state.zig src/frame/tco_tier0.zig src/instructions/handlers_context.zig src/instructions/handlers_jump.zig src/instructions/handlers_jump_synthetic.zig src/instructions/handlers_keccak.zig src/instructions/handlers_log.zig src/instructions/handlers_memory_synthetic.zig src/instructions/handlers_storage.zig src/instructions/handlers_system.zig src/instructions/keccak_cache.zig src/jit/compiler.zig src/jit/evm_bridge.zig src/jit/fast_paths.zig src/jit/x86_64_lower.zig src/layer2/arbitrum/precompiles_sys.zig src/layer2/base/native/b20_core.zig src/layer2/base/native/b20_factory.zig src/layer2/base/native/b20_token.zig src/layer2/base/native/policy.zig src/layer2/evm_host.zig src/log.zig src/memory/frame_memory_pool.zig src/memory/memory.zig src/pq_precompiles.zig" open>
             <summary class="audit-summary">
               <div class="audit-left">
                 <span class="lh-shape lh-shape-average" title="Needs improvement (50 to 89)" aria-label="Average"></span>
@@ -1348,10 +1348,10 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-average">153 / 201 pass</span>
+                <span class="metric-pill lh-text-average">163 / 219 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w1</span>
-                <span class="metric-score lh-pill-average">76</span>
+                <span class="metric-score lh-pill-average">74</span>
               </div>
             </summary>
             <div class="audit-body">
@@ -1386,7 +1386,7 @@
 <tr>
                           <td class="mono">src/evm.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 53: 125 chars (limit 120)</td>
+                          <td>line 61: 125 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/evm_arena_allocator.zig</td>
@@ -1396,12 +1396,17 @@
 <tr>
                           <td class="mono">src/evm_c_api.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 1648: 126 chars (limit 120)</td>
+                          <td>line 1667: 126 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/evm_c_api_block.zig</td>
                           <td class="mono">fail</td>
                           <td>line 686: 122 chars (limit 120)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/evmc_c_api.zig</td>
+                          <td class="mono">fail</td>
+                          <td>line 52: 137 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/frame/baseline_interpreter.zig</td>
@@ -1427,6 +1432,11 @@
                           <td class="mono">src/frame/frame_config.zig</td>
                           <td class="mono">fail</td>
                           <td>line 103: 143 chars (limit 120)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/frame/frame_tx_state.zig</td>
+                          <td class="mono">fail</td>
+                          <td>line 145: 125 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/frame/tco_tier0.zig</td>
@@ -1474,9 +1484,14 @@
                           <td>line 91: 128 chars (limit 120)</td>
                         </tr>
 <tr>
+                          <td class="mono">src/instructions/keccak_cache.zig</td>
+                          <td class="mono">fail</td>
+                          <td>line 48: 131 chars (limit 120)</td>
+                        </tr>
+<tr>
                           <td class="mono">src/jit/compiler.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 303: 133 chars (limit 120)</td>
+                          <td>line 322: 133 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/jit/evm_bridge.zig</td>
@@ -1486,12 +1501,12 @@
 <tr>
                           <td class="mono">src/jit/fast_paths.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 125: 128 chars (limit 120)</td>
+                          <td>line 132: 128 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/jit/x86_64_lower.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 823: 131 chars (limit 120)</td>
+                          <td>line 856: 131 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/layer2/arbitrum/precompiles_sys.zig</td>
@@ -1499,14 +1514,34 @@
                           <td>line 184: 139 chars (limit 120)</td>
                         </tr>
 <tr>
+                          <td class="mono">src/layer2/base/native/b20_core.zig</td>
+                          <td class="mono">fail</td>
+                          <td>line 280: 123 chars (limit 120)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/layer2/base/native/b20_factory.zig</td>
+                          <td class="mono">fail</td>
+                          <td>line 55: 177 chars (limit 120)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/layer2/base/native/b20_token.zig</td>
+                          <td class="mono">fail</td>
+                          <td>line 213: 138 chars (limit 120)</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/layer2/base/native/policy.zig</td>
+                          <td class="mono">fail</td>
+                          <td>line 87: 162 chars (limit 120)</td>
+                        </tr>
+<tr>
                           <td class="mono">src/layer2/evm_host.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 307: 122 chars (limit 120)</td>
+                          <td>line 137: 127 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/log.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 261: 151 chars (limit 120)</td>
+                          <td>line 268: 151 chars (limit 120)</td>
                         </tr>
 <tr>
                           <td class="mono">src/memory/frame_memory_pool.zig</td>
@@ -1519,44 +1554,9 @@
                           <td>line 111: 131 chars (limit 120)</td>
                         </tr>
 <tr>
-                          <td class="mono">src/preprocessor/dispatch.zig</td>
+                          <td class="mono">src/pq_precompiles.zig</td>
                           <td class="mono">fail</td>
-                          <td>line 37: 224 chars (limit 120)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/preprocessor/dispatch_jump_table.zig</td>
-                          <td class="mono">fail</td>
-                          <td>line 75: 132 chars (limit 120)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/preprocessor/dispatch_opcode_data.zig</td>
-                          <td class="mono">fail</td>
-                          <td>line 215: 162 chars (limit 120)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/preprocessor/dispatch_pretty_print.zig</td>
-                          <td class="mono">fail</td>
-                          <td>line 176: 172 chars (limit 120)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/root.zig</td>
-                          <td class="mono">fail</td>
-                          <td>line 211: 122 chars (limit 120)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/storage/access_list.zig</td>
-                          <td class="mono">fail</td>
-                          <td>line 171: 124 chars (limit 120)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/storage/database.zig</td>
-                          <td class="mono">fail</td>
-                          <td>line 366: 126 chars (limit 120)</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/storage/journal.zig</td>
-                          <td class="mono">fail</td>
-                          <td>line 35: 129 chars (limit 120)</td>
+                          <td>line 28: 121 chars (limit 120)</td>
                         </tr>
                   </tbody>
                 </table>
@@ -1573,14 +1573,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">201 / 201 pass</span>
+                <span class="metric-pill lh-text-pass">219 / 219 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w1</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 201 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 219 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
         </div>
@@ -1591,8 +1591,8 @@
           <div class="cat-header-left">
             <svg class="lh-gauge-svg lh-band-fail" width="64" height="64" viewBox="0 0 120 120" aria-hidden="true">
     <circle class="lh-gauge-base" cx="60" cy="60" r="48" />
-    <circle class="lh-gauge-arc" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="186.99" transform="rotate(-90 60 60)" />
-    <text class="lh-gauge-num" x="60" y="66" text-anchor="middle">38</text>
+    <circle class="lh-gauge-arc" cx="60" cy="60" r="48" stroke-dasharray="301.59" stroke-dashoffset="190.00" transform="rotate(-90 60 60)" />
+    <text class="lh-gauge-num" x="60" y="66" text-anchor="middle">37</text>
   </svg>
             <div>
               <h2>Footprint &amp; Modularity</h2>
@@ -1600,12 +1600,12 @@
             </div>
           </div>
           <div class="cat-header-meta">
-            <span class="cat-score-chip lh-pill-fail">38 / 100</span>
+            <span class="cat-score-chip lh-pill-fail">37 / 100</span>
           </div>
         </div>
         <div class="audit-list">
           
-          <details class="audit-item" id="metric-footprint-file-lines" data-band="fail" data-search="footprint file-lines file lines keep production zig files focused and under 500 lines, split monolithic modules like src/evm.zig. src/evm.zig src/storage/database.zig src/tracer/minimal_frame.zig src/jit/x86_64_lower.zig src/bytecode/bytecode.zig src/evm_c_api.zig src/instructions/handlers_system.zig src/eips_and_hardforks/eips.zig src/frame/tco_tier0.zig src/instructions/handlers_context.zig src/instructions/handlers_storage.zig src/bytecode/bytecode_stats.zig src/layer2/evm_host.zig src/preprocessor/dispatch.zig src/memory/memory.zig src/tracer/tracer.zig src/frame/call_params.zig src/storage/journal.zig src/trie/trie.zig src/tracer/minimal_evm.zig src/core/verified_ops.zig src/stack/stack.zig src/frame/call_result.zig src/jit/x86_64_codegen.zig src/instructions/handlers_arithmetic.zig src/instructions/handlers_memory.zig src/preprocessor/dispatch_pretty_print.zig src/jit/lower.zig src/storage/access_list.zig src/trie/hash_builder_complete.zig src/instructions/handlers_jump.zig src/evm_c_api_block.zig src/jit/evm_bridge.zig src/provider/config.zig src/jit/x86_64_emitter.zig src/bytecode/bytecode_c.zig src/provider/transport/http_simple.zig src/frame/baseline_interpreter.zig src/trie/proof.zig src/log.zig" open>
+          <details class="audit-item" id="metric-footprint-file-lines" data-band="fail" data-search="footprint file-lines file lines keep production zig files focused and under 500 lines, split monolithic modules like src/evm.zig. src/evm.zig src/storage/database.zig src/jit/x86_64_lower.zig src/tracer/minimal_frame.zig src/layer2/evm_host.zig src/evm_c_api.zig src/bytecode/bytecode.zig src/instructions/handlers_system.zig src/eips_and_hardforks/eips.zig src/frame/tco_tier0.zig src/instructions/handlers_storage.zig src/instructions/handlers_context.zig src/tracer/tracer.zig src/bytecode/bytecode_stats.zig src/preprocessor/dispatch.zig src/memory/memory.zig src/jit/evm_bridge.zig src/frame/call_params.zig src/storage/journal.zig src/trie/trie.zig src/tracer/minimal_evm.zig src/core/verified_ops.zig src/jit/x86_64_codegen.zig src/frame/call_result.zig src/tx_runner.zig src/stack/stack.zig src/instructions/handlers_arithmetic.zig src/instructions/handlers_memory.zig src/preprocessor/dispatch_pretty_print.zig src/jit/lower.zig src/storage/access_list.zig src/layer2/base/native/b20_token.zig src/trie/hash_builder_complete.zig src/instructions/handlers_jump.zig src/jit/fast_paths.zig src/jit/x86_64_emitter.zig src/evm_c_api_block.zig src/provider/config.zig src/bytecode/bytecode_c.zig src/provider/transport/http_simple.zig" open>
             <summary class="audit-summary">
               <div class="audit-left">
                 <span class="lh-shape lh-shape-fail" title="Fail (0 to 49)" aria-label="Fail"></span>
@@ -1627,32 +1627,37 @@
                   <tbody>
                     <tr>
                           <td class="mono">src/evm.zig</td>
-                          <td class="mono">9018</td>
+                          <td class="mono">9278</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/storage/database.zig</td>
-                          <td class="mono">3847</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/tracer/minimal_frame.zig</td>
-                          <td class="mono">2668</td>
+                          <td class="mono">3950</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/jit/x86_64_lower.zig</td>
-                          <td class="mono">2608</td>
+                          <td class="mono">3119</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/tracer/minimal_frame.zig</td>
+                          <td class="mono">2811</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/layer2/evm_host.zig</td>
+                          <td class="mono">2685</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/evm_c_api.zig</td>
+                          <td class="mono">2511</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/bytecode/bytecode.zig</td>
                           <td class="mono">2490</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/evm_c_api.zig</td>
-                          <td class="mono">2431</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1662,7 +1667,7 @@
                         </tr>
 <tr>
                           <td class="mono">src/eips_and_hardforks/eips.zig</td>
-                          <td class="mono">2140</td>
+                          <td class="mono">2157</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1671,13 +1676,18 @@
                           <td>Exceeds target</td>
                         </tr>
 <tr>
+                          <td class="mono">src/instructions/handlers_storage.zig</td>
+                          <td class="mono">1762</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
                           <td class="mono">src/instructions/handlers_context.zig</td>
                           <td class="mono">1736</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/instructions/handlers_storage.zig</td>
-                          <td class="mono">1731</td>
+                          <td class="mono">src/tracer/tracer.zig</td>
+                          <td class="mono">1720</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1686,13 +1696,8 @@
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/layer2/evm_host.zig</td>
-                          <td class="mono">1593</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
                           <td class="mono">src/preprocessor/dispatch.zig</td>
-                          <td class="mono">1585</td>
+                          <td class="mono">1602</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1701,8 +1706,8 @@
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/tracer/tracer.zig</td>
-                          <td class="mono">1499</td>
+                          <td class="mono">src/jit/evm_bridge.zig</td>
+                          <td class="mono">1539</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1722,7 +1727,7 @@
                         </tr>
 <tr>
                           <td class="mono">src/tracer/minimal_evm.zig</td>
-                          <td class="mono">1333</td>
+                          <td class="mono">1335</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1731,18 +1736,23 @@
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/stack/stack.zig</td>
-                          <td class="mono">1202</td>
+                          <td class="mono">src/jit/x86_64_codegen.zig</td>
+                          <td class="mono">1262</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/frame/call_result.zig</td>
-                          <td class="mono">1195</td>
+                          <td class="mono">1248</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/jit/x86_64_codegen.zig</td>
-                          <td class="mono">1180</td>
+                          <td class="mono">src/tx_runner.zig</td>
+                          <td class="mono">1205</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/stack/stack.zig</td>
+                          <td class="mono">1202</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1771,6 +1781,11 @@
                           <td>Exceeds target</td>
                         </tr>
 <tr>
+                          <td class="mono">src/layer2/base/native/b20_token.zig</td>
+                          <td class="mono">971</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
                           <td class="mono">src/trie/hash_builder_complete.zig</td>
                           <td class="mono">955</td>
                           <td>Exceeds target</td>
@@ -1781,23 +1796,23 @@
                           <td>Exceeds target</td>
                         </tr>
 <tr>
+                          <td class="mono">src/jit/fast_paths.zig</td>
+                          <td class="mono">932</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/jit/x86_64_emitter.zig</td>
+                          <td class="mono">922</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
                           <td class="mono">src/evm_c_api_block.zig</td>
                           <td class="mono">917</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/jit/evm_bridge.zig</td>
-                          <td class="mono">912</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
                           <td class="mono">src/provider/config.zig</td>
                           <td class="mono">911</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/jit/x86_64_emitter.zig</td>
-                          <td class="mono">889</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1810,27 +1825,12 @@
                           <td class="mono">876</td>
                           <td>Exceeds target</td>
                         </tr>
-<tr>
-                          <td class="mono">src/frame/baseline_interpreter.zig</td>
-                          <td class="mono">875</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/trie/proof.zig</td>
-                          <td class="mono">872</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/log.zig</td>
-                          <td class="mono">852</td>
-                          <td>Exceeds target</td>
-                        </tr>
                   </tbody>
                 </table>
             </div>
           </details>
 
-          <details class="audit-item" id="metric-footprint-subsystem-size" data-band="fail" data-search="footprint subsystem-size subsystem size keep each src/ subsystem compact and modular, split sprawling subsystems into cohesive packages. src/(root) src/instructions src/jit src/storage src/layer2 src/frame src/tracer src/bytecode src/preprocessor src/eips_and_hardforks src/block src/trie src/provider src/memory src/core" open>
+          <details class="audit-item" id="metric-footprint-subsystem-size" data-band="fail" data-search="footprint subsystem-size subsystem size keep each src/ subsystem compact and modular, split sprawling subsystems into cohesive packages. src/(root) src/layer2 src/instructions src/jit src/storage src/frame src/tracer src/bytecode src/preprocessor src/eips_and_hardforks src/block src/trie src/provider src/core src/memory" open>
             <summary class="audit-summary">
               <div class="audit-left">
                 <span class="lh-shape lh-shape-fail" title="Fail (0 to 49)" aria-label="Fail"></span>
@@ -1840,10 +1840,10 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-fail">623554 B</span>
+                <span class="metric-pill lh-text-fail">685863 B</span>
                 <span class="metric-target">Target &lt;= 80000 B</span>
                 <span class="metric-weight">w1</span>
-                <span class="metric-score lh-pill-fail">23</span>
+                <span class="metric-score lh-pill-fail">21</span>
               </div>
             </summary>
             <div class="audit-body">
@@ -1852,52 +1852,52 @@
                   <tbody>
                     <tr>
                           <td class="mono">src/(root)</td>
-                          <td class="mono">805677</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/instructions</td>
-                          <td class="mono">623554</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/jit</td>
-                          <td class="mono">526425</td>
-                          <td>Exceeds target</td>
-                        </tr>
-<tr>
-                          <td class="mono">src/storage</td>
-                          <td class="mono">489764</td>
+                          <td class="mono">869933</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/layer2</td>
-                          <td class="mono">443822</td>
+                          <td class="mono">685863</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/instructions</td>
+                          <td class="mono">638704</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/jit</td>
+                          <td class="mono">608816</td>
+                          <td>Exceeds target</td>
+                        </tr>
+<tr>
+                          <td class="mono">src/storage</td>
+                          <td class="mono">493829</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/frame</td>
-                          <td class="mono">377865</td>
+                          <td class="mono">394397</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/tracer</td>
-                          <td class="mono">356199</td>
+                          <td class="mono">372950</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/bytecode</td>
-                          <td class="mono">254179</td>
+                          <td class="mono">254189</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/preprocessor</td>
-                          <td class="mono">198680</td>
+                          <td class="mono">200056</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
                           <td class="mono">src/eips_and_hardforks</td>
-                          <td class="mono">193624</td>
+                          <td class="mono">195291</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1907,7 +1907,7 @@
                         </tr>
 <tr>
                           <td class="mono">src/trie</td>
-                          <td class="mono">153602</td>
+                          <td class="mono">152553</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
@@ -1916,13 +1916,13 @@
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/memory</td>
-                          <td class="mono">120623</td>
+                          <td class="mono">src/core</td>
+                          <td class="mono">124589</td>
                           <td>Exceeds target</td>
                         </tr>
 <tr>
-                          <td class="mono">src/core</td>
-                          <td class="mono">88798</td>
+                          <td class="mono">src/memory</td>
+                          <td class="mono">120623</td>
                           <td>Exceeds target</td>
                         </tr>
                   </tbody>
@@ -1961,14 +1961,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">33 / 33 pass</span>
+                <span class="metric-pill lh-text-pass">69 / 69 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 33 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 69 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
@@ -1982,7 +1982,7 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">258</span>
+                <span class="metric-pill lh-text-pass">810</span>
                 <span class="metric-target">Target &gt;= 100</span>
                 <span class="metric-weight">w1</span>
                 <span class="metric-score lh-pill-pass">100</span>
@@ -2003,10 +2003,10 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">136</span>
+                <span class="metric-pill lh-text-pass">200</span>
                 <span class="metric-target">Target &gt;= 80</span>
                 <span class="metric-weight">w1</span>
-                <span class="metric-score lh-pill-pass">99</span>
+                <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
@@ -2024,7 +2024,7 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">98.50</span>
+                <span class="metric-pill lh-text-pass">97.70</span>
                 <span class="metric-target">Target &gt;= 95</span>
                 <span class="metric-weight">w1.5</span>
                 <span class="metric-score lh-pill-pass">92</span>
@@ -2066,14 +2066,14 @@
                 </div>
               </div>
               <div class="audit-right">
-                <span class="metric-pill lh-text-pass">35 / 35 pass</span>
+                <span class="metric-pill lh-text-pass">34 / 34 pass</span>
                 <span class="metric-target">Target 100% pass</span>
                 <span class="metric-weight">w2</span>
                 <span class="metric-score lh-pill-pass">100</span>
               </div>
             </summary>
             <div class="audit-body">
-              <div class="all-pass-note">All 35 checked targets satisfy this audit invariant.</div>
+              <div class="all-pass-note">All 34 checked targets satisfy this audit invariant.</div>
             </div>
           </details>
 
@@ -2227,11 +2227,11 @@
       </section>
 
     <footer class="footer">
-      Generated 2026-12-04T17:27:47.489Z by .smithers/reports/audit.mjs from Uphill telemetry and Smithers Cloud factory projections.
+      Generated 2026-12-05T23:43:20.437Z by .smithers/reports/audit.mjs from Uphill telemetry and Smithers Cloud factory projections.
     </footer>
   </main>
 
-  <script id="audit-summary-data" type="application/json">{"repository":"evmts/guillotine","version":"0.1.1","compositeScore":86,"generatedAt":"2026-12-04T17:27:47.489Z","categories":[{"name":"safety","title":"Safety & TigerStyle","score":90},{"name":"style","title":"Style & Limits","score":89},{"name":"footprint","title":"Footprint & Modularity","score":38},{"name":"verification","title":"Verification & Tests","score":98},{"name":"documentation","title":"Documentation","score":100},{"name":"factory","title":"Factory & Trust","score":100}]}</script>
+  <script id="audit-summary-data" type="application/json">{"repository":"evmts/guillotine","version":"0.1.1","compositeScore":86,"generatedAt":"2026-12-05T23:43:20.437Z","categories":[{"name":"safety","title":"Safety & TigerStyle","score":90},{"name":"style","title":"Style & Limits","score":89},{"name":"footprint","title":"Footprint & Modularity","score":37},{"name":"verification","title":"Verification & Tests","score":98},{"name":"documentation","title":"Documentation","score":100},{"name":"factory","title":"Factory & Trust","score":100}]}</script>
   <script>
     (function () {
       const root = document.documentElement;
