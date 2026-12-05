@@ -329,6 +329,11 @@ pub const Analysis = struct {
     /// Sorted by `start_pc`.
     blocks: std.ArrayList(Block) = .empty,
     uses_keccak: bool = false,
+    /// True when live code executes ADDRESS, CALLER, or CALLVALUE.
+    uses_frame_env: bool = false,
+    /// True when live code executes ORIGIN, GASPRICE, COINBASE, TIMESTAMP,
+    /// NUMBER, PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, or BLOBBASEFEE.
+    uses_tx_env: bool = false,
     /// One past the last JUMPDEST pc, or 0 when there is no JUMPDEST.
     table_len: u32 = 0,
 
@@ -465,6 +470,13 @@ pub fn analyze(
         if (!live) continue;
         if (instr.kind == .unsupported) return false;
         if (instr.kind == .keccak) out.uses_keccak = true;
+        switch (instr.kind) {
+            .env_address, .env_word, .env_u64 => switch (instr.op) {
+                0x30, 0x33, 0x34 => out.uses_frame_env = true,
+                else => out.uses_tx_env = true,
+            },
+            else => {},
+        }
         var block = open orelse Open{ .start_pc = instr.pc, .is_dest = opens_dest };
         block.add(instr.shape());
         if (instr.kind == .jump or instr.kind == .jumpi) {

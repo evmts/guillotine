@@ -133,6 +133,8 @@ pub const Program = struct {
     mem: jit_mem.ExecMemory,
     entry: EntryFn,
     uses_keccak: bool,
+    uses_frame_env: bool = true,
+    uses_tx_env: bool = true,
     /// Bytes of native code, excluding the jump table.
     native_len: usize,
     replay_exceptional_halts: bool = false,
@@ -184,7 +186,12 @@ pub const Assembly = struct {
 pub const AssembleError = error{ OutOfMemory, ImmediateOutOfRange, UnsupportedOpcode, UnboundLabel };
 pub const CompileError = AssembleError || jit_mem.Error;
 
-const Built = struct { native_len: usize, uses_keccak: bool };
+const Built = struct {
+    native_len: usize,
+    uses_keccak: bool,
+    uses_frame_env: bool,
+    uses_tx_env: bool,
+};
 
 /// Analyzes `code` and fills `cg` with machine code. Returns null when the
 /// code is ineligible.
@@ -200,7 +207,12 @@ fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) Assembl
         error.UnboundLabel => return error.UnboundLabel,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    return .{ .native_len = native_len, .uses_keccak = an.uses_keccak };
+    return .{
+        .native_len = native_len,
+        .uses_keccak = an.uses_keccak,
+        .uses_frame_env = an.uses_frame_env,
+        .uses_tx_env = an.uses_tx_env,
+    };
 }
 
 /// Compiles `code` to AArch64 machine code on any host. Returns null when
@@ -265,7 +277,12 @@ fn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Cod
         error.UnboundLabel => return error.UnboundLabel,
         error.OutOfMemory => return error.OutOfMemory,
     };
-    return .{ .native_len = native_len, .uses_keccak = an.uses_keccak };
+    return .{
+        .native_len = native_len,
+        .uses_keccak = an.uses_keccak,
+        .uses_frame_env = an.uses_frame_env,
+        .uses_tx_env = an.uses_tx_env,
+    };
 }
 
 /// Compiles `code` to x86-64 machine code on any host. Returns null when
@@ -295,6 +312,8 @@ fn mapProgram(machine_code: []const u8, built: Built, options: Options, pool: ?*
         .mem = mem,
         .entry = @ptrFromInt(@intFromPtr(mem.ptr())),
         .uses_keccak = built.uses_keccak,
+        .uses_frame_env = built.uses_frame_env,
+        .uses_tx_env = built.uses_tx_env,
         .native_len = built.native_len,
         .replay_exceptional_halts = options.replay_exceptional_halts,
     };

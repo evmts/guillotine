@@ -986,8 +986,205 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             table.host.log2 = &LogDirect(2).call;
             table.host.log3 = &LogDirect(3).call;
             table.host.log4 = &LogDirect(4).call;
+            table.host.staticcall = &staticcallDirect;
+            table.host.call = &callDirect;
+            table.host.delegatecall = &delegatecallDirect;
             break :blk table;
         };
+
+        fn staticcallDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat and
+                hardfork.isAtLeast(.BERLIN) and fork_gas.hasAllButOne64th(hardfork) and
+                @hasDecl(EvmType.Db, "cachedCode") and
+                @hasDecl(EvmType, "executeNestedStaticCode"))
+            fast: {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                const evm = frame.getEvm();
+                if (!evm.canSkipStaticSnapshot() or evm.host_failure != null or
+                    evm.depth > EvmType.max_call_depth_const) break :fast;
+                const sp = ctx.stack_ptr;
+                const mem_len = ctx.memory_len;
+                const in_off = sp[2];
+                const in_size = sp[3];
+                const out_off = sp[4];
+                const out_size = sp[5];
+                const in_end = if (in_size == 0) 0 else blk: {
+                    if (in_off > mem_len or in_size > mem_len) break :fast;
+                    const e = @as(usize, @intCast(in_off)) + @as(usize, @intCast(in_size));
+                    if (e > mem_len) break :fast;
+                    break :blk e;
+                };
+                const out_end = if (out_size == 0) 0 else blk: {
+                    if (out_off > mem_len or out_size > mem_len) break :fast;
+                    const e = @as(usize, @intCast(out_off)) + @as(usize, @intCast(out_size));
+                    if (e > mem_len) break :fast;
+                    break :blk e;
+                };
+                if ((in_end > 0 or out_end > 0) and ctx.memory_ptr == null) break :fast;
+                const addr_int: u160 = @truncate(sp[1]);
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                if (std.mem.allEqual(u8, addr.bytes[0..18], 0)) break :fast;
+                const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
+                const access_cost = evm.accessNonPrecompileAddress(addr) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                const rem_after_access: u64 = @as(u64, @intCast(ctx.gas_remaining)) - access_cost;
+                const gas_word = sp[0];
+                const requested: u64 = if (gas_word > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(gas_word);
+                const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
+                const in_buf: []const u8 = if (in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..in_end];
+                const out_buf: []u8 = if (out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..out_end];
+                const outcome = evm.executeNestedStaticCode(frame.contract_address, addr, hit.hash, hit.bytes, in_buf, forwarded, out_buf);
+                ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
+                sp[5] = @intFromBool(outcome.success);
+                ctx.stack_ptr = sp + 5;
+                return 0;
+            }
+            return runOp(ctx, 0xFA, true);
+        }
+
+        fn callDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat and
+                hardfork.isAtLeast(.BERLIN) and fork_gas.hasAllButOne64th(hardfork) and
+                @hasDecl(EvmType.Db, "cachedCode") and
+                @hasDecl(EvmType, "executeNestedCallCode"))
+            fast: {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                const evm = frame.getEvm();
+                const sp = ctx.stack_ptr;
+                if (sp[2] != 0) break :fast;
+                if (!evm.canSkipStaticSnapshot() or evm.host_failure != null or
+                    evm.depth > EvmType.max_call_depth_const) break :fast;
+                const mem_len = ctx.memory_len;
+                const in_off = sp[3];
+                const in_size = sp[4];
+                const out_off = sp[5];
+                const out_size = sp[6];
+                const in_end = if (in_size == 0) 0 else blk: {
+                    if (in_off > mem_len or in_size > mem_len) break :fast;
+                    const e = @as(usize, @intCast(in_off)) + @as(usize, @intCast(in_size));
+                    if (e > mem_len) break :fast;
+                    break :blk e;
+                };
+                const out_end = if (out_size == 0) 0 else blk: {
+                    if (out_off > mem_len or out_size > mem_len) break :fast;
+                    const e = @as(usize, @intCast(out_off)) + @as(usize, @intCast(out_size));
+                    if (e > mem_len) break :fast;
+                    break :blk e;
+                };
+                if ((in_end > 0 or out_end > 0) and ctx.memory_ptr == null) break :fast;
+                const addr_int: u160 = @truncate(sp[1]);
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                if (std.mem.allEqual(u8, addr.bytes[0..18], 0)) break :fast;
+                const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
+                const access_cost = evm.accessNonPrecompileAddress(addr) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                const rem_after_access: u64 = @as(u64, @intCast(ctx.gas_remaining)) - access_cost;
+                const gas_word = sp[0];
+                const requested: u64 = if (gas_word > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(gas_word);
+                const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
+                const in_buf: []const u8 = if (in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..in_end];
+                const out_buf: []u8 = if (out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..out_end];
+                const outcome = evm.executeNestedCallCode(frame.contract_address, addr, hit.hash, hit.bytes, in_buf, forwarded, out_buf);
+                ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
+                sp[6] = @intFromBool(outcome.success);
+                ctx.stack_ptr = sp + 6;
+                return 0;
+            }
+            return runOp(ctx, 0xF1, true);
+        }
+
+        fn delegatecallDirect(raw: *anyopaque) callconv(.c) u32 {
+            const ctx: *JitContext = @ptrCast(@alignCast(raw));
+            if (comptime !Frame.gas_checks_disabled and Frame.Memory.is_flat and
+                hardfork.isAtLeast(.BERLIN) and fork_gas.hasAllButOne64th(hardfork) and
+                @hasDecl(EvmType.Db, "cachedCode") and
+                @hasDecl(EvmType, "executeNestedDelegateCode"))
+            fast: {
+                const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
+                const frame = state.frame;
+                const evm = frame.getEvm();
+                if (!evm.canSkipStaticSnapshot() or evm.host_failure != null or
+                    evm.depth > EvmType.max_call_depth_const) break :fast;
+                const sp = ctx.stack_ptr;
+                const mem_len = ctx.memory_len;
+                const in_off = sp[2];
+                const in_size = sp[3];
+                const out_off = sp[4];
+                const out_size = sp[5];
+                const in_end = if (in_size == 0) 0 else blk: {
+                    if (in_off > mem_len or in_size > mem_len) break :fast;
+                    const e = @as(usize, @intCast(in_off)) + @as(usize, @intCast(in_size));
+                    if (e > mem_len) break :fast;
+                    break :blk e;
+                };
+                const out_end = if (out_size == 0) 0 else blk: {
+                    if (out_off > mem_len or out_size > mem_len) break :fast;
+                    const e = @as(usize, @intCast(out_off)) + @as(usize, @intCast(out_size));
+                    if (e > mem_len) break :fast;
+                    break :blk e;
+                };
+                if ((in_end > 0 or out_end > 0) and ctx.memory_ptr == null) break :fast;
+                const addr_int: u160 = @truncate(sp[1]);
+                var addr: primitives.Address = undefined;
+                std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                if (std.mem.allEqual(u8, addr.bytes[0..18], 0)) break :fast;
+                const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
+                const access_cost = evm.accessNonPrecompileAddress(addr) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+                const rem_after_access: u64 = @as(u64, @intCast(ctx.gas_remaining)) - access_cost;
+                const gas_word = sp[0];
+                const requested: u64 = if (gas_word > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(gas_word);
+                const forwarded = @min(requested, rem_after_access - rem_after_access / 64);
+                const in_buf: []const u8 = if (in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..in_end];
+                const out_buf: []u8 = if (out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..out_end];
+                const outcome = evm.executeNestedDelegateCode(
+                    frame.caller,
+                    frame.contract_address,
+                    addr,
+                    frame.value,
+                    hit.hash,
+                    hit.bytes,
+                    in_buf,
+                    forwarded,
+                    out_buf,
+                );
+                ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
+                sp[5] = @intFromBool(outcome.success);
+                ctx.stack_ptr = sp + 5;
+                return 0;
+            }
+            return runOp(ctx, 0xF4, true);
+        }
 
         fn ensureCache(self: *Self, allocator: std.mem.Allocator) ?*root.JitCache {
             if (self.cache) |*cache| return cache;
@@ -1084,44 +1281,48 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             const buffer: [*]align(32) u256 = frame.stack.buf_ptr;
             const init_len = frame.memory.flat.len;
             const init_words: u64 = init_len >> 5;
-            const evm = frame.getEvm();
-            const block_info = evm.get_block_info();
-            const randao_word: u256 = if (comptime hardfork.isAtLeast(.MERGE))
-                std.mem.readInt(u256, &block_info.prev_randao, .big)
-            else
-                block_info.difficulty;
-            var ctx = JitContext{
-                .stack_ptr = @ptrCast(@alignCast(frame.stack.stack_ptr)),
-                .stack_base = buffer + root.stack_capacity,
-                .stack_limit = buffer,
-                .gas_remaining = frame.gas_remaining,
-                .memory_ptr = frame.memory.flat.data,
-                .memory_len = init_len,
-                .memory_cap = if (frame.memory.checkpoint == 0) frame.memory.buffer_ptr.capacity else init_len,
-                .memory_cost = 3 * init_words + ((init_words * init_words) >> 9),
-                .calldata_ptr = frame.calldata_slice.ptr,
-                .calldata_len = frame.calldata_slice.len,
-                .output_offset = 0,
-                .output_len = 0,
-                .exit_code = 0,
-                .helpers = &helpers,
-                .host_ctx = &state,
-                .memory_limit = Frame.Memory.MEMORY_LIMIT,
-                .instruction_budget = std.math.maxInt(u64),
-                .address = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.contract_address.bytes, .big)),
-                .caller = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.caller.bytes, .big)),
-                .callvalue = handler_abi.toLimbs(u256, frame.value),
-                .timestamp = @intCast(block_info.timestamp),
-                .number = @intCast(block_info.number),
-                .gaslimit = @intCast(block_info.gas_limit),
-                .chainid = @intCast(evm.get_chain_id()),
-                .origin = handler_abi.toLimbs(u256, std.mem.readInt(u160, &evm.get_tx_origin().bytes, .big)),
-                .coinbase = handler_abi.toLimbs(u256, std.mem.readInt(u160, &block_info.coinbase.bytes, .big)),
-                .gasprice = handler_abi.toLimbs(u256, evm.get_gas_price()),
-                .prevrandao = handler_abi.toLimbs(u256, randao_word),
-                .basefee = handler_abi.toLimbs(u256, block_info.base_fee),
-                .blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee),
-            };
+            var ctx: JitContext = undefined;
+            ctx.stack_ptr = @ptrCast(@alignCast(frame.stack.stack_ptr));
+            ctx.stack_base = buffer + root.stack_capacity;
+            ctx.stack_limit = buffer;
+            ctx.gas_remaining = frame.gas_remaining;
+            ctx.memory_ptr = frame.memory.flat.data;
+            ctx.memory_len = init_len;
+            ctx.memory_cap = if (frame.memory.checkpoint == 0) frame.memory.buffer_ptr.capacity else init_len;
+            ctx.memory_cost = 3 * init_words + ((init_words * init_words) >> 9);
+            ctx.calldata_ptr = frame.calldata_slice.ptr;
+            ctx.calldata_len = frame.calldata_slice.len;
+            ctx.output_offset = 0;
+            ctx.output_len = 0;
+            ctx.exit_code = 0;
+            ctx._pad = 0;
+            ctx.helpers = &helpers;
+            ctx.host_ctx = &state;
+            ctx.memory_limit = Frame.Memory.MEMORY_LIMIT;
+            ctx.instruction_budget = std.math.maxInt(u64);
+            if (compiled.uses_frame_env) {
+                ctx.address = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.contract_address.bytes, .big));
+                ctx.caller = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.caller.bytes, .big));
+                ctx.callvalue = handler_abi.toLimbs(u256, frame.value);
+            }
+            if (compiled.uses_tx_env) {
+                const evm = frame.getEvm();
+                const block_info = evm.get_block_info();
+                const randao_word: u256 = if (comptime hardfork.isAtLeast(.MERGE))
+                    std.mem.readInt(u256, &block_info.prev_randao, .big)
+                else
+                    block_info.difficulty;
+                ctx.timestamp = @intCast(block_info.timestamp);
+                ctx.number = @intCast(block_info.number);
+                ctx.gaslimit = @intCast(block_info.gas_limit);
+                ctx.chainid = @intCast(evm.get_chain_id());
+                ctx.origin = handler_abi.toLimbs(u256, std.mem.readInt(u160, &evm.get_tx_origin().bytes, .big));
+                ctx.coinbase = handler_abi.toLimbs(u256, std.mem.readInt(u160, &block_info.coinbase.bytes, .big));
+                ctx.gasprice = handler_abi.toLimbs(u256, evm.get_gas_price());
+                ctx.prevrandao = handler_abi.toLimbs(u256, randao_word);
+                ctx.basefee = handler_abi.toLimbs(u256, block_info.base_fee);
+                ctx.blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee);
+            }
             const rc = compiled.entry(&ctx);
             syncMemoryFromCtx(frame, &ctx);
             frame.stack.stack_ptr = @ptrCast(ctx.stack_ptr);

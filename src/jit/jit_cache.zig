@@ -108,8 +108,9 @@ pub fn Cache(comptime Backend: type) type {
         /// Lookups between periodic right-shift aging sweeps.
         decay_interval: u32,
         lookups_since_decay: u32 = 0,
-        /// 1-entry fast-hit index to bypass open-addressed probing on repeated calls.
-        last_idx: u32 = none,
+        /// 64-entry direct-mapped fast-hit table indexed by `hash[0] & 63` to
+        /// bypass open-addressed probing on repeated and ping-ponging calls.
+        recent: [64]u32 = @splat(none),
         /// Temporary buffers of one compilation. Reset, with its memory kept,
         /// after each one, so later compilations allocate nothing.
         scratch: std.heap.ArenaAllocator,
@@ -191,7 +192,7 @@ pub fn Cache(comptime Backend: type) type {
             self.allocator.free(self.links);
             self.allocator.free(self.hot_sets);
             self.count = 0;
-            self.last_idx = none;
+            self.recent = @splat(none);
         }
 
         fn release(self: *Self, entry: *Entry) void {
@@ -286,7 +287,7 @@ pub fn Cache(comptime Backend: type) type {
                 self.unlink(number);
                 self.linkNewest(number);
             }
-            self.last_idx = number;
+            self.recent[self.entries[number].hash[0] & 63] = number;
         }
 
         fn hotSet(self: *Self, htag: u64) *HotSet {
@@ -397,7 +398,8 @@ pub fn Cache(comptime Backend: type) type {
             const victim = &self.entries[number];
             const htag = victim.hot_tag;
             const decayed = victim.hits >> 1;
-            if (self.last_idx == number) self.last_idx = none;
+            const rslot = victim.hash[0] & 63;
+            if (self.recent[rslot] == number) self.recent[rslot] = none;
             self.removeSlot(self.links[number].slot);
             self.unlink(number);
             self.release(victim);
@@ -421,11 +423,12 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         fn findCompiled(self: *const Self, tag: u64, hash: *const [32]u8, options_bits: u64) ?u32 {
-            if (self.last_idx != none) {
-                const entry = &self.entries[self.last_idx];
+            const r_idx = self.recent[hash[0] & 63];
+            if (r_idx != none) {
+                const entry = &self.entries[r_idx];
                 if (entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) {
                     @branchHint(.likely);
-                    return self.last_idx;
+                    return r_idx;
                 }
             }
             const slot = self.findSlot(tag, hash, options_bits) orelse return null;
@@ -506,7 +509,7 @@ pub fn Cache(comptime Backend: type) type {
             };
             self.insertSlot(tag, victim_idx);
             self.linkNewest(victim_idx);
-            self.last_idx = victim_idx;
+            self.recent[hash[0] & 63] = victim_idx;
             self.compiled_count += 1;
             self.compiles += 1;
             return &self.entries[victim_idx].program;
@@ -514,7 +517,7 @@ pub fn Cache(comptime Backend: type) type {
 
         fn compile(self: *Self, code: []const u8, options: Options) Backend.Error!?Backend.Program {
             if (comptime !Backend.scratch_compiles) return Backend.compile(self.allocator, code, options);
-            defer _ = self.scratch.reset(.retain_capacity);
+            defer _ = self.scratch.reset(.{ .retain_with_limit = 256 * 1024 });
             if (comptime Backend == NativeBackend) {
                 return compiler.compileInPool(self.scratch.allocator(), code, options, &self.exec_pool);
             }
@@ -536,7 +539,9 @@ pub fn Cache(comptime Backend: type) type {
             var occupied: usize = 0;
             for (self.slots) |slot| occupied += @intFromBool(slot != 0);
             if (occupied != self.count or self.count != self.compiled_count) return false;
-            if (self.last_idx != none and self.last_idx >= self.count) return false;
+            for (self.recent) |r_idx| {
+                if (r_idx != none and r_idx >= self.count) return false;
+            }
             for (self.entries[0..self.count], 0..) |*entry, number| {
                 const tag = makeTag(&entry.hash, entry.options_bits);
                 const slot = self.findSlot(tag, &entry.hash, entry.options_bits) orelse return false;
