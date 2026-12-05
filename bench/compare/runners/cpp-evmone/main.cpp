@@ -1,5 +1,7 @@
 #include <evmc/evmc.hpp>
 #include <evmc/hex.hpp>
+#include <evmone/advanced_analysis.hpp>
+#include <evmone/advanced_execution.hpp>
 #include <evmone/evmone.h>
 #include <intx/intx.hpp>
 #include <nlohmann/json.hpp>
@@ -12,6 +14,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -164,8 +167,88 @@ void emit_failure(const std::string& engine, const std::string& workload, const 
     std::cout << j.dump() << "\n";
 }
 
-evmc::VM make_vm(const std::string& engine)
+struct CachedAdvancedVM : evmc_vm
 {
+    struct Entry
+    {
+        evmc_revision rev;
+        evmc::bytes code;
+        evmone::advanced::AdvancedCodeAnalysis analysis;
+    };
+
+    std::unordered_map<uint64_t, std::vector<Entry>> cache;
+
+    static uint64_t quick_hash(evmc_revision rev, const uint8_t* code, size_t code_size) noexcept
+    {
+        uint64_t h = static_cast<uint64_t>(rev) * 0x9e3779b97f4a7c15ULL ^ (static_cast<uint64_t>(code_size) * 0xbf58476d1ce4e5b9ULL);
+        if (code_size >= 8)
+        {
+            uint64_t w0 = 0, w1 = 0, w2 = 0;
+            std::memcpy(&w0, code, 8);
+            std::memcpy(&w1, code + (code_size / 2) - (code_size >= 16 ? 4 : 0), 8);
+            std::memcpy(&w2, code + code_size - 8, 8);
+            h ^= w0 * 0x94d049bb133111ebULL ^ (w1 << 13) ^ (w2 >> 7);
+        }
+        else
+        {
+            for (size_t i = 0; i < code_size; ++i)
+                h = (h * 1315423911ULL) ^ code[i];
+        }
+        return h;
+    }
+
+    static void destroy_fn(evmc_vm* vm) noexcept { delete static_cast<CachedAdvancedVM*>(vm); }
+
+    static evmc_result execute_fn(evmc_vm* vm_raw, const evmc_host_interface* host,
+        evmc_host_context* ctx, evmc_revision rev, const evmc_message* msg, const uint8_t* code,
+        size_t code_size) noexcept
+    {
+        auto* self = static_cast<CachedAdvancedVM*>(vm_raw);
+        const evmone::bytes_view container{code, code_size};
+        const uint64_t h = quick_hash(rev, code, code_size);
+        auto& bucket = self->cache[h];
+        const evmone::advanced::AdvancedCodeAnalysis* found = nullptr;
+        for (const auto& entry : bucket)
+        {
+            if (entry.rev == rev && entry.code.size() == code_size &&
+                (code_size == 0 || std::memcmp(entry.code.data(), code, code_size) == 0))
+            {
+                found = &entry.analysis;
+                break;
+            }
+        }
+        if (found == nullptr)
+        {
+            bucket.push_back(Entry{
+                rev,
+                evmc::bytes(code, code_size),
+                evmone::advanced::analyze(rev, container),
+            });
+            found = &bucket.back().analysis;
+        }
+        auto state = std::make_unique<evmone::advanced::AdvancedExecutionState>(
+            *msg, rev, *host, ctx, container);
+        return evmone::advanced::execute(*state, *found);
+    }
+
+    CachedAdvancedVM() noexcept
+      : evmc_vm{
+            EVMC_ABI_VERSION,
+            "evmone-advanced-cached",
+            "0.25.0",
+            destroy_fn,
+            execute_fn,
+            nullptr,
+        }
+    {}
+};
+
+evmc::VM make_vm(const std::string& engine, bool warm_cache = false)
+{
+    if (engine == "evmone-advanced" && warm_cache)
+    {
+        return evmc::VM{new CachedAdvancedVM{}};
+    }
     evmc::VM vm{evmc_create_evmone()};
     if (engine == "evmone-advanced")
     {
@@ -269,7 +352,7 @@ int main(int argc, char** argv)
 
         ZeroBlockHashes block_hashes;
         const bool is_cold = (mode == "cold");
-        evmc::VM warm_vm = make_vm(engine);
+        evmc::VM warm_vm = make_vm(engine, !is_cold);
 
         auto run_once = [&](bool cold) -> std::tuple<bool, uint64_t, uint64_t, std::string> {
             const auto t0 = std::chrono::steady_clock::now();

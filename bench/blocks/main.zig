@@ -18,8 +18,8 @@ const EvmConfig = evm.EvmConfig{
     .eips = .{ .hardfork = .OSAKA },
     .enable_fusion = true,
     .track_state_dump = false,
-    .dispatch_cache_entries = 8192,
-    .dispatch_cache_bytes = 512 * 1024 * 1024,
+    .dispatch_cache_entries = 24576,
+    .dispatch_cache_bytes = 1024 * 1024 * 1024,
     .loop_quota = 300_000_000,
     .tracer_config = .disabled,
 };
@@ -36,6 +36,18 @@ const JitEvmConfig = blk: {
     break :blk config;
 };
 const JitEvmType = evm.Evm(JitEvmConfig);
+const NoFusionEvmConfig = blk: {
+    var config = EvmConfig;
+    config.enable_fusion = false;
+    break :blk config;
+};
+const NoFusionEvmType = evm.Evm(NoFusionEvmConfig);
+const Tier1OnlyEvmConfig = blk: {
+    var config = EvmConfig;
+    config.enable_cold_tier0 = false;
+    break :blk config;
+};
+const Tier1OnlyEvmType = evm.Evm(Tier1OnlyEvmConfig);
 
 /// The `Evm` a Block-STM worker runs, for the serial configuration `base`.
 fn WorkerEvmOf(comptime base: evm.EvmConfig) type {
@@ -51,6 +63,8 @@ fn WorkerEvmOf(comptime base: evm.EvmConfig) type {
 }
 const WorkerEvm = WorkerEvmOf(EvmConfig);
 const JitWorkerEvm = WorkerEvmOf(JitEvmConfig);
+const NoFusionWorkerEvm = WorkerEvmOf(NoFusionEvmConfig);
+const Tier1OnlyWorkerEvm = WorkerEvmOf(Tier1OnlyEvmConfig);
 
 /// Give a JIT-enabled `vm` its compiled-program cache with the hot threshold
 /// chosen on the command line. `Evm` would otherwise create the cache on first
@@ -275,6 +289,10 @@ const CliOpts = struct {
     jit_threshold: u32 = JitEvmConfig.jit_hot_threshold,
     /// Maximum compiled programs retained per VM JIT cache.
     jit_capacity: usize = JitEvmConfig.jit_cache_capacity,
+    /// Disable bytecode fusion optimizations (interpreter ablation).
+    no_fusion: bool = false,
+    /// Disable Tier 0 cold baseline interpreter (always compile Tier 1 dispatch).
+    no_tier0: bool = false,
 };
 
 fn nowNs(io: std.Io) u64 {
@@ -394,6 +412,10 @@ fn parseCli(args: []const []const u8) !CliOpts {
             if (i >= args.len) return error.MissingArgument;
             opts.jit_capacity = try std.fmt.parseInt(usize, args[i], 10);
             opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--no-fusion")) {
+            opts.no_fusion = true;
+        } else if (std.mem.eql(u8, a, "--no-tier0")) {
+            opts.no_tier0 = true;
         } else if (std.mem.eql(u8, a, "--verbose-mismatches")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -413,7 +435,7 @@ fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
     defer parse_arena_state.deinit();
     const parse_arena = parse_arena_state.allocator();
 
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, opts.bundle_path, parse_arena, .limited(512 * 1024 * 1024));
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, opts.bundle_path, parse_arena, .limited(4 * 1024 * 1024 * 1024));
     const parsed = try std.json.parseFromSlice(JsonBundle, parse_arena, raw, .{ .ignore_unknown_fields = true });
     const jb = parsed.value;
 
@@ -1260,6 +1282,10 @@ const WorkerCtx = struct {
 fn workerEntry(ctx: *WorkerCtx) void {
     const result = if (ctx.opts.jit)
         runBenchOnLargeStack(JitEvmType, JitWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+    else if (ctx.opts.no_fusion)
+        runBenchOnLargeStack(NoFusionEvmType, NoFusionWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+    else if (ctx.opts.no_tier0)
+        runBenchOnLargeStack(Tier1OnlyEvmType, Tier1OnlyWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
     else
         runBenchOnLargeStack(EvmType, WorkerEvm, ctx.io, ctx.opts, ctx.bundle);
     result catch |err| {
