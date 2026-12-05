@@ -45,13 +45,52 @@ open EthLib.Execution.Evm
 
 /-! ## Multi-step EthLib relation -/
 
-/-- Zero or more non-halting `EthLib.Execution.Evm.step .fusaka` transitions. -/
+/-- Zero or more non-halting in-kernel `EthLib.Execution.Evm.step .fusaka` transitions.
+    Each step explicitly records that the frame is running and the opcode at `e.pc` is
+    not a host opcode, enabling direct composition with `EthLib.Execution.Evm.runFrame`
+    and `MemCapAnalysis.inKernel_step_preserves_hostFields`. -/
 inductive EthLibRunRel : Evm .fusaka Nat → Evm .fusaka Nat → Prop where
   | refl (e : Evm .fusaka Nat) : EthLibRunRel e e
   | step {e e1 e2 : Evm .fusaka Nat} :
+      e.running = true →
+      (e.pc < e.code.size → isHostByte (byteAt e.code e.pc) = false) →
       EthLib.Execution.Evm.step .fusaka e = .ok (.next e1) →
       EthLibRunRel e1 e2 →
       EthLibRunRel e e2
+
+private theorem status_host_iff_of_not_host {s s' : State} {b : FrameBuffers} {status : Nat}
+    {e : Evm .fusaka Nat} {hr : Nat}
+    (hout : StepOutcomeRel s s' b status e hr)
+    (hnh : e.pc < e.code.size → isHostByte (byteAt e.code e.pc) = false) :
+    status = statusHostOp ↔ e.pc < e.code.size ∧ isHostByte (byteAt e.code e.pc) = true := by
+  constructor
+  · intro hst
+    subst hst
+    simp only [StepOutcomeRel, statusHostOp, statusRunning, statusStop, statusRet, statusRevert,
+      show (10 : Nat) ≠ 0 by decide, show (10 : Nat) ≠ 1 by decide,
+      show (10 : Nat) ≠ 2 by decide, show (10 : Nat) ≠ 3 by decide, ↓reduceIte] at hout
+    exact ⟨hout.1, hout.2.1⟩
+  · intro ⟨hpc, hhost⟩
+    have := hnh hpc
+    rw [hhost] at this
+    cases this
+
+private theorem isHostByte_false_of_inKernel {op : Nat} (hop : op < 256)
+    (hin : op = 0 ∨ (1 ≤ op ∧ op ≤ 7) ∨ (8 ≤ op ∧ op ≤ 11) ∨ (16 ≤ op ∧ op ≤ 30) ∨
+      op = 80 ∨ (95 ≤ op ∧ op ≤ 159) ∨ (86 ≤ op ∧ op ≤ 91) ∨
+      (op = 81 ∨ op = 82 ∨ op = 83 ∨ op = 94 ∨ op = 243 ∨ op = 253) ∨
+      ((53 ≤ op ∧ op ≤ 57) ∨ op = 61 ∨ op = 62)) :
+    isHostByte (UInt8.ofNat op) = false := by
+  have hdec : (List.finRange 256).all (fun i =>
+      let n := i.val
+      let inK := decide (n = 0 ∨ (1 ≤ n ∧ n ≤ 7) ∨ (8 ≤ n ∧ n ≤ 11) ∨ (16 ≤ n ∧ n ≤ 30) ∨
+        n = 80 ∨ (95 ≤ n ∧ n ≤ 159) ∨ (86 ≤ n ∧ n ≤ 91) ∨
+        (n = 81 ∨ n = 82 ∨ n = 83 ∨ n = 94 ∨ n = 243 ∨ n = 253) ∨
+        ((53 ≤ n ∧ n ≤ 57) ∨ n = 61 ∨ n = 62))
+      !inK || !isHostByte (UInt8.ofNat n)) = true := by
+    decide +kernel
+  have h1 := List.all_eq_true.mp hdec ⟨op, hop⟩ (List.mem_finRange _)
+  simpa [hin] using h1
 
 /-! ## Shared evaluation, host-range, and EthLib step helpers -/
 
@@ -694,7 +733,8 @@ private theorem stepOutcomeRel_reclaim {sLast st1 : State} {b : FrameBuffers}
 /-! ## `fn_evmStep` (id 24) single-step refinement -/
 
 /-- Full single-step refinement of `verified_evm.evmStep` (Zean AIR id 24) against
-    `EthLib.Execution.Evm.step .fusaka` on every valid `FrameRel` state. -/
+    `EthLib.Execution.Evm.step .fusaka` on every valid `FrameRel` state, with exact
+    host-opcode boundary characterization. -/
 theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     (hrel : FrameRel st b e 4096) :
     ∃ status after,
@@ -702,7 +742,8 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
       Steps Generated.functions
         (start Generated.functions FunctionId.fn_evmStep (stepArgs b) st .reuse)
         (.finished (.ok (u8Val status)) after) ∧
-      StepOutcomeRel st after b status e 4096 := by
+      StepOutcomeRel st after b status e 4096 ∧
+      (status = statusHostOp ↔ e.pc < e.code.size ∧ isHostByte (byteAt e.code e.pc) = true) := by
   let args := stepArgs b
   have hacc := evmStep_accepts st b e hrel
   have hv0 := hrel.stateValid
@@ -819,7 +860,7 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
       have h3 := Memory.load_eq_of_lookup st st2 true false u64Ty
         ⟨b.regsAddr.allocation, b.regsAddr.offset + 8 * regGas⟩ hlu_regs2
       simpa [regPtr, u64Val, hrel.regsReg.1] using h1.trans (by simpa [hrel.regsReg.1] using h2.trans (by simpa [regPtr, u64Val, hrel.regsReg.1] using h3.trans hrel.gasEq))
-    refine ⟨statusStop, after, by decide, ?_, ?_⟩
+    refine ⟨statusStop, after, by decide, ?_, ?_, ?_⟩
     · apply run_prol rfl
       apply mc_block
       apply mc_bind (prim_load_eval (ref_local_eval (by simp [env15, env14, env13, env12, env11, env10, env9, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlr1_2) (ptr_val_hasType _ _ _ _)
@@ -843,6 +884,7 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
       exact mc_ret_top (ref_const_eval (u8_val_valid (by decide : 1 < 256))) (u8_val_hasType (by decide))
     · simp only [StepOutcomeRel, statusStop, statusRunning, show (1 : Nat) ≠ 0 by decide, ↓reduceIte]
       exact ⟨EthLib.Execution.Evm.advance { e with running := false }, ethlib_step_stop_oob e hpc_ge, rfl, hrel.noError, hrel.noOutput, hgas_after⟩
+    · exact ⟨fun h => absurd h (by decide), fun ⟨hlt, _⟩ => absurd hlt (by omega)⟩
   · -- pc < code.size: fetch opcode `op = (byteAt e.code e.pc).toNat`
     have hpc : e.pc < e.code.size := by omega
     let op : Nat := (byteAt e.code e.pc).toNat
@@ -1066,7 +1108,7 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
         have h3 := Memory.load_eq_of_lookup st st2 true false u64Ty
           ⟨b.regsAddr.allocation, b.regsAddr.offset + 8 * regGas⟩ hlu_regs2
         simpa [regPtr, u64Val, hrel.regsReg.1] using h1.trans (by simpa [hrel.regsReg.1] using h2.trans (by simpa [regPtr, u64Val, hrel.regsReg.1] using h3.trans hrel.gasEq))
-      refine ⟨statusStop, after, by decide, ?_, ?_⟩
+      refine ⟨statusStop, after, by decide, ?_, ?_, ?_⟩
       · apply run_to_b32 rfl
         apply mc_block
         apply mc_bind (prim_cmp_u_eval (op := .eq)
@@ -1074,11 +1116,11 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           (scalar_ref_const_eval (u8_scalar_valid (by decide : 0 < 256)))
           (by simp [Scalar.Comparison.eval]; omega)) (bool_val_hasType true)
         apply mc_branch_true (ref_local_eval (env_set_self _ 33 _) (bool_val_valid true))
-        apply mc_bind (prim_load_eval (ref_local_eval (by simp [env31, env30, env29, env28, env16, env20, env19, env18, env17, env15, env14, env13, env12, env11, env10, env9, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlr1_2) (ptr_val_hasType _ _ _ _)
+        apply mc_bind (prim_load_eval (ref_local_eval (by simp [env30, env29, env28, env16, env20, env19, env18, env17, env15, env14, env13, env12, env11, env10, env9, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlr1_2) (ptr_val_hasType _ _ _ _)
         apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self _ 34 _) (ptr_val_valid _ _ _ _))
           (ref_const_eval (u64_val_valid (by decide : 0 < 2 ^ 64))) help_pc2) (ptr_val_hasType _ _ _ _)
         apply mc_bind (prim_arith_unchecked_eval (op := .add) (w := 64)
-          (scalar_ref_local_eval (scalarEnv_of_env (by simp [env31, env30, env29, env28, env16, env20, env19, env18, env17, env15, u64Val, env_set_ne, env_set_self])) (u64_scalar_valid hpc_lt))
+          (scalar_ref_local_eval (scalarEnv_of_env (by simp [env30, env29, env28, env16, env20, env19, env18, env17, env15, u64Val, env_set_ne, env_set_self])) (u64_scalar_valid hpc_lt))
           (scalar_ref_const_eval (u64_scalar_valid (by decide : 1 < 2 ^ 64)))
           (by simp [Scalar.Arithmetic.eval]) (by omega) (by omega)) (u64_val_hasType hpc1_lt)
         apply mc_bind (prim_store_eval (ref_local_eval (by simp [env_set_ne, env_set_self]; rfl) (ptr_val_valid true false u64Ty ⟨b.regsAddr.allocation, b.regsAddr.offset + 8 * regPc⟩))
@@ -1086,6 +1128,9 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
         exact mc_ret_top (ref_const_eval (u8_val_valid (by decide : 1 < 256))) (u8_val_hasType (by decide))
       · simp only [StepOutcomeRel, statusStop, statusRunning, show (1 : Nat) ≠ 0 by decide, ↓reduceIte]
         exact ⟨EthLib.Execution.Evm.advance { e with running := false }, ethlib_step_stop_zero e hpc h0, rfl, hrel.noError, hrel.noOutput, hgas_after⟩
+      · have hnh : isHostByte (byteAt e.code e.pc) = false := by
+          rw [← hbyte_ofNat]; exact isHostByte_false_of_inKernel hop_lt (.inl h0)
+        exact ⟨fun h => absurd h (by decide), fun ⟨_, hh⟩ => by rw [hnh] at hh; cases hh⟩
     -- op ≠ 0: helper to pass block 32 into block 41
     have run_to_b41 : ∀ {body : Code} {last : Execution},
         body = dropCode 22 fn_evmStep.body →
@@ -1107,7 +1152,9 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     by_cases h1 : 1 ≤ op ∧ op ≤ 7
     · obtain ⟨status, stC, hstat_lt, hstepsC, houtC⟩ :=
         call_stepArithBasic st2 b e op hrel2 hpc hop_eq h1
-      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, lift_disp hstepsC houtC⟩
+      have houtL := lift_disp hstepsC houtC
+      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, houtL,
+        status_host_iff_of_not_host houtL (fun _ => by rw [← hbyte_ofNat]; exact isHostByte_false_of_inKernel hop_lt (.inr (.inl h1)))⟩
       apply run_to_b41 rfl
       intro env hok
       apply step_range_hit (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) h1.1 h1.2 hok
@@ -1132,7 +1179,9 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     by_cases h2 : 8 ≤ op ∧ op ≤ 11
     · obtain ⟨status, stC, hstat_lt, hstepsC, houtC⟩ :=
         call_stepArithExt st2 b e op hrel2 hpc hop_eq h2
-      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, lift_disp hstepsC houtC⟩
+      have houtL := lift_disp hstepsC houtC
+      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, houtL,
+        status_host_iff_of_not_host houtL (fun _ => by rw [← hbyte_ofNat]; exact isHostByte_false_of_inKernel hop_lt (.inr (.inr (.inl h2))))⟩
       apply run_to_b52 rfl
       intro env hok
       apply step_range_hit (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) h2.1 h2.2 hok
@@ -1157,7 +1206,9 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     by_cases h3 : 16 ≤ op ∧ op ≤ 30
     · obtain ⟨status, stC, hstat_lt, hstepsC, houtC⟩ :=
         call_stepCmpBitwise st2 b e op hrel2 hpc hop_eq h3
-      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, lift_disp hstepsC houtC⟩
+      have houtL := lift_disp hstepsC houtC
+      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, houtL,
+        status_host_iff_of_not_host houtL (fun _ => by rw [← hbyte_ofNat]; exact isHostByte_false_of_inKernel hop_lt (.inr (.inr (.inr (.inl h3)))))⟩
       apply run_to_b63 rfl
       intro env hok
       apply step_range_hit (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) h3.1 h3.2 hok
@@ -1183,7 +1234,13 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     · have h4_split : op = 80 ∨ (95 ≤ op ∧ op ≤ 127) ∨ (128 ≤ op ∧ op ≤ 143) ∨ (144 ≤ op ∧ op ≤ 159) := by omega
       obtain ⟨status, stC, hstat_lt, hstepsC, houtC⟩ :=
         call_stepStack st2 b e op hrel2 hpc hop_eq h4_split
-      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, lift_disp hstepsC houtC⟩
+      have houtL := lift_disp hstepsC houtC
+      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, houtL,
+        status_host_iff_of_not_host houtL (fun _ => by
+          rw [← hbyte_ofNat]
+          rcases h4 with h80 | h95
+          · exact isHostByte_false_of_inKernel hop_lt (.inr (.inr (.inr (.inr (.inl h80)))))
+          · exact isHostByte_false_of_inKernel hop_lt (.inr (.inr (.inr (.inr (.inr (.inl h95)))))))⟩
       apply run_to_b74 rfl
       intro env hok
       apply mc_block
@@ -1339,7 +1396,9 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     by_cases h5 : 86 ≤ op ∧ op ≤ 91
     · obtain ⟨status, stC, hstat_lt, hstepsC, houtC⟩ :=
         call_stepControlFlow st2 b e op hrel2 hpc hop_eq h5
-      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, lift_disp hstepsC houtC⟩
+      have houtL := lift_disp hstepsC houtC
+      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, houtL,
+        status_host_iff_of_not_host houtL (fun _ => by rw [← hbyte_ofNat]; exact isHostByte_false_of_inKernel hop_lt (.inr (.inr (.inr (.inr (.inr (.inr (.inl h5))))))))⟩
       apply run_to_b90 rfl
       intro env hok
       apply run_b90_cond hok
@@ -1421,7 +1480,9 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
         call_stepMemory st2 b e op hrel2 hpc hop_eq.symm h6
       have hstat_lt : status < 256 :=
         steps_finished_u8_lt (rfl : Generated.functions[FunctionId.fn_stepMemory]? = some fn_stepMemory) rfl hstepsC
-      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, lift_disp hstepsC houtC⟩
+      have houtL := lift_disp hstepsC houtC
+      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, houtL,
+        status_host_iff_of_not_host houtL (fun _ => by rw [← hbyte_ofNat]; exact isHostByte_false_of_inKernel hop_lt (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl h6)))))))))⟩
       apply run_to_b121 rfl
       intro env hok
       apply run_b121_cond hok
@@ -1529,7 +1590,9 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
         call_stepDataOps st2 b e op hrel2 hpc hop_eq.symm h7_split
       have hstat_lt : status < 256 :=
         steps_finished_u8_lt (rfl : Generated.functions[FunctionId.fn_stepDataOps]? = some fn_stepDataOps) rfl hstepsC
-      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, lift_disp hstepsC houtC⟩
+      have houtL := lift_disp hstepsC houtC
+      refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, houtL,
+        status_host_iff_of_not_host houtL (fun _ => by rw [← hbyte_ofNat]; exact isHostByte_false_of_inKernel hop_lt (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr h7)))))))))⟩
       apply run_to_b152 rfl
       intro env hok
       apply run_b152_cond hok
@@ -1587,7 +1650,7 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
       have hrel_after : FrameRel after b e 4096 :=
         frameRel_of_unchanged hrel (Memory.cleanupReusing_valid st2 st.nextId hv2)
           (cleanupReusing_nextAddress_pos st.nextId st2) hna_after hunch_after
-      refine ⟨statusHostOp, after, by decide, ?_, ?_⟩
+      refine ⟨statusHostOp, after, by decide, ?_, ?_, ?_⟩
       · apply run_to_b173 rfl
         intro env hok
         apply mc_block
@@ -1630,6 +1693,7 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           show (10 : Nat) ≠ 0 by decide, show (10 : Nat) ≠ 1 by decide, show (10 : Nat) ≠ 2 by decide,
           show (10 : Nat) ≠ 3 by decide, ↓reduceIte]
         exact ⟨hpc, by rw [← hbyte_ofNat]; exact h8, hrel_after, hunch_after⟩
+      · exact ⟨fun _ => ⟨hpc, by rw [← hbyte_ofNat]; exact h8⟩, fun _ => rfl⟩
     · -- Invalid opcode fallthrough: `call fn_haltError [regs, 8]`
       have h8f : isHostByte (UInt8.ofNat op) = false := Bool.eq_false_iff.mpr h8
       rw [h8f] at hhost_eq
@@ -1652,7 +1716,7 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           ⟨b.regsAddr.allocation, b.regsAddr.offset + 8 * regGas⟩ hlu_regsH).trans
           (by simpa [hrel.regsReg.1] using hgasH)
         simpa [regPtr] using this
-      refine ⟨statusInvalidOpcode, after, by decide, ?_, ?_⟩
+      refine ⟨statusInvalidOpcode, after, by decide, ?_, ?_, ?_⟩
       · apply run_to_b173 rfl
         intro env hok
         apply mc_block
@@ -1685,6 +1749,7 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           ↓reduceIte]
         exact ⟨⟨.invalidOpcode (byteAt e.code e.pc), ethlib_step_invalid e hpc hnone_op,
           by simp [EvmError.aborts], rfl⟩, hgas_after⟩
+      · exact ⟨fun h => absurd h (by decide), fun ⟨_, hh⟩ => by rw [← hbyte_ofNat, h8f] at hh; cases hh⟩
 
 /-! ## `fn_evm_step` (id 25) top-level single-step refinement -/
 
@@ -1697,13 +1762,14 @@ theorem zig_evm_step_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm .fu
       Steps Generated.functions
         (start Generated.functions FunctionId.fn_evm_step (stepArgs b) st .reuse)
         (.finished (.ok (u8Val status)) after) ∧
-      StepOutcomeRel st after b status e 4096 := by
+      StepOutcomeRel st after b status e 4096 ∧
+      (status = statusHostOp ↔ e.pc < e.code.size ∧ isHostByte (byteAt e.code e.pc) = true) := by
   let args := stepArgs b
   have hacc := evm_step_accepts st b e hrel
-  obtain ⟨status, stC, hstat_lt, hstepsC, houtC⟩ := call_evmStep st b e hrel
+  obtain ⟨status, stC, hstat_lt, hstepsC, houtC, hhostC⟩ := call_evmStep st b e hrel
   have hout_after : StepOutcomeRel st (Memory.cleanupReusing st.nextId stC) b status e 4096 :=
     stepOutcomeRel_lift_cleanup hrel (by decide) (preservesHeapBounds_refl st) (fun _ _ => rfl) hstepsC houtC
-  refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, hout_after⟩
+  refine ⟨status, Memory.cleanupReusing st.nextId stC, hstat_lt, ?_, hout_after, hhostC⟩
   apply mc_start (fn := fn_evm_step) rfl hacc
   dsimp only [fn_evm_step]
   apply mc_bind (prim_arg_eval (i := 0) (args := args) rfl) (ptr_val_hasType _ _ _ _)
@@ -1720,7 +1786,7 @@ theorem zig_evm_step_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm .fu
     (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
     (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
     (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
-    (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))) hstepsC (u8_val_hasType hstat_lt)
+    (ref_local_eval (by simp [env_set_self]) (ptr_val_valid _ _ _ _))) hstepsC (u8_val_hasType hstat_lt)
   exact mc_ret_top (ref_local_eval (env_set_self _ 7 _) (u8_val_valid hstat_lt)) (u8_val_hasType hstat_lt)
 
 /-- Fuel-indexed `MemoryCallMachine.run` corollary for `fn_evm_step` (id 25). -/
@@ -1730,18 +1796,20 @@ theorem zig_evm_step_run_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm
       status < 256 ∧
       MemoryCallMachine.run Generated.functions fuel FunctionId.fn_evm_step (stepArgs b) st .reuse =
         .finished (.ok (u8Val status)) after ∧
-      StepOutcomeRel st after b status e 4096 := by
-  obtain ⟨status, after, hstat_lt, hsteps, hout⟩ := zig_evm_step_refines_ethlib st b e hrel
+      StepOutcomeRel st after b status e 4096 ∧
+      (status = statusHostOp ↔ e.pc < e.code.size ∧ isHostByte (byteAt e.code e.pc) = true) := by
+  obtain ⟨status, after, hstat_lt, hsteps, hout, hhost⟩ := zig_evm_step_refines_ethlib st b e hrel
   obtain ⟨fuel, hrun⟩ := mc_run_of_steps hsteps
-  exact ⟨fuel, status, after, hstat_lt, hrun, hout⟩
+  exact ⟨fuel, status, after, hstat_lt, hrun, hout, hhost⟩
 
 /-! ## `fn_evmRun` (id 26) and `fn_evm_run` (id 27) multi-step refinement & termination -/
 
 /-- Multi-step refinement and guaranteed termination of `verified_evm.evmRun` (id 26):
     starting from any valid `FrameRel st b e 4096` state, `evmRun` executes a finite
-    sequence of exact `EthLib.Execution.Evm.step .fusaka` transitions (terminating by
-    strict decrease of `EthLib.Execution.Evm.measure`) until the first non-running
-    outcome (`stop`, `return`, `revert`, `host_op`, `mem_cap_exceeded`, or exceptional halt). -/
+    sequence of exact in-kernel `EthLib.Execution.Evm.step .fusaka` transitions
+    (terminating by strict decrease of `EthLib.Execution.Evm.measure`) until the first
+    non-running outcome (`stop`, `return`, `revert`, `host_op`, `mem_cap_exceeded`, or
+    exceptional halt), with exact host-boundary iff characterization at `eLast`. -/
 theorem call_evmRun (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     (hrel : FrameRel st b e 4096) :
     ∃ status after eLast sLast,
@@ -1752,7 +1820,8 @@ theorem call_evmRun (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
         (.finished (.ok (u8Val status)) after) ∧
       EthLibRunRel e eLast ∧
       FrameRel sLast b eLast 4096 ∧
-      StepOutcomeRel sLast after b status eLast 4096 := by
+      StepOutcomeRel sLast after b status eLast 4096 ∧
+      (status = statusHostOp ↔ eLast.pc < eLast.code.size ∧ isHostByte (byteAt eLast.code eLast.pc) = true) := by
   let args := stepArgs b
   have hacc := evmRun_accepts st b e hrel
   have hv0 := hrel.stateValid
@@ -1792,7 +1861,8 @@ theorem call_evmRun (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           (.finished (.ok (u8Val status)) after) ∧
         EthLibRunRel eCur eLast ∧
         FrameRel sLast b eLast 4096 ∧
-        StepOutcomeRel sLast after b status eLast 4096 := by
+        StepOutcomeRel sLast after b status eLast 4096 ∧
+        (status = statusHostOp ↔ eLast.pc < eLast.code.size ∧ isHostByte (byteAt eLast.code eLast.pc) = true) := by
     intro n
     induction n with
     | zero =>
@@ -1802,12 +1872,19 @@ theorem call_evmRun (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
       simp [EthLib.Execution.Evm.measure, hrun] at hmeas
     | succ m ih =>
       intro stCur eCur env hmeas hrelC hltC haok
-      obtain ⟨status, st1, hstat_lt, hsteps1, hout1⟩ := call_evmStep stCur b eCur hrelC
+      obtain ⟨status, st1, hstat_lt, hsteps1, hout1, hhost1⟩ := call_evmStep stCur b eCur hrelC
       have hlt1 : ∀ entry ∈ st1.heap, entry.1 < st.nextId :=
         steps_start_reuse_heap_lt hsteps1 hltC
       by_cases hrun_stat : status = statusRunning
       · -- Running step: strict decrease in EthLib.Execution.Evm.measure, then repeat loop!
         subst hrun_stat
+        have hnhCur : eCur.pc < eCur.code.size → isHostByte (byteAt eCur.code eCur.pc) = false := by
+          intro hpc
+          cases hb : isHostByte (byteAt eCur.code eCur.pc) with
+          | false => rfl
+          | true =>
+            have h0eq10 : statusRunning = statusHostOp := hhost1.mpr ⟨hpc, hb⟩
+            cases h0eq10
         have hout1' := hout1
         simp only [StepOutcomeRel, statusRunning, ↓reduceIte] at hout1'
         obtain ⟨e1, hstep_e1, hrel1⟩ := hout1'
@@ -1821,9 +1898,10 @@ theorem call_evmRun (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           rcases haok with ⟨h0, h1, h2, h3, h4, h5, h6⟩
           refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
             simp [env12, env13, env11, env_set_ne, h0, h1, h2, h3, h4, h5, h6]
-        obtain ⟨statF, afterF, eLast, sLast, hstatF_lt, hstatF_ne, hstepsF, hrunRel, hrelLast, houtLast⟩ :=
+        obtain ⟨statF, afterF, eLast, sLast, hstatF_lt, hstatF_ne, hstepsF, hrunRel, hrelLast, houtLast, hhostLast⟩ :=
           ih st1 e1 env12 (by omega) hrel1 hlt1 haok12
-        refine ⟨statF, afterF, eLast, sLast, hstatF_lt, hstatF_ne, ?_, .step hstep_e1 hrunRel, hrelLast, houtLast⟩
+        refine ⟨statF, afterF, eLast, sLast, hstatF_lt, hstatF_ne, ?_,
+          .step hrelC.running hnhCur hstep_e1 hrunRel, hrelLast, houtLast, hhostLast⟩
         dsimp only [loopBody]
         apply mc_call (mapM_eval7
           (ref_local_eval haok.1 (ptr_val_valid _ _ _ _))
@@ -1847,7 +1925,7 @@ theorem call_evmRun (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
           rw [cleanupReusing_eq_reclaim_of_heap_lt hlt1]
           exact stepOutcomeRel_reclaim hout1
         refine ⟨status, Memory.cleanupReusing st.nextId st1, eCur, stCur, hstat_lt, hrun_stat, ?_,
-          .refl eCur, hrelC, hout_after⟩
+          .refl eCur, hrelC, hout_after, hhost1⟩
         dsimp only [loopBody]
         apply mc_call (mapM_eval7
           (ref_local_eval haok.1 (ptr_val_valid _ _ _ _))
@@ -1871,9 +1949,9 @@ theorem call_evmRun (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     6 (.pointer roBytePtrTy b.returndataAddr)
   have haok6 : ArgsOk env6 := by
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> simp [env6, env_set_ne, env_set_self]
-  obtain ⟨status, after, eLast, sLast, hstat_lt, hstat_ne, hstepsL, hrunRel, hrelLast, houtLast⟩ :=
+  obtain ⟨status, after, eLast, sLast, hstat_lt, hstat_ne, hstepsL, hrunRel, hrelLast, houtLast, hhostLast⟩ :=
     hloop (EthLib.Execution.Evm.measure e) st e env6 (Nat.le_refl _) hrel hlt0 haok6
-  refine ⟨status, after, eLast, sLast, hstat_lt, hstat_ne, ?_, hrunRel, hrelLast, houtLast⟩
+  refine ⟨status, after, eLast, sLast, hstat_lt, hstat_ne, ?_, hrunRel, hrelLast, houtLast, hhostLast⟩
   apply mc_start (fn := fn_evmRun) rfl hacc
   dsimp only [fn_evmRun]
   apply mc_bind (prim_arg_eval (i := 0) (args := args) rfl) (ptr_val_hasType _ _ _ _)
@@ -1899,7 +1977,8 @@ theorem zig_evm_run_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm .fus
         (.finished (.ok (u8Val status)) after) ∧
       EthLibRunRel e eLast ∧
       FrameRel sLast b eLast 4096 ∧
-      StepOutcomeRel sLast after b status eLast 4096 := by
+      StepOutcomeRel sLast after b status eLast 4096 ∧
+      (status = statusHostOp ↔ eLast.pc < eLast.code.size ∧ isHostByte (byteAt eLast.code eLast.pc) = true) := by
   let args := stepArgs b
   have hacc := evm_run_accepts st b e hrel
   have hv0 := hrel.stateValid
@@ -1907,14 +1986,14 @@ theorem zig_evm_run_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm .fus
     have hv := hv0
     simp only [State.valid, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hv
     exact (hv.1.2 entry hmem).1.1
-  obtain ⟨status, stC, eLast, sLast, hstat_lt, hstat_ne, hstepsC, hrunRel, hrelLast, houtC⟩ :=
+  obtain ⟨status, stC, eLast, sLast, hstat_lt, hstat_ne, hstepsC, hrunRel, hrelLast, houtC, hhostLast⟩ :=
     call_evmRun st b e hrel
   have hltC : ∀ entry ∈ stC.heap, entry.1 < st.nextId :=
     steps_start_reuse_heap_lt hstepsC hlt0
   have hout_reclaim : StepOutcomeRel sLast (Memory.cleanupReusing st.nextId stC) b status eLast 4096 := by
     rw [cleanupReusing_eq_reclaim_of_heap_lt hltC]
     exact stepOutcomeRel_reclaim houtC
-  refine ⟨status, Memory.cleanupReusing st.nextId stC, eLast, sLast, hstat_lt, hstat_ne, ?_, hrunRel, hrelLast, hout_reclaim⟩
+  refine ⟨status, Memory.cleanupReusing st.nextId stC, eLast, sLast, hstat_lt, hstat_ne, ?_, hrunRel, hrelLast, hout_reclaim, hhostLast⟩
   apply mc_start (fn := fn_evm_run) rfl hacc
   dsimp only [fn_evm_run]
   apply mc_bind (prim_arg_eval (i := 0) (args := args) rfl) (ptr_val_hasType _ _ _ _)
@@ -1931,7 +2010,7 @@ theorem zig_evm_run_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm .fus
     (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
     (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
     (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
-    (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))) hstepsC (u8_val_hasType hstat_lt)
+    (ref_local_eval (by simp [env_set_self]) (ptr_val_valid _ _ _ _))) hstepsC (u8_val_hasType hstat_lt)
   exact mc_ret_top (ref_local_eval (env_set_self _ 7 _) (u8_val_valid hstat_lt)) (u8_val_hasType hstat_lt)
 
 /-- Fuel-indexed `MemoryCallMachine.run` corollary for `fn_evm_run` (id 27). -/
@@ -1944,10 +2023,11 @@ theorem zig_evm_run_fuel_refines_ethlib (st : State) (b : FrameBuffers) (e : Evm
         .finished (.ok (u8Val status)) after ∧
       EthLibRunRel e eLast ∧
       FrameRel sLast b eLast 4096 ∧
-      StepOutcomeRel sLast after b status eLast 4096 := by
-  obtain ⟨status, after, eLast, sLast, hstat_lt, hstat_ne, hsteps, hrunRel, hrelLast, hout⟩ :=
+      StepOutcomeRel sLast after b status eLast 4096 ∧
+      (status = statusHostOp ↔ eLast.pc < eLast.code.size ∧ isHostByte (byteAt eLast.code eLast.pc) = true) := by
+  obtain ⟨status, after, eLast, sLast, hstat_lt, hstat_ne, hsteps, hrunRel, hrelLast, hout, hhost⟩ :=
     zig_evm_run_refines_ethlib st b e hrel
   obtain ⟨fuel, hrun⟩ := mc_run_of_steps hsteps
-  exact ⟨fuel, status, after, eLast, sLast, hstat_lt, hstat_ne, hrun, hrunRel, hrelLast, hout⟩
+  exact ⟨fuel, status, after, eLast, sLast, hstat_lt, hstat_ne, hrun, hrunRel, hrelLast, hout, hhost⟩
 
 end GuillotineEthLib.StepRefinement

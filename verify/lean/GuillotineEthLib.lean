@@ -31,6 +31,7 @@ import GuillotineEthLib.StepMemData
 import GuillotineEthLib.StepDataOps
 import GuillotineEthLib.StepRefinement
 import GuillotineEthLib.MemCapAnalysis
+import GuillotineEthLib.HostComposition
 
 /-! ## 1. Zean-captured Zig 0.17.1 AIR decoding correspondence certificates -/
 
@@ -160,3 +161,14 @@ import GuillotineEthLib.MemCapAnalysis
 #audit_proof "GuillotineEthLib.MemCapAnalysis.mainnet_memNeedsGrowth_is_outOfGas" from ["GuillotineEthLib.MemCapAnalysis"]
 #audit_proof "GuillotineEthLib.MemCapAnalysis.inKernel_step_preserves_hostFields" from ["GuillotineEthLib.MemCapAnalysis"]
 #audit_proof "GuillotineEthLib.MemCapAnalysis.ethlib_step_preserves_gas_plus_memCost" from ["GuillotineEthLib.MemCapAnalysis"]
+
+/-! ## 5. Host-composed single-frame refinement against canonical `EthLib.Execution.Evm.runFrame` -/
+
+#audit_proof "GuillotineEthLib.HostComposition.memSliceEq_unique" from ["GuillotineEthLib.HostComposition"]
+#audit_proof "GuillotineEthLib.HostComposition.steps_finished_unique" from ["GuillotineEthLib.HostComposition"]
+#audit_proof "GuillotineEthLib.HostComposition.guillotineFrameExec_deterministic" from ["GuillotineEthLib.HostComposition"]
+#audit_proof "GuillotineEthLib.HostComposition.evm_run_fault_free" from ["GuillotineEthLib.HostComposition"]
+#audit_proof "GuillotineEthLib.HostComposition.guillotine_runFrame_refines_ethlib" from ["GuillotineEthLib.HostComposition"]
+#audit_proof "GuillotineEthLib.HostComposition.guillotine_runFrame_sound" from ["GuillotineEthLib.HostComposition"]
+#audit_proof "GuillotineEthLib.HostComposition.guillotine_runFrame_mainnet_refines_ethlib" from ["GuillotineEthLib.HostComposition"]
+#audit_proof "GuillotineEthLib.HostComposition.guillotine_runFrame_mainnet_sound" from ["GuillotineEthLib.HostComposition"]
