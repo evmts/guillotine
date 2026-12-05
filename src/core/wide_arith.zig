@@ -375,7 +375,7 @@ inline fn rem512Step4(un: *[9]u64, vn: [4]u64, d_inv: u64, j: usize) void {
 }
 
 /// Unrolled remainder of a 512-bit value modulo a 4-limb (193..256-bit) divisor.
-fn rem512By4Limbs(u: [8]u64, v: [4]u64) u256 {
+pub fn rem512By4Limbs(u: [8]u64, v: [4]u64) u256 {
     var m: usize = 8;
     while (m > 4 and u[m - 1] == 0) m -= 1;
     const s = @clz(v[3]);
@@ -767,4 +767,41 @@ test "divWidePreinv matches divWide across exhaustive 8-bit and 200k 64-bit case
         try testing.expectEqual(q_ref, q_got);
         try testing.expectEqual(r_ref, r_got);
     }
+}
+
+test "rem512By4Limbs boundary cases" {
+    // 1. s == 0 (top bit of v[3] set): max 512-bit mod max 256-bit = 0 since 2^512 - 1 = (2^256 + 1)(2^256 - 1)
+    const max4: [4]u64 = .{ std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64) };
+    const max8: [8]u64 = @splat(std.math.maxInt(u64));
+    try testing.expectEqual(@as(u256, 0), rem512By4Limbs(max8, max4));
+
+    // 2. s == 0, (max 512-bit - 1) mod max 256-bit = max 256-bit - 1
+    var max8_minus_1 = max8;
+    max8_minus_1[0] -= 1;
+    try testing.expectEqual(std.math.maxInt(u256) - 1, rem512By4Limbs(max8_minus_1, max4));
+
+    // 3. s == 63 (v[3] == 1, minimal 4-limb divisor = 2^192): remainder is the low 192 bits of u
+    const v_min4: [4]u64 = .{ 0, 0, 0, 1 };
+    const u_mixed: [8]u64 = .{
+        0x1122334455667788, 0x99aabbccddeeff00, 0xfedcba9876543210, 0x0123456789abcdef,
+        0xdeadbeefcafebabe, 0x0badf00d12345678, 0xabcdef0123456789, 0xffffffffffffffff,
+    };
+    const expected_low192 = fromLimbs(.{ u_mixed[0], u_mixed[1], u_mixed[2], 0 });
+    try testing.expectEqual(expected_low192, rem512By4Limbs(u_mixed, v_min4));
+
+    // 4. u < v (high 4 limbs all zero and u_lo < v): remainder equals u_lo unchanged
+    const v_msb: [4]u64 = .{ 7, 11, 13, (@as(u64, 1) << 63) | 5 };
+    const u_small: [8]u64 = .{ 6, 11, 13, (@as(u64, 1) << 63) | 5, 0, 0, 0, 0 };
+    try testing.expectEqual(fromLimbs(.{ 6, 11, 13, (@as(u64, 1) << 63) | 5 }), rem512By4Limbs(u_small, v_msb));
+
+    // 5. u == v (exact single multiple): remainder is 0
+    const u_eq: [8]u64 = .{ v_msb[0], v_msb[1], v_msb[2], v_msb[3], 0, 0, 0, 0 };
+    try testing.expectEqual(@as(u256, 0), rem512By4Limbs(u_eq, v_msb));
+
+    // 6. Trigger Knuth D6 add-back branch: v = [max, max, max, 2^63], u_hi = [0, 0, 0, 2^63 - 1]
+    const v_d6: [4]u64 = .{ std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64), @as(u64, 1) << 63 };
+    const u_d6: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, (@as(u64, 1) << 63) - 1 };
+    const u_d6_512: u512 = @as(u512, (@as(u64, 1) << 63) - 1) << 448;
+    const v_d6_512: u512 = @as(u512, fromLimbs(v_d6));
+    try testing.expectEqual(@as(u256, @intCast(u_d6_512 % v_d6_512)), rem512By4Limbs(u_d6, v_d6));
 }

@@ -170,7 +170,7 @@ pub const FrameTxState = struct {
         if (frame_idx >= self.frames.len or field_id > 3) return 0;
         const f = self.frames[frame_idx];
         return switch (@as(u8, @intCast(field_id))) {
-            0 => @intFromEnum(f.mode),
+            0 => @backingInt(f.mode),
             1 => f.target.toU256(),
             2 => f.gas_limit,
             3 => self.frame_statuses[frame_idx],

@@ -115,7 +115,12 @@ test "pq_precompiles all_overrides verify ML-DSA-44, NTT, and LeanSphincs" {
     try ls_in.appendSlice(allocator, lsig);
     try ls_in.appendSlice(allocator, msg);
 
-    const ls_out = try lean_sphincs_override.execute(allocator, ls_in.items, 100_000);
+    const ls_oog = try lean_sphincs_override.execute(allocator, ls_in.items, 100_000);
+    defer if (ls_oog.output.len > 0) allocator.free(ls_oog.output);
+    try testing.expect(!ls_oog.success);
+    try testing.expectEqual(@as(u64, 100_000), ls_oog.gas_used);
+
+    const ls_out = try lean_sphincs_override.execute(allocator, ls_in.items, 500_000);
     defer if (ls_out.output.len > 0) allocator.free(ls_out.output);
     try testing.expect(ls_out.success);
     try testing.expectEqual(@as(usize, 32), ls_out.output.len);

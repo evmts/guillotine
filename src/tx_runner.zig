@@ -548,7 +548,7 @@ pub fn computeFrameSigningHash(
 
     for (tx.frames) |f| {
         single_frame.items.len = 0;
-        try appendRlpUint(allocator, &single_frame, @intFromEnum(f.mode));
+        try appendRlpUint(allocator, &single_frame, @backingInt(f.mode));
         try appendRlpBytes(allocator, &single_frame, &f.target.bytes);
         try appendRlpUint(allocator, &single_frame, f.gas_limit);
         const data_slice: []const u8 = if (f.mode == .verify) &.{} else f.data;

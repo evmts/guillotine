@@ -3,12 +3,7 @@ resolver = "2"
 members = ["lib/foundry-compilers", "lib/ark"]
 exclude = ["bench/evm-bench", "benchmarks", "lib/voltaire"]
 
-[workspace.package]
-version = "0.1.0"
-edition = "2021"
-
 [workspace.dependencies]
-alloy-primitives = "0.8"
 # Arkworks dependencies for elliptic curve operations
 ark-bn254 = "0.6.0"
 ark-ec = "0.6.0"
