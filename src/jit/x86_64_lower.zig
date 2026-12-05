@@ -1019,6 +1019,73 @@ pub fn binaryCg(cg: *Codegen, op: u8) Error!void {
         }
     }
 
+    // 2-limb narrow reg256{r0, r1, null, null} in-place fast path for ADD/AND/OR/XOR
+    // against a narrow operand (reg64 or u64 constant) or another 2-limb reg256.
+    if (op == 0x01 or op == 0x16 or op == 0x17 or op == 0x18) {
+        const is_two_limb = struct {
+            fn check(s: *const Stack, operand: Operand, other: Operand) ?struct { r0: Reg, r1: Reg } {
+                if (operand != .reg256) return null;
+                const ls = operand.reg256;
+                if (ls[2] != null or ls[3] != null) return null;
+                const r0 = ls[0] orelse return null;
+                const r1 = ls[1] orelse return null;
+                if (r0 == r1) return null;
+                if (s.refs[@backingInt(r0)] != 1 or s.refs[@backingInt(r1)] != 1) return null;
+                var other_mask: u16 = 0;
+                switch (other) {
+                    .reg64 => |r| other_mask |= regBit(r),
+                    .reg256 => |ols| for (ols) |mr| if (mr) |r| {
+                        other_mask |= regBit(r);
+                    },
+                    .constant, .mem => {},
+                }
+                if (((regBit(r0) | regBit(r1)) & other_mask) != 0) return null;
+                return .{ .r0 = r0, .r1 = r1 };
+            }
+        }.check;
+        const other_fits_two = struct {
+            fn check(operand: Operand) bool {
+                return switch (operand) {
+                    .reg64 => true,
+                    .constant => |v| (v >> 128) == 0,
+                    .reg256 => |ls| ls[2] == null and ls[3] == null,
+                    .mem => false,
+                };
+            }
+        }.check;
+        const pair: ?struct { r0: Reg, r1: Reg, other: Operand } =
+            if (other_fits_two(second))
+                (if (is_two_limb(st, top, second)) |p| .{ .r0 = p.r0, .r1 = p.r1, .other = second } else null)
+            else if (other_fits_two(top))
+                (if (is_two_limb(st, second, top)) |p| .{ .r0 = p.r0, .r1 = p.r1, .other = top } else null)
+            else
+                null;
+        if (pair) |p| {
+            if (op == 0x01) {
+                if (@popCount(st.free_mask) >= 1) {
+                    const r2 = st.tryAllocFreeReg().?;
+                    st.retainReg(p.r0);
+                    st.retainReg(p.r1);
+                    try aluLimb(e, .add, p.r0, p.other, 0);
+                    try aluLimb(e, .adc, p.r1, p.other, 1);
+                    try e.setcc(.b, .rax);
+                    try e.movzxByte(r2, .rax);
+                    st.releaseSlot(top);
+                    st.releaseSlot(second);
+                    return st.pushSlotOwned(.{ .reg256 = .{ p.r0, p.r1, r2, null } });
+                }
+            } else {
+                st.retainReg(p.r0);
+                st.retainReg(p.r1);
+                try aluLimb(e, chain[0], p.r0, p.other, 0);
+                try aluLimb(e, chain[1], p.r1, p.other, 1);
+                st.releaseSlot(top);
+                st.releaseSlot(second);
+                return st.pushSlotOwned(.{ .reg256 = .{ p.r0, p.r1, null, null } });
+            }
+        }
+    }
+
     const keep_len = st.slots.items.len;
     const pref = st.disp(-1);
     const dest = blk: {
@@ -2187,6 +2254,65 @@ pub fn shiftOp(cg: *Codegen, instr: Instr) Error!void {
             st.releaseSlot(top);
             st.releaseSlot(val);
             return st.pushMemAt(dest);
+        }
+        // Fast register paths when the shifted value is known 64-bit (.reg64):
+        // upper 3 limbs are statically zero (so bit 255 == 0, making SAR == SHR).
+        if (st.slots.items.len >= 2 and st.slots.items[st.slots.items.len - 2] == .reg64) {
+            if (instr.op == 0x1C or instr.op == 0x1D) {
+                if (shift_u256 >= 64) {
+                    try st.drop(2);
+                    return st.pushConst(0);
+                }
+                const top = try st.popRaw();
+                const val = try st.popRaw();
+                const b: u6 = @intCast(shift_u256);
+                const r = if (st.refs[@backingInt(val.reg64)] == 1) blk: {
+                    st.retainReg(val.reg64);
+                    break :blk val.reg64;
+                } else try st.allocRegAvoiding(null, null);
+                if (r != val.reg64) try e.movRR(r, val.reg64);
+                try e.shrImm(r, b);
+                st.releaseSlot(top);
+                st.releaseSlot(val);
+                return st.pushSlotOwned(.{ .reg64 = r });
+            }
+            if (instr.op == 0x1B) {
+                if (shift_u256 == 64 or shift_u256 == 128 or shift_u256 == 192) {
+                    const top = try st.popRaw();
+                    const val = try st.popRaw();
+                    const r = val.reg64;
+                    st.retainReg(r);
+                    st.releaseSlot(top);
+                    st.releaseSlot(val);
+                    var limbs: RegLimbs = .{ null, null, null, null };
+                    limbs[@intCast(shift_u256 / 64)] = r;
+                    return st.pushSlotOwned(.{ .reg256 = limbs });
+                }
+                if (shift_u256 < 64) {
+                    const top = try st.popRaw();
+                    const val = try st.popRaw();
+                    const cand: ?Reg = if (st.refs[@backingInt(val.reg64)] == 1) val.reg64 else null;
+                    const need_free: usize = if (cand != null) 1 else 2;
+                    if (@popCount(st.free_mask) >= need_free) {
+                        const r0 = if (cand) |r| blk: {
+                            st.retainReg(r);
+                            break :blk r;
+                        } else st.tryAllocFreeReg().?;
+                        const r1 = st.tryAllocFreeReg().?;
+                        const b: u6 = @intCast(shift_u256);
+                        try e.movRR(r1, val.reg64);
+                        try e.shrImm(r1, @intCast(64 - @as(u7, b)));
+                        if (r0 != val.reg64) try e.movRR(r0, val.reg64);
+                        try e.shlImm(r0, b);
+                        st.releaseSlot(top);
+                        st.releaseSlot(val);
+                        return st.pushSlotOwned(.{ .reg256 = .{ r0, r1, null, null } });
+                    }
+                    // Restore popped slots so fallback below sees them.
+                    try st.pushSlotOwned(val);
+                    try st.pushSlotOwned(top);
+                }
+            }
         }
         const src = try st.materializeToMem(1);
         const keep_len = st.slots.items.len - 2;

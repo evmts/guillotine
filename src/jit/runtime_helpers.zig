@@ -62,6 +62,18 @@ pub fn addmod(a: *const u256, b: *const u256, n: *const u256, out: *u256) callco
         out.* = 0;
         return;
     }
+    if ((x | y | m) <= std.math.maxInt(u64)) {
+        const xm: u128 = @as(u64, @truncate(x));
+        const ym: u128 = @as(u64, @truncate(y));
+        const mm: u128 = @as(u64, @truncate(m));
+        out.* = @intCast((xm + ym) % mm);
+        return;
+    }
+    const sum = @addWithOverflow(x, y);
+    if (sum[1] == 0) {
+        out.* = if (sum[0] < m) sum[0] else sum[0] % m;
+        return;
+    }
     out.* = @intCast((@as(u257, x) + y) % m);
 }
 
@@ -73,7 +85,29 @@ pub fn mulmod(a: *const u256, b: *const u256, n: *const u256, out: *u256) callco
         out.* = 0;
         return;
     }
-    out.* = @intCast((@as(u512, x) * y) % m);
+    if ((x | y | m) <= std.math.maxInt(u64)) {
+        const xm: u128 = @as(u64, @truncate(x));
+        const ym: u128 = @as(u64, @truncate(y));
+        const mm: u128 = @as(u64, @truncate(m));
+        out.* = @intCast((xm * ym) % mm);
+        return;
+    }
+    const prod: u512 = @as(u512, x) * y;
+    // Uniswap FullMath fast path: (x * y) mod (2^256 - 1) via 2^256 == 1 (mod 2^256 - 1).
+    if (m == minus_one) {
+        const lo: u256 = @truncate(prod);
+        const hi: u256 = @truncate(prod >> 256);
+        const s = @addWithOverflow(lo, hi);
+        const folded = s[0] +% @as(u256, s[1]);
+        out.* = if (folded == minus_one) 0 else folded;
+        return;
+    }
+    if (prod <= minus_one) {
+        const lo: u256 = @truncate(prod);
+        out.* = if (lo < m) lo else lo % m;
+        return;
+    }
+    out.* = @intCast(prod % m);
 }
 
 pub fn signextend(a: *const u256, b: *const u256, out: *u256) callconv(.c) void {
