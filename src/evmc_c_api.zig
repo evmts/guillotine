@@ -260,13 +260,19 @@ fn executeForFork(
         },
         else => return emptyResult(.rejected, msg.gas),
     };
-    if (vm.host_failure != null) return emptyResult(.internal_error, 0);
+    if (vm.host_failure != null) {
+        db.rollbackAllHostWrites();
+        return emptyResult(.internal_error, 0);
+    }
 
     if (call_res.success) {
         db.flushToHost();
         forwardHostSideEffects(host, ctx, vm.logs.items, &vm.self_destruct);
+    } else {
+        db.rollbackAllHostWrites();
     }
-    return packEvmcResult(call_res, vm.gas_refund_counter);
+    const total_refund: i64 = @max(@as(i64, 0), db.host_refund + @as(i64, @intCast(vm.gas_refund_counter)));
+    return packEvmcResult(call_res, @intCast(total_refund));
 }
 
 fn forwardHostSideEffects(

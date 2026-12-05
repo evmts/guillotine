@@ -455,34 +455,41 @@ pub fn Handlers(FrameType: type) type {
 
             // Access storage slot and get gas cost (cold vs warm)
             const evm = self.getEvm();
+            const database = self.getDatabase();
             const hash: u64 = if (comptime hashed) slot_hash.hash(contract_addr.bytes, slot) else 0;
-            const access_result = if (comptime hashed)
-                evm.access_storage_slot_hashed(contract_addr, slot, hash)
-            else
-                evm.access_storage_slot(contract_addr, slot);
-            const access_cost = access_result catch |err| switch (err) {
-                else => {
-                    self.afterComplete(.SLOAD);
-                    return Error.AllocationError;
-                },
-            };
 
             // Charge gas for storage access
             // Use negative gas pattern for single-branch out-of-gas detection
             // SLOAD's flat price (the warm cost from Berlin on) is static gas, charged with
             // the basic block. Only the EIP-2929 cold surcharge (2100 - 100) is charged
             // here, and only on forks that have access lists.
-            const surcharge: u64 = if (comptime fork_gas.hasAccessLists(FrameType.config.hardfork))
-                access_cost -| OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost
-            else
-                0;
+            const surcharge: u64 = if (comptime fork_gas.hasAccessLists(FrameType.config.hardfork)) blk: {
+                if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_access_storage")) {
+                    if (database.evmc_access_storage(contract_addr.bytes, slot)) |is_cold| {
+                        break :blk if (is_cold)
+                            GasConstants.ColdSloadCost -| OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost
+                        else
+                            0;
+                    }
+                }
+                const access_result = if (comptime hashed)
+                    evm.access_storage_slot_hashed(contract_addr, slot, hash)
+                else
+                    evm.access_storage_slot(contract_addr, slot);
+                const access_cost = access_result catch |err| switch (err) {
+                    else => {
+                        self.afterComplete(.SLOAD);
+                        return Error.AllocationError;
+                    },
+                };
+                break :blk access_cost -| OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost;
+            } else 0;
             if (!self.chargeDynamicGas(surcharge)) {
                 self.afterComplete(.SLOAD);
                 return Error.OutOfGas;
             }
 
             // Load value from storage through direct database pointer for better cache locality
-            const database = self.getDatabase();
             const value = if (comptime hashed)
                 database.read_storage_hashed(contract_addr.bytes, slot, hash)
             else
@@ -536,6 +543,36 @@ pub fn Handlers(FrameType: type) type {
             const evm = self.getEvm();
             // Get database directly for storage operations (better cache locality)
             const database = self.getDatabase();
+
+            // EVMC v12 host path: delegate SSTORE live to `host.set_storage` so the host
+            // computes authoritative `evmc_storage_status` from its own original/current
+            // slot state (required for nested EVMC messages and reused hosts).
+            if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_set_storage")) {
+                if (database.hasHost()) {
+                    if (evm.is_static_context()) {
+                        self.afterComplete(.SSTORE);
+                        return Error.WriteProtection;
+                    }
+                    const is_cold: bool = if (comptime fork_gas.hasAccessLists(hardfork))
+                        database.evmc_access_storage(contract_addr.bytes, slot) orelse false
+                    else
+                        false;
+                    const status = (database.evmc_set_storage(contract_addr.bytes, slot, value) catch {
+                        self.afterComplete(.SSTORE);
+                        return Error.AllocationError;
+                    }).?;
+                    const cost = fork_gas.sstoreCostForEvmcStatus(hardfork, status, is_cold) orelse {
+                        self.afterComplete(.SSTORE);
+                        return Error.AllocationError;
+                    };
+                    if (!self.chargeDynamicGas(cost.gas)) {
+                        self.afterComplete(.SSTORE);
+                        return Error.OutOfGas;
+                    }
+                    database.evmc_add_refund(cost.refund);
+                    return dispatch_next.nextInstruction(FrameType, self, cursor, .SSTORE);
+                }
+            }
 
             // One hash of `(address, slot)` serves the slot store, the access list and
             // the journal below.

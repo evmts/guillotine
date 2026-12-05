@@ -274,3 +274,225 @@ test "EVMC cached code observes each host's storage and the selected fork" {
     defer if (earlier.release) |release| release(&earlier);
     try testing.expect(earlier.status_code != .success);
 }
+
+/// EVMC v12 `evmc::MockedHost`-equivalent host that tracks original vs current
+/// storage values and warm/cold slot access across reused messages (Issue #878).
+const StatefulMockHost = struct {
+    allocator: std.mem.Allocator,
+    slots: std.AutoHashMap(SlotKey, SlotState),
+    set_storage_calls: usize = 0,
+
+    const SlotKey = struct { addr: [20]u8, key: [32]u8 };
+    const SlotState = struct {
+        original: [32]u8 = @splat(0),
+        current: [32]u8 = @splat(0),
+        warm: bool = false,
+    };
+
+    fn init(allocator: std.mem.Allocator) StatefulMockHost {
+        return .{
+            .allocator = allocator,
+            .slots = std.AutoHashMap(SlotKey, SlotState).init(allocator),
+        };
+    }
+
+    fn deinit(self: *StatefulMockHost) void {
+        self.slots.deinit();
+    }
+
+    fn fromCtx(ctx: ?*evmc.EvmcHostContext) *StatefulMockHost {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+
+    fn isZero(bytes: [32]u8) bool {
+        return std.mem.eql(u8, &bytes, &@as([32]u8, @splat(0)));
+    }
+
+    fn getStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcBytes32 {
+        const self = fromCtx(ctx);
+        const entry = self.slots.get(.{ .addr = addr.bytes, .key = key.bytes }) orelse return .{ .bytes = @splat(0) };
+        return .{ .bytes = entry.current };
+    }
+
+    fn setStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32, val: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcStorageStatus {
+        const self = fromCtx(ctx);
+        self.set_storage_calls += 1;
+        const gop = self.slots.getOrPut(.{ .addr = addr.bytes, .key = key.bytes }) catch return .assigned;
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const orig = gop.value_ptr.original;
+        const cur = gop.value_ptr.current;
+        const next = val.bytes;
+        gop.value_ptr.current = next;
+
+        if (std.mem.eql(u8, &cur, &next)) return .assigned;
+        if (std.mem.eql(u8, &orig, &cur)) {
+            if (isZero(orig)) return .added;
+            if (isZero(next)) return .deleted;
+            return .modified;
+        }
+        if (isZero(orig)) {
+            return if (isZero(next)) .added_deleted else .assigned;
+        }
+        if (isZero(cur)) {
+            return if (std.mem.eql(u8, &orig, &next)) .deleted_restored else .deleted_added;
+        }
+        if (isZero(next)) return .modified_deleted;
+        if (std.mem.eql(u8, &orig, &next)) return .modified_restored;
+        return .assigned;
+    }
+
+    fn accessStorage(ctx: ?*evmc.EvmcHostContext, addr: *const evmc.EvmcAddress, key: *const evmc.EvmcBytes32) callconv(.c) evmc.EvmcAccessStatus {
+        const self = fromCtx(ctx);
+        const gop = self.slots.getOrPut(.{ .addr = addr.bytes, .key = key.bytes }) catch return .cold;
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        if (gop.value_ptr.warm) return .warm;
+        gop.value_ptr.warm = true;
+        return .cold;
+    }
+
+    const vtable = evmc.EvmcHostInterface{
+        .account_exists = MockHost.accountExists,
+        .get_storage = getStorage,
+        .set_storage = setStorage,
+        .get_balance = MockHost.getBalance,
+        .get_code_size = MockHost.getCodeSize,
+        .get_code_hash = MockHost.getCodeHash,
+        .copy_code = MockHost.copyCode,
+        .selfdestruct = MockHost.selfdestruct,
+        .call = MockHost.call,
+        .get_tx_context = MockHost.getTxContext,
+        .get_block_hash = MockHost.getBlockHash,
+        .emit_log = MockHost.emitLog,
+        .access_account = MockHost.accessAccount,
+        .access_storage = accessStorage,
+        .get_transient_storage = MockHost.getTransient,
+        .set_transient_storage = MockHost.setTransient,
+    };
+};
+
+test "EVMC #878: Istanbul SSTORE gas and refund match host original/current state across reused host" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+
+    var host = StatefulMockHost.init(testing.allocator);
+    defer host.deinit();
+
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xC1;
+
+    // PUSH1 0, CALLDATALOAD, PUSH1 0, SSTORE, STOP
+    // Non-SSTORE static gas: PUSH1 (3) + CALLDATALOAD (3) + PUSH1 (3) + STOP (0) = 9.
+    const code = [_]u8{ 0x60, 0x00, 0x35, 0x60, 0x00, 0x55, 0x00 };
+    var input: [32]u8 = @splat(0);
+    var msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 100_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = &input,
+        .input_size = input.len,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    // Run 1 (fresh host: orig=0, cur=0 -> next=1): EVMC_STORAGE_ADDED => 20,000 + 9 = 20,009 gas.
+    input[31] = 1;
+    const r1 = vm.execute(vm, &StatefulMockHost.vtable, @ptrCast(&host), .istanbul, &msg, &code, code.len);
+    defer if (r1.release) |rel| rel(&r1);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r1.status_code);
+    try testing.expectEqual(@as(i64, 100_000 - 20_009), r1.gas_left);
+    try testing.expectEqual(@as(i64, 0), r1.gas_refund);
+
+    // Run 2 (same mutated host: orig=0, cur=1 -> next=2): EVMC_STORAGE_ASSIGNED => 800 + 9 = 809 gas
+    // (19,200 gas cheaper than Run 1, matching evmone rather than charging 5,000 clean-reset gas).
+    input[31] = 2;
+    const r2 = vm.execute(vm, &StatefulMockHost.vtable, @ptrCast(&host), .istanbul, &msg, &code, code.len);
+    defer if (r2.release) |rel| rel(&r2);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r2.status_code);
+    try testing.expectEqual(@as(i64, 100_000 - 809), r2.gas_left);
+    try testing.expectEqual(@as(i64, 0), r2.gas_refund);
+
+    // Run 3 (same mutated host: orig=0, cur=2 -> next=0): EVMC_STORAGE_ADDED_DELETED => 800 + 9 gas, 19,200 refund.
+    input[31] = 0;
+    const r3 = vm.execute(vm, &StatefulMockHost.vtable, @ptrCast(&host), .istanbul, &msg, &code, code.len);
+    defer if (r3.release) |rel| rel(&r3);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r3.status_code);
+    try testing.expectEqual(@as(i64, 100_000 - 809), r3.gas_left);
+    try testing.expectEqual(@as(i64, 19_200), r3.gas_refund);
+
+    // Negative refund from deleted_restored (orig=7, cur=0 -> next=7) must succeed without GasOverflow.
+    var orig7: [32]u8 = @splat(0);
+    orig7[31] = 7;
+    try host.slots.put(.{ .addr = recipient.bytes, .key = @splat(0) }, .{ .original = orig7, .current = @splat(0), .warm = true });
+    input[31] = 7;
+    const r4 = vm.execute(vm, &StatefulMockHost.vtable, @ptrCast(&host), .istanbul, &msg, &code, code.len);
+    defer if (r4.release) |rel| rel(&r4);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, r4.status_code);
+    try testing.expectEqual(@as(i64, 100_000 - 809), r4.gas_left);
+    try testing.expectEqual(@as(i64, 0), r4.gas_refund);
+
+    // Static call must halt without calling host.set_storage.
+    const calls_before = host.set_storage_calls;
+    msg.flags = evmc.EVMC_STATIC;
+    input[31] = 9;
+    const r_static = vm.execute(vm, &StatefulMockHost.vtable, @ptrCast(&host), .istanbul, &msg, &code, code.len);
+    defer if (r_static.release) |rel| rel(&r_static);
+    try testing.expect(r_static.status_code != .success);
+    try testing.expectEqual(calls_before, host.set_storage_calls);
+
+    // Out-of-gas inside SSTORE must roll back the host slot mutation.
+    msg.flags = 0;
+    msg.gas = 5_000; // Passes 2300 sentry, fails 20,000 added cost on fresh slot.
+    var fresh = StatefulMockHost.init(testing.allocator);
+    defer fresh.deinit();
+    input[31] = 0xAA;
+    const r_oog = vm.execute(vm, &StatefulMockHost.vtable, @ptrCast(&fresh), .istanbul, &msg, &code, code.len);
+    defer if (r_oog.release) |rel| rel(&r_oog);
+    try testing.expect(r_oog.status_code != .success);
+    const rolled = fresh.slots.get(.{ .addr = recipient.bytes, .key = @splat(0) }).?;
+    try testing.expectEqual(@as(u8, 0), rolled.current[31]);
+}
+
+test "EVMC Berlin+ delegates SLOAD warm/cold access status to host across reused messages" {
+    const vm = evmc.evmc_create_guillotine() orelse return error.OutOfMemory;
+    defer vm.destroy(vm);
+
+    var host = StatefulMockHost.init(testing.allocator);
+    defer host.deinit();
+
+    var recipient: evmc.EvmcAddress = .{ .bytes = @splat(0) };
+    recipient.bytes[19] = 0xC2;
+
+    // PUSH0 (2), SLOAD (100 warm / 2100 cold), POP (2), STOP (0)
+    const code = [_]u8{ 0x5f, 0x54, 0x50, 0x00 };
+    const msg = evmc.EvmcMessage{
+        .kind = .call,
+        .flags = 0,
+        .depth = 0,
+        .gas = 100_000,
+        .recipient = recipient,
+        .sender = .{ .bytes = @splat(0) },
+        .input_data = null,
+        .input_size = 0,
+        .value = .{ .bytes = @splat(0) },
+        .create2_salt = .{ .bytes = @splat(0) },
+        .code_address = recipient,
+        .code = null,
+        .code_size = 0,
+    };
+
+    const cold_res = vm.execute(vm, &StatefulMockHost.vtable, @ptrCast(&host), .osaka, &msg, &code, code.len);
+    defer if (cold_res.release) |rel| rel(&cold_res);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, cold_res.status_code);
+    try testing.expectEqual(@as(i64, 100_000 - (2 + 2100 + 2)), cold_res.gas_left);
+
+    const warm_res = vm.execute(vm, &StatefulMockHost.vtable, @ptrCast(&host), .osaka, &msg, &code, code.len);
+    defer if (warm_res.release) |rel| rel(&warm_res);
+    try testing.expectEqual(evmc.EvmcStatusCode.success, warm_res.status_code);
+    try testing.expectEqual(@as(i64, 100_000 - (2 + 100 + 2)), warm_res.gas_left);
+}

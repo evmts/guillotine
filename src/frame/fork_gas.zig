@@ -132,6 +132,24 @@ pub fn sstoreCost(hardfork: Hardfork, original: u256, current: u256, new: u256, 
     return .{ .gas = gas, .refund = refund };
 }
 
+/// Gas and refund of one SSTORE from an EVMC v12 `evmc_storage_status` code (`0..8`).
+/// Returns `null` when a C host returns an out-of-range status code.
+pub fn sstoreCostForEvmcStatus(hardfork: Hardfork, status_code: c_int, is_cold: bool) ?SstoreCost {
+    const triple: struct { original: u256, current: u256, new: u256 } = switch (status_code) {
+        0 => .{ .original = 1, .current = 2, .new = 3 }, // EVMC_STORAGE_ASSIGNED
+        1 => .{ .original = 0, .current = 0, .new = 1 }, // EVMC_STORAGE_ADDED
+        2 => .{ .original = 1, .current = 1, .new = 0 }, // EVMC_STORAGE_DELETED
+        3 => .{ .original = 1, .current = 1, .new = 2 }, // EVMC_STORAGE_MODIFIED
+        4 => .{ .original = 1, .current = 0, .new = 2 }, // EVMC_STORAGE_DELETED_ADDED
+        5 => .{ .original = 1, .current = 2, .new = 0 }, // EVMC_STORAGE_MODIFIED_DELETED
+        6 => .{ .original = 1, .current = 0, .new = 1 }, // EVMC_STORAGE_DELETED_RESTORED
+        7 => .{ .original = 0, .current = 1, .new = 0 }, // EVMC_STORAGE_ADDED_DELETED
+        8 => .{ .original = 1, .current = 2, .new = 1 }, // EVMC_STORAGE_MODIFIED_RESTORED
+        else => return null,
+    };
+    return sstoreCost(hardfork, triple.original, triple.current, triple.new, is_cold);
+}
+
 /// Static gas of `opcode` on `hardfork`, given its Berlin+ table value `berlin_cost`.
 ///
 /// Before Berlin the state-access opcodes had a single flat price (no warm/cold
@@ -395,4 +413,30 @@ test "fork predicates" {
     try testing.expect(newAccountNeedsValue(.SPURIOUS_DRAGON));
     try testing.expectEqual(@as(u64, 24000), selfdestructRefund(.BERLIN));
     try testing.expectEqual(@as(u64, 0), selfdestructRefund(.LONDON));
+}
+
+test "sstoreCostForEvmcStatus matches EVMC v12 table across forks" {
+    // Istanbul (EIP-2200)
+    try testing.expectEqual(SstoreCost{ .gas = 800, .refund = 0 }, sstoreCostForEvmcStatus(.ISTANBUL, 0, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 20000, .refund = 0 }, sstoreCostForEvmcStatus(.ISTANBUL, 1, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 5000, .refund = 15000 }, sstoreCostForEvmcStatus(.ISTANBUL, 2, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 5000, .refund = 0 }, sstoreCostForEvmcStatus(.ISTANBUL, 3, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 800, .refund = -15000 }, sstoreCostForEvmcStatus(.ISTANBUL, 4, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 800, .refund = 15000 }, sstoreCostForEvmcStatus(.ISTANBUL, 5, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 800, .refund = -10800 }, sstoreCostForEvmcStatus(.ISTANBUL, 6, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 800, .refund = 19200 }, sstoreCostForEvmcStatus(.ISTANBUL, 7, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 800, .refund = 4200 }, sstoreCostForEvmcStatus(.ISTANBUL, 8, true).?);
+    // London+ (EIP-2929 + EIP-3529) warm and cold
+    try testing.expectEqual(SstoreCost{ .gas = 100, .refund = 0 }, sstoreCostForEvmcStatus(.OSAKA, 0, false).?);
+    try testing.expectEqual(SstoreCost{ .gas = 2200, .refund = 0 }, sstoreCostForEvmcStatus(.OSAKA, 0, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 22100, .refund = 0 }, sstoreCostForEvmcStatus(.OSAKA, 1, true).?);
+    try testing.expectEqual(SstoreCost{ .gas = 2900, .refund = 4800 }, sstoreCostForEvmcStatus(.OSAKA, 2, false).?);
+    try testing.expectEqual(SstoreCost{ .gas = 2900, .refund = 0 }, sstoreCostForEvmcStatus(.OSAKA, 3, false).?);
+    try testing.expectEqual(SstoreCost{ .gas = 100, .refund = -4800 }, sstoreCostForEvmcStatus(.OSAKA, 4, false).?);
+    try testing.expectEqual(SstoreCost{ .gas = 100, .refund = 4800 }, sstoreCostForEvmcStatus(.OSAKA, 5, false).?);
+    try testing.expectEqual(SstoreCost{ .gas = 100, .refund = -2000 }, sstoreCostForEvmcStatus(.OSAKA, 6, false).?);
+    try testing.expectEqual(SstoreCost{ .gas = 100, .refund = 19900 }, sstoreCostForEvmcStatus(.OSAKA, 7, false).?);
+    try testing.expectEqual(SstoreCost{ .gas = 100, .refund = 2800 }, sstoreCostForEvmcStatus(.OSAKA, 8, false).?);
+    // Out-of-range status fails closed
+    try testing.expectEqual(@as(?SstoreCost, null), sstoreCostForEvmcStatus(.OSAKA, 99, false));
 }
