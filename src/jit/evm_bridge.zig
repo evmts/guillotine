@@ -1078,6 +1078,16 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 const addr_int: u160 = @truncate(sp[0]);
                 var addr: primitives.Address = undefined;
                 std.mem.writeInt(u160, &addr.bytes, addr_int, .big);
+                const acc = frame.getDatabase().get_account(addr.bytes) catch {
+                    @branchHint(.cold);
+                    state.exit = .allocation_error;
+                    return haltCode(.allocation_error);
+                };
+                if (acc) |a| {
+                    if (a.get_effective_code_address() != null) {
+                        return runOp(ctx, 0x3F, true);
+                    }
+                }
                 const access_cost = evm.access_address(addr) catch {
                     @branchHint(.cold);
                     state.exit = .allocation_error;
@@ -1089,13 +1099,14 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                     return exitCode(.out_of_gas);
                 }
                 ctx.gas_remaining -= @intCast(access_cost);
-                const acc = frame.getDatabase().get_account(addr.bytes) catch {
-                    @branchHint(.cold);
-                    state.exit = .allocation_error;
-                    return haltCode(.allocation_error);
-                };
                 if (acc) |a| {
-                    sp[0] = if (a.is_empty()) 0 else std.mem.readInt(u256, &a.code_hash, .big);
+                    const has_code = !std.mem.eql(u8, &a.code_hash, &@as([32]u8, @splat(0))) and
+                        !std.mem.eql(u8, &a.code_hash, &primitives.EMPTY_CODE_HASH);
+                    if (!has_code) {
+                        sp[0] = if (a.nonce == 0 and a.balance == 0) 0 else std.mem.readInt(u256, &primitives.EMPTY_CODE_HASH, .big);
+                    } else {
+                        sp[0] = std.mem.readInt(u256, &a.code_hash, .big);
+                    }
                 } else {
                     sp[0] = 0;
                 }
