@@ -287,6 +287,9 @@ pub fn Evm(config: EvmConfig) type {
             if (config.InspectorType == void) {} else null,
         /// Compiled programs and counters of the native JIT (0 bytes unless `config.enable_jit`).
         jit_bridge: JitBridge = if (config.enable_jit) .{} else {},
+        /// Suppresses a duplicate JIT admission lookup when a nested fast path
+        /// already evaluated JIT admission and fell back to `inner_call`.
+        skip_next_jit_lookup: if (config.enable_jit) bool else void = if (config.enable_jit) false else {},
         /// Scoped runtime balance-check bypass (used by `tx_runner` when
         /// `Transaction.disable_balance_check == true` on a normal `Evm`).
         skip_balance_checks: bool = false,
@@ -3872,17 +3875,21 @@ pub fn Evm(config: EvmConfig) type {
             // Tier 2: hot code runs natively on this frame and ends with the same
             // statuses as `Frame.interpret`.
             if (comptime config.enable_jit) {
-                if (self.jit_bridge.tryExecute(self, &frame, code.bytes, code.hash)) |status| switch (status) {
-                    error.REVERT => return self.handleFrameRevert(&frame),
-                    error.Stop, error.SelfDestruct, error.Return => {
-                        const raw: []const u8 = if (status == error.Return) frame.output_data else &.{};
-                        const output = try self.copyFrameOutput(raw);
-                        var native = CallResult.success_adopting(@intCast(@max(frame.gas_remaining, 0)), output);
-                        native.trace = try self.topLevelTrace();
-                        return native;
-                    },
-                    else => return self.handleFrameHalt(status, code.bytes.len, gas),
-                };
+                const skip_jit = self.skip_next_jit_lookup;
+                self.skip_next_jit_lookup = false;
+                if (!skip_jit) {
+                    if (self.jit_bridge.tryExecute(self, &frame, code.bytes, code.hash)) |status| switch (status) {
+                        error.REVERT => return self.handleFrameRevert(&frame),
+                        error.Stop, error.SelfDestruct, error.Return => {
+                            const raw: []const u8 = if (status == error.Return) frame.output_data else &.{};
+                            const output = try self.copyFrameOutput(raw);
+                            var native = CallResult.success_adopting(@intCast(@max(frame.gas_remaining, 0)), output);
+                            native.trace = try self.topLevelTrace();
+                            return native;
+                        },
+                        else => return self.handleFrameHalt(status, code.bytes.len, gas),
+                    };
+                }
             }
 
             // Analysis reports to the tracer only in builds that have one. Without it
@@ -4068,7 +4075,14 @@ pub fn Evm(config: EvmConfig) type {
             input: []const u8,
             gas: u64,
             out_buf: []u8,
+            jit_already_checked: bool,
         ) NestedCallOutcome {
+            if (comptime config.enable_jit) {
+                self.skip_next_jit_lookup = jit_already_checked;
+            }
+            defer if (comptime config.enable_jit) {
+                self.skip_next_jit_lookup = false;
+            };
             var res = self.inner_call(.{ .staticcall = .{ .caller = caller, .to = to, .input = input, .gas = gas } });
             defer if (res.trace) |*trace| trace.deinit();
             const copy_len = @min(out_buf.len, res.output.len);
@@ -4079,7 +4093,8 @@ pub fn Evm(config: EvmConfig) type {
         /// Fast nested STATICCALL execution for warm non-precompile deployed code when
         /// `canSkipStaticSnapshot()` holds. Avoids `CallParams`/`CallResult` marshalling,
         /// `call_arena` output allocation, and duplicate `cachedCode` lookups. Cold
-        /// (unpublished) callees fall back to `inner_call` without duplicating Tier 0.
+        /// (unpublished) callees fall back to `inner_call` without duplicating Tier 0
+        /// or JIT admission checks.
         pub noinline fn executeNestedStaticCode(
             self: *Self,
             caller: primitives.Address,
@@ -4092,18 +4107,25 @@ pub fn Evm(config: EvmConfig) type {
         ) NestedCallOutcome {
             if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
                 @branchHint(.cold);
-                return self.nestedStaticFallback(caller, to, input, gas, out_buf);
+                return self.nestedStaticFallback(caller, to, input, gas, out_buf, false);
             }
-            const cached: ?*DispatchCache.Entry = if (comptime !config.enable_jit) blk: {
+            const jit_prog = if (comptime config.enable_jit)
+                self.jit_bridge.acquireProgram(self.allocator, code_bytes, code_hash)
+            else
+                null;
+            defer if (comptime config.enable_jit) {
+                if (jit_prog) |prog| self.jit_bridge.unpin(prog);
+            };
+            const cached: ?*DispatchCache.Entry = if (jit_prog == null) blk: {
                 const entry = self.lookupHintedDispatch(to, code_hash, code_bytes) orelse {
                     @branchHint(.cold);
-                    return self.nestedStaticFallback(caller, to, input, gas, out_buf);
+                    return self.nestedStaticFallback(caller, to, input, gas, out_buf, true);
                 };
                 if (comptime cold_tier0_enabled) {
                     if (entry.blocks.start == null) {
                         @branchHint(.cold);
                         self.activeDispatch().release(entry);
-                        return self.nestedStaticFallback(caller, to, input, gas, out_buf);
+                        return self.nestedStaticFallback(caller, to, input, gas, out_buf, true);
                     }
                 }
                 break :blk entry;
@@ -4116,64 +4138,58 @@ pub fn Evm(config: EvmConfig) type {
             };
             const access_mark = self.access_list.checkpoint();
             const touched_mark = self.consensus_touched.items.len;
-            var fallback_needed = false;
-            const outcome: NestedCallOutcome = blk: {
-                self.depth += 1;
-                defer if (self.depth > 0) {
-                    self.depth -= 1;
-                };
-                self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = 0, .is_static = true }) catch |err| {
-                    self.failHost(err);
-                    return .{ .gas_left = 0, .success = false };
-                };
-                self.clear_return_data();
-                const stack_buffer = self.frame_stacks.acquire() catch |err| {
-                    self.failHost(err);
-                    return .{ .gas_left = 0, .success = false };
-                };
-                defer self.frame_stacks.release();
-                var inline_backing: Frame.Memory.InlineBacking = undefined;
-                var frame: Frame = undefined;
-                frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, 0, input, @ptrCast(self)) catch |err| {
-                    self.failHost(err);
-                    return .{ .gas_left = 0, .success = false };
-                };
-                frame.contract_address = to;
-                defer frame.deinitBorrowedInPlace(&inline_backing, self.getCallArenaAllocator());
-
-                const exit_code: handler_abi.ExitCode = exec: {
-                    if (comptime config.enable_jit) {
-                        if (self.jit_bridge.tryExecute(self, &frame, code_bytes, code_hash)) |status| {
-                            break :exec handler_abi.exitFromError(Frame.Error, status);
-                        }
-                        fallback_needed = true;
-                        break :blk .{ .gas_left = 0, .success = false };
-                    }
-                    const entry = cached.?;
-                    if (comptime cold_tier0_enabled) {
-                        frame.database = @ptrCast(self.database);
-                        frame.code = code_bytes;
-                        frame.blocks = @ptrCast(&entry.blocks);
-                        const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
-                        if (entry.blocks.takeExit()) |left| {
-                            @branchHint(.cold);
-                            switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
-                                .exit => |exit| break :exec exit,
-                                .fault => |err| {
-                                    self.noteHostFailure(err);
-                                    break :exec .allocation_error;
-                                },
-                            }
-                        }
-                        break :exec code_exit;
-                    }
-                    const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
-                    break :exec handler_abi.exitFromError(Frame.Error, st);
-                };
-                break :blk self.finishNestedStaticFrame(&frame, exit_code, access_mark, touched_mark, out_buf);
+            self.depth += 1;
+            defer if (self.depth > 0) {
+                self.depth -= 1;
             };
-            if (fallback_needed) return self.nestedStaticFallback(caller, to, input, gas, out_buf);
-            return outcome;
+            self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = 0, .is_static = true }) catch |err| {
+                self.failHost(err);
+                return .{ .gas_left = 0, .success = false };
+            };
+            self.clear_return_data();
+            const stack_buffer = self.frame_stacks.acquire() catch |err| {
+                self.failHost(err);
+                return .{ .gas_left = 0, .success = false };
+            };
+            defer self.frame_stacks.release();
+            var inline_backing: Frame.Memory.InlineBacking = undefined;
+            var frame: Frame = undefined;
+            frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, 0, input, @ptrCast(self)) catch |err| {
+                self.failHost(err);
+                return .{ .gas_left = 0, .success = false };
+            };
+            frame.contract_address = to;
+            defer frame.deinitBorrowedInPlace(&inline_backing, self.getCallArenaAllocator());
+
+            const exit_code: handler_abi.ExitCode = exec: {
+                if (comptime config.enable_jit) {
+                    if (jit_prog) |prog| {
+                        const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
+                        break :exec handler_abi.exitFromError(Frame.Error, status);
+                    }
+                }
+                const entry = cached.?;
+                if (comptime cold_tier0_enabled) {
+                    frame.database = @ptrCast(self.database);
+                    frame.code = code_bytes;
+                    frame.blocks = @ptrCast(&entry.blocks);
+                    const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
+                    if (entry.blocks.takeExit()) |left| {
+                        @branchHint(.cold);
+                        switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
+                            .exit => |exit| break :exec exit,
+                            .fault => |err| {
+                                self.noteHostFailure(err);
+                                break :exec .allocation_error;
+                            },
+                        }
+                    }
+                    break :exec code_exit;
+                }
+                const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
+                break :exec handler_abi.exitFromError(Frame.Error, st);
+            };
+            return self.finishNestedStaticFrame(&frame, exit_code, access_mark, touched_mark, out_buf);
         }
 
         fn finishNestedStaticFrame(
@@ -4264,7 +4280,14 @@ pub fn Evm(config: EvmConfig) type {
             input: []const u8,
             gas: u64,
             out_buf: []u8,
+            jit_already_checked: bool,
         ) NestedCallOutcome {
+            if (comptime config.enable_jit) {
+                self.skip_next_jit_lookup = jit_already_checked;
+            }
+            defer if (comptime config.enable_jit) {
+                self.skip_next_jit_lookup = false;
+            };
             const params: CallParams = switch (kind) {
                 .call => .{ .call = .{ .caller = caller, .to = code_addr, .value = 0, .input = input, .gas = gas } },
                 .delegatecall => .{ .delegatecall = .{ .caller = caller, .to = code_addr, .input = input, .gas = gas, .context_address = exec_addr } },
@@ -4291,18 +4314,25 @@ pub fn Evm(config: EvmConfig) type {
         ) NestedCallOutcome {
             if (self.native_stack_limit != 0 and @frameAddress() < self.native_stack_limit) {
                 @branchHint(.cold);
-                return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf);
+                return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, false);
             }
-            const cached: ?*DispatchCache.Entry = if (comptime !config.enable_jit) blk: {
+            const jit_prog = if (comptime config.enable_jit)
+                self.jit_bridge.acquireProgram(self.allocator, code_bytes, code_hash)
+            else
+                null;
+            defer if (comptime config.enable_jit) {
+                if (jit_prog) |prog| self.jit_bridge.unpin(prog);
+            };
+            const cached: ?*DispatchCache.Entry = if (jit_prog == null) blk: {
                 const entry = self.lookupHintedDispatch(code_addr, code_hash, code_bytes) orelse {
                     @branchHint(.cold);
-                    return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf);
+                    return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, true);
                 };
                 if (comptime cold_tier0_enabled) {
                     if (entry.blocks.start == null) {
                         @branchHint(.cold);
-                        self.dispatch_cache.release(entry);
-                        return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf);
+                        self.activeDispatch().release(entry);
+                        return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf, true);
                     }
                 }
                 break :blk entry;
@@ -4315,68 +4345,62 @@ pub fn Evm(config: EvmConfig) type {
             };
 
             const is_static = self.is_static_context();
-            var fallback_needed = false;
 
             if (is_static) {
                 const access_mark = self.access_list.checkpoint();
                 const touched_mark = self.consensus_touched.items.len;
-                const outcome: NestedCallOutcome = blk: {
-                    self.depth += 1;
-                    defer if (self.depth > 0) {
-                        self.depth -= 1;
-                    };
-                    self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = value, .is_static = true }) catch |err| {
-                        self.failHost(err);
-                        return .{ .gas_left = 0, .success = false };
-                    };
-                    self.clear_return_data();
-                    const stack_buffer = self.frame_stacks.acquire() catch |err| {
-                        self.failHost(err);
-                        return .{ .gas_left = 0, .success = false };
-                    };
-                    defer self.frame_stacks.release();
-                    var inline_backing: Frame.Memory.InlineBacking = undefined;
-                    var frame: Frame = undefined;
-                    frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, value, input, @ptrCast(self)) catch |err| {
-                        self.failHost(err);
-                        return .{ .gas_left = 0, .success = false };
-                    };
-                    frame.contract_address = exec_addr;
-                    defer frame.deinitBorrowedInPlace(&inline_backing, self.getCallArenaAllocator());
-
-                    const exit_code: handler_abi.ExitCode = exec: {
-                        if (comptime config.enable_jit) {
-                            if (self.jit_bridge.tryExecute(self, &frame, code_bytes, code_hash)) |status| {
-                                break :exec handler_abi.exitFromError(Frame.Error, status);
-                            }
-                            fallback_needed = true;
-                            break :blk .{ .gas_left = 0, .success = false };
-                        }
-                        const entry = cached.?;
-                        if (comptime cold_tier0_enabled) {
-                            frame.database = @ptrCast(self.database);
-                            frame.code = code_bytes;
-                            frame.blocks = @ptrCast(&entry.blocks);
-                            const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
-                            if (entry.blocks.takeExit()) |left| {
-                                @branchHint(.cold);
-                                switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
-                                    .exit => |exit| break :exec exit,
-                                    .fault => |err| {
-                                        self.noteHostFailure(err);
-                                        break :exec .allocation_error;
-                                    },
-                                }
-                            }
-                            break :exec code_exit;
-                        }
-                        const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
-                        break :exec handler_abi.exitFromError(Frame.Error, st);
-                    };
-                    break :blk self.finishNestedStaticFrame(&frame, exit_code, access_mark, touched_mark, out_buf);
+                self.depth += 1;
+                defer if (self.depth > 0) {
+                    self.depth -= 1;
                 };
-                if (fallback_needed) return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf);
-                return outcome;
+                self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = value, .is_static = true }) catch |err| {
+                    self.failHost(err);
+                    return .{ .gas_left = 0, .success = false };
+                };
+                self.clear_return_data();
+                const stack_buffer = self.frame_stacks.acquire() catch |err| {
+                    self.failHost(err);
+                    return .{ .gas_left = 0, .success = false };
+                };
+                defer self.frame_stacks.release();
+                var inline_backing: Frame.Memory.InlineBacking = undefined;
+                var frame: Frame = undefined;
+                frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, value, input, @ptrCast(self)) catch |err| {
+                    self.failHost(err);
+                    return .{ .gas_left = 0, .success = false };
+                };
+                frame.contract_address = exec_addr;
+                defer frame.deinitBorrowedInPlace(&inline_backing, self.getCallArenaAllocator());
+
+                const exit_code: handler_abi.ExitCode = exec: {
+                    if (comptime config.enable_jit) {
+                        if (jit_prog) |prog| {
+                            const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
+                            break :exec handler_abi.exitFromError(Frame.Error, status);
+                        }
+                    }
+                    const entry = cached.?;
+                    if (comptime cold_tier0_enabled) {
+                        frame.database = @ptrCast(self.database);
+                        frame.code = code_bytes;
+                        frame.blocks = @ptrCast(&entry.blocks);
+                        const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
+                        if (entry.blocks.takeExit()) |left| {
+                            @branchHint(.cold);
+                            switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
+                                .exit => |exit| break :exec exit,
+                                .fault => |err| {
+                                    self.noteHostFailure(err);
+                                    break :exec .allocation_error;
+                                },
+                            }
+                        }
+                        break :exec code_exit;
+                    }
+                    const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
+                    break :exec handler_abi.exitFromError(Frame.Error, st);
+                };
+                return self.finishNestedStaticFrame(&frame, exit_code, access_mark, touched_mark, out_buf);
             }
 
             const cp: MutableCheckpoints = .{
@@ -4402,68 +4426,61 @@ pub fn Evm(config: EvmConfig) type {
             self.current_snapshot_id = snapshot_id;
             defer self.current_snapshot_id = prev_snapshot;
 
-            const outcome: NestedCallOutcome = blk: {
-                self.depth += 1;
-                defer if (self.depth > 0) {
-                    self.depth -= 1;
-                };
-                self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = value, .is_static = false }) catch |err| {
-                    self.failHost(err);
-                    self.revertNestedMutable(cp);
-                    return .{ .gas_left = 0, .success = false };
-                };
-                self.clear_return_data();
-                const stack_buffer = self.frame_stacks.acquire() catch |err| {
-                    self.failHost(err);
-                    self.revertNestedMutable(cp);
-                    return .{ .gas_left = 0, .success = false };
-                };
-                defer self.frame_stacks.release();
-                var inline_backing: Frame.Memory.InlineBacking = undefined;
-                var frame: Frame = undefined;
-                frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, value, input, @ptrCast(self)) catch |err| {
-                    self.failHost(err);
-                    self.revertNestedMutable(cp);
-                    return .{ .gas_left = 0, .success = false };
-                };
-                frame.contract_address = exec_addr;
-                defer frame.deinitBorrowedInPlace(&inline_backing, self.getCallArenaAllocator());
-
-                const exit_code: handler_abi.ExitCode = exec: {
-                    if (comptime config.enable_jit) {
-                        if (self.jit_bridge.tryExecute(self, &frame, code_bytes, code_hash)) |status| {
-                            break :exec handler_abi.exitFromError(Frame.Error, status);
-                        }
-                        fallback_needed = true;
-                        self.journal.revert_to_snapshot(cp.journal_mark);
-                        self.database.revert_to_depth(cp.database_depth);
-                        break :blk .{ .gas_left = 0, .success = false };
-                    }
-                    const entry = cached.?;
-                    if (comptime cold_tier0_enabled) {
-                        frame.database = @ptrCast(self.database);
-                        frame.code = code_bytes;
-                        frame.blocks = @ptrCast(&entry.blocks);
-                        const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
-                        if (entry.blocks.takeExit()) |left| {
-                            @branchHint(.cold);
-                            switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
-                                .exit => |exit| break :exec exit,
-                                .fault => |err| {
-                                    self.noteHostFailure(err);
-                                    break :exec .allocation_error;
-                                },
-                            }
-                        }
-                        break :exec code_exit;
-                    }
-                    const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
-                    break :exec handler_abi.exitFromError(Frame.Error, st);
-                };
-                break :blk self.finishNestedMutableFrame(&frame, exit_code, cp, out_buf);
+            self.depth += 1;
+            defer if (self.depth > 0) {
+                self.depth -= 1;
             };
-            if (fallback_needed) return self.nestedMutableFallback(kind, caller, exec_addr, code_addr, input, gas, out_buf);
-            return outcome;
+            self.setCallStackAt(self.depth - 1, .{ .caller = caller, .value = value, .is_static = false }) catch |err| {
+                self.failHost(err);
+                self.revertNestedMutable(cp);
+                return .{ .gas_left = 0, .success = false };
+            };
+            self.clear_return_data();
+            const stack_buffer = self.frame_stacks.acquire() catch |err| {
+                self.failHost(err);
+                self.revertNestedMutable(cp);
+                return .{ .gas_left = 0, .success = false };
+            };
+            defer self.frame_stacks.release();
+            var inline_backing: Frame.Memory.InlineBacking = undefined;
+            var frame: Frame = undefined;
+            frame.initBorrowedInPlace(stack_buffer, &inline_backing, gas_cast, caller, value, input, @ptrCast(self)) catch |err| {
+                self.failHost(err);
+                self.revertNestedMutable(cp);
+                return .{ .gas_left = 0, .success = false };
+            };
+            frame.contract_address = exec_addr;
+            defer frame.deinitBorrowedInPlace(&inline_backing, self.getCallArenaAllocator());
+
+            const exit_code: handler_abi.ExitCode = exec: {
+                if (comptime config.enable_jit) {
+                    if (jit_prog) |prog| {
+                        const status = self.jit_bridge.executePinned(prog, &frame, code_bytes);
+                        break :exec handler_abi.exitFromError(Frame.Error, status);
+                    }
+                }
+                const entry = cached.?;
+                if (comptime cold_tier0_enabled) {
+                    frame.database = @ptrCast(self.database);
+                    frame.code = code_bytes;
+                    frame.blocks = @ptrCast(&entry.blocks);
+                    const code_exit = handler_abi.enter(Frame, &frame, entry.blocks.start.?);
+                    if (entry.blocks.takeExit()) |left| {
+                        @branchHint(.cold);
+                        switch (Baseline.executeFrom(&frame, code_bytes, &entry.blocks, &self.block_scratch, self.getCallArenaAllocator(), left)) {
+                            .exit => |exit| break :exec exit,
+                            .fault => |err| {
+                                self.noteHostFailure(err);
+                                break :exec .allocation_error;
+                            },
+                        }
+                    }
+                    break :exec code_exit;
+                }
+                const st = runSchedule(&frame, &entry.analysis.schedule, entry.code) orelse break :exec .stop;
+                break :exec handler_abi.exitFromError(Frame.Error, st);
+            };
+            return self.finishNestedMutableFrame(&frame, exit_code, cp, out_buf);
         }
 
         fn finishNestedMutableFrame(

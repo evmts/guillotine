@@ -799,6 +799,46 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             };
         }
 
+        /// Resolves and pins the compiled native program for `(code, code_hash)`
+        /// when eligible and hot. Returns null when the caller must interpret.
+        /// Callers must pair every non-null result with `unpin`.
+        pub fn acquireProgram(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            code: []const u8,
+            code_hash: ?[32]u8,
+        ) ?*const root.Program {
+            if (comptime !supported) return null;
+            if (code.len == 0) return null;
+            const hash = code_hash orelse {
+                self.stats.unhashed_frames += 1;
+                return null;
+            };
+            const compiled = self.program(allocator, code, &hash) orelse {
+                self.stats.interpreted_frames += 1;
+                return null;
+            };
+            const cache = if (self.cache) |*cache| cache else return null;
+            cache.pin(compiled);
+            return compiled;
+        }
+
+        /// Releases a program pin acquired by `acquireProgram`.
+        pub fn unpin(self: *Self, compiled: *const root.Program) void {
+            if (self.cache) |*cache| cache.unpin(compiled);
+        }
+
+        /// Executes an already-pinned compiled program on `frame`.
+        pub fn executePinned(
+            self: *Self,
+            compiled: *const root.Program,
+            frame: *Frame,
+            code: []const u8,
+        ) Frame.Error {
+            self.stats.native_frames += 1;
+            return run(compiled, frame, code);
+        }
+
         /// Runs `code` natively on `frame` when it is compiled. Returns the
         /// status `frame.interpret` would return (`frame.gas_remaining` and
         /// `frame.output_data` are set as `interpret` leaves them), or null
@@ -811,24 +851,9 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             code: []const u8,
             code_hash: ?[32]u8,
         ) ?Frame.Error {
-            if (comptime !supported) return null;
-            // A call to an account without code runs nothing in either tier.
-            if (code.len == 0) return null;
-            const hash = code_hash orelse {
-                self.stats.unhashed_frames += 1;
-                return null;
-            };
-            const compiled = self.program(evm.allocator, code, &hash) orelse {
-                self.stats.interpreted_frames += 1;
-                return null;
-            };
-            // A nested call looks up other code; the pin keeps this program
-            // mapped until its frame is done.
-            const cache = if (self.cache) |*cache| cache else return null;
-            cache.pin(compiled);
-            defer cache.unpin(compiled);
-            self.stats.native_frames += 1;
-            return run(compiled, frame, code);
+            const compiled = self.acquireProgram(evm.allocator, code, code_hash) orelse return null;
+            defer self.unpin(compiled);
+            return self.executePinned(compiled, frame, code);
         }
 
         fn run(compiled: *const root.Program, frame: *Frame, code: []const u8) Frame.Error {

@@ -569,3 +569,95 @@ test "stateful: a running program stays mapped while nested calls press on a tin
         if (native) try testing.expectEqual(@as(u64, if (capacity == 1) 1 else 5), tiny.native_frames);
     }
 }
+
+test "stateful: nested CALL and STATICCALL perform exactly one JIT admission check per call" {
+    if (!native) return;
+    const allocator = testing.allocator;
+    const static_callee = Address{ .bytes = [_]u8{0x45} ++ @as([19]u8, @splat(0)) };
+    const static_word: u256 = 0x45 << 152;
+    const mutable_code = [_]u8{ 0x60, 0x07, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    const static_code = [_]u8{ 0x60, 0x09, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+
+    var a = support.Asm{ .allocator = allocator };
+    defer a.deinit();
+    // 2x CALL to callee, 2x STATICCALL to static_callee.
+    for (0..2) |_| {
+        for (0..5) |_| try a.push(0);
+        try a.push(callee_word);
+        try a.op(&.{ 0x5A, 0xF1, 0x50 });
+        for (0..4) |_| try a.push(0);
+        try a.push(static_word);
+        try a.op(&.{ 0x5A, 0xFA, 0x50 });
+    }
+    try a.op(&.{0x00});
+    const caller_code = try a.finish();
+
+    const JitEvm = evm.Evm(.{
+        .eips = .{ .hardfork = .CANCUN },
+        .enable_jit = true,
+        .jit_hot_threshold = 4,
+        .jit_cache_capacity = 16,
+    });
+    var db = evm.Database.init(allocator);
+    defer db.deinit();
+    const contracts = [_]Contract{
+        .{ .address = target, .code = caller_code },
+        .{ .address = callee, .code = &mutable_code },
+        .{ .address = static_callee, .code = &static_code },
+    };
+    for (contracts) |contract| {
+        const code_hash = try db.set_code(contract.code);
+        try db.set_account(contract.address.bytes, evm.Account{
+            .balance = 0,
+            .nonce = 1,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+    }
+    try db.set_account(sender.bytes, evm.Account{
+        .balance = 1 << 100,
+        .nonce = 0,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+    });
+    const block_info = evm.BlockInfo{
+        .chain_id = 1,
+        .number = 1000,
+        .timestamp = 1_700_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @as([32]u8, @splat(0xAB)),
+    };
+    const context = evm.TransactionContext{
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var vm = try JitEvm.init(allocator, &db, block_info, context, 0, sender);
+    defer vm.deinit();
+    const params = JitEvm.CallParams{ .call = .{
+        .caller = sender,
+        .to = target,
+        .value = 0,
+        .input = &.{},
+        .gas = 400_000,
+    } };
+
+    // First tx: caller=1, mutable=2, static=2 -> all below threshold 4.
+    var r1 = vm.call(params);
+    defer r1.deinit(allocator);
+    try testing.expect(r1.success);
+    try testing.expectEqual(@as(u64, 0), vm.jit_bridge.stats.native_frames);
+    try testing.expectEqual(@as(u64, 5), vm.jit_bridge.stats.interpreted_frames);
+
+    // Second tx: caller=2, mutable=3..4 (1 native), static=3..4 (1 native).
+    var r2 = vm.call(params);
+    defer r2.deinit(allocator);
+    try testing.expect(r2.success);
+    try testing.expectEqual(@as(u64, 2), vm.jit_bridge.stats.native_frames);
+    try testing.expectEqual(@as(u64, 8), vm.jit_bridge.stats.interpreted_frames);
+}
