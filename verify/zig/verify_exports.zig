@@ -7,6 +7,7 @@
 //!   2. Zero LLVM poison / UB under `-OReleaseFast` (Alive2 value-level poison semantics).
 const std = @import("std");
 const ops = @import("verified_ops");
+const fused = @import("fused_limb_ops");
 
 /// 256-bit ABI wrapper (passed via `ptr` in aarch64/x86_64 C ABI, loaded as two i128 halves).
 pub const U256Abi = extern struct {
@@ -69,10 +70,10 @@ export fn align_up_32_fast(n: u32) u32 {
 // ============================================================================
 
 export fn block_stack_guard_ref(size: u32, min_stack: u16, max_stack: u16) u8 {
-    return @intFromEnum(ops.blockStackGuardRef(size, min_stack, max_stack, 1024));
+    return @backingInt(ops.blockStackGuardRef(size, min_stack, max_stack, 1024));
 }
 export fn block_stack_guard_fast(size: u32, min_stack: u16, max_stack: u16) u8 {
-    return @intFromEnum(ops.blockStackGuardFast(size, min_stack, max_stack, 1024));
+    return @backingInt(ops.blockStackGuardFast(size, min_stack, max_stack, 1024));
 }
 
 // ============================================================================
@@ -241,4 +242,223 @@ export fn smod_sign_hi_ref(top: U256Abi, rem: U256Abi) u128 {
 }
 export fn smod_sign_hi_fast(top: U256Abi, rem: U256Abi) u128 {
     return @truncate(ops.smodFromUnsignedRem(fromAbi(top), fromAbi(rem)) >> 128);
+}
+
+// ============================================================================
+// 8. Synthetic Fusion Limb-Level Kernels (`src/instructions/fused_limb_ops.zig`)
+// ============================================================================
+
+inline fn wordToLimbs(w: u256) fused.Limbs {
+    return .{
+        @truncate(w),
+        @truncate(w >> 64),
+        @truncate(w >> 128),
+        @truncate(w >> 192),
+    };
+}
+
+inline fn limbsToWord(ls: fused.Limbs) u256 {
+    return @as(u256, ls[0]) |
+        (@as(u256, ls[1]) << 64) |
+        (@as(u256, ls[2]) << 128) |
+        (@as(u256, ls[3]) << 192);
+}
+
+export fn fused_mask_address_lo_ref(x: U256Abi) u128 {
+    const mask160: u256 = (@as(u256, 1) << 160) - 1;
+    return @truncate(fromAbi(x) & mask160);
+}
+export fn fused_mask_address_lo_fast(x: U256Abi) u128 {
+    return @truncate(limbsToWord(fused.maskAddressLimbs(wordToLimbs(fromAbi(x)))));
+}
+
+export fn fused_mask_address_hi_ref(x: U256Abi) u128 {
+    const mask160: u256 = (@as(u256, 1) << 160) - 1;
+    return @truncate((fromAbi(x) & mask160) >> 128);
+}
+export fn fused_mask_address_hi_fast(x: U256Abi) u128 {
+    return @truncate(limbsToWord(fused.maskAddressLimbs(wordToLimbs(fromAbi(x)))) >> 128);
+}
+
+export fn fused_eq_limbs_ref(a: U256Abi, b: U256Abi) bool {
+    return fromAbi(a) == fromAbi(b);
+}
+export fn fused_eq_limbs_fast(a: U256Abi, b: U256Abi) bool {
+    return fused.eqLimbs(wordToLimbs(fromAbi(a)), wordToLimbs(fromAbi(b)));
+}
+
+export fn fused_lt_limbs_ref(a: U256Abi, b: U256Abi) bool {
+    return fromAbi(a) < fromAbi(b);
+}
+export fn fused_lt_limbs_fast(a: U256Abi, b: U256Abi) bool {
+    return fused.ltLimbs(wordToLimbs(fromAbi(a)), wordToLimbs(fromAbi(b)));
+}
+
+export fn fused_shl_limbs_lo_ref(x: U256Abi, shift: u8) u128 {
+    return @truncate(fromAbi(x) << shift);
+}
+export fn fused_shl_limbs_lo_fast(x: U256Abi, shift: u8) u128 {
+    return @truncate(limbsToWord(fused.shlLimbs(wordToLimbs(fromAbi(x)), shift)));
+}
+
+export fn fused_shl_limbs_hi_ref(x: U256Abi, shift: u8) u128 {
+    return @truncate((fromAbi(x) << shift) >> 128);
+}
+export fn fused_shl_limbs_hi_fast(x: U256Abi, shift: u8) u128 {
+    return @truncate(limbsToWord(fused.shlLimbs(wordToLimbs(fromAbi(x)), shift)) >> 128);
+}
+
+export fn fused_shr_limbs_lo_ref(x: U256Abi, shift: u8) u128 {
+    return @truncate(fromAbi(x) >> shift);
+}
+export fn fused_shr_limbs_lo_fast(x: U256Abi, shift: u8) u128 {
+    return @truncate(limbsToWord(fused.shrLimbs(wordToLimbs(fromAbi(x)), shift)));
+}
+
+export fn fused_shr_limbs_hi_ref(x: U256Abi, shift: u8) u128 {
+    return @truncate((fromAbi(x) >> shift) >> 128);
+}
+export fn fused_shr_limbs_hi_fast(x: U256Abi, shift: u8) u128 {
+    return @truncate(limbsToWord(fused.shrLimbs(wordToLimbs(fromAbi(x)), shift)) >> 128);
+}
+
+// ============================================================================
+// 9. JIT Lowering & Memory Safety Kernels (UB/Poison-Freedom in LLVM 20 IR)
+// ============================================================================
+
+export fn jit_mul_by_bit_lo_ref(x: U256Abi, cond: bool) u128 {
+    const b: u256 = if (cond) 1 else 0;
+    return @truncate(fromAbi(x) *% b);
+}
+export fn jit_mul_by_bit_lo_fast(x: U256Abi, cond: bool) u128 {
+    const b: u64 = if (cond) 1 else 0;
+    const mask: u64 = 0 -% b;
+    const ls = wordToLimbs(fromAbi(x));
+    return @truncate(limbsToWord(.{ ls[0] & mask, ls[1] & mask, ls[2] & mask, ls[3] & mask }));
+}
+
+export fn jit_mul_by_bit_hi_ref(x: U256Abi, cond: bool) u128 {
+    const b: u256 = if (cond) 1 else 0;
+    return @truncate((fromAbi(x) *% b) >> 128);
+}
+export fn jit_mul_by_bit_hi_fast(x: U256Abi, cond: bool) u128 {
+    const b: u64 = if (cond) 1 else 0;
+    const mask: u64 = 0 -% b;
+    const ls = wordToLimbs(fromAbi(x));
+    return @truncate(limbsToWord(.{ ls[0] & mask, ls[1] & mask, ls[2] & mask, ls[3] & mask }) >> 128);
+}
+
+export fn jit_fast_bounds_check_ref(offset: U256Abi, width: u32, length: u64) bool {
+    const off = fromAbi(offset);
+    if (off >= (@as(u256, 1) << 64)) return false;
+    return @as(u128, @truncate(off)) + @as(u128, width) <= @as(u128, length);
+}
+export fn jit_fast_bounds_check_fast(offset: U256Abi, width: u32, length: u64) bool {
+    const ls = wordToLimbs(fromAbi(offset));
+    if ((ls[1] | ls[2] | ls[3]) != 0) return false;
+    if (length < width) return false;
+    return ls[0] <= length - width;
+}
+
+export fn memory_be_roundtrip_lo_ref(x: U256Abi) u128 {
+    return @truncate(fromAbi(x));
+}
+export fn memory_be_roundtrip_lo_fast(x: U256Abi) u128 {
+    const v = fromAbi(x);
+    const b3 = @byteSwap(@as(u64, @truncate(v >> 192)));
+    const b2 = @byteSwap(@as(u64, @truncate(v >> 128)));
+    const b1 = @byteSwap(@as(u64, @truncate(v >> 64)));
+    const b0 = @byteSwap(@as(u64, @truncate(v)));
+    const loaded = (@as(u256, @byteSwap(b3)) << 192) |
+        (@as(u256, @byteSwap(b2)) << 128) |
+        (@as(u256, @byteSwap(b1)) << 64) |
+        @as(u256, @byteSwap(b0));
+    return @truncate(loaded);
+}
+
+export fn memory_be_roundtrip_hi_ref(x: U256Abi) u128 {
+    return @truncate(fromAbi(x) >> 128);
+}
+export fn memory_be_roundtrip_hi_fast(x: U256Abi) u128 {
+    const v = fromAbi(x);
+    const b3 = @byteSwap(@as(u64, @truncate(v >> 192)));
+    const b2 = @byteSwap(@as(u64, @truncate(v >> 128)));
+    const b1 = @byteSwap(@as(u64, @truncate(v >> 64)));
+    const b0 = @byteSwap(@as(u64, @truncate(v)));
+    const loaded = (@as(u256, @byteSwap(b3)) << 192) |
+        (@as(u256, @byteSwap(b2)) << 128) |
+        (@as(u256, @byteSwap(b1)) << 64) |
+        @as(u256, @byteSwap(b0));
+    return @truncate(loaded >> 128);
+}
+
+// ============================================================================
+// 10. Precompiles, L2 Fee Conservation, Arbitrum Alias & EIP-3529 Refund Cap
+// ============================================================================
+
+export fn modexp_padded_copy_len_ref(input_len: u64, start: u64, seg_len: u64) u64 {
+    if (start >= input_len) return 0;
+    const avail = input_len - start;
+    return if (seg_len < avail) seg_len else avail;
+}
+export fn modexp_padded_copy_len_fast(input_len: u64, start: u64, seg_len: u64) u64 {
+    if (start < input_len) {
+        return @min(seg_len, input_len - start);
+    }
+    return 0;
+}
+
+export fn layer2_base_fee_conserved_ref(
+    gas_limit_raw: u32,
+    gas_used_raw: u32,
+    base_fee_raw: u32,
+    gas_price_raw: u32,
+    l1_fee: u64,
+    op_limit: u64,
+    op_used_raw: u64,
+) u128 {
+    const gas_limit: u128 = gas_limit_raw;
+    const gas_price: u128 = @max(gas_price_raw, base_fee_raw);
+    _ = gas_used_raw;
+    _ = op_used_raw;
+    return gas_limit * gas_price + @as(u128, l1_fee) + @as(u128, op_limit);
+}
+export fn layer2_base_fee_conserved_fast(
+    gas_limit_raw: u32,
+    gas_used_raw: u32,
+    base_fee_raw: u32,
+    gas_price_raw: u32,
+    l1_fee: u64,
+    op_limit: u64,
+    op_used_raw: u64,
+) u128 {
+    const gas_limit: u128 = gas_limit_raw;
+    const gas_used: u128 = @min(gas_used_raw, gas_limit_raw);
+    const base_fee: u128 = base_fee_raw;
+    const gas_price: u128 = @max(gas_price_raw, base_fee_raw);
+    const op_used: u128 = @min(op_used_raw, op_limit);
+    const seq_vault = gas_used * (gas_price - base_fee);
+    const base_vault = gas_used * base_fee;
+    const refund = (gas_limit - gas_used) * gas_price + (@as(u128, op_limit) - op_used);
+    return seq_vault + base_vault + @as(u128, l1_fee) + op_used + refund;
+}
+
+export fn arb_alias_roundtrip_lo_ref(addr: U256Abi) u128 {
+    const mask160: u256 = (@as(u256, 1) << 160) - 1;
+    return @truncate(fromAbi(addr) & mask160);
+}
+export fn arb_alias_roundtrip_lo_fast(addr: U256Abi) u128 {
+    const offset: u160 = 0x1111000000000000000000000000000000001111;
+    const a: u160 = @truncate(fromAbi(addr));
+    const aliased: u160 = a +% offset;
+    const unaliased: u160 = aliased -% offset;
+    return @truncate(unaliased);
+}
+
+export fn eip3529_refund_cap_ref(gas_used: u64, refund: u64) u64 {
+    const cap = gas_used / 5;
+    return if (refund <= cap) refund else cap;
+}
+export fn eip3529_refund_cap_fast(gas_used: u64, refund: u64) u64 {
+    return @min(refund, gas_used / 5);
 }

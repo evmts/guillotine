@@ -65,34 +65,54 @@ private theorem word_decomp (w : Word) :
   rw [word_toNat_pack] at h
   exact h.symm
 
+private theorem addCarry_spec (x y : Limb) (cin : Bool) :
+    (addCarry x y cin).1.toNat + 2^64 * (if (addCarry x y cin).2 then 1 else 0) =
+      x.toNat + y.toNat + if cin then 1 else 0 := by
+  have hx := x.isLt; have hy := y.isLt
+  unfold addCarry
+  simp only [BitVec.toNat_ofNat]
+  by_cases h : x.toNat + y.toNat + (if cin then 1 else 0) ≥ 2^64
+  · simp only [h, decide_true, ↓reduceIte]
+    have hlt : x.toNat + y.toNat + (if cin then 1 else 0) - 2^64 < 2^64 := by
+      cases cin <;> simp <;> omega
+    have hmod : (x.toNat + y.toNat + if cin then 1 else 0) % 2^64 =
+        x.toNat + y.toNat + (if cin then 1 else 0) - 2^64 := by
+      rw [Nat.mod_eq_sub_mod h, Nat.mod_eq_of_lt hlt]
+    omega
+  · simp only [h, decide_false, Bool.false_eq_true, ↓reduceIte]
+    rw [Nat.mod_eq_of_lt (by omega)]
+    omega
+
 /-- 4-limb `adds`/`adcs` carry chain equals 256-bit EVM `ADD` for all `a, b : Word`. -/
 theorem add4Limbs_eq_add (a b : Word) :
     add4Limbs a b = a + b := by
   apply BitVec.eq_of_toNat_eq
   have ha := word_decomp a
   have hb := word_decomp b
-  have ha0 := (limb0 a).isLt; have ha1 := (limb1 a).isLt
-  have ha2 := (limb2 a).isLt; have ha3 := (limb3 a).isLt
-  have hb0 := (limb0 b).isLt; have hb1 := (limb1 b).isLt
-  have hb2 := (limb2 b).isLt; have hb3 := (limb3 b).isLt
-  unfold add4Limbs addCarry
+  unfold add4Limbs
+  have s0 := addCarry_spec (limb0 a) (limb0 b) false
+  have s1 := addCarry_spec (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2
+  have s2 := addCarry_spec (limb2 a) (limb2 b) (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).2
+  have s3 := addCarry_spec (limb3 a) (limb3 b) (addCarry (limb2 a) (limb2 b) (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).2).2
   rw [word_toNat_pack, BitVec.toNat_add]
-  simp only [BitVec.toNat_ofNat]
-  by_cases c0 : (limb0 a).toNat + (limb0 b).toNat ≥ 2^64
-  · by_cases c1 : (limb1 a).toNat + (limb1 b).toNat + 1 ≥ 2^64
-    · by_cases c2 : (limb2 a).toNat + (limb2 b).toNat + 1 ≥ 2^64
-      · simp [c0, c1, c2]; omega
-      · simp [c0, c1, c2]; omega
-    · by_cases c2 : (limb2 a).toNat + (limb2 b).toNat ≥ 2^64
-      · simp [c0, c1, c2]; omega
-      · simp [c0, c1, c2]; omega
-  · by_cases c1 : (limb1 a).toNat + (limb1 b).toNat ≥ 2^64
-    · by_cases c2 : (limb2 a).toNat + (limb2 b).toNat + 1 ≥ 2^64
-      · simp [c0, c1, c2]; omega
-      · simp [c0, c1, c2]; omega
-    · by_cases c2 : (limb2 a).toNat + (limb2 b).toNat ≥ 2^64
-      · simp [c0, c1, c2]; omega
-      · simp [c0, c1, c2]; omega
+  have hsum : (addCarry (limb0 a) (limb0 b) false).1.toNat +
+      2^64 * (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).1.toNat +
+      2^128 * (addCarry (limb2 a) (limb2 b) (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).2).1.toNat +
+      2^192 * (addCarry (limb3 a) (limb3 b) (addCarry (limb2 a) (limb2 b) (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).2).2).1.toNat +
+      2^256 * (if (addCarry (limb3 a) (limb3 b) (addCarry (limb2 a) (limb2 b) (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).2).2).2 then 1 else 0) =
+      a.toNat + b.toNat := by
+    simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at s0
+    omega
+  have hlt := (packLimbs (addCarry (limb0 a) (limb0 b) false).1
+    (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).1
+    (addCarry (limb2 a) (limb2 b) (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).2).1
+    (addCarry (limb3 a) (limb3 b) (addCarry (limb2 a) (limb2 b) (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).2).2).1).isLt
+  rw [word_toNat_pack] at hlt
+  cases hc : (addCarry (limb3 a) (limb3 b) (addCarry (limb2 a) (limb2 b) (addCarry (limb1 a) (limb1 b) (addCarry (limb0 a) (limb0 b) false).2).2).2).2
+  · simp only [hc, Bool.false_eq_true, ↓reduceIte, Nat.mul_zero, Nat.add_zero] at hsum
+    rw [← hsum, Nat.mod_eq_of_lt hlt]
+  · simp only [hc, ↓reduceIte, Nat.mul_one] at hsum
+    rw [← hsum, Nat.add_mod_right, Nat.mod_eq_of_lt hlt]
 
 /-- `lower.zig:addSmall` (12-bit immediate) equals 256-bit `ADD`. -/
 theorem addSmall_eq_add (a : Word) (small : BitVec 12) :
@@ -116,34 +136,82 @@ def sub4Limbs (a b : Word) : Word :=
   let (r3, _)  := subBorrowStep (limb3 a) (limb3 b) b2
   packLimbs r0 r1 r2 r3
 
+private theorem subBorrowStep_spec (x y : Limb) (bin : Bool) :
+    (subBorrowStep x y bin).1.toNat + y.toNat + (if bin then 1 else 0) =
+      x.toNat + 2^64 * (if (subBorrowStep x y bin).2 then 1 else 0) := by
+  have hx := x.isLt; have hy := y.isLt
+  unfold subBorrowStep
+  simp only [BitVec.toNat_ofNat]
+  cases bin
+  · simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
+    by_cases h : x.toNat < y.toNat
+    · simp only [h, decide_true, ↓reduceIte, Nat.mul_one]
+      have hlt : 2^64 + x.toNat - y.toNat < 2^64 := by omega
+      rw [Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt hlt]
+      omega
+    · simp only [h, decide_false, Bool.false_eq_true, ↓reduceIte, Nat.mul_zero, Nat.add_zero]
+      have hge : 2^64 ≤ 2^64 + x.toNat - y.toNat := by omega
+      have hlt : 2^64 + x.toNat - y.toNat - 2^64 < 2^64 := by omega
+      have hmod : (2^64 + x.toNat - y.toNat) % 2^64 = x.toNat - y.toNat := by
+        rw [Nat.mod_eq_sub_mod hge, Nat.mod_eq_of_lt hlt]; omega
+      rw [hmod, Nat.mod_eq_of_lt (by omega)]
+      omega
+  · simp only [↓reduceIte]
+    by_cases h : x.toNat < y.toNat + 1
+    · simp only [h, decide_true, ↓reduceIte, Nat.mul_one]
+      have hlt : 2^64 + x.toNat - (y.toNat + 1) < 2^64 := by omega
+      rw [Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt hlt]
+      omega
+    · simp only [h, decide_false, Bool.false_eq_true, ↓reduceIte, Nat.mul_zero, Nat.add_zero]
+      have hge : 2^64 ≤ 2^64 + x.toNat - (y.toNat + 1) := by omega
+      have hlt : 2^64 + x.toNat - (y.toNat + 1) - 2^64 < 2^64 := by omega
+      have hmod : (2^64 + x.toNat - (y.toNat + 1)) % 2^64 = x.toNat - (y.toNat + 1) := by
+        rw [Nat.mod_eq_sub_mod hge, Nat.mod_eq_of_lt hlt]; omega
+      rw [hmod, Nat.mod_eq_of_lt (by omega)]
+      omega
+
 /-- 4-limb `subs`/`sbcs` borrow chain equals 256-bit EVM `SUB` for all `a, b : Word`. -/
 theorem sub4Limbs_eq_sub (a b : Word) :
     sub4Limbs a b = a - b := by
   apply BitVec.eq_of_toNat_eq
   have ha := word_decomp a
   have hb := word_decomp b
-  have ha0 := (limb0 a).isLt; have ha1 := (limb1 a).isLt
-  have ha2 := (limb2 a).isLt; have ha3 := (limb3 a).isLt
-  have hb0 := (limb0 b).isLt; have hb1 := (limb1 b).isLt
-  have hb2 := (limb2 b).isLt; have hb3 := (limb3 b).isLt
-  unfold sub4Limbs subBorrowStep
+  have ha_lt := a.isLt
+  have hb_lt := b.isLt
+  unfold sub4Limbs
+  have s0 := subBorrowStep_spec (limb0 a) (limb0 b) false
+  have s1 := subBorrowStep_spec (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2
+  have s2 := subBorrowStep_spec (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2
+  have s3 := subBorrowStep_spec (limb3 a) (limb3 b) (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).2
   rw [word_toNat_pack, BitVec.toNat_sub]
-  simp only [BitVec.toNat_ofNat]
-  by_cases b0 : (limb0 a).toNat < (limb0 b).toNat
-  · by_cases b1 : (limb1 a).toNat < (limb1 b).toNat + 1
-    · by_cases b2 : (limb2 a).toNat < (limb2 b).toNat + 1
-      · simp [b0, b1, b2]; omega
-      · simp [b0, b1, b2]; omega
-    · by_cases b2 : (limb2 a).toNat < (limb2 b).toNat
-      · simp [b0, b1, b2]; omega
-      · simp [b0, b1, b2]; omega
-  · by_cases b1 : (limb1 a).toNat < (limb1 b).toNat
-    · by_cases b2 : (limb2 a).toNat < (limb2 b).toNat + 1
-      · simp [b0, b1, b2]; omega
-      · simp [b0, b1, b2]; omega
-    · by_cases b2 : (limb2 a).toNat < (limb2 b).toNat
-      · simp [b0, b1, b2]; omega
-      · simp [b0, b1, b2]; omega
+  have hdiff : (subBorrowStep (limb0 a) (limb0 b) false).1.toNat +
+      2^64 * (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).1.toNat +
+      2^128 * (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).1.toNat +
+      2^192 * (subBorrowStep (limb3 a) (limb3 b) (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).2).1.toNat +
+      b.toNat =
+      a.toNat + 2^256 * (if (subBorrowStep (limb3 a) (limb3 b) (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).2).2 then 1 else 0) := by
+    simp only [Bool.false_eq_true, ↓reduceIte, Nat.add_zero] at s0
+    omega
+  have hlt := (packLimbs (subBorrowStep (limb0 a) (limb0 b) false).1
+    (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).1
+    (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).1
+    (subBorrowStep (limb3 a) (limb3 b) (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).2).1).isLt
+  rw [word_toNat_pack] at hlt
+  cases hb3 : (subBorrowStep (limb3 a) (limb3 b) (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).2).2
+  · simp only [hb3, Bool.false_eq_true, ↓reduceIte, Nat.mul_zero, Nat.add_zero] at hdiff
+    have heq : 2^256 - b.toNat + a.toNat =
+        ((subBorrowStep (limb0 a) (limb0 b) false).1.toNat +
+          2^64 * (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).1.toNat +
+          2^128 * (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).1.toNat +
+          2^192 * (subBorrowStep (limb3 a) (limb3 b) (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).2).1.toNat) + 2^256 := by omega
+    rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt hlt]
+  · simp only [hb3, ↓reduceIte, Nat.mul_one] at hdiff
+    have heq : 2^256 - b.toNat + a.toNat =
+        (subBorrowStep (limb0 a) (limb0 b) false).1.toNat +
+          2^64 * (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).1.toNat +
+          2^128 * (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).1.toNat +
+          2^192 * (subBorrowStep (limb3 a) (limb3 b) (subBorrowStep (limb2 a) (limb2 b) (subBorrowStep (limb1 a) (limb1 b) (subBorrowStep (limb0 a) (limb0 b) false).2).2).2).1.toNat := by omega
+    rw [heq, Nat.mod_eq_of_lt hlt]
 
 /-- `lower.zig:subSmall` (12-bit immediate) equals 256-bit `SUB`. -/
 theorem subSmall_eq_sub (a : Word) (small : BitVec 12) :
@@ -166,9 +234,9 @@ theorem mul_powerOfTwo_equiv (x : Word) (s : BitVec 8) :
   apply BitVec.eq_of_toNat_eq
   simp only [BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
   have h1 : 1 * 2 ^ s.toNat < 2 ^ 256 := by
-    have : 2 ^ s.toNat < 2 ^ 256 := Nat.pow_lt_pow_right (by decide) hs
+    have : 2 ^ s.toNat < 2 ^ 256 := Nat.pow_lt_pow_right (show 1 < 2 by omega) hs
     omega
-  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by decide), Nat.mod_eq_of_lt h1]
+  rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show 1 < 2^256 by omega), Nat.mod_eq_of_lt h1]
   simp
 
 theorem add_zero_right (x : Word) : x + 0#256 = x := by bv_decide
@@ -325,7 +393,8 @@ theorem fastBoundsCheck_exact (offset : Word) (width : BitVec 32) (length : Limb
       simpa [beq_iff_eq] using hhi
     simp only [hne, Bool.false_and]
     have hge : 2^64 ≤ offset.toNat := by
-      by_contra hlt
+      apply Classical.byContradiction
+      intro hlt
       have h1 : (limb1 offset).toNat = 0 := by omega
       have h2 : (limb2 offset).toNat = 0 := by omega
       have h3 : (limb3 offset).toNat = 0 := by omega
@@ -358,9 +427,20 @@ theorem bswap64_involution (x : Limb) :
 def bswap256 (w : Word) : Word :=
   packLimbs (bswap64 (limb3 w)) (bswap64 (limb2 w)) (bswap64 (limb1 w)) (bswap64 (limb0 w))
 
+private theorem limb0_packLimbs (a b c d : Limb) : limb0 (packLimbs a b c d) = a := by
+  unfold limb0 packLimbs; bv_decide
+private theorem limb1_packLimbs (a b c d : Limb) : limb1 (packLimbs a b c d) = b := by
+  unfold limb1 packLimbs; bv_decide
+private theorem limb2_packLimbs (a b c d : Limb) : limb2 (packLimbs a b c d) = c := by
+  unfold limb2 packLimbs; bv_decide
+private theorem limb3_packLimbs (a b c d : Limb) : limb3 (packLimbs a b c d) = d := by
+  unfold limb3 packLimbs; bv_decide
+
 theorem bswap256_involution (w : Word) :
     bswap256 (bswap256 w) = w := by
-  unfold bswap256 bswap64 packLimbs limb0 limb1 limb2 limb3
-  bv_decide
+  unfold bswap256
+  rw [limb0_packLimbs, limb1_packLimbs, limb2_packLimbs, limb3_packLimbs,
+      bswap64_involution, bswap64_involution, bswap64_involution, bswap64_involution,
+      packLimbs_roundtrip]
 
 end GuillotineVerify.JitLower

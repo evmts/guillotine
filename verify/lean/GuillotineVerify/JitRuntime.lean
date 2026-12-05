@@ -123,15 +123,21 @@ theorem runGuard_fallback_contract (g : RunGuard) (ctx ctx' : JitContext)
     ctx'.outputLen = 0 ∧
     ctx'.exitCode = .fallback := by
   unfold runGuardStep at h
-  split at h
-  · cases h
-  · split at h
-    · split at h
-      · cases h; simp [applyFallback, snapshot]
-      · cases h
-    · split at h
-      · cases h; simp [applyFallback, snapshot]
-      · cases heng : engine { ctx with outputOffset := 0, outputLen := 0 } with
+  by_cases hv : validateCtx ctx = true
+  · simp only [hv, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+    by_cases hg : ctx.gasRemaining < 0
+    · simp only [hg, ↓reduceIte] at h
+      by_cases hr : g.replayExceptionalHalts = true
+      · simp only [hr, ↓reduceIte] at h
+        cases h; simp [applyFallback, snapshot]
+      · simp only [hr, ↓reduceIte] at h
+        cases h
+    · simp only [hg, ↓reduceIte] at h
+      by_cases hk : (g.usesKeccak && !ctx.hasKeccakHelper) = true
+      · simp only [hk, ↓reduceIte] at h
+        cases h; simp [applyFallback, snapshot]
+      · simp only [hk, ↓reduceIte] at h
+        cases heng : engine { ctx with outputOffset := 0, outputLen := 0 } with
         | mk ctx1 exit =>
           simp only [heng] at h
           by_cases hfb : exit == .fallback
@@ -148,6 +154,9 @@ theorem runGuard_fallback_contract (g : RunGuard) (ctx ctx' : JitContext)
               · simp only [hexc, ↓reduceIte] at h
                 cases h
                 simp at hfb
+  · have hvn : (!validateCtx ctx) = true := by simp [hv]
+    simp only [hvn, ↓reduceIte] at h
+    cases h
 
 /-- Exceptional-halt contract: whenever `runGuardStep` returns an exceptional exit code,
     `stackPtr` is restored to its entry value. -/
@@ -157,15 +166,21 @@ theorem runGuard_exceptional_restores_sp (g : RunGuard) (ctx ctx' : JitContext)
     (hexc : code.isExceptional = true) :
     ctx'.stackPtr = ctx.stackPtr := by
   unfold runGuardStep at h
-  split at h
-  · cases h
-  · split at h
-    · split at h
-      · cases h; simp [ExitCode.isExceptional] at hexc
-      · cases h; rfl
-    · split at h
-      · cases h; simp [ExitCode.isExceptional] at hexc
-      · cases heng : engine { ctx with outputOffset := 0, outputLen := 0 } with
+  by_cases hv : validateCtx ctx = true
+  · simp only [hv, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+    by_cases hg : ctx.gasRemaining < 0
+    · simp only [hg, ↓reduceIte] at h
+      by_cases hr : g.replayExceptionalHalts = true
+      · simp only [hr, ↓reduceIte] at h
+        cases h; simp [ExitCode.isExceptional] at hexc
+      · simp only [hr, ↓reduceIte] at h
+        cases h; rfl
+    · simp only [hg, ↓reduceIte] at h
+      by_cases hk : (g.usesKeccak && !ctx.hasKeccakHelper) = true
+      · simp only [hk, ↓reduceIte] at h
+        cases h; simp [ExitCode.isExceptional] at hexc
+      · simp only [hk, ↓reduceIte] at h
+        cases heng : engine { ctx with outputOffset := 0, outputLen := 0 } with
         | mk ctx1 exit =>
           simp only [heng] at h
           by_cases hfb : exit == .fallback
@@ -182,6 +197,9 @@ theorem runGuard_exceptional_restores_sp (g : RunGuard) (ctx ctx' : JitContext)
               · simp only [hex, ↓reduceIte] at h
                 cases h
                 exact absurd hexc hex
+  · have hvn : (!validateCtx ctx) = true := by simp [hv]
+    simp only [hvn, ↓reduceIte] at h
+    cases h
 
 -- ============================================================================
 -- 2. `jit_cache.zig:Cache` Probing & Pinning Invariants
@@ -234,16 +252,16 @@ private theorem foldl_preserves_pred (P : CacheEntry → Prop)
     simp only [List.foldl_cons] at hv
     apply ih _ _ (fun e he => hxs e (List.Mem.tail x he)) v hv
     intro b hb
-    cases acc with
-    | none =>
+    match acc, hacc, hb with
+    | none, _, hb =>
       simp only at hb
       cases hb
       exact hxs x (List.Mem.head rest)
-    | some prev =>
+    | some prev, hacc, hb =>
       simp only at hb
-      split at hb
-      · cases hb; exact hxs x (List.Mem.head rest)
-      · cases hb; exact hacc prev rfl
+      by_cases hlt : x.hits < prev.hits
+      · simp only [hlt, ↓reduceIte] at hb; cases hb; exact hxs x (List.Mem.head rest)
+      · simp only [hlt, ↓reduceIte] at hb; cases hb; exact hacc b rfl
 
 theorem selectVictim_never_pinned (sample : List CacheEntry) (v : CacheEntry)
     (h : selectVictim sample = some v) :

@@ -193,10 +193,8 @@ def poolRelease (p : PoolState) (unmap : Bool) (hpos : p.inUse > 0) : PoolState 
 theorem pool_acquire_release_balanced (p : PoolState) (unmap : Bool) :
     let p1 := poolAcquire p
     let p2 := poolRelease p1 unmap (by
-      unfold p1 poolAcquire
-      split
-      · omega
-      · omega)
+      dsimp only [p1, poolAcquire]
+      split <;> dsimp only <;> omega)
     p2.inUse = p.inUse := by
   dsimp only [poolAcquire, poolRelease]
   split <;> split <;> simp

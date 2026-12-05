@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/preprocessor/dispatch.zig:1216 (handleMemoryFusion)
+;; --- src/preprocessor/dispatch.zig:1233 (handleMemoryFusion)
 ;;   |         fn handleMemoryFusion(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,

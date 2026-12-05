@@ -119,6 +119,17 @@ def parse_llvm_ir(ll_text: str) -> Dict[str, IRFunction]:
                     blocks.append((cur_label, cur_insts))
                 cur_label = label_m.group(1)
                 cur_insts = []
+            elif cleaned.startswith("switch ") and cleaned.endswith("["):
+                sw_parts = [cleaned]
+                while i + 1 < n:
+                    i += 1
+                    nxt = strip_dbg_and_metadata(lines[i])
+                    if not nxt:
+                        continue
+                    sw_parts.append(nxt)
+                    if nxt == "]":
+                        break
+                cur_insts.append(" ".join(sw_parts))
             else:
                 cur_insts.append(cleaned)
             i += 1

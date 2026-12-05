@@ -15,7 +15,7 @@
 ;;   |             const bits: u16 = 256 - @as(u16, @clz(value));
 ;;   |             return @intCast(@max(1, (bits + 63) / 64));
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1319 (getSyntheticOpcode)
+;; --- src/preprocessor/dispatch.zig:1336 (getSyntheticOpcode)
 ;;   |         fn getSyntheticOpcode(fusion_type: ValueFusionType, limbs: u8) OpcodeSynthetic {
 ;;   |             const variants: [4]OpcodeSynthetic = switch (fusion_type) {
 ;;   |                 .push_add => .{ .PUSH_ADD_INLINE, .PUSH_ADD_LIMBS2, .PUSH_ADD_LIMBS3, .PUSH_ADD_LIMBS4 },

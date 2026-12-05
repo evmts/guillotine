@@ -1272,12 +1272,18 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = .fast,
         });
+        const fused_limb_ops_mod = b.createModule(.{
+            .root_source_file = b.path("src/instructions/fused_limb_ops.zig"),
+            .target = target,
+            .optimize = .fast,
+        });
         const verify_exports_mod = b.createModule(.{
             .root_source_file = b.path("verify/zig/verify_exports.zig"),
             .target = target,
             .optimize = .fast,
         });
         verify_exports_mod.addImport("verified_ops", verified_ops_mod);
+        verify_exports_mod.addImport("fused_limb_ops", fused_limb_ops_mod);
         const verify_exports_obj = b.addObject(.{
             .name = "guillotine_verify_exports",
             .root_module = verify_exports_mod,

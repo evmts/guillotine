@@ -300,22 +300,18 @@ def carryRegs (pos : Fin maxCarry) : Limbs :=
   have hp : pos.val < 3 := pos.isLt
   ⟨⟨base, by omega⟩, ⟨base + 1, by omega⟩, ⟨base + 2, by omega⟩, ⟨base + 3, by omega⟩⟩
 
-theorem carryRegs_all_allocatable (pos : Fin maxCarry) :
-    let ls := carryRegs pos
-    isAllocatable ls.l0 = true ∧ isAllocatable ls.l1 = true ∧
-    isAllocatable ls.l2 = true ∧ isAllocatable ls.l3 = true := by
-  rcases pos with ⟨p, hp⟩
-  match p, hp with
-  | 0, _ | 1, _ | 2, _ => decide
+theorem carryRegs_all_allocatable :
+    ∀ pos : Fin maxCarry,
+      let ls := carryRegs pos
+      isAllocatable ls.l0 = true ∧ isAllocatable ls.l1 = true ∧
+      isAllocatable ls.l2 = true ∧ isAllocatable ls.l3 = true := by
+  decide
 
-theorem carryRegs_pairwise_disjoint (p1 p2 : Fin maxCarry) (hne : p1 ≠ p2) :
-    let a := carryRegs p1
-    let b := carryRegs p2
-    [a.l0, a.l1, a.l2, a.l3].all (fun r => r ∉ [b.l0, b.l1, b.l2, b.l3]) = true := by
-  rcases p1 with ⟨i, hi⟩
-  rcases p2 with ⟨j, hj⟩
-  match i, hi, j, hj with
-  | 0, _, 0, _ | 1, _, 1, _ | 2, _, 2, _ => exact absurd rfl hne
-  | 0, _, 1, _ | 0, _, 2, _ | 1, _, 0, _ | 1, _, 2, _ | 2, _, 0, _ | 2, _, 1, _ => decide
+theorem carryRegs_pairwise_disjoint :
+    ∀ p1 p2 : Fin maxCarry, p1 ≠ p2 →
+      let a := carryRegs p1
+      let b := carryRegs p2
+      [a.l0, a.l1, a.l2, a.l3].all (fun r => r ∉ [b.l0, b.l1, b.l2, b.l3]) = true := by
+  decide
 
 end GuillotineVerify.JitVStack

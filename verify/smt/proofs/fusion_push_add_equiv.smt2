@@ -28,11 +28,11 @@
 ;;   |             s.set_top_unsafe(op_data.metadata.value +% s.peek_unsafe());
 ;;   |             return N.next(self, .PUSH_ADD_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/instructions/handlers_arithmetic_synthetic.zig:109 (pushAddWide)
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:117 (pushAddWide)
 ;;   |         fn pushAddWide(pushed: WordType, top: WordType) WordType {
 ;;   |             return pushed +% top;
 ;;   |         }
-;; --- src/instructions/handlers_arithmetic_synthetic.zig:134 (wide)
+;; --- src/instructions/handlers_arithmetic_synthetic.zig:142 (wide)
 ;;   |         pub fn wide(comptime synthetic: OpcodeSynthetic) FrameType.OpcodeHandler {
 ;;   |             const limbs = comptime synthetic.wideLimbCount() orelse
 ;;   |                 @compileError(@tagName(synthetic) ++ " is not a wide PUSH + op fusion");
