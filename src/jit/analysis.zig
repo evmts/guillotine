@@ -407,6 +407,35 @@ pub fn analyze(
     kinds: *const KindTable,
     out: *Analysis,
 ) error{OutOfMemory}!bool {
+    // Pass 1: discover whether any dynamic JUMP/JUMPI exists and record all
+    // static PUSH-immediate jump targets. When there are no dynamic jumps,
+    // non-target JUMPDESTs can only be entered by fallthrough (or are dead
+    // code) and do not need to split basic blocks or emit per-JUMPDEST gas
+    // checks/stack flushes.
+    var has_dynamic_jump = false;
+    var static_targets: [(max_code_size + 7) / 8]u8 = @splat(0);
+    {
+        var scan_pc: usize = 0;
+        var scan_push: ?Instr = null;
+        while (scan_pc < code.len) {
+            const instr = Instr.decode(code, kinds, @intCast(scan_pc));
+            scan_pc = instr.next();
+            const before = scan_push;
+            scan_push = if (instr.kind == .push) instr else null;
+            if (instr.kind == .jump or instr.kind == .jumpi) {
+                if (before) |push| {
+                    const target = push.immediate(code);
+                    if (target < code.len) {
+                        const t: usize = @intCast(target);
+                        static_targets[t >> 3] |= @as(u8, 1) << @intCast(t & 7);
+                    }
+                } else {
+                    has_dynamic_jump = true;
+                }
+            }
+        }
+    }
+
     var live = true;
     var open: ?Open = null;
     // The PUSH right before the current instruction, in the same block.
@@ -421,16 +450,22 @@ pub fn analyze(
         const before = pushed;
         pushed = if (instr.kind == .push) instr else null;
 
+        var opens_dest = false;
         if (instr.kind == .jumpdest) {
-            if (open) |block| try out.blocks.append(allocator, block.close(instr.pc, true));
-            open = null;
-            live = true;
-            out.table_len = @as(u32, instr.pc) + 1;
+            const is_target = has_dynamic_jump or
+                ((static_targets[instr.pc >> 3] & (@as(u8, 1) << @intCast(instr.pc & 7))) != 0);
+            if (is_target) {
+                if (open) |block| try out.blocks.append(allocator, block.close(instr.pc, true));
+                open = null;
+                live = true;
+                opens_dest = true;
+                out.table_len = @as(u32, instr.pc) + 1;
+            }
         }
         if (!live) continue;
         if (instr.kind == .unsupported) return false;
         if (instr.kind == .keccak) out.uses_keccak = true;
-        var block = open orelse Open{ .start_pc = instr.pc, .is_dest = instr.kind == .jumpdest };
+        var block = open orelse Open{ .start_pc = instr.pc, .is_dest = opens_dest };
         block.add(instr.shape());
         if (instr.kind == .jump or instr.kind == .jumpi) {
             if (before) |push| {
@@ -594,4 +629,31 @@ test "a backward static jump marks its JUMPDEST as a loop header" {
     defer none.deinit(allocator);
     try std.testing.expect(try analyze(allocator, &plain, &kinds, &none));
     for (none.blocks.items) |block| try std.testing.expectEqual(@as(u8, 0), block.carry);
+}
+
+test "non-target JUMPDESTs without dynamic jumps coalesce into enclosing block" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(.{});
+    // PUSH1 5; JUMPDEST(pc=2); [1000 x JUMPDEST]; PUSH1 1; SWAP1; SUB; DUP1; PUSH1 2; JUMPI; STOP
+    var code: [2 + 1 + 1000 + 8]u8 = undefined;
+    code[0] = 0x60;
+    code[1] = 0x05;
+    code[2] = 0x5B;
+    @memset(code[3..1003], 0x5B);
+    code[1003] = 0x60;
+    code[1004] = 0x01;
+    code[1005] = 0x90;
+    code[1006] = 0x03;
+    code[1007] = 0x80;
+    code[1008] = 0x60;
+    code[1009] = 0x02;
+    code[1010] = 0x57;
+    var an: Analysis = .{};
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &code, &kinds, &an));
+    // Only 2 blocks: entry (pc 0..2) and the entire loop body (pc 2..1011)!
+    try std.testing.expectEqual(@as(usize, 2), an.blocks.items.len);
+    try std.testing.expectEqual(@as(u16, 1007), an.blocks.items[1].count);
+    try std.testing.expectEqual(@as(?u32, 1), an.destBlock(2));
+    try std.testing.expectEqual(@as(?u32, null), an.destBlock(3));
 }

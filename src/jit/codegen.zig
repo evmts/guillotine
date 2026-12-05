@@ -446,10 +446,16 @@ pub const Codegen = struct {
             const index = self.an.destBlock(target) orelse break :blk exit_invalid_jump;
             const carry = self.carryTo(index);
             if (carry == 0 and vs.isFlushed()) break :blk blockLabel(index);
+            const sp_growth: i64 = @as(i64, @intCast(vs.len())) - @as(i64, vs.depth);
+            const skip_overflow = carry > 0 and
+                self.checked_growth - sp_growth >= @as(i64, self.an.blocks.items[index].max_growth);
             const entry = try self.newLabel();
             try self.edges.append(self.allocator, .{
                 .entry = entry,
-                .target = if (carry > 0) self.carryLabel(index) else blockLabel(index),
+                .target = if (carry > 0)
+                    (if (skip_overflow) self.carryCheckedLabel(index) else self.carryLabel(index))
+                else
+                    blockLabel(index),
                 .start = @intCast(self.saved.items.len),
                 .len = @intCast(vs.len()),
                 .depth = vs.depth,
@@ -479,10 +485,16 @@ pub const Codegen = struct {
         }
         const carry = self.carryTo(index);
         if (carry == 0 and vs.isFlushed()) return self.bcond(cond, blockLabel(index));
+        const sp_growth: i64 = @as(i64, @intCast(vs.len())) - @as(i64, vs.depth);
+        const skip_overflow = carry > 0 and
+            self.checked_growth - sp_growth >= @as(i64, self.an.blocks.items[index].max_growth);
         const entry = try self.newLabel();
         try self.edges.append(self.allocator, .{
             .entry = entry,
-            .target = if (carry > 0) self.carryLabel(index) else blockLabel(index),
+            .target = if (carry > 0)
+                (if (skip_overflow) self.carryCheckedLabel(index) else self.carryLabel(index))
+            else
+                blockLabel(index),
             .start = @intCast(self.saved.items.len),
             .len = @intCast(vs.len()),
             .depth = vs.depth,
