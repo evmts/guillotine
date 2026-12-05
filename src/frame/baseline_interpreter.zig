@@ -579,7 +579,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                 const edge: u64 = (@as(u64, @as(u32, @truncate(pc))) << 32) | @as(u32, @truncate(target));
                 const idx: usize = ((target >> 2) ^ (pc >> 2)) & 7;
                 const slot = &self.back_hits[idx];
-                const threshold: u8 = if (code_len >= 8192) 6 else if (large_cache) 4 else 2;
+                const threshold: u8 = if (code_len >= 8192) 24 else if (large_cache) 4 else 2;
                 if (slot.edge == edge) {
                     slot.hits +|= 1;
                     if (slot.hits >= threshold) looping.* = true;

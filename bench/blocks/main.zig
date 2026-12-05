@@ -407,8 +407,14 @@ fn parseCli(args: []const []const u8) !CliOpts {
 }
 
 fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, opts.bundle_path, arena, .limited(512 * 1024 * 1024));
-    const parsed = try std.json.parseFromSlice(JsonBundle, arena, raw, .{ .ignore_unknown_fields = true });
+    // Parse the 142 MiB JSON + AST in a temporary arena that is freed immediately
+    // after extracting the compact Bundle structs, avoiding ~650 MiB of dead RSS.
+    var parse_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer parse_arena_state.deinit();
+    const parse_arena = parse_arena_state.allocator();
+
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, opts.bundle_path, parse_arena, .limited(512 * 1024 * 1024));
+    const parsed = try std.json.parseFromSlice(JsonBundle, parse_arena, raw, .{ .ignore_unknown_fields = true });
     const jb = parsed.value;
 
     var ancestor_hashes: [256][32]u8 = @splat(@as([32]u8, @splat(0)));
@@ -1269,28 +1275,30 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     defer dummy_db.deinit();
 
     // Separate discovery VM so cold run measures genuine cold DispatchCache!
-    const disc_vm = try allocator.create(EvmType);
-    defer allocator.destroy(disc_vm);
-    disc_vm.* = try EvmType.init(
-        allocator,
-        &dummy_db,
-        .{
-            .chain_id = bundle.chain_id,
-            .number = bundle.start_block,
-            .timestamp = bundle.blocks[0].timestamp,
-            .difficulty = 0,
-            .gas_limit = bundle.blocks[0].gas_limit,
-            .coinbase = bundle.blocks[0].coinbase,
-            .base_fee = bundle.blocks[0].base_fee,
-            .prev_randao = bundle.blocks[0].prev_randao,
-        },
-        .{ .gas_limit = bundle.blocks[0].gas_limit, .coinbase = bundle.blocks[0].coinbase, .chain_id = bundle.chain_id },
-        0,
-        voltaire.ZERO_ADDRESS,
-    );
-    defer disc_vm.deinit();
-
-    const true_pre = try discoverTruePrestate(allocator, bundle, disc_vm);
+    // Scoped so its entire DispatchCache is freed before `vm` is initialized.
+    const true_pre = blk: {
+        const disc_vm = try allocator.create(EvmType);
+        defer allocator.destroy(disc_vm);
+        disc_vm.* = try EvmType.init(
+            allocator,
+            &dummy_db,
+            .{
+                .chain_id = bundle.chain_id,
+                .number = bundle.start_block,
+                .timestamp = bundle.blocks[0].timestamp,
+                .difficulty = 0,
+                .gas_limit = bundle.blocks[0].gas_limit,
+                .coinbase = bundle.blocks[0].coinbase,
+                .base_fee = bundle.blocks[0].base_fee,
+                .prev_randao = bundle.blocks[0].prev_randao,
+            },
+            .{ .gas_limit = bundle.blocks[0].gas_limit, .coinbase = bundle.blocks[0].coinbase, .chain_id = bundle.chain_id },
+            0,
+            voltaire.ZERO_ADDRESS,
+        );
+        defer disc_vm.deinit();
+        break :blk try discoverTruePrestate(allocator, bundle, disc_vm);
+    };
     defer allocator.free(true_pre.code_hashes);
     defer allocator.free(true_pre.accounts);
     defer allocator.free(true_pre.slots);
@@ -1346,8 +1354,27 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     defer oracle.deinit();
     if (workers.len > 1) {
         try populateFromTruePrestate(&oracle, bundle, &true_pre);
-        disc_vm.database = &oracle;
-        const reference = try replayAllBlocks(WorkerEvm, io, allocator, &oracle, disc_vm, bundle, &.{}, 0, opts.jit_capacity, null, opts.verbose_mismatches);
+        const oracle_vm = try allocator.create(EvmType);
+        defer allocator.destroy(oracle_vm);
+        oracle_vm.* = try EvmType.init(
+            allocator,
+            &oracle,
+            .{
+                .chain_id = bundle.chain_id,
+                .number = bundle.start_block,
+                .timestamp = bundle.blocks[0].timestamp,
+                .difficulty = 0,
+                .gas_limit = bundle.blocks[0].gas_limit,
+                .coinbase = bundle.blocks[0].coinbase,
+                .base_fee = bundle.blocks[0].base_fee,
+                .prev_randao = bundle.blocks[0].prev_randao,
+            },
+            .{ .gas_limit = bundle.blocks[0].gas_limit, .coinbase = bundle.blocks[0].coinbase, .chain_id = bundle.chain_id },
+            0,
+            voltaire.ZERO_ADDRESS,
+        );
+        defer oracle_vm.deinit();
+        const reference = try replayAllBlocks(WorkerEvm, io, allocator, &oracle, oracle_vm, bundle, &.{}, 0, opts.jit_capacity, null, opts.verbose_mismatches);
         if (reference.exact_matches != bundle.total_txs) return error.SerialOracleMismatch;
     }
 

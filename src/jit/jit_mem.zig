@@ -46,12 +46,13 @@ fn mappedLen(code_len: usize, page: usize) error{OutOfMemory}!usize {
     return padded - padded % page;
 }
 
-/// Slab size for `MAP_JIT` executable sub-allocation on macOS AArch64.
-const slab_size: usize = 256 * 1024;
-/// Every JIT program starts at a 4 KiB boundary so AArch64 ADRP page deltas match.
-const slab_slot_align: usize = 4096;
+/// Slab size for `ExecPool` executable sub-allocation.
+const slab_size: usize = 2 * 1024 * 1024;
+/// AArch64 requires 4 KiB alignment so ADRP page deltas match; x86-64 RIP-relative
+/// addressing is byte-granular, so 64-byte cache-line alignment saves 3-5x RSS.
+const slab_slot_align: usize = if (is_aarch64) 4096 else 64;
 /// Programs larger than this map their own pages directly.
-const max_slab_code: usize = 64 * 1024;
+const max_slab_code: usize = 256 * 1024;
 
 /// A reference-counted executable slab shared by small compiled programs.
 /// On macOS AArch64, `bytes` is a single `MAP_JIT` RWX mapping guarded by
