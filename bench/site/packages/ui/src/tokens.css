@@ -1,0 +1,60 @@
+:root {
+  --ui-bg: #080b11;
+  --ui-bg-elev: #0e131d;
+  --ui-bg-card: #121926;
+  --ui-bg-hover: #172032;
+  --ui-border: rgba(148, 163, 184, 0.14);
+  --ui-border-strong: rgba(148, 163, 184, 0.26);
+  --ui-text: #eef2f8;
+  --ui-text-muted: #94a3b8;
+  --ui-text-dim: #64748b;
+  --ui-accent-primary: #f97316;
+  --ui-accent-gold: #facc15;
+  --ui-accent-emerald: #10b981;
+  --ui-accent-purple: #a855f7;
+  --ui-accent-sky: #38bdf8;
+  --ui-accent-teal: #14b8a6;
+  --ui-radius: 12px;
+  --ui-radius-sm: 8px;
+  --ui-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --ui-font-serif: "Instrument Serif", Georgia, serif;
+  --ui-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.ui-kpi-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.ui-kpi-tile { background: linear-gradient(180deg, rgba(18, 25, 38, 0.92), rgba(14, 19, 29, 0.96)); border: 1px solid var(--ui-border); border-radius: var(--ui-radius); padding: 14px 16px; }
+.ui-kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ui-text-dim); margin-bottom: 4px; }
+.ui-kpi-val { font-family: var(--ui-font-mono); font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; color: #fff; line-height: 1.2; }
+.ui-kpi-val[data-tone="gold"] { color: #fde047; }
+.ui-kpi-val[data-tone="orange"] { color: #fb923c; }
+.ui-kpi-val[data-tone="emerald"] { color: #34d399; }
+.ui-kpi-sub { font-size: 11.5px; color: var(--ui-text-muted); margin-top: 4px; font-family: var(--ui-font-mono); }
+
+.ui-hbar-row { display: grid; grid-template-columns: 230px 1fr 178px; align-items: center; gap: 12px; padding: 6px 8px; border-radius: 8px; }
+.ui-hbar-row:hover { background: rgba(148, 163, 184, 0.05); }
+.ui-hbar-track { position: relative; height: 10px; border-radius: 999px; background: rgba(148, 163, 184, 0.12); overflow: hidden; }
+.ui-hbar-fill { height: 100%; border-radius: 999px; transition: width 0.35s ease; }
+.ui-hbar-baseline { position: absolute; top: 0; bottom: 0; width: 1px; border-left: 1px dashed rgba(255, 255, 255, 0.45); }
+.ui-hbar-val { display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 1px; font-family: var(--ui-font-mono); font-variant-numeric: tabular-nums; font-size: 12.5px; white-space: nowrap; }
+.ui-hbar-sub { font-size: 11px; color: var(--ui-text-muted); }
+
+.ui-table-wrap { width: 100%; overflow-x: auto; border: 1px solid rgba(148, 163, 184, 0.12); border-radius: 10px; background: rgba(8, 11, 17, 0.45); }
+.ui-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.ui-table thead th { position: sticky; top: 0; z-index: 3; background: rgba(14, 19, 29, 0.96); text-align: left; font-size: 11px; font-weight: 600; color: var(--ui-text-dim); text-transform: uppercase; letter-spacing: 0.05em; padding: 10px 11px; border-bottom: 1px solid var(--ui-border-strong); white-space: nowrap; }
+.ui-table td { padding: 9px 11px; border-bottom: 1px solid rgba(148, 163, 184, 0.08); color: var(--ui-text); vertical-align: middle; }
+.ui-table tbody tr:nth-child(even) td { background: rgba(148, 163, 184, 0.022); }
+.ui-table tbody tr:hover td { background: rgba(249, 115, 22, 0.065); }
+.ui-table .ui-num { text-align: right; font-family: var(--ui-font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ui-table-sticky th:first-child, .ui-table-sticky td:first-child { position: sticky; left: 0; z-index: 2; background: #0e131d; box-shadow: 1px 0 0 rgba(148, 163, 184, 0.14); }
+.ui-table-sticky thead th:first-child { z-index: 4; }
+
+.ui-jargon { text-decoration: underline dotted rgba(148, 163, 184, 0.55); text-underline-offset: 3px; cursor: help; }
+.ui-jargon:hover { color: #fff; text-decoration-color: var(--ui-accent-primary); }
+
+@media (max-width: 900px) {
+  .ui-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ui-hbar-row { grid-template-columns: 160px 1fr 120px; }
+}
+@media (max-width: 560px) {
+  .ui-kpi-strip { grid-template-columns: 1fr; }
+}

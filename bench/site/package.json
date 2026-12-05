@@ -1,0 +1,23 @@
+{
+  "name": "@tevm/benchmarks-site",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bun build apps/benchmarks/src/main.tsx --outdir apps/benchmarks/dist --target browser --minify",
+    "verify:ui-agnostic": "! grep -riE 'guillotine|kingfisher|evm2|revm|evmone|geth|mgas' packages/ui/src/"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.0"
+  }
+}
