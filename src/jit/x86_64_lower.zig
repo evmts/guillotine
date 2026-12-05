@@ -122,6 +122,8 @@ pub const Stack = struct {
     refs: [16]u32 = @splat(0),
     alloc_mask: u16 = alloc_mask_budget,
     free_mask: u16 = alloc_mask_budget,
+    /// Bit `i` is set when `slots.items[i]` is statically proven to be 0 or 1.
+    bit_slots: u128 = 0,
 
     pub fn deinit(self: *Stack) void {
         self.slots.deinit(self.allocator);
@@ -169,6 +171,7 @@ pub const Stack = struct {
         self.slots.clearRetainingCapacity();
         self.refs = @splat(0);
         self.free_mask = self.alloc_mask;
+        self.bit_slots = 0;
         for (0..min_stack) |i| {
             const d: i32 = @intCast((@as(i64, @intCast(min_stack)) - 1 - @as(i64, @intCast(i))) * 32);
             try self.slots.append(self.allocator, .{ .mem = d });
@@ -176,6 +179,27 @@ pub const Stack = struct {
         self.synced = min_stack;
         self.min_disp = -@as(i32, @intCast(max_growth)) * 32;
         self.max_disp = (@as(i32, @intCast(min_stack)) - 1) * 32;
+    }
+
+    pub fn setBitAt(self: *Stack, idx: usize, val: bool) void {
+        if (idx >= 128) return;
+        const mask = @as(u128, 1) << @intCast(idx);
+        if (val) self.bit_slots |= mask else self.bit_slots &= ~mask;
+    }
+
+    pub fn isBitAt(self: *const Stack, idx: usize) bool {
+        if (idx >= 128) return false;
+        return (self.bit_slots & (@as(u128, 1) << @intCast(idx))) != 0;
+    }
+
+    pub fn markTopBit(self: *Stack) void {
+        if (self.slots.items.len > 0) self.setBitAt(self.slots.items.len - 1, true);
+    }
+
+    pub fn peekIsBit(self: *const Stack, n: usize) bool {
+        const len = self.slots.items.len;
+        if (n >= len) return false;
+        return self.isBitAt(len - 1 - n);
     }
 
     pub fn beginCarried(self: *Stack, min_stack: usize, max_growth: usize, carry: u8) Error!void {
@@ -202,6 +226,7 @@ pub const Stack = struct {
         try self.slots.ensureUnusedCapacity(self.allocator, extra);
         self.slots.items.len = old_len + extra;
         @memmove(self.slots.items[extra..], self.slots.items[0..old_len]);
+        self.bit_slots = if (extra >= 128) 0 else self.bit_slots << @intCast(extra);
         self.synced += extra;
         for (0..extra) |i| {
             self.slots.items[i] = .{ .mem = self.homeAt(i) };
@@ -248,20 +273,26 @@ pub const Stack = struct {
 
     pub fn pushConst(self: *Stack, value: u256) Error!void {
         try self.slots.append(self.allocator, .{ .constant = value });
+        self.setBitAt(self.slots.items.len - 1, false);
     }
 
     pub fn pushMemAt(self: *Stack, at: i32) Error!void {
         try self.slots.append(self.allocator, .{ .mem = at });
+        self.setBitAt(self.slots.items.len - 1, false);
     }
 
     pub fn pushSlotOwned(self: *Stack, sl: Slot) Error!void {
         try self.slots.append(self.allocator, sl);
+        self.setBitAt(self.slots.items.len - 1, false);
     }
 
     pub fn drop(self: *Stack, count: usize) Error!void {
         const len = self.slots.items.len;
         if (count > len) return error.UnsupportedOpcode;
-        for (self.slots.items[len - count .. len]) |sl| self.releaseSlot(sl);
+        for (len - count..len) |i| {
+            self.releaseSlot(self.slots.items[i]);
+            self.setBitAt(i, false);
+        }
         self.slots.shrinkRetainingCapacity(len - count);
     }
 
@@ -269,6 +300,7 @@ pub const Stack = struct {
         const len = self.slots.items.len;
         if (len == 0) return error.UnsupportedOpcode;
         const item = self.slots.items[len - 1];
+        self.setBitAt(len - 1, false);
         self.slots.items.len = len - 1;
         return item;
     }
@@ -659,6 +691,7 @@ pub const Stack = struct {
         for (0..pushes) |p| {
             const d: i32 = @intCast((@as(i64, @intCast(pushes)) - 1 - @as(i64, @intCast(p))) * 32);
             try self.slots.append(self.allocator, .{ .mem = d });
+            self.setBitAt(self.slots.items.len - 1, false);
         }
         self.synced = self.slots.items.len;
     }
@@ -832,7 +865,9 @@ pub fn binaryCg(cg: *Codegen, op: u8) Error!void {
         }
         st.releaseSlot(top);
         st.releaseSlot(second);
-        return st.pushSlotOwned(.{ .reg64 = dst_r });
+        try st.pushSlotOwned(.{ .reg64 = dst_r });
+        if (mask_u256 == 1) st.markTopBit();
+        return;
     }
 
     // Fast bitwise AND/OR/XOR of two narrow operands -> .reg64!
@@ -1229,13 +1264,67 @@ fn checkFitsI64(cg: *Codegen, op: Operand, fail: codegen.Label) Error!void {
     try cg.jcc(.ne, fail);
 }
 
+/// Branchless `bit * other` when `bit` is statically proven to be 0 or 1.
+/// Emits `mask = -bit` (`0` or all-ones) and ANDs every limb of `other` with `mask`.
+fn emitMulByBit(st: *Stack, bit_slot: Slot, other_slot: Slot, both_bits: bool) Error!void {
+    const e = st.e;
+    try loadLimb(e, .rcx, bit_slot, 0);
+    try e.neg(.rcx);
+    if (other_slot == .reg64) {
+        const dst_r = try st.allocOverAvoiding(other_slot.reg64, null, null);
+        if (dst_r != other_slot.reg64) try e.movRR(dst_r, other_slot.reg64);
+        try e.aluRR(.@"and", dst_r, .rcx);
+        st.releaseSlot(bit_slot);
+        st.releaseSlot(other_slot);
+        try st.pushSlotOwned(.{ .reg64 = dst_r });
+        if (both_bits) st.markTopBit();
+        return;
+    }
+    if (other_slot == .reg256 and canMutateReg256(st, other_slot.reg256, bit_slot)) {
+        for (other_slot.reg256) |mr| {
+            if (mr) |r| try e.aluRR(.@"and", r, .rcx);
+        }
+        st.releaseSlot(bit_slot);
+        try st.pushSlotOwned(other_slot);
+        if (both_bits) st.markTopBit();
+        return;
+    }
+    const keep_len = st.slots.items.len;
+    const dest = blk: {
+        if (other_slot == .mem and !st.isUsedBelow(keep_len, other_slot.mem)) break :blk other_slot.mem;
+        if (bit_slot == .mem and !st.isUsedBelow(keep_len, bit_slot.mem)) break :blk bit_slot.mem;
+        break :blk try st.allocDisp(keep_len, st.disp(-1), null, null);
+    };
+    for (0..4) |limb| {
+        try loadLimb(e, .rax, other_slot, limb);
+        try e.aluRR(.@"and", .rax, .rcx);
+        try e.store(R.sp, limbDisp(dest, limb), .rax);
+    }
+    st.releaseSlot(bit_slot);
+    st.releaseSlot(other_slot);
+    try st.pushMemAt(dest);
+    if (both_bits) st.markTopBit();
+}
+
 pub fn mul(cg: *Codegen) Error!void {
     const st = &cg.st;
     if (try foldTop(st, 0x02)) return;
     const e = st.e;
 
+    const top_bit = st.peekIsBit(0);
+    const sec_bit = st.peekIsBit(1);
     const top_peek = try st.operand(0);
     const sec_peek = try st.operand(1);
+    if ((top_bit or sec_bit) and top_peek != .constant and sec_peek != .constant) {
+        const top = try st.popRaw();
+        const second = try st.popRaw();
+        return emitMulByBit(
+            st,
+            if (top_bit) top else second,
+            if (top_bit) second else top,
+            top_bit and sec_bit,
+        );
+    }
     if (top_peek.isNarrow() and sec_peek.isNarrow()) {
         const top = try st.popRaw();
         const second = try st.popRaw();
@@ -1323,7 +1412,35 @@ pub fn mul(cg: *Codegen) Error!void {
         }
     }
 
+    // Fast path 2b: .reg64 x (.mem | .reg256) via inline 4x1 multiply (no mul4x4 call).
+    if ((top_peek == .reg64 and (sec_peek == .mem or sec_peek == .reg256)) or
+        (sec_peek == .reg64 and (top_peek == .mem or top_peek == .reg256)))
+    {
+        const top = try st.popRaw();
+        const second = try st.popRaw();
+        const k_slot = if (top == .reg64) top else second;
+        const wide_slot = if (top == .reg64) second else top;
+        const kreg = k_slot.reg64;
+        if (wide_slot == .reg256 and canMutateReg256(st, wide_slot.reg256, k_slot)) {
+            const d = [4]Reg{ wide_slot.reg256[0].?, wide_slot.reg256[1].?, wide_slot.reg256[2].?, wide_slot.reg256[3].? };
+            try emitMul4x1InPlaceRegs(e, d, kreg);
+            st.releaseSlot(k_slot);
+            return st.pushSlotOwned(wide_slot);
+        }
+        const keep_len = st.slots.items.len;
+        const dest = if (wide_slot == .mem and !st.isUsedBelow(keep_len, wide_slot.mem))
+            wide_slot.mem
+        else
+            try st.allocDisp(keep_len, st.disp(-1), null, null);
+        try emitMul4x1Scratch(e, dest, wide_slot, kreg);
+        st.releaseSlot(top);
+        st.releaseSlot(second);
+        return st.pushMemAt(dest);
+    }
+
     // Fast path 3: runtime reg256 x (reg256|mem) without spilling live regs!
+    // Checks signed i64 x i64 first (covers both negative fixed-point weights and
+    // positive values < 2^63 in one fast path without mispredicting negative inputs).
     if ((top_peek == .reg256 or top_peek == .mem) and (sec_peek == .reg256 or sec_peek == .mem) and
         (top_peek == .reg256 or sec_peek == .reg256))
     {
@@ -1336,10 +1453,24 @@ pub fn mul(cg: *Codegen) Error!void {
             break :blk try st.allocDisp(keep_len, st.disp(-1), null, null);
         };
         const slow_4x4 = try cg.newLabel();
+        const try_unsigned = try cg.newLabel();
         const check_top_u64 = try cg.newLabel();
         const check_sec_u64 = try cg.newLabel();
         const done = try cg.newLabel();
 
+        try checkFitsI64(cg, top, try_unsigned);
+        try checkFitsI64(cg, second, try_unsigned);
+        try loadLimb(e, .rax, top, 0);
+        try loadLimb(e, .rcx, second, 0);
+        try e.imul1(.rcx);
+        try e.store(R.sp, dest, .rax);
+        try e.store(R.sp, limbDisp(dest, 1), .rdx);
+        try e.sarImm(.rdx, 63);
+        try e.store(R.sp, limbDisp(dest, 2), .rdx);
+        try e.store(R.sp, limbDisp(dest, 3), .rdx);
+        try cg.jmp(done);
+
+        cg.bind(try_unsigned);
         try loadLimb(e, .rax, top, 1);
         try aluLimb(e, .@"or", .rax, top, 2);
         try aluLimb(e, .@"or", .rax, top, 3);
@@ -1368,29 +1499,16 @@ pub fn mul(cg: *Codegen) Error!void {
         }
 
         cg.bind(check_sec_u64);
-        const try_signed = try cg.newLabel();
         if (second == .reg256 and second.reg256[0] != null) {
             try loadLimb(e, .rax, second, 1);
             try aluLimb(e, .@"or", .rax, second, 2);
             try aluLimb(e, .@"or", .rax, second, 3);
-            try cg.jcc(.ne, try_signed);
+            try cg.jcc(.ne, slow_4x4);
             try emitMul4x1Scratch(e, dest, top, second.reg256[0].?);
             try cg.jmp(done);
+        } else {
+            try cg.jmp(slow_4x4);
         }
-
-        // Signed i64 x i64 -> 128-bit sign-extended (ONE hardware imul1! Crucial for negative fixed-point / onchain_lm_v2!)
-        cg.bind(try_signed);
-        try checkFitsI64(cg, top, slow_4x4);
-        try checkFitsI64(cg, second, slow_4x4);
-        try loadLimb(e, .rax, top, 0);
-        try loadLimb(e, .rcx, second, 0);
-        try e.imul1(.rcx);
-        try e.store(R.sp, dest, .rax);
-        try e.store(R.sp, limbDisp(dest, 1), .rdx);
-        try e.sarImm(.rdx, 63);
-        try e.store(R.sp, limbDisp(dest, 2), .rdx);
-        try e.store(R.sp, limbDisp(dest, 3), .rdx);
-        try cg.jmp(done);
 
         try cg.addMulSlowStub(.{
             .entry = slow_4x4,
@@ -1405,7 +1523,7 @@ pub fn mul(cg: *Codegen) Error!void {
         return st.pushMemAt(dest);
     }
 
-    // Zero-spill fast path for mem x mem (handles u64*u64 and i64*i64 using ONLY rax, rcx, rdx!)
+    // Zero-spill fast path for mem x mem (signed i64 x i64 first, then u64 x u64 / 4x1).
     if (top_peek == .mem and sec_peek == .mem) {
         const top = try st.popRaw();
         const second = try st.popRaw();
@@ -1416,14 +1534,27 @@ pub fn mul(cg: *Codegen) Error!void {
             break :blk try st.allocDisp(keep_len, st.disp(-1), null, null);
         };
         const slow_4x4 = try cg.newLabel();
+        const try_unsigned = try cg.newLabel();
         const check_4x1 = try cg.newLabel();
-        const try_signed = try cg.newLabel();
         const done = try cg.newLabel();
 
+        try checkFitsI64(cg, top, try_unsigned);
+        try checkFitsI64(cg, second, try_unsigned);
+        try e.load(.rax, R.sp, top.mem);
+        try e.load(.rcx, R.sp, second.mem);
+        try e.imul1(.rcx);
+        try e.store(R.sp, dest, .rax);
+        try e.store(R.sp, limbDisp(dest, 1), .rdx);
+        try e.sarImm(.rdx, 63);
+        try e.store(R.sp, limbDisp(dest, 2), .rdx);
+        try e.store(R.sp, limbDisp(dest, 3), .rdx);
+        try cg.jmp(done);
+
+        cg.bind(try_unsigned);
         try e.load(.rax, R.sp, limbDisp(top.mem, 1));
         try e.aluRM(.@"or", .rax, R.sp, limbDisp(top.mem, 2));
         try e.aluRM(.@"or", .rax, R.sp, limbDisp(top.mem, 3));
-        try cg.jcc(.ne, try_signed);
+        try cg.jcc(.ne, slow_4x4);
         try e.load(.rax, R.sp, limbDisp(second.mem, 1));
         try e.aluRM(.@"or", .rax, R.sp, limbDisp(second.mem, 2));
         try e.aluRM(.@"or", .rax, R.sp, limbDisp(second.mem, 3));
@@ -1451,17 +1582,6 @@ pub fn mul(cg: *Codegen) Error!void {
             try cg.jmp(done);
         }
 
-        cg.bind(try_signed);
-        try checkFitsI64(cg, top, slow_4x4);
-        try checkFitsI64(cg, second, slow_4x4);
-        try e.load(.rax, R.sp, top.mem);
-        try e.load(.rcx, R.sp, second.mem);
-        try e.imul1(.rcx);
-        try e.store(R.sp, dest, .rax);
-        try e.store(R.sp, limbDisp(dest, 1), .rdx);
-        try e.sarImm(.rdx, 63);
-        try e.store(R.sp, limbDisp(dest, 2), .rdx);
-        try e.store(R.sp, limbDisp(dest, 3), .rdx);
         try cg.addMulSlowStub(.{
             .entry = slow_4x4,
             .done = done,
@@ -1599,6 +1719,7 @@ pub fn pushBool(st: *Stack, cond: Cond) Error!void {
     try st.e.setcc(cond, .rax);
     try st.e.movzxByte(r, .rax);
     try st.pushSlotOwned(.{ .reg64 = r });
+    st.markTopBit();
 }
 
 pub fn not(st: *Stack) Error!void {
@@ -1606,6 +1727,7 @@ pub fn not(st: *Stack) Error!void {
         try st.drop(1);
         return st.pushConst(~value);
     }
+    st.setBitAt(st.slots.items.len - 1, false);
     const top = try st.operand(0);
     if (top == .reg256 and canMutateReg256(st, top.reg256, .{ .constant = 0 })) {
         for (top.reg256) |mr| try st.e.not(mr.?);
@@ -1635,15 +1757,23 @@ fn copySlot(e: *Emitter, to: i32, from: i32) Error!void {
 
 pub fn dup(st: *Stack, n: usize) Error!void {
     if (n == 0) return error.UnsupportedOpcode;
+    const is_bit = st.peekIsBit(n - 1);
     const item = (try st.slot(n - 1)).*;
     st.retainSlot(item);
     try st.slots.append(st.allocator, item);
+    st.setBitAt(st.slots.items.len - 1, is_bit);
 }
 
 pub fn swap(st: *Stack, n: usize) Error!void {
     const top = try st.slot(0);
     const other = try st.slot(n);
     std.mem.swap(Slot, top, other);
+    const top_idx = st.slots.items.len - 1;
+    const other_idx = top_idx - n;
+    const top_bit = st.isBitAt(top_idx);
+    const other_bit = st.isBitAt(other_idx);
+    st.setBitAt(top_idx, other_bit);
+    st.setBitAt(other_idx, top_bit);
 }
 
 pub fn pureHelper(cg: *Codegen, instr: Instr) Error!void {
@@ -2023,7 +2153,40 @@ pub fn shiftOp(cg: *Codegen, instr: Instr) Error!void {
             if (b != 0) try e.shrImm(r, b);
             st.releaseSlot(top);
             st.releaseSlot(val);
-            return st.pushSlotOwned(.{ .reg64 = r });
+            try st.pushSlotOwned(.{ .reg64 = r });
+            if (shift_u256 == 255) st.markTopBit();
+            return;
+        }
+        if (instr.op == 0x1D and shift_u256 >= 192) {
+            const top = try st.popRaw();
+            const val = try st.popRaw();
+            const b: u6 = @intCast(shift_u256 - 192);
+            if (@popCount(st.free_mask) >= 2) {
+                const r0 = st.tryAllocFreeReg().?;
+                const r1 = st.tryAllocFreeReg().?;
+                try loadLimb(e, r0, val, 3);
+                if (b != 0) try e.sarImm(r0, b);
+                try e.movRR(r1, r0);
+                try e.sarImm(r1, 63);
+                st.retainReg(r1);
+                st.retainReg(r1);
+                st.releaseSlot(top);
+                st.releaseSlot(val);
+                return st.pushSlotOwned(.{ .reg256 = .{ r0, r1, r1, r1 } });
+            }
+            const keep_len = st.slots.items.len;
+            const dest = if (val == .mem and !st.isUsedBelow(keep_len, val.mem))
+                val.mem
+            else
+                try st.allocDisp(keep_len, st.disp(-1), null, null);
+            try loadLimb(e, .rax, val, 3);
+            if (b != 0) try e.sarImm(.rax, b);
+            try e.store(R.sp, dest, .rax);
+            try e.sarImm(.rax, 63);
+            for (1..4) |limb| try e.store(R.sp, limbDisp(dest, limb), .rax);
+            st.releaseSlot(top);
+            st.releaseSlot(val);
+            return st.pushMemAt(dest);
         }
         const src = try st.materializeToMem(1);
         const keep_len = st.slots.items.len - 2;
@@ -2207,8 +2370,41 @@ pub fn signExtendOp(cg: *Codegen, instr: Instr) Error!void {
     return pureHelper(cg, instr);
 }
 
-/// SDIV (0x05) and SMOD (0x07): ZERO-SPILL signed 64-bit hardware idiv fast path
-/// with out-of-line slow stub calling `routine_binary`.
+/// Emits signed 64-bit division or remainder of `rcx` by positive constant `d`
+/// (`2 <= d <= maxInt(i64)`) into `rax` without hardware `idiv`.
+fn emitSdivConst64(e: *Emitter, d: u64, modulo: bool) Error!void {
+    if ((d & (d - 1)) == 0) {
+        const shift: u6 = @intCast(@ctz(d));
+        try e.movRR(.rax, .rcx);
+        if (shift == 1) {
+            try e.shrImm(.rax, 63);
+        } else {
+            try e.sarImm(.rax, 63);
+            try e.shrImm(.rax, @intCast(64 - @as(u7, shift)));
+        }
+        try e.aluRR(.add, .rax, .rcx);
+        try e.sarImm(.rax, shift);
+    } else {
+        const m = a64_lower.signedMagic64(d);
+        try e.movImm(.rax, m.magic);
+        try e.imul1(.rcx);
+        if (m.add_dividend) try e.aluRR(.add, .rdx, .rcx);
+        if (m.shift != 0) try e.sarImm(.rdx, m.shift);
+        try e.movRR(.rax, .rcx);
+        try e.shrImm(.rax, 63);
+        try e.aluRR(.add, .rdx, .rax);
+        try e.movRR(.rax, .rdx);
+    }
+    if (modulo) {
+        try e.movImm(.rdx, d);
+        try e.imulRR(.rax, .rdx);
+        try e.aluRR(.sub, .rcx, .rax);
+        try e.movRR(.rax, .rcx);
+    }
+}
+
+/// SDIV (0x05) and SMOD (0x07): ZERO-SPILL signed 64-bit reciprocal-multiply
+/// (for constant divisors) or hardware idiv fast path with out-of-line slow stub.
 pub fn sdivMod(cg: *Codegen, instr: Instr) Error!void {
     const st = &cg.st;
     const e = &cg.e;
@@ -2241,20 +2437,30 @@ pub fn sdivMod(cg: *Codegen, instr: Instr) Error!void {
     const done = try cg.newLabel();
 
     try checkFitsI64(cg, top, slow);
-    try loadLimb(e, .rax, second, 0);
-    try e.testRR(.rax, .rax);
-    try cg.jcc(.e, slow);
-    try e.aluRI(.cmp, .rax, -1);
-    try cg.jcc(.e, slow);
-    try checkFitsI64(cg, second, slow);
-
-    try loadLimb(e, .rcx, second, 0);
-    try loadLimb(e, .rax, top, 0);
-    try e.cqo();
-    try e.idiv(.rcx);
-    const res: Reg = if (!modulo) .rax else .rdx;
-    try e.store(R.sp, dest, res);
-    if (res != .rax) try e.movRR(.rax, res);
+    const pos_const_d: ?u64 = if (second == .constant and second.constant >= 2 and
+        second.constant <= std.math.maxInt(i64))
+        @intCast(second.constant)
+    else
+        null;
+    if (pos_const_d) |d| {
+        try loadLimb(e, .rcx, top, 0);
+        try emitSdivConst64(e, d, modulo);
+        try e.store(R.sp, dest, .rax);
+    } else {
+        try loadLimb(e, .rax, second, 0);
+        try e.testRR(.rax, .rax);
+        try cg.jcc(.e, slow);
+        try e.aluRI(.cmp, .rax, -1);
+        try cg.jcc(.e, slow);
+        try checkFitsI64(cg, second, slow);
+        try loadLimb(e, .rcx, second, 0);
+        try loadLimb(e, .rax, top, 0);
+        try e.cqo();
+        try e.idiv(.rcx);
+        const res: Reg = if (!modulo) .rax else .rdx;
+        try e.store(R.sp, dest, res);
+        if (res != .rax) try e.movRR(.rax, res);
+    }
     try e.sarImm(.rax, 63);
     for (1..4) |limb| try e.store(R.sp, limbDisp(dest, limb), .rax);
     cg.bind(done);
@@ -2540,9 +2746,12 @@ pub fn loadWordProjected(
             st.retainReg(hi);
             return st.pushSlotOwned(.{ .reg256 = .{ lo, hi, hi, hi } });
         }
-        return st.pushSlotOwned(.{ .reg64 = lo });
+        try st.pushSlotOwned(.{ .reg64 = lo });
+        if (!signed and amount == 63) st.markTopBit();
+        return;
     }
     try st.pushMemAt(dest);
+    if (!signed and amount == 63) st.markTopBit();
 }
 
 pub const WordStore = enum { mstore, mstore8 };

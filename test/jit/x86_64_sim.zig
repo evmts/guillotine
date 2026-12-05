@@ -397,6 +397,10 @@ const Machine = struct {
         const value = self.read(m.rm);
         switch (m.reg & 7) {
             2 => self.write(m.rm, ~value),
+            3 => {
+                self.write(m.rm, 0 -% value);
+                self.flags_defined = false;
+            },
             4 => {
                 const product = @as(u128, self.r[rax]) * value;
                 self.r[rax] = @truncate(product);

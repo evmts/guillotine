@@ -483,6 +483,13 @@ pub const Emitter = struct {
         try self.modrmReg(2, dst.low());
     }
 
+    /// NEG dst.
+    pub fn neg(self: *Emitter, dst: Reg) Error!void {
+        try self.rex(true, 0, 0, dst.ext());
+        try self.byte(0xF7);
+        try self.modrmReg(3, dst.low());
+    }
+
     /// SETcc dst8 (always emits REX so low bytes of rsi/rdi/r8+ are addressable).
     pub fn setcc(self: *Emitter, cond: Cond, dst: Reg) Error!void {
         try self.rex(false, 0, 0, dst.ext());

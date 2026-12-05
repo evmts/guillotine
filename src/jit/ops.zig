@@ -50,10 +50,39 @@ pub fn powerOfTwo(value: u256) ?u8 {
     return @intCast(@ctz(value));
 }
 
+fn emitMulByBit(cg: *Codegen, bit_val: VVal, other_val: VVal) Error!void {
+    const vs = &cg.vs;
+    const lb = try vs.toRegs(bit_val);
+    const lo = try vs.toRegs(other_val);
+    if (lb[0] == vstack.zr) {
+        vs.release(lb);
+        vs.release(lo);
+        return vs.pushConst(0);
+    }
+    // bit is proven 0 or 1 -> mask = 0 - bit is 0 or all-ones.
+    try cg.e.sub(vstack.T.a, vstack.zr, lb[0]);
+    var out = vstack.zero_limbs;
+    errdefer vs.release(out);
+    for (lo, 0..) |reg, i| {
+        if (reg == vstack.zr) continue;
+        if (i > 1 and reg == lo[1]) {
+            out[i] = vs.retain(out[1]);
+            continue;
+        }
+        out[i] = try vs.allocOver(reg, vstack.zr);
+        try cg.e.andReg(out[i], reg, vstack.T.a);
+    }
+    vs.release(lb);
+    vs.release(lo);
+    try vs.pushLimbs(out);
+}
+
 pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
     const vs = &cg.vs;
-    const a = try cg.popVal();
-    const b_val = try cg.popVal();
+    const ae = vs.popEntry() orelse return error.UnsupportedOpcode;
+    const be = vs.popEntry() orelse return error.UnsupportedOpcode;
+    const a = ae.val;
+    const b_val = be.val;
     if (a == .const_u256 and b_val == .const_u256) {
         const folded = lower.fold(instr.op, a.const_u256, b_val.const_u256) orelse return error.UnsupportedOpcode;
         return vs.pushConst(folded);
@@ -62,10 +91,19 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
     if (a == .const_u256 or b_val == .const_u256) {
         const constant = if (a == .const_u256) a.const_u256 else b_val.const_u256;
         const other = if (a == .const_u256) b_val else a;
+        const other_bit = if (a == .const_u256) be.is_bit else ae.is_bit;
         const subtrahend = instr.kind == .sub and b_val == .const_u256;
         if (constant == 0) switch (instr.kind) {
-            .add, .or_, .xor => return vs.push(other),
-            .sub => if (subtrahend) return vs.push(other),
+            .add, .or_, .xor => {
+                try vs.push(other);
+                if (other_bit) vs.markTopBit();
+                return;
+            },
+            .sub => if (subtrahend) {
+                try vs.push(other);
+                if (other_bit) vs.markTopBit();
+                return;
+            },
             .mul, .and_ => {
                 vs.releaseVal(other);
                 return vs.pushConst(0);
@@ -73,7 +111,11 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
             else => {},
         };
         if (constant == std.math.maxInt(u256)) switch (instr.kind) {
-            .and_ => return vs.push(other),
+            .and_ => {
+                try vs.push(other);
+                if (other_bit) vs.markTopBit();
+                return;
+            },
             .or_ => {
                 vs.releaseVal(other);
                 return vs.pushConst(std.math.maxInt(u256));
@@ -84,7 +126,9 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
             const limbs = try vs.toRegs(other);
             const out = try lower.andConst(vs, limbs, constant);
             vs.release(limbs);
-            return vs.pushLimbs(out);
+            try vs.pushLimbs(out);
+            if (constant == 1) vs.markTopBit();
+            return;
         }
         if (instr.kind == .mul) {
             if (powerOfTwo(constant)) |shift| {
@@ -110,6 +154,11 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
             vs.release(la);
             return vs.pushLimbs(out);
         }
+    }
+    if (instr.kind == .mul and (ae.is_bit or be.is_bit)) {
+        try emitMulByBit(cg, if (ae.is_bit) a else b_val, if (ae.is_bit) b_val else a);
+        if (ae.is_bit and be.is_bit) vs.markTopBit();
+        return;
     }
     const la = try vs.toRegs(a);
     const lb = try vs.toRegs(b_val);
@@ -252,6 +301,7 @@ pub fn emitShift(cg: *Codegen, instr: Instr) Error!void {
     const out = if (instr.op == 0x1B) try lower.shlConst(vs, limbs, amount) else try lower.shrConst(vs, limbs, amount);
     vs.release(limbs);
     try vs.pushLimbs(out);
+    if (instr.op == 0x1C and amount == 255) vs.markTopBit();
 }
 
 /// SIGNEXTEND(byte_index, value): constant byte index is inline (0..30), else helper.
@@ -385,6 +435,7 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
                 return fused.next_pc;
             }
             try vs.pushLimbs(try lower.boolean(vs, .eq));
+            vs.markTopBit();
             return instr.next();
         }
         const imm_cond: ?a64.Cond = switch (instr.kind) {
@@ -402,6 +453,7 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
                 return fused.next_pc;
             }
             try vs.pushLimbs(try lower.boolean(vs, cond));
+            vs.markTopBit();
             return instr.next();
         };
     }
@@ -427,6 +479,7 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
         return fused.next_pc;
     }
     try vs.pushLimbs(try lower.boolean(vs, cond));
+    vs.markTopBit();
     return instr.next();
 }
 

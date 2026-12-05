@@ -117,6 +117,8 @@ pub const Entry = struct {
     val: VVal,
     /// The home slot already holds this value.
     synced: bool,
+    /// Statically proven to be 0 or 1 (SHR 255, comparisons, ISZERO, AND 1).
+    is_bit: bool = false,
 };
 
 pub fn limbOf(value: u256, index: usize) u64 {
@@ -313,7 +315,7 @@ pub const VStack = struct {
         const entry = &self.items.items[index];
         if (!entry.synced) try self.store(entry.val, self.home(index));
         self.releaseVal(entry.val);
-        entry.* = .{ .val = .{ .mem_slot = self.home(index) }, .synced = true };
+        entry.* = .{ .val = .{ .mem_slot = self.home(index) }, .synced = true, .is_bit = entry.is_bit };
     }
 
     // --------------------------------------------------------------- memory
@@ -442,6 +444,15 @@ pub const VStack = struct {
         try self.push(.{ .const_u256 = value });
     }
 
+    pub fn markTopBit(self: *VStack) void {
+        if (self.items.items.len > 0) self.items.items[self.items.items.len - 1].is_bit = true;
+    }
+
+    /// Removes the top entry (value + static metadata); caller owns its registers.
+    pub fn popEntry(self: *VStack) ?Entry {
+        return self.items.pop();
+    }
+
     /// Removes the top value; the caller owns its registers. Null when the
     /// window is empty, which the block analysis rules out.
     pub fn pop(self: *VStack) ?VVal {
@@ -466,7 +477,8 @@ pub const VStack = struct {
         errdefer self.release(limbs);
         try self.loadInto(limbs, offset);
         // Loading keeps the home slot valid.
-        self.items.items[index] = .{ .val = .{ .reg256 = limbs }, .synced = true };
+        const is_bit = self.items.items[index].is_bit;
+        self.items.items[index] = .{ .val = .{ .reg256 = limbs }, .synced = true, .is_bit = is_bit };
         self.noteRegister(index);
     }
 
@@ -477,6 +489,7 @@ pub const VStack = struct {
         const index = count - n;
         try self.materialize(index);
         const val = self.items.items[index].val;
+        const is_bit = self.items.items[index].is_bit;
         switch (val) {
             .reg64 => |reg| _ = self.retain(reg),
             .reg256 => |limbs| for (limbs) |reg| {
@@ -485,7 +498,7 @@ pub const VStack = struct {
             .const_u256, .mem_slot => {},
         }
         errdefer self.releaseVal(val);
-        try self.items.append(self.allocator, .{ .val = val, .synced = false });
+        try self.items.append(self.allocator, .{ .val = val, .synced = false, .is_bit = is_bit });
         self.noteRegister(count);
         return true;
     }
@@ -503,9 +516,9 @@ pub const VStack = struct {
             try self.materialize(other);
         }
         const items = self.items.items;
-        const moved = items[top].val;
-        items[top] = .{ .val = items[other].val, .synced = false };
-        items[other] = .{ .val = moved, .synced = false };
+        const moved = items[top];
+        items[top] = .{ .val = items[other].val, .synced = false, .is_bit = items[other].is_bit };
+        items[other] = .{ .val = moved.val, .synced = false, .is_bit = moved.is_bit };
         self.noteRegister(other);
         return true;
     }

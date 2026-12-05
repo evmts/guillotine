@@ -329,6 +329,7 @@ pub fn loadProjected(cg: *Codegen, kind: SlowKind, signed: bool, amount: u6) Err
         try vs.pushLimbs(.{ r0, r1, vs.retain(r1), vs.retain(r1) });
     } else {
         try vs.push(.{ .reg64 = r0 });
+        if (amount == 63) vs.markTopBit();
     }
 }
 
