@@ -1,11 +1,9 @@
+// @guillotine-strict
 //! Limb-level arithmetic of the fused handlers that work directly on the top-of-stack
 //! registers. A 256-bit word is four 64-bit limbs, least significant first, exactly as
 //! the handler ABI passes it (`handler_abi.toLimbs`).
 //!
-//! Every function here is pure and total. The SMT suite (`verify/smt/run_smt_suite.py`)
-//! proves each one equal to the 256-bit operation of the instruction sequence it
-//! replaces and pins this source, so a change here fails verification until the model
-//! is reviewed.
+//! The theorems below compare each limb kernel to its EVM operation on whole words.
 const std = @import("std");
 
 /// A 256-bit word as 64-bit limbs, least significant first.
@@ -77,13 +75,34 @@ pub fn ltLimbs(top: Limbs, second: Limbs) bool {
     return borrow == 1;
 }
 
-fn toLimbs(word: u256) Limbs {
+spec fn toLimbs(word: u256) Limbs {
     return .{ @truncate(word), @truncate(word >> 64), @truncate(word >> 128), @truncate(word >> 192) };
 }
 
-fn fromLimbs(limbs: Limbs) u256 {
+spec fn fromLimbs(limbs: Limbs) u256 {
     return @as(u256, limbs[0]) | (@as(u256, limbs[1]) << 64) | (@as(u256, limbs[2]) << 128) |
         (@as(u256, limbs[3]) << 192);
+}
+
+theorem maskAddressLimbs_exact(word: u256) {
+    const mask = (@as(u256, 1) << 160) - 1;
+    assert(fromLimbs(maskAddressLimbs(toLimbs(word))) == (word & mask));
+}
+
+theorem shlLimbs_exact(word: u256, shift: u8) {
+    assert(fromLimbs(shlLimbs(toLimbs(word), shift)) == word << shift);
+}
+
+theorem shrLimbs_exact(word: u256, shift: u8) {
+    assert(fromLimbs(shrLimbs(toLimbs(word), shift)) == word >> shift);
+}
+
+theorem eqLimbs_exact(top: u256, second: u256) {
+    assert(eqLimbs(toLimbs(top), toLimbs(second)) == (top == second));
+}
+
+theorem ltLimbs_exact(top: u256, second: u256) {
+    assert(ltLimbs(toLimbs(top), toLimbs(second)) == (top < second));
 }
 
 const sample_words = [_]u256{

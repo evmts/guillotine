@@ -1,3 +1,4 @@
+// @guillotine-strict
 //! Pure, zero-cost (`inline`) verifiable cores for Guillotine EVM hot paths.
 //!
 //! Design rules (for direct LLVM 20 IR, Bitwuzla/Z3 SMT, Lean 4, and Zig 0.17 Zean compatibility):
@@ -6,6 +7,65 @@
 //!   Zig's emitted `-OReleaseFast` LLVM 20 IR via `verify/llvm/llvm_ir_verify.py` (Bitwuzla + Z3)
 //!   and machine-checked in `verify/lean/` (Lean 4).
 const std = @import("std");
+
+pub brand GasCost = u64;
+pub brand MemOffset = u32 where (off) => off <= 0xFFFFFF;
+pub brand ByteIndex = u8 where (idx) => idx < 32;
+pub brand StackDepth = u16 where (depth) => depth <= 1024;
+
+pub inline fn alignUp32Branded(off: MemOffset) u32
+    ensures(|r| r >= off.raw and r < off.raw + 32 and (r & 31) == 0)
+{
+    return alignUp32(off.unwrap());
+}
+
+pub inline fn byteAtIndex(idx: ByteIndex, value: u256) u8
+    ensures(|r| @as(u256, r) == byteRef(idx.raw, value))
+{
+    return @intCast(byteFast(idx.unwrap(), value));
+}
+
+pub inline fn addGasCosts(a: GasCost, b: GasCost) GasCost
+    ensures(|r| r.raw == a.raw +| b.raw)
+{
+    return GasCost.wrap(saturatingGasSum(a.unwrap(), b.unwrap()));
+}
+
+pub inline fn stackDepthFits(depth: StackDepth) bool
+    ensures(|r| r)
+{
+    return StackDepth.is(depth.unwrap());
+}
+
+theorem gasCostsNeverDecrease(first: u64, second: u64) {
+    const total = addGasCosts(GasCost.wrap(first), GasCost.wrap(second));
+    assert(total.unwrap() >= first and total.unwrap() >= second);
+}
+
+theorem checkedMemoryAlignment(raw: u32) {
+    if (MemOffset.make(raw)) |off| {
+        assert(alignUp32Branded(off) == 32 * memoryWordCountRef(raw));
+    } else {
+        assert(raw > 0xFFFFFF);
+    }
+}
+
+theorem checkedByteAtIndex(raw: u8, value: u256) {
+    if (ByteIndex.make(raw)) |idx| {
+        assert(byteAtIndex(idx, value) == byteRef(raw, value));
+    } else {
+        assert(byteRef(raw, value) == 0);
+    }
+}
+
+theorem checkedStackDepth(raw: u16) {
+    const depth = StackDepth.make(raw);
+    if (depth) |d| {
+        assert(raw <= 1024 and d.unwrap() == raw and stackDepthFits(d));
+    } else {
+        assert(raw > 1024);
+    }
+}
 
 /// Result of checking whether a basic block's entry stack height satisfies `[min_stack, cap - max_stack]`.
 pub const BlockStackResult = enum(u8) {
@@ -99,7 +159,7 @@ pub const BlockAccumulator = struct {
 };
 
 /// Reference basic-block stack guard status code (`0 = ok`, `1 = underflow`, `2 = overflow`).
-pub inline fn blockStackGuardRefCode(
+pub spec inline fn blockStackGuardRefCode(
     size: u32,
     min_stack: u16,
     max_stack: u16,
@@ -129,7 +189,9 @@ pub inline fn blockStackGuardFastCode(
     min_stack: u16,
     max_stack: u16,
     comptime stack_capacity: u32,
-) u8 {
+) u8
+    refines blockStackGuardRefCode
+{
     const min_u: u32 = min_stack;
     const max_u: u32 = max_stack;
     const needed: u32 = min_u + max_u;
@@ -153,7 +215,7 @@ pub inline fn blockStackGuardFast(
 }
 
 /// Reference memory bounds check (matches original 2-step + overflow check in `handlers_memory.zig`).
-pub inline fn checkMemoryBoundsRef(offset: u256, size: u64, comptime memory_limit: u64) bool {
+pub spec inline fn checkMemoryBoundsRef(offset: u256, size: u64, comptime memory_limit: u64) bool {
     const max_usize: u256 = std.math.maxInt(u64);
     if (offset > max_usize) return false;
     const off_u: u64 = @intCast(offset);
@@ -166,40 +228,57 @@ pub inline fn checkMemoryBoundsRef(offset: u256, size: u64, comptime memory_limi
 /// `∀ offset:u256, size:u64. checkMemoryBoundsFast(offset, size, L) == checkMemoryBoundsRef(offset, size, L)`
 /// For comptime `size <= memory_limit` (e.g. MLOAD/MSTORE `size = 32`, MSTORE8 `size = 1`),
 /// this compiles to a SINGLE `offset <= (L - size)` comparison with zero branches!
-pub inline fn checkMemoryBoundsFast(offset: u256, size: u64, comptime memory_limit: u64) bool {
+pub inline fn checkMemoryBoundsFast(offset: u256, size: u64, comptime memory_limit: u64) bool
+    refines checkMemoryBoundsRef
+{
     if (size > memory_limit) return false;
     return offset <= @as(u256, memory_limit - size);
 }
 
 /// Word-aligns a byte offset up to the next 32-byte boundary (overflow-free for `n <= 0xFFFFFF`).
-pub inline fn alignUp32(n: u32) u32 {
+pub inline fn alignUp32(n: u32) u32
+    requires(n <= 0xFFFFFF)
+    ensures(|r| r >= n and r < n + 32 and (r & 31) == 0)
+{
     return (n + 31) & ~@as(u32, 31);
 }
 
 /// Reference word count `ceil(byte_size / 32)` for `byte_size <= 0xFFFFFF`.
-pub inline fn memoryWordCountRef(byte_size: u32) u64 {
+pub spec inline fn memoryWordCountRef(byte_size: u32) u64 {
     const b: u64 = byte_size;
     return if (b == 0) 0 else ((b - 1) / 32) + 1;
 }
 
 /// Fast shift-based word count `ceil(byte_size / 32)` for all `u32` inputs.
-pub inline fn memoryWordCountFast(byte_size: u32) u64 {
+pub inline fn memoryWordCountFast(byte_size: u32) u64
+    refines memoryWordCountRef
+{
     return (@as(u64, byte_size) + 31) >> 5;
 }
 
 /// Quadratic EVM memory gas cost: `3 * words + floor(words^2 / 512)`.
 /// Proven overflow-free in `u64` for all `words <= 524_288` (i.e. `memory_limit <= 0xFFFFFF` = 16 MiB),
 /// where max cost = `538_443_776 < 2^30 << 2^63`.
-pub inline fn memoryGasCost(words: u64) u64 {
+pub inline fn memoryGasCost(words: u64) u64
+    requires(words <= 524_288)
+    ensures(|r| r < (@as(u64, 1) << 30))
+{
     return (words * 3) + ((words * words) >> 9);
 }
 
-/// Reference EXP exponent byte-length calculation (the original 32-iteration loop).
-pub inline fn expGasByteLenRef(exp: u256) u32 {
-    var byte_size: u32 = 0;
-    var temp = exp;
-    while (temp > 0) : (temp >>= 8) {
-        byte_size += 1;
+/// Find the highest nonzero byte by testing halves of the remaining word.
+/// Each probe depends on the previous one, keeping the LLVM reference scalar.
+pub spec inline fn expGasByteLenRef(exp: u256) u32 {
+    if (exp == 0) return 0;
+    var remaining = exp;
+    var byte_size: u32 = 1;
+    inline for (0..5) |level| {
+        const bytes: u8 = @as(u8, 16) >> @as(u3, @intCast(level));
+        const upper = remaining >> (bytes << 3);
+        if (upper != 0) {
+            remaining = upper;
+            byte_size += bytes;
+        }
     }
     return byte_size;
 }
@@ -208,12 +287,15 @@ pub inline fn expGasByteLenRef(exp: u256) u32 {
 /// - When `exp == 0`: `@clz(0) == 256` -> `(263 - 256) >> 3 == 7 >> 3 == 0`.
 /// - When `exp > 0`: `bitlen = 256 - @clz(exp)` -> `(bitlen + 7) >> 3 == (263 - @clz(exp)) >> 3`.
 /// Proven bit-exact for ALL `2^256` inputs!
-pub inline fn expGasByteLenFast(exp: u256) u32 {
+pub inline fn expGasByteLenFast(exp: u256) u32
+    ensures(|r| r <= 32)
+    refines expGasByteLenRef
+{
     return (@as(u32, 263) - @as(u32, @clz(exp))) >> 3;
 }
 
 /// Reference EVM SIGNEXTEND (Yellow Paper).
-pub inline fn signextendRef(ext: u256, value: u256) u256 {
+pub spec inline fn signextendRef(ext: u256, value: u256) u256 {
     if (ext >= 31) return value;
     const byte_index: u8 = @intCast(ext);
     const bit_index: u8 = byte_index * 8 + 7;
@@ -230,7 +312,9 @@ pub inline fn signextendRef(ext: u256, value: u256) u256 {
 /// Verified branchless EVM SIGNEXTEND via arithmetic shift:
 /// Shifts the sign bit at `8*ext + 7` to bit 255, then arithmetic-right-shifts back.
 /// Eliminates the data-dependent sign branch!
-pub inline fn signextendFast(ext: u256, value: u256) u256 {
+pub inline fn signextendFast(ext: u256, value: u256) u256
+    refines signextendRef
+{
     if (ext >= 31) return value;
     const byte_index: u8 = @truncate(ext);
     const shift: u8 = 248 - (byte_index << 3);
@@ -239,7 +323,7 @@ pub inline fn signextendFast(ext: u256, value: u256) u256 {
 }
 
 /// Reference EVM SAR (EIP-145).
-pub inline fn sarRef(shift: u256, value: u256) u256 {
+pub spec inline fn sarRef(shift: u256, value: u256) u256 {
     const value_signed: i256 = @bitCast(value);
     if (shift >= 256) {
         return if (value_signed < 0) std.math.maxInt(u256) else 0;
@@ -251,14 +335,16 @@ pub inline fn sarRef(shift: u256, value: u256) u256 {
 /// Verified branchless EVM SAR:
 /// Since `i256 >> 255` produces `-1` for all negative values and `0` for all non-negative
 /// values, clamping shift to `255` handles `shift >= 256` identically with zero branch!
-pub inline fn sarFast(shift: u256, value: u256) u256 {
+pub inline fn sarFast(shift: u256, value: u256) u256
+    refines sarRef
+{
     const value_signed: i256 = @bitCast(value);
     const shift_amt: u8 = if (shift >= 255) 255 else @truncate(shift);
     return @bitCast(value_signed >> shift_amt);
 }
 
 /// Reference EVM BYTE opcode.
-pub inline fn byteRef(index: u256, value: u256) u256 {
+pub spec inline fn byteRef(index: u256, value: u256) u256 {
     if (index >= 32) return 0;
     const byte_index: u8 = @intCast(index);
     const shift_bits: u8 = (31 - byte_index) * 8;
@@ -266,7 +352,10 @@ pub inline fn byteRef(index: u256, value: u256) u256 {
 }
 
 /// Verified EVM BYTE opcode with `@truncate` (no panicking `@intCast`).
-pub inline fn byteFast(index: u256, value: u256) u256 {
+pub inline fn byteFast(index: u256, value: u256) u256
+    ensures(|r| r <= 0xFF)
+    refines byteRef
+{
     if (index >= 32) return 0;
     const byte_index: u8 = @truncate(index);
     const shift_bits: u8 = (31 - byte_index) << 3;
@@ -274,20 +363,26 @@ pub inline fn byteFast(index: u256, value: u256) u256 {
 }
 
 /// Reference EVM CLZ (EIP-7939).
-pub inline fn clzRef(value: u256) u256 {
+pub spec inline fn clzRef(value: u256) u256 {
     if (value == 0) return 256;
     return @as(u256, @clz(value));
 }
 
 /// Verified branchless EVM CLZ (`@clz(@as(u256, 0)) == 256` directly in Zig/LLVM).
-pub inline fn clzFast(value: u256) u256 {
+pub inline fn clzFast(value: u256) u256
+    ensures(|r| r <= 256)
+    refines clzRef
+{
     return @as(u256, @clz(value));
 }
 
 /// Branchless two's-complement magnitude & sign mask helper for SDIV/SMOD.
 /// Given `top`, `second`, and `unsigned_quotient = wrapping_div(|top|, |second|)` (where `wrapping_div(x, 0) == 0`),
 /// produces the exact EVM SDIV result for ALL `2^512` inputs — including `second == 0` AND `MIN_SIGNED / -1`!
-pub inline fn sdivFromUnsignedQuotient(top: u256, second: u256, unsigned_quotient: u256) u256 {
+pub inline fn sdivFromUnsignedQuotient(top: u256, second: u256, unsigned_quotient: u256) u256
+    ensures(|r| ((top ^ second) >> 255) != 0 or r == unsigned_quotient)
+    ensures(|r| ((top ^ second) >> 255) == 0 or r == ~unsigned_quotient +% 1)
+{
     const top_sign = top >> 255;
     const second_sign = second >> 255;
     const result_sign = top_sign ^ second_sign;
@@ -296,7 +391,10 @@ pub inline fn sdivFromUnsignedQuotient(top: u256, second: u256, unsigned_quotien
 }
 
 /// Branchless two's-complement absolute value (`|x|` as `u256`, with `|MIN_SIGNED| == MIN_SIGNED`).
-pub inline fn absTwoComp(x: u256) u256 {
+pub inline fn absTwoComp(x: u256) u256
+    ensures(|r| (x >> 255) != 0 or r == x)
+    ensures(|r| (x >> 255) == 0 or r == ~x +% 1)
+{
     const sign = x >> 255;
     const mask = @as(u256, 0) -% sign;
     return (x ^ mask) -% mask;
@@ -305,14 +403,17 @@ pub inline fn absTwoComp(x: u256) u256 {
 /// Branchless sign re-application for SMOD:
 /// Given `top` and `unsigned_rem = wrapping_rem(|top|, |second|)` (where `wrapping_rem(x, 0) == 0`),
 /// produces the exact EVM SMOD result for ALL `2^512` inputs — including `second == 0` AND `MIN_SIGNED % -1`!
-pub inline fn smodFromUnsignedRem(top: u256, unsigned_rem: u256) u256 {
+pub inline fn smodFromUnsignedRem(top: u256, unsigned_rem: u256) u256
+    ensures(|r| (top >> 255) != 0 or r == unsigned_rem)
+    ensures(|r| (top >> 255) == 0 or r == ~unsigned_rem +% 1)
+{
     const top_sign = top >> 255;
     const top_mask = @as(u256, 0) -% top_sign;
     return (unsigned_rem ^ top_mask) -% top_mask;
 }
 
 /// Reference dense jump table bounds check (`dest <= maxInt(PcType)` then `dest < dense_len`).
-pub inline fn denseJumpInBoundsRef(dest: u256, dense_len: u32, comptime PcType: type) bool {
+pub spec inline fn denseJumpInBoundsRef(dest: u256, dense_len: u32, comptime PcType: type) bool {
     if (dest > std.math.maxInt(PcType)) return false;
     const dest_pc: u32 = @intCast(dest);
     return dest_pc < dense_len;
@@ -411,7 +512,10 @@ pub inline fn stackSwap1Top(top: [*]u256) void {
 /// Specification (proved in `charge_gas_checked_i32` / `charge_gas_checked_i64`):
 ///   result == gas_remaining - cost  when 0 <= cost <= gas_remaining (as integers),
 ///   result == null                  otherwise; a non-null result is in [0, gas_remaining].
-pub inline fn chargeGasChecked(comptime GasType: type, gas_remaining: GasType, cost: u64) ?GasType {
+pub inline fn chargeGasChecked(comptime GasType: type, gas_remaining: GasType, cost: u64) ?GasType
+    ensures(|r| (r != null) == (@as(i65, cost) <= @as(i65, gas_remaining)))
+    ensures(|r| r == null or @as(i66, r orelse 0) == @as(i66, gas_remaining) - @as(i66, cost))
+{
     if (gas_remaining < 0) return null;
     const available: u64 = @intCast(gas_remaining);
     if (cost > available) return null;
@@ -420,13 +524,18 @@ pub inline fn chargeGasChecked(comptime GasType: type, gas_remaining: GasType, c
 
 /// Sum of two dynamic gas costs, saturating at `maxInt(u64)`. A saturated sum is
 /// unpayable by `chargeGasChecked` for every `GasType`, so it always ends in out-of-gas.
-pub inline fn saturatingGasSum(first: u64, second: u64) u64 {
+pub inline fn saturatingGasSum(first: u64, second: u64) u64
+    ensures(|r| r == @min(@as(u65, first) + second, std.math.maxInt(u64)))
+{
     return first +| second;
 }
 
 /// EIP-4844 blob fee `blob_gas * fee_per_blob_gas`, or null when the product does not
 /// fit in 256 bits. An overflowing fee is unpayable; it is never clamped.
-pub inline fn checkedBlobGasCost(blob_gas: u64, fee_per_blob_gas: u256) ?u256 {
+pub inline fn checkedBlobGasCost(blob_gas: u64, fee_per_blob_gas: u256) ?u256
+    ensures(|r| (r != null) == (@as(u320, blob_gas) * fee_per_blob_gas <= std.math.maxInt(u256)))
+    ensures(|r| r == null or (r orelse 0) == @as(u256, blob_gas) *% fee_per_blob_gas)
+{
     const product = @mulWithOverflow(@as(u256, blob_gas), fee_per_blob_gas);
     if (product[1] != 0) return null;
     return product[0];
@@ -438,7 +547,7 @@ pub inline fn checkedBlobGasCost(blob_gas: u64, fee_per_blob_gas: u256) ?u256 {
 /// This is the shape an implementation needs when its intermediate product is only
 /// as wide as its operands. With a 512-bit product the two reductions are redundant
 /// (`mulmodDirect`); they cost two extra 256-bit divisions per MULMOD.
-pub inline fn mulmodRef(a: u256, b: u256, modulus: u256) u256 {
+pub spec inline fn mulmodRef(a: u256, b: u256, modulus: u256) u256 {
     if (modulus == 0) return 0;
     const reduced_a: u512 = a % modulus;
     const reduced_b: u512 = b % modulus;
@@ -460,7 +569,9 @@ pub inline fn mulmodDirect(a: u256, b: u256, modulus: u256) u256 {
 
 /// MULMOD for operands that all fit one 64-bit limb: a 128-bit product reduced once.
 /// Equal to `mulmodDirect` on the same values (`mulmod_u64_fast_path_equiv`).
-pub inline fn mulmodU64(a: u64, b: u64, modulus: u64) u64 {
+pub inline fn mulmodU64(a: u64, b: u64, modulus: u64) u64
+    ensures(|r| modulus == 0 or r < modulus)
+{
     if (modulus == 0) return 0;
     const product = @as(u128, a) * @as(u128, b);
     return @intCast(product % modulus);
@@ -471,11 +582,13 @@ pub inline fn mulmodFitsU64(a: u256, b: u256, modulus: u256) bool {
     return ((a | b | modulus) >> 64) == 0;
 }
 
-/// DIV specification for a dividend that fits 64 bits: full 256-bit floor division,
-/// with the EVM's `x / 0 = 0`.
-pub inline fn pushDivRef(dividend: u64, divisor: u256) u256 {
-    if (divisor == 0) return 0;
-    return @as(u256, dividend) / divisor;
+/// EVM floor division for a one-limb dividend and a full-width divisor.
+/// A zero divisor or a divisor larger than the dividend gives zero.
+pub spec inline fn pushDivRef(dividend: u64, divisor: u256) u256 {
+    if (divisor == 0 or divisor > dividend) return 0;
+    // Every divisor reaching the division fits the dividend's input width.
+    const denominator: u64 = @intCast(divisor);
+    return dividend / denominator;
 }
 
 /// `dividend / divisor` for the fused PUSH+DIV whose pushed dividend fits 64 bits.
@@ -485,7 +598,9 @@ pub inline fn pushDivRef(dividend: u64, divisor: u256) u256 {
 /// A divisor of 2^64 or more exceeds every such dividend, so the quotient is 0. Any
 /// other divisor fits a limb and takes one hardware divide. Division by zero gives
 /// 0. Equal to `pushDivRef` for every input (`push_div_u64_fast_path_equiv`).
-pub inline fn pushDivU64(dividend: u64, divisor: u256) u64 {
+pub inline fn pushDivU64(dividend: u64, divisor: u256) u64
+    ensures(|r| @as(u256, r) == pushDivRef(dividend, divisor))
+{
     if ((divisor >> 64) != 0) return 0;
     const narrow: u64 = @truncate(divisor);
     if (narrow == 0 or narrow > dividend) return 0;
@@ -493,31 +608,44 @@ pub inline fn pushDivU64(dividend: u64, divisor: u256) u64 {
 }
 
 /// Mask of one slot's bit in its 64-bit word of a free-slot bitmap.
-pub inline fn slotBitmapMask(slot: usize) u64 {
+pub inline fn slotBitmapMask(slot: usize) u64
+    ensures(|r| r != 0 and (r & (r -% 1)) == 0 and (r >> @as(u6, @truncate(slot))) == 1)
+{
     return @as(u64, 1) << @as(u6, @truncate(slot));
 }
 
 /// Index of the lowest free slot in `word` (its lowest set bit), or null when the
 /// word has none.
-pub inline fn slotBitmapLowest(word: u64) ?u6 {
+pub inline fn slotBitmapLowest(word: u64) ?u6
+    ensures(|r| (r == null) == (word == 0))
+    ensures(|r| r == null or (word & (0 -% word)) == (@as(u64, 1) << (r orelse 0)))
+{
     if (word == 0) return null;
     return @intCast(@ctz(word));
 }
 
 /// `word` with `slot` marked in use (its bit cleared).
-pub inline fn slotBitmapTake(word: u64, slot: usize) u64 {
+pub inline fn slotBitmapTake(word: u64, slot: usize) u64
+    ensures(|r| (r & slotBitmapMask(slot)) == 0 and (r ^ word) == (word & slotBitmapMask(slot)))
+{
     return word & ~slotBitmapMask(slot);
 }
 
 /// `word` with `slot` marked free (its bit set).
-pub inline fn slotBitmapRelease(word: u64, slot: usize) u64 {
+pub inline fn slotBitmapRelease(word: u64, slot: usize) u64
+    ensures(|r| (r & slotBitmapMask(slot)) != 0 and (r ^ word) == (~word & slotBitmapMask(slot)))
+{
     return word | slotBitmapMask(slot);
 }
 
 /// Word `word_index` of a bitmap in which every one of `slot_count` slots is free.
 /// Bits past `slot_count` stay clear, so a search never returns a slot that does
 /// not exist.
-pub inline fn slotBitmapFullWord(slot_count: usize, word_index: usize) u64 {
+pub inline fn slotBitmapFullWord(slot_count: usize, word_index: usize) u64
+    requires(word_index <= std.math.maxInt(usize) / 64)
+    ensures(|r| r == 0 or (r & (r +% 1)) == 0)
+    ensures(|r| (r == 0) == (slot_count <= word_index * 64))
+{
     const first = word_index * 64;
     if (slot_count <= first) return 0;
     const in_word = slot_count - first;
@@ -533,7 +661,12 @@ pub const pc_headroom: u32 = 33;
 /// hold `max_code + pc_headroom`. A fork before Shanghai has no initcode size limit
 /// (EIP-3860), so `unbounded_initcode` always selects 32 bits.
 /// The sum is computed in `u64`: `max_code + 33` cannot wrap for any `u32`.
-pub inline fn pcTypeWidthBits(max_code: u32, unbounded_initcode: bool) u8 {
+pub inline fn pcTypeWidthBits(max_code: u32, unbounded_initcode: bool) u8
+    ensures(|r| (r == 8) == (!unbounded_initcode and max_code <= 255 - pc_headroom))
+    ensures(|r| (r <= 12) == (!unbounded_initcode and max_code <= 4095 - pc_headroom))
+    ensures(|r| (r <= 16) == (!unbounded_initcode and max_code <= 65535 - pc_headroom))
+    ensures(|r| r == 8 or r == 12 or r == 16 or r == 32)
+{
     if (unbounded_initcode) return 32;
     const needed: u64 = @as(u64, max_code) + pc_headroom;
     if (needed <= std.math.maxInt(u8)) return 8;
@@ -542,10 +675,16 @@ pub inline fn pcTypeWidthBits(max_code: u32, unbounded_initcode: bool) u8 {
     return 32;
 }
 
+spec fn codeFitsPcRef(code_len: u64, pc_max: u64) bool {
+    return @as(u65, code_len) + pc_headroom <= pc_max;
+}
+
 /// True when code of `code_len` bytes, plus the analyzer's lookahead, is addressable
 /// by a program counter whose largest value is `pc_max`. Subtracting on the limit
 /// side keeps the check exact for every `u64` length (`code_len + 33` could wrap).
-pub inline fn codeFitsPc(code_len: u64, pc_max: u64) bool {
+pub inline fn codeFitsPc(code_len: u64, pc_max: u64) bool
+    refines codeFitsPcRef
+{
     if (pc_max < pc_headroom) return false;
     return code_len <= pc_max - pc_headroom;
 }
@@ -553,7 +692,9 @@ pub inline fn codeFitsPc(code_len: u64, pc_max: u64) bool {
 /// Required incoming stack depth of a block whose lowest signed prefix height is
 /// `min_stack` (<= 0 for real blocks), saturated into `u16`. Total: every `i32`,
 /// `minInt(i32)` included, has a result and nothing traps.
-pub inline fn saturatingMinStackU16(min_stack: i32) u16 {
+pub inline fn saturatingMinStackU16(min_stack: i32) u16
+    ensures(|r| @as(i64, r) == @min(@max(-@as(i64, min_stack), @as(i64, 0)), @as(i64, 65535)))
+{
     if (min_stack >= 0) return 0;
     const needed: u32 = @intCast(-@as(i64, min_stack));
     return @intCast(@min(needed, @as(u32, std.math.maxInt(u16))));
@@ -561,7 +702,9 @@ pub inline fn saturatingMinStackU16(min_stack: i32) u16 {
 
 /// Required peak stack headroom of a block whose highest signed prefix height is
 /// `max_stack`, saturated into `u16`.
-pub inline fn saturatingMaxStackU16(max_stack: i32) u16 {
+pub inline fn saturatingMaxStackU16(max_stack: i32) u16
+    ensures(|r| @as(i32, r) == @min(@max(max_stack, @as(i32, 0)), @as(i32, 65535)))
+{
     if (max_stack <= 0) return 0;
     const headroom: u32 = @intCast(max_stack);
     return @intCast(@min(headroom, @as(u32, std.math.maxInt(u16))));
@@ -577,7 +720,10 @@ pub inline fn stackEffectStep(height: i32, inputs: u8, outputs: u8) struct { low
 /// Stack slot (0 = top) that checked `DUPn` copies, or null when the operand is
 /// outside its domain: `n == 0` names no item and `n > height` names an item that
 /// is not there. The subtraction runs only for `n >= 1`, so it cannot wrap.
-pub inline fn checkedDupIndex(n: u8, height: usize) ?usize {
+pub inline fn checkedDupIndex(n: u8, height: usize) ?usize
+    ensures(|r| (r != null) == (n != 0 and n <= height))
+    ensures(|r| r == null or (r orelse 0) + 1 == n)
+{
     if (n == 0) return null;
     const depth: usize = n;
     if (depth > height) return null;
@@ -588,7 +734,10 @@ pub inline fn checkedDupIndex(n: u8, height: usize) ?usize {
 /// the operand is outside its domain. `SWAPn` needs `n + 1` items; comparing
 /// `n >= height` in `usize` states that without computing `n + 1`, which wraps
 /// in `u8` for `n == 255`.
-pub inline fn checkedSwapIndex(n: u8, height: usize) ?usize {
+pub inline fn checkedSwapIndex(n: u8, height: usize) ?usize
+    ensures(|r| (r != null) == (n != 0 and n < height))
+    ensures(|r| r == null or (r orelse 0) == n)
+{
     if (n == 0) return null;
     const depth: usize = n;
     if (depth >= height) return null;
@@ -598,7 +747,10 @@ pub inline fn checkedSwapIndex(n: u8, height: usize) ?usize {
 /// `used + len` when the sum is representable and at most `limit`, else null.
 /// An arena calls this before it serves `len` more bytes, so a request near
 /// `maxInt(usize)` is refused instead of wrapping.
-pub inline fn checkedCapacityAdd(used: usize, len: usize, limit: usize) ?usize {
+pub inline fn checkedCapacityAdd(used: usize, len: usize, limit: usize) ?usize
+    ensures(|r| (r != null) == (used <= limit and len <= limit - used))
+    ensures(|r| r == null or (r orelse 0) == used +% len)
+{
     const sum = @addWithOverflow(used, len);
     if (sum[1] != 0) return null;
     if (sum[0] > limit) return null;
@@ -608,7 +760,9 @@ pub inline fn checkedCapacityAdd(used: usize, len: usize, limit: usize) ?usize {
 /// EIP-7685: `requests` is ordered by `request_type` strictly ascending, so a
 /// request may follow `previous` only when its type is greater. An equal type is
 /// a duplicate and a smaller one an inversion; both are refused.
-pub inline fn requestTypeFollows(previous: u8, current: u8) bool {
+pub inline fn requestTypeFollows(previous: u8, current: u8) bool
+    ensures(|r| r == (current > previous))
+{
     return previous < current;
 }
 
@@ -618,7 +772,9 @@ pub inline fn requestTypeFollows(previous: u8, current: u8) bool {
 /// product wraps on 32-bit hosts as soon as it reaches 2^32). For `target_offset < pc_range`
 /// the result is below `len`. A target at or past the range, or an empty range, clamps to
 /// the last entry; an empty table yields 0.
-pub inline fn jumpTableInterpolationIndex(target_offset: u32, len: u32, pc_range: u32) u64 {
+pub inline fn jumpTableInterpolationIndex(target_offset: u32, len: u32, pc_range: u32) u64
+    ensures(|r| if (len == 0) r == 0 else if (target_offset >= pc_range) r == len - 1 else r == (@as(u64, target_offset) * len) / pc_range)
+{
     if (len == 0) return 0;
     const last: u64 = @as(u64, len) - 1;
     if (pc_range == 0 or target_offset >= pc_range) return last;
@@ -627,7 +783,7 @@ pub inline fn jumpTableInterpolationIndex(target_offset: u32, len: u32, pc_range
 
 /// ADDMOD specification: the exact sum `a + b`, which needs 257 bits, reduced once.
 /// A zero modulus gives 0.
-pub inline fn addmodRef(a: u256, b: u256, modulus: u256) u256 {
+pub spec inline fn addmodRef(a: u256, b: u256, modulus: u256) u256 {
     if (modulus == 0) return 0;
     const sum = @as(u512, a) + @as(u512, b);
     return @intCast(sum % modulus);
@@ -648,7 +804,11 @@ pub inline fn addmodOperandsReduced(a: u256, b: u256, modulus: u256) bool {
 /// `modulus`. In the carry case the wrapped difference is exact, because the true
 /// difference `a + b - modulus` is below `modulus` and so fits 256 bits.
 /// Equal to `addmodRef` on those operands (`addmod_reduced_equiv`).
-pub inline fn addmodReduced(a: u256, b: u256, modulus: u256) u256 {
+pub inline fn addmodReduced(a: u256, b: u256, modulus: u256) u256
+    requires(a < modulus and b < modulus)
+    ensures(|r| r < modulus)
+    refines addmodRef
+{
     const sum = @addWithOverflow(a, b);
     const difference = @subWithOverflow(sum[0], modulus);
     return if (sum[1] != 0 or difference[1] == 0) difference[0] else sum[0];
@@ -657,7 +817,7 @@ pub inline fn addmodReduced(a: u256, b: u256, modulus: u256) u256 {
 /// EXP specification: right-to-left square-and-multiply over the whole 256-bit
 /// exponent, modulo 2^256. It squares once per exponent bit up to the highest set
 /// bit, including a last square whose result is never used.
-pub inline fn expRef(base: u256, exponent: u256) u256 {
+pub spec inline fn expRef(base: u256, exponent: u256) u256 {
     var result: u256 = 1;
     var power = base;
     var remaining = exponent;
@@ -712,7 +872,9 @@ pub fn expBySquaring(base: u256, exponent: u256) u256 {
 /// max_stack + 1` when `min_stack + max_stack <= stack_capacity`, else 0 (no height is
 /// valid). The schedule stores it as `JumpDestMetadata.entry_span`, so the guard run on
 /// every block entry, `blockStackGuardSpan`, needs no addition and no capacity test.
-pub inline fn blockEntrySpan(min_stack: u16, max_stack: u16, comptime stack_capacity: u32) u16 {
+pub inline fn blockEntrySpan(min_stack: u16, max_stack: u16, comptime stack_capacity: u32) u16
+    ensures(|r| r <= stack_capacity + 1)
+{
     comptime {
         if (stack_capacity >= std.math.maxInt(u16)) @compileError("stack_capacity + 1 must fit in u16");
     }
@@ -727,7 +889,9 @@ pub inline fn blockEntrySpan(min_stack: u16, max_stack: u16, comptime stack_capa
 /// `size` (SMT: `block_stack_guard_span_equiv`): `size` is accepted exactly when
 /// `size - min_stack` is one of the `span` heights `0 .. span - 1`. A height below
 /// `min_stack` wraps to at least `2^32 - 2^16`, above every span.
-pub inline fn blockStackGuardSpanCode(size: u32, min_stack: u16, span: u16) u8 {
+pub inline fn blockStackGuardSpanCode(size: u32, min_stack: u16, span: u16) u8
+    ensures(|r| r == (if (size < min_stack) @as(u8, 1) else if (size - min_stack < span) @as(u8, 0) else @as(u8, 2)))
+{
     if (size -% @as(u32, min_stack) < @as(u32, span)) {
         @branchHint(.likely);
         return 0;
@@ -740,9 +904,47 @@ pub inline fn blockStackGuardSpan(size: u32, min_stack: u16, span: u16) BlockSta
     return @fromBackingInt(@intCast(blockStackGuardSpanCode(size, min_stack, span)));
 }
 
+theorem stackGuards1024(size: u32, lo: u16, hi: u16) {
+    const expected = blockStackGuardRefCode(size, lo, hi, 1024);
+    assert(blockStackGuardFastCode(size, lo, hi, 1024) == expected);
+    assert(blockStackGuardSpanCode(size, lo, blockEntrySpan(lo, hi, 1024)) == expected);
+}
+
+theorem memoryBounds24(offset: u256, size: u64) {
+    assert(checkMemoryBoundsFast(offset, size, 0xFFFFFF) == checkMemoryBoundsRef(offset, size, 0xFFFFFF));
+}
+
+theorem chargeGasI32(gas: i32, cost: u64) {
+    const remaining = chargeGasChecked(i32, gas, cost);
+    assert(remaining == null or (remaining orelse 0) >= 0);
+}
+
+theorem chargeGasI64(gas: i64, cost: u64) {
+    const remaining = chargeGasChecked(i64, gas, cost);
+    assert(remaining == null or (remaining orelse 0) >= 0);
+}
+
 // ====== UNIT TESTS ======
 
 const testing = std.testing;
+
+test "branded gas, offsets, byte indices and stack depths" {
+    try testing.expectEqual(@as(u64, 42), addGasCosts(GasCost.wrap(40), GasCost.wrap(2)).unwrap());
+    try testing.expectEqual(std.math.maxInt(u64), addGasCosts(GasCost.wrap(std.math.maxInt(u64)), GasCost.wrap(1)).unwrap());
+
+    try testing.expectEqual(@as(u32, 0), alignUp32Branded(MemOffset.make(0).?));
+    try testing.expectEqual(@as(u32, 0x1000000), alignUp32Branded(MemOffset.make(0xFFFFFF).?));
+    try testing.expect(MemOffset.make(0x1000000) == null);
+
+    const word = (@as(u256, 0xAB) << 248) | 0xCD;
+    try testing.expectEqual(@as(u8, 0xAB), byteAtIndex(ByteIndex.make(0).?, word));
+    try testing.expectEqual(@as(u8, 0xCD), byteAtIndex(ByteIndex.make(31).?, word));
+    try testing.expect(ByteIndex.make(32) == null);
+
+    try testing.expect(stackDepthFits(StackDepth.make(0).?));
+    try testing.expect(stackDepthFits(StackDepth.make(1024).?));
+    try testing.expect(StackDepth.make(1025) == null);
+}
 
 test "verified_ops: checkedDupIndex and checkedSwapIndex refuse out-of-domain operands" {
     try testing.expectEqual(@as(?usize, null), checkedDupIndex(0, 0));
