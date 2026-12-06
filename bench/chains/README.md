@@ -139,3 +139,30 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chain
 ```
 
 The comparator runs `op-revm` 20.0.0, the release `okx/xlayer-reth` executes, at Mainnet block `77,787,731` (Jovian, 210M gas, 20,000,000 wei base fee) and at the first Isthmus block. `observed` workloads use that block's `L1Block` storage, where every fee scalar is zero; `da_priced` workloads set non-zero scalars so the FastLZ L1 data fee and the operator fee are charged. Parity covers `success`, `gas_used`, the sender balance, all four fee vaults and storage slot 0 as full 256-bit words.
+
+## All 20 Top EVM Chains Quick Reference
+
+Every one of the 20 top EVM chains provides both a 7-profile ReleaseFast sweep (`zig build bench-chain-<slug>`) and a C-ABI cross-EVM bridge + Rust comparator (`zig build bench-chain-<slug>-bridge -Dcpu=native` + `cargo run --release --manifest-path bench/chains/<slug>/compare/Cargo.toml`):
+
+| Chain | Chain ID | Sweep Step | Bridge Step | Comparator Directory |
+| :--- | ---: | :--- | :--- | :--- |
+| Ethereum | `1` | `bench-chain-ethereum` | `bench-chain-ethereum-bridge` | `bench/chains/ethereum/compare/` |
+| Base | `8453` | `bench-chain-base` | `bench-chain-base-bridge` | `bench/chains/base/compare/` |
+| Polygon PoS | `137` | `bench-chain-polygon` | `bench-chain-polygon-bridge` | `bench/chains/polygon/compare/` |
+| BNB Chain (BSC) | `56` | `bench-chain-bsc` | `bench-chain-bsc-bridge` | `bench/chains/bsc/compare/` |
+| Arbitrum One | `42161` | `bench-chain-arbitrum` | `bench-chain-arbitrum-bridge` | `bench/chains/arbitrum/compare/` |
+| HyperEVM | `999` | `bench-chain-hyperevm` | `bench-chain-hyperevm-bridge` | `bench/chains/hyperevm/compare/` |
+| Robinhood Chain | `4663` | `bench-chain-robinhood` | `bench-chain-robinhood-bridge` | `bench/chains/robinhood/compare/` |
+| Monad | `143` | `bench-chain-monad` | `bench-chain-monad-bridge` | `bench/chains/monad/compare/` |
+| Avalanche C-Chain | `43114` | `bench-chain-avalanche` | `bench-chain-avalanche-bridge` | `bench/chains/avalanche/compare/` |
+| Ink | `57073` | `bench-chain-ink` | `bench-chain-ink-bridge` | `bench/chains/ink/compare/` |
+| Arc (Circle) | `5042` | `bench-chain-arc` | `bench-chain-arc-bridge` | `bench/chains/arc/compare/` |
+| Plasma | `9745` | `bench-chain-plasma` | `bench-chain-plasma-bridge` | `bench/chains/plasma/compare/` |
+| OP Mainnet | `10` | `bench-chain-op_mainnet` | `bench-chain-op_mainnet-bridge` | `bench/chains/op_mainnet/compare/` |
+| Mantle | `5000` | `bench-chain-mantle` | `bench-chain-mantle-bridge` | `bench/chains/mantle/compare/` |
+| X Layer | `196` | `bench-chain-xlayer` | `bench-chain-xlayer-bridge` | `bench/chains/xlayer/compare/` |
+| Tempo | `4217` | `bench-chain-tempo` | `bench-chain-tempo-bridge` | `bench/chains/tempo/compare/` |
+| Flare | `14` | `bench-chain-flare` | `bench-chain-flare-bridge` | `bench/chains/flare/compare/` |
+| Gnosis Chain | `100` | `bench-chain-gnosis` | `bench-chain-gnosis-bridge` | `bench/chains/gnosis/compare/` |
+| Cronos | `25` | `bench-chain-cronos` | `bench-chain-cronos-bridge` | `bench/chains/cronos/compare/` |
+| World Chain | `480` | `bench-chain-worldchain` | `bench-chain-worldchain-bridge` | `bench/chains/worldchain/compare/` |
