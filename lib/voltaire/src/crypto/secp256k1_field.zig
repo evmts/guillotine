@@ -10,11 +10,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const modinv = @import("secp256k1_modinv.zig");
-
-const use_x86_adx = builtin.cpu.arch == .x86_64 and
-    (builtin.os.tag == .linux or builtin.os.tag == .macos) and
-    std.Target.x86.featureSetHas(builtin.cpu.features, .adx) and
-    std.Target.x86.featureSetHas(builtin.cpu.features, .bmi2);
+const x64 = @import("secp256k1_x64.zig");
 
 pub const P: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F;
 
@@ -68,15 +64,6 @@ pub inline fn feNeg(a: u256) u256 {
     return if (a == 0) 0 else P - a;
 }
 
-inline fn limbs(a: u256) [4]u64 {
-    return .{
-        @truncate(a),
-        @truncate(a >> 64),
-        @truncate(a >> 128),
-        @truncate(a >> 192),
-    };
-}
-
 // Canonical value of low + carries * 2^256 for carries of at most 2.
 fn reduceCarries(low: u256, carries: u64) u256 {
     const first = @addWithOverflow(low, @as(u256, carries * fold));
@@ -106,137 +93,6 @@ pub inline fn reduce512(value: u512) u256 {
     return body;
 }
 
-const fe_sqr_n_adx_asm =
-    \\push %rbp
-    \\push %rbx
-    \\push %r12
-    \\push %r13
-    \\push %r14
-    \\push %r15
-    \\push %rsi
-    \\push %rdi
-    \\mov 8(%rdi), %rsi
-    \\mov 16(%rdi), %rbp
-    \\mov 24(%rdi), %rcx
-    \\mov 0(%rdi), %rdi
-    \\1:
-    \\mov %rdi, %rdx
-    \\mulx %rsi, %r9, %r10
-    \\mulx %rbp, %rax, %r11
-    \\add %rax, %r10
-    \\mulx %rcx, %rax, %r12
-    \\adc %rax, %r11
-    \\adc $0, %r12
-    \\mov %rsi, %rdx
-    \\mulx %rbp, %rax, %rbx
-    \\mulx %rcx, %r14, %r13
-    \\add %rax, %r11
-    \\adc %rbx, %r12
-    \\adc $0, %r13
-    \\add %r14, %r12
-    \\adc $0, %r13
-    \\mov %rbp, %rdx
-    \\mulx %rcx, %rax, %r14
-    \\add %rax, %r13
-    \\adc $0, %r14
-    \\xor %r15d, %r15d
-    \\add %r9, %r9
-    \\adc %r10, %r10
-    \\adc %r11, %r11
-    \\adc %r12, %r12
-    \\adc %r13, %r13
-    \\adc %r14, %r14
-    \\adc $0, %r15
-    \\mov %rdi, %rdx
-    \\mulx %rdx, %r8, %rax
-    \\add %rax, %r9
-    \\mov %rsi, %rdx
-    \\mulx %rdx, %rax, %rbx
-    \\adc %rax, %r10
-    \\adc %rbx, %r11
-    \\mov %rbp, %rdx
-    \\mulx %rdx, %rax, %rbx
-    \\adc %rax, %r12
-    \\adc %rbx, %r13
-    \\mov %rcx, %rdx
-    \\mulx %rdx, %rax, %rbx
-    \\adc %rax, %r14
-    \\adc %rbx, %r15
-    \\movabs $0x1000003D1, %rdx
-    \\xor %ecx, %ecx
-    \\mulx %r12, %rax, %rbx
-    \\adcx %rax, %r8
-    \\adox %rbx, %r9
-    \\mulx %r13, %rax, %rbx
-    \\adcx %rax, %r9
-    \\adox %rbx, %r10
-    \\mulx %r14, %rax, %rbx
-    \\adcx %rax, %r10
-    \\adox %rbx, %r11
-    \\mulx %r15, %rax, %rbx
-    \\adcx %rax, %r11
-    \\adox %rcx, %rbx
-    \\adcx %rcx, %rbx
-    \\mulx %rbx, %rax, %rcx
-    \\add %rax, %r8
-    \\adc %rcx, %r9
-    \\adc $0, %r10
-    \\adc $0, %r11
-    \\sbb %rax, %rax
-    \\and %rdx, %rax
-    \\add %rax, %r8
-    \\adc $0, %r9
-    \\adc $0, %r10
-    \\adc $0, %r11
-    \\mov %r8, %rdi
-    \\mov %r9, %rsi
-    \\mov %r10, %rbp
-    \\mov %r11, %rcx
-    \\subq $1, 8(%rsp)
-    \\jnz 1b
-    \\add %rdx, %rdi
-    \\adc $0, %rsi
-    \\adc $0, %rbp
-    \\adc $0, %rcx
-    \\cmovc %rdi, %r8
-    \\cmovc %rsi, %r9
-    \\cmovc %rbp, %r10
-    \\cmovc %rcx, %r11
-    \\pop %rdi
-    \\mov %r8, 0(%rdi)
-    \\mov %r9, 8(%rdi)
-    \\mov %r10, 16(%rdi)
-    \\mov %r11, 24(%rdi)
-    \\add $8, %rsp
-    \\pop %r15
-    \\pop %r14
-    \\pop %r13
-    \\pop %r12
-    \\pop %rbx
-    \\pop %rbp
-    \\ret
-;
-
-/// SysV x86_64 ADX+BMI2 repeated modular squaring (`n >= 1`) mod secp256k1 P.
-///
-/// The four limbs stay in rdi, rsi, rbp and rcx between rounds, so a round
-/// does not wait on a store. Each round leaves any 256-bit representative of
-/// the square (three Solinas folds, no comparison with p), which the next
-/// round accepts; the single conditional subtraction of p runs after the loop.
-fn feSqrNAdxImpl() callconv(.naked) void {
-    asm volatile (fe_sqr_n_adx_asm);
-}
-
-const FeSqrNFn = *const fn (*[4]u64, usize) callconv(.c) void;
-
-inline fn feSqrNAdx(inout: *[4]u64, n: usize) void {
-    @as(FeSqrNFn, @ptrCast(&feSqrNAdxImpl))(inout, n);
-}
-
-inline fn pack(l: [4]u64) u256 {
-    return @as(u256, l[0]) | (@as(u256, l[1]) << 64) | (@as(u256, l[2]) << 128) | (@as(u256, l[3]) << 192);
-}
-
 /// Multiplies two 256-bit values modulo p. Inputs need not be canonical;
 /// the result is.
 pub inline fn feMul(a: u256, b: u256) u256 {
@@ -250,8 +106,8 @@ pub inline fn feMul(a: u256, b: u256) u256 {
 /// generic 512-bit multiply.
 pub inline fn mulWide(a: u256, b: u256) u512 {
     if (@inComptime() or builtin.cpu.arch != .x86_64) return @as(u512, a) * b;
-    const x = limbs(a);
-    const y = limbs(b);
+    const x = x64.u256ToLimbs(a);
+    const y = x64.u256ToLimbs(b);
     var r: [8]u64 = @splat(0);
     inline for (0..4) |i| {
         var carry: u64 = 0;
@@ -276,7 +132,11 @@ noinline fn feMulSmall(a: u256, b: u256) u256 {
 /// once and doubled, so squaring takes ten limb products instead of sixteen.
 pub inline fn feSqr(a: u256) u256 {
     if (!@inComptime() and builtin.mode == .small) return feMulSmall(a, a);
-    const x = limbs(a);
+    if (comptime builtin.cpu.arch == .aarch64) {
+        // AArch64 LLVM lowers the u384/u512 cross-product shifts ~3.5x slower than u512 multiply.
+        return feMul(a, a);
+    }
+    const x = x64.u256ToLimbs(a);
 
     // Cross products x[i]*x[j] for i < j, as rows at limbs 1, 3 and 5:
     // x0*(x1, x2, x3), x1*(x2, x3) and x2*x3. Each row is exact in its width.
@@ -302,10 +162,8 @@ pub inline fn feSqr(a: u256) u256 {
 /// Squares `a` `n` times.
 pub fn feSqrN(a: u256, n: usize) u256 {
     if (n == 0) return a;
-    if (comptime use_x86_adx) {
-        var cur = limbs(a);
-        feSqrNAdx(&cur, n);
-        return pack(cur);
+    if (comptime x64.enabled) {
+        return x64.feSqrN(a, n);
     }
     var result = a;
     for (0..n) |_| result = feSqr(result);
@@ -348,6 +206,9 @@ fn feInvFermat(a: u256) u256 {
 /// Returns a square root of the canonical element `a`, or null when `a` is
 /// not a quadratic residue.
 pub fn feSqrt(a: u256) ?u256 {
+    if (comptime x64.enabled) {
+        return x64.feSqrt(a);
+    }
     // p ≡ 3 mod 4. Append 00001100 for a^((p+1)/4).
     const x2 = feMul(feSqr(a), a);
     const prefix = fePowerPrefix(a, x2);

@@ -3,6 +3,7 @@ const crypto = std.crypto;
 const primitives = @import("voltaire");
 const secp_field = @import("secp256k1_field.zig");
 const secp_scalar = @import("secp256k1_scalar.zig");
+const secp_x64 = @import("secp256k1_x64.zig");
 // Direct use: primitives.Address.Address
 
 /// ⚠️ UNAUDITED CUSTOM CRYPTO IMPLEMENTATION - NOT SECURITY AUDITED ⚠️
@@ -155,15 +156,7 @@ const JacobianPoint = struct {
         return .{ .x = point.x, .y = point.y, .z = 1 };
     }
 
-    fn doubleInPlace(self: *JacobianPoint) void {
-        if (comptime @import("builtin").mode != .small) {
-            @call(.always_inline, doubleInPlaceBody, .{self});
-            return;
-        }
-        doubleInPlaceBody(self);
-    }
-
-    inline fn doubleInPlaceBody(self: *JacobianPoint) void {
+    noinline fn doubleInPlace(self: *JacobianPoint) void {
         if (self.z == 0 or self.y == 0) {
             self.* = infinity;
             return;
@@ -192,15 +185,7 @@ const JacobianPoint = struct {
     }
 
     // Mixed addition of the finite affine point (x, y) in place (8M + 3S).
-    fn addXYInPlace(self: *JacobianPoint, x: u256, y: u256) void {
-        if (comptime @import("builtin").mode != .small) {
-            @call(.always_inline, addXYInPlaceBody, .{ self, x, y });
-            return;
-        }
-        addXYInPlaceBody(self, x, y);
-    }
-
-    inline fn addXYInPlaceBody(self: *JacobianPoint, x: u256, y: u256) void {
+    noinline fn addXYInPlace(self: *JacobianPoint, x: u256, y: u256) void {
         if (self.z == 0) {
             self.* = .{ .x = x, .y = y, .z = 1 };
             return;
@@ -221,7 +206,7 @@ const JacobianPoint = struct {
     // Mixed addition of the finite affine point (x, y) (Z=1) into `self`, whose
     // true Jacobian Z is `self.z * global_z` (9M + 3S). Preserves the `global_z`
     // factor in the returned point's Z coordinate.
-    fn addXYGlobalZInPlace(self: *JacobianPoint, x: u256, y: u256, global_z: u256) void {
+    noinline fn addXYGlobalZInPlace(self: *JacobianPoint, x: u256, y: u256, global_z: u256) void {
         if (self.z == 0) {
             const gz2 = feSqr(global_z);
             self.* = .{ .x = feMul(x, gz2), .y = feMul(y, feMul(gz2, global_z)), .z = 1 };
@@ -261,6 +246,7 @@ const JacobianPoint = struct {
         const h = feSub(x2, x1);
         const r = feSub(s2, s1);
         if (h == 0) {
+            @branchHint(.unlikely);
             if (r == 0) self.doubleInPlace() else self.* = infinity;
             return;
         }
@@ -399,6 +385,18 @@ fn prefetchGeneratorEntries(digits: *const [secp_scalar.wnaf_len]i16, len: usize
     }
 }
 
+const beta_limbs: [4]u64 = secp_x64.u256ToLimbs(secp_field.beta);
+
+comptime {
+    if (secp_x64.enabled) {
+        if (@sizeOf(TablePoint) != 64) @compileError("TablePoint size must be 64 for x64 asm");
+        if (@offsetOf(TablePoint, "x") != 0 or @offsetOf(TablePoint, "y") != 32) {
+            @compileError("TablePoint offsets must match x64 asm layout");
+        }
+        if (point_table_len != 8) @compileError("point_table_len must be 8 for x64 asm");
+    }
+}
+
 // Computes scalar_g·G + scalar_p·P for scalars below n and a finite point P
 // of the curve with canonical coordinates.
 fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) JacobianPoint {
@@ -425,12 +423,30 @@ fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) Jaco
         prefetchGeneratorEntries(&digits_g[0], len);
         prefetchGeneratorEntries(&digits_g[1], len);
     }
+    if (comptime secp_x64.enabled) {
+        const px_limbs = secp_x64.u256ToLimbs(point.x);
+        const py_limbs = secp_x64.u256ToLimbs(point.y);
+        var ptable: [point_table_len][2][4]u64 = undefined;
+        var endo_x: [point_table_len][4]u64 = undefined;
+        var gz: [4]u64 = undefined;
+        if (!secp_x64.buildOddMultiples(&px_limbs, &py_limbs, &ptable, &endo_x, &gz, &beta_limbs)) {
+            return mulDoubleBase(scalar_g, generator, scalar_p, point);
+        }
+        var pt: [3][4]u64 = .{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } };
+        secp_x64.ecGlvLoop(&pt, &gz, &ptable, &endo_x, &generator_table, &digits_g[0], &digits_g[1], &digits_p[0], &digits_p[1], len);
+        if ((pt[2][0] | pt[2][1] | pt[2][2] | pt[2][3]) == 0) return JacobianPoint.infinity;
+        return .{
+            .x = secp_x64.limbsToU256(pt[0]),
+            .y = secp_x64.limbsToU256(pt[1]),
+            .z = secp_x64.limbsToU256(secp_x64.feMulLimbs(&pt[2], &gz)),
+        };
+    }
     var table: [point_table_len]TablePoint = undefined;
-    var endo_table: [point_table_len]TablePoint = undefined;
+    var endo_x: [point_table_len]u256 = undefined;
     const global_z = buildOddMultiplesGlobalZ(point, &table) orelse
         return mulDoubleBase(scalar_g, generator, scalar_p, point);
     for (0..point_table_len) |idx| {
-        endo_table[idx] = .{ .x = feMul(table[idx].x, secp_field.beta), .y = table[idx].y };
+        endo_x[idx] = feMul(table[idx].x, secp_field.beta);
     }
 
     var result = JacobianPoint.infinity;
@@ -448,12 +464,16 @@ fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) Jaco
             const entry = generator_table[@as(usize, @abs(dg1)) >> 1];
             result.addXYGlobalZInPlace(feMul(entry.x, secp_field.beta), if (dg1 < 0) feNeg(entry.y) else entry.y, global_z);
         }
-        inline for (.{ &table, &endo_table }, 0..) |multiples, half| {
-            const digit = digits_p[half][i];
-            if (digit != 0) {
-                const entry = multiples[@as(usize, @abs(digit)) >> 1];
-                result.addXYInPlace(entry.x, if (digit < 0) feNeg(entry.y) else entry.y);
-            }
+        const dp0 = digits_p[0][i];
+        if (dp0 != 0) {
+            const entry = table[@as(usize, @abs(dp0)) >> 1];
+            result.addXYInPlace(entry.x, if (dp0 < 0) feNeg(entry.y) else entry.y);
+        }
+        const dp1 = digits_p[1][i];
+        if (dp1 != 0) {
+            const idx = @as(usize, @abs(dp1)) >> 1;
+            const entry = table[idx];
+            result.addXYInPlace(endo_x[idx], if (dp1 < 0) feNeg(entry.y) else entry.y);
         }
     }
     if (result.z != 0) result.z = feMul(result.z, global_z);
@@ -463,7 +483,7 @@ fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) Jaco
 /// Builds odd multiples `(2i+1)·P` in `table` sharing a single common Z factor
 /// returned to the caller, using Co-Z Jacobian stepping (5M + 2S per point)
 /// and zero field inversions.
-fn buildOddMultiplesGlobalZ(point: AffinePoint, table: *[point_table_len]TablePoint) ?u256 {
+noinline fn buildOddMultiplesGlobalZ(point: AffinePoint, table: *[point_table_len]TablePoint) ?u256 {
     const xx = feSqr(point.x);
     const yy = feSqr(point.y);
     const l = feAdd(xx, feHalf(xx));

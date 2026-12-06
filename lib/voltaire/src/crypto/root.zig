@@ -34,12 +34,18 @@ pub const lean_sphincs = @import("lean_sphincs.zig");
 const modexp_module = @import("modexp.zig");
 pub const ModExp = modexp_module.ModExp;
 
+const secp256k1_field = @import("secp256k1_field.zig");
+const secp256k1_scalar = @import("secp256k1_scalar.zig");
+const secp256k1_modinv = @import("secp256k1_modinv.zig");
+const secp256k1_x64 = @import("secp256k1_x64.zig");
+
 test {
     _ = modexp_module;
     _ = secp256k1;
-    _ = @import("secp256k1_field.zig");
-    _ = @import("secp256k1_scalar.zig");
-    _ = @import("secp256k1_modinv.zig");
+    _ = secp256k1_field;
+    _ = secp256k1_scalar;
+    _ = secp256k1_modinv;
+    _ = secp256k1_x64;
     _ = ml_dsa;
     _ = ml_kem;
     _ = lean_sphincs;

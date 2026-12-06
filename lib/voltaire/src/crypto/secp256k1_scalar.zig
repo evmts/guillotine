@@ -41,11 +41,14 @@ comptime {
     const l: comptime_int = lambda;
     if ((l * l + l + 1) % n != 0) @compileError("lambda is not a cube root of unity modulo n");
     const a1: comptime_int = basis_a1;
-    const b1: comptime_int = n - basis_minus_b1;
+    const b1: comptime_int = -@as(comptime_int, basis_minus_b1);
     const a2: comptime_int = basis_a2;
     const b2: comptime_int = basis_b2;
-    if ((a1 + b1 * l) % n != 0) @compileError("(a1, b1) is not in the GLV lattice");
-    if ((a2 + b2 * l) % n != 0) @compileError("(a2, b2) is not in the GLV lattice");
+    if (@mod(a1 + b1 * l, n) != 0) @compileError("(a1, b1) is not in the GLV lattice");
+    if (@mod(a2 + b2 * l, n) != 0) @compileError("(a2, b2) is not in the GLV lattice");
+    if (a1 * b2 - b1 * a2 != n) @compileError("GLV basis determinant must equal n");
+    if ((a1 + a2) / 2 + 1 >= (1 << 128)) @compileError("GLV k1 magnitude bound exceeds 2^128");
+    if ((basis_minus_b1 + b2) / 2 + 1 >= (1 << 128)) @compileError("GLV k2 magnitude bound exceeds 2^128");
 }
 
 /// Reduces a 512-bit value modulo n by folding 2^256 ≡ n_fold three times.
@@ -71,7 +74,7 @@ pub inline fn reduce(value: u256) u256 {
 }
 
 /// Multiplies two 256-bit values modulo n.
-pub fn mul(a: u256, b: u256) u256 {
+pub noinline fn mul(a: u256, b: u256) u256 {
     return reduceWide(@as(u512, a) * b);
 }
 
@@ -120,12 +123,21 @@ inline fn signed(value: u256) Half {
 /// Splits a canonical scalar k into k1 + k2*lambda ≡ k (mod n) with short
 /// k1 and k2 (Babai rounding against the reduced lattice basis).
 ///
-/// The congruence holds by construction for any rounding. Only the size of
-/// the halves depends on the basis constants.
+/// Since a1*b2 - a2*b1 == n and |k1|, |k2| < 2^128 over Z for all k in [0, n),
+/// both halves are exact in two's complement mod 2^256 without modulo-n folds.
 pub fn splitLambda(k: u256) Split {
     const c1 = mulShift384(k, round_g1);
     const c2 = mulShift384(k, round_g2);
-    // k2 = -c1*b1 - c2*b2 and k1 = k - k2*lambda.
+    if (k < N) {
+        const raw_k1: u256 = k -% (c1 *% basis_a1 +% c2 *% basis_a2);
+        const raw_k2: u256 = (c1 *% basis_minus_b1) -% (c2 *% basis_b2);
+        const k1_neg = (raw_k1 >> 255) != 0;
+        const k2_neg = (raw_k2 >> 255) != 0;
+        return .{
+            .k1 = .{ .magnitude = if (k1_neg) 0 -% raw_k1 else raw_k1, .negative = k1_neg },
+            .k2 = .{ .magnitude = if (k2_neg) 0 -% raw_k2 else raw_k2, .negative = k2_neg },
+        };
+    }
     const k2 = sub(mul(c1, basis_minus_b1), mul(c2, basis_b2));
     const k1 = sub(k, mul(k2, lambda));
     return .{ .k1 = signed(k1), .k2 = signed(k2) };
@@ -153,6 +165,38 @@ pub fn wnafWide(comptime Digit: type, digits: *[wnaf_len]Digit, scalar: u256, ne
     }
     @memset(digits, 0);
     if (scalar >= half_bound) return null;
+
+    if (scalar < (@as(u256, 1) << 128)) {
+        const window: u128 = @as(u128, 1) << w;
+        var k: u128 = @truncate(scalar);
+        var i: usize = 0;
+        var len: usize = 0;
+        while (k != 0) {
+            const zeros: u7 = @intCast(@ctz(k));
+            k >>= zeros;
+            i += zeros;
+            if (i >= wnaf_len) return null;
+
+            const low: u32 = @intCast(k & (window - 1));
+            var digit: i32 = @intCast(low);
+            if (low >= window / 2) {
+                digit -= @as(i32, 1) << w;
+                const add_res = @addWithOverflow(k, window - low);
+                k = add_res[0];
+                if (add_res[1] != 0) {
+                    if (i + 128 >= wnaf_len) return null;
+                    digits[i] = @intCast(if (negative) -digit else digit);
+                    digits[i + 128] = if (negative) -1 else 1;
+                    return i + 129;
+                }
+            } else {
+                k -= low;
+            }
+            digits[i] = @intCast(if (negative) -digit else digit);
+            len = i + 1;
+        }
+        return len;
+    }
 
     const window: u256 = @as(u256, 1) << w;
     var k = scalar;

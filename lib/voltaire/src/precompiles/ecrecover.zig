@@ -18,11 +18,18 @@ pub const GAS: u64 = 3000;
 /// Executes ECRECOVER into a caller-provided 32-byte buffer, returning either
 /// `out_buf[0..32]` on valid recovery or an empty slice on invalid signature.
 pub fn executeInto(input: []const u8, out_buf: *[32]u8) []const u8 {
-    var input_buf: [128]u8 = @as([128]u8, @splat(0));
-    const n = @min(input.len, 128);
-    @memcpy(input_buf[0..n], input[0..n]);
+    // Byte 63 holds the low byte of v; any input <= 63 zero-pads it to 0 (!= 27, 28).
+    if (input.len <= 63) return &.{};
+    var input_buf: [128]u8 = undefined;
+    const padded_ptr: *const [128]u8 = if (input.len >= 128)
+        input[0..128]
+    else blk: {
+        input_buf = @as([128]u8, @splat(0));
+        @memcpy(input_buf[0..input.len], input);
+        break :blk &input_buf;
+    };
 
-    const pubkey = recover(&input_buf) orelse return &.{};
+    const pubkey = recover(padded_ptr) orelse return &.{};
     var hash_output: [32]u8 = undefined;
     crypto.keccak_fast.keccak256Bytes(&pubkey, &hash_output);
 
@@ -59,11 +66,11 @@ pub fn execute(
 
 /// Public key for a padded ECRECOVER input, or null when the signature is invalid.
 fn recover(input: *const [128]u8) ?[64]u8 {
+    const v = input[63];
+    if (v != 27 and v != 28) return null;
     for (input[32..63]) |byte| {
         if (byte != 0) return null;
     }
-    const v = input[63];
-    if (v != 27 and v != 28) return null;
     const r = std.mem.readInt(u256, input[64..96], .big);
     const s = std.mem.readInt(u256, input[96..128], .big);
     return secp256k1.recoverPubkeyPrecompile(input[0..32], r, s, @intCast(v - 27)) catch |err| switch (err) {
@@ -160,4 +167,31 @@ test "ecRecover - short input is right-padded, long input is truncated" {
     const empty_result = try execute(testing.allocator, &.{}, GAS);
     defer empty_result.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), empty_result.output.len);
+
+    // Lengths <= 63 pad byte 63 (v) to zero and fail before reading r/s.
+    const boundary_63 = try execute(testing.allocator, long[0..63], GAS);
+    defer boundary_63.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), boundary_63.output.len);
+
+    // 64 bytes with valid v=28 pads r=0 and s=0 -> empty output, full gas.
+    const boundary_64 = try execute(testing.allocator, long[0..64], GAS);
+    defer boundary_64.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), boundary_64.output.len);
+
+    // Non-QR x-coordinate r=5 fails signature recovery with empty output.
+    var non_qr = long[0..128].*;
+    std.mem.writeInt(u256, non_qr[64..96], 5, .big);
+    const non_qr_res = try execute(testing.allocator, &non_qr, GAS);
+    defer non_qr_res.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), non_qr_res.output.len);
+
+    // Point-at-infinity edge: R = G (v=27 since Gy is even), s=1, hash=1 -> Q = G - G = O.
+    var inf_input: [128]u8 = @as([128]u8, @splat(0));
+    inf_input[31] = 1;
+    inf_input[63] = 27;
+    std.mem.writeInt(u256, inf_input[64..96], secp256k1.SECP256K1_GX, .big);
+    inf_input[127] = 1;
+    const inf_res = try execute(testing.allocator, &inf_input, GAS);
+    defer inf_res.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), inf_res.output.len);
 }
