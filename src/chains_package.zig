@@ -26,6 +26,7 @@ pub const arc = chains.arc;
 pub const tempo = chains.tempo;
 pub const ink = chains.ink;
 pub const op_mainnet = chains.op_mainnet;
+pub const worldchain = chains.worldchain;
 pub const ChainId = chains.ChainId;
 pub const ChainSpec = chains.ChainSpec;
 pub const ChainFamily = chains.ChainFamily;
@@ -49,6 +50,7 @@ pub const ArcHost = hosts.arc.ArcHost;
 pub const TempoHost = hosts.tempo.TempoHost;
 pub const InkHost = hosts.ink.InkHost;
 pub const OpMainnetHost = hosts.op_mainnet.OpMainnetHost;
+pub const WorldChainHost = hosts.worldchain.WorldChainHost;
 
 test {
     _ = hosts;
@@ -97,7 +99,6 @@ test "chains_package re-exports tempo and TempoHost" {
     try std.testing.expectEqual(@as(usize, 1), cfg.precompile_overrides.len);
     try std.testing.expectEqual(@as(u64, 4_217), TempoHost(.mainnet, .T0, .optimized).Spec.chain_id);
 }
-
 test "chains_package re-exports ink and InkHost" {
     const std = @import("std");
     const cfg = comptime evm_profiles.buildEvmConfig(ink.MAINNET_SPEC, .optimized);
@@ -112,4 +113,12 @@ test "chains_package re-exports op_mainnet and OpMainnetHost" {
     try std.testing.expectEqual(@as(usize, 5), cfg.precompile_overrides.len);
     try std.testing.expectEqual(@as(u64, 10), OpMainnetHost(.mainnet, .JOVIAN, .optimized).Spec.chain_id);
     try std.testing.expectEqual(@as(u64, 40_000_000), op_mainnet.MAINNET_SPEC.block_gas_limit);
+}
+
+test "chains_package re-exports worldchain and WorldChainHost" {
+    const std = @import("std");
+    const cfg = comptime evm_profiles.buildEvmConfig(worldchain.MAINNET_SPEC, .optimized);
+    try std.testing.expectEqual(@as(u64, 100_000_000), cfg.block_gas_limit);
+    try std.testing.expectEqual(@as(usize, 5), cfg.precompile_overrides.len);
+    try std.testing.expectEqual(@as(u64, 480), WorldChainHost(.mainnet, .JOVIAN, .optimized).Spec.chain_id);
 }

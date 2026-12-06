@@ -22,6 +22,9 @@ const tempo_support = @import("tempo/host_support.zig");
 pub const ink = @import("ink/host.zig");
 const ink_e2e = @import("ink/host_e2e.zig");
 pub const op_mainnet = @import("op_mainnet/host.zig");
+pub const worldchain = @import("worldchain/host.zig");
+const worldchain_support = @import("worldchain/host_support.zig");
+const worldchain_e2e = @import("worldchain/host_e2e.zig");
 
 test {
     _ = evm_profiles;
@@ -46,4 +49,7 @@ test {
     _ = ink;
     _ = ink_e2e;
     _ = op_mainnet;
+    _ = worldchain;
+    _ = worldchain_support;
+    _ = worldchain_e2e;
 }

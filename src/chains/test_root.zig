@@ -153,6 +153,19 @@ comptime {
     _ = @import("op_mainnet/hardforks.zig");
     _ = @import("op_mainnet/system_contracts.zig");
     _ = @import("op_mainnet/config.zig");
+    _ = @import("worldchain/mod.zig");
+    _ = @import("worldchain/hardforks.zig");
+    _ = @import("worldchain/system_contracts.zig");
+    _ = @import("worldchain/eip1559.zig");
+    _ = @import("worldchain/fees.zig");
+    _ = @import("worldchain/precompiles.zig");
+    _ = @import("worldchain/config.zig");
+    _ = @import("worldchain/semaphore.zig");
+    _ = @import("worldchain/pbh_nullifier.zig");
+    _ = @import("worldchain/pbh_abi.zig");
+    _ = @import("worldchain/pbh_encode.zig");
+    _ = @import("worldchain/pbh.zig");
+    _ = @import("worldchain/pbh_builder.zig");
 }
 
 test {

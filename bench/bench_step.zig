@@ -491,6 +491,51 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) tempo_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const tempo_bridge_step = b.step("bench-chain-tempo-bridge", "Build libguillotine_tempo_bench shared library for cross-EVM comparison");
     tempo_bridge_step.dependOn(&b.addInstallArtifact(tempo_bridge_lib, .{}).step);
+    const worldchain_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/worldchain/bench_worldchain.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    worldchain_bench_mod.addImport("evm", evm);
+    worldchain_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        worldchain_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const worldchain_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-worldchain",
+        .root_module = worldchain_bench_mod,
+        .use_llvm = true,
+    });
+    worldchain_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) worldchain_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const worldchain_bench_run = b.addRunArtifact(worldchain_bench_exe);
+    worldchain_bench_run.setCwd(repository);
+    worldchain_bench_run.has_side_effects = true;
+    worldchain_bench_run.addPassthruArgs();
+    const worldchain_bench_step = b.step("bench-chain-worldchain", "Run World Chain multi-config benchmark (ReleaseFast)");
+    worldchain_bench_step.dependOn(&worldchain_bench_run.step);
+    chains_bench_step.dependOn(&worldchain_bench_run.step);
+
+    const worldchain_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/worldchain/guillotine_worldchain_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    worldchain_bridge_mod.addImport("evm", evm);
+    worldchain_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        worldchain_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const worldchain_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_worldchain_bench",
+        .linkage = .dynamic,
+        .root_module = worldchain_bridge_mod,
+        .use_llvm = true,
+    });
+    worldchain_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) worldchain_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const worldchain_bridge_step = b.step("bench-chain-worldchain-bridge", "Build libguillotine_worldchain_bench shared library for cross-EVM comparison");
+    worldchain_bridge_step.dependOn(&b.addInstallArtifact(worldchain_bridge_lib, .{}).step);
 
     const rh_bench_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/robinhood/bench_robinhood.zig"),

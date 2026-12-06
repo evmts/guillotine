@@ -61,7 +61,7 @@ bench/chains/<chain>/
 | 17 | **Flare** | `14` | `custom_l1` | Branch `chain-flare` | Avalanche C-Chain derived EVM, FLR gas, enshrined `ContractRegistry` (`0xaD67...`), FTSO/FDC/FAssets system interfaces. |
 | 18 | **Gnosis Chain** | `100` | `custom_l1` | Branch `chain-gnosis` | xDAI gas, 5s blocks, 17M block gas, EIP-1559 fee collector (`0x1559000000000000000000000000000000000000`), Pectra/Osaka + blobs. |
 | 19 | **Cronos** | `25` | `custom_l1` | Branch `chain-cronos` | Ethermint/Cosmos EVM, CRO gas, 40M–80M block gas, Cosmos/IBC precompile hooks (`0x64..0x66`). |
-| 20 | **World Chain** | `480` | `op_stack` | Branch `chain-worldchain` | Extends `src/layer2/optimism/`: OP Stack Superchain L2, chain ID `480`, 2s blocks, Priority Blockspace for Humans (PBH) tx ordering/validation rules. |
+| 20 | **World Chain** | `480` | `op_stack` | Landed (`src/chains/worldchain/`) | Extends `src/layer2/optimism/`: `superchain-registry` Ecotone–Jovian timestamps for `480` and Sepolia `4801` (Karst fails closed), 2s blocks, ETH gas, elasticity 10. PBH per `worldcoin/world-chain` v2.9.0: `handleAggregatedOps` bundles, monthly World ID nonce quota, depth-30 Semaphore proofs, 7-day root window, 70% verified blockspace, `spendNullifierHashes`. |
 
 ---
 

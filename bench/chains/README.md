@@ -111,3 +111,17 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chain
 ```
 
 The comparator runs `op-revm` `20.0.0` at `OpSpecId::JOVIAN` in two configurations: a fresh EVM over unanalyzed bytecode per transaction, and one persistent EVM over pre-analyzed bytecode.
+
+## World Chain (`480`)
+
+```sh
+# 1. Run Guillotine multi-config sweep on World Chain (ReleaseFast, 8 workloads x 7 profiles)
+zig build bench-chain-worldchain
+zig build bench-chain-worldchain -- --json
+
+# 2. Build C-ABI bridge and run head-to-head Guillotine vs World Chain-tuned op-revm
+zig build bench-chain-worldchain-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/worldchain/compare/Cargo.toml
+```
+
+`bench_worldchain.zig` runs 8 workloads at Jovian with World Chain Mainnet's block parameters (280M gas limit, 500,000 wei base fee, `L1Block` fee scalars of block 38,610,628): fee-vault transfer, compute, keccak, AMM, `P256VERIFY`, a two-UserOp PBH bundle carrying real depth-30 Semaphore proofs, the builder's `spendNullifierHashes` call, and a minting deposit. PBH validation (strict decode, quota, root, two Groth16 verifications) is reported as microbenchmarks. The comparator runs `op-revm` v20.0.0 at `OpSpecId::JOVIAN` in two configs (`op-revm-fresh`, `op-revm-tuned`) that read the L1 attributes from the same `L1Block` storage slots, and compares success, gas, the sender balance, the four fee vaults and storage against all 7 Guillotine profiles.

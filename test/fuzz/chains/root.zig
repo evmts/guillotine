@@ -16,6 +16,7 @@ pub const tempo_fuzz = @import("tempo_fuzz.zig");
 pub const ink_fuzz = @import("ink_fuzz.zig");
 pub const op_mainnet_fuzz = @import("op_mainnet_fuzz.zig");
 pub const builtins_fuzz = @import("builtins_fuzz.zig");
+pub const worldchain_fuzz = @import("worldchain_fuzz.zig");
 
 test {
     _ = mantle;
@@ -34,4 +35,5 @@ test {
     _ = ink_fuzz;
     _ = op_mainnet_fuzz;
     _ = builtins_fuzz;
+    _ = worldchain_fuzz;
 }

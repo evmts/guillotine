@@ -21,6 +21,7 @@ const arc = @import("arc/mod.zig");
 const tempo = @import("tempo/mod.zig");
 const ink = @import("ink/mod.zig");
 const op_mainnet = @import("op_mainnet/mod.zig");
+const worldchain = @import("worldchain/mod.zig");
 
 pub const ChainSpec = chain_spec.ChainSpec;
 
@@ -57,6 +58,8 @@ pub const ChainId = enum {
     mantle,
     mantle_sepolia,
     op_sepolia,
+    worldchain,
+    worldchain_sepolia,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -90,6 +93,8 @@ pub const ChainId = enum {
         .ink,
         .ink_sepolia,
         .op_sepolia,
+        .worldchain,
+        .worldchain_sepolia,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -125,6 +130,8 @@ pub const ChainId = enum {
             .ink => 57_073,
             .ink_sepolia => 763_373,
             .op_sepolia => 11_155_420,
+            .worldchain => 480,
+            .worldchain_sepolia => 4_801,
         };
     }
 
@@ -161,6 +168,8 @@ pub const ChainId = enum {
             57_073 => .ink,
             763_373 => .ink_sepolia,
             11_155_420 => .op_sepolia,
+            480 => .worldchain,
+            4_801 => .worldchain_sepolia,
             else => null,
         };
     }
@@ -198,6 +207,8 @@ pub const ChainId = enum {
             .ink => "ink",
             .ink_sepolia => "ink-sepolia",
             .op_sepolia => "op-sepolia",
+            .worldchain => "worldchain",
+            .worldchain_sepolia => "worldchain-sepolia",
         };
     }
 };
@@ -318,6 +329,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .ink => ink.MAINNET_SPEC,
         .ink_sepolia => ink.SEPOLIA_SPEC,
         .op_sepolia => op_mainnet.SEPOLIA_SPEC,
+        .worldchain => worldchain.MAINNET_SPEC,
+        .worldchain_sepolia => worldchain.SEPOLIA_SPEC,
     };
 }
 

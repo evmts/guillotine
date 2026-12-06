@@ -351,6 +351,16 @@ const chain_targets = blk: {
             .{ .name = "chain_builtins_arbitrum_views", .weight = 5, .max_len = 32, .func = chains_fuzz.builtins_fuzz.arbitrumViews },
         });
     }
+    if (chainEnabled("worldchain")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_worldchain_schedule", .weight = 5, .max_len = 32, .func = chains_fuzz.worldchain_fuzz.fuzzWorldChainHardforkSchedule },
+            .{ .name = "chain_worldchain_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.worldchain_fuzz.fuzzWorldChainEip1559Invariants },
+            .{ .name = "chain_worldchain_fees", .weight = 5, .max_len = 128, .func = chains_fuzz.worldchain_fuzz.fuzzWorldChainFeeSettlementConservation },
+            .{ .name = "chain_worldchain_pbh_quota", .weight = 5, .max_len = 96, .func = chains_fuzz.worldchain_fuzz.fuzzWorldChainPbhNullifierAndQuota },
+            .{ .name = "chain_worldchain_pbh_calldata", .weight = 8, .max_len = 512, .func = chains_fuzz.worldchain_fuzz.fuzzWorldChainPbhCalldata },
+            .{ .name = "chain_worldchain_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.worldchain_fuzz.fuzzWorldChainHostAndProfileDifferential },
+        });
+    }
     break :blk buf[0..n].*;
 };
 
