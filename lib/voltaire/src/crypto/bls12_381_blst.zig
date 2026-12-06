@@ -80,22 +80,37 @@ fn isZero(bytes: []const u8) bool {
 
 /// Decodes one padded Fp element, rejecting nonzero padding and values that are
 /// not below the modulus. `blst_fp_from_bendian` would reduce them instead.
-fn readFp(out: *blst.blst_fp, bytes: *const [FP_SIZE]u8) Error!void {
-    if (!isZero(bytes[0..FP_PADDING])) return Error.InvalidPoint;
+/// Returns whether the decoded field element is zero.
+fn readFp(out: *blst.blst_fp, bytes: *const [FP_SIZE]u8) Error!bool {
+    const pad_lo = std.mem.readInt(u64, bytes[0..8], .little);
+    const pad_hi = std.mem.readInt(u64, bytes[8..16], .little);
+    if ((pad_lo | pad_hi) != 0) return Error.InvalidPoint;
     var limbs: Limbs = undefined;
-    for (&limbs, 0..) |*limb, index| {
-        limb.* = std.mem.readInt(u64, bytes[FP_SIZE - 8 * (index + 1) ..][0..8], .big);
+    var nonzero: u64 = 0;
+    inline for (0..6) |index| {
+        const limb = std.mem.readInt(u64, bytes[FP_SIZE - 8 * (index + 1) ..][0..8], .big);
+        limbs[index] = limb;
+        nonzero |= limb;
     }
     if (!belowModulus(&limbs)) return Error.InvalidPoint;
     blst.blst_fp_from_uint64(out, &limbs);
+    return nonzero == 0;
+}
+
+inline fn fpIsZero(value: *const blst.blst_fp) bool {
+    return (value.l[0] | value.l[1] | value.l[2] | value.l[3] | value.l[4] | value.l[5]) == 0;
+}
+
+inline fn fp2IsZero(value: *const blst.blst_fp2) bool {
+    return fpIsZero(&value.fp[0]) and fpIsZero(&value.fp[1]);
 }
 
 fn writeFp(out: *[FP_SIZE]u8, value: *const blst.blst_fp) void {
     var limbs: Limbs = undefined;
     blst.blst_uint64_from_fp(&limbs, value);
     @memset(out[0..FP_PADDING], 0);
-    for (limbs, 0..) |limb, index| {
-        std.mem.writeInt(u64, out[FP_SIZE - 8 * (index + 1) ..][0..8], limb, .big);
+    inline for (0..6) |index| {
+        std.mem.writeInt(u64, out[FP_SIZE - 8 * (index + 1) ..][0..8], limbs[index], .big);
     }
 }
 
@@ -105,9 +120,9 @@ const Membership = enum { curve, subgroup };
 /// decoded infinity is the all-zero affine point, which is `blst`'s own
 /// encoding of it.
 fn readG1(out: *blst.blst_p1_affine, bytes: *const [G1_SIZE]u8, comptime check: Membership) Error!bool {
-    try readFp(&out.x, bytes[0..64]);
-    try readFp(&out.y, bytes[64..128]);
-    if (isZero(bytes)) return true;
+    const x_zero = try readFp(&out.x, bytes[0..64]);
+    const y_zero = try readFp(&out.y, bytes[64..128]);
+    if (x_zero and y_zero) return true;
     if (!blst.blst_p1_affine_on_curve(out)) return Error.InvalidPoint;
     if (check == .subgroup and !blst.blst_p1_affine_in_g1(out)) return Error.InvalidPoint;
     return false;
@@ -115,11 +130,11 @@ fn readG1(out: *blst.blst_p1_affine, bytes: *const [G1_SIZE]u8, comptime check: 
 
 /// Decodes a G2 point and returns whether it is the point at infinity.
 fn readG2(out: *blst.blst_p2_affine, bytes: *const [G2_SIZE]u8, comptime check: Membership) Error!bool {
-    try readFp(&out.x.fp[0], bytes[0..64]);
-    try readFp(&out.x.fp[1], bytes[64..128]);
-    try readFp(&out.y.fp[0], bytes[128..192]);
-    try readFp(&out.y.fp[1], bytes[192..256]);
-    if (isZero(bytes)) return true;
+    const x0_zero = try readFp(&out.x.fp[0], bytes[0..64]);
+    const x1_zero = try readFp(&out.x.fp[1], bytes[64..128]);
+    const y0_zero = try readFp(&out.y.fp[0], bytes[128..192]);
+    const y1_zero = try readFp(&out.y.fp[1], bytes[192..256]);
+    if (x0_zero and x1_zero and y0_zero and y1_zero) return true;
     if (!blst.blst_p2_affine_on_curve(out)) return Error.InvalidPoint;
     if (check == .subgroup and !blst.blst_p2_affine_in_g2(out)) return Error.InvalidPoint;
     return false;
@@ -179,31 +194,111 @@ fn readScalar(out: *[SCALAR_SIZE]u8, bytes: *const [SCALAR_SIZE]u8) void {
 }
 
 /// G1ADD (0x0B). Input is two G1 points; neither needs to be in the subgroup.
+/// Uses direct affine chord/tangent formulas (`1I + 2M + 1S` vs Jacobian `1I + 10M + 5S`).
 pub fn g1Add(input: []const u8, output: []u8) Error!void {
     if (input.len != 2 * G1_SIZE or output.len < G1_SIZE) return Error.InvalidInput;
     var first: blst.blst_p1_affine = undefined;
     var second: blst.blst_p1_affine = undefined;
-    _ = try readG1(&first, input[0..G1_SIZE], .curve);
-    _ = try readG1(&second, input[G1_SIZE..][0..G1_SIZE], .curve);
+    const first_inf = try readG1(&first, input[0..G1_SIZE], .curve);
+    const second_inf = try readG1(&second, input[G1_SIZE..][0..G1_SIZE], .curve);
+    if (first_inf) {
+        std.mem.copyForwards(u8, output[0..G1_SIZE], input[G1_SIZE..][0..G1_SIZE]);
+        return;
+    }
+    if (second_inf) {
+        std.mem.copyForwards(u8, output[0..G1_SIZE], input[0..G1_SIZE]);
+        return;
+    }
 
-    var sum: blst.blst_p1 = undefined;
-    blst.blst_p1_from_affine(&sum, &first);
-    blst.blst_p1_add_or_double_affine(&sum, &sum, &second);
-    writeG1(output[0..G1_SIZE], &sum);
+    var dx: blst.blst_fp = undefined;
+    var lambda: blst.blst_fp = undefined;
+    var inv: blst.blst_fp = undefined;
+    blst.blst_fp_sub(&dx, &second.x, &first.x);
+    if (fpIsZero(&dx)) {
+        var two_y: blst.blst_fp = undefined;
+        blst.blst_fp_add(&two_y, &first.y, &second.y);
+        if (fpIsZero(&two_y)) {
+            @memset(output[0..G1_SIZE], 0);
+            return;
+        }
+        var num: blst.blst_fp = undefined;
+        blst.blst_fp_sqr(&num, &first.x);
+        blst.blst_fp_mul_by_3(&num, &num);
+        if (!inverse.fp(&inv, &two_y)) blst.blst_fp_eucl_inverse(&inv, &two_y);
+        blst.blst_fp_mul(&lambda, &num, &inv);
+    } else {
+        var dy: blst.blst_fp = undefined;
+        blst.blst_fp_sub(&dy, &second.y, &first.y);
+        if (!inverse.fp(&inv, &dx)) blst.blst_fp_eucl_inverse(&inv, &dx);
+        blst.blst_fp_mul(&lambda, &dy, &inv);
+    }
+
+    var x3: blst.blst_fp = undefined;
+    var y3: blst.blst_fp = undefined;
+    var diff: blst.blst_fp = undefined;
+    blst.blst_fp_sqr(&x3, &lambda);
+    blst.blst_fp_sub(&x3, &x3, &first.x);
+    blst.blst_fp_sub(&x3, &x3, &second.x);
+    blst.blst_fp_sub(&diff, &first.x, &x3);
+    blst.blst_fp_mul(&y3, &lambda, &diff);
+    blst.blst_fp_sub(&y3, &y3, &first.y);
+    writeFp(output[0..64], &x3);
+    writeFp(output[64..128], &y3);
 }
 
 /// G2ADD (0x0D). Input is two G2 points; neither needs to be in the subgroup.
+/// Uses direct affine chord/tangent formulas (`1I + 2M + 1S` in Fp2).
 pub fn g2Add(input: []const u8, output: []u8) Error!void {
     if (input.len != 2 * G2_SIZE or output.len < G2_SIZE) return Error.InvalidInput;
     var first: blst.blst_p2_affine = undefined;
     var second: blst.blst_p2_affine = undefined;
-    _ = try readG2(&first, input[0..G2_SIZE], .curve);
-    _ = try readG2(&second, input[G2_SIZE..][0..G2_SIZE], .curve);
+    const first_inf = try readG2(&first, input[0..G2_SIZE], .curve);
+    const second_inf = try readG2(&second, input[G2_SIZE..][0..G2_SIZE], .curve);
+    if (first_inf) {
+        std.mem.copyForwards(u8, output[0..G2_SIZE], input[G2_SIZE..][0..G2_SIZE]);
+        return;
+    }
+    if (second_inf) {
+        std.mem.copyForwards(u8, output[0..G2_SIZE], input[0..G2_SIZE]);
+        return;
+    }
 
-    var sum: blst.blst_p2 = undefined;
-    blst.blst_p2_from_affine(&sum, &first);
-    blst.blst_p2_add_or_double_affine(&sum, &sum, &second);
-    writeG2(output[0..G2_SIZE], &sum);
+    var dx: blst.blst_fp2 = undefined;
+    var lambda: blst.blst_fp2 = undefined;
+    var inv: blst.blst_fp2 = undefined;
+    blst.blst_fp2_sub(&dx, &second.x, &first.x);
+    if (fp2IsZero(&dx)) {
+        var two_y: blst.blst_fp2 = undefined;
+        blst.blst_fp2_add(&two_y, &first.y, &second.y);
+        if (fp2IsZero(&two_y)) {
+            @memset(output[0..G2_SIZE], 0);
+            return;
+        }
+        var num: blst.blst_fp2 = undefined;
+        blst.blst_fp2_sqr(&num, &first.x);
+        blst.blst_fp2_mul_by_3(&num, &num);
+        if (!inverse.fp2(&inv, &two_y)) blst.blst_fp2_eucl_inverse(&inv, &two_y);
+        blst.blst_fp2_mul(&lambda, &num, &inv);
+    } else {
+        var dy: blst.blst_fp2 = undefined;
+        blst.blst_fp2_sub(&dy, &second.y, &first.y);
+        if (!inverse.fp2(&inv, &dx)) blst.blst_fp2_eucl_inverse(&inv, &dx);
+        blst.blst_fp2_mul(&lambda, &dy, &inv);
+    }
+
+    var x3: blst.blst_fp2 = undefined;
+    var y3: blst.blst_fp2 = undefined;
+    var diff: blst.blst_fp2 = undefined;
+    blst.blst_fp2_sqr(&x3, &lambda);
+    blst.blst_fp2_sub(&x3, &x3, &first.x);
+    blst.blst_fp2_sub(&x3, &x3, &second.x);
+    blst.blst_fp2_sub(&diff, &first.x, &x3);
+    blst.blst_fp2_mul(&y3, &lambda, &diff);
+    blst.blst_fp2_sub(&y3, &y3, &first.y);
+    writeFp(output[0..64], &x3.fp[0]);
+    writeFp(output[64..128], &x3.fp[1]);
+    writeFp(output[128..192], &y3.fp[0]);
+    writeFp(output[192..256], &y3.fp[1]);
 }
 
 /// The curve-specific half of an MSM. G1 and G2 share `msm` below.
@@ -328,7 +423,7 @@ pub fn pairingCheck(input: []const u8) Error!bool {
 pub fn mapFpToG1(input: []const u8, output: []u8) Error!void {
     if (input.len != FP_SIZE or output.len != G1_SIZE) return Error.InvalidInput;
     var element: blst.blst_fp = undefined;
-    try readFp(&element, input[0..FP_SIZE]);
+    _ = try readFp(&element, input[0..FP_SIZE]);
 
     var point: blst.blst_p1 = undefined;
     blst.blst_map_to_g1(&point, &element, null);
@@ -340,8 +435,8 @@ pub fn mapFpToG1(input: []const u8, output: []u8) Error!void {
 pub fn mapFp2ToG2(input: []const u8, output: []u8) Error!void {
     if (input.len != 2 * FP_SIZE or output.len != G2_SIZE) return Error.InvalidInput;
     var element: blst.blst_fp2 = undefined;
-    try readFp(&element.fp[0], input[0..FP_SIZE]);
-    try readFp(&element.fp[1], input[FP_SIZE..][0..FP_SIZE]);
+    _ = try readFp(&element.fp[0], input[0..FP_SIZE]);
+    _ = try readFp(&element.fp[1], input[FP_SIZE..][0..FP_SIZE]);
 
     var point: blst.blst_p2 = undefined;
     blst.blst_map_to_g2(&point, &element, null);
