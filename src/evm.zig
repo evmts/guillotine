@@ -96,6 +96,9 @@ pub fn Evm(config: EvmConfig) type {
             .gas_per_byte = config.jit_gas_per_byte,
             .ski_mult_x10 = config.jit_ski_mult_x10,
             .compile_floor_bytes = config.jit_compile_floor_bytes,
+            .llvm_threshold = config.jit_llvm_threshold,
+            .llvm_workers = config.jit_llvm_workers,
+            .llvm_standalone = config.jit_llvm_standalone,
         }) else void;
         pub const jit_audit_enabled = config.enable_jit_audit;
         const jit_audit_mod = @import("jit/audit.zig");

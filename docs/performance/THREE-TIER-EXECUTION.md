@@ -92,6 +92,10 @@ Full specification in [JIT-ARCHITECTURE.md](./JIT-ARCHITECTURE.md). Summary:
 - **High-performance codegen:** Intra-block virtual register stack caching, loop/static-jump register-carry, 64-bit narrow-word fast paths, inline `MLOAD`/`MSTORE`/`MSTORE8`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ`/dynamic `BYTE`/`SIGNEXTEND`, and fused compare-and-branch (`ISZERO/EQ/LT/GT + PUSH + JUMPI`).
 - **Wired into `Evm`:** Controlled by `EvmConfig.enable_jit` (comptime zero-cost when `false`).
 
+### Tier 3 (optional) — LLVM 23 Optimizing Backend (`src/jit/tier3/`)
+
+Built only with `-Dllvm-jit=true -Dllvm-prefix=<LLVM 23>`; a default build has no LLVM in it. Tier 3 compiles the same analyzed bytecode to one LLVM function with the Tier 2 entry signature, so `JitCache` upgrades a contract by storing one function pointer, on the executing thread or from background workers. It is 1.2x to 1.45x faster than Tier 2 on compute-bound contracts and neutral to slower on the 1,000-block mainnet replay, and it compiles about a thousand times slower, so it is off by default (`jit_llvm_threshold = 0`). Design, measurements and the adoption decision: [src/jit/tier3/README.md](../../src/jit/tier3/README.md).
+
 ---
 
 ## 3. Configuration Surface (`src/evm_config.zig`)

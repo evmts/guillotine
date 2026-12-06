@@ -551,11 +551,16 @@ pub fn Loaded(comptime jit: type) type {
         allocator: std.mem.Allocator,
         assembly: jit.X86_64Assembly,
         stats: ?*Stats = null,
+        /// The program and its options, for the Tier 3 cross-check.
+        code: []const u8,
+        options: jit.Options,
 
-        /// Returns null when the code is ineligible.
+        const tier3 = @import("tier3_check.zig").Check(jit);
+
+        /// Returns null when the code is ineligible. `code` must outlive the result.
         pub fn init(allocator: std.mem.Allocator, code: []const u8, options: jit.Options) !?Self {
             const assembly = (try jit.assembleX86_64(allocator, code, options)) orelse return null;
-            return .{ .allocator = allocator, .assembly = assembly };
+            return .{ .allocator = allocator, .assembly = assembly, .code = code, .options = options };
         }
 
         pub fn deinit(self: *Self) void {
@@ -566,8 +571,14 @@ pub fn Loaded(comptime jit: type) type {
             return @truncate(try call(self.assembly.code, @intFromPtr(ctx), step_limit, self.stats));
         }
 
+        /// Runs the code in the simulator and, in an LLVM build, as Tier 3
+        /// code on a shadow frame; the two must agree.
         pub fn run(self: *const Self, ctx: *jit.JitContext) !jit.ExitCode {
-            return self.assembly.guard().run(ctx, self);
+            var shadow = try tier3.start(self.allocator, self.code, self.options, ctx);
+            defer shadow.deinit();
+            const exit = try self.assembly.guard().run(ctx, self);
+            try shadow.expectSame(ctx, exit);
+            return exit;
         }
     };
 }

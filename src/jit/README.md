@@ -48,7 +48,8 @@ calls: materialize the window before context helpers and host trampolines
 
 ## Invariants
 
-- Everything except `evm_bridge.zig` depends only on Zig `std` and `builtin`.
+- Everything except `evm_bridge.zig` depends only on Zig `std`, `builtin` and the `build_options` module (for the `llvm_jit` flag).
+- `tier3/` (the LLVM backend, see [tier3/README.md](tier3/README.md)) is analyzed only in builds configured with `-Dllvm-jit=true`; every other build has no LLVM symbol.
 - Scope without `Options.stateful`: arithmetic, comparison, bitwise, stack, memory, calldata reads, control flow, `KECCAK256`, `RETURN`, `REVERT`. Code that uses storage, logs, calls or creates is ineligible: `compile` and `assemble` return `null`, and a run changes only its `JitContext`.
 - Scope with `Options.stateful`: every opcode. Stateful opcodes call `RuntimeHelpers.host`; unassigned opcodes halt. Native code flushes the virtual stack and stores the stack pointer and gas before a trampoline, and reloads them and checks the returned code after it. A null trampoline ends the run with `fallback`.
 - Fork: compiled code embeds its `Options`. `Options.forFork` sets the opcode set and the EXP byte gas (10 before Spurious Dragon, 50 from it, EIP-160). `JitCache` keys on the code hash and the options.

@@ -74,6 +74,26 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     const compare_build = b.step("bench-compare-build", "Build the Guillotine cross-EVM comparison runner (ReleaseFast)");
     compare_build.dependOn(&b.addInstallArtifact(compare_exe, .{}).step);
 
+    // Tier 2 versus Tier 3 (LLVM) microbenchmark (bench/tier3_bench.zig).
+    const tier3_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "tier3_bench.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    tier3_mod.addImport("guillotine", evm);
+    tier3_mod.addImport("bench_options", config.createModule());
+    const tier3_exe = b.addExecutable(.{ .name = "guillotine-bench-tier3", .root_module = tier3_mod, .use_llvm = true });
+    tier3_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) tier3_exe.root_module.linkSystemLibrary("unwind", .{});
+    const tier3_run = b.addRunArtifact(tier3_exe);
+    tier3_run.setCwd(repository);
+    tier3_run.has_side_effects = true;
+    tier3_run.addPassthruArgs();
+    const tier3_step = b.step("bench-tier3", "Compare Tier 2 with Tier 3 LLVM on contract workloads (needs -Dllvm-jit=true)");
+    tier3_step.dependOn(&tier3_run.step);
+    const tier3_build = b.step("bench-tier3-build", "Build the Tier 2 versus Tier 3 microbenchmark");
+    tier3_build.dependOn(&b.addInstallArtifact(tier3_exe, .{}).step);
+
     // 100-block Ethereum mainnet replay benchmark (bench/blocks/main.zig)
     const blocks_mod = b.createModule(.{
         .root_source_file = directory.path(b, "blocks/main.zig"),

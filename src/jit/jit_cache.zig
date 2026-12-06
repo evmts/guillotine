@@ -26,6 +26,7 @@ const async_compiler = @import("async_compiler.zig");
 const jit_mem = @import("jit_mem.zig");
 const options_mod = @import("options.zig");
 const audit = @import("audit.zig");
+const llvm = @import("tier3/root.zig");
 
 const log = std.log.scoped(.jit_cache);
 const Options = options_mod.Options;
@@ -118,6 +119,32 @@ pub const Config = struct {
     content_addressed: bool = false,
     /// When true, records `last_compile_ns` around cold compilations (used by JIT audit).
     record_compile_timing: bool = false,
+    /// Tier 3 (LLVM) promotion of compiled programs. Ignored unless the build
+    /// links LLVM (`llvm.enabled`) and the backend maps native code.
+    tier3: llvm.Config = .{},
+};
+
+/// Where a compiled entry stands with Tier 3.
+const Tier3State = enum(u8) {
+    /// Running Tier 2 code; not yet hot enough for LLVM.
+    cold,
+    /// Handed to a background worker.
+    queued,
+    /// `program.entry` points at LLVM code.
+    done,
+    /// LLVM could not compile it; it stays on Tier 2.
+    failed,
+};
+
+pub const Tier3Stats = struct {
+    /// Entries whose entry pointer now targets LLVM code.
+    installed: u64 = 0,
+    /// Compilations that failed or found the code ineligible.
+    failed: u64 = 0,
+    /// Background results that arrived after their entry was evicted.
+    stale: u64 = 0,
+    /// Promotions deferred because the worker queue was full.
+    deferred: u64 = 0,
 };
 
 /// Largest supported `capacity`: entry numbers and slot counts stay in u32.
@@ -247,8 +274,13 @@ pub fn Cache(comptime Backend: type) type {
         async_completions: u64 = 0,
         async_compile_failures: u64 = 0,
         active_bg_workers: usize = 0,
+        /// Tier 3 compile service; null when Tier 3 is off.
+        tier3: ?*llvm.Service = null,
+        tier3_stats: Tier3Stats = .{},
 
         const Self = @This();
+        /// True when this cache can run LLVM code: an LLVM build and mapped programs.
+        const tiered = llvm.enabled and Backend == NativeBackend;
 
         const Entry = struct {
             hash: [32]u8,
@@ -267,6 +299,14 @@ pub fn Cache(comptime Backend: type) type {
             /// evicted, so its code stays mapped while it executes.
             pins: u32 = 0,
             live: bool = false,
+            tier3: Tier3State = .cold,
+            /// Recent native runs, halved by every aging sweep, for the Tier 3
+            /// threshold. `hits` is in the admission policy's work units.
+            runs: u32 = 0,
+            /// Tier 3 code `program.entry` points at, once installed. The
+            /// Tier 2 mapping in `program.mem` stays alive beside it: a frame
+            /// that entered it before the swap is still running there.
+            llvm_code: ?llvm.Handle = null,
         };
 
         pub fn init(allocator: std.mem.Allocator, config: Config) error{ InvalidConfig, OutOfMemory }!Self {
@@ -289,6 +329,10 @@ pub fn Cache(comptime Backend: type) type {
             errdefer allocator.free(hot_sets);
             @memset(hot_sets, @as(HotSet, @splat(.{})));
             const decay_interval: u32 = @intCast(@max(hot_set_count * 64, 131_072));
+            const tier3 = try startTier3(config);
+            errdefer if (comptime tiered) {
+                if (tier3) |service| service.destroy();
+            };
             var async_init_failures: u64 = 0;
             const pool: ?*async_compiler.AsyncCompiler = if (comptime Backend == NativeBackend and Backend.available and !builtin.single_threaded and builtin.target.os.tag != .freestanding) blk: {
                 if (config.bg_workers == 0) break :blk null;
@@ -313,6 +357,7 @@ pub fn Cache(comptime Backend: type) type {
                 .scratch = std.heap.ArenaAllocator.init(allocator),
                 .exec_pool = jit_mem.ExecPool.init(allocator),
                 .async_pool = pool,
+                .tier3 = tier3,
                 .async_compile_failures = async_init_failures,
                 .active_bg_workers = if (pool != null) config.bg_workers else 0,
                 .home_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, slot_count))),
@@ -320,6 +365,15 @@ pub fn Cache(comptime Backend: type) type {
                 .decay_interval = decay_interval,
                 .default_options_bits = config.options.bits(),
                 .default_kinds = analysis.kindTable(config.options),
+            };
+        }
+
+        fn startTier3(config: Config) error{ InvalidConfig, OutOfMemory }!?*llvm.Service {
+            if (comptime !tiered) return null;
+            if (config.tier3.mode == .off and !config.tier3.standalone) return null;
+            return llvm.Service.create(config.tier3) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidConfig,
             };
         }
 
@@ -340,6 +394,10 @@ pub fn Cache(comptime Backend: type) type {
             for (self.entries[0..self.count]) |*entry| {
                 if (entry.live) self.release(entry);
             }
+            if (comptime tiered) {
+                if (self.tier3) |service| service.destroy();
+                self.tier3 = null;
+            }
             self.exec_pool.deinit();
             self.scratch.deinit();
             self.allocator.free(self.tags);
@@ -353,6 +411,12 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         fn release(self: *Self, entry: *Entry) void {
+            if (comptime tiered) {
+                if (entry.llvm_code) |handle| {
+                    if (self.tier3) |service| service.release(handle);
+                }
+                entry.llvm_code = null;
+            }
             self.total_code_bytes -|= Backend.byteSize(&entry.program);
             Backend.destroy(&entry.program, self.allocator);
             if (entry.code.len != 0) self.allocator.free(entry.code);
@@ -617,7 +681,11 @@ pub fn Cache(comptime Backend: type) type {
                 @branchHint(.cold);
                 self.lookups_since_decay = 0;
                 for (self.entries[0..self.count]) |*entry| {
-                    if (entry.live) entry.hits >>= 1;
+                    if (!entry.live) continue;
+                    entry.hits >>= 1;
+                    // Tier 3 promotes on recent runs, so a contract that was
+                    // hot once does not drift over the threshold later.
+                    entry.runs >>= 1;
                 }
                 for (self.hot_sets) |*set| {
                     for (set) |*slot| {
@@ -799,13 +867,19 @@ pub fn Cache(comptime Backend: type) type {
                 if (pool.hasCompleted()) self.drainCompleted(pool);
             }
             self.maybeDecay();
+            if (comptime tiered) self.installFinished();
             const tag = makeTag(hash, options_bits);
             if (self.findCompiled(tag, hash, options_bits)) |number| {
                 @branchHint(.likely);
                 self.promote(number, tag);
                 const entry = &self.entries[number];
                 entry.hits +|= entry.work_per_hit;
-                return if (self.sameCode(entry, code)) &entry.program else null;
+                if (!self.sameCode(entry, code)) return null;
+                if (comptime tiered) {
+                    entry.runs +|= 1;
+                    if (entry.tier3 == .cold) self.considerTier3(entry, code, options);
+                }
+                return &entry.program;
             }
             return self.lookupMiss(tag, hash, code, options, options_bits);
         }
@@ -1076,9 +1150,13 @@ pub fn Cache(comptime Backend: type) type {
             self.compile_attempts += 1;
             const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
             const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
-            var program = (try self.compile(code, options, options_bits)) orelse {
+            var llvm_code: ?llvm.Handle = null;
+            var program = (try self.compileFirst(code, options, options_bits, &llvm_code)) orelse {
                 hot_slot.ineligible = true;
                 return null;
+            };
+            errdefer if (comptime tiered) {
+                if (llvm_code) |handle| self.tier3.?.release(handle);
             };
             if (self.config.admission == .ski_rental_ticks) {
                 self.updateCompileCalibration(code.len, readTicks() -| compile_tick0);
@@ -1095,6 +1173,7 @@ pub fn Cache(comptime Backend: type) type {
             const prog_bytes = Backend.byteSize(&program);
             if (!self.makeByteRoom(prog_bytes, candidate_hits)) {
                 Backend.destroy(&program, self.allocator);
+                self.dropTier3(&llvm_code);
                 if (self.config.max_code_bytes > 0 and prog_bytes > self.config.max_code_bytes) {
                     hot_slot.ineligible = true;
                 } else {
@@ -1108,6 +1187,7 @@ pub fn Cache(comptime Backend: type) type {
             const idx = self.acquireEntrySlot(candidate_hits) orelse {
                 if (owned_code.len != 0) self.allocator.free(owned_code);
                 Backend.destroy(&program, self.allocator);
+                self.dropTier3(&llvm_code);
                 hot_slot.hits >>= 1;
                 self.admission_rejects += 1;
                 return null;
@@ -1119,7 +1199,117 @@ pub fn Cache(comptime Backend: type) type {
             hot_slot.hits = 0;
             hot_slot.calls = 0;
             self.commitEntry(idx, tag, hash.*, options_bits, htag, candidate_hits, work_per_hit, program, owned_code, code.len);
+            if (comptime tiered) {
+                if (llvm_code) |handle| {
+                    self.entries[idx].llvm_code = handle;
+                    self.entries[idx].tier3 = .done;
+                    self.tier3_stats.installed += 1;
+                }
+            }
             return &self.entries[idx].program;
+        }
+
+        /// Frees LLVM code that was compiled for an entry that was not admitted.
+        fn dropTier3(self: *Self, llvm_code: *?llvm.Handle) void {
+            if (comptime !tiered) return;
+            const handle = llvm_code.* orelse return;
+            if (self.tier3) |service| service.release(handle);
+            llvm_code.* = null;
+        }
+
+        /// The program a newly admitted entry starts with: Tier 2 code, or
+        /// LLVM code when Tier 3 is the only native tier (`standalone`).
+        fn compileFirst(
+            self: *Self,
+            code: []const u8,
+            options: Options,
+            options_bits: u64,
+            llvm_code: *?llvm.Handle,
+        ) Backend.Error!?Backend.Program {
+            if (comptime tiered) {
+                const service = self.tier3 orelse return self.compile(code, options, options_bits);
+                if (!service.config.standalone) return self.compile(code, options, options_bits);
+                const handle = service.compileNow(code, options) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        self.tier3_stats.failed += 1;
+                        return null;
+                    },
+                } orelse return null;
+                llvm_code.* = handle;
+                return llvm.programOf(handle.code, options.replay_exceptional_halts);
+            }
+            return self.compile(code, options, options_bits);
+        }
+
+        /// Points `entry` at Tier 3 code. One pointer store: frames already
+        /// inside the Tier 2 code finish there, later frames enter LLVM code.
+        fn installTier3(self: *Self, entry: *Entry, handle: llvm.Handle) void {
+            entry.llvm_code = handle;
+            entry.program.entry = handle.code.entry;
+            entry.tier3 = .done;
+            self.tier3_stats.installed += 1;
+        }
+
+        /// Promotes a Tier 2 entry once it has run often enough for LLVM.
+        fn considerTier3(self: *Self, entry: *Entry, code: []const u8, options: Options) void {
+            const service = self.tier3 orelse return;
+            const config = service.config;
+            if (config.mode == .off) return;
+            const penalty: u32 = if (config.bytes_per_hit > 0) @intCast(code.len / config.bytes_per_hit) else 0;
+            if (entry.runs < config.threshold +| penalty) return;
+            if (config.mode == .background) {
+                const job = llvm.tier.Key{ .hash = entry.hash, .options_bits = entry.options_bits };
+                // Out of memory for the job copy defers the promotion, like a full queue.
+                const queued = service.submit(job, code, options) catch |err| switch (err) {
+                    error.OutOfMemory => false,
+                };
+                if (queued) entry.tier3 = .queued else self.tier3_stats.deferred += 1;
+                return;
+            }
+            // A failed LLVM compilation leaves the entry on its Tier 2 code for good.
+            const handle = service.compileNow(code, options) catch |err| switch (err) {
+                error.OutOfMemory, error.LlvmSetup, error.InvalidIr => null,
+                error.PassFailure, error.LinkFailure, error.UnsupportedOpcode => null,
+            };
+            if (handle) |ready| return self.installTier3(entry, ready);
+            entry.tier3 = .failed;
+            self.tier3_stats.failed += 1;
+        }
+
+        /// Installs every background Tier 3 compilation that has finished.
+        fn installFinished(self: *Self) void {
+            const service = self.tier3 orelse return;
+            while (service.take()) |done| {
+                const tag = makeTag(&done.key.hash, done.key.options_bits);
+                const number = self.findCompiled(tag, &done.key.hash, done.key.options_bits);
+                const entry: ?*Entry = if (number) |found| &self.entries[found] else null;
+                const handle = done.handle orelse {
+                    if (entry) |live| live.tier3 = .failed;
+                    self.tier3_stats.failed += 1;
+                    continue;
+                };
+                const live = entry orelse {
+                    service.release(handle);
+                    self.tier3_stats.stale += 1;
+                    continue;
+                };
+                if (live.llvm_code != null) {
+                    service.release(handle);
+                    self.tier3_stats.stale += 1;
+                    continue;
+                }
+                self.installTier3(live, handle);
+            }
+        }
+
+        /// Blocks until no background Tier 3 compilation is in flight, then
+        /// installs the results. For tests and benchmarks that need a settled cache.
+        pub fn settleTier3(self: *Self) void {
+            if (comptime !tiered) return;
+            const service = self.tier3 orelse return;
+            service.waitIdle();
+            self.installFinished();
         }
 
         fn compile(self: *Self, code: []const u8, options: Options, options_bits: u64) Backend.Error!?Backend.Program {

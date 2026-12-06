@@ -43,6 +43,8 @@ pub const async_compiler = @import("async_compiler.zig");
 pub const jit_cache = @import("jit_cache.zig");
 pub const host_trampolines = @import("host_trampolines.zig");
 pub const audit = @import("audit.zig");
+/// Tier 3, the LLVM backend; `llvm.enabled` is false unless the build links LLVM.
+pub const llvm = @import("tier3/root.zig");
 
 pub const Program = compiler.Program;
 pub const Assembly = compiler.Assembly;
@@ -296,4 +298,5 @@ test {
     _ = host_trampolines;
     _ = helpers;
     _ = audit;
+    _ = llvm;
 }

@@ -159,6 +159,36 @@ fn expectSame(
     try testing.expectEqualSlices(u256, &plain.callee_slots, &jitted.callee_slots);
     try testing.expectEqual(@as(u64, 0), plain.native_frames);
     if (native) try testing.expect(jitted.native_frames > 0);
+    if (comptime jit.llvm.enabled) {
+        // Tier 3 as the only native tier, then as an upgrade of Tier 2 code
+        // on its second run: both must observe what the interpreter observed.
+        const Llvm = evm.Evm(.{
+            .eips = .{ .hardfork = fork },
+            .enable_jit = true,
+            .jit_hot_threshold = 0,
+            .jit_llvm_standalone = true,
+        });
+        const Upgraded = evm.Evm(.{
+            .eips = .{ .hardfork = fork },
+            .enable_jit = true,
+            .jit_hot_threshold = 0,
+            .jit_llvm_threshold = 1,
+        });
+        inline for (.{ Llvm, Upgraded }) |Vm| {
+            var tier3 = try observe(Vm, allocator, contracts, calldata, gas, value, mode);
+            defer tier3.deinit(allocator);
+            try testing.expectEqual(plain.success, tier3.success);
+            try testing.expectEqual(plain.reverted, tier3.reverted);
+            try testing.expectEqual(plain.gas_left, tier3.gas_left);
+            try testing.expectEqualSlices(u8, plain.output, tier3.output);
+            try testing.expectEqual(plain.log_count, tier3.log_count);
+            try testing.expectEqualSlices(u8, &plain.log_digest, &tier3.log_digest);
+            try testing.expectEqual(plain.created, tier3.created);
+            try testing.expectEqualSlices(u256, &plain.slots, &tier3.slots);
+            try testing.expectEqualSlices(u256, &plain.callee_slots, &tier3.callee_slots);
+            try testing.expect(tier3.native_frames > 0);
+        }
+    }
     return jitted;
 }
 

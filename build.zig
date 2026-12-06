@@ -27,6 +27,12 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(u64, "memory_limit", b.option(u64, "memory-limit", "Memory limit (default: 0xFFFFFF)") orelse 0xFFFFFF);
     build_options.addOption(usize, "arena_capacity_limit", b.option(usize, "arena-capacity-limit", "Arena capacity limit (default: 64MB)") orelse (64 * 1024 * 1024));
     build_options.addOption(bool, "disable_balance_checks", b.option(bool, "disable-balance-checks", "Disable balance checks") orelse false);
+    // Tier 3 (src/jit/tier3): off by default, so a plain `zig build` neither
+    // needs nor links LLVM. `-Dllvm-jit=true -Dllvm-prefix=<LLVM 23 install>`.
+    const llvm_jit = b.option(bool, "llvm-jit", "Build the LLVM 23 Tier 3 JIT backend (needs -Dllvm-prefix)") orelse false;
+    const llvm_prefix = b.option([]const u8, "llvm-prefix", "LLVM 23 install prefix (contains bin/llvm-config and lib/)");
+    build_options.addOption(bool, "llvm_jit", llvm_jit);
+    const llvm_link: ?LlvmLink = if (llvm_jit) LlvmLink.find(b, llvm_prefix) else null;
     const options_mod = build_options.createModule();
 
     const rust_target = b: {
@@ -68,6 +74,7 @@ pub fn build(b: *std.Build) void {
     if (strip_debug) |strip| {
         modules.exe_mod.strip = strip;
     }
+    if (llvm_link) |link| link.apply(modules.evm_mod);
 
     // Test configuration options
     const test_filters = b.option([]const []const u8, "test-filter", "Filter tests by pattern (repeatable; applies to all test types)") orelse &.{};
@@ -114,6 +121,7 @@ pub fn build(b: *std.Build) void {
     shared_lib_mod.addImport("voltaire", modules.primitives_mod);
     shared_lib_mod.addImport("crypto", modules.crypto_mod);
     shared_lib_mod.addImport("build_options", options_mod);
+    if (llvm_link) |link| link.apply(shared_lib_mod);
 
     const shared_lib = b.addLibrary(.{
         .name = "guillotine_ffi",
@@ -160,6 +168,7 @@ pub fn build(b: *std.Build) void {
     evmc_mod.addImport("voltaire", modules.primitives_mod);
     evmc_mod.addImport("crypto", modules.crypto_mod);
     evmc_mod.addImport("build_options", options_mod);
+    if (llvm_link) |link| link.apply(evmc_mod);
 
     const evmc_lib = b.addLibrary(.{
         .name = "guillotine_evmc",
@@ -205,6 +214,7 @@ pub fn build(b: *std.Build) void {
     napi_mod.addImport("voltaire", modules.primitives_mod);
     napi_mod.addImport("crypto", modules.crypto_mod);
     napi_mod.addImport("build_options", options_mod);
+    if (llvm_link) |link| link.apply(napi_mod);
     napi_mod.addIncludePath(b.path("sdks/c/include"));
     napi_mod.addIncludePath(b.path("sdks/typescript/native"));
     napi_mod.addCSourceFile(.{
@@ -237,6 +247,7 @@ pub fn build(b: *std.Build) void {
     unit_tests_mod.addImport("crypto", modules.crypto_mod);
     unit_tests_mod.addImport("precompiles", modules.precompiles_mod);
     unit_tests_mod.addImport("build_options", options_mod);
+    if (llvm_link) |link| link.apply(unit_tests_mod);
     if (bn254_lib) |bn254| {
         unit_tests_mod.linkLibrary(bn254);
         unit_tests_mod.addIncludePath(b.path("lib/ark"));
@@ -307,6 +318,7 @@ pub fn build(b: *std.Build) void {
     c_abi_test_mod.addImport("voltaire", modules.primitives_mod);
     c_abi_test_mod.addImport("crypto", modules.crypto_mod);
     c_abi_test_mod.addImport("build_options", options_mod);
+    if (llvm_link) |link| link.apply(c_abi_test_mod);
     c_abi_test_mod.link_libc = true;
     if (bn254_lib) |bn254| c_abi_test_mod.linkLibrary(bn254);
     if (target.result.os.tag == .linux) c_abi_test_mod.linkSystemLibrary("unwind", .{});
@@ -431,6 +443,8 @@ pub fn build(b: *std.Build) void {
         }),
         .use_llvm = true,
     });
+    jit_tests.root_module.addImport("build_options", options_mod);
+    if (llvm_link) |link| link.apply(jit_tests.root_module);
     if (test_filters.len > 0) jit_tests.filters = test_filters;
     const jit_test_step = b.step("test-jit", "Run native JIT tests (src/jit, test/jit)");
     jit_test_step.dependOn(&b.addRunArtifact(jit_tests).step);
@@ -440,6 +454,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    jit_mod.addImport("build_options", options_mod);
+    if (llvm_link) |link| link.apply(jit_mod);
     const jit_exec_tests = b.addTest(.{
         .name = "jit-exec-tests",
         .root_module = b.createModule(.{
@@ -1465,3 +1481,88 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&bench_suite.step);
     }
 }
+
+/// The LLVM libraries a module that contains the Tier 3 backend links.
+///
+/// A prefix with static component libraries (the upstream release tarballs)
+/// links exactly the archives `llvm-config` lists for the ORC JIT, the native
+/// target and the pass pipeline, plus the C++ runtime they were built with.
+/// A prefix that only ships `libLLVM` (Homebrew) links that shared library.
+const LlvmLink = struct {
+    b: *std.Build,
+    lib_dir: []const u8,
+    /// Absolute paths of static archives; empty selects the shared library.
+    archives: []const []const u8,
+    system_libs: []const []const u8,
+
+    fn find(b: *std.Build, prefix_option: ?[]const u8) LlvmLink {
+        const prefix = prefix_option orelse @panic("-Dllvm-jit=true needs -Dllvm-prefix=<LLVM 23 install prefix>");
+        const lib_dir = b.pathJoin(&.{ prefix, "lib" });
+        const config = b.pathJoin(&.{ prefix, "bin", "llvm-config" });
+        const version = std.mem.trim(u8, b.run(&.{ config, "--version" }), " \n");
+        if (!std.mem.startsWith(u8, version, "23.")) {
+            std.debug.panic("-Dllvm-prefix has LLVM {s}; the Tier 3 backend needs LLVM 23", .{version});
+        }
+        const shared_only = std.mem.indexOf(u8, b.run(&.{ config, "--shared-mode" }), "shared") != null;
+        if (shared_only) return .{ .b = b, .lib_dir = lib_dir, .archives = &.{}, .system_libs = &.{} };
+
+        var archives: std.ArrayList([]const u8) = .empty;
+        const libs = b.run(&.{ config, "--link-static", "--libs", "orcjit", "native", "passes" });
+        var names = std.mem.tokenizeAny(u8, libs, " \n");
+        while (names.next()) |flag| {
+            if (!std.mem.startsWith(u8, flag, "-l")) continue;
+            const file = b.fmt("lib{s}.a", .{flag[2..]});
+            archives.append(b.allocator, b.pathJoin(&.{ lib_dir, file })) catch @panic("out of memory");
+        }
+        var system_libs: std.ArrayList([]const u8) = .empty;
+        const extra = b.run(&.{ config, "--link-static", "--system-libs" });
+        var flags = std.mem.tokenizeAny(u8, extra, " \n");
+        while (flags.next()) |flag| {
+            // libxml2 serves only the Windows manifest tool, which is not linked.
+            if (std.mem.eql(u8, flag, "-lxml2")) continue;
+            // glibc carries these; Zig links them with libc.
+            if (std.mem.eql(u8, flag, "-lrt") or std.mem.eql(u8, flag, "-ldl") or std.mem.eql(u8, flag, "-lm")) continue;
+            const name = if (std.mem.startsWith(u8, flag, "-l")) flag[2..] else libraryName(flag);
+            system_libs.append(b.allocator, systemLibrary(b, name)) catch @panic("out of memory");
+        }
+        system_libs.append(b.allocator, systemLibrary(b, "stdc++")) catch @panic("out of memory");
+        return .{ .b = b, .lib_dir = lib_dir, .archives = archives.items, .system_libs = system_libs.items };
+    }
+
+    /// `zstd` for `/usr/lib/libzstd.a`.
+    fn libraryName(path: []const u8) []const u8 {
+        const base = std.fs.path.basename(path);
+        const stem = if (std.mem.startsWith(u8, base, "lib")) base[3..] else base;
+        return stem[0 .. std.mem.indexOfScalar(u8, stem, '.') orelse stem.len];
+    }
+
+    /// The path of system library `name`. A host without the development
+    /// symlink (`libz.so`) still has the runtime file (`libz.so.1`), which
+    /// links just as well, so that is accepted too.
+    fn systemLibrary(b: *std.Build, name: []const u8) []const u8 {
+        const script = b.fmt(
+            "for d in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/lib " ++
+                "/usr/lib/gcc/*-linux-gnu/*; do for f in $d/lib{s}.so $d/lib{s}.a $d/lib{s}.so.[0-9]; do " ++
+                "if [ -e $f ]; then echo $f; exit 0; fi; done; done; echo",
+            .{ name, name, name },
+        );
+        const found = std.mem.trim(u8, b.run(&.{ "sh", "-c", script }), " \n");
+        if (found.len == 0) std.debug.panic("-Dllvm-jit=true: system library lib{s} not found", .{name});
+        return b.dupe(found);
+    }
+
+    fn apply(self: LlvmLink, module: *std.Build.Module) void {
+        module.link_libc = true;
+        if (self.archives.len == 0) {
+            module.addLibraryPath(.{ .cwd_relative = self.lib_dir });
+            module.addRPath(.{ .cwd_relative = self.lib_dir });
+            module.linkSystemLibrary("LLVM", .{});
+            return;
+        }
+        for (self.archives) |archive| module.addObjectFile(.{ .cwd_relative = archive });
+        for (self.system_libs) |path| module.addObjectFile(.{ .cwd_relative = path });
+        // LLVM registers JIT unwind tables (`__register_frame`) and walks the
+        // stack in its crash handler (`_Unwind_Backtrace`).
+        module.linkSystemLibrary("unwind", .{});
+    }
+};

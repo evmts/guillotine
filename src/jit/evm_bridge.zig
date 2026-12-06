@@ -53,6 +53,12 @@ pub const Settings = struct {
     ski_mult_x10: u32 = 30,
     /// Effective bytecode length floor used for compile-cost estimation.
     compile_floor_bytes: u32 = 512,
+    /// Runs of a Tier 2 program before LLVM recompiles it; 0 turns Tier 3 off.
+    llvm_threshold: u32 = 0,
+    /// Background Tier 3 compile threads; 0 compiles on the executing thread.
+    llvm_workers: u8 = 0,
+    /// LLVM is the only native tier.
+    llvm_standalone: bool = false,
 };
 
 pub const Stats = struct {
@@ -104,6 +110,21 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         cache: ?root.JitCache = null,
         stats: Stats = .{},
         last_compile_event: root.audit.CompileEvent = .{},
+
+        /// The Tier 3 schedule of `settings`. The host never reads the stack
+        /// of a finished frame, so LLVM code does not write it back on exit.
+        pub const tier3: root.llvm.Config = .{
+            .mode = if (settings.llvm_threshold == 0)
+                .off
+            else if (settings.llvm_workers == 0)
+                .sync
+            else
+                .background,
+            .threshold = @max(settings.llvm_threshold, 1),
+            .workers = @max(settings.llvm_workers, 1),
+            .standalone = settings.llvm_standalone,
+            .engine = .{ .preserve_stack = false },
+        };
 
         pub fn deinit(self: *Self) void {
             if (self.cache) |*cache| cache.deinit();
@@ -1610,6 +1631,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 // The database stores code under its keccak256.
                 .content_addressed = true,
                 .record_compile_timing = comptime EvmType.jit_audit_enabled,
+                .tier3 = tier3,
             }) catch |err| {
                 self.stats.compile_failures += 1;
                 log.warn("JIT cache unavailable ({s}); interpreting", .{@errorName(err)});

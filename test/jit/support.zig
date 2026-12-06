@@ -37,14 +37,19 @@ pub fn Support(comptime jit: type) type {
             allocator: std.mem.Allocator,
             assembly: jit.Assembly,
             page: []align(4096) u32,
+            /// The program and its options, for the Tier 3 cross-check.
+            code: []const u8,
+            options: Options,
 
-            /// Returns null when the code is ineligible.
+            const tier3 = @import("tier3_check.zig").Check(jit);
+
+            /// Returns null when the code is ineligible. `code` must outlive the result.
             pub fn init(allocator: std.mem.Allocator, code: []const u8, options: Options) !?Loaded {
                 var assembly = (try jit.assemble(allocator, code, options)) orelse return null;
                 errdefer assembly.deinit(allocator);
                 const page = try allocator.alignedAlloc(u32, .fromByteUnits(4096), assembly.words.len);
                 @memcpy(page, assembly.words);
-                return .{ .allocator = allocator, .assembly = assembly, .page = page };
+                return .{ .allocator = allocator, .assembly = assembly, .page = page, .code = code, .options = options };
             }
 
             pub fn deinit(self: *Loaded) void {
@@ -56,9 +61,15 @@ pub fn Support(comptime jit: type) type {
                 return @truncate(try sim.call(self.page, @intFromPtr(ctx), step_limit, null));
             }
 
-            /// Runs the code in the simulator under the same guard as `Program.run`.
+            /// Runs the code in the simulator under the same guard as
+            /// `Program.run` and, in an LLVM build, as Tier 3 code on a
+            /// shadow frame; the two must agree.
             pub fn run(self: *const Loaded, ctx: *JitContext) !ExitCode {
-                return self.assembly.guard().run(ctx, self);
+                var shadow = try tier3.start(self.allocator, self.code, self.options, ctx);
+                defer shadow.deinit();
+                const exit = try self.assembly.guard().run(ctx, self);
+                try shadow.expectSame(ctx, exit);
+                return exit;
             }
         };
 

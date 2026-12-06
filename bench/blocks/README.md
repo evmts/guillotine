@@ -71,4 +71,23 @@ $ ./zig-out/bin/guillotine-bench-blocks --threads 4 --iterations 5 --warmup 1
 $ ./zig-out/bin/guillotine-bench-blocks --threads 8 --iterations 5 --warmup 1
 ```
 
+4. Optional: Tier 3 (LLVM 23, `src/jit/tier3`). Build with LLVM, then add the `--llvm-jit-*` flags to a `--jit` run:
+
+```console
+$ zig build bench-blocks-build bench-tier3-build -Dllvm-jit=true -Dllvm-prefix=/path/to/LLVM-23.1.7-Linux-X64
+$ ./zig-out/bin/guillotine-bench-blocks --jit-threshold 256 --llvm-jit-threshold 2048 --llvm-jit-workers 4
+$ ./zig-out/bin/guillotine-bench-tier3 --iterations 15
+```
+
+| Flag | Meaning |
+| :--- | :--- |
+| `--llvm-jit-threshold N` | Runs of a Tier 2 program before LLVM recompiles it. Without `--llvm-jit-workers`, LLVM compiles on the executing thread. |
+| `--llvm-jit-workers N` | Compile on `N` background threads; the contract keeps running Tier 2 code until its LLVM code is installed. Timed iterations start after every queued compilation has been installed. |
+| `--llvm-jit-only` | LLVM is the only native tier: code compiles with it at `--jit-threshold`. |
+| `--llvm-jit-cost-weighted` | One more required run per 64 bytes of bytecode. |
+| `--llvm-jit-opt none\|fast\|o1\|o2\|o3` | Pass pipeline (default `fast`); `--llvm-jit-pipeline` takes an explicit one. |
+| `--llvm-jit-codegen`, `--llvm-jit-carry`, `--llvm-jit-guess` | Code generator level, SSA carry depth, guessed jump destinations. |
+
+`guillotine-bench-tier3` runs the contract workloads on Tier 1, Tier 2 and Tier 3 at each pipeline and prints the first call, the median call and the compile cost. Results and the adoption decision are in [src/jit/tier3/README.md](../../src/jit/tier3/README.md).
+
 A default `node bench/blocks/run-all.mjs` reports a missing evm2 variant as unavailable, like any other engine. `node bench/blocks/run-all.mjs --engines evm2,evm2-nightly` runs the evm2 pair only and exits 1 unless both variants pass. It verifies the bundle SHA-256 and both runners verify each receipt's transaction status and gas. Each variant uses a separately built executable in `bench/blocks/bin/` with its own compiler and dispatch receipt. The command writes the leaderboard and adjacent evm2 time columns to Markdown, HTML and JSON under `bench/blocks/results/`. Use `--output-dir` to save a separate run.

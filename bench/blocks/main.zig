@@ -91,6 +91,60 @@ pub const JitRuntimeConfig = struct {
     bg_workers: u8 = 0,
     max_code_bytes: usize = 0,
     gas_weight_shift: u6 = 0,
+    /// Tier 3 (LLVM) promotion of Tier 2 programs; needs `-Dllvm-jit=true`.
+    tier3: Tier3Opts = .{},
+};
+
+/// Tier 3 (LLVM) command-line options; all off by default.
+pub const Tier3Opts = struct {
+    /// `--llvm-jit-threshold`: runs of a Tier 2 program before LLVM recompiles it. 0 is off.
+    threshold: u32 = 0,
+    /// `--llvm-jit-workers`: background compile threads; 0 compiles on the executing thread.
+    workers: u8 = 0,
+    /// `--llvm-jit-only`: LLVM is the only native tier.
+    only: bool = false,
+    /// `--llvm-jit-cost-weighted`: one more required run per 64 bytes of bytecode.
+    cost_weighted: bool = false,
+    /// `--llvm-jit-opt`: none, fast, o1, o2 or o3.
+    opt: []const u8 = "fast",
+    /// `--llvm-jit-pipeline`: an LLVM pass pipeline that replaces `opt`.
+    pipeline: ?[]const u8 = null,
+    /// `--llvm-jit-codegen`: none, less, default or aggressive.
+    codegen: []const u8 = "default",
+    /// `--llvm-jit-carry`: stack items a block may receive as SSA values (0 to 32).
+    carry: u8 = 32,
+    /// `--llvm-jit-guess`: guarded direct branches for guessed dynamic JUMP destinations.
+    guess: bool = false,
+
+    fn active(self: Tier3Opts) bool {
+        return self.threshold != 0 or self.only;
+    }
+
+    fn config(self: Tier3Opts, comptime llvm: type) !llvm.Config {
+        if (!self.active()) return .{};
+        const opt = std.meta.stringToEnum(llvm.OptLevel, self.opt) orelse return error.UnknownLlvmOptLevel;
+        const codegen = std.meta.stringToEnum(@TypeOf(@as(llvm.engine.Config, .{}).codegen), self.codegen) orelse
+            return error.UnknownLlvmCodegenLevel;
+        const pipeline: ?[:0]const u8 = if (self.pipeline) |text|
+            try std.heap.page_allocator.dupeSentinel(u8, text, 0)
+        else
+            null;
+        return .{
+            .mode = if (self.threshold == 0) .off else if (self.workers == 0) .sync else .background,
+            .threshold = @max(self.threshold, 1),
+            .bytes_per_hit = if (self.cost_weighted) 64 else 0,
+            .workers = @max(self.workers, 1),
+            .standalone = self.only,
+            .engine = .{
+                .opt = opt,
+                .pipeline = pipeline,
+                .codegen = codegen,
+                .preserve_stack = false,
+                .carry_depth = self.carry,
+                .guess_jumps = self.guess,
+            },
+        };
+    }
 };
 
 /// Give a JIT-enabled `vm` its compiled-program cache with the runtime admission
@@ -99,6 +153,7 @@ pub fn configureJitEx(comptime Vm: type, vm: *Vm, cfg: JitRuntimeConfig) !void {
     if (comptime Vm.JitBridge == void) return;
     const Bridge = Vm.JitBridge;
     if (comptime !Bridge.supported) return error.JitUnsupported;
+    if (cfg.tier3.active() and !Bridge.jit.llvm.enabled) return error.LlvmJitNotBuilt;
     const eager = cfg.threshold <= 1;
     vm.jit_bridge.deinit();
     vm.jit_bridge.cache = try Bridge.jit.JitCache.init(vm.allocator, .{
@@ -118,6 +173,7 @@ pub fn configureJitEx(comptime Vm: type, vm: *Vm, cfg: JitRuntimeConfig) !void {
         // The database stores code under its keccak256.
         .content_addressed = true,
         .record_compile_timing = comptime Vm.jit_audit_enabled,
+        .tier3 = try cfg.tier3.config(Bridge.jit.llvm),
     });
 }
 
@@ -145,7 +201,11 @@ fn createWorker(
     errdefer allocator.destroy(vm);
     vm.* = try W.init(allocator, db, info, context, 0, voltaire.ZERO_ADDRESS);
     errdefer vm.deinit();
-    try configureJitEx(W, vm, jit_cfg);
+    // Tier 3 serves the serial `Evm` only: a compile service per worker
+    // would compile every hot contract once per thread.
+    var worker_cfg = jit_cfg;
+    worker_cfg.tier3 = .{};
+    try configureJitEx(W, vm, worker_cfg);
     return vm;
 }
 pub const Address = voltaire.Address.Address;
@@ -532,6 +592,38 @@ fn parseCli(args: []const []const u8) !CliOpts {
             if (i >= args.len) return error.MissingArgument;
             opts.jit_cfg.gas_weight_shift = try std.fmt.parseInt(u6, args[i], 10);
             opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--llvm-jit-threshold")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.tier3.threshold = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--llvm-jit-workers")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.tier3.workers = try std.fmt.parseInt(u8, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--llvm-jit-only")) {
+            opts.jit_cfg.tier3.only = true;
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--llvm-jit-cost-weighted")) {
+            opts.jit_cfg.tier3.cost_weighted = true;
+        } else if (std.mem.eql(u8, a, "--llvm-jit-opt")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.tier3.opt = args[i];
+        } else if (std.mem.eql(u8, a, "--llvm-jit-pipeline")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.tier3.pipeline = args[i];
+        } else if (std.mem.eql(u8, a, "--llvm-jit-codegen")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.tier3.codegen = args[i];
+        } else if (std.mem.eql(u8, a, "--llvm-jit-guess")) {
+            opts.jit_cfg.tier3.guess = true;
+        } else if (std.mem.eql(u8, a, "--llvm-jit-carry")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.tier3.carry = try std.fmt.parseInt(u8, args[i], 10);
         } else if (std.mem.eql(u8, a, "--keccak-cache")) {
             opts.keccak_cache = true;
         } else if (std.mem.eql(u8, a, "--no-fusion")) {
@@ -1699,6 +1791,12 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         defer db.deinit();
         try populateFromTruePrestate(&db, bundle, &true_pre);
         vm.database = &db;
+        // A contract can still cross the Tier 3 threshold in a timed replay.
+        // Whatever the previous replay queued is installed before this one
+        // starts, so no background compilation carries over into it.
+        if (comptime Vm.JitBridge != void) {
+            if (vm.jit_bridge.cache) |*cache| cache.settleTier3();
+        }
         const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (workers.len > 1) try verifyState(io, &oracle, &db);
@@ -1780,6 +1878,30 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
             jit.unhashed_frames,
             jit.compile_failures + async_failures,
         });
+        if (vm.jit_bridge.cache) |*cache| {
+            if (cache.tier3) |service| {
+                cache.settleTier3();
+                const t3 = cache.tier3_stats;
+                const eng = service.stats();
+                try out.print("Tier 3 LLVM: mode={s} standalone={} threshold={d} workers={d} opt={s} installed={d} failed={d} stale={d} deferred={d} compiles={d} emit_ms={d:.1} opt_ms={d:.1} codegen_ms={d:.1} object_bytes={d} bytecode_bytes={d}\n", .{
+                    @tagName(service.config.mode),
+                    service.config.standalone,
+                    service.config.threshold,
+                    service.config.workers,
+                    opts.jit_cfg.tier3.pipeline orelse opts.jit_cfg.tier3.opt,
+                    t3.installed,
+                    t3.failed,
+                    t3.stale,
+                    t3.deferred,
+                    eng.compiles,
+                    @as(f64, @floatFromInt(eng.emit_ns)) / 1e6,
+                    @as(f64, @floatFromInt(eng.opt_ns)) / 1e6,
+                    @as(f64, @floatFromInt(eng.codegen_ns)) / 1e6,
+                    eng.object_bytes,
+                    eng.bytecode_bytes,
+                });
+            }
+        }
     }
     if (pool != null) {
         const ph = last_stats.phases;

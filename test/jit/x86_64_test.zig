@@ -1312,5 +1312,8 @@ test "x86_64: inline RETURN and REVERT fast paths match reference" {
     defer frame.deinit();
     const exit = try loaded.run(&frame.ctx);
     try testing.expectEqual(ExitCode.return_ok, exit);
-    try testing.expectEqual(@as(u32, 1), Counter.calls);
+    // An LLVM build also runs the program as Tier 3 code on a shadow frame that
+    // shares this helper table, and Tier 3 honors `inline_return == false` too.
+    const expected_calls: u32 = if (jit.llvm.enabled) 2 else 1;
+    try testing.expectEqual(expected_calls, Counter.calls);
 }

@@ -277,6 +277,16 @@ pub const EvmConfig = struct {
     /// Zero bytes and zero instructions when false (the default).
     enable_jit_audit: bool = false,
 
+    /// Tier 3 (LLVM, `src/jit/tier3`): runs of a Tier 2 program before LLVM
+    /// recompiles it. 0 turns Tier 3 off. Needs `enable_jit` and a build with
+    /// `-Dllvm-jit=true`; every other build ignores the three Tier 3 fields.
+    jit_llvm_threshold: u32 = 0,
+    /// Background compile threads for Tier 3. 0 compiles on the executing
+    /// thread, at the run that crosses `jit_llvm_threshold`.
+    jit_llvm_workers: u8 = 0,
+    /// Compile with LLVM instead of Tier 2 when code reaches `jit_hot_threshold`.
+    jit_llvm_standalone: bool = false,
+
     /// Get the effective SIMD vector length for the current target
     /// Automatically detects optimal vector length for CPU if not explicitly set
     pub fn getVectorLength(self: EvmConfig) comptime_int {

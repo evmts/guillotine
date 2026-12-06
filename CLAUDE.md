@@ -520,6 +520,8 @@ Options:
   -Devm-optimize=[string]      fast, small or safe (default: safe); validated, exported as `optimize_strategy`
   -Denable-tracing=[bool]      Build DefaultEvm with the debug tracer
   -Dstrip=[bool]               Strip debug info from the FFI shared/static libraries (release.yml sets it)
+  -Dllvm-jit=[bool]            Build the LLVM 23 Tier 3 JIT backend (`src/jit/tier3`); default false, no LLVM dependency
+  -Dllvm-prefix=[string]       LLVM 23 install prefix for -Dllvm-jit=true (contains bin/llvm-config and lib/)
 
 ## Smithers Cloud Factory, MCP Dogfooding & Backpressure
 
