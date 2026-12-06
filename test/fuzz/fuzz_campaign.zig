@@ -183,6 +183,7 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "base_native_policy_v3", .weight = 6, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativePolicyRegistryV3 },
     .{ .name = "base_native_tx_ctx_nonce", .weight = 6, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeTxContextAndNonceManager },
     // Multi-chain EVM targets (Polygon PoS pattern + future chains)
+    .{ .name = "chain_avalanche", .weight = 8, .max_len = 512, .func = chains_fuzz.avalanche_fuzz.fuzzAvalanche },
     .{ .name = "chain_polygon_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHardforksAndBurntContract },
     .{ .name = "chain_polygon_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonEip1559Invariants },
     .{ .name = "chain_polygon_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonFeeSettlementConservation },

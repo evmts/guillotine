@@ -129,6 +129,8 @@ pub const ChainSpec = struct {
     base_fee_sink: BaseFeeSink = .burn,
     /// Gas fee accounting rule.
     gas_accounting: GasAccountingModel = .gas_used,
+    /// Coreth disables the refund counter from Apricot Phase 1 onward.
+    disable_refunds: bool = false,
     /// Whether EIP-4788 beacon roots run on this chain.
     enable_beacon_roots: bool = false,
     /// Whether EIP-2935 historical block hashes run on this chain.

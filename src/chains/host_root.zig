@@ -6,6 +6,7 @@ pub const host_common = @import("host_common.zig");
 pub const polygon = @import("polygon/host.zig");
 pub const hyperevm = @import("hyperevm/host.zig");
 const hyperevm_e2e = @import("hyperevm/host_e2e.zig");
+pub const avalanche = @import("avalanche/host.zig");
 
 test {
     _ = evm_profiles;
@@ -14,4 +15,5 @@ test {
     _ = polygon;
     _ = hyperevm;
     _ = hyperevm_e2e;
+    _ = avalanche;
 }

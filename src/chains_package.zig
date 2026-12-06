@@ -11,6 +11,7 @@ pub const chain_spec = chains.chain_spec;
 pub const registry = chains.registry;
 pub const polygon = chains.polygon;
 pub const hyperevm = chains.hyperevm;
+pub const avalanche = chains.avalanche;
 pub const ChainId = chains.ChainId;
 pub const ChainSpec = chains.ChainSpec;
 pub const ChainFamily = chains.ChainFamily;
@@ -23,6 +24,7 @@ pub const evm_profiles = hosts.evm_profiles;
 pub const host_common = hosts.host_common;
 pub const PolygonHost = hosts.polygon.PolygonHost;
 pub const HyperEvmHost = hosts.hyperevm.HyperEvmHost;
+pub const AvalancheHost = hosts.avalanche.AvalancheHost;
 
 test {
     _ = hosts;

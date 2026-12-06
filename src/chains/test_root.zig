@@ -5,6 +5,10 @@ comptime {
     _ = @import("chain_spec.zig");
     _ = @import("registry.zig");
     _ = @import("polygon/mod.zig");
+    _ = @import("avalanche/mod.zig");
+    _ = @import("avalanche/hardforks.zig");
+    _ = @import("avalanche/acp176.zig");
+    _ = @import("avalanche/precompiles.zig");
     _ = @import("polygon/hardforks.zig");
     _ = @import("polygon/system_contracts.zig");
     _ = @import("polygon/eip1559.zig");

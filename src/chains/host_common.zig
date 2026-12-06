@@ -115,6 +115,8 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
         database: *Database,
         block: Block,
         vm: EvmType,
+        /// Chains with predicate access tuples replace the EIP-2930 list charge.
+        list_gas: ?u128 = null,
 
         pub fn init(allocator: std.mem.Allocator, database: *Database, block: Block) !Self {
             const context = evm.TransactionContext{
@@ -167,7 +169,7 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
             const tokens = eips.tokens_in_calldata(tx.input);
             const calldata_gas = eips.calldata_gas_cost(tokens, is_create, tx.input.len);
             const intrinsic_wide = @as(u128, eips.intrinsic_gas_cost(is_create)) +
-                calldata_gas +| tx_types.listIntrinsicGas(tx);
+                calldata_gas +| (self.list_gas orelse tx_types.listIntrinsicGas(tx));
             const floor = eips.floor_gas_cost(tokens);
             if (tx.gas_limit < intrinsic_wide or tx.gas_limit < floor) return error.IntrinsicGasTooLow;
             if (comptime spec.hardfork.isAtLeast(.SHANGHAI)) {
@@ -342,7 +344,10 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
 
             const raw_used = tx.gas_limit - res.gas_left;
             const exec_refund: u64 = if (res.success) self.vm.gas_refund_counter else 0;
-            const capped_refund = config.eips.eip_3529_gas_refund_cap(raw_used, exec_refund +| auth_refund);
+            const capped_refund = if (spec.disable_refunds) 0 else config.eips.eip_3529_gas_refund_cap(
+                raw_used,
+                exec_refund +| auth_refund,
+            );
             const gas_used = @max(raw_used - capped_refund, v.floor_gas);
             const settlement = try self.settleFeesAndPrune(tx, v.effective_price, gas_used, res.success);
 

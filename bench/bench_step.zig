@@ -413,6 +413,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) hyper_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const hyper_bridge_step = b.step("bench-chain-hyperevm-bridge", "Build libguillotine_hyperevm_bench shared library for cross-EVM comparison");
     hyper_bridge_step.dependOn(&b.addInstallArtifact(hyper_bridge_lib, .{}).step);
+
+    const ava_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/avalanche/bench_avalanche.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    ava_bench_mod.addImport("evm", evm);
+    ava_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        ava_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const ava_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-avalanche",
+        .root_module = ava_bench_mod,
+        .use_llvm = true,
+    });
+    ava_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) ava_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const ava_bench_run = b.addRunArtifact(ava_bench_exe);
+    ava_bench_run.setCwd(repository);
+    ava_bench_run.has_side_effects = true;
+    ava_bench_run.addPassthruArgs();
+    const ava_bench_step = b.step("bench-chain-avalanche", "Run Avalanche C-Chain multi-config benchmark (ReleaseFast)");
+    ava_bench_step.dependOn(&ava_bench_run.step);
+    chains_bench_step.dependOn(&ava_bench_run.step);
+
+    const ava_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/avalanche/guillotine_avalanche_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    ava_bridge_mod.addImport("evm", evm);
+    ava_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        ava_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const ava_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_avalanche_bench",
+        .linkage = .dynamic,
+        .root_module = ava_bridge_mod,
+        .use_llvm = true,
+    });
+    ava_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) ava_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const ava_bridge_step = b.step("bench-chain-avalanche-bridge", "Build libguillotine_avalanche_bench shared library for cross-EVM comparison");
+    ava_bridge_step.dependOn(&b.addInstallArtifact(ava_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,
