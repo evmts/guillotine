@@ -169,6 +169,10 @@ pub fn Evm(config: EvmConfig) type {
         touched_addresses: std.AutoHashMap(primitives.Address, void),
         /// Tracks storage slots that have been modified (address -> list of storage keys)
         touched_storage: std.AutoHashMap(primitives.Address, std.ArrayList(u256)),
+        /// EIP-161 (Spurious Dragon+): accounts touched in the consensus sense by the
+        /// current transaction (CALL/STATICCALL targets, value transfers, SELFDESTRUCT
+        /// beneficiaries). Every touched account that is empty at tx end is deleted.
+        consensus_touched: std.ArrayList(primitives.Address) = .empty,
 
         // Tracer - at the very bottom of memory layout for minimal impact on cache performance
         /// Tracer for debugging and logging - can be accessed via evm.tracer or frame.evm_ptr.tracer
@@ -317,6 +321,7 @@ pub fn Evm(config: EvmConfig) type {
                 entry.value_ptr.deinit(self.allocator);
             }
             self.touched_storage.deinit();
+            self.consensus_touched.deinit(self.allocator);
             self.call_arena.deinit();
             // Free cached analyses
             var cache_it = self.analysis_cache.valueIterator();
@@ -357,6 +362,8 @@ pub fn Evm(config: EvmConfig) type {
                 try self.touched_addresses.put(from, {});
                 try self.touched_addresses.put(to, {});
             }
+            try self.touchForPruning(from);
+            try self.touchForPruning(to);
 
             from_account.balance -= value;
             to_account.balance += value;
@@ -546,6 +553,8 @@ pub fn Evm(config: EvmConfig) type {
                 self.created_contracts.clear();
                 // Clear self destruct list
                 self.self_destruct.clear();
+                // Clear EIP-161 consensus-touched list
+                if (self.consensus_touched.items.len != 0) self.consensus_touched.clearRetainingCapacity();
                 // Clear transient storage at transaction end (EIP-1153)
                 // Transient storage MUST NOT persist between transactions
                 self.database.clear_transient_storage();
@@ -889,6 +898,24 @@ pub fn Evm(config: EvmConfig) type {
                 };
             }
 
+            // EIP-161 (Spurious Dragon+): delete coinbase if empty and untouched by a positive
+            // fee reward, and delete every consensus-touched account that is empty at tx end.
+            if (comptime eip161_active) {
+                if (self.database.get_account(self.block_info.coinbase.bytes) catch null) |cb| {
+                    if (cb.is_empty()) {
+                        self.database.clear_account_storage(self.block_info.coinbase.bytes) catch {};
+                        self.database.delete_account(self.block_info.coinbase.bytes) catch {};
+                    }
+                }
+                if (self.consensus_touched.items.len > 0) {
+                    self.pruneTouchedEmptyAccounts() catch |err| {
+                        log.err("Failed to prune EIP-161 touched empty accounts: {s}", .{@errorName(err)});
+                        result.success = false;
+                        return result;
+                    };
+                }
+            }
+
             // Extract access list data before clearing
             result.accessed_addresses = self.allocator.dupe(primitives.Address, self.access_list.addresses.keys()) catch {
                 log.debug("Out of memory allocating accessed_addresses", .{});
@@ -1109,6 +1136,52 @@ pub fn Evm(config: EvmConfig) type {
             return PreflightResult{ .execute_with_code = .{ .code = code, .code_hash = code_hash } };
         }
 
+        /// True from Spurious Dragon on: EIP-161 deletes touched empty accounts.
+        const eip161_active = config.eips.hardfork.isAtLeast(.SPURIOUS_DRAGON);
+        /// RIPEMD-160 precompile. Its touch survives a failed nested call (see `revertTouches`).
+        const ripemd160_address = primitives.Address.fromU256(3);
+
+        /// Record `address` as touched by the current transaction for EIP-161.
+        pub fn touchForPruning(self: *Self, address: primitives.Address) !void {
+            if (comptime !eip161_active) return;
+            const touched = self.consensus_touched.items;
+            if (touched.len > 0 and touched[touched.len - 1].equals(address)) return;
+            try self.consensus_touched.append(self.allocator, address);
+        }
+
+        /// Undo consensus touches recorded since `mark` when a call frame fails.
+        /// Preserves the mainnet block 2,675,119 exemption for nested calls to 0x03.
+        fn revertTouches(self: *Self, mark: usize, nested: bool) void {
+            if (comptime !eip161_active) return;
+            const reverted = self.consensus_touched.items[mark..];
+            if (reverted.len == 0) return;
+            var keep_ripemd160 = false;
+            if (nested) {
+                for (reverted) |address| {
+                    if (address.equals(ripemd160_address)) {
+                        keep_ripemd160 = true;
+                        break;
+                    }
+                }
+            }
+            self.consensus_touched.shrinkRetainingCapacity(mark);
+            if (keep_ripemd160) self.consensus_touched.appendAssumeCapacity(ripemd160_address);
+        }
+
+        /// EIP-161 state clearing at transaction end: delete every touched account
+        /// that is empty (nonce 0, balance 0, no code), including any stale storage.
+        pub fn pruneTouchedEmptyAccounts(self: *Self) !void {
+            if (comptime !eip161_active) return;
+            for (self.consensus_touched.items) |address| {
+                const account = (try self.database.get_account(address.bytes)) orelse continue;
+                if (account.is_empty()) {
+                    try self.database.clear_account_storage(address.bytes);
+                    try self.database.delete_account(address.bytes);
+                }
+            }
+            self.consensus_touched.clearRetainingCapacity();
+        }
+
         /// Transaction-scoped substate captured at call-frame entry (revm
         /// `JournalCheckpoint`). A frame that reverts or halts restores all of it; a
         /// frame that succeeds keeps everything it added. Account and storage state are
@@ -1119,6 +1192,7 @@ pub fn Evm(config: EvmConfig) type {
             access_list: AccessList.Checkpoint,
             self_destruct: SelfDestruct.Checkpoint,
             created_contracts: CreatedContracts.Checkpoint,
+            consensus_touched: usize,
         };
 
         fn frameCheckpoint(self: *const Self) FrameCheckpoint {
@@ -1128,12 +1202,13 @@ pub fn Evm(config: EvmConfig) type {
                 .access_list = self.access_list.checkpoint(),
                 .self_destruct = self.self_destruct.checkpoint(),
                 .created_contracts = self.created_contracts.checkpoint(),
+                .consensus_touched = self.consensus_touched.items.len,
             };
         }
 
         /// Undo a failed frame: account/storage state via the journal and database
-        /// snapshots, then logs, refunds, EIP-2929 warm sets, SELFDESTRUCT marks and
-        /// EIP-6780 created contracts via the frame checkpoint.
+        /// snapshots, then logs, refunds, EIP-2929 warm sets, SELFDESTRUCT marks,
+        /// EIP-6780 created contracts and EIP-161 touches via the frame checkpoint.
         fn revertFrame(self: *Self, snapshot_id: Journal.SnapshotIdType, db_snapshot_id: u64, checkpoint: FrameCheckpoint) !void {
             // Log topics and data live in the call arena, so dropping entries frees nothing.
             self.logs.shrinkRetainingCapacity(checkpoint.logs);
@@ -1141,6 +1216,7 @@ pub fn Evm(config: EvmConfig) type {
             self.access_list.revertTo(checkpoint.access_list);
             self.self_destruct.revertTo(checkpoint.self_destruct);
             self.created_contracts.revertTo(checkpoint.created_contracts);
+            self.revertTouches(checkpoint.consensus_touched, self.depth > 0);
             self.journal.revert_to_snapshot(snapshot_id);
             try self.database.revert_to_snapshot(db_snapshot_id);
         }
@@ -1168,6 +1244,9 @@ pub fn Evm(config: EvmConfig) type {
                     return CallResult.failure(self.getCallArenaAllocator(), refund) catch unreachable;
                 };
             }
+            // EIP-161: CALL touches `params.to` (including zero-value calls and precompiles
+            // such as 0x03) once sender balance checks have succeeded.
+            try self.touchForPruning(params.to);
 
             const preflight = self.performCallPreflight(params.to, params.input, params.gas, self.is_static_context(), snapshot_id) catch |err| {
                 self.tracer.onCallPreflight("CALL", @errorName(err));
@@ -1371,6 +1450,7 @@ pub fn Evm(config: EvmConfig) type {
             const snapshot_id = try self.journal.create_snapshot();
             const db_snapshot_id = try self.database.create_snapshot();
             const checkpoint = self.frameCheckpoint();
+            try self.touchForPruning(params.to);
 
             const preflight = self.performCallPreflight(params.to, params.input, params.gas, true, snapshot_id) catch |err| {
                 @branchHint(.cold);
@@ -2038,8 +2118,7 @@ pub fn Evm(config: EvmConfig) type {
                     // Invalid bytecode, static-context writes (EIP-214), and exhausted execution budgets are normal
                     // transaction outcomes, not failures of the client itself.
                     switch (err) {
-                        error.InvalidOpcode, error.InvalidJump, error.OutOfGas, error.OutOfBounds, error.StackUnderflow, error.StackOverflow, error.ReturnDataNotAvailable, error.WriteProtection =>
-                            log.debug("Frame execution halted: {s} (code_len={}, gas={}, depth={})", .{ @errorName(err), code.len, gas, self.depth }),
+                        error.InvalidOpcode, error.InvalidJump, error.OutOfGas, error.OutOfBounds, error.StackUnderflow, error.StackOverflow, error.ReturnDataNotAvailable, error.WriteProtection => log.debug("Frame execution halted: {s} (code_len={}, gas={}, depth={})", .{ @errorName(err), code.len, gas, self.depth }),
                         else => log.err("Frame execution failed with error: {s} (code_len={}, gas={}, depth={})", .{ @errorName(err), code.len, gas, self.depth }),
                     }
                     // Try to get partial trace even on error
@@ -2344,6 +2423,7 @@ pub fn Evm(config: EvmConfig) type {
                 &self.journal,
                 self.current_snapshot_id,
             );
+            try self.touchForPruning(recipient);
         }
 
         /// Get current call input/calldata
