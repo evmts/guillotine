@@ -16,6 +16,7 @@ const builtin = @import("builtin");
 const root = @import("root.zig");
 const jit_mem = @import("jit_mem.zig");
 const analysis = @import("analysis.zig");
+const template = @import("template.zig");
 const codegen = @import("codegen.zig");
 const x86_64_codegen = @import("x86_64_codegen.zig");
 const options_mod = @import("options.zig");
@@ -211,7 +212,7 @@ pub const NativeBytes = struct {
 /// code is ineligible.
 fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) AssembleError!?Built {
     if (code.len == 0 or code.len > max_code_size) return null;
-    if (!try analysis.analyze(cg.allocator, code, cg.kinds, an)) return null;
+    if (!try analysis.analyzeWithParams(cg.allocator, code, cg.kinds, an, cg.param_pushes)) return null;
     const native_len = cg.generate() catch |err| switch (err) {
         // Code whose native form outgrows a branch range, or a block that
         // needs more registers than exist, is left to the interpreter.
@@ -293,7 +294,7 @@ pub const X86_64Assembly = struct {
 /// when the code is ineligible.
 fn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Codegen) AssembleError!?Built {
     if (code.len == 0 or code.len > max_code_size) return null;
-    if (!try analysis.analyze(cg.allocator, code, cg.kinds, an)) return null;
+    if (!try analysis.analyzeWithParams(cg.allocator, code, cg.kinds, an, cg.param_pushes)) return null;
     const native_len = cg.generate() catch |err| switch (err) {
         // Code whose native form outgrows a rel32 branch is left to the
         // interpreter.
@@ -365,10 +366,23 @@ pub fn assembleNativeBytes(
     code: []const u8,
     options: Options,
 ) AssembleError!?NativeBytes {
+    return assembleTemplateNativeBytes(out_allocator, scratch, code, options, null, false);
+}
+
+/// Like `assembleNativeBytes`, compiling a parameterized shared template when
+/// `is_template` is set and loading `PUSH32` immediates in `param_pushes` dynamically.
+pub fn assembleTemplateNativeBytes(
+    out_allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    param_pushes: ?*const template.ParamMask,
+    is_template: bool,
+) AssembleError!?NativeBytes {
     if (comptime !native_supported) return null;
     return switch (comptime builtin.cpu.arch) {
-        .aarch64 => assembleNativeAarch64(out_allocator, scratch, code, options),
-        .x86_64 => assembleNativeX86_64(out_allocator, scratch, code, options),
+        .aarch64 => assembleNativeAarch64(out_allocator, scratch, code, options, param_pushes, is_template),
+        .x86_64 => assembleNativeX86_64(out_allocator, scratch, code, options, param_pushes, is_template),
         else => null,
     };
 }
@@ -378,6 +392,8 @@ fn assembleNativeAarch64(
     scratch: std.mem.Allocator,
     code: []const u8,
     options: Options,
+    param_pushes: ?*const template.ParamMask,
+    is_template: bool,
 ) AssembleError!?NativeBytes {
     const kinds = analysis.kindTable(options);
     var an: analysis.Analysis = .{};
@@ -386,6 +402,8 @@ fn assembleNativeAarch64(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.param_pushes = param_pushes;
+    cg.is_template = is_template;
     const built = (try build(code, &an, &cg)) orelse return null;
     return .{ .code = try out_allocator.dupe(u8, cg.e.bytes()), .built = built };
 }
@@ -395,6 +413,8 @@ fn assembleNativeX86_64(
     scratch: std.mem.Allocator,
     code: []const u8,
     options: Options,
+    param_pushes: ?*const template.ParamMask,
+    is_template: bool,
 ) AssembleError!?NativeBytes {
     const kinds = analysis.kindTable(options);
     var an: analysis.Analysis = .{};
@@ -403,6 +423,8 @@ fn assembleNativeX86_64(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.param_pushes = param_pushes;
+    cg.is_template = is_template;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
     return .{ .code = try out_allocator.dupe(u8, cg.e.bytes()), .built = built };
 }
@@ -413,6 +435,8 @@ fn compileAarch64(
     options: Options,
     kinds: *const analysis.KindTable,
     pool: ?*jit_mem.ExecPool,
+    param_pushes: ?*const template.ParamMask,
+    is_template: bool,
 ) CompileError!?Program {
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
@@ -420,6 +444,8 @@ fn compileAarch64(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.param_pushes = param_pushes;
+    cg.is_template = is_template;
     const built = (try build(code, &an, &cg)) orelse return null;
     return try mapProgram(cg.e.bytes(), built, options, pool);
 }
@@ -430,6 +456,8 @@ fn compileX86_64(
     options: Options,
     kinds: *const analysis.KindTable,
     pool: ?*jit_mem.ExecPool,
+    param_pushes: ?*const template.ParamMask,
+    is_template: bool,
 ) CompileError!?Program {
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
@@ -437,6 +465,8 @@ fn compileX86_64(
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     cg.inline_return = options.inline_return;
+    cg.param_pushes = param_pushes;
+    cg.is_template = is_template;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
     return try mapProgram(cg.e.bytes(), built, options, pool);
 }
@@ -462,10 +492,25 @@ pub fn compileInPoolWithKinds(
     kinds: *const analysis.KindTable,
     pool: ?*jit_mem.ExecPool,
 ) CompileError!?Program {
+    return compileTemplateInPoolWithKinds(allocator, code, options, kinds, pool, null, false);
+}
+
+/// Like `compileInPoolWithKinds`, compiling a shared template that reads
+/// `PUSH32` immediates in `param_pushes` from `ctx.code_ptr` and `CODESIZE`
+/// from `ctx.code_len` when `is_template` is true.
+pub fn compileTemplateInPoolWithKinds(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    kinds: *const analysis.KindTable,
+    pool: ?*jit_mem.ExecPool,
+    param_pushes: ?*const template.ParamMask,
+    is_template: bool,
+) CompileError!?Program {
     if (comptime !native_supported) return null;
     return switch (comptime builtin.cpu.arch) {
-        .aarch64 => compileAarch64(allocator, code, options, kinds, pool),
-        .x86_64 => compileX86_64(allocator, code, options, kinds, pool),
+        .aarch64 => compileAarch64(allocator, code, options, kinds, pool, param_pushes, is_template),
+        .x86_64 => compileX86_64(allocator, code, options, kinds, pool, param_pushes, is_template),
         else => null,
     };
 }
@@ -537,4 +582,55 @@ test "stateful opcodes are fork-gated to invalid before their activating fork" {
     frame.init(100_000, &.{}, &root.default_helpers);
     defer frame.deinit();
     try std.testing.expectEqual(root.ExitCode.invalid_opcode, prog.run(&frame.ctx));
+}
+
+test "parameterized template compiles once and executes multiple clones with live PUSH32 and CODESIZE" {
+    if (!native_supported) return;
+    const allocator = std.testing.allocator;
+    // PUSH32 imm0 (pc=0), PUSH32 imm1 (pc=33), ADD (pc=66), CODESIZE (pc=67), ADD (pc=68),
+    // PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN (total 77 bytes executable).
+    const tail = [_]u8{ 0x01, 0x38, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    var clone_a: [77]u8 = undefined;
+    clone_a[0] = 0x7F;
+    std.mem.writeInt(u256, clone_a[1..33], 0x0102030405060708_1112131415161718_2122232425262728_3132333435363738, .big);
+    clone_a[33] = 0x7F;
+    std.mem.writeInt(u256, clone_a[34..66], 0x0000000000000000_0000000000000000_0000000000000000_0000000000001000, .big);
+    @memcpy(clone_a[66..], &tail);
+
+    // Clone B has a different imm0 AND 3 extra unreachable padding bytes (different CODESIZE = 80).
+    var clone_b: [80]u8 = undefined;
+    @memcpy(clone_b[0..77], &clone_a);
+    std.mem.writeInt(u256, clone_b[1..33], 0x0A0B0C0D0E0F1011_A1A2A3A4A5A6A7A8_B1B2B3B4B5B6B7B8_C1C2C3C4C5C6C7C8, .big);
+    clone_b[77] = 0xAA;
+    clone_b[78] = 0xBB;
+    clone_b[79] = 0xCC;
+
+    var mask: template.ParamMask = .{};
+    try std.testing.expect(mask.insert(0));
+    var opts: Options = .{};
+    opts.stateful = true;
+    const kinds = analysis.kindTable(opts);
+    // Compile ONE template from clone_a with pc=0 parameterized and pc=33 constant-folded.
+    var prog = (try compileTemplateInPoolWithKinds(allocator, &clone_a, opts, &kinds, null, &mask, true)).?;
+    defer prog.deinit();
+
+    var fa: root.Frame = undefined;
+    fa.init(100_000, &.{}, &root.default_helpers);
+    defer fa.deinit();
+    fa.ctx.code_ptr = &clone_a;
+    fa.ctx.code_len = clone_a.len;
+    try std.testing.expectEqual(root.ExitCode.return_ok, prog.run(&fa.ctx));
+    const got_a = std.mem.readInt(u256, fa.output()[0..32], .big);
+    const exp_a: u256 = 0x0102030405060708_1112131415161718_2122232425262728_3132333435363738 +% 0x1000 +% 77;
+    try std.testing.expectEqual(exp_a, got_a);
+
+    var fb: root.Frame = undefined;
+    fb.init(100_000, &.{}, &root.default_helpers);
+    defer fb.deinit();
+    fb.ctx.code_ptr = &clone_b;
+    fb.ctx.code_len = clone_b.len;
+    try std.testing.expectEqual(root.ExitCode.return_ok, prog.run(&fb.ctx));
+    const got_b = std.mem.readInt(u256, fb.output()[0..32], .big);
+    const exp_b: u256 = 0x0A0B0C0D0E0F1011_A1A2A3A4A5A6A7A8_B1B2B3B4B5B6B7B8_C1C2C3C4C5C6C7C8 +% 0x1000 +% 80;
+    try std.testing.expectEqual(exp_b, got_b);
 }

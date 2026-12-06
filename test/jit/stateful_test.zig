@@ -629,6 +629,7 @@ test "stateful: nested CALL and STATICCALL perform exactly one JIT admission che
         .jit_min_code_bytes = 0,
         .jit_hot_threshold = 4,
         .jit_cache_capacity = 16,
+        .jit_async_workers = 0,
     });
     var db = evm.Database.init(allocator);
     defer db.deinit();
@@ -821,6 +822,7 @@ test "stateful: full Tier 0 -> Tier 1 -> Tier 2 promotion lifecycle matches Warm
         .jit_admission = .call_count,
         .jit_min_code_bytes = 0,
         .jit_hot_threshold = 3,
+        .jit_async_workers = 0,
     });
     const WarmVm = evm.Evm(.{
         .eips = .{ .hardfork = .OSAKA },
@@ -1115,6 +1117,7 @@ test "stateful: nested JitCache pinning under capacity=2 eviction with hot_thres
         .jit_min_code_bytes = 0,
         .jit_hot_threshold = 2,
         .jit_cache_capacity = 2,
+        .jit_async_workers = 0,
     });
     const Plain = evm.Evm(.{ .eips = .{ .hardfork = .CANCUN } });
 
@@ -1528,4 +1531,139 @@ test "stateful: inline RETURNDATASIZE tracks CALL, STATICCALL, DELEGATECALL, REV
     }
     const gases = [_]u64{ 25_000, 35_000, 45_000, 60_000, 100_000, 200_000 };
     try expectSameAcrossGas(.OSAKA, &contracts, &.{}, &gases);
+}
+
+test "stateful: parameterized PUSH32 clone templates + hot/cold REVERT outlining match interpreter" {
+    const allocator = testing.allocator;
+
+    // Build 3 structural clones (>= 256 bytes, distinct PUSH32 immutable values and
+    // distinct Solidity require()-style cold REVERT branches + CODESIZE read).
+    const makeClone = struct {
+        fn build(alloc: std.mem.Allocator, imm_a: u256, imm_b: u256, pad_bytes: usize) ![]u8 {
+            var code = std.ArrayList(u8).empty;
+            defer code.deinit(alloc);
+            // Non-payable check: CALLVALUE DUP1 ISZERO PUSH1 11 JUMPI -> cold REVERT(0, 0)
+            try code.appendSlice(alloc, &.{ 0x34, 0x80, 0x15, 0x60, 0x0B, 0x57, 0x5F, 0x80, 0xFD, 0x00, 0x00, 0x5B, 0x50 });
+            // Require calldata[0] != 0xDEAD (second cold REVERT check).
+            try code.appendSlice(alloc, &.{ 0x5F, 0x35, 0x61, 0xDE, 0xAD, 0x14, 0x15, 0x60, 0x1C, 0x57, 0x5F, 0x80, 0xFD, 0x00, 0x00, 0x5B });
+            // PUSH32 imm_a
+            try code.append(alloc, 0x7F);
+            var buf_a: [32]u8 = undefined;
+            std.mem.writeInt(u256, &buf_a, imm_a, .big);
+            try code.appendSlice(alloc, &buf_a);
+            // PUSH0 CALLDATALOAD ADD
+            try code.appendSlice(alloc, &.{ 0x5F, 0x35, 0x01 });
+            // PUSH32 imm_b
+            try code.append(alloc, 0x7F);
+            var buf_b: [32]u8 = undefined;
+            std.mem.writeInt(u256, &buf_b, imm_b, .big);
+            try code.appendSlice(alloc, &buf_b);
+            // XOR CODESIZE ADD PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+            try code.appendSlice(alloc, &.{ 0x18, 0x38, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 });
+            // Pad executable body past 256 bytes, ending with STOP terminator, then append
+            // realistic Solidity CBOR metadata of varying length (`0xA2 ... <len:u16be>`).
+            for (0..180) |_| try code.append(alloc, 0x00);
+            try code.append(alloc, 0xA2);
+            for (1..pad_bytes) |k| try code.append(alloc, @intCast((k * 7 + 1) & 0x5A));
+            try code.append(alloc, @intCast(pad_bytes >> 8));
+            try code.append(alloc, @intCast(pad_bytes & 0xFF));
+            return code.toOwnedSlice(alloc);
+        }
+    }.build;
+
+    const code1 = try makeClone(allocator, 0x1111_2222_3333_4444_5555_6666_7777_8888, 0xAAAA_BBBB_CCCC_DDDD, 36);
+    defer allocator.free(code1);
+    const code2 = try makeClone(allocator, 0x9999_8888_7777_6666_5555_4444_3333_2222, 0x1234_5678_9ABC_DEF0, 40);
+    defer allocator.free(code2);
+    const code3 = try makeClone(allocator, 0xCAFE_BABE_DEAD_BEEF_0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210, 44);
+    defer allocator.free(code3);
+
+    const addr1 = target;
+    const addr2 = callee;
+    const addr3 = Address{ .bytes = [_]u8{0x44} ++ @as([19]u8, @splat(0)) };
+    const addrs = [_]Address{ addr1, addr2, addr3 };
+    const codes = [_][]const u8{ code1, code2, code3 };
+
+    const PlainEvm = evm.Evm(.{ .eips = .{ .hardfork = .OSAKA } });
+    const TplSyncEvm = evm.Evm(.{
+        .eips = .{ .hardfork = .OSAKA },
+        .enable_jit = true,
+        .jit_admission = .call_count,
+        .jit_hot_threshold = 2,
+        .jit_min_code_bytes = 256,
+        .jit_enable_templates = true,
+        .jit_async_workers = 0,
+    });
+
+    var db_p = evm.Database.init(allocator);
+    defer db_p.deinit();
+    var db_j = evm.Database.init(allocator);
+    defer db_j.deinit();
+    for ([_]*evm.Database{ &db_p, &db_j }) |db| {
+        for (addrs, codes) |addr, c| {
+            const h = try db.set_code(c);
+            try db.set_account(addr.bytes, evm.Account{ .balance = 0, .nonce = 1, .code_hash = h, .storage_root = @as([32]u8, @splat(0)) });
+        }
+        try db.set_account(sender.bytes, evm.Account{ .balance = 1 << 100, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) });
+    }
+    const block_info = evm.BlockInfo{
+        .chain_id = 1,
+        .number = 1000,
+        .timestamp = 1_700_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @as([32]u8, @splat(0xAB)),
+    };
+    const context = evm.TransactionContext{
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var vm_p = try PlainEvm.init(allocator, &db_p, block_info, context, 0, sender);
+    defer vm_p.deinit();
+    var vm_j = try TplSyncEvm.init(allocator, &db_j, block_info, context, 0, sender);
+    defer vm_j.deinit();
+
+    // Exercise normal execution, cold-REVERT via non-payable CALLVALUE != 0, and
+    // cold-REVERT via calldata[0] == 0xDEAD across all 3 clones.
+    var cd_ok = @as([32]u8, @splat(0));
+    cd_ok[31] = 0x42;
+    var cd_dead = @as([32]u8, @splat(0));
+    cd_dead[30] = 0xDE;
+    cd_dead[31] = 0xAD;
+
+    // Interleave calls across clones (matching real mainnet factory pools) so
+    // clones form one shared template family before any single clone compiles alone.
+    const CallCase = struct { value: u256, input: []const u8, expect_ok: bool };
+    const cases = [_]CallCase{
+        .{ .value = 0, .input = &cd_ok, .expect_ok = true }, // Hot straight-through path.
+        .{ .value = 1, .input = &cd_ok, .expect_ok = false }, // Outlined cold REVERT #1 (non-payable).
+        .{ .value = 0, .input = &cd_dead, .expect_ok = false }, // Outlined cold REVERT #2 (calldata == 0xDEAD).
+    };
+
+    for (0..3) |_| {
+        for (cases) |c| {
+            for (addrs) |addr| {
+                var rp = vm_p.call(.{ .call = .{ .caller = sender, .to = addr, .value = c.value, .input = c.input, .gas = 100_000 } });
+                defer rp.deinit(allocator);
+                var rj = vm_j.call(.{ .call = .{ .caller = sender, .to = addr, .value = c.value, .input = c.input, .gas = 100_000 } });
+                defer rj.deinit(allocator);
+                try testing.expectEqual(c.expect_ok, rp.success);
+                try testing.expectEqual(rp.success, rj.success);
+                try testing.expectEqual(rp.reverted, rj.reverted);
+                try testing.expectEqual(rp.gas_left, rj.gas_left);
+                try testing.expectEqualSlices(u8, rp.output, rj.output);
+            }
+        }
+    }
+    if (native) {
+        const cache = vm_j.jit_bridge.cache.?;
+        try testing.expectEqual(@as(u64, 1), cache.template_compiles);
+        try testing.expect(cache.template_binds >= 2);
+        try testing.expect(vm_j.jit_bridge.stats.native_frames >= 24);
+    }
 }

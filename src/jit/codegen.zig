@@ -42,6 +42,7 @@ const std = @import("std");
 const root = @import("root.zig");
 const a64 = @import("arm64_emitter.zig");
 const analysis = @import("analysis.zig");
+const template = @import("template.zig");
 const lower = @import("lower.zig");
 const vstack = @import("vstack.zig");
 const fast_paths = @import("fast_paths.zig");
@@ -115,6 +116,10 @@ pub const Codegen = struct {
     count_budget: bool = true,
     /// Inline RETURN/REVERT when size is 0 or in-bounds, bypassing `helpers.ret`.
     inline_return: bool = false,
+    /// Optional sorted list of `PUSH32` PCs loaded dynamically from `ctx.code_ptr`.
+    param_pushes: ?*const template.ParamMask = null,
+    /// True when compiling a shared template program (makes `CODESIZE` read `ctx.code_len`).
+    is_template: bool = false,
     /// Byte offset of each label, or `unbound`. Block `i` owns the labels
     /// `fixed_labels + i` and `fixed_labels + blocks + i`; later ones are
     /// local.
@@ -153,6 +158,13 @@ pub const Codegen = struct {
     extra_seg_cursor: usize = 0,
     /// Bitmask of fixed exit labels (`0..fixed_labels`) referenced by fixups.
     used_exits: u16 = 0,
+    /// Block index currently being emitted (for hot/cold branch inversion).
+    cur_block_idx: usize = 0,
+    /// Next hot block emitted immediately after `cur_block_idx` in Pass 1.
+    next_hot_idx: usize = 0,
+    /// True when `branchTo`/`branchZero` inverted a hot->cold skip branch so
+    /// `emitBlock` skips emitting a redundant fallthrough jump to the cold tail.
+    inverted_cold_skip: bool = false,
 
     // Fixed labels, allocated first in this order.
     pub const epilogue: Label = 0;
@@ -464,11 +476,37 @@ pub const Codegen = struct {
         if (!adjacent or self.an.blocks.items[index].carry > 0) try self.b(blockLabel(index));
     }
 
+    fn canInvertColdSkip(self: *const Codegen, target_index: usize) bool {
+        const blocks = self.an.blocks.items;
+        const cur = self.cur_block_idx;
+        return !blocks[cur].is_cold and blocks[cur].falls_through and
+            cur + 1 < blocks.len and blocks[cur + 1].is_cold and !blocks[target_index].is_cold;
+    }
+
     /// Branches to `target` when `reg == 0` (`zero`) or `reg != 0` (`!zero`)
     /// using `cbz`/`cbnz` without clobbering condition flags. Requires
     /// `self.vs.len() <= max_edge_window`.
     pub fn branchZero(self: *Codegen, reg: Reg, zero: bool, target: u256) Error!void {
         const vs = &self.vs;
+        if (reg != zr) {
+            if (self.an.destBlock(target)) |index| {
+                if (self.canInvertColdSkip(index)) {
+                    const cur = self.cur_block_idx;
+                    if (vs.isFlushed()) {
+                        if (zero) try self.cbnz(reg, blockLabel(cur + 1)) else try self.cbz(reg, blockLabel(cur + 1));
+                    } else {
+                        try self.e.cmp(reg, zr);
+                        try vs.flush();
+                        try self.bcond(if (zero) .ne else .eq, blockLabel(cur + 1));
+                    }
+                    self.checked_growth = 0;
+                    self.checked_items = 0;
+                    self.inverted_cold_skip = true;
+                    if (index == self.next_hot_idx and self.an.blocks.items[index].carry == 0) return;
+                    return self.b(blockLabel(index));
+                }
+            }
+        }
         const dest: Label = blk: {
             const index = self.an.destBlock(target) orelse break :blk exit_invalid_jump;
             const carry = self.carryTo(index);
@@ -503,6 +541,16 @@ pub const Codegen = struct {
         const vs = &self.vs;
         // An invalid jump is an exceptional halt, which discards the stack.
         const index = self.an.destBlock(target) orelse return self.bcond(cond, exit_invalid_jump);
+        if (self.canInvertColdSkip(index)) {
+            const cur = self.cur_block_idx;
+            try vs.flush(); // Keeps the condition flags for b.cond intact.
+            self.checked_growth = 0;
+            self.checked_items = 0;
+            try self.bcond(cond.invert(), blockLabel(cur + 1));
+            self.inverted_cold_skip = true;
+            if (index == self.next_hot_idx and self.an.blocks.items[index].carry == 0) return;
+            return self.b(blockLabel(index));
+        }
         if (vs.len() > max_edge_window) {
             try vs.flush(); // Keeps the condition flags for b.cond intact.
             self.checked_growth = 0;
@@ -603,7 +651,7 @@ pub const Codegen = struct {
             return vs.beginCarried(block.min_stack, block.carry);
         }
         self.bind(blockLabel(index));
-        const continues = index > 0 and !block.is_dest and blocks[index - 1].falls_through;
+        const continues = index > 0 and !block.is_dest and !block.is_cold and !blocks[index - 1].is_cold and blocks[index - 1].falls_through;
         if (!continues) self.known_mem_bound = self.entry_mem_bound;
         if (!continues or vs.len() > max_continued_window) {
             if (continues) try vs.flush();
@@ -629,6 +677,9 @@ pub const Codegen = struct {
     fn emitBlock(self: *Codegen, index: usize) Error!void {
         const blocks = self.an.blocks.items;
         const block = blocks[index];
+        self.cur_block_idx = index;
+        self.inverted_cold_skip = false;
+        self.extra_seg_cursor = block.extra_seg_start;
         try self.enterBlock(index);
         var pc: u32 = block.start_pc;
         var segment_ended = false;
@@ -652,12 +703,24 @@ pub const Codegen = struct {
             pc = next_pc;
         }
         if (!block.falls_through) return;
+        if (self.inverted_cold_skip) return;
         if (index + 1 == blocks.len) {
             try self.vs.flush();
             return self.exitWith(.stop);
         }
+        if (blocks[index + 1].is_cold) {
+            try self.vs.flush();
+            self.checked_growth = 0;
+            self.checked_items = 0;
+            return self.b(blockLabel(index + 1));
+        }
         // A block that is not a JUMPDEST continues with this virtual stack.
         if (blocks[index + 1].is_dest) try self.leaveTo(index + 1, true);
+    }
+
+    pub fn isParamPush(self: *const Codegen, pc: u32) bool {
+        if (self.param_pushes) |mask| return mask.contains(pc);
+        return false;
     }
 
     /// Emits one instruction and returns the pc of the next one to emit. A
@@ -666,13 +729,21 @@ pub const Codegen = struct {
     fn emitInstr(self: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
         const vs = &self.vs;
         switch (instr.kind) {
-            .push => try vs.pushConst(instr.immediate(self.code)),
+            .push => if (self.isParamPush(instr.pc)) {
+                try ops.pushTemplatePush32(self, instr.pc);
+            } else {
+                try vs.pushConst(instr.immediate(self.code));
+            },
             .pc => try vs.pushConst(instr.pc),
             .pop => vs.releaseVal(try self.popVal()),
             .dup => if (!try vs.dup(instr.op - 0x7F)) return error.UnsupportedOpcode,
             .swap => if (!try vs.swap(instr.op - 0x8F)) return error.UnsupportedOpcode,
             .calldatasize => try ops.pushField(self, ctxOffset("calldata_len")),
-            .codesize => try vs.pushConst(self.code.len),
+            .codesize => if (self.is_template) {
+                try ops.pushField(self, ctxOffset("code_len"));
+            } else {
+                try vs.pushConst(self.code.len);
+            },
             .env_address, .env_word => try ops.pushEnv(self, instr),
             .env_u64 => try ops.pushField(self, instr.shape().helper),
             .msize => try ops.pushField(self, ctxOffset("memory_len")),
@@ -754,7 +825,7 @@ pub const Codegen = struct {
         const p1 = instr.next();
         if (p1 >= end_pc) return null;
         const push_instr = Instr.decode(self.code, self.kinds, p1);
-        if (push_instr.kind != .push) return null;
+        if (push_instr.kind != .push or self.isParamPush(push_instr.pc)) return null;
         const p2 = push_instr.next();
         if (p2 >= end_pc) return null;
         const shift_instr = Instr.decode(self.code, self.kinds, p2);
@@ -779,7 +850,7 @@ pub const Codegen = struct {
         const p1 = instr.next();
         if (p1 >= end_pc) return null;
         const push_instr = Instr.decode(self.code, self.kinds, p1);
-        if (push_instr.kind != .push) return null;
+        if (push_instr.kind != .push or self.isParamPush(push_instr.pc)) return null;
         const p2 = push_instr.next();
         if (p2 >= end_pc) return null;
         const and_instr = Instr.decode(self.code, self.kinds, p2);
@@ -963,9 +1034,26 @@ pub const Codegen = struct {
         }
         try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 3 * blocks.len);
         try self.prologue();
+        // Pass 1: emit all hot blocks contiguously so cold REVERT/INVALID blocks
+        // stay out of L1i and Solidity require() branches fall straight through.
         for (0..blocks.len) |index| {
+            if (blocks[index].is_cold) continue;
+            var next_hot: usize = blocks.len;
+            for (index + 1..blocks.len) |j| {
+                if (!blocks[j].is_cold) {
+                    next_hot = j;
+                    break;
+                }
+            }
+            self.next_hot_idx = next_hot;
             try self.emitBlock(index);
             if (index == 0) self.entry_mem_bound = (self.known_mem_bound + 31) & ~@as(u64, 31);
+        }
+        // Pass 2: emit outlined cold REVERT/INVALID blocks at the tail.
+        self.next_hot_idx = blocks.len;
+        for (0..blocks.len) |index| {
+            if (!blocks[index].is_cold) continue;
+            try self.emitBlock(index);
         }
         // After the last block, where no block can fall into them.
         for (self.edges.items) |edge| try self.emitEdgeStub(edge);

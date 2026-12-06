@@ -40,7 +40,7 @@ pub const Settings = struct {
     /// Calls of one code hash before it compiles; 0 and 1 compile on first use.
     hot_threshold: u32 = 2,
     /// Compiled programs kept; frequency-gated eviction replaces the coldest tail entry.
-    cache_capacity: usize = 256,
+    cache_capacity: usize = 2048,
     /// Admission policy governing when cold contracts promote to Tier 2 JIT.
     admission: root.AdmissionPolicy = .ski_rental_ticks,
     /// Minimum bytecode length eligible for Tier 2 compilation.
@@ -53,6 +53,12 @@ pub const Settings = struct {
     ski_mult_x10: u32 = 30,
     /// Effective bytecode length floor used for compile-cost estimation.
     compile_floor_bytes: u32 = 512,
+    /// Enable parameterized `PUSH32` template sharing across structural clones.
+    enable_templates: bool = true,
+    /// Background compiler worker threads (`0` = synchronous).
+    async_workers: u8 = 1,
+    /// Ski-Rental multiplier in tenths when `async_workers > 0`.
+    async_ski_mult_x10: u32 = 2,
     /// Runs of a Tier 2 program before LLVM recompiles it; 0 turns Tier 3 off.
     llvm_threshold: u32 = 0,
     /// Background Tier 3 compile threads; 0 compiles on the executing thread.
@@ -1627,10 +1633,14 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 .gas_per_byte = settings.gas_per_byte,
                 .ski_mult_x10 = settings.ski_mult_x10,
                 .compile_floor_bytes = settings.compile_floor_bytes,
+                .bg_workers = if (eager) 0 else settings.async_workers,
+                .bg_allocator = std.heap.smp_allocator,
                 .options = options,
                 // The database stores code under its keccak256.
                 .content_addressed = true,
                 .record_compile_timing = comptime EvmType.jit_audit_enabled,
+                .enable_templates = if (eager) false else settings.enable_templates,
+                .async_ski_mult_x10 = settings.async_ski_mult_x10,
                 .tier3 = tier3,
             }) catch |err| {
                 self.stats.compile_failures += 1;
@@ -1855,6 +1865,8 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             ctx.host_ctx = &state;
             ctx.memory_limit = Frame.Memory.MEMORY_LIMIT;
             ctx.instruction_budget = std.math.maxInt(u64);
+            ctx.code_ptr = code.ptr;
+            ctx.code_len = code.len;
             syncReturnDataToCtx(frame.getEvm(), &ctx);
             if (compiled.env_mask.any()) initEnvFields(compiled.env_mask, frame, &ctx);
             const rc = compiled.entry(&ctx);

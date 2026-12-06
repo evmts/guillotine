@@ -43,6 +43,7 @@ pub const async_compiler = @import("async_compiler.zig");
 pub const jit_cache = @import("jit_cache.zig");
 pub const host_trampolines = @import("host_trampolines.zig");
 pub const audit = @import("audit.zig");
+pub const template = @import("template.zig");
 /// Tier 3, the LLVM backend; `llvm.enabled` is false unless the build links LLVM.
 pub const llvm = @import("tier3/root.zig");
 
@@ -135,6 +136,10 @@ pub const JitContext = extern struct {
     /// Byte length of the latest child call/create return data buffer,
     /// refreshed after every call/create trampoline so RETURNDATASIZE is inline.
     returndata_len: usize = 0,
+    /// Live bytecode pointer and length of the executing frame, used by
+    /// parameterized template programs (`PUSH32` immutable loads and `CODESIZE`).
+    code_ptr: ?[*]const u8 = null,
+    code_len: usize = 0,
 };
 
 comptime {
@@ -298,5 +303,6 @@ test {
     _ = host_trampolines;
     _ = helpers;
     _ = audit;
+    _ = template;
     _ = llvm;
 }

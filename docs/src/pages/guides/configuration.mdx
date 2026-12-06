@@ -56,10 +56,13 @@ Verified against `src/evm_config.zig`.
 | `enable_keccak_cache` | `false` | Opt-in bounded thread-local Keccak-256 cache for inputs `≤ 128` bytes (`src/instructions/keccak_cache.zig`). |
 | `jit_admission` | `.ski_rental_ticks` | Tier 2 promotion policy: `.ski_rental_ticks` (self-calibrating online Ski-Rental using exclusive hardware ticks), `.self_gas` (deterministic exclusive self-gas budget), or `.call_count` (legacy invocation counter). |
 | `jit_hot_threshold` | `2` (`u32`) | Minimum invocations of a code hash before Tier 2 compiles it (`0` or `1` forces eager `.call_count` compilation on first use with no minimum code size). |
-| `jit_cache_capacity` | `256` | Maximum compiled native JIT programs retained per `Evm` (frequency-gated TinyLFU eviction from the LRU tail). |
+| `jit_cache_capacity` | `2048` | Maximum compiled native JIT programs retained per `Evm` (frequency-gated TinyLFU eviction from the LRU tail). |
 | `jit_min_code_bytes` | `256` (`u32`) | Minimum bytecode size eligible for Tier 2 compilation in work-budget modes (skips tiny forwarding proxies/stubs). |
-| `jit_ski_mult_x10` | `30` (`u32`) | Break-even multiplier in tenths for `.ski_rental_ticks` (`30` = `3.0×` estimated compile time). |
+| `jit_ski_mult_x10` | `30` (`u32`) | Synchronous break-even multiplier in tenths for `.ski_rental_ticks` (`30` = `3.0×` estimated compile time when `jit_async_workers == 0`). |
 | `jit_compile_floor_bytes` | `512` (`u32`) | Effective bytecode length floor used for compile-cost estimation so tiny system contracts cannot compile on trivial accumulated work. |
+| `jit_enable_templates` | `true` | Shares one parameterized native template across structural `PUSH32`-immutable and CBOR-only factory clones (e.g. Uniswap V3 pools, vaults) so new clones execute natively on call #1. |
+| `jit_async_workers` | `1` (`u8`) | Priority background compiler worker threads (`0` = synchronous single-threaded; `1..8` = non-blocking off-thread `NativeBytes` compilation). |
+| `jit_async_ski_mult_x10` | `2` (`u32`) | Aggressive Ski-Rental multiplier in tenths when `jit_async_workers > 0` (`2` = `0.2×` estimated compile time; safe with zero foreground compile stall). |
 | `jit_gas_min` / `jit_gas_per_byte` | `500_000` / `512` | Base and per-byte exclusive self-gas thresholds for `.self_gas` admission. |
 | `enable_jit_audit` | `false` | Comptime-gated per-frame exclusive timing and JIT compilation audit recorder (`zig build bench-jit-audit`). Zero overhead when `false`. |
 | `vector_length` | `0` | SIMD width; `0` auto-detects for the target. |

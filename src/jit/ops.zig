@@ -46,6 +46,20 @@ pub fn pushEnv(cg: *Codegen, instr: Instr) Error!void {
     try vs.pushLimbs(limbs);
 }
 
+/// Loads a parameterized 32-byte big-endian `PUSH32` immediate directly from
+/// `[ctx.code_ptr + pc + 1]` and byte-reverses each 64-bit limb into `vs`.
+pub fn pushTemplatePush32(cg: *Codegen, pc: u32) Error!void {
+    const vs = &cg.vs;
+    var limbs: Limbs = vstack.zero_limbs;
+    for (&limbs) |*reg| reg.* = try vs.alloc();
+    try cg.e.ldr(vstack.T.c, R.ctx, lower.ctxOffset("code_ptr"));
+    try vs.addOffset(vstack.T.c, vstack.T.c, @intCast(pc + 1));
+    try cg.e.ldp(limbs[3], limbs[2], vstack.T.c, 0, .offset);
+    try cg.e.ldp(limbs[1], limbs[0], vstack.T.c, 16, .offset);
+    inline for (0..4) |i| try cg.e.rev(limbs[i], limbs[i]);
+    try vs.pushLimbs(limbs);
+}
+
 pub fn powerOfTwo(value: u256) ?u8 {
     if (value == 0 or value & (value - 1) != 0) return null;
     return @intCast(@ctz(value));
@@ -435,7 +449,7 @@ pub fn fusedBranch(cg: *const Codegen, start: u32, end_pc: u32) ?Fused {
             pc = instr.next();
             continue;
         }
-        if (instr.kind != .push or instr.next() >= end_pc) return null;
+        if (instr.kind != .push or cg.isParamPush(instr.pc) or instr.next() >= end_pc) return null;
         const jumpi = Instr.decode(cg.code, cg.kinds, instr.next());
         if (jumpi.kind != .jumpi) return null;
         return .{ .inverted = inverted, .target = instr.immediate(cg.code), .next_pc = jumpi.next() };

@@ -20,14 +20,50 @@ const std = @import("std");
 const builtin = @import("builtin");
 const compiler = @import("compiler.zig");
 const options_mod = @import("options.zig");
+const template = @import("template.zig");
+const audit = @import("audit.zig");
 
 const Atomic = std.atomic.Value;
 const Options = options_mod.Options;
+
+inline fn readTicks() u64 {
+    return switch (comptime builtin.cpu.arch) {
+        .x86_64 => blk: {
+            var lo: u32 = undefined;
+            var hi: u32 = undefined;
+            asm volatile ("rdtsc"
+                : [lo] "={eax}" (lo),
+                  [hi] "={edx}" (hi),
+            );
+            break :blk (@as(u64, hi) << 32) | lo;
+        },
+        .aarch64 => asm volatile ("mrs %[ret], cntvct_el0"
+            : [ret] "=r" (-> u64),
+        ),
+        else => audit.nowNs(),
+    };
+}
 
 pub const max_workers: usize = 8;
 pub const default_queue_capacity: usize = 256;
 const worker_stack_size: usize = 4 * 1024 * 1024;
 const scratch_retain_limit: usize = 2 * 1024 * 1024;
+
+pub const JobSpec = struct {
+    hash: [32]u8,
+    tag: u64,
+    hot_tag: u64,
+    options: Options,
+    options_bits: u64,
+    hits: u32,
+    work_per_hit: u32 = 1,
+    priority: u64 = 0,
+    is_template: bool = false,
+    family_idx: u16 = template.none_u16,
+    param_mask: template.ParamMask = .{},
+    record_ticks: bool = false,
+    record_compile_timing: bool = false,
+};
 
 pub const Job = struct {
     hash: [32]u8,
@@ -36,6 +72,13 @@ pub const Job = struct {
     options: Options,
     options_bits: u64,
     hits: u32,
+    work_per_hit: u32 = 1,
+    priority: u64 = 0,
+    is_template: bool = false,
+    family_idx: u16 = template.none_u16,
+    param_mask: template.ParamMask = .{},
+    record_ticks: bool = false,
+    record_compile_timing: bool = false,
     code_copy: []u8,
 
     pub fn deinit(self: *Job, allocator: std.mem.Allocator) void {
@@ -51,6 +94,12 @@ pub const Result = struct {
     options: Options,
     options_bits: u64,
     hits: u32,
+    work_per_hit: u32 = 1,
+    is_template: bool = false,
+    family_idx: u16 = template.none_u16,
+    param_mask: template.ParamMask = .{},
+    compile_ticks: u64 = 0,
+    compile_ns: u64 = 0,
     code_copy: []u8,
     native: ?compiler.NativeBytes,
     failed: bool = false,
@@ -71,6 +120,9 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
     pub fn submit(_: *@This(), _: [32]u8, _: u64, _: u64, _: Options, _: u64, _: u32, _: []const u8) bool {
         return false;
     }
+    pub fn submitEx(_: *@This(), _: JobSpec, _: []const u8) bool {
+        return false;
+    }
     pub fn hasCompleted(_: *const @This()) bool {
         return false;
     }
@@ -85,7 +137,6 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
 
     lock: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,
     pending: std.ArrayList(Job) = .empty,
-    pending_head: usize = 0,
     completed: std.ArrayList(Result) = .empty,
     /// Number of accepted in-flight jobs whose completion slots are already reserved
     /// in `completed` capacity, guaranteeing `pushResult` never allocates or fails.
@@ -133,7 +184,7 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
         _ = self.work_seq.fetchAdd(1, .release);
         io().futexWake(u32, &self.work_seq.raw, std.math.maxInt(u32));
         for (self.threads) |thread| thread.join();
-        for (self.pending.items[self.pending_head..]) |*job| job.deinit(self.allocator);
+        for (self.pending.items) |*job| job.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         for (self.completed.items) |*res| res.deinit(self.allocator);
         self.completed.deinit(self.allocator);
@@ -165,14 +216,26 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
         hits: u32,
         code: []const u8,
     ) bool {
+        return self.submitEx(.{
+            .hash = hash,
+            .tag = tag,
+            .hot_tag = hot_tag,
+            .options = options,
+            .options_bits = options_bits,
+            .hits = hits,
+        }, code);
+    }
+
+    /// Priority- and template-aware job submission. Returns `false` if the queue
+    /// is full or allocation fails; never blocks the execution thread.
+    pub fn submitEx(self: *Self, spec: JobSpec, code: []const u8) bool {
         if (self.in_flight.load(.acquire) >= self.queue_cap) return false;
         const code_copy = self.allocator.dupe(u8, code) catch {
             _ = self.submit_failures.fetchAdd(1, .monotonic);
             return false;
         };
         acquire(&self.lock);
-        const queued = self.pending.items.len - self.pending_head;
-        if (queued >= self.queue_cap) {
+        if (self.pending.items.len >= self.queue_cap) {
             self.lock.unlock();
             self.allocator.free(code_copy);
             return false;
@@ -186,12 +249,19 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
             return false;
         };
         self.pending.append(self.allocator, .{
-            .hash = hash,
-            .tag = tag,
-            .hot_tag = hot_tag,
-            .options = options,
-            .options_bits = options_bits,
-            .hits = hits,
+            .hash = spec.hash,
+            .tag = spec.tag,
+            .hot_tag = spec.hot_tag,
+            .options = spec.options,
+            .options_bits = spec.options_bits,
+            .hits = spec.hits,
+            .work_per_hit = spec.work_per_hit,
+            .priority = spec.priority,
+            .is_template = spec.is_template,
+            .family_idx = spec.family_idx,
+            .param_mask = spec.param_mask,
+            .record_ticks = spec.record_ticks,
+            .record_compile_timing = spec.record_compile_timing,
             .code_copy = code_copy,
         }) catch {
             self.lock.unlock();
@@ -234,19 +304,17 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
     fn popJob(self: *Self) ?Job {
         acquire(&self.lock);
         defer self.lock.unlock();
-        if (self.pending_head >= self.pending.items.len) return null;
-        const job = self.pending.items[self.pending_head];
-        self.pending_head += 1;
-        if (self.pending_head == self.pending.items.len) {
-            self.pending.clearRetainingCapacity();
-            self.pending_head = 0;
-        } else if (self.pending_head >= 64 and self.pending_head * 2 >= self.pending.items.len) {
-            const rem = self.pending.items.len - self.pending_head;
-            std.mem.copyForwards(Job, self.pending.items[0..rem], self.pending.items[self.pending_head..]);
-            self.pending.items.len = rem;
-            self.pending_head = 0;
+        const items = self.pending.items;
+        if (items.len == 0) return null;
+        var best_idx: usize = 0;
+        var best_prio: u64 = items[0].priority;
+        for (items[1..], 1..) |job, idx| {
+            if (job.priority > best_prio) {
+                best_prio = job.priority;
+                best_idx = idx;
+            }
         }
-        return job;
+        return self.pending.swapRemove(best_idx);
     }
 
     fn pushResult(self: *Self, result: Result) void {
@@ -265,16 +333,30 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
             const seq = self.work_seq.load(.acquire);
             if (self.popJob()) |job| {
                 var failed = false;
-                const native = compiler.assembleNativeBytes(
-                    self.allocator,
-                    scratch.allocator(),
-                    job.code_copy,
-                    job.options,
-                ) catch blk: {
+                const t0: u64 = if (job.record_compile_timing) audit.nowNs() else 0;
+                const tick0: u64 = if (job.record_ticks) readTicks() else 0;
+                const native = (if (job.is_template)
+                    compiler.assembleTemplateNativeBytes(
+                        self.allocator,
+                        scratch.allocator(),
+                        job.code_copy,
+                        job.options,
+                        &job.param_mask,
+                        true,
+                    )
+                else
+                    compiler.assembleNativeBytes(
+                        self.allocator,
+                        scratch.allocator(),
+                        job.code_copy,
+                        job.options,
+                    )) catch blk: {
                     failed = true;
                     _ = self.compile_failures.fetchAdd(1, .monotonic);
                     break :blk null;
                 };
+                const compile_ticks: u64 = if (job.record_ticks and native != null and !failed) readTicks() -| tick0 else 0;
+                const compile_ns: u64 = if (job.record_compile_timing and native != null and !failed) audit.nowNs() -| t0 else 0;
                 _ = scratch.reset(.{ .retain_with_limit = scratch_retain_limit });
                 self.pushResult(.{
                     .hash = job.hash,
@@ -283,6 +365,12 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
                     .options = job.options,
                     .options_bits = job.options_bits,
                     .hits = job.hits,
+                    .work_per_hit = job.work_per_hit,
+                    .is_template = job.is_template,
+                    .family_idx = job.family_idx,
+                    .param_mask = job.param_mask,
+                    .compile_ticks = compile_ticks,
+                    .compile_ns = compile_ns,
                     .code_copy = job.code_copy,
                     .native = native,
                     .failed = failed,

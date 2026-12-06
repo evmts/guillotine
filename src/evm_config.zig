@@ -254,7 +254,7 @@ pub const EvmConfig = struct {
 
     /// Compiled programs kept per `Evm`; frequency-gated eviction replaces the
     /// coldest unpinned entry from the LRU tail.
-    jit_cache_capacity: usize = 256,
+    jit_cache_capacity: usize = 2048,
 
     /// Admission policy governing when cold contracts promote to Tier 2 JIT.
     jit_admission: @import("jit/jit_cache.zig").AdmissionPolicy = .ski_rental_ticks,
@@ -275,6 +275,18 @@ pub const EvmConfig = struct {
 
     /// Effective bytecode length floor used for compile-cost estimation.
     jit_compile_floor_bytes: u32 = 512,
+
+    /// Share one parameterized native template across structural `PUSH32`-immutable
+    /// and CBOR-only contract clones (e.g. Uniswap V3 pools, vaults, factory clones).
+    jit_enable_templates: bool = true,
+
+    /// Background compiler worker threads (`0` = synchronous single-threaded;
+    /// `1..8` = non-blocking priority background compilation pool).
+    jit_async_workers: u8 = 1,
+
+    /// Aggressive Ski-Rental multiplier in tenths when `jit_async_workers > 0`
+    /// (`2` = 0.2x estimated compile ticks; safe because foreground compile stall is 0).
+    jit_async_ski_mult_x10: u32 = 2,
 
     /// Comptime-gated per-frame exclusive timing and JIT compilation audit recorder.
     /// Zero bytes and zero instructions when false (the default).

@@ -26,6 +26,7 @@ const async_compiler = @import("async_compiler.zig");
 const jit_mem = @import("jit_mem.zig");
 const options_mod = @import("options.zig");
 const audit = @import("audit.zig");
+const template = @import("template.zig");
 const llvm = @import("tier3/root.zig");
 
 const log = std.log.scoped(.jit_cache);
@@ -119,6 +120,13 @@ pub const Config = struct {
     content_addressed: bool = false,
     /// When true, records `last_compile_ns` around cold compilations (used by JIT audit).
     record_compile_timing: bool = false,
+    /// When true, detects structural `PUSH32`-immutable / CBOR clone families,
+    /// pools their admission work, compiles one shared parameterized template per
+    /// family, and binds subsequent clones on call #1 with zero per-clone compiles.
+    enable_templates: bool = false,
+    /// Aggressive Ski-Rental multiplier in tenths when `bg_workers > 0`
+    /// (`2` = 0.2x estimated compile ticks; safe because foreground compile stall is 0).
+    async_ski_mult_x10: u32 = 2,
     /// Tier 3 (LLVM) promotion of compiled programs. Ignored unless the build
     /// links LLVM (`llvm.enabled`) and the backend maps native code.
     tier3: llvm.Config = .{},
@@ -195,8 +203,9 @@ const none = std.math.maxInt(u32);
 /// Per compiled entry: its neighbours in the recency list and its index slot.
 const Link = struct { newer: u32, older: u32, slot: u32 };
 /// Direct-mapped recent-hit cache slot storing the tag alongside the entry index
-/// so misses reject in L1 without dereferencing `entries[idx]`.
-const RecentSlot = struct { tag: u64 = 0, idx: u32 = none };
+/// (or template alias index when `is_alias` is true) so misses reject in L1
+/// without dereferencing `entries[idx]`.
+const RecentSlot = struct { tag: u64 = 0, idx: u32 = none, is_alias: bool = false };
 /// 4 ways × 16 bytes = one 64-byte cache line per hotness set.
 const hot_ways = 4;
 const HotSlot = struct {
@@ -227,10 +236,14 @@ pub fn Cache(comptime Backend: type) type {
         slots: []u32,
         /// Entries `[0..count)` hold allocated slots; live compiled programs have `live == true`.
         entries: []Entry,
+        /// Per-entry generation counter bumped on eviction for O(1) template alias validation.
+        entry_gens: []u32,
         /// Recency list threaded through live compiled entries, and each entry's slot.
         links: []Link,
         /// Separate 4-way set-associative directory for cold/ineligible hit tracking.
         hot_sets: []HotSet,
+        /// Optional structural clone template directory and alias table.
+        templates: ?template.TemplateStore = null,
         /// 64 minus log2 of the compiled index slot count.
         home_shift: u6,
         /// Mask for `hot_sets` indexing (`hot_sets.len - 1`).
@@ -263,6 +276,9 @@ pub fn Cache(comptime Backend: type) type {
         compile_attempts: u64 = 0,
         evictions: u64 = 0,
         admission_rejects: u64 = 0,
+        template_compiles: u64 = 0,
+        template_binds: u64 = 0,
+        template_widens: u64 = 0,
         last_compile_ns: u64 = 0,
         last_native_len: u32 = 0,
         last_mapped_len: u32 = 0,
@@ -299,6 +315,8 @@ pub fn Cache(comptime Backend: type) type {
             /// evicted, so its code stays mapped while it executes.
             pins: u32 = 0,
             live: bool = false,
+            /// True when this entry's native code is a shared parameterized template.
+            is_template: bool = false,
             tier3: Tier3State = .cold,
             /// Recent native runs, halved by every aging sweep, for the Tier 3
             /// threshold. `hits` is in the admission policy's work units.
@@ -323,12 +341,23 @@ pub fn Cache(comptime Backend: type) type {
             @memset(slots, 0);
             const entries = try allocator.alloc(Entry, config.capacity);
             errdefer allocator.free(entries);
+            const entry_gens = try allocator.alloc(u32, config.capacity);
+            errdefer allocator.free(entry_gens);
+            @memset(entry_gens, 1);
             const links = try allocator.alloc(Link, config.capacity);
             errdefer allocator.free(links);
             const hot_sets = try allocator.alloc(HotSet, hot_set_count);
             errdefer allocator.free(hot_sets);
             @memset(hot_sets, @as(HotSet, @splat(.{})));
-            const decay_interval: u32 = @intCast(@max(hot_set_count * 64, 131_072));
+            var templates: ?template.TemplateStore = if (config.enable_templates and comptime Backend == NativeBackend)
+                try template.TemplateStore.init(allocator)
+            else
+                null;
+            errdefer if (templates) |*tpl| tpl.deinit();
+            // Keep TinyLFU / work-budget aging half-life independent of cache capacity
+            // so enlarging `capacity` (e.g. 256 -> 2048) never slows down aging and
+            // admits lukewarm contracts that would otherwise have decayed away.
+            const decay_interval: u32 = 131_072;
             const tier3 = try startTier3(config);
             errdefer if (comptime tiered) {
                 if (tier3) |service| service.destroy();
@@ -352,8 +381,10 @@ pub fn Cache(comptime Backend: type) type {
                 .tags = tags,
                 .slots = slots,
                 .entries = entries,
+                .entry_gens = entry_gens,
                 .links = links,
                 .hot_sets = hot_sets,
+                .templates = templates,
                 .scratch = std.heap.ArenaAllocator.init(allocator),
                 .exec_pool = jit_mem.ExecPool.init(allocator),
                 .async_pool = pool,
@@ -389,10 +420,15 @@ pub fn Cache(comptime Backend: type) type {
                 pool.deinit();
                 self.async_pool = null;
             }
-            for (self.drain_buf.items) |*res| res.deinit(self.allocator);
+            const bg_alloc = self.bgAllocator();
+            for (self.drain_buf.items) |*res| res.deinit(bg_alloc);
             self.drain_buf.deinit(self.allocator);
             for (self.entries[0..self.count]) |*entry| {
                 if (entry.live) self.release(entry);
+            }
+            if (self.templates) |*tpl| {
+                tpl.deinit();
+                self.templates = null;
             }
             if (comptime tiered) {
                 if (self.tier3) |service| service.destroy();
@@ -403,6 +439,7 @@ pub fn Cache(comptime Backend: type) type {
             self.allocator.free(self.tags);
             self.allocator.free(self.slots);
             self.allocator.free(self.entries);
+            self.allocator.free(self.entry_gens);
             self.allocator.free(self.links);
             self.allocator.free(self.hot_sets);
             self.count = 0;
@@ -505,12 +542,16 @@ pub fn Cache(comptime Backend: type) type {
             if (self.oldest == none) self.oldest = number;
         }
 
-        fn promote(self: *Self, number: u32, tag: u64) void {
+        fn promoteRecencyOnly(self: *Self, number: u32) void {
             if (self.newest != number) {
                 self.unlink(number);
                 self.linkNewest(number);
             }
-            self.recent[self.entries[number].hash[0] & 63] = .{ .tag = tag, .idx = number };
+        }
+
+        fn promote(self: *Self, number: u32, tag: u64) void {
+            self.promoteRecencyOnly(number);
+            self.recent[self.entries[number].hash[0] & 63] = .{ .tag = tag, .idx = number, .is_alias = false };
         }
 
         fn hotSet(self: *Self, htag: u64) *HotSet {
@@ -558,6 +599,14 @@ pub fn Cache(comptime Backend: type) type {
 
             const options_bits = options.bits();
             const htag = makeHotTag(hash, options_bits);
+            if (self.templates) |*tpl| {
+                tpl.recordWorkByHtag(
+                    htag,
+                    work_delta,
+                    self_gas,
+                    self.config.admission == .ski_rental_ticks and self.ticks_per_byte_q8 == 0,
+                );
+            }
             const set = self.hotSet(htag);
             var victim_way: usize = 0;
             var victim_score: u32 = std.math.maxInt(u32);
@@ -692,6 +741,7 @@ pub fn Cache(comptime Backend: type) type {
                         if (slot.tag != 0) slot.hits >>= 1;
                     }
                 }
+                if (self.templates) |*tpl| tpl.decay();
             }
         }
 
@@ -728,7 +778,9 @@ pub fn Cache(comptime Backend: type) type {
             const htag = victim.hot_tag;
             const decayed = victim.hits >> 1;
             const rslot = victim.hash[0] & 63;
-            if (self.recent[rslot].idx == number) self.recent[rslot] = .{};
+            if (!self.recent[rslot].is_alias and self.recent[rslot].idx == number) self.recent[rslot] = .{};
+            self.entry_gens[number] +%= 1;
+            if (self.entry_gens[number] == 0) self.entry_gens[number] = 1;
             self.removeSlot(self.links[number].slot);
             self.unlink(number);
             self.release(victim);
@@ -825,7 +877,7 @@ pub fn Cache(comptime Backend: type) type {
 
         fn findCompiled(self: *const Self, tag: u64, hash: *const [32]u8, options_bits: u64) ?u32 {
             const rec = self.recent[hash[0] & 63];
-            if (rec.idx != none and rec.tag == tag) {
+            if (!rec.is_alias and rec.idx != none and rec.tag == tag) {
                 const entry = &self.entries[rec.idx];
                 if (entry.live and entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) {
                     @branchHint(.likely);
@@ -834,6 +886,41 @@ pub fn Cache(comptime Backend: type) type {
             }
             const slot = self.findSlot(tag, hash, options_bits) orelse return null;
             return self.slots[slot] - 1;
+        }
+
+        fn findCompiledAlias(
+            self: *const Self,
+            tag: u64,
+            hash: *const [32]u8,
+            options_bits: u64,
+            code_len: usize,
+        ) ?template.TemplateStore.AliasHit {
+            const tpl = if (self.templates) |*t| t else return null;
+            if (!tpl.mayHaveAlias(tag)) return null;
+            const rec = self.recent[hash[0] & 63];
+            if (rec.is_alias and rec.idx != none and rec.tag == tag) {
+                const a = &tpl.aliases[rec.idx];
+                if (a.entry_idx != none and a.entry_idx < self.count and
+                    self.entries[a.entry_idx].live and
+                    a.options_bits == options_bits and a.code_len == code_len and
+                    self.entry_gens[a.entry_idx] == a.entry_gen and std.mem.eql(u8, &a.hash, hash))
+                {
+                    @branchHint(.likely);
+                    return .{
+                        .alias_idx = rec.idx,
+                        .entry_idx = a.entry_idx,
+                        .entry_gen = a.entry_gen,
+                        .family_idx = a.family_idx,
+                    };
+                }
+            }
+            const hit = tpl.findAlias(hash, options_bits, code_len) orelse return null;
+            if (hit.entry_idx >= self.count or !self.entries[hit.entry_idx].live or
+                self.entry_gens[hit.entry_idx] != hit.entry_gen)
+            {
+                return null;
+            }
+            return hit;
         }
 
         /// `lookupWith` under the cache's configured options using precomputed `default_options_bits`.
@@ -863,9 +950,6 @@ pub fn Cache(comptime Backend: type) type {
             options_bits: u64,
         ) Backend.Error!?*const Backend.Program {
             if (comptime !Backend.available) return null;
-            if (self.async_pool) |pool| {
-                if (pool.hasCompleted()) self.drainCompleted(pool);
-            }
             self.maybeDecay();
             if (comptime tiered) self.installFinished();
             const tag = makeTag(hash, options_bits);
@@ -879,6 +963,14 @@ pub fn Cache(comptime Backend: type) type {
                     entry.runs +|= 1;
                     if (entry.tier3 == .cold) self.considerTier3(entry, code, options);
                 }
+                return &entry.program;
+            }
+            if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
+                @branchHint(.likely);
+                self.promoteRecencyOnly(hit.entry_idx);
+                self.recent[hash[0] & 63] = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+                const entry = &self.entries[hit.entry_idx];
+                entry.hits +|= entry.work_per_hit;
                 return &entry.program;
             }
             return self.lookupMiss(tag, hash, code, options, options_bits);
@@ -950,10 +1042,142 @@ pub fn Cache(comptime Backend: type) type {
             self.drain_buf.clearRetainingCapacity();
         }
 
+        fn makeTemplateHash(fam_key: u64, options_bits: u64) [32]u8 {
+            var h: [32]u8 = @splat(0xFF);
+            std.mem.writeInt(u64, h[0..8], fam_key, .little);
+            std.mem.writeInt(u64, h[8..16], options_bits, .little);
+            return h;
+        }
+
         fn installAsyncResult(self: *Self, res: *async_compiler.Result) void {
             if (comptime Backend != NativeBackend) return;
             const bg_alloc = self.bgAllocator();
             self.compile_attempts += 1;
+            if (res.is_template) {
+                if (self.templates) |*tpl| {
+                    if (res.family_idx < tpl.family_count) {
+                        const fam = &tpl.families[res.family_idx];
+                        fam.queued = false;
+                        if (res.failed or res.native == null) {
+                            if (res.failed) {
+                                self.async_compile_failures += 1;
+                                log.warn("async JIT template compilation failed; marking family ineligible", .{});
+                            }
+                            fam.ineligible = true;
+                            res.deinit(bg_alloc);
+                            return;
+                        }
+                        const native = res.native.?;
+                        if (self.config.admission == .ski_rental_ticks and res.compile_ticks > 0) {
+                            self.updateCompileCalibration(res.code_copy.len, res.compile_ticks);
+                        }
+                        if (self.config.max_code_bytes > 0 and native.code.len > self.config.max_code_bytes) {
+                            fam.ineligible = true;
+                            res.deinit(bg_alloc);
+                            self.admission_rejects += 1;
+                            return;
+                        }
+                        const resident = fam.entry_idx != template.none_u32 and
+                            fam.entry_idx < self.count and
+                            self.entries[fam.entry_idx].live and
+                            self.entry_gens[fam.entry_idx] == fam.entry_gen;
+                        if (resident) {
+                            const entry = &self.entries[fam.entry_idx];
+                            if (entry.pins != 0) {
+                                // A nested frame is executing this template; defer swap until unpinned.
+                                fam.pending_widen = true;
+                                fam.pending_mask = res.param_mask;
+                                res.deinit(bg_alloc);
+                                return;
+                            }
+                            var widened = compiler.mapProgram(native.code, native.built, res.options, &self.exec_pool) catch |err| {
+                                self.async_compile_failures += 1;
+                                log.warn("async JIT template mapProgram failed: {s}", .{@errorName(err)});
+                                res.deinit(bg_alloc);
+                                return;
+                            };
+                            const old_bytes = Backend.byteSize(&entry.program);
+                            const new_bytes = Backend.byteSize(&widened);
+                            if (new_bytes > old_bytes) {
+                                entry.pins +|= 1;
+                                const room = self.makeByteRoom(new_bytes - old_bytes, entry.hits);
+                                entry.pins -|= 1;
+                                if (!room) {
+                                    Backend.destroy(&widened, self.allocator);
+                                    res.deinit(bg_alloc);
+                                    self.admission_rejects += 1;
+                                    return;
+                                }
+                            }
+                            if (self.config.record_compile_timing) {
+                                self.last_compile_ns = res.compile_ns;
+                                self.last_native_len = @intCast(@min(widened.native_len, std.math.maxInt(u32)));
+                                self.last_mapped_len = @intCast(@min(widened.mem.code_len, std.math.maxInt(u32)));
+                            }
+                            Backend.destroy(&entry.program, self.allocator);
+                            entry.program = widened;
+                            self.total_code_bytes = (self.total_code_bytes -| old_bytes) + new_bytes;
+                            fam.param_mask = res.param_mask;
+                            fam.pending_widen = false;
+                            self.compiles += 1;
+                            self.template_widens += 1;
+                            self.async_completions += 1;
+                            res.deinit(bg_alloc);
+                            return;
+                        }
+                        const tpl_hash = makeTemplateHash(fam.key, res.options_bits);
+                        const tpl_tag = makeTag(&tpl_hash, res.options_bits);
+                        if (self.findCompiled(tpl_tag, &tpl_hash, res.options_bits) != null) {
+                            res.deinit(bg_alloc);
+                            return;
+                        }
+                        if (self.config.max_code_bytes > 0 and !self.canAdmitBytes(native.code.len, res.hits)) {
+                            res.deinit(bg_alloc);
+                            self.admission_rejects += 1;
+                            return;
+                        }
+                        var program = compiler.mapProgram(native.code, native.built, res.options, &self.exec_pool) catch |err| {
+                            self.async_compile_failures += 1;
+                            log.warn("async JIT template mapProgram failed: {s}", .{@errorName(err)});
+                            res.deinit(bg_alloc);
+                            return;
+                        };
+                        const prog_bytes = Backend.byteSize(&program);
+                        if (!self.makeByteRoom(prog_bytes, res.hits)) {
+                            Backend.destroy(&program, self.allocator);
+                            if (self.config.max_code_bytes > 0 and prog_bytes > self.config.max_code_bytes) {
+                                fam.ineligible = true;
+                            }
+                            res.deinit(bg_alloc);
+                            self.admission_rejects += 1;
+                            return;
+                        }
+                        const idx = self.acquireEntrySlot(res.hits) orelse {
+                            Backend.destroy(&program, self.allocator);
+                            res.deinit(bg_alloc);
+                            self.admission_rejects += 1;
+                            return;
+                        };
+                        if (self.config.record_compile_timing) {
+                            self.last_compile_ns = res.compile_ns;
+                            self.last_native_len = @intCast(@min(program.native_len, std.math.maxInt(u32)));
+                            self.last_mapped_len = @intCast(@min(program.mem.code_len, std.math.maxInt(u32)));
+                        }
+                        const body_len = res.code_copy.len;
+                        res.deinit(bg_alloc);
+                        self.commitEntry(idx, tpl_tag, tpl_hash, res.options_bits, res.hot_tag, res.hits, res.work_per_hit, program, &.{}, body_len, true);
+                        fam.entry_idx = idx;
+                        fam.entry_gen = self.entry_gens[idx];
+                        fam.param_mask = res.param_mask;
+                        fam.pending_widen = false;
+                        self.template_compiles += 1;
+                        self.async_completions += 1;
+                        return;
+                    }
+                }
+                res.deinit(bg_alloc);
+                return;
+            }
             if (self.findHotSlot(res.hot_tag)) |slot| {
                 slot.queued = false;
                 if (res.native == null) slot.ineligible = true;
@@ -968,6 +1192,9 @@ pub fn Cache(comptime Backend: type) type {
                 res.deinit(bg_alloc);
                 return;
             };
+            if (self.config.admission == .ski_rental_ticks and res.compile_ticks > 0) {
+                self.updateCompileCalibration(res.code_copy.len, res.compile_ticks);
+            }
             if (self.findCompiled(res.tag, &res.hash, res.options_bits) != null) {
                 res.deinit(bg_alloc);
                 return;
@@ -1013,6 +1240,11 @@ pub fn Cache(comptime Backend: type) type {
                 self.admission_rejects += 1;
                 return;
             };
+            if (self.config.record_compile_timing) {
+                self.last_compile_ns = res.compile_ns;
+                self.last_native_len = @intCast(@min(program.native_len, std.math.maxInt(u32)));
+                self.last_mapped_len = @intCast(@min(program.mem.code_len, std.math.maxInt(u32)));
+            }
             const code_len = res.code_copy.len;
             const owned_code: []const u8 = if (self.config.content_addressed) blk: {
                 bg_alloc.free(res.code_copy);
@@ -1038,7 +1270,7 @@ pub fn Cache(comptime Backend: type) type {
                 slot.hits = 0;
                 slot.calls = 0;
             }
-            self.commitEntry(idx, res.tag, res.hash, res.options_bits, res.hot_tag, res.hits, 1, program, owned_code, code_len);
+            self.commitEntry(idx, res.tag, res.hash, res.options_bits, res.hot_tag, res.hits, res.work_per_hit, program, owned_code, code_len, false);
             self.async_completions += 1;
         }
 
@@ -1054,6 +1286,7 @@ pub fn Cache(comptime Backend: type) type {
             program: Backend.Program,
             owned_code: []const u8,
             code_len: usize,
+            is_template: bool,
         ) void {
             self.total_code_bytes += Backend.byteSize(&program);
             self.entries[idx] = .{
@@ -1066,12 +1299,249 @@ pub fn Cache(comptime Backend: type) type {
                 .code = owned_code,
                 .code_len = code_len,
                 .live = true,
+                .is_template = is_template,
             };
             self.insertSlot(tag, idx);
             self.linkNewest(idx);
-            self.recent[hash[0] & 63] = .{ .tag = tag, .idx = idx };
+            if (!is_template) {
+                self.recent[hash[0] & 63] = .{ .tag = tag, .idx = idx, .is_alias = false };
+            }
             self.compiled_count += 1;
             self.compiles += 1;
+        }
+
+        fn pooledWorkMeetsThreshold(self: *const Self, code_len: usize, pooled_hits: u32, pooled_calls: u32) bool {
+            const min_prior_calls: u32 = self.config.hot_threshold -| 1;
+            const is_async = self.async_pool != null;
+            switch (self.config.admission) {
+                .call_count => {
+                    const size_penalty: u32 = if (self.config.bytes_per_hit > 0)
+                        @intCast(code_len / self.config.bytes_per_hit)
+                    else
+                        0;
+                    const eff_threshold: u32 = self.config.hot_threshold +| size_penalty;
+                    return pooled_calls >= eff_threshold or pooled_hits >= eff_threshold;
+                },
+                .self_gas => {
+                    if (pooled_calls < min_prior_calls) return false;
+                    const eff_len: u64 = @max(code_len, self.config.compile_floor_bytes);
+                    const full_req: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
+                    const req_work_u64: u64 = if (is_async) full_req >> 2 else full_req;
+                    const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
+                    return pooled_hits >= req_work;
+                },
+                .ski_rental_ticks => {
+                    if (pooled_calls < min_prior_calls) return false;
+                    if (self.ticks_per_byte_q8 == 0) {
+                        return pooled_calls >= (if (is_async) @as(u32, 2) else @as(u32, 64));
+                    }
+                    const eff_len: u64 = @max(code_len, self.config.compile_floor_bytes);
+                    const est_comp_units: u64 = (@as(u64, self.ticks_per_byte_q8) * eff_len) >> 8;
+                    // Templates amortize one compile across an entire clone family; in async
+                    // mode enqueue eagerly once the family shows real work.
+                    const mult_x10: u32 = if (is_async) @max(self.config.async_ski_mult_x10 / 2, 1) else self.config.ski_mult_x10;
+                    const req_work_u64: u64 = (est_comp_units * mult_x10) / 10;
+                    const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
+                    return pooled_hits >= req_work;
+                },
+            }
+        }
+
+        fn tryTemplateMiss(
+            self: *Self,
+            tag: u64,
+            htag: u64,
+            hash: *const [32]u8,
+            code: []const u8,
+            options: Options,
+            options_bits: u64,
+        ) Backend.Error!?*const Backend.Program {
+            if (comptime Backend != NativeBackend) return null;
+            const tpl = if (self.templates) |*t| t else return null;
+            const action = tpl.observeMiss(
+                htag,
+                code,
+                options_bits,
+                self.entry_gens,
+                self.config.admission == .call_count,
+            );
+            switch (action) {
+                .none => return null,
+                .bind_existing => |b| {
+                    if (b.entry_idx >= self.count or !self.entries[b.entry_idx].live) return null;
+                    if (tpl.bindAlias(tag, hash, options_bits, code.len, b.entry_idx, b.entry_gen, b.family_idx, self.entry_gens)) |aidx| {
+                        self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
+                    }
+                    self.promoteRecencyOnly(b.entry_idx);
+                    const entry = &self.entries[b.entry_idx];
+                    entry.hits +|= entry.work_per_hit;
+                    self.template_binds += 1;
+                    return &entry.program;
+                },
+                .widen_existing => |w| {
+                    if (w.entry_idx >= self.count or !self.entries[w.entry_idx].live) return null;
+                    const fam = &tpl.families[w.family_idx];
+                    const entry = &self.entries[w.entry_idx];
+                    if (self.async_pool) |pool| {
+                        if (fam.queued) return null;
+                        fam.pending_widen = true;
+                        fam.pending_mask = w.new_mask;
+                        if (pool.submitEx(.{
+                            .hash = hash.*,
+                            .tag = tag,
+                            .hot_tag = htag,
+                            .options = options,
+                            .options_bits = options_bits,
+                            .hits = entry.hits,
+                            .work_per_hit = entry.work_per_hit,
+                            // Prioritize template widenings above cold contracts.
+                            .priority = (@as(u64, 1) << 56) | @as(u64, entry.hits),
+                            .is_template = true,
+                            .family_idx = w.family_idx,
+                            .param_mask = w.new_mask,
+                            .record_ticks = self.config.admission == .ski_rental_ticks,
+                            .record_compile_timing = self.config.record_compile_timing,
+                        }, fam.ref_body)) {
+                            fam.queued = true;
+                            self.async_submissions += 1;
+                        }
+                        return null;
+                    }
+                    if (entry.pins != 0) {
+                        // A nested frame is currently executing this template; defer
+                        // in-place swap until unpinned to preserve memory safety.
+                        fam.pending_widen = true;
+                        fam.pending_mask = w.new_mask;
+                        return null;
+                    }
+                    self.compile_attempts += 1;
+                    const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
+                    const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
+                    var widened_prog = (try self.compileTemplate(fam.ref_body, options, options_bits, &w.new_mask)) orelse {
+                        fam.ineligible = true;
+                        return null;
+                    };
+                    if (self.config.admission == .ski_rental_ticks) {
+                        self.updateCompileCalibration(fam.ref_body.len, readTicks() -| compile_tick0);
+                    }
+                    const old_bytes = Backend.byteSize(&entry.program);
+                    const new_bytes = Backend.byteSize(&widened_prog);
+                    if (new_bytes > old_bytes) {
+                        entry.pins +|= 1;
+                        const room = self.makeByteRoom(new_bytes - old_bytes, entry.hits);
+                        entry.pins -|= 1;
+                        if (!room) {
+                            Backend.destroy(&widened_prog, self.allocator);
+                            self.admission_rejects += 1;
+                            return null;
+                        }
+                    }
+                    if (self.config.record_compile_timing) {
+                        self.last_compile_ns = audit.nowNs() -| compile_t0;
+                        self.last_native_len = @intCast(@min(widened_prog.native_len, std.math.maxInt(u32)));
+                        self.last_mapped_len = @intCast(@min(widened_prog.mem.code_len, std.math.maxInt(u32)));
+                    }
+                    Backend.destroy(&entry.program, self.allocator);
+                    entry.program = widened_prog;
+                    self.total_code_bytes = (self.total_code_bytes -| old_bytes) + new_bytes;
+                    fam.param_mask = w.new_mask;
+                    fam.pending_widen = false;
+                    self.compiles += 1;
+                    self.template_widens += 1;
+                    if (tpl.bindAlias(tag, hash, options_bits, code.len, w.entry_idx, w.entry_gen, w.family_idx, self.entry_gens)) |aidx| {
+                        self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
+                    }
+                    self.promoteRecencyOnly(w.entry_idx);
+                    entry.hits +|= entry.work_per_hit;
+                    self.template_binds += 1;
+                    return &entry.program;
+                },
+                .ready_to_compile => |r| {
+                    if (!self.pooledWorkMeetsThreshold(r.body_len, r.pooled_hits, r.pooled_calls)) return null;
+                    const fam = &tpl.families[r.family_idx];
+                    const work_per_hit: u32 = if (self.config.admission == .call_count)
+                        1
+                    else
+                        @max(r.pooled_hits / @max(r.pooled_calls, 1), 1);
+                    if (self.compiled_count == self.entries.len and self.selectVictim(r.pooled_hits) == null) {
+                        self.admission_rejects += 1;
+                        return null;
+                    }
+                    const est_bytes = estimateCodeBytes(fam.ref_body.len);
+                    if (self.config.max_code_bytes > 0 and !self.canAdmitBytes(@min(est_bytes, self.config.max_code_bytes), r.pooled_hits)) {
+                        self.admission_rejects += 1;
+                        return null;
+                    }
+                    if (self.async_pool) |pool| {
+                        if (fam.queued) return null;
+                        if (pool.submitEx(.{
+                            .hash = hash.*,
+                            .tag = tag,
+                            .hot_tag = htag,
+                            .options = options,
+                            .options_bits = options_bits,
+                            .hits = r.pooled_hits,
+                            .work_per_hit = work_per_hit,
+                            // Prioritize clone templates above individual contracts.
+                            .priority = (@as(u64, 1) << 56) | ((@as(u64, r.pooled_hits) << 12) / @max(fam.ref_body.len, 256)),
+                            .is_template = true,
+                            .family_idx = r.family_idx,
+                            .param_mask = r.mask,
+                            .record_ticks = self.config.admission == .ski_rental_ticks,
+                            .record_compile_timing = self.config.record_compile_timing,
+                        }, fam.ref_body)) {
+                            fam.queued = true;
+                            self.async_submissions += 1;
+                        }
+                        return null;
+                    }
+                    self.compile_attempts += 1;
+                    const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
+                    const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
+                    var program = (try self.compileTemplate(fam.ref_body, options, options_bits, &r.mask)) orelse {
+                        fam.ineligible = true;
+                        return null;
+                    };
+                    if (self.config.admission == .ski_rental_ticks) {
+                        self.updateCompileCalibration(fam.ref_body.len, readTicks() -| compile_tick0);
+                    }
+                    if (self.config.record_compile_timing) {
+                        self.last_compile_ns = audit.nowNs() -| compile_t0;
+                        self.last_native_len = @intCast(@min(program.native_len, std.math.maxInt(u32)));
+                        self.last_mapped_len = @intCast(@min(program.mem.code_len, std.math.maxInt(u32)));
+                    }
+                    errdefer Backend.destroy(&program, self.allocator);
+                    const prog_bytes = Backend.byteSize(&program);
+                    if (!self.makeByteRoom(prog_bytes, r.pooled_hits)) {
+                        Backend.destroy(&program, self.allocator);
+                        if (self.config.max_code_bytes > 0 and prog_bytes > self.config.max_code_bytes) {
+                            fam.ineligible = true;
+                        }
+                        self.admission_rejects += 1;
+                        return null;
+                    }
+                    const idx = self.acquireEntrySlot(r.pooled_hits) orelse {
+                        Backend.destroy(&program, self.allocator);
+                        self.admission_rejects += 1;
+                        return null;
+                    };
+                    if (self.findHot(htag)) |hs| {
+                        hs.hits = 0;
+                        hs.calls = 0;
+                    }
+                    const tpl_hash = makeTemplateHash(fam.key, options_bits);
+                    const tpl_tag = makeTag(&tpl_hash, options_bits);
+                    self.commitEntry(idx, tpl_tag, tpl_hash, options_bits, htag, r.pooled_hits, work_per_hit, program, &.{}, fam.ref_body.len, true);
+                    fam.entry_idx = idx;
+                    fam.entry_gen = self.entry_gens[idx];
+                    fam.pending_widen = false;
+                    if (tpl.bindAlias(tag, hash, options_bits, code.len, idx, fam.entry_gen, r.family_idx, self.entry_gens)) |aidx| {
+                        self.recent[hash[0] & 63] = .{ .tag = tag, .idx = aidx, .is_alias = true };
+                    }
+                    self.template_compiles += 1;
+                    return &self.entries[idx].program;
+                },
+            }
         }
 
         fn lookupMiss(
@@ -1082,14 +1552,44 @@ pub fn Cache(comptime Backend: type) type {
             options: Options,
             options_bits: u64,
         ) Backend.Error!?*const Backend.Program {
+            if (self.async_pool) |pool| {
+                if (pool.hasCompleted()) {
+                    self.drainCompleted(pool);
+                    if (self.findCompiled(tag, hash, options_bits)) |number| {
+                        self.promote(number, tag);
+                        const entry = &self.entries[number];
+                        entry.hits +|= entry.work_per_hit;
+                        return if (self.sameCode(entry, code)) &entry.program else null;
+                    }
+                    if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
+                        self.promoteRecencyOnly(hit.entry_idx);
+                        self.recent[hash[0] & 63] = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+                        const entry = &self.entries[hit.entry_idx];
+                        entry.hits +|= entry.work_per_hit;
+                        return &entry.program;
+                    }
+                }
+            }
             if (self.config.min_code_bytes > 0 and code.len < self.config.min_code_bytes) {
                 return null;
             }
             const htag = makeHotTag(hash, options_bits);
+            const tier3_standalone = if (comptime tiered)
+                (if (self.tier3) |service| service.config.standalone else false)
+            else
+                false;
+            if (comptime Backend == NativeBackend) {
+                if (!tier3_standalone and self.templates != null) {
+                    if (try self.tryTemplateMiss(tag, htag, hash, code, options, options_bits)) |prog| {
+                        return prog;
+                    }
+                }
+            }
+            const is_async = !tier3_standalone and self.async_pool != null;
             const hot_slot: *HotSlot = switch (self.config.admission) {
                 .call_count => blk: {
                     const slot = self.touchHot(htag);
-                    if (slot.ineligible) return null;
+                    if (slot.ineligible or slot.queued) return null;
                     const size_penalty: u32 = if (self.config.bytes_per_hit > 0)
                         @intCast(code.len / self.config.bytes_per_hit)
                     else
@@ -1100,28 +1600,31 @@ pub fn Cache(comptime Backend: type) type {
                 },
                 .self_gas => blk: {
                     const slot = self.findHot(htag) orelse return null;
-                    if (slot.ineligible) return null;
+                    if (slot.ineligible or slot.queued) return null;
                     const min_prior_calls: u32 = self.config.hot_threshold -| 1;
                     if (slot.calls < min_prior_calls) return null;
                     const eff_len: u64 = @max(code.len, self.config.compile_floor_bytes);
-                    const req_work_u64: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
+                    const full_req: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
+                    const req_work_u64: u64 = if (is_async) full_req >> 2 else full_req;
                     const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
                     if (slot.hits < req_work) return null;
                     break :blk slot;
                 },
                 .ski_rental_ticks => blk: {
                     const slot = self.findHot(htag) orelse return null;
-                    if (slot.ineligible) return null;
+                    if (slot.ineligible or slot.queued) return null;
                     const min_prior_calls: u32 = self.config.hot_threshold -| 1;
                     if (slot.calls < min_prior_calls) return null;
                     if (self.ticks_per_byte_q8 == 0) {
                         // Cold bootstrap before first calibration compile: admit first
-                        // genuinely hot contract (64+ calls or >= 500k single-call gas).
-                        if (slot.calls < 64) return null;
+                        // genuinely hot contract (64+ calls sync, 8+ calls async, or >= 500k single-call gas).
+                        const boot_calls: u16 = if (is_async) 8 else 64;
+                        if (slot.calls < boot_calls) return null;
                     } else {
                         const eff_len: u64 = @max(code.len, self.config.compile_floor_bytes);
                         const est_comp_units: u64 = (@as(u64, self.ticks_per_byte_q8) * eff_len) >> 8;
-                        const req_work_u64: u64 = (est_comp_units * self.config.ski_mult_x10) / 10;
+                        const mult_x10: u32 = if (is_async) self.config.async_ski_mult_x10 else self.config.ski_mult_x10;
+                        const req_work_u64: u64 = (est_comp_units * mult_x10) / 10;
                         const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
                         if (slot.hits < req_work) return null;
                     }
@@ -1129,6 +1632,10 @@ pub fn Cache(comptime Backend: type) type {
                 },
             };
             const candidate_hits = hot_slot.hits;
+            const work_per_hit: u32 = if (self.config.admission == .call_count)
+                1
+            else
+                @max(candidate_hits / @max(@as(u32, hot_slot.calls), 1), 1);
             if (self.compiled_count == self.entries.len and self.selectVictim(candidate_hits) == null) {
                 self.admission_rejects += 1;
                 return null;
@@ -1138,14 +1645,27 @@ pub fn Cache(comptime Backend: type) type {
                 self.admission_rejects += 1;
                 return null;
             }
-            if (self.async_pool) |pool| {
-                if (!hot_slot.queued) {
-                    if (pool.submit(hash.*, tag, htag, options, options_bits, candidate_hits, code)) {
-                        hot_slot.queued = true;
-                        self.async_submissions += 1;
+            if (is_async) {
+                if (self.async_pool) |pool| {
+                    if (!hot_slot.queued) {
+                        if (pool.submitEx(.{
+                            .hash = hash.*,
+                            .tag = tag,
+                            .hot_tag = htag,
+                            .options = options,
+                            .options_bits = options_bits,
+                            .hits = candidate_hits,
+                            .work_per_hit = work_per_hit,
+                            .priority = (@as(u64, candidate_hits) << 12) / @max(code.len, 256),
+                            .record_ticks = self.config.admission == .ski_rental_ticks,
+                            .record_compile_timing = self.config.record_compile_timing,
+                        }, code)) {
+                            hot_slot.queued = true;
+                            self.async_submissions += 1;
+                        }
                     }
+                    return null;
                 }
-                return null;
             }
             self.compile_attempts += 1;
             const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
@@ -1192,13 +1712,10 @@ pub fn Cache(comptime Backend: type) type {
                 self.admission_rejects += 1;
                 return null;
             };
-            const work_per_hit: u32 = if (self.config.admission == .call_count)
-                1
-            else
-                @max(candidate_hits / @max(@as(u32, hot_slot.calls), 1), 1);
             hot_slot.hits = 0;
             hot_slot.calls = 0;
-            self.commitEntry(idx, tag, hash.*, options_bits, htag, candidate_hits, work_per_hit, program, owned_code, code.len);
+            hot_slot.queued = false;
+            self.commitEntry(idx, tag, hash.*, options_bits, htag, candidate_hits, work_per_hit, program, owned_code, code.len, false);
             if (comptime tiered) {
                 if (llvm_code) |handle| {
                     self.entries[idx].llvm_code = handle;
@@ -1253,6 +1770,7 @@ pub fn Cache(comptime Backend: type) type {
 
         /// Promotes a Tier 2 entry once it has run often enough for LLVM.
         fn considerTier3(self: *Self, entry: *Entry, code: []const u8, options: Options) void {
+            if (entry.is_template) return;
             const service = self.tier3 orelse return;
             const config = service.config;
             if (config.mode == .off) return;
@@ -1294,7 +1812,7 @@ pub fn Cache(comptime Backend: type) type {
                     self.tier3_stats.stale += 1;
                     continue;
                 };
-                if (live.llvm_code != null) {
+                if (live.llvm_code != null or live.is_template) {
                     service.release(handle);
                     self.tier3_stats.stale += 1;
                     continue;
@@ -1312,6 +1830,37 @@ pub fn Cache(comptime Backend: type) type {
             self.installFinished();
         }
 
+        fn compileTemplate(
+            self: *Self,
+            code: []const u8,
+            options: Options,
+            options_bits: u64,
+            mask: *const template.ParamMask,
+        ) Backend.Error!?Backend.Program {
+            if (comptime Backend != NativeBackend) return null;
+            defer _ = self.scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+            if (options_bits == self.default_options_bits) {
+                return compiler.compileTemplateInPoolWithKinds(
+                    self.scratch.allocator(),
+                    code,
+                    options,
+                    &self.default_kinds,
+                    &self.exec_pool,
+                    mask,
+                    true,
+                );
+            }
+            const kinds = analysis.kindTable(options);
+            return compiler.compileTemplateInPoolWithKinds(
+                self.scratch.allocator(),
+                code,
+                options,
+                &kinds,
+                &self.exec_pool,
+                mask,
+                true,
+            );
+        }
         fn compile(self: *Self, code: []const u8, options: Options, options_bits: u64) Backend.Error!?Backend.Program {
             const use_default = options_bits == self.default_options_bits;
             if (comptime !Backend.scratch_compiles) {
@@ -1352,7 +1901,13 @@ pub fn Cache(comptime Backend: type) type {
             for (self.slots) |slot| occupied += @intFromBool(slot != 0);
             if (occupied != self.compiled_count) return false;
             for (self.recent) |rec| {
-                if (rec.idx != none and (rec.idx >= self.count or !self.entries[rec.idx].live)) return false;
+                if (rec.idx != none) {
+                    if (rec.is_alias) {
+                        if (self.templates == null or rec.idx >= template.TemplateStore.alias_table_len) return false;
+                    } else if (rec.idx >= self.count or !self.entries[rec.idx].live) {
+                        return false;
+                    }
+                }
             }
             var live_seen: usize = 0;
             var byte_sum: usize = 0;
@@ -1852,5 +2407,166 @@ test "oversized program larger than max_code_bytes is marked ineligible after on
     try testing.expectEqual(@as(u64, 1), cache.compile_attempts);
     try testing.expectEqual(@as(u64, 0), cache.compiles);
     try testing.expectEqual(@as(u64, 1), cache.admission_rejects);
+    try testing.expect(cache.isConsistent());
+}
+
+test "template sharing pools work across PUSH32 clones, binds on call 1, widens safely, and respects pins" {
+    if (comptime !compiler.native_supported) return;
+    const allocator = testing.allocator;
+    var opts: Options = .{};
+    opts.stateful = true;
+    var cache = try JitCache.init(allocator, .{
+        .capacity = 4,
+        .hot_threshold = 2,
+        .admission = .self_gas,
+        .min_code_bytes = 64,
+        .gas_min = 10_000,
+        .gas_per_byte = 100,
+        .compile_floor_bytes = 64,
+        .options = opts,
+        .content_addressed = true,
+        .enable_templates = true,
+    });
+    defer cache.deinit();
+
+    // 77-byte clone family: PUSH32 imm0 (pc=0), PUSH32 imm1 (pc=33), ADD, CODESIZE, ADD, MSTORE, RETURN.
+    const tail = [_]u8{ 0x01, 0x38, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    const makeClone = struct {
+        fn build(imm0: u256, imm1: u256) [77]u8 {
+            var buf: [77]u8 = undefined;
+            buf[0] = 0x7F;
+            std.mem.writeInt(u256, buf[1..33], imm0, .big);
+            buf[33] = 0x7F;
+            std.mem.writeInt(u256, buf[34..66], imm1, .big);
+            @memcpy(buf[66..], &tail);
+            return buf;
+        }
+    }.build;
+
+    const c1 = makeClone(0x100, 0x1000);
+    const c2 = makeClone(0x200, 0x1000);
+    const c3 = makeClone(0x300, 0x1000);
+    // c4 differs in imm1 as well (pc=33) -> must trigger template widening!
+    const c4 = makeClone(0x400, 0x2000);
+
+    const h1 = key(101, 1);
+    const h2 = key(102, 2);
+    const h3 = key(103, 3);
+    const h4 = key(104, 4);
+
+    // Threshold = 10_000 + 100 * 77 = 17_700 gas. Neither c1 nor c2 reaches it alone,
+    // but their pooled work (10_000 + 10_000 = 20_000) crosses threshold!
+    try testing.expect((try cache.lookup(&h1, &c1)) == null);
+    cache.recordWork(&h1, c1.len, opts, 10_000, 0);
+    try testing.expect((try cache.lookup(&h2, &c2)) == null);
+    cache.recordWork(&h2, c2.len, opts, 10_000, 0);
+
+    // c1 returns on call 2: diffs against c2 (ref_body), sees pooled 20_000 >= 17_700 -> compiles ONE template!
+    const p1 = (try cache.lookup(&h1, &c1)).?;
+    try testing.expectEqual(@as(u64, 1), cache.compiles);
+    try testing.expectEqual(@as(u64, 1), cache.template_compiles);
+
+    // c3 has NEVER been called before (0 prior calls, 0 gas), yet binds on CALL 1 with ZERO compiles!
+    const p3 = (try cache.lookup(&h3, &c3)).?;
+    try testing.expectEqual(p1, p3);
+    try testing.expectEqual(@as(u64, 1), cache.compiles);
+    try testing.expectEqual(@as(u64, 1), cache.template_binds);
+
+    // Execute the ONE shared native template on c1 and c3 and verify exact distinct outputs!
+    const runOne = struct {
+        fn exec(prog: *const compiler.Program, code: []const u8) !u256 {
+            const jit_root = @import("root.zig");
+            var frame: jit_root.Frame = undefined;
+            frame.init(100_000, &.{}, &jit_root.default_helpers);
+            defer frame.deinit();
+            frame.ctx.code_ptr = code.ptr;
+            frame.ctx.code_len = code.len;
+            try testing.expectEqual(jit_root.ExitCode.return_ok, prog.run(&frame.ctx));
+            return std.mem.readInt(u256, frame.output()[0..32], .big);
+        }
+    }.exec;
+    try testing.expectEqual(@as(u256, 0x100 + 0x1000 + 77), try runOne(p1, &c1));
+    try testing.expectEqual(@as(u256, 0x300 + 0x1000 + 77), try runOne(p3, &c3));
+
+    // Pinned widening safety: pin p1, look up c4 (needs widening at pc=33) -> must defer (return null, no UAF).
+    cache.pin(p1);
+    try testing.expect((try cache.lookup(&h4, &c4)) == null);
+    try testing.expectEqual(@as(u64, 0), cache.template_widens);
+    cache.unpin(p1);
+
+    // Once unpinned, c4 triggers in-place widening and all clones execute cleanly with exact values.
+    const p4 = (try cache.lookup(&h4, &c4)).?;
+    try testing.expectEqual(p1, p4);
+    try testing.expectEqual(@as(u64, 1), cache.template_widens);
+    try testing.expectEqual(@as(u256, 0x400 + 0x2000 + 77), try runOne(p4, &c4));
+    try testing.expectEqual(@as(u256, 0x100 + 0x1000 + 77), try runOne(p4, &c1));
+    try testing.expectEqual(@as(u256, 0x300 + 0x1000 + 77), try runOne(p4, &c3));
+    try testing.expect(cache.isConsistent());
+}
+
+test "async template compilation calibrates ticks and binds clones off-thread" {
+    if (comptime !compiler.native_supported or builtin.single_threaded) return;
+    const allocator = testing.allocator;
+    var opts: Options = .{};
+    opts.stateful = true;
+    var cache = try JitCache.init(allocator, .{
+        .capacity = 16,
+        .hot_threshold = 2,
+        .admission = .ski_rental_ticks,
+        .min_code_bytes = 64,
+        .compile_floor_bytes = 64,
+        .options = opts,
+        .content_addressed = true,
+        .enable_templates = true,
+        .bg_workers = 1,
+        .async_ski_mult_x10 = 2,
+    });
+    defer cache.deinit();
+
+    const tail = [_]u8{ 0x01, 0x38, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    const makeClone = struct {
+        fn build(imm0: u256) [77]u8 {
+            var buf: [77]u8 = undefined;
+            buf[0] = 0x7F;
+            std.mem.writeInt(u256, buf[1..33], imm0, .big);
+            buf[33] = 0x7F;
+            std.mem.writeInt(u256, buf[34..66], 0x1000, .big);
+            @memcpy(buf[66..], &tail);
+            return buf;
+        }
+    }.build;
+
+    const c1 = makeClone(0x10);
+    const c2 = makeClone(0x20);
+    const c3 = makeClone(0x30);
+    const h1 = key(201, 1);
+    const h2 = key(202, 2);
+    const h3 = key(203, 3);
+
+    try testing.expect((try cache.lookup(&h1, &c1)) == null);
+    cache.recordWork(&h1, c1.len, opts, 50_000, 5_000);
+    try testing.expect((try cache.lookup(&h2, &c2)) == null);
+    cache.recordWork(&h2, c2.len, opts, 50_000, 5_000);
+    // Pooled calls == 2 meets async cold-bootstrap threshold for templates -> enqueues off-thread!
+    try testing.expect((try cache.lookup(&h1, &c1)) == null);
+    try testing.expectEqual(@as(u64, 1), cache.async_submissions);
+
+    cache.waitIdle();
+    try testing.expectEqual(@as(u64, 1), cache.async_completions);
+    try testing.expectEqual(@as(u64, 1), cache.template_compiles);
+    try testing.expect(cache.ticks_per_byte_q8 > 0);
+    try testing.expect(cache.cal_samples >= 1);
+
+    // c3 binds on its very first lookup with zero extra compiles.
+    const p3 = (try cache.lookup(&h3, &c3)).?;
+    try testing.expectEqual(@as(u64, 1), cache.compiles);
+    try testing.expectEqual(@as(u64, 1), cache.template_binds);
+    var frame: @import("root.zig").Frame = undefined;
+    frame.init(100_000, &.{}, &@import("root.zig").default_helpers);
+    defer frame.deinit();
+    frame.ctx.code_ptr = &c3;
+    frame.ctx.code_len = c3.len;
+    try testing.expectEqual(@import("root.zig").ExitCode.return_ok, p3.run(&frame.ctx));
+    try testing.expectEqual(@as(u256, 0x30 + 0x1000 + 77), std.mem.readInt(u256, frame.output()[0..32], .big));
     try testing.expect(cache.isConsistent());
 }

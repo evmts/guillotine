@@ -10,6 +10,7 @@ const std = @import("std");
 const root = @import("root.zig");
 const options_mod = @import("options.zig");
 const host_trampolines = @import("host_trampolines.zig");
+const template = @import("template.zig");
 
 const Options = options_mod.Options;
 
@@ -397,6 +398,8 @@ pub const Block = extern struct {
     min_stack: u16,
     /// Peak stack growth over the entry height, capped likewise.
     max_growth: u16,
+    /// Start index into `Analysis.extra_seg_gas` for this block's additional segments.
+    extra_seg_start: u16 = 0,
     is_dest: bool,
     /// Control may continue to the instruction after the block.
     falls_through: bool,
@@ -405,6 +408,9 @@ pub const Block = extern struct {
     /// JUMPDEST of a backward `PUSH target JUMP|JUMPI`), else 0. A hint: any
     /// value up to `min_stack` is correct for a JUMPDEST block.
     carry: u8 = 0,
+    /// True when this non-entry block terminates in `REVERT` or `INVALID`
+    /// (cold error/panic path outlined to keep hot code dense in L1i).
+    is_cold: bool = false,
 };
 
 /// Most stack items a loop header receives in registers. Each takes four of
@@ -527,16 +533,18 @@ fn markLoop(out: *Analysis, open: *Open, target: u256) void {
     const index = out.destBlock(target) orelse return;
     const header = &out.blocks.items[index];
     header.carry = carryOf(header.min_stack);
+    if (header.carry > 0) header.is_cold = false;
 }
 
 const SegTracker = struct {
     first_gas: u32 = 0,
     cur_gas: u32 = 0,
+    start_extra: u16 = 0,
     in_first: bool = true,
     prev_ended: bool = false,
 
-    fn reset(self: *SegTracker) void {
-        self.* = .{};
+    fn reset(self: *SegTracker, next_extra: usize) void {
+        self.* = .{ .start_extra = @intCast(next_extra) };
     }
 
     fn addInstr(
@@ -574,11 +582,14 @@ fn closeBlock(
     seg: *SegTracker,
     end_pc: usize,
     falls_through: bool,
+    cold_term: bool,
 ) error{OutOfMemory}!void {
     var closed = block.close(end_pc, falls_through);
+    closed.extra_seg_start = seg.start_extra;
     closed.first_seg_gas = try seg.finish(allocator, &out.extra_seg_gas);
+    closed.is_cold = cold_term and !falls_through and out.blocks.items.len > 0 and closed.carry == 0;
     try out.blocks.append(allocator, closed);
-    seg.reset();
+    seg.reset(out.extra_seg_gas.items.len);
 }
 
 fn isBitSet(bits: *const [(max_code_size + 7) / 8]u8, idx: usize) bool {
@@ -608,8 +619,20 @@ const AbsStack = struct {
         return top;
     }
 
-    fn step(self: *AbsStack, code: []const u8, valid_jd: *const [(max_code_size + 7) / 8]u8, instr: Instr) void {
+    fn step(
+        self: *AbsStack,
+        code: []const u8,
+        valid_jd: *const [(max_code_size + 7) / 8]u8,
+        instr: Instr,
+        param_pushes: ?*const template.ParamMask,
+    ) void {
         if (instr.kind == .push) {
+            if (param_pushes) |mask| {
+                if (mask.contains(instr.pc)) {
+                    self.push(null);
+                    return;
+                }
+            }
             const imm = instr.immediate(code);
             const c: u16 = if (imm < code.len and isBitSet(valid_jd, @intCast(imm)))
                 @intCast(imm)
@@ -691,6 +714,7 @@ fn scanJumpTargets(
     kinds: *const KindTable,
     static_targets: *[(max_code_size + 7) / 8]u8,
     resolved: *std.AutoHashMapUnmanaged(u16, u16),
+    param_pushes: ?*const template.ParamMask,
 ) error{OutOfMemory}!bool {
     if (code.len == 0) return false;
     const valid_jd = buildValidJumpdests(code);
@@ -744,12 +768,13 @@ fn scanJumpTargets(
                 if (instr.kind == .jump) break;
                 continue;
             }
-            stack.step(code, &valid_jd, instr);
+            stack.step(code, &valid_jd, instr, param_pushes);
             if (instr.kind.terminates()) break;
         }
     }
     return false;
 }
+
 /// Splits `code` (at most `max_code_size` bytes) into blocks. Returns false
 /// when live code contains an unsupported opcode.
 pub fn analyze(
@@ -758,6 +783,18 @@ pub fn analyze(
     kinds: *const KindTable,
     out: *Analysis,
 ) error{OutOfMemory}!bool {
+    return analyzeWithParams(allocator, code, kinds, out, null);
+}
+
+/// Like `analyze`, treating any `PUSH32` in `param_pushes` as an unknown
+/// runtime value so template compilations never specialize jump targets on it.
+pub fn analyzeWithParams(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    kinds: *const KindTable,
+    out: *Analysis,
+    param_pushes: ?*const template.ParamMask,
+) error{OutOfMemory}!bool {
     if (code.len > max_code_size) return false;
     // Pass 1: discover whether any dynamic JUMP/JUMPI exists and record all
     // static jump targets (including hoisted DUPk targets). When there are no
@@ -765,7 +802,7 @@ pub fn analyze(
     // (or are dead code) and do not need to split basic blocks or emit
     // per-JUMPDEST gas checks/stack flushes.
     var static_targets: [(max_code_size + 7) / 8]u8 = @splat(0);
-    const has_dynamic_jump = try scanJumpTargets(allocator, code, kinds, &static_targets, &out.resolved_jumps);
+    const has_dynamic_jump = try scanJumpTargets(allocator, code, kinds, &static_targets, &out.resolved_jumps, param_pushes);
 
     var live = true;
     var open: ?Open = null;
@@ -778,14 +815,15 @@ pub fn analyze(
         pc = instr.next();
         const end_pc = @min(pc, code.len);
         const before = pushed;
-        pushed = if (instr.kind == .push) instr else null;
+        const is_param_push = if (param_pushes) |mask| mask.contains(instr.pc) else false;
+        pushed = if (instr.kind == .push and !is_param_push) instr else null;
 
         var opens_dest = false;
         if (instr.kind == .jumpdest) {
             const is_target = has_dynamic_jump or
                 ((static_targets[instr.pc >> 3] & (@as(u8, 1) << @intCast(instr.pc & 7))) != 0);
             if (is_target) {
-                if (open) |block| try closeBlock(allocator, out, block, &seg, instr.pc, true);
+                if (open) |block| try closeBlock(allocator, out, block, &seg, instr.pc, true, false);
                 open = null;
                 live = true;
                 opens_dest = true;
@@ -817,19 +855,20 @@ pub fn analyze(
             }
         }
         if (instr.kind.terminates()) {
-            try closeBlock(allocator, out, block, &seg, end_pc, false);
+            const is_cold_term = instr.kind == .revert or instr.kind == .invalid;
+            try closeBlock(allocator, out, block, &seg, end_pc, false, is_cold_term);
             open = null;
             live = false;
             continue;
         }
         if (instr.kind == .jumpi) {
-            try closeBlock(allocator, out, block, &seg, end_pc, true);
+            try closeBlock(allocator, out, block, &seg, end_pc, true, false);
             open = null;
             continue;
         }
         open = block;
     }
-    if (open) |block| try closeBlock(allocator, out, block, &seg, code.len, true);
+    if (open) |block| try closeBlock(allocator, out, block, &seg, code.len, true, false);
     out.uses_frame_env = out.env_mask.anyFrame();
     out.uses_tx_env = out.env_mask.anyTx();
     if (dest_count >= 16 and out.table_len > 0) {
@@ -839,6 +878,9 @@ pub fn analyze(
             if (block.is_dest) map[block.start_pc] = @intCast(idx);
         }
         out.dest_map = map;
+    }
+    for (out.blocks.items) |*blk| {
+        if (blk.carry > 0) blk.is_cold = false;
     }
     return true;
 }

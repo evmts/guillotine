@@ -89,7 +89,9 @@ pub const JitRuntimeConfig = struct {
     gas_per_byte: u64 = JitEvmConfig.jit_gas_per_byte,
     ski_mult_x10: u32 = JitEvmConfig.jit_ski_mult_x10,
     compile_floor_bytes: u32 = JitEvmConfig.jit_compile_floor_bytes,
-    bg_workers: u8 = 0,
+    enable_templates: bool = JitEvmConfig.jit_enable_templates,
+    bg_workers: u8 = JitEvmConfig.jit_async_workers,
+    async_ski_mult_x10: u32 = JitEvmConfig.jit_async_ski_mult_x10,
     max_code_bytes: usize = 0,
     gas_weight_shift: u6 = 0,
     /// Tier 3 (LLVM) promotion of Tier 2 programs; needs `-Dllvm-jit=true`.
@@ -168,12 +170,15 @@ pub fn configureJitEx(comptime Vm: type, vm: *Vm, cfg: JitRuntimeConfig) !void {
         .ski_mult_x10 = cfg.ski_mult_x10,
         .compile_floor_bytes = cfg.compile_floor_bytes,
         .max_code_bytes = cfg.max_code_bytes,
-        .bg_workers = cfg.bg_workers,
+        .bg_workers = if (eager) 0 else cfg.bg_workers,
+        .bg_allocator = std.heap.smp_allocator,
         .gas_weight_shift = cfg.gas_weight_shift,
         .options = Bridge.options,
         // The database stores code under its keccak256.
         .content_addressed = true,
         .record_compile_timing = comptime Vm.jit_audit_enabled,
+        .enable_templates = if (eager) false else cfg.enable_templates,
+        .async_ski_mult_x10 = cfg.async_ski_mult_x10,
         .tier3 = try cfg.tier3.config(Bridge.jit.llvm),
     });
 }
@@ -576,10 +581,21 @@ fn parseCli(args: []const []const u8) !CliOpts {
             if (i >= args.len) return error.MissingArgument;
             opts.jit_cfg.compile_floor_bytes = try std.fmt.parseInt(u32, args[i], 10);
             opts.jit = true;
-        } else if (std.mem.eql(u8, a, "--jit-bg-workers")) {
+        } else if (std.mem.eql(u8, a, "--jit-bg-workers") or std.mem.eql(u8, a, "--jit-async")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             opts.jit_cfg.bg_workers = try std.fmt.parseInt(u8, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-async-mult")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.async_ski_mult_x10 = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--no-jit-templates")) {
+            opts.jit_cfg.enable_templates = false;
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-templates")) {
+            opts.jit_cfg.enable_templates = true;
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-max-mb")) {
             i += 1;
@@ -1845,6 +1861,11 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         var rejects: u64 = if (vm.jit_bridge.cache) |*c| c.admission_rejects else 0;
         var active_bg: usize = if (vm.jit_bridge.cache) |*c| c.active_bg_workers else 0;
         var async_failures: u64 = if (vm.jit_bridge.cache) |*c| c.async_compile_failures else 0;
+        var tpl_compiles: u64 = if (vm.jit_bridge.cache) |*c| c.template_compiles else 0;
+        var tpl_binds: u64 = if (vm.jit_bridge.cache) |*c| c.template_binds else 0;
+        var tpl_widens: u64 = if (vm.jit_bridge.cache) |*c| c.template_widens else 0;
+        var async_subs: u64 = if (vm.jit_bridge.cache) |*c| c.async_submissions else 0;
+        var async_done: u64 = if (vm.jit_bridge.cache) |*c| c.async_completions else 0;
         for (workers) |slot| {
             if (slot) |worker| {
                 jit.native_frames += worker.jit_bridge.stats.native_frames;
@@ -1858,10 +1879,15 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
                     rejects += c.admission_rejects;
                     active_bg = @max(active_bg, c.active_bg_workers);
                     async_failures += c.async_compile_failures;
+                    tpl_compiles += c.template_compiles;
+                    tpl_binds += c.template_binds;
+                    tpl_widens += c.template_widens;
+                    async_subs += c.async_submissions;
+                    async_done += c.async_completions;
                 }
             }
         }
-        try out.print("Tier 2 JIT: mode={s} cap={d} threshold={d} min_bytes={d} bg_workers={d} max_mb={d} gas_shift={d} keccak_cache={} compiled={d} compiles={d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
+        try out.print("Tier 2 JIT: mode={s} cap={d} threshold={d} min_bytes={d} bg_workers={d} max_mb={d} gas_shift={d} keccak_cache={} compiled={d} compiles={d} tpl_compiles={d} tpl_binds={d} tpl_widens={d} async_q={d}/{d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
             @tagName(if (opts.jit_cfg.threshold <= 1) evm.jit.AdmissionPolicy.call_count else opts.jit_cfg.admission),
             opts.jit_cfg.capacity,
             @max(opts.jit_cfg.threshold, 1),
@@ -1872,6 +1898,11 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
             opts.keccak_cache,
             compiled_count,
             compiles,
+            tpl_compiles,
+            tpl_binds,
+            tpl_widens,
+            async_done,
+            async_subs,
             jit_evictions,
             rejects,
             jit.native_frames,

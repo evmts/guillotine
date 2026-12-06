@@ -190,7 +190,7 @@ pub fn tryFusedAndBranch(cg: *Codegen, instr: Instr, end_pc: u32) Error!?u32 {
     }
     if (pc >= end_pc) return null;
     const push = Instr.decode(cg.code, cg.kinds, pc);
-    if (push.kind != .push or push.next() >= end_pc) return null;
+    if (push.kind != .push or cg.isParamPush(push.pc) or push.next() >= end_pc) return null;
     const jump = Instr.decode(cg.code, cg.kinds, push.next());
     if (jump.kind != .jumpi) return null;
 
