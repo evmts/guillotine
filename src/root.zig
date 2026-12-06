@@ -49,6 +49,7 @@ pub const CallbackHostDb = callback_host_db.CallbackHostDb;
 pub const GuillotineHostAccount = callback_host_db.GuillotineHostAccount;
 pub const GuillotineHostVTable = callback_host_db.GuillotineHostVTable;
 pub const layer2 = @import("layer2/mod.zig");
+pub const chains = @import("chains/mod.zig");
 pub const verified_evm = @import("core/verified_evm.zig");
 
 // Build-configured EVM: `zig build -Devm-hardfork=... -Devm-enable-fusion=...`

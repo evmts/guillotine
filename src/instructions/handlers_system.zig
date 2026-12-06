@@ -71,6 +71,13 @@ pub fn Handlers(FrameType: type) type {
             return hi == 0;
         }
 
+        inline fn isActiveBuiltinPrecompile(addr: Address) bool {
+            if (comptime @hasDecl(FrameType.Evm, "isBuiltinPrecompileActive")) {
+                return FrameType.Evm.isBuiltinPrecompileActive(addr);
+            }
+            return precompiles.isPrecompile(addr, hardfork);
+        }
+
         /// The address a delegated EOA (EIP-7702) runs the code of, or null, plus
         /// whether `addr` is provably an empty non-precompile account.
         fn resolveTarget(self: *FrameType, addr: Address) Error!struct { delegate: ?Address, empty: bool } {
@@ -82,13 +89,13 @@ pub fn Handlers(FrameType: type) type {
             }
             const account = db.get_account(addr.bytes) catch return Error.AllocationError;
             const existing = account orelse {
-                const empty = !isZeroHighAddressBytes(addr) or !precompiles.isPrecompile(addr, hardfork);
+                const empty = !isZeroHighAddressBytes(addr) or !isActiveBuiltinPrecompile(addr);
                 return .{ .delegate = null, .empty = empty };
             };
             if (existing.get_effective_code_address()) |delegate| {
                 return .{ .delegate = delegate, .empty = false };
             }
-            const empty = !existing.has_code() and (!isZeroHighAddressBytes(addr) or !precompiles.isPrecompile(addr, hardfork));
+            const empty = !existing.has_code() and (!isZeroHighAddressBytes(addr) or !isActiveBuiltinPrecompile(addr));
             return .{ .delegate = null, .empty = empty };
         }
 
@@ -630,11 +637,11 @@ pub fn Handlers(FrameType: type) type {
                 return Error.OutOfGas;
             }
 
-            // EIP-3860 (Shanghai+): init code longer than 49152 bytes is an out-of-gas halt
+            // EIP-3860 (Shanghai+): init code longer than max_initcode_size is an out-of-gas halt
             // of the creating frame.
             const init_code_len: u64 = @intCast(size);
             if (comptime hardfork.isAtLeast(.SHANGHAI)) {
-                if (init_code_len > GasConstants.MaxInitcodeSize) {
+                if (init_code_len > FrameType.config.max_initcode_size) {
                     self.afterComplete(opcode);
                     return Error.OutOfGas;
                 }

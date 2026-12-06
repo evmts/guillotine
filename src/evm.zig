@@ -430,11 +430,29 @@ pub fn Evm(config: EvmConfig) type {
         /// needs no arena memory performs zero heap allocations for the arena.
         const initial_call_arena_capacity = 4096;
 
+        /// True when `address` is explicitly suppressed by `config.disabled_precompiles`.
+        /// Compiles away completely when `disabled_precompiles` is empty.
+        pub inline fn isDisabledPrecompile(address: primitives.Address) bool {
+            if (comptime config.disabled_precompiles.len == 0) return false;
+            inline for (config.disabled_precompiles) |disabled| {
+                if (address.equals(disabled)) return true;
+            }
+            return false;
+        }
+
+        /// True when `address` is an active built-in precompile for this chain/fork.
+        pub inline fn isBuiltinPrecompileActive(address: primitives.Address) bool {
+            if (isDisabledPrecompile(address)) return false;
+            return precompiles.isPrecompile(address, config.eips.hardfork);
+        }
+
         /// True when this EVM has the point evaluation precompile (EIP-4844) and the
         /// target can load its trusted setup. The KZG library is not built for
         /// wasm32; there a call to 0x0A is reported as a host failure.
         const kzg_required = config.enable_precompiles and
             config.eips.hardfork.isAtLeast(.CANCUN) and
+            config.eips.is_eip_active(4844) and
+            !isDisabledPrecompile(precompiles.POINT_EVALUATION_ADDRESS) and
             builtin.target.cpu.arch != .wasm32;
 
         /// Frame stacks that outlive their frames.
@@ -1354,9 +1372,9 @@ pub fn Evm(config: EvmConfig) type {
             var index: u16 = 0x01;
             while (index <= last) : (index += 1) {
                 const address = primitives.Address.fromU256(index);
-                if (precompiles.isPrecompile(address, config.eips.hardfork)) list = list ++ [_]primitives.Address{address};
+                if (isBuiltinPrecompileActive(address)) list = list ++ [_]primitives.Address{address};
             }
-            if (config.eips.hardfork.isAtLeast(.OSAKA) and precompiles.isPrecompile(precompiles.P256VERIFY_ADDRESS, config.eips.hardfork)) {
+            if (config.eips.hardfork.isAtLeast(.OSAKA) and isBuiltinPrecompileActive(precompiles.P256VERIFY_ADDRESS)) {
                 list = list ++ [_]primitives.Address{precompiles.P256VERIFY_ADDRESS};
             }
             if (config.enable_precompiles) {
@@ -1377,7 +1395,7 @@ pub fn Evm(config: EvmConfig) type {
             const hi = std.mem.readInt(u128, address.bytes[0..16], .big) | @as(u128, std.mem.readInt(u16, address.bytes[16..18], .big));
             if (hi == 0) {
                 @branchHint(.unlikely);
-                if (precompiles.isPrecompile(address, config.eips.hardfork)) return true;
+                if (isBuiltinPrecompileActive(address)) return true;
             }
             if (comptime config.enable_precompiles and config.precompile_overrides.len > 0) {
                 inline for (config.precompile_overrides) |override| {
@@ -2376,7 +2394,7 @@ pub fn Evm(config: EvmConfig) type {
             if (delegated) return null;
             if (self.executeStatefulPrecompile(kind, code_address, caller, value, input, gas, is_static)) |result| return result;
             if (self.executePrecompileOverride(code_address, input, gas)) |result| return result;
-            if (!precompiles.isPrecompile(code_address, config.eips.hardfork)) return null;
+            if (!isBuiltinPrecompileActive(code_address)) return null;
             return self.executePrecompileInline(code_address, input, gas, is_static, snapshot_id) catch |err| {
                 log.debug("Precompile at {x} failed: {s}", .{ code_address.bytes, @errorName(err) });
                 self.noteHostFailure(err);
@@ -2447,7 +2465,7 @@ pub fn Evm(config: EvmConfig) type {
             if (!self.canSkipStaticSnapshot()) return null;
             const hi = std.mem.readInt(u128, to.bytes[0..16], .big) | @as(u128, std.mem.readInt(u16, to.bytes[16..18], .big));
             if (hi != 0) return null;
-            if (!precompiles.isPrecompile(to, config.eips.hardfork)) return null;
+            if (!isBuiltinPrecompileActive(to)) return null;
             if (try self.database.get_account(to.bytes)) |acc| {
                 if (comptime config.eips.is_eip_active(7702)) {
                     if (acc.get_effective_code_address() != null) return null;
@@ -2472,7 +2490,7 @@ pub fn Evm(config: EvmConfig) type {
             if (comptime Db == @import("storage/database.zig").Database) {
                 if (self.database.cachedCode(to.bytes) != null) return null;
             }
-            if (precompiles.isPrecompile(to, config.eips.hardfork)) return null;
+            if (isBuiltinPrecompileActive(to)) return null;
             var recipient = (try self.database.get_account(to.bytes)) orelse Account.zero();
             if (recipient.has_code()) return null;
             const touched = self.consensus_touched.items.len;
@@ -3120,9 +3138,14 @@ pub fn Evm(config: EvmConfig) type {
                     try self.database.revert_to_snapshot(args.db_snapshot_id);
                     return failedWithTrace(result.trace);
                 }
-                // EIP-170: reject deployed code exceeding the max code size (Spurious Dragon+;
-                // eip_170_max_code_size returns 0xFFFFFF on earlier forks => no limit).
-                if (result.output.len > config.eips.eip_170_max_code_size()) {
+                // EIP-170: reject deployed code exceeding the chain's configured max code size
+                // (Spurious Dragon+; defaults to 24 KiB on Ethereum, 32 KiB on Polygon Ahmedabad+,
+                // 128 KiB on Monad; unbounded on earlier forks).
+                const max_code_size: usize = if (comptime config.eips.is_eip_active(170))
+                    config.max_bytecode_size
+                else
+                    0xFFFFFF;
+                if (result.output.len > max_code_size) {
                     self.journal.revert_to_snapshot(args.snapshot_id);
                     try self.database.revert_to_snapshot(args.db_snapshot_id);
                     return failedWithTrace(result.trace);
@@ -5041,13 +5064,13 @@ pub fn Evm(config: EvmConfig) type {
             value: u256,
             snapshot_id: Journal.SnapshotIdType,
         ) !CallResult {
-            // EIP-3860 (Shanghai+) caps init code at 49152 bytes. An opcode creation over
-            // the cap halts its caller before reaching this point and an oversized
-            // creation transaction is invalid, so this is the last line of defense.
+            // EIP-3860 (Shanghai+) caps init code at `config.max_initcode_size` (48 KiB default).
+            // An opcode creation over the cap halts its caller before reaching this point and an
+            // oversized creation transaction is invalid, so this is the last line of defense.
             // Earlier forks have no init code limit.
             if (comptime config.eips.is_eip_active(3860)) {
-                if (code.len > primitives.GasConstants.MaxInitcodeSize) {
-                    log.debug("Init code too large: {} > {}", .{ code.len, primitives.GasConstants.MaxInitcodeSize });
+                if (code.len > config.max_initcode_size) {
+                    log.debug("Init code too large: {} > {}", .{ code.len, config.max_initcode_size });
                     return CallResult.failed(0);
                 }
             }
@@ -5120,7 +5143,7 @@ pub fn Evm(config: EvmConfig) type {
         fn executePrecompileInlineInner(self: *Self, address: primitives.Address, input: []const u8, gas: u64, is_static: bool, snapshot_id: Journal.SnapshotIdType) !CallResult {
             _ = snapshot_id;
             _ = is_static;
-            if (!precompiles.isPrecompile(address, config.eips.hardfork)) return CallResult.failed(0);
+            if (!isBuiltinPrecompileActive(address)) return CallResult.failed(0);
 
             // Without the trusted setup the point evaluation precompile cannot tell a
             // valid proof from an invalid one. Load it lazily on the first 0x0A call

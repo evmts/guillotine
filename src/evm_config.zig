@@ -207,6 +207,11 @@ pub const EvmConfig = struct {
     /// Set to empty slice for no overrides
     precompile_overrides: []const PrecompileOverride = &.{},
 
+    /// Built-in fork precompile addresses to disable (e.g. KZG 0x0A on chains
+    /// without EIP-4844 blobs such as Polygon PoS, BSC, Avalanche, or HyperEVM).
+    /// Zero overhead when empty.
+    disabled_precompiles: []const Address = &.{},
+
     /// Loop quota for safety counters to prevent infinite loops
     /// null = disabled (default for optimized builds)
     /// value = maximum iterations before panic (default for debug/safe builds)
@@ -716,4 +721,20 @@ test "EvmConfig - precompile overrides" {
     const second = try config.precompile_overrides[1].execute(testing.allocator, &.{}, 10_000);
     try testing.expectEqual(@as(u64, 100), second.gas_used);
     try testing.expectEqualSlices(u8, &.{0x42}, second.output);
+}
+
+test "EvmConfig - disabled precompiles and custom bytecode size limits" {
+    const kzg_addr = Address.fromU256(0x0A);
+    const config = comptime EvmConfig{
+        .max_bytecode_size = 32_768,
+        .max_initcode_size = 49_152,
+        .disabled_precompiles = &[_]Address{kzg_addr},
+    };
+    try testing.expectEqual(@as(u32, 32_768), config.max_bytecode_size);
+    try testing.expectEqual(@as(usize, 1), config.disabled_precompiles.len);
+    try testing.expect(config.disabled_precompiles[0].equals(kzg_addr));
+    const CustomEvm = @import("evm.zig").Evm(config);
+    try testing.expect(CustomEvm.isDisabledPrecompile(kzg_addr));
+    try testing.expect(!CustomEvm.isBuiltinPrecompileActive(kzg_addr));
+    try testing.expect(CustomEvm.isBuiltinPrecompileActive(Address.fromU256(0x01)));
 }

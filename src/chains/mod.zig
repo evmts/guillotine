@@ -1,0 +1,18 @@
+//! Multi-chain EVM support module re-exported by `src/root.zig` as `evm.chains`.
+
+pub const chain_spec = @import("chain_spec.zig");
+pub const registry = @import("registry.zig");
+pub const polygon = @import("polygon/mod.zig");
+
+pub const ChainId = registry.ChainId;
+pub const ChainSpec = chain_spec.ChainSpec;
+pub const ChainFamily = chain_spec.ChainFamily;
+pub const BaseFeeSink = chain_spec.BaseFeeSink;
+pub const GasAccountingModel = chain_spec.GasAccountingModel;
+pub const EvmProfile = chain_spec.EvmProfile;
+
+test "chains mod exports registry and polygon" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u64, 137), polygon.MAINNET_SPEC.chain_id);
+    try std.testing.expectEqual(ChainId.polygon, ChainId.fromNumericId(137).?);
+}

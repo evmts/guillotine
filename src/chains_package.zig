@@ -1,0 +1,34 @@
+//! Root of the public `chains` package module (`dep.module("chains")`).
+//!
+//! Mirrors `src/layer2_package.zig`: `evm` owns `src/chains/mod.zig` (pure chain
+//! specs, hardforks, fees, precompiles), while this package root re-exports
+//! `evm.chains` and owns the real-EVM `evm_profiles` and execution hosts
+//! (`src/chains/host_root.zig`) so there is no circular module ownership.
+
+const chains = @import("evm").chains;
+
+pub const chain_spec = chains.chain_spec;
+pub const registry = chains.registry;
+pub const polygon = chains.polygon;
+pub const ChainId = chains.ChainId;
+pub const ChainSpec = chains.ChainSpec;
+pub const ChainFamily = chains.ChainFamily;
+pub const BaseFeeSink = chains.BaseFeeSink;
+pub const GasAccountingModel = chains.GasAccountingModel;
+pub const EvmProfile = chains.EvmProfile;
+
+pub const hosts = @import("chains/host_root.zig");
+pub const evm_profiles = hosts.evm_profiles;
+pub const host_common = hosts.host_common;
+pub const PolygonHost = hosts.polygon.PolygonHost;
+
+test {
+    _ = hosts;
+}
+
+test "chains_package re-exports registry, evm_profiles, and PolygonHost" {
+    const std = @import("std");
+    const cfg = comptime evm_profiles.buildEvmConfig(polygon.MAINNET_SPEC, .optimized);
+    try std.testing.expectEqual(@as(u32, 32_768), cfg.max_bytecode_size);
+    try std.testing.expectEqual(@as(u64, 60_000_000), cfg.block_gas_limit);
+}

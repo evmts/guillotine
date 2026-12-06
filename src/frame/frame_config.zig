@@ -81,7 +81,7 @@ pub const FrameConfig = struct {
     pub fn validate(self: Self) void {
         if (self.stack_size > 4095) @compileError("stack_size cannot exceed 4095");
         if (@bitSizeOf(self.WordType) > 512) @compileError("WordType cannot exceed u512");
-        if (self.max_bytecode_size > 65535) @compileError("max_bytecode_size must be at most 65535");
+        if (self.max_bytecode_size > 262_144) @compileError("max_bytecode_size must be at most 262144");
 
         // Validate gas limit fits in i64
         if (self.block_gas_limit > std.math.maxInt(i64)) {
@@ -367,5 +367,8 @@ test "validate accepts gas-bound, limit-bound and unpayable memory limits" {
         (FrameConfig{ .DatabaseType = Db, .memory_limit = 64 * 1024 * 1024 }).validate();
         (FrameConfig{ .DatabaseType = Db, .memory_limit = 128 * 1024 * 1024 }).validate();
         (FrameConfig{ .DatabaseType = Db, .memory_limit = std.math.maxInt(u32) }).validate();
+        // Polygon PoS Ahmedabad+ (32 KiB) and Monad (128 KiB / 256 KiB initcode).
+        (FrameConfig{ .DatabaseType = Db, .max_bytecode_size = 32_768, .max_initcode_size = 49_152 }).validate();
+        (FrameConfig{ .DatabaseType = Db, .max_bytecode_size = 131_072, .max_initcode_size = 262_144 }).validate();
     }
 }

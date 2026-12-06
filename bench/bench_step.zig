@@ -286,6 +286,67 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) arb_bench_exe.root_module.linkSystemLibrary("unwind", .{});
     const arb_bench_step = b.step("bench-l2-arbitrum", "Build Arbitrum Nitro / ArbOS L2 benchmark runner");
     arb_bench_step.dependOn(&b.addInstallArtifact(arb_bench_exe, .{}).step);
+
+    // Multi-chain EVM benchmarks (`bench/chains/`, ReleaseFast)
+    const chains_pkg_mod = b.createModule(.{
+        .root_source_file = repository.path(b, "src/chains_package.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    chains_pkg_mod.addImport("evm", evm);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        chains_pkg_mod.addImport("voltaire", voltaire_mod);
+    }
+    if (evm.import_table.get("precompiles")) |precompiles_mod| {
+        chains_pkg_mod.addImport("precompiles", precompiles_mod);
+    }
+
+    const poly_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/polygon/bench_polygon.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    poly_bench_mod.addImport("evm", evm);
+    poly_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        poly_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const poly_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-polygon",
+        .root_module = poly_bench_mod,
+        .use_llvm = true,
+    });
+    poly_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) poly_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const poly_bench_run = b.addRunArtifact(poly_bench_exe);
+    poly_bench_run.setCwd(repository);
+    poly_bench_run.has_side_effects = true;
+    poly_bench_run.addPassthruArgs();
+    const poly_bench_step = b.step("bench-chain-polygon", "Run Polygon PoS multi-config benchmark (ReleaseFast)");
+    poly_bench_step.dependOn(&poly_bench_run.step);
+    const chains_bench_step = b.step("bench-chains", "Run all multi-chain EVM benchmarks (ReleaseFast)");
+    chains_bench_step.dependOn(&poly_bench_run.step);
+
+    const poly_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/polygon/guillotine_polygon_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    poly_bridge_mod.addImport("evm", evm);
+    poly_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        poly_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const poly_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_polygon_bench",
+        .linkage = .dynamic,
+        .root_module = poly_bridge_mod,
+        .use_llvm = true,
+    });
+    poly_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) poly_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const poly_bridge_step = b.step("bench-chain-polygon-bridge", "Build libguillotine_polygon_bench shared library for cross-EVM comparison");
+    poly_bridge_step.dependOn(&b.addInstallArtifact(poly_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

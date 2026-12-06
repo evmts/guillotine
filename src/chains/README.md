@@ -1,0 +1,17 @@
+# `src/chains`
+
+First-class multi-chain EVM specifications, comptime-optimized `EvmConfig` profiles, and consensus-verified execution hosts for popular EVM networks.
+
+## Architecture
+
+- **`chain_spec.zig`** — Pure comptime chain descriptors (`ChainId`, `ChainFamily`, `BaseFeeSink`, `GasAccountingModel`, `EvmProfile`, `ChainSpec`, `EipOverrideSpec`). Zero parent imports.
+- **`registry.zig`** — Lookup of implemented chains by `ChainId` or numeric EIP-155 chain ID, re-exporting Ethereum L1, OP Stack (`src/layer2/optimism/`), Base (`src/layer2/base/`), Arbitrum (`src/layer2/arbitrum/`), and chain-specific L1/sidechain packages.
+- **`evm_profiles.zig`** — Comptime `EvmConfig` builder & optimizer (`buildEvmConfig`, `EvmFor`) owned by the `chains` package module (`src/chains_package.zig`). Tailors hardfork, EIP overrides, bytecode/initcode limits, block gas limit, memory limit, system-contract flags, disabled precompiles, dispatch cache, Keccak cache, and JIT thresholds per chain and profile.
+- **`host_common.zig`** — Shared L1/sidechain transaction execution host driving real Guillotine `Evm` instances with O(1) `Database` snapshots, EIP-2930/EIP-7702 intrinsic gas & authorization lists, EIP-7623 calldata floors, EIP-7825 gas caps, configurable base-fee sinks (burn or fee collector contract), and strict wei conservation.
+- **`polygon/`** — Reference pattern implementation for **Polygon PoS** (`137` mainnet, `80002` Amoy), pinned to `0xPolygon/bor`.
+
+## Verification
+
+- `zig build test-chains` — Runs all pure chain unit tests (`src/chains/test_root.zig`) and real-EVM host E2E tests (`src/chains_package.zig`).
+- `zig build test-fuzz` / `zig build fuzz-campaign` — Runs chain fuzz invariants (hardfork schedules, EIP-1559 roundtrips, fee conservation, differential config parity).
+- `zig build bench-chains` — Runs ReleaseFast multi-config benchmarks with 0-tolerance wei/gas/state parity verification.

@@ -1,0 +1,28 @@
+# Multi-Chain EVM Benchmarks (`bench/chains/`)
+
+Production benchmark suites measuring **both** Guillotine's comptime chain-configuration optimization profiles AND cross-EVM head-to-head performance (with every peer EVM tuned to its fastest consensus-valid configuration for each chain).
+
+## Benchmark Tiers Per Chain
+
+1. **Native Guillotine Multi-Config Sweep (`zig build bench-chain-<chain>`):**
+   - Runs all 7 comptime `EvmProfile` configurations (`portable`, `optimized`, `keccak-cached`, `jit-balanced`, `jit-aggressive`, `tier1-only`, `no-fusion`) in `ReleaseFast`.
+   - Exercises chain-specific consensus paths (custom fee sinks, custom bytecode limits, custom precompiles, system transactions, hot DeFi/compute loops, EIP-1559 fee math).
+   - Enforces **0-tolerance parity**: every profile must match exact `gas_used`, `base_fee_paid`, `priority_fee_paid`, fee-sink balance, coinbase balance, and post-state storage.
+   - Emits Markdown tables by default and structured JSON with `--json`.
+
+2. **Cross-EVM Head-to-Head Comparator (`bench/chains/<chain>/compare/`):**
+   - Builds an in-process C-ABI bridge (`zig build bench-chain-<chain>-bridge`) and runs it in-process against peer EVMs (`revm`, `op-revm`, `evm2`, etc.) configured with **>= 2 tuned configurations per EVM** (e.g., portable vs native + pre-analyzed bytecode + asm-keccak).
+   - Enforces **0-tolerance wei-for-wei parity** on `success`, `gas_used`, `sender_balance`, `coinbase_balance`, `burnt_contract` / fee-vault balances, and target storage slots.
+   - **Platform Scope for Swift EVM (`evmts/guillotine-swift`):** Benchmarks for the Swift EVM focus exclusively on **macOS (Apple Silicon / Darwin ARM64)**; do not include Linux x86-64 or Linux container benchmark targets for the Swift EVM.
+
+## Quick Start (Polygon PoS Reference Pattern)
+
+```sh
+# 1. Run Guillotine multi-config sweep on Polygon PoS (ReleaseFast)
+zig build bench-chain-polygon
+zig build bench-chain-polygon -- --json
+
+# 2. Build C-ABI bridge and run head-to-head Guillotine vs revm (multiple configs each)
+zig build bench-chain-polygon-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/polygon/compare/Cargo.toml
+```

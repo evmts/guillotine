@@ -45,6 +45,7 @@ pub const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
 pub const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
 pub const memory_oom_audit_fuzz = @import("memory_oom_audit_fuzz.zig");
 pub const base_native_fuzz = @import("base_native_fuzz.zig");
+pub const chains_fuzz = @import("chains/root.zig");
 
 test {
     _ = bytecode_fuzz;
@@ -69,4 +70,5 @@ test {
     _ = storage_trie_ext_fuzz;
     _ = memory_oom_audit_fuzz;
     _ = base_native_fuzz;
+    _ = chains_fuzz;
 }

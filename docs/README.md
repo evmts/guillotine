@@ -75,6 +75,7 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Use Post-Quantum crypto, EIP-8141 Frame Transactions & Hegotá | [src/pages/guides/post-quantum.mdx](./src/pages/guides/post-quantum.mdx) |
 | Run deterministic Block-STM parallel blocks | [src/pages/guides/parallel-execution.mdx](./src/pages/guides/parallel-execution.mdx) · [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
 | Use OP Stack, Base, and Arbitrum Layer 2 rules | [src/pages/guides/layer2.mdx](./src/pages/guides/layer2.mdx) |
+| Add & benchmark top 20 EVM chains (`src/chains/`) | [dev/CHAINS-PATTERN.md](./dev/CHAINS-PATTERN.md) |
 | Understand gas calculation | [dev/GAS-METERING.md](./dev/GAS-METERING.md) |
 | Run or write tests (developer deep dive) | [dev/TESTING.md](./dev/TESTING.md) |
 | Check hardfork/opcode support | [dev/HARDFORKS.md](./dev/HARDFORKS.md) |
@@ -218,6 +219,8 @@ docs/
 | `zig build bench-blocks` | Replay 100 pinned Ethereum mainnet blocks (`--threads N` for Block-STM) |
 | `node bench/compare/run.mjs` | Run cross-EVM apples-to-apples benchmarks (`evm2`, `revm`, `evmone`, `ethrex`, `gevm`, `geth`, JITs) |
 | `zig build test-unit` | Run unit tests |
+| `zig build test-chains` | Run multi-chain EVM unit and E2E host tests (`src/chains/`) |
+| `zig build bench-chains` | Run multi-chain ReleaseFast multi-config benchmarks (`bench/chains/`) |
 | `zig build test-opcodes` | Run opcode differential tests |
 | `zig build test-evmc` | Run EVMC ABI v12 integration tests |
 

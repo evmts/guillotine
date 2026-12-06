@@ -12,6 +12,7 @@ pub const ModuleSet = struct {
     c_kzg_mod: *std.Build.Module,
     exe_mod: *std.Build.Module,
     layer2_mod: *std.Build.Module,
+    chains_mod: *std.Build.Module,
 };
 
 pub fn createModules(
@@ -91,6 +92,17 @@ pub fn createModules(
     layer2_mod.addImport("evm", evm_mod);
     layer2_mod.addImport("voltaire", primitives_mod);
 
+    // Multi-chain package (`chains`). Re-exports `evm.chains` and owns
+    // `evm_profiles` and real-EVM chain execution hosts.
+    const chains_mod = b.addModule("chains", .{
+        .root_source_file = b.path("src/chains_package.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    chains_mod.addImport("evm", evm_mod);
+    chains_mod.addImport("voltaire", primitives_mod);
+    chains_mod.addImport("precompiles", precompiles_mod);
+
     const compilers_mod = createCompilersModule(b, target, optimize, primitives_mod, evm_mod, foundry_lib);
     const root_mods = createLibAndExeModules(
         b,
@@ -118,6 +130,7 @@ pub fn createModules(
         .c_kzg_mod = c_kzg_mod,
         .exe_mod = root_mods.exe_mod,
         .layer2_mod = layer2_mod,
+        .chains_mod = chains_mod,
     };
 }
 

@@ -1049,6 +1049,46 @@ pub fn build(b: *std.Build) void {
     if (test_filters.len > 0) layer2_host_tests.filters = test_filters;
     layer2_tests_step.dependOn(&b.addRunArtifact(layer2_host_tests).step);
 
+    // Multi-chain EVM support tests (`test-chains`: pure chain specs + real-EVM hosts)
+    const chains_tests = b.addTest(.{
+        .name = "chains-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/chains/test_root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip_debug,
+        }),
+        .use_llvm = true,
+    });
+    chains_tests.root_module.addImport("voltaire", modules.primitives_mod);
+    chains_tests.root_module.addImport("crypto", modules.crypto_mod);
+    chains_tests.root_module.addImport("precompiles", modules.precompiles_mod);
+    if (bn254_lib) |bn254| chains_tests.root_module.linkLibrary(bn254);
+    chains_tests.root_module.link_libc = true;
+    if (target.result.os.tag == .linux) chains_tests.root_module.linkSystemLibrary("unwind", .{});
+    if (test_filters.len > 0) chains_tests.filters = test_filters;
+    const chains_tests_step = b.step("test-chains", "Run multi-chain EVM unit and E2E host tests");
+    chains_tests_step.dependOn(&b.addRunArtifact(chains_tests).step);
+
+    const chains_host_tests = b.addTest(.{
+        .name = "chains-host-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/chains_package.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip_debug,
+        }),
+        .use_llvm = true,
+    });
+    chains_host_tests.root_module.addImport("evm", modules.evm_mod);
+    chains_host_tests.root_module.addImport("voltaire", modules.primitives_mod);
+    chains_host_tests.root_module.addImport("precompiles", modules.precompiles_mod);
+    if (bn254_lib) |bn254| chains_host_tests.root_module.linkLibrary(bn254);
+    chains_host_tests.root_module.link_libc = true;
+    if (target.result.os.tag == .linux) chains_host_tests.root_module.linkSystemLibrary("unwind", .{});
+    if (test_filters.len > 0) chains_host_tests.filters = test_filters;
+    chains_tests_step.dependOn(&b.addRunArtifact(chains_host_tests).step);
+
     // Self-contained in-repo benchmark steps (`bench`, `bench-build`, `test-bench`).
     // The benchmark links a host-built Rust crypto archive, so they exist only for
     // native builds; `-Dtarget=` cross builds (release prebuilds) skip them.
@@ -1178,6 +1218,7 @@ pub fn build(b: *std.Build) void {
         fuzz_tests.root_module.addImport("jit", jit_mod);
         fuzz_tests.root_module.addImport("layer2", modules.layer2_mod);
         fuzz_tests.root_module.addImport("provider", modules.provider_mod);
+        fuzz_tests.root_module.addImport("chains", modules.chains_mod);
         if (bn254_lib) |bn254| fuzz_tests.root_module.linkLibrary(bn254);
         fuzz_tests.root_module.link_libc = true;
         if (test_filters.len > 0) {
@@ -1209,6 +1250,7 @@ pub fn build(b: *std.Build) void {
         fuzz_fast_tests.root_module.addImport("jit", jit_mod);
         fuzz_fast_tests.root_module.addImport("layer2", modules.layer2_mod);
         fuzz_fast_tests.root_module.addImport("provider", modules.provider_mod);
+        fuzz_fast_tests.root_module.addImport("chains", modules.chains_mod);
         if (bn254_lib) |bn254| fuzz_fast_tests.root_module.linkLibrary(bn254);
         fuzz_fast_tests.root_module.link_libc = true;
         if (test_filters.len > 0) {
@@ -1239,6 +1281,7 @@ pub fn build(b: *std.Build) void {
         fuzz_campaign_exe.root_module.addImport("jit", jit_mod);
         fuzz_campaign_exe.root_module.addImport("layer2", modules.layer2_mod);
         fuzz_campaign_exe.root_module.addImport("provider", modules.provider_mod);
+        fuzz_campaign_exe.root_module.addImport("chains", modules.chains_mod);
         if (bn254_lib) |bn254| fuzz_campaign_exe.root_module.linkLibrary(bn254);
         fuzz_campaign_exe.root_module.link_libc = true;
 
@@ -1406,6 +1449,7 @@ pub fn build(b: *std.Build) void {
         "test-opcodes",
         "test-integration",
         "test-layer2",
+        "test-chains",
         "test-precompiles",
         "test-fusions",
         "test-modexp",

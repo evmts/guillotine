@@ -45,6 +45,7 @@ const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
 const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
 const base_native_fuzz = @import("base_native_fuzz.zig");
 const memory_oom_audit_fuzz = @import("memory_oom_audit_fuzz.zig");
+const chains_fuzz = @import("chains/root.zig");
 
 const TargetFn = *const fn (void, []const u8) anyerror!void;
 
@@ -181,6 +182,11 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "base_native_b20_adversarial", .weight = 8, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeB20AdversarialCalldata },
     .{ .name = "base_native_policy_v3", .weight = 6, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativePolicyRegistryV3 },
     .{ .name = "base_native_tx_ctx_nonce", .weight = 6, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeTxContextAndNonceManager },
+    // Multi-chain EVM targets (Polygon PoS pattern + future chains)
+    .{ .name = "chain_polygon_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHardforksAndBurntContract },
+    .{ .name = "chain_polygon_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonEip1559Invariants },
+    .{ .name = "chain_polygon_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonFeeSettlementConservation },
+    .{ .name = "chain_polygon_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHostAndProfileDifferential },
 };
 
 const MAX_BUF_LEN: usize = 1024;

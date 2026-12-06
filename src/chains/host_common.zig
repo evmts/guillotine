@@ -1,0 +1,454 @@
+//! Shared consensus-grade transaction execution host for EVM chains.
+//!
+//! Drives a persistent comptime-specialized `evm.Evm(config)` against an
+//! in-memory `evm.Database`, handling Legacy/EIP-2930/EIP-1559/EIP-7702 txs,
+//! custom code limits, configurable `BaseFeeSink`, `GasAccountingModel`,
+//! snapshot/rollback hygiene, and exact wei conservation.
+//!
+//! Owned by the `chains` package module (`src/chains_package.zig`).
+
+const std = @import("std");
+const evm = @import("evm");
+const primitives = @import("voltaire");
+const evm_profiles = @import("evm_profiles.zig");
+pub const tx_types = @import("tx_types.zig");
+
+const chain_spec = evm.chains.chain_spec;
+pub const ChainSpec = chain_spec.ChainSpec;
+pub const BaseFeeSink = chain_spec.BaseFeeSink;
+pub const GasAccountingModel = chain_spec.GasAccountingModel;
+pub const EvmProfile = chain_spec.EvmProfile;
+
+pub const Address = tx_types.Address;
+pub const Authorization = tx_types.Authorization;
+pub const AccessListEntry = tx_types.AccessListEntry;
+pub const Block = tx_types.Block;
+pub const Fee = tx_types.Fee;
+pub const TxKind = tx_types.TxKind;
+pub const Transaction = tx_types.Transaction;
+pub const ExecutionReceipt = tx_types.ExecutionReceipt;
+pub const FeeSettlement = tx_types.FeeSettlement;
+pub const computeFeeSettlement = tx_types.computeFeeSettlement;
+
+pub const Database = evm.Database;
+pub const Account = evm.Account;
+pub const Hardfork = evm.Hardfork;
+
+const ValidatedTx = struct {
+    effective_price: u256,
+    intrinsic_gas: u64,
+    floor_gas: u64,
+    upfront_fee: u256,
+    sender_acc: Account,
+};
+
+fn hasNonEmptyCode(acc: Account) bool {
+    return !std.mem.allEqual(u8, &acc.code_hash, 0) and
+        !std.mem.eql(u8, &acc.code_hash, &primitives.EMPTY_CODE_HASH);
+}
+
+fn creditAccount(db: *Database, addr: Address, amount: u256) !void {
+    if (amount == 0) return;
+    var acc = (try db.get_account(addr.bytes)) orelse Account.zero();
+    acc.balance = std.math.add(u256, acc.balance, amount) catch return error.BalanceOverflow;
+    try db.set_account(addr.bytes, acc);
+}
+
+fn rollbackSnapshot(db: *Database, snap_id: u64) void {
+    db.revert_to_snapshot(snap_id) catch |err| {
+        evm.log.err("chains host: rollback of snapshot {d} failed: {s}", .{ snap_id, @errorName(err) });
+    };
+}
+
+fn makeBlockInfo(block: Block) evm.BlockInfo {
+    return .{
+        .chain_id = block.chain_id,
+        .number = block.number,
+        .timestamp = block.timestamp,
+        .difficulty = 0,
+        .gas_limit = block.gas_limit,
+        .coinbase = block.coinbase,
+        .base_fee = block.base_fee,
+        .prev_randao = block.prev_randao,
+        .blob_base_fee = block.blob_base_fee,
+        .block_hashes = block.block_hashes,
+    };
+}
+
+fn validateTxKind(comptime hardfork: Hardfork, tx: Transaction) !void {
+    switch (tx.kind) {
+        .legacy => {
+            if (tx.fee != .legacy) return error.FeeTypeMismatch;
+            if (tx.access_list.len != 0) return error.AccessListUnsupported;
+            if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
+        },
+        .eip2930 => {
+            if (tx.fee != .legacy) return error.FeeTypeMismatch;
+            if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
+        },
+        .eip1559 => {
+            if (tx.fee != .dynamic) return error.FeeTypeMismatch;
+            if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
+        },
+        .eip7702 => {
+            if (comptime !hardfork.isAtLeast(.PRAGUE)) return error.TxTypeNotSupported;
+            if (tx.fee != .dynamic) return error.FeeTypeMismatch;
+            if (tx.authorization_list.len == 0) return error.EmptyAuthorizationList;
+            if (tx.to == null) return error.AuthorizationListCreate;
+        },
+    }
+}
+
+/// Comptime-specialized host executing user and system transactions for `spec` + `profile`.
+pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
+    const config = comptime evm_profiles.buildEvmConfig(spec, profile);
+    const EvmType = evm.Evm(config);
+
+    return struct {
+        const Self = @This();
+        pub const Spec = spec;
+        pub const Profile = profile;
+        pub const Config = config;
+        pub const Evm = EvmType;
+
+        allocator: std.mem.Allocator,
+        database: *Database,
+        block: Block,
+        vm: EvmType,
+
+        pub fn init(allocator: std.mem.Allocator, database: *Database, block: Block) !Self {
+            const context = evm.TransactionContext{
+                .gas_limit = block.gas_limit,
+                .coinbase = block.coinbase,
+                .chain_id = if (comptime std.math.maxInt(@FieldType(evm.TransactionContext, "chain_id")) >=
+                    std.math.maxInt(u64)) block.chain_id else 0,
+                .allow_gas_price_below_base_fee = true,
+            };
+            const vm = try EvmType.init(
+                allocator,
+                database,
+                makeBlockInfo(block),
+                context,
+                0,
+                primitives.ZERO_ADDRESS,
+            );
+            return .{
+                .allocator = allocator,
+                .database = database,
+                .block = block,
+                .vm = vm,
+            };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.vm.deinit();
+        }
+
+        pub fn setBlock(self: *Self, block: Block) void {
+            self.block = block;
+            self.vm.setBlockInfo(makeBlockInfo(block));
+            self.vm.context.coinbase = block.coinbase;
+        }
+
+        pub fn setStatefulPrecompileDispatcher(
+            self: *Self,
+            dispatcher: ?evm.StatefulPrecompileDispatcher,
+        ) void {
+            self.vm.setStatefulPrecompileDispatcher(dispatcher);
+        }
+
+        fn validateTx(self: *const Self, tx: Transaction) !ValidatedTx {
+            try spec.validateTxGasLimit(tx.gas_limit);
+            if (tx.gas_limit > self.block.gas_limit) return error.GasLimitExceedsBlockLimit;
+            try validateTxKind(spec.hardfork, tx);
+            const effective_price = try tx.fee.effectiveGasPrice(self.block.base_fee);
+            const is_create = tx.to == null;
+            const eips = config.eips;
+            const tokens = eips.tokens_in_calldata(tx.input);
+            const calldata_gas = eips.calldata_gas_cost(tokens, is_create, tx.input.len);
+            const intrinsic_wide = @as(u128, eips.intrinsic_gas_cost(is_create)) +
+                calldata_gas +| tx_types.listIntrinsicGas(tx);
+            const floor = eips.floor_gas_cost(tokens);
+            if (tx.gas_limit < intrinsic_wide or tx.gas_limit < floor) return error.IntrinsicGasTooLow;
+            if (comptime spec.hardfork.isAtLeast(.SHANGHAI)) {
+                if (is_create and tx.input.len > spec.max_initcode_size) return error.CreateInitCodeSizeLimit;
+            }
+            const sender_acc = (try self.database.get_account(tx.sender.bytes)) orelse Account.zero();
+            if (hasNonEmptyCode(sender_acc)) return error.SenderHasCode;
+            if (sender_acc.nonce != tx.nonce) return error.NonceMismatch;
+            if (sender_acc.nonce == std.math.maxInt(u64)) return error.NonceOverflow;
+            const max_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), tx.fee.cap()) catch {
+                return error.FeeOverflow;
+            };
+            const max_total = std.math.add(u256, max_gas_cost, tx.value) catch return error.FeeOverflow;
+            if (sender_acc.balance < max_total) return error.InsufficientBalance;
+            const upfront_fee = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch {
+                return error.FeeOverflow;
+            };
+            return .{
+                .effective_price = effective_price,
+                .intrinsic_gas = @intCast(intrinsic_wide),
+                .floor_gas = floor,
+                .upfront_fee = upfront_fee,
+                .sender_acc = sender_acc,
+            };
+        }
+
+        fn applyAuthorizations(self: *Self, list: []const Authorization) !u64 {
+            var unmetered: i64 = std.math.maxInt(i64);
+            var processor = evm.AuthorizationProcessor{
+                .db = self.database,
+                .chain_id = self.block.chain_id,
+                .gas_remaining = &unmetered,
+                .eips = config.eips,
+            };
+            var applied = try processor.processAuthorizationListWithResults(self.allocator, list);
+            defer applied.deinit(self.allocator);
+            for (applied.results) |tuple| {
+                if (tuple.authority) |auth| {
+                    try self.vm.access_list.pre_warm_addresses(&[_]Address{auth});
+                }
+            }
+            return std.math.cast(u64, applied.refund) orelse error.AuthorizationRefundOutOfRange;
+        }
+
+        fn warmTransactionAccess(self: *Self, tx: Transaction) !void {
+            try config.eips.pre_warm_transaction_addresses(
+                &self.vm.access_list,
+                tx.sender,
+                tx.to,
+                self.block.coinbase,
+            );
+            const last_pre = comptime evm.precompiles.lastContiguousPrecompile(spec.hardfork);
+            var idx: u16 = 0x01;
+            while (idx <= last_pre) : (idx += 1) {
+                const addr = Address.fromU256(idx);
+                if (EvmType.isBuiltinPrecompileActive(addr)) {
+                    try self.vm.access_list.pre_warm_addresses(&[_]Address{addr});
+                }
+            }
+            if (comptime spec.hardfork.isAtLeast(.OSAKA)) {
+                if (EvmType.isBuiltinPrecompileActive(evm.precompiles.P256VERIFY_ADDRESS)) {
+                    try self.vm.access_list.pre_warm_addresses(&[_]Address{evm.precompiles.P256VERIFY_ADDRESS});
+                }
+            }
+            inline for (config.precompile_overrides) |override| {
+                try self.vm.access_list.pre_warm_addresses(&[_]Address{override.address});
+            }
+            for (tx.access_list) |entry| {
+                try self.vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
+                for (entry.storage_keys) |slot| _ = try self.vm.access_list.access_storage_slot(entry.address, slot);
+            }
+        }
+
+        fn runFrameChecked(self: *Self, params: evm.CallParams, gas_budget: u64) !evm.CallResult {
+            self.database.failure = null;
+            const depth = self.database.snapshot_depth();
+            const res = self.vm.runInnerWithRoots(params);
+            if (self.vm.host_failure) |err| {
+                if (self.database.snapshot_depth() > depth) self.database.revert_to_depth(depth);
+                return err;
+            }
+            if (self.database.snapshot_depth() != depth) {
+                if (self.database.snapshot_depth() > depth) self.database.revert_to_depth(depth);
+                return error.FrameSnapshotImbalance;
+            }
+            if (res.gas_left > gas_budget) return error.GasAccountingMismatch;
+            return res;
+        }
+
+        fn settleFeesAndPrune(
+            self: *Self,
+            tx: Transaction,
+            effective_price: u256,
+            gas_used: u64,
+            succeeded: bool,
+        ) !FeeSettlement {
+            const settlement = try computeFeeSettlement(
+                tx.gas_limit,
+                gas_used,
+                self.block.base_fee,
+                effective_price,
+                spec.gas_accounting,
+            );
+            try creditAccount(self.database, tx.sender, settlement.sender_refund);
+            try creditAccount(self.database, self.block.coinbase, settlement.priority_fee_paid);
+            const sink = self.block.base_fee_sink_override orelse spec.base_fee_sink;
+            switch (sink) {
+                .burn, .sponsored_zero => {},
+                .collector => |collector_addr| {
+                    try creditAccount(self.database, collector_addr, settlement.base_fee_paid);
+                },
+            }
+            if (succeeded) {
+                var iter = self.vm.self_destruct.iterator();
+                while (iter.next()) |entry| {
+                    try self.database.delete_account(entry.key_ptr.bytes);
+                }
+            }
+            for (self.vm.consensus_touched.items) |addr| {
+                if (try self.database.get_account(addr.bytes)) |acc| {
+                    if (acc.is_empty()) try self.database.delete_account(addr.bytes);
+                }
+            }
+            return settlement;
+        }
+
+        /// Execute one validated user transaction with exact fee settlement and snapshot hygiene.
+        pub fn execute(self: *Self, tx: Transaction) !ExecutionReceipt {
+            const v = try self.validateTx(tx);
+            const tx_snap = try self.database.create_snapshot();
+            var committed = false;
+            errdefer if (!committed) rollbackSnapshot(self.database, tx_snap);
+            defer self.database.clear_transient_storage();
+
+            var sender = v.sender_acc;
+            sender.balance -= v.upfront_fee;
+            sender.nonce += 1;
+            try self.database.set_account(tx.sender.bytes, sender);
+
+            self.vm.resetForTx();
+            self.vm.origin = tx.sender;
+            self.vm.gas_price = v.effective_price;
+            self.vm.context.gas_limit = tx.gas_limit;
+            try self.warmTransactionAccess(tx);
+
+            const auth_refund: u64 = if (tx.authorization_list.len != 0)
+                try self.applyAuthorizations(tx.authorization_list)
+            else
+                0;
+            try self.vm.warmDelegatedTarget(tx.to);
+
+            const execution_gas = tx.gas_limit - v.intrinsic_gas;
+            const params: evm.CallParams = if (tx.to) |to|
+                .{ .call = .{
+                    .caller = tx.sender,
+                    .to = to,
+                    .value = tx.value,
+                    .input = tx.input,
+                    .gas = execution_gas,
+                } }
+            else
+                .{ .create = .{
+                    .caller = tx.sender,
+                    .value = tx.value,
+                    .init_code = tx.input,
+                    .gas = execution_gas,
+                } };
+            if (tx.to == null) self.vm.tx_sender_nonce_incremented = true;
+
+            var res = try self.runFrameChecked(params, execution_gas);
+            defer if (res.trace) |*t| t.deinit();
+
+            const raw_used = tx.gas_limit - res.gas_left;
+            const exec_refund: u64 = if (res.success) self.vm.gas_refund_counter else 0;
+            const capped_refund = config.eips.eip_3529_gas_refund_cap(raw_used, exec_refund +| auth_refund);
+            const gas_used = @max(raw_used - capped_refund, v.floor_gas);
+            const settlement = try self.settleFeesAndPrune(tx, v.effective_price, gas_used, res.success);
+
+            const owned_out: []u8 = if (res.output.len > 0) try self.allocator.dupe(u8, res.output) else &.{};
+            errdefer if (owned_out.len > 0) self.allocator.free(owned_out);
+
+            try self.database.commit_snapshot(tx_snap);
+            committed = true;
+            return .{
+                .success = res.success,
+                .gas_used = gas_used,
+                .gas_billed = settlement.gas_billed,
+                .effective_gas_price = v.effective_price,
+                .base_fee_paid = settlement.base_fee_paid,
+                .priority_fee_paid = settlement.priority_fee_paid,
+                .created_address = res.created_address,
+                .output = owned_out,
+            };
+        }
+
+        /// Execute a zero-gas protocol system call (e.g. Bor StateSync, EIP-4788).
+        pub fn executeSystemCall(
+            self: *Self,
+            system_caller: Address,
+            target: Address,
+            input: []const u8,
+            gas_limit: u64,
+        ) !ExecutionReceipt {
+            const tx_snap = try self.database.create_snapshot();
+            var committed = false;
+            errdefer if (!committed) rollbackSnapshot(self.database, tx_snap);
+            defer self.database.clear_transient_storage();
+
+            self.vm.resetForTx();
+            self.vm.origin = system_caller;
+            self.vm.gas_price = 0;
+            self.vm.context.gas_limit = gas_limit;
+            try self.warmTransactionAccess(.{
+                .sender = system_caller,
+                .to = target,
+                .gas_limit = gas_limit,
+                .input = input,
+            });
+            var res = try self.runFrameChecked(.{ .call = .{
+                .caller = system_caller,
+                .to = target,
+                .value = 0,
+                .input = input,
+                .gas = gas_limit,
+            } }, gas_limit);
+            defer if (res.trace) |*t| t.deinit();
+
+            const owned_out: []u8 = if (res.output.len > 0) try self.allocator.dupe(u8, res.output) else &.{};
+            errdefer if (owned_out.len > 0) self.allocator.free(owned_out);
+            try self.database.commit_snapshot(tx_snap);
+            committed = true;
+            return .{
+                .success = res.success,
+                .gas_used = gas_limit -| res.gas_left,
+                .gas_billed = 0,
+                .effective_gas_price = 0,
+                .base_fee_paid = 0,
+                .priority_fee_paid = 0,
+                .output = owned_out,
+            };
+        }
+    };
+}
+
+const testing = std.testing;
+
+test "ChainHost rejects fee below base_fee and enforces nonce" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const sender = Address.fromU256(0x1111);
+    try db.set_account(sender.bytes, .{
+        .balance = 1_000_000_000_000_000,
+        .nonce = 3,
+        .code_hash = primitives.EMPTY_CODE_HASH,
+        .storage_root = @splat(0),
+    });
+    const Host = ChainHost(evm.chains.registry.ETHEREUM_SPEC, .optimized);
+    var host = try Host.init(testing.allocator, &db, .{
+        .chain_id = 1,
+        .number = 26_500_000,
+        .timestamp = 1_765_000_000,
+        .gas_limit = 36_000_000,
+        .coinbase = Address.fromU256(0x9999),
+        .base_fee = 100,
+    });
+    defer host.deinit();
+
+    try testing.expectError(error.GasPriceBelowBaseFee, host.execute(.{
+        .kind = .eip1559,
+        .sender = sender,
+        .to = Address.fromU256(0x2222),
+        .nonce = 3,
+        .gas_limit = 21_000,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 50, .max_priority_fee_per_gas = 1 } },
+    }));
+    try testing.expectError(error.NonceMismatch, host.execute(.{
+        .kind = .eip1559,
+        .sender = sender,
+        .to = Address.fromU256(0x2222),
+        .nonce = 2,
+        .gas_limit = 21_000,
+        .fee = .{ .dynamic = .{ .max_fee_per_gas = 200, .max_priority_fee_per_gas = 1 } },
+    }));
+}
