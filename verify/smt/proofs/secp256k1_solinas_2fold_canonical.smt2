@@ -12,12 +12,12 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/secp256k1_field.zig:228 (feMul)
+;; --- lib/voltaire/src/crypto/secp256k1_field.zig:242 (feMul)
 ;;   | pub inline fn feMul(a: u256, b: u256) u256 {
 ;;   |     if (!@inComptime() and builtin.mode == .small) return feMulSmall(a, b);
-;;   |     return reduce512(@as(u512, a) * b);
+;;   |     return reduce512(mulWide(a, b));
 ;;   | }
-;; --- lib/voltaire/src/crypto/secp256k1_field.zig:84 (reduce512)
+;; --- lib/voltaire/src/crypto/secp256k1_field.zig:89 (reduce512)
 ;;   | pub inline fn reduce512(value: u512) u256 {
 ;;   |     const lo: u256 = @truncate(value);
 ;;   |     const hi: u256 = @truncate(value >> 256);

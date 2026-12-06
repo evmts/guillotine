@@ -25,18 +25,23 @@ pub const fold: u64 = 0x1000003D1;
 /// is the curve endomorphism that multiplies a point by `scalar.lambda`.
 pub const beta: u256 = 0x7AE96A2B657C07106E64479EAC3434E99CF0497512F58995C1396C28719501EE;
 
+// a + b - p when a + b >= p, else a + b, for a and b below p. Adding `fold`
+// to the low 256 bits of the sum subtracts p modulo 2^256, and a + b >= p
+// exactly when the sum or that addition carries out of 256 bits.
+inline fn addCanonical(a: u256, b: u256) u256 {
+    const sum = @addWithOverflow(a, b);
+    const shifted = @addWithOverflow(sum[0], @as(u256, fold));
+    return if ((sum[1] | shifted[1]) != 0) shifted[0] else sum[0];
+}
+
 /// Adds canonical field elements.
 pub inline fn feAdd(a: u256, b: u256) u256 {
     if (!@inComptime() and builtin.mode == .small) return feAddSmall(a, b);
-    const sum: u256 = a +% b;
-    const shifted: u320 = @as(u320, a) + @as(u320, b) + fold;
-    return if ((shifted >> 256) != 0) @truncate(shifted) else sum;
+    return addCanonical(a, b);
 }
 
 noinline fn feAddSmall(a: u256, b: u256) u256 {
-    const sum: u256 = a +% b;
-    const shifted: u320 = @as(u320, a) + @as(u320, b) + fold;
-    return if ((shifted >> 256) != 0) @truncate(shifted) else sum;
+    return addCanonical(a, b);
 }
 
 /// Subtracts canonical field elements.
@@ -109,26 +114,29 @@ const fe_sqr_n_adx_asm =
     \\push %r14
     \\push %r15
     \\push %rsi
-    \\mov %rdi, %rsi
+    \\push %rdi
+    \\mov 8(%rdi), %rsi
+    \\mov 16(%rdi), %rbp
+    \\mov 24(%rdi), %rcx
+    \\mov 0(%rdi), %rdi
     \\1:
-    \\mov 0(%rsi), %rdx
-    \\mulx 8(%rsi), %r9, %r10
-    \\mulx 16(%rsi), %rax, %r11
+    \\mov %rdi, %rdx
+    \\mulx %rsi, %r9, %r10
+    \\mulx %rbp, %rax, %r11
     \\add %rax, %r10
-    \\mulx 24(%rsi), %rax, %r12
+    \\mulx %rcx, %rax, %r12
     \\adc %rax, %r11
     \\adc $0, %r12
-    \\xor %ebp, %ebp
-    \\mov 8(%rsi), %rdx
-    \\mulx 16(%rsi), %rax, %rbx
-    \\adcx %rax, %r11
-    \\adox %rbx, %r12
-    \\mulx 24(%rsi), %rax, %r13
-    \\adcx %rax, %r12
-    \\adox %rbp, %r13
-    \\adcx %rbp, %r13
-    \\mov 16(%rsi), %rdx
-    \\mulx 24(%rsi), %rax, %r14
+    \\mov %rsi, %rdx
+    \\mulx %rbp, %rax, %rbx
+    \\mulx %rcx, %r14, %r13
+    \\add %rax, %r11
+    \\adc %rbx, %r12
+    \\adc $0, %r13
+    \\add %r14, %r12
+    \\adc $0, %r13
+    \\mov %rbp, %rdx
+    \\mulx %rcx, %rax, %r14
     \\add %rax, %r13
     \\adc $0, %r14
     \\xor %r15d, %r15d
@@ -139,18 +147,18 @@ const fe_sqr_n_adx_asm =
     \\adc %r13, %r13
     \\adc %r14, %r14
     \\adc $0, %r15
-    \\mov 0(%rsi), %rdx
+    \\mov %rdi, %rdx
     \\mulx %rdx, %r8, %rax
     \\add %rax, %r9
-    \\mov 8(%rsi), %rdx
+    \\mov %rsi, %rdx
     \\mulx %rdx, %rax, %rbx
     \\adc %rax, %r10
     \\adc %rbx, %r11
-    \\mov 16(%rsi), %rdx
+    \\mov %rbp, %rdx
     \\mulx %rdx, %rax, %rbx
     \\adc %rax, %r12
     \\adc %rbx, %r13
-    \\mov 24(%rsi), %rdx
+    \\mov %rcx, %rdx
     \\mulx %rdx, %rax, %rbx
     \\adc %rax, %r14
     \\adc %rbx, %r15
@@ -180,24 +188,25 @@ const fe_sqr_n_adx_asm =
     \\adc $0, %r9
     \\adc $0, %r10
     \\adc $0, %r11
-    \\mov %r8, %rax
-    \\mov %r9, %rbx
-    \\mov %r10, %rcx
-    \\mov %r11, %rdi
-    \\add %rdx, %rax
-    \\adc $0, %rbx
-    \\adc $0, %rcx
-    \\adc $0, %rdi
-    \\cmovc %rax, %r8
-    \\cmovc %rbx, %r9
-    \\cmovc %rcx, %r10
-    \\cmovc %rdi, %r11
-    \\mov %r8, 0(%rsi)
-    \\mov %r9, 8(%rsi)
-    \\mov %r10, 16(%rsi)
-    \\mov %r11, 24(%rsi)
-    \\subq $1, (%rsp)
+    \\mov %r8, %rdi
+    \\mov %r9, %rsi
+    \\mov %r10, %rbp
+    \\mov %r11, %rcx
+    \\subq $1, 8(%rsp)
     \\jnz 1b
+    \\add %rdx, %rdi
+    \\adc $0, %rsi
+    \\adc $0, %rbp
+    \\adc $0, %rcx
+    \\cmovc %rdi, %r8
+    \\cmovc %rsi, %r9
+    \\cmovc %rbp, %r10
+    \\cmovc %rcx, %r11
+    \\pop %rdi
+    \\mov %r8, 0(%rdi)
+    \\mov %r9, 8(%rdi)
+    \\mov %r10, 16(%rdi)
+    \\mov %r11, 24(%rdi)
     \\add $8, %rsp
     \\pop %r15
     \\pop %r14
@@ -208,7 +217,12 @@ const fe_sqr_n_adx_asm =
     \\ret
 ;
 
-/// Zero-spill SysV x86_64 ADX+BMI2 repeated modular squaring (`n >= 1`) mod secp256k1 P.
+/// SysV x86_64 ADX+BMI2 repeated modular squaring (`n >= 1`) mod secp256k1 P.
+///
+/// The four limbs stay in rdi, rsi, rbp and rcx between rounds, so a round
+/// does not wait on a store. Each round leaves any 256-bit representative of
+/// the square (three Solinas folds, no comparison with p), which the next
+/// round accepts; the single conditional subtraction of p runs after the loop.
 fn feSqrNAdxImpl() callconv(.naked) void {
     asm volatile (fe_sqr_n_adx_asm);
 }
@@ -227,7 +241,31 @@ inline fn pack(l: [4]u64) u256 {
 /// the result is.
 pub inline fn feMul(a: u256, b: u256) u256 {
     if (!@inComptime() and builtin.mode == .small) return feMulSmall(a, b);
-    return reduce512(@as(u512, a) * b);
+    return reduce512(mulWide(a, b));
+}
+
+/// The 512-bit product a*b. On x86_64 it is built by operand scanning: four
+/// rows of four 64x64 products, each row added into the running sum through
+/// one carry chain. LLVM lowers that to 16 `mulx` with fewer spills than its
+/// generic 512-bit multiply.
+pub inline fn mulWide(a: u256, b: u256) u512 {
+    if (@inComptime() or builtin.cpu.arch != .x86_64) return @as(u512, a) * b;
+    const x = limbs(a);
+    const y = limbs(b);
+    var r: [8]u64 = @splat(0);
+    inline for (0..4) |i| {
+        var carry: u64 = 0;
+        inline for (0..4) |j| {
+            // At most (2^64-1)^2 + 2*(2^64-1) = 2^128 - 1.
+            const t = @as(u128, x[j]) * y[i] + r[i + j] + carry;
+            r[i + j] = @truncate(t);
+            carry = @intCast(t >> 64);
+        }
+        r[i + 4] = carry;
+    }
+    var out: u512 = 0;
+    inline for (0..8) |i| out |= @as(u512, r[i]) << (64 * i);
+    return out;
 }
 
 noinline fn feMulSmall(a: u256, b: u256) u256 {
@@ -358,6 +396,97 @@ test "field multiplication and squaring match wide modular arithmetic" {
         try std.testing.expectEqual(@as(u256, @intCast(@as(u512, a) * b % P)), feMul(a, b));
         try std.testing.expectEqual(@as(u256, @intCast(@as(u512, a) * a % P)), feSqr(a));
         try std.testing.expectEqual(@as(u256, @intCast(@as(u512, b) * b % P)), feSqr(b));
+    }
+}
+
+test "operand-scanning product equals the 512-bit product" {
+    const max: u256 = std.math.maxInt(u256);
+    const low: u256 = std.math.maxInt(u64);
+    const edge = [_]u256{
+        0,                  1,                  2,               low,              low + 1,       low << 64,
+        low << 128,         low << 192,         max,             max - 1,          max >> 1,      1 << 255,
+        P,                  P - 1,              (1 << 128) - 1,  (1 << 192) - 1,   max ^ low,     max ^ (low << 64),
+        max ^ (low << 128), max ^ (low << 192), (low << 64) | 1, (1 << 192) | low, (1 << 64) | 1, 0xFFFFFFFF00000000FFFFFFFF00000000FFFFFFFF00000000FFFFFFFF00000000,
+    };
+    for (edge) |a| {
+        for (edge) |b| try std.testing.expectEqual(@as(u512, a) * b, mulWide(a, b));
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x6d756c57696465);
+    const random = prng.random();
+    for (0..20000) |i| {
+        var a = random.int(u256);
+        var b = random.int(u256);
+        // Saturated and empty limbs drive every carry of the four rows.
+        inline for (0..4) |limb| {
+            const pick = random.uintLessThan(u8, 8);
+            if (pick == 0) a |= low << (64 * limb);
+            if (pick == 1) a &= ~(low << (64 * limb));
+            if (pick == 2) b |= low << (64 * limb);
+            if (pick == 3) b &= ~(low << (64 * limb));
+        }
+        if (i % 16 == 0) b = a;
+        try std.testing.expectEqual(@as(u512, a) * b, mulWide(a, b));
+    }
+}
+
+test "repeated squaring matches wide modular arithmetic for any 256-bit input" {
+    const max: u256 = std.math.maxInt(u256);
+    const wide_fold: u256 = fold;
+    const edge = [_]u256{
+        0,                                                                  1,                                                                  2,         wide_fold,      wide_fold - 1,   P - 1,
+        P,                                                                  P + 1,                                                              max,       max - 1,        max - wide_fold, max - wide_fold + 1,
+        1 << 255,                                                           (1 << 255) - 1,                                                     1 << 128,  (1 << 128) - 1, (1 << 192) - 1,  max << 64,
+        max << 128,                                                         max << 192,                                                         max >> 64, P - wide_fold,  (P + 1) / 2,     (P - 1) / 2,
+        // Square roots of values at the top of the range, which reduce through the rare carries.
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000000000000000000000000000, 0x00000000000000000000000000000001000000000000000000000000000003D1,
+    };
+    for (edge) |a| {
+        var expected: u256 = a;
+        for (1..9) |n| {
+            expected = @intCast(@as(u512, expected) * expected % P);
+            try std.testing.expectEqual(expected, feSqrN(a, n));
+        }
+    }
+    try std.testing.expectEqual(max, feSqrN(max, 0));
+
+    var prng = std.Random.DefaultPrng.init(0x7371724e);
+    const random = prng.random();
+    for (0..3000) |i| {
+        var a = random.int(u256);
+        if (i % 4 == 1) a |= max << 128;
+        if (i % 4 == 2) a = max - (a >> 200);
+        if (i % 4 == 3) a = P - (a >> 220);
+        const n = 1 + random.uintLessThan(usize, if (i % 50 == 0) 300 else 6);
+        var expected: u256 = a;
+        for (0..n) |_| expected = @intCast(@as(u512, expected) * expected % P);
+        try std.testing.expectEqual(expected, feSqrN(a, n));
+    }
+}
+
+test "field addition matches wide modular arithmetic on canonical boundaries" {
+    const wide_fold: u256 = fold;
+    const edge = [_]u256{
+        0,           1,             2,              wide_fold,         wide_fold - 1,        wide_fold + 1,
+        P - 1,       P - 2,         P - wide_fold,  P - wide_fold - 1, P - wide_fold + 1,    (P - 1) / 2,
+        (P + 1) / 2, 1 << 255,      (1 << 255) - 1, (1 << 255) + 1,    P - (wide_fold << 1), P - (wide_fold << 1) - 1,
+        1 << 32,     (1 << 64) - 1, 1 << 64,        (1 << 192) - 1,
+    };
+    for (edge) |a| {
+        for (edge) |b| {
+            try std.testing.expectEqual(@as(u256, @intCast((@as(u512, a) + b) % P)), feAdd(a, b));
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x6665416464);
+    const random = prng.random();
+    for (0..20000) |i| {
+        var a = random.int(u256) % P;
+        var b = random.int(u256) % P;
+        if (i % 4 == 1) a = P - 1 - (a >> 200);
+        if (i % 4 == 2) b = P - 1 - (b >> 220);
+        if (i % 4 == 3) b = P - a - 1 + random.uintLessThan(u256, 3);
+        if (b >= P) b = P - 1;
+        try std.testing.expectEqual(@as(u256, @intCast((@as(u512, a) + b) % P)), feAdd(a, b));
     }
 }
 

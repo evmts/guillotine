@@ -12,12 +12,12 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/secp256k1_field.zig:228 (feMul)
+;; --- lib/voltaire/src/crypto/secp256k1_field.zig:242 (feMul)
 ;;   | pub inline fn feMul(a: u256, b: u256) u256 {
 ;;   |     if (!@inComptime() and builtin.mode == .small) return feMulSmall(a, b);
-;;   |     return reduce512(@as(u512, a) * b);
+;;   |     return reduce512(mulWide(a, b));
 ;;   | }
-;; --- lib/voltaire/src/crypto/secp256k1_field.zig:84 (reduce512)
+;; --- lib/voltaire/src/crypto/secp256k1_field.zig:89 (reduce512)
 ;;   | pub inline fn reduce512(value: u512) u256 {
 ;;   |     const lo: u256 = @truncate(value);
 ;;   |     const hi: u256 = @truncate(value >> 256);

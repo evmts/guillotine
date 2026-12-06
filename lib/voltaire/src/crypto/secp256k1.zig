@@ -378,7 +378,26 @@ fn buildGeneratorTable() [generator_table_len]TablePoint {
     return table;
 }
 
-const generator_table = buildGeneratorTable();
+// One 64-byte point per cache line.
+const generator_table: [generator_table_len]TablePoint align(64) = buildGeneratorTable();
+
+// Requests the generator table lines a recoding will read. A recovery reads
+// about 17 of the table's 4,096 lines, chosen by the scalar, so between calls
+// they fall out of L1 and L2. The point table build that follows gives the
+// loads time to finish.
+fn prefetchGeneratorEntries(digits: *const [secp_scalar.wnaf_len]i16, len: usize) void {
+    var i: usize = 0;
+    while (i < len) {
+        const digit = digits[i];
+        if (digit == 0) {
+            i += 1;
+            continue;
+        }
+        @prefetch(&generator_table[@as(usize, @abs(digit)) >> 1], .{});
+        // A nonzero wNAF digit is followed by at least window - 1 zeros.
+        i += generator_window;
+    }
+}
 
 // Computes scalar_g·G + scalar_p·P for scalars below n and a finite point P
 // of the curve with canonical coordinates.
@@ -402,6 +421,10 @@ fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) Jaco
     }
 
     if (point.y == 0) return mulDoubleBase(scalar_g, generator, scalar_p, point);
+    if (comptime @import("builtin").mode != .small) {
+        prefetchGeneratorEntries(&digits_g[0], len);
+        prefetchGeneratorEntries(&digits_g[1], len);
+    }
     var table: [point_table_len]TablePoint = undefined;
     var endo_table: [point_table_len]TablePoint = undefined;
     const global_z = buildOddMultiplesGlobalZ(point, &table) orelse
