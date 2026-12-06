@@ -1,0 +1,1476 @@
+{
+  "meta": {
+    "provider": "gemini",
+    "model": "gemini-2.5-flash-lite",
+    "generated_at": "2026-12-06T07:13:47.408Z",
+    "grounded": true
+  },
+  "workloads": {
+    "snailtracer": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:13:53.963Z",
+      "summary": "The Snailtracer benchmark, dominated by 256-bit ALU and dispatch loop density (58.9% stack ops), executes ~205M gas. Guillotine JIT achieves 32.03 ms median, outperforming T1's 38.66 ms by 1.21x due to its native code generation.",
+      "why_fastest": "Kingfisher JIT's 28.48 ms median is attributed to its advanced JIT optimizations and potentially better handling of the bytecode's 262 loops and 588 basic blocks.",
+      "why_slowest": "Geth's 142.44 ms median and revm's 85.75 ms median are likely due to interpreter overhead and less aggressive JIT compilation or optimization strategies compared to leading engines.",
+      "guillotine_vs_peers": "Guillotine JIT's 1.21x speedup over T1 shows effective JIT compilation. It trails Kingfisher JIT (28.48 ms vs 32.03 ms) but outperforms evm2-nightly (45.67 ms) and evmone-baseline (50.24 ms).",
+      "optimization_opportunities": [
+        "Further optimize JIT for dense ALU and dispatch loops to close gap with Kingfisher.",
+        "Investigate host trampoline overhead (2.1%) for potential reduction."
+      ],
+      "key_mechanism_tags": [
+        "256-bit ALU",
+        "Dispatch Loop Density",
+        "JIT Compilation",
+        "Basic Blocks"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 28484571,
+        "slowest_engine": "geth",
+        "slowest_ns": 142443867,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 10.1,
+        "loop_count": 262,
+        "code_bytes": 10960
+      }
+    },
+    "erc20_transfer": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:13:53.963Z",
+      "summary": "This workload involves 5,000 ERC20 transfers, characterized by high stack usage (60.4%) and moderate control flow. Guillotine T1 completes in 5.03 ms, but its JIT regression (0.62x speedup) results in 8.13 ms.",
+      "why_fastest": "Guillotine T1's 5.03 ms median is fastest, indicating its interpreter is highly efficient for this workload's mix of stack operations and control flow, likely due to its optimized dispatch and batching.",
+      "why_slowest": "Geth's 17.84 ms median and evmone-advanced's 12.94 ms median are hampered by interpreter overhead and potentially less efficient JIT compilation for this specific pattern of memory and stack operations.",
+      "guillotine_vs_peers": "Guillotine T1 is the fastest at 5.03 ms, but Guillotine JIT is a regression at 8.13 ms (0.62x speedup), significantly slower than Kingfisher T1 (7.53 ms) and evm2-nightly (5.63 ms).",
+      "optimization_opportunities": [
+        "Address the anti-JIT regression in Guillotine JIT for this workload.",
+        "Improve JIT performance for workloads with frequent host trampolines (1.5%)."
+      ],
+      "key_mechanism_tags": [
+        "Stack Operations",
+        "Control Flow",
+        "Interpreter Efficiency",
+        "JIT Regression"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine",
+        "fastest_ns": 5034595.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 17842197.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 13.1,
+        "loop_count": 35,
+        "code_bytes": 3446
+      }
+    },
+    "hash_10k": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:13:53.963Z",
+      "summary": "The hash_10k benchmark executes 10,000 Keccak256 hashes, with a primary regime of Keccak-256 intensity and minimal host trampoline calls (0%). Guillotine T1 achieves 2.82 ms, but its JIT regression (0.62x speedup) leads to 4.53 ms.",
+      "why_fastest": "Guillotine T1's 2.82 ms median is fastest, suggesting its interpreter is highly optimized for the tight loop and minimal overhead operations, outperforming JIT due to the lack of complex JIT-triggering code paths.",
+      "why_slowest": "Geth's 8.18 ms median and gevm's 5.80 ms median are likely impacted by interpreter overhead and GC pressure, respectively, compared to more optimized interpreters or JITs.",
+      "guillotine_vs_peers": "Guillotine T1 leads at 2.82 ms, but Guillotine JIT shows an anti-JIT regression at 4.53 ms (0.62x speedup), lagging behind Kingfisher T1 (3.04 ms) and evmone-baseline (3.30 ms).",
+      "optimization_opportunities": [
+        "Investigate and resolve the anti-JIT regression for Keccak-intensive workloads.",
+        "Optimize JIT for workloads with very low host trampoline percentages."
+      ],
+      "key_mechanism_tags": [
+        "Keccak-256",
+        "Interpreter Optimization",
+        "Zero Host Trampoline",
+        "JIT Regression"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine",
+        "fastest_ns": 2815909,
+        "slowest_engine": "geth",
+        "slowest_ns": 8181627,
+        "primary_regime": "keccak",
+        "dispatch_reduction_pct": 15.8,
+        "loop_count": 1,
+        "code_bytes": 211
+      }
+    },
+    "fibonacci": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:13:53.963Z",
+      "summary": "The Fibonacci benchmark, a small contract (36 bytes) with a single loop and high stack usage (67.7%), runs in 84.20K gas. Guillotine JIT achieves an exceptional 2.06 µs, a 6.94x speedup over T1's 14.33 µs.",
+      "why_fastest": "Guillotine JIT's 2.06 µs median is fastest due to its highly effective JIT compilation for this small, compute-bound workload, where native code generation significantly reduces interpreter dispatch overhead.",
+      "why_slowest": "Geth's 95.72 µs median and gevm's 77.98 µs median are hindered by interpreter overhead and potentially GC pauses, respectively, failing to capitalize on the JIT potential of this small contract.",
+      "guillotine_vs_peers": "Guillotine JIT is the clear winner at 2.06 µs, demonstrating a 6.94x speedup over T1. It significantly outperforms Kingfisher JIT (8.38 µs) and evm2-nightly (21.70 µs), highlighting JIT's advantage on small, loop-heavy contracts.",
+      "optimization_opportunities": [
+        "Further refine JIT for extremely small contracts to minimize compile overhead.",
+        "Explore superinstruction fusion for common small arithmetic/stack patterns."
+      ],
+      "key_mechanism_tags": [
+        "Interpreter Dispatch Overhead",
+        "JIT Compilation",
+        "Small Contract",
+        "Compute Bound"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 2065,
+        "slowest_engine": "geth",
+        "slowest_ns": 95723.5,
+        "primary_regime": "dispatch_baseline",
+        "dispatch_reduction_pct": 12.9,
+        "loop_count": 1,
+        "code_bytes": 36
+      }
+    },
+    "factorial": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:13:53.963Z",
+      "summary": "The iterative factorial loop benchmark (37 bytes, 1 loop, 64.5% stack ops) executes 87.20K gas. Guillotine JIT leads with 3.41 µs, a 3.42x speedup over T1's 11.67 µs, showcasing JIT's effectiveness on tight loops.",
+      "why_fastest": "Guillotine JIT's 3.41 µs median is fastest due to its efficient native code generation for the iterative loop, minimizing interpreter overhead and maximizing ALU throughput.",
+      "why_slowest": "Geth's 105.94 µs median and gevm's 86.84 µs median are slow due to interpreter overhead and GC pressure, respectively, failing to benefit from JIT compilation on this small, loop-intensive workload.",
+      "guillotine_vs_peers": "Guillotine JIT achieves a 3.42x speedup over T1 (3.41 µs vs 11.67 µs), outperforming Kingfisher JIT (9.15 µs) and evm2-nightly (26.49 µs), confirming JIT's advantage on small, ALU-bound loops.",
+      "optimization_opportunities": [
+        "Minimize JIT compile time for extremely small contracts.",
+        "Enhance superinstruction fusion for arithmetic and stack manipulation sequences."
+      ],
+      "key_mechanism_tags": [
+        "Iterative Loop",
+        "JIT Compilation",
+        "ALU Intensity",
+        "Small Contract"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 3410,
+        "slowest_engine": "geth",
+        "slowest_ns": 105939,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 19.4,
+        "loop_count": 1,
+        "code_bytes": 37
+      }
+    },
+    "bswap64": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.159Z",
+      "summary": "The bswap64 workload, a 64-bit byte-swap stress test, exhibits a primary regime of 256-bit ALU and dispatch loop density. With 248 total operations and 21 basic blocks, its low host trampoline percentage (0.4%) favors efficient dispatch. Kingfisher T1 achieves the fastest median at 480 ns, outperforming Guillotine T1 (800 ns) and Guillotine JIT (710 ns).",
+      "why_fastest": "Kingfisher T1's dominance stems from its optimized T1 implementation, likely benefiting from efficient Zig dispatch and potentially better cache utilization for the tight ALU loop, achieving 480 ns.",
+      "why_slowest": "Geth's 15.38 µs median is significantly slower due to its Go interpreter overhead and GC pressure, while revm's 1.74 µs median reflects its switch-loop interpreter's higher per-opcode cost compared to more optimized engines.",
+      "guillotine_vs_peers": "Guillotine JIT (710 ns) is 1.13x faster than T1 (800 ns), but both are significantly slower than Kingfisher T1 (480 ns). There is no anti-JIT regression observed.",
+      "optimization_opportunities": [
+        "Further optimize Kingfisher's T1 dispatch for ALU-heavy workloads.",
+        "Investigate JIT compilation overhead for short, non-looping code paths."
+      ],
+      "key_mechanism_tags": [
+        "ALU Intensive",
+        "Dispatch Efficiency",
+        "Superinstruction Fusion"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 480,
+        "slowest_engine": "geth",
+        "slowest_ns": 15375.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 11.3,
+        "loop_count": 0,
+        "code_bytes": 536
+      }
+    },
+    "counter": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.159Z",
+      "summary": "The counter workload, a minimal increment operation, measures baseline per-transaction overhead with 109 total operations and 4 loops. Its primary regime is state and storage access overhead, with a notable 3.7% host trampoline percentage. Kingfisher T1 leads with a median of 340 ns, significantly faster than Guillotine T1 (710 ns) and Guillotine JIT (690 ns).",
+      "why_fastest": "Kingfisher T1's 340 ns median is attributed to its highly optimized interpreter, likely minimizing overhead for simple state transitions and control flow, outperforming all others.",
+      "why_slowest": "Geth's 17.22 µs median is hampered by its Go interpreter and GC, while revm's 1.20 µs median indicates its switch-loop interpreter incurs higher costs for frequent control flow and environment interactions.",
+      "guillotine_vs_peers": "Guillotine JIT (690 ns) shows a marginal 1.03x speedup over T1 (710 ns), but both are considerably slower than Kingfisher T1 (340 ns). No anti-JIT regression is present.",
+      "optimization_opportunities": [
+        "Reduce host trampoline overhead for state-changing operations.",
+        "Optimize interpreter dispatch for frequent JUMPI/JUMPDEST sequences."
+      ],
+      "key_mechanism_tags": [
+        "Transaction Overhead",
+        "Control Flow",
+        "State Access"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 340,
+        "slowest_engine": "geth",
+        "slowest_ns": 17215.5,
+        "primary_regime": "storage",
+        "dispatch_reduction_pct": 19.3,
+        "loop_count": 4,
+        "code_bytes": 367
+      }
+    },
+    "weth": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.159Z",
+      "summary": "The WETH9 contract call workload is characterized by a primary regime of 256-bit ALU and dispatch loop density, with 1555 operations and 103 basic blocks. Its high stack usage (59.9%) and 2.1% host trampoline percentage are key factors. Kingfisher T1 achieves the fastest median at 1.50 µs, outpacing Guillotine T1 (1.90 µs) and Guillotine JIT (1.77 µs).",
+      "why_fastest": "Kingfisher T1's 1.50 µs median suggests superior handling of the dense stack operations and ALU computations, likely due to efficient Zig implementation and optimized superinstructions.",
+      "why_slowest": "Geth's 24.93 µs median is severely impacted by its Go interpreter and GC. Revm's 3.20 µs median reflects its interpreter's overhead on complex stack manipulation and control flow.",
+      "guillotine_vs_peers": "Guillotine JIT (1.77 µs) offers a 1.07x speedup over T1 (1.90 µs), but both are slower than Kingfisher T1 (1.50 µs). No anti-JIT regression is observed.",
+      "optimization_opportunities": [
+        "Enhance JIT's ability to optimize complex stack manipulation sequences.",
+        "Reduce overhead of frequent PUSH/DUP/SWAP operations in interpreter dispatch."
+      ],
+      "key_mechanism_tags": [
+        "Stack Intensive",
+        "ALU Heavy",
+        "Dispatch Loop"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 1500,
+        "slowest_engine": "geth",
+        "slowest_ns": 24935,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 17.3,
+        "loop_count": 5,
+        "code_bytes": 3124
+      }
+    },
+    "usdc_proxy": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.159Z",
+      "summary": "The USDC proxy workload, involving DELEGATECALL and storage, has a primary regime of interpreter dispatch and basic-block overhead, with 807 operations and 90 basic blocks. Its 1.9% host trampoline percentage is moderate. Kingfisher T1 leads with a 410 ns median, outperforming Guillotine T1 (656 ns) and Guillotine JIT (689 ns).",
+      "why_fastest": "Kingfisher T1's 410 ns median indicates efficient handling of control flow and the DELEGATECALL mechanism, likely due to its optimized interpreter and minimal overhead for basic blocks.",
+      "why_slowest": "Geth's 22.73 µs median is a result of its Go interpreter and GC. Revm's 1.42 µs median shows its switch-loop interpreter struggling with the high number of basic blocks and control flow instructions.",
+      "guillotine_vs_peers": "Guillotine JIT (689 ns) is 0.95x slower than T1 (656 ns), indicating an anti-JIT regression. Both are significantly slower than Kingfisher T1 (410 ns).",
+      "optimization_opportunities": [
+        "Address the anti-JIT regression in Guillotine JIT for this workload.",
+        "Optimize DELEGATECALL handling and basic block transition costs."
+      ],
+      "key_mechanism_tags": [
+        "Control Flow",
+        "DelegateCall",
+        "Basic Block Overhead"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 410,
+        "slowest_engine": "geth",
+        "slowest_ns": 22726,
+        "primary_regime": "dispatch_baseline",
+        "dispatch_reduction_pct": 19.2,
+        "loop_count": 5,
+        "code_bytes": 2186
+      }
+    },
+    "fiat_token": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.159Z",
+      "summary": "The FiatTokenV2 workload, a complex mainnet contract, features a primary regime of 256-bit ALU and dispatch loop density, with 10643 operations and 715 basic blocks. It has high stack usage (61.1%) and 37 loops. Kingfisher T1 achieves the fastest median at 350 ns, significantly outperforming Guillotine T1 (590 ns) and Guillotine JIT (620 ns).",
+      "why_fastest": "Kingfisher T1's 350 ns median suggests exceptional efficiency in handling the dense ALU operations and loops, likely due to its highly optimized Zig interpreter and superinstruction set.",
+      "why_slowest": "Geth's 30.70 µs median is heavily impacted by its Go interpreter and GC. Evmone Baseline's 9.54 µs median indicates its pre-analysis approach is less effective than interpreters for this ALU-dense, loop-heavy workload.",
+      "guillotine_vs_peers": "Guillotine JIT (620 ns) is 0.95x slower than T1 (590 ns), indicating an anti-JIT regression. Both are substantially slower than Kingfisher T1 (350 ns).",
+      "optimization_opportunities": [
+        "Resolve the anti-JIT regression in Guillotine JIT for ALU-intensive, loop-heavy code.",
+        "Improve JIT performance on contracts with a high number of basic blocks and loops."
+      ],
+      "key_mechanism_tags": [
+        "ALU Intensive",
+        "Loop Heavy",
+        "Stack Manipulation"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 350,
+        "slowest_engine": "geth",
+        "slowest_ns": 30701,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 14.2,
+        "loop_count": 37,
+        "code_bytes": 23464
+      }
+    },
+    "uniswap_v2_pair": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.724Z",
+      "summary": "The Uniswap V2 pair execution, with 5361 ops and 59.9% stack operations, completes in 670 ns (T1) and 661 ns (JIT). Its bytecode is dense with stack manipulation (SWAP1, DUP1, DUP2) and PUSH operations, characteristic of its '256-bit ALU & Dispatch Loop Density' primary regime.",
+      "why_fastest": "Kingfisher T1 achieves the fastest median of 400 ns due to its efficient Zig-based interpreter and optimized dispatch, likely benefiting from its HotSlot storage and lazy JUMPDEST scanning.",
+      "why_slowest": "go-ethereum (geth) lags significantly at 23.72 µs, typical of its Go interpreter's overhead and GC pressure, while evmone-baseline struggles at 4.84 µs, likely due to its less optimized baseline C++ implementation.",
+      "guillotine_vs_peers": "Guillotine JIT (661 ns) slightly edges out T1 (670 ns) with a 1.01x speedup, indicating minimal JIT overhead. Both are significantly outperformed by Kingfisher T1 (400 ns), but are faster than revm v43 (1.30 µs) and evm2 variants.",
+      "optimization_opportunities": [
+        "Further optimize Zig interpreter's dispatch for stack-heavy operations.",
+        "Investigate JIT's superinstruction generation for common stack-op sequences."
+      ],
+      "key_mechanism_tags": [
+        "256-bit ALU",
+        "Dispatch Loop Density",
+        "Stack Operations"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 400,
+        "slowest_engine": "geth",
+        "slowest_ns": 23720.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 10.3,
+        "loop_count": 9,
+        "code_bytes": 11293
+      }
+    },
+    "uniswap_v3_pool": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.724Z",
+      "summary": "The Uniswap V3 pool execution, featuring 14781 ops and 75 loops, has a median of 9.91 µs (T1) and 4.02 µs (JIT). Its bytecode is dominated by stack operations (59.5%) and arithmetic (10.3%), fitting the '256-bit ALU & Dispatch Loop Density' regime.",
+      "why_fastest": "Guillotine JIT's 4.02 µs median is driven by its effective LLVM backend, which likely optimizes the numerous arithmetic and stack operations within the contract's 75 loops, overcoming JIT compilation costs.",
+      "why_slowest": "go-ethereum (geth) is slowest at 89.32 µs, attributed to its Go interpreter's inherent overhead and GC. evmone-baseline also lags at 28.18 µs, indicating its less optimized C++ implementation compared to advanced versions.",
+      "guillotine_vs_peers": "Guillotine JIT (4.02 µs) offers a substantial 2.47x speedup over T1 (9.91 µs), demonstrating effective JIT optimization for this workload. It significantly outperforms revm v43 (25.07 µs) and evm2 variants, but is slower than Kingfisher T1 (6.47 µs).",
+      "optimization_opportunities": [
+        "Enhance JIT's loop unrolling and register allocation for dense arithmetic sequences.",
+        "Reduce host trampoline overhead for frequent SLOAD/SSTORE in V3 logic."
+      ],
+      "key_mechanism_tags": [
+        "256-bit ALU",
+        "Dispatch Loop Density",
+        "Loop Heavy"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 4020,
+        "slowest_engine": "geth",
+        "slowest_ns": 89318,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 12.6,
+        "loop_count": 75,
+        "code_bytes": 22142
+      }
+    },
+    "seaport": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.724Z",
+      "summary": "The Seaport contract, a large 24367-byte bytecode with 13918 ops and 478 loops, executes in 900 ns (T1) and 910 ns (JIT). Its profile shows high control flow (16.5%) and stack operations (58.8%), fitting the '256-bit ALU & Dispatch Loop Density' regime.",
+      "why_fastest": "Kingfisher T1's 680 ns median is the fastest, likely due to its efficient Zig interpreter and optimized dispatch, potentially benefiting from its HotSlot storage and lazy JUMPDEST scanning, which are advantageous for large codebases.",
+      "why_slowest": "go-ethereum (geth) is the slowest at 36.00 µs, a result of its Go interpreter's overhead and GC. evmone-baseline also shows poor performance at 12.02 µs, indicating its less optimized C++ implementation.",
+      "guillotine_vs_peers": "Guillotine JIT (910 ns) shows a slight regression (0.99x speedup) over T1 (900 ns), indicating minimal JIT benefit for this workload. Both are slower than Kingfisher T1 (680 ns) but faster than revm v43 (1.61 µs) and evm2 variants.",
+      "optimization_opportunities": [
+        "Improve JIT's ability to optimize control flow heavy code.",
+        "Reduce overhead for the 'ecrecover' precompile call if frequently hit."
+      ],
+      "key_mechanism_tags": [
+        "256-bit ALU",
+        "Dispatch Loop Density",
+        "Large Bytecode",
+        "Control Flow"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 680,
+        "slowest_engine": "geth",
+        "slowest_ns": 35996.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 12.1,
+        "loop_count": 478,
+        "code_bytes": 24367
+      }
+    },
+    "curve_stableswap": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.724Z",
+      "summary": "The Curve StableSwap math workload, with 3347 ops and 44 loops, executes in 39.42 µs (T1) and 23.64 µs (JIT). Its bytecode is heavily stack-oriented (61.8%) with significant control flow (17.4%), fitting the '256-bit ALU & Dispatch Loop Density' regime.",
+      "why_fastest": "Kingfisher JIT's 19.02 µs median is the fastest, likely due to its mature LLVM backend effectively optimizing the dense arithmetic and stack operations within the contract's loops, surpassing its T1 counterpart.",
+      "why_slowest": "go-ethereum (geth) is slowest at 197.71 µs, a consequence of its Go interpreter's overhead and GC. gevm also shows high latency at 130.81 µs, likely due to its interpreter design.",
+      "guillotine_vs_peers": "Guillotine JIT (23.64 µs) provides a 1.67x speedup over T1 (39.42 µs), indicating effective JIT optimization for this compute-intensive workload. It is slower than Kingfisher JIT (19.02 µs) but faster than revm v43 (93.78 µs) and evm2 variants.",
+      "optimization_opportunities": [
+        "Enhance JIT's register allocation for deep stack usage.",
+        "Optimize native code generation for complex arithmetic sequences."
+      ],
+      "key_mechanism_tags": [
+        "256-bit ALU",
+        "Dispatch Loop Density",
+        "Arithmetic Intensive"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 19020.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 197707.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 13.9,
+        "loop_count": 44,
+        "code_bytes": 5163
+      }
+    },
+    "burntpix": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:08.724Z",
+      "summary": "The BurntPix workload, a large 37203-byte contract with 23808 ops and 374 loops, executes in 26.92 ms (T1) and 13.02 ms (JIT). Its bytecode is rich in stack operations (57.9%) and control flow (15.2%), fitting the '256-bit ALU & Dispatch Loop Density' regime.",
+      "why_fastest": "Kingfisher JIT's 11.60 ms median is the fastest, indicating its LLVM backend effectively optimizes the extensive arithmetic and control flow operations within the contract's numerous loops, outperforming its T1 mode.",
+      "why_slowest": "go-ethereum (geth) is slowest at 122.00 ms, a typical result of its Go interpreter's overhead and GC. gevm also exhibits high latency at 91.34 ms, likely due to its interpreter architecture.",
+      "guillotine_vs_peers": "Guillotine JIT (13.02 ms) achieves a significant 2.07x speedup over T1 (26.92 ms), demonstrating strong JIT performance for this compute-heavy workload. It is slower than Kingfisher JIT (11.60 ms) but faster than revm v43 (66.40 ms) and evm2 variants.",
+      "optimization_opportunities": [
+        "Improve JIT's ability to handle large codebases and deep basic blocks.",
+        "Optimize native code generation for complex PUSH sequences and arithmetic."
+      ],
+      "key_mechanism_tags": [
+        "256-bit ALU",
+        "Dispatch Loop Density",
+        "Compute Intensive",
+        "Large Bytecode"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 11603745.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 121998213,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 8,
+        "loop_count": 374,
+        "code_bytes": 37203
+      }
+    },
+    "push0_proxy": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:13.832Z",
+      "summary": "The push0_proxy workload, a minimal delegatecall, executes 23 operations across 3 basic blocks. Guillotine T1 achieves 470 ns median execution, slightly faster than its JIT counterpart at 520 ns, indicating minimal benefit from JIT compilation for this short, non-looping code.",
+      "why_fastest": "Kingfisher T1's 300 ns median is attributed to its efficient Zig preserve_none dispatch and HotSlot storage, which are highly effective for simple, non-storage-bound operations.",
+      "why_slowest": "go-ethereum (geth) lags significantly at 16.27 µs due to its Go interpreter's overhead and GC pressure, while revm v43's 1.26 µs median suggests its switch-loop interpreter has higher per-opcode overhead than more optimized engines for this workload.",
+      "guillotine_vs_peers": "Guillotine T1 (470 ns) and JIT (520 ns) are outperformed by Kingfisher T1 (300 ns) and JIT (340 ns). The JIT regression (is_anti_jit_regression: true) shows that for this short, non-computational workload, JIT overhead outweighs potential gains.",
+      "optimization_opportunities": [
+        "Reduce JIT compilation overhead for very short execution paths.",
+        "Investigate further superinstruction fusion for control flow heavy operations."
+      ],
+      "key_mechanism_tags": [
+        "Interpreter Dispatch",
+        "Basic-Block Overhead",
+        "Host Trampoline",
+        "Superinstruction Fusion"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 300,
+        "slowest_engine": "geth",
+        "slowest_ns": 16266,
+        "primary_regime": "dispatch_baseline",
+        "dispatch_reduction_pct": 4.3,
+        "loop_count": 0,
+        "code_bytes": 44
+      }
+    },
+    "precompile_ecrecover": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:13.832Z",
+      "summary": "The ecrecover precompile executes 25676 gas, with Guillotine T1 and JIT both achieving near-identical medians of 26.32 µs and 26.34 µs respectively. The absence of bytecode indicates the performance is dominated by the precompile's native implementation.",
+      "why_fastest": "Guillotine T1 and JIT tie for fastest due to their efficient host trampoline implementations for precompiles, likely leveraging optimized C/Rust libraries for the cryptographic operation.",
+      "why_slowest": "go-ethereum (geth) at 45.85 µs and revm v43 at 37.41 µs show higher overheads, likely due to their interpreter architectures and less optimized precompile dispatch mechanisms compared to Guillotine.",
+      "guillotine_vs_peers": "Guillotine T1 and JIT are the fastest at 26.32 µs and 26.34 µs, outperforming Kingfisher (34.53 µs / 34.51 µs) and evm2 (35.02 µs / 33.91 µs), indicating superior native precompile integration.",
+      "optimization_opportunities": [
+        "Optimize precompile dispatch for interpreters with higher overheads (e.g., geth, revm).",
+        "Benchmark native precompile implementations against C/Rust library bindings."
+      ],
+      "key_mechanism_tags": [
+        "Precompile Execution",
+        "Native Library Binding",
+        "Host Trampoline",
+        "Cryptographic Operation"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine",
+        "fastest_ns": 26321,
+        "slowest_engine": "geth",
+        "slowest_ns": 45847,
+        "primary_regime": null,
+        "dispatch_reduction_pct": 0,
+        "loop_count": 0,
+        "code_bytes": 0
+      }
+    },
+    "precompile_sha256": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:13.832Z",
+      "summary": "The SHA256 precompile, processing 1 KiB, executes 61900 gas. Guillotine T1 achieves 1.00 µs median, with its JIT variant slightly slower at 1.03 µs, demonstrating efficient native execution of the cryptographic hash function.",
+      "why_fastest": "Guillotine T1's 1.00 µs median is fastest due to its direct, optimized call to the underlying SHA256 implementation, minimizing interpreter overhead.",
+      "why_slowest": "go-ethereum (geth) at 10.34 µs and ethrex-levm at 2.38 µs exhibit higher latencies, likely due to less optimized precompile handling or interpreter overhead in their respective Go and Rust implementations.",
+      "guillotine_vs_peers": "Guillotine T1 (1.00 µs) and JIT (1.03 µs) lead Kingfisher (2.98 µs / 2.95 µs) and evm2 (1.28 µs / 1.30 µs), showcasing Guillotine's efficient precompile integration.",
+      "optimization_opportunities": [
+        "Investigate performance differences in native SHA256 implementations across engines.",
+        "Optimize interpreter path for precompiles that do not benefit from JIT."
+      ],
+      "key_mechanism_tags": [
+        "Precompile Execution",
+        "Cryptographic Hash",
+        "Native Implementation",
+        "Host Trampoline"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine",
+        "fastest_ns": 1000,
+        "slowest_engine": "geth",
+        "slowest_ns": 10340.5,
+        "primary_regime": null,
+        "dispatch_reduction_pct": 0,
+        "loop_count": 0,
+        "code_bytes": 0
+      }
+    },
+    "precompile_modexp": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:13.832Z",
+      "summary": "The MODEXP precompile, with a 256-byte modulus and 1024-bit exponent, consumes 3699628 gas. Kingfisher T1 and JIT lead at 1.15 ms, closely followed by Guillotine T1 at 1.16 ms, indicating efficient handling of computationally intensive precompiles.",
+      "why_fastest": "Kingfisher T1 and JIT's 1.15 ms median is fastest, likely due to highly optimized native implementations of modular exponentiation, potentially leveraging specialized crypto instructions or efficient large-number arithmetic libraries.",
+      "why_slowest": "revm v43 at 2.68 ms and evmone engines at ~2.09 ms show significantly higher latencies, suggesting their interpreter or native precompile bindings are less optimized for this complex arithmetic operation.",
+      "guillotine_vs_peers": "Guillotine T1 (1.16 ms) and JIT (1.17 ms) are competitive with Kingfisher (1.15 ms), demonstrating strong performance on computationally heavy precompiles. evm2 (1.24 µs / 1.21 µs) also performs well.",
+      "optimization_opportunities": [
+        "Optimize native modular exponentiation implementations for interpreters showing higher latency (e.g., revm, evmone).",
+        "Explore hardware acceleration for large number arithmetic in precompile implementations."
+      ],
+      "key_mechanism_tags": [
+        "Precompile Execution",
+        "Modular Exponentiation",
+        "Large Number Arithmetic",
+        "Native Implementation"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 1150750,
+        "slowest_engine": "revm",
+        "slowest_ns": 2678354,
+        "primary_regime": null,
+        "dispatch_reduction_pct": 0,
+        "loop_count": 0,
+        "code_bytes": 0
+      }
+    },
+    "precompile_bn254_pairing": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:13.832Z",
+      "summary": "The BN254 pairing precompile executes 140120 gas. Guillotine T1 achieves 490.48 µs median, with its JIT variant slightly slower at 503.95 µs, indicating efficient native execution of elliptic curve operations.",
+      "why_fastest": "Guillotine T1's 490.48 µs median is fastest due to its optimized native implementation of the BN254 pairing check, likely leveraging efficient elliptic curve arithmetic libraries.",
+      "why_slowest": "evmone engines at ~1.87 ms and revm v43 at 1.14 ms exhibit substantially higher latencies, suggesting their interpreter or native precompile bindings are less optimized for this complex cryptographic operation.",
+      "guillotine_vs_peers": "Guillotine T1 (490.48 µs) and JIT (503.95 µs) outperform Kingfisher (589.24 µs / 562.85 µs) and evm2 (615.11 µs / 617.93 µs), highlighting Guillotine's efficient integration of complex cryptographic precompiles.",
+      "optimization_opportunities": [
+        "Optimize native BN254 pairing implementations for interpreters showing higher latency (e.g., evmone, revm).",
+        "Investigate potential for hardware acceleration for elliptic curve operations."
+      ],
+      "key_mechanism_tags": [
+        "Precompile Execution",
+        "Elliptic Curve Cryptography",
+        "Pairing Check",
+        "Native Implementation"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine",
+        "fastest_ns": 490479,
+        "slowest_engine": "evmone-advanced",
+        "slowest_ns": 1867087.5,
+        "primary_regime": null,
+        "dispatch_reduction_pct": 0,
+        "loop_count": 0,
+        "code_bytes": 0
+      }
+    },
+    "universal_router": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:16.407Z",
+      "summary": "Guillotine JIT achieves 15.90 µs median latency on the Uniswap Universal Router, outperforming T1 by 2.2x. The workload's 256-bit ALU and dispatch loop density, with 720 loops and 907 basic blocks, benefits from JIT's native code generation.",
+      "why_fastest": "Guillotine JIT's native x86-64 code generation excels at optimizing the dense 256-bit ALU operations and tight dispatch loops characteristic of this DeFi workload, minimizing interpreter overhead.",
+      "why_slowest": "Geth's Go interpreter and evmone-baseline's C++ switch-loop struggle with the high instruction count and complex control flow, leading to significantly higher latencies compared to JIT-compiled or optimized interpreters.",
+      "guillotine_vs_peers": "Guillotine JIT's 15.90 µs median is faster than Kingfisher JIT (30.26 µs) and evm2-nightly (51.14 µs), demonstrating effective JIT compilation. Guillotine T1 (34.98 µs) is competitive with Kingfisher T1 (29.72 µs) but slower than its JIT counterpart.",
+      "optimization_opportunities": [
+        "Further reduce host trampoline overhead for storage and precompile interactions.",
+        "Enhance superinstruction fusion for common ALU+memory patterns."
+      ],
+      "key_mechanism_tags": [
+        "JIT Compilation",
+        "256-bit ALU",
+        "Dispatch Loop Density",
+        "DeFi Workload"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 15900,
+        "slowest_engine": "geth",
+        "slowest_ns": 192772.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 14,
+        "loop_count": 720,
+        "code_bytes": 47419
+      }
+    },
+    "entry_point_v0_7": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:16.407Z",
+      "summary": "Guillotine JIT leads with 94.65 µs median latency for the ERC-4337 EntryPoint contract, a 1.38x speedup over T1. The workload's high stack usage (59.6%) and numerous arithmetic operations (6.8%) are well-suited for JIT optimization.",
+      "why_fastest": "Guillotine JIT's ability to generate native code for the extensive stack manipulation and arithmetic operations within the EntryPoint contract's logic provides a significant performance advantage over interpreter-based approaches.",
+      "why_slowest": "Geth's interpreter overhead and evmone-baseline's less optimized C++ implementation result in higher latencies, struggling to keep pace with the complex control flow and stack-heavy nature of the Account Abstraction contract.",
+      "guillotine_vs_peers": "Guillotine JIT (94.65 µs) is faster than Kingfisher JIT (144.56 µs) and evm2-nightly (175.92 µs), showcasing JIT benefits. Guillotine T1 (130.51 µs) is faster than Kingfisher T1 (143.04 µs), indicating efficient T1 dispatch.",
+      "optimization_opportunities": [
+        "Optimize JIT for frequent DUP/SWAP operations common in stack-heavy contracts.",
+        "Investigate potential for superinstruction fusion on sequences of arithmetic and memory operations."
+      ],
+      "key_mechanism_tags": [
+        "Account Abstraction",
+        "JIT Compilation",
+        "Stack Manipulation",
+        "Arithmetic Intensity"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 94654,
+        "slowest_engine": "geth",
+        "slowest_ns": 419136,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 13.1,
+        "loop_count": 1039,
+        "code_bytes": 61319
+      }
+    },
+    "curve_tricrypto2": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:16.407Z",
+      "summary": "Kingfisher JIT is fastest at 15.67 µs, outperforming Guillotine JIT (17.05 µs) by 1.1x. The workload's high density of PUSH2 (17.7%) and memory operations (12.2%) with 1473 basic blocks favors efficient instruction handling.",
+      "why_fastest": "Kingfisher JIT's native code generation, combined with its optimized handling of memory operations (MLOAD/MSTORE) and extensive PUSH operations, allows it to efficiently process the complex mathematical calculations in TriCrypto2.",
+      "why_slowest": "Geth's interpreter and evmone-baseline's switch-loop are hampered by higher overheads for memory access and instruction dispatch, leading to significantly longer execution times compared to JIT-compiled or highly optimized interpreters.",
+      "guillotine_vs_peers": "Guillotine JIT (17.05 µs) is slower than Kingfisher JIT (15.67 µs) but faster than Kingfisher T1 (23.84 µs). Guillotine T1 (30.62 µs) lags behind both Kingfisher variants and its own JIT version.",
+      "optimization_opportunities": [
+        "Improve JIT's ability to fuse PUSH+ALU sequences.",
+        "Optimize memory load/store operations within the JIT compiler."
+      ],
+      "key_mechanism_tags": [
+        "DeFi Math",
+        "JIT Compilation",
+        "Memory Operations",
+        "High PUSH Density"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 15671,
+        "slowest_engine": "geth",
+        "slowest_ns": 202927.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 20,
+        "loop_count": 74,
+        "code_bytes": 35548
+      }
+    },
+    "balancer_vault": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:16.407Z",
+      "summary": "Guillotine JIT achieves a leading 10.44 µs median for the Balancer Vault swap, a 2.94x speedup over T1. The workload's high stack usage (61.1%) and control flow (17%) with 1689 basic blocks benefit from JIT's native code generation.",
+      "why_fastest": "Guillotine JIT's native code generation effectively optimizes the dense stack operations and control flow within the Balancer Vault contract, minimizing interpreter overhead and maximizing instruction throughput.",
+      "why_slowest": "Geth's interpreter and evmone-baseline's switch-loop exhibit higher overheads for instruction dispatch and stack manipulation, resulting in substantially longer latencies compared to the JIT-compiled Guillotine engine.",
+      "guillotine_vs_peers": "Guillotine JIT (10.44 µs) significantly outperforms Kingfisher JIT (25.18 µs) and evm2-nightly (45.54 µs). Guillotine T1 (30.72 µs) is competitive with Kingfisher T1 (25.56 µs) but slower than its JIT counterpart.",
+      "optimization_opportunities": [
+        "Enhance JIT's register allocation for deep stacks.",
+        "Optimize dispatch for contracts with a high number of basic blocks."
+      ],
+      "key_mechanism_tags": [
+        "JIT Compilation",
+        "Stack Density",
+        "Control Flow",
+        "DeFi Swap"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 10441,
+        "slowest_engine": "geth",
+        "slowest_ns": 177377,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 13.5,
+        "loop_count": 567,
+        "code_bytes": 43896
+      }
+    },
+    "succinct_staking": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:16.407Z",
+      "summary": "Guillotine JIT leads at 3.54 µs median for Succinct Staking, a 1.41x speedup over T1. The workload's high stack density (60.4%) and numerous PUSH/POP operations are well-suited for JIT optimization.",
+      "why_fastest": "Guillotine JIT's native code generation efficiently handles the high volume of stack operations (SWAP1, POP) and arithmetic computations, minimizing interpreter overhead and maximizing execution speed.",
+      "why_slowest": "Geth's interpreter and evmone-baseline's switch-loop incur higher overheads for stack manipulation and instruction dispatch, leading to significantly longer latencies compared to the JIT-compiled Guillotine engine.",
+      "guillotine_vs_peers": "Guillotine JIT (3.54 µs) is faster than Kingfisher JIT (4.01 µs) and evm2-nightly (9.78 µs). Guillotine T1 (4.98 µs) is competitive with Kingfisher T1 (3.88 µs) but slower than its JIT version.",
+      "optimization_opportunities": [
+        "Further optimize JIT for sequences of stack manipulation opcodes.",
+        "Explore superinstruction fusion for common PUSH+ALU patterns."
+      ],
+      "key_mechanism_tags": [
+        "JIT Compilation",
+        "Stack Operations",
+        "High Throughput",
+        "Staking Contract"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 3536,
+        "slowest_engine": "geth",
+        "slowest_ns": 118284.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 13,
+        "loop_count": 339,
+        "code_bytes": 46565
+      }
+    },
+    "precompile_bls12_381": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.044Z",
+      "summary": "Kingfisher T1/JIT achieve 2.88 µs median, outperforming Guillotine T1 (3.27 µs) and JIT (3.38 µs) on BLS12-381 G1 addition. This workload is dominated by precompile execution, with minimal bytecode interaction.",
+      "why_fastest": "Kingfisher's native precompile implementations likely leverage optimized C/ADX routines, bypassing interpreter overhead and achieving near-native speeds.",
+      "why_slowest": "Geth's 15.50 µs median indicates significant overhead, likely due to its Go interpreter's indirect jump-table dispatch and GC pressure, which are less efficient for tight precompile loops.",
+      "guillotine_vs_peers": "Guillotine T1 and JIT are competitive but slower than Kingfisher, showing a 0.97x speedup for JIT over T1. They are faster than evmone and evm2, but significantly faster than revm and ethrex-levm.",
+      "optimization_opportunities": [
+        "Investigate native C/Rust implementations for BLS12-381 within Guillotine.",
+        "Analyze Geth's precompile dispatch path for potential optimizations."
+      ],
+      "key_mechanism_tags": [
+        "precompile",
+        "native execution",
+        "crypto"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 2880,
+        "slowest_engine": "geth",
+        "slowest_ns": 15495.5,
+        "primary_regime": null,
+        "dispatch_reduction_pct": 0,
+        "loop_count": 0,
+        "code_bytes": 0
+      }
+    },
+    "precompile_kzg": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.044Z",
+      "summary": "evm2 Nightly and Stable lead at 802.18 µs and 814.56 µs respectively for KZG evaluation, surpassing Guillotine T1 (903.02 µs) and JIT (930.74 µs). This workload is also precompile-bound.",
+      "why_fastest": "evm2's LLVM-generated code, optimized for long-running compute loops via unrolling and GVN, likely excels at the complex arithmetic within the KZG precompile.",
+      "why_slowest": "ethrex-levm's 3.07 ms median indicates a less optimized interpreter loop or dispatch mechanism, struggling with the intensive precompile computation.",
+      "guillotine_vs_peers": "Guillotine T1 and JIT are slower than evm2 but faster than evmone, kingfisher, gevm, geth, and revm. The JIT shows a 0.97x speedup over T1, with no anti-JIT regressions.",
+      "optimization_opportunities": [
+        "Profile evm2's LLVM IR for KZG to identify specific optimization patterns.",
+        "Enhance Guillotine's precompile dispatch to leverage native implementations where available."
+      ],
+      "key_mechanism_tags": [
+        "precompile",
+        "crypto",
+        "LLVM JIT"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "evm2-nightly",
+        "fastest_ns": 802175.5,
+        "slowest_engine": "ethrex-levm",
+        "slowest_ns": 3068328.5,
+        "primary_regime": null,
+        "dispatch_reduction_pct": 0,
+        "loop_count": 0,
+        "code_bytes": 0
+      }
+    },
+    "precompile_p256verify": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.044Z",
+      "summary": "Guillotine T1 achieves a 46.73 µs median for P256VERIFY, narrowly beating evm2-nightly (46.97 µs) and evm2-stable (47.34 µs). This workload is dominated by the precompile's cryptographic operations.",
+      "why_fastest": "Guillotine T1's efficient Zig-based interpreter with optimized dispatch likely minimizes overhead for this precompile, allowing it to edge out other engines.",
+      "why_slowest": "evmone-advanced/baseline (184.07/184.15 µs) and revm (215.23 µs) are significantly slower, suggesting their interpreter or precompile handling has higher overhead compared to the top performers.",
+      "guillotine_vs_peers": "Guillotine JIT is slightly slower than T1 (48.22 µs), a 0.97x speedup, with no anti-JIT regressions. Guillotine outperforms gevm, kingfisher, geth, evmone, and revm, but trails evm2.",
+      "optimization_opportunities": [
+        "Investigate potential native optimizations for P256VERIFY within Guillotine.",
+        "Analyze the precompile call path in evmone and revm for performance bottlenecks."
+      ],
+      "key_mechanism_tags": [
+        "precompile",
+        "crypto",
+        "secp256r1"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine",
+        "fastest_ns": 46732,
+        "slowest_engine": "revm",
+        "slowest_ns": 215228,
+        "primary_regime": null,
+        "dispatch_reduction_pct": 0,
+        "loop_count": 0,
+        "code_bytes": 0
+      }
+    },
+    "onchain_lm_v2": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.044Z",
+      "summary": "Guillotine JIT leads at 96.39 ms for the LLM v2 inference workload, a 1.72x speedup over T1 (165.70 ms). This workload features large bytecode (712 KB), high op counts (289K), and significant ALU/dispatch activity.",
+      "why_fastest": "Guillotine JIT's native x86-64 code generation effectively optimizes the dense 256-bit ALU operations and dispatch loops characteristic of this LLM workload, outperforming its own T1 interpreter.",
+      "why_slowest": "Geth's 776.19 ms median indicates its Go interpreter struggles with the high instruction density and call frame depth, likely due to GC pauses and less efficient dispatch compared to native or optimized interpreters.",
+      "guillotine_vs_peers": "Guillotine JIT significantly outperforms T1 and Kingfisher variants. It is substantially faster than evm2, revm, ethrex-levm, gevm, and geth, demonstrating the benefits of its JIT for complex, compute-heavy workloads.",
+      "optimization_opportunities": [
+        "Further optimize Guillotine JIT's register allocation and instruction selection for 256-bit arithmetic.",
+        "Analyze Kingfisher's JIT performance for this workload to identify potential improvements."
+      ],
+      "key_mechanism_tags": [
+        "mainnet",
+        "LLM",
+        "JIT",
+        "large bytecode"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 96392274,
+        "slowest_engine": "geth",
+        "slowest_ns": 776190267,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 0.6,
+        "loop_count": 291,
+        "code_bytes": 712501
+      }
+    },
+    "aggregation_router_v6": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.044Z",
+      "summary": "Guillotine JIT achieves 69.38 µs median for 1inch AggregationRouterV6, a 1.69x speedup over T1 (117.32 µs). The workload has large bytecode (150 KB), high loop counts (2024), and dense stack operations.",
+      "why_fastest": "Guillotine JIT's native code generation excels at optimizing the high density of stack operations (57.9%) and control flow within the AggregationRouter, leading to significant speedups over its interpreter.",
+      "why_slowest": "Geth's 622.90 µs median and evmone-baseline's 667.97 µs median suggest their interpreter dispatch or stack manipulation is less efficient for this complex contract with many call frames and high instruction counts.",
+      "guillotine_vs_peers": "Guillotine JIT shows a strong 1.69x speedup over T1 and outperforms Kingfisher variants. It is faster than evm2, revm, ethrex-levm, gevm, evmone, and geth, highlighting JIT benefits for dense control flow.",
+      "optimization_opportunities": [
+        "Enhance Guillotine JIT's fusion of SWAP/DUP opcodes with subsequent operations.",
+        "Profile evmone's basic block analysis for potential optimizations on dense stack manipulation."
+      ],
+      "key_mechanism_tags": [
+        "mainnet",
+        "DeFi",
+        "JIT",
+        "stack heavy"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 69383,
+        "slowest_engine": "evmone-baseline",
+        "slowest_ns": 667966,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 14.1,
+        "loop_count": 2024,
+        "code_bytes": 150614
+      }
+    },
+    "uniswap_v4_pool_manager": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.260Z",
+      "summary": "Guillotine JIT achieves 4.00 µs median latency on the Uniswap V4 PoolManager, outperforming T1 by 2.5x. This workload is dominated by 256-bit ALU operations and dense dispatch loops (56% stack, 14.5% control), with a low 1.8% host trampoline rate.",
+      "why_fastest": "Guillotine JIT's native x86-64 code generation excels here due to the high density of ALU operations and minimal host trampolines, allowing its optimized register allocation and instruction scheduling to fully leverage the CPU.",
+      "why_slowest": "Geth's interpreter struggles with the high opcode count (12187 ops) and dispatch loop density, leading to significantly higher latency (83.36 µs). revm v43's switch-loop interpreter is faster (14.57 µs) but still incurs overhead compared to JIT compilation.",
+      "guillotine_vs_peers": "Guillotine JIT (4.00 µs) is faster than Kingfisher JIT (4.16 µs) and significantly faster than Guillotine T1 (9.99 µs). evm2 Nightly (10.89 µs) shows a regression compared to T1, while evm2 Stable (11.80 µs) is also slower.",
+      "optimization_opportunities": [
+        "Further reduce host trampoline overhead by fusing more common opcode sequences.",
+        "Investigate LLVM optimization passes for evm2 to improve performance on ALU-heavy workloads."
+      ],
+      "key_mechanism_tags": [
+        "ALU-bound",
+        "Dispatch Loop Density",
+        "JIT Compilation",
+        "Transient Storage"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 4000,
+        "slowest_engine": "geth",
+        "slowest_ns": 83358.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 13.4,
+        "loop_count": 394,
+        "code_bytes": 28341
+      }
+    },
+    "curve_3pool": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.260Z",
+      "summary": "Kingfisher JIT leads at 5.58 µs on the Curve 3pool swap math, a workload characterized by 256-bit ALU and memory operations (55.2% stack, 13% memory). Guillotine JIT follows at 6.58 µs, with T1 at 9.07 µs.",
+      "why_fastest": "Kingfisher JIT's native code generation effectively handles the mix of stack manipulation and arithmetic operations, benefiting from its HotSlot storage optimization and efficient dispatch.",
+      "why_slowest": "Geth's interpreter incurs high latency (88.75 µs) due to its interpreted nature and overhead for the 13418 ops. evmone-advanced (32.55 µs) and revm v43 (34.01 µs) are also significantly slower than JIT engines, likely due to interpreter loop overheads.",
+      "guillotine_vs_peers": "Guillotine JIT (6.58 µs) is slower than Kingfisher JIT (5.58 µs) but faster than Guillotine T1 (12.35 µs). evm2 Stable (24.09 µs) and evm2 Nightly (19.39 µs) lag considerably behind the top JIT engines.",
+      "optimization_opportunities": [
+        "Optimize precompile handling for modexp within JIT engines.",
+        "Reduce interpreter overhead in revm and evmone for arithmetic-intensive workloads."
+      ],
+      "key_mechanism_tags": [
+        "ALU-bound",
+        "Memory Operations",
+        "JIT Compilation",
+        "Precompile (modexp)"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 5575.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 88754,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 20.8,
+        "loop_count": 94,
+        "code_bytes": 21199
+      }
+    },
+    "usdt": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.260Z",
+      "summary": "Kingfisher JIT achieves 2.34 µs median latency for a USDT transfer, a workload with high stack usage (58.4%) and control flow (11.9%). Guillotine JIT is close behind at 2.78 µs, with T1 at 2.65 µs.",
+      "why_fastest": "Kingfisher JIT's efficient native code generation for stack-heavy operations and its optimized dispatch mechanism allow it to achieve the lowest latency on this short, simple transaction.",
+      "why_slowest": "Geth's interpreter is the slowest at 39.20 µs, struggling with the 4894 ops. evmone-baseline (8.60 µs) and evmone-advanced (6.49 µs) are also significantly slower, indicating interpreter overheads even on this relatively small contract.",
+      "guillotine_vs_peers": "Guillotine JIT (2.78 µs) is slightly slower than Kingfisher JIT (2.34 µs) and Kingfisher T1 (2.65 µs), but faster than Guillotine T1 (2.98 µs). evm2 Stable (5.28 µs) and evm2 Nightly (4.58 µs) are notably slower.",
+      "optimization_opportunities": [
+        "Further optimize JIT compilation for short, stack-heavy sequences.",
+        "Reduce interpreter overhead in C++ based engines like evmone for common opcode patterns."
+      ],
+      "key_mechanism_tags": [
+        "Stack-heavy",
+        "Short Execution Path",
+        "JIT Compilation",
+        "Token Transfer"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 2341,
+        "slowest_engine": "geth",
+        "slowest_ns": 39202,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 17.3,
+        "loop_count": 5,
+        "code_bytes": 11075
+      }
+    },
+    "univ2_router": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.260Z",
+      "summary": "Kingfisher JIT leads at 480 ns for the Uniswap V2 Router, a workload dominated by stack operations (59.9%) and arithmetic (8.7%). Guillotine JIT is at 670 ns, with T1 at 770 ns.",
+      "why_fastest": "Kingfisher JIT's highly optimized native code generation for stack manipulation and arithmetic, combined with its efficient dispatch, allows it to achieve sub-microsecond latency on this very short execution path.",
+      "why_slowest": "Geth's interpreter is the slowest at 29.61 µs, struggling with the 11012 ops. evmone-baseline (9.25 µs) and evmone-advanced (2.69 µs) are also significantly slower, highlighting interpreter overheads on short, fast transactions.",
+      "guillotine_vs_peers": "Guillotine JIT (670 ns) is slower than Kingfisher JIT (480 ns) and Kingfisher T1 (500 ns), but faster than Guillotine T1 (770 ns). evm2 Stable (1.61 µs) and evm2 Nightly (1.35 µs) are considerably slower.",
+      "optimization_opportunities": [
+        "Minimize JIT compilation overhead for extremely short execution paths.",
+        "Improve interpreter dispatch efficiency in C++ engines for high-frequency, low-latency operations."
+      ],
+      "key_mechanism_tags": [
+        "Stack-heavy",
+        "Short Execution Path",
+        "JIT Compilation",
+        "ALU Operations"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 480,
+        "slowest_engine": "geth",
+        "slowest_ns": 29611,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 13.3,
+        "loop_count": 36,
+        "code_bytes": 21943
+      }
+    },
+    "airdrop": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:32.260Z",
+      "summary": "Kingfisher T1 leads at 340 ns for the batch airdrop claim, a workload with high stack usage (57.9%) and control flow (15.7%). Kingfisher JIT is close at 385 ns, with Guillotine T1 at 580 ns.",
+      "why_fastest": "Kingfisher T1's efficient Zig-based interpreter, optimized for stack manipulation and control flow, achieves the lowest latency on this short, simple contract execution.",
+      "why_slowest": "Geth's interpreter is the slowest at 21.82 µs, struggling with the 3182 ops. evmone-baseline (3.34 µs) and evmone-advanced (1.48 µs) are also significantly slower, indicating interpreter overheads on short, fast transactions.",
+      "guillotine_vs_peers": "Guillotine T1 (580 ns) is slower than Kingfisher T1 (340 ns) and Kingfisher JIT (385 ns), but faster than Guillotine JIT (596 ns). evm2 Stable (1.44 µs) and evm2 Nightly (1.38 µs) are considerably slower.",
+      "optimization_opportunities": [
+        "Further optimize interpreter dispatch for stack-heavy and control-flow intensive workloads.",
+        "Reduce interpreter overhead in C++ engines for high-frequency, low-latency operations."
+      ],
+      "key_mechanism_tags": [
+        "Stack-heavy",
+        "Short Execution Path",
+        "Interpreter Optimization",
+        "Batch Operation"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 340,
+        "slowest_engine": "geth",
+        "slowest_ns": 21821,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 15.2,
+        "loop_count": 45,
+        "code_bytes": 5221
+      }
+    },
+    "cold_large_contract": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:37.913Z",
+      "summary": "Kingfisher T1 achieves 280 ns median latency on a 19.9 KB contract with 181 basic blocks, dominated by PUSH/MSTORE/JUMPDEST operations. Guillotine JIT is 0.91x faster than T1, indicating an anti-JIT regression due to the cold analysis regime and minimal host interaction.",
+      "why_fastest": "Kingfisher T1's efficient T1 interpreter with its HotSlot storage and lazy JUMPDEST scan excels at cold contract analysis, minimizing overhead before execution begins.",
+      "why_slowest": "geth's Go interpreter with its indirect jump-table calls and GC pressure results in a 19.15 µs median, significantly slower than optimized engines.",
+      "guillotine_vs_peers": "Guillotine T1 (420 ns) and JIT (460 ns) lag behind Kingfisher T1 (280 ns) and JIT (300 ns) due to the latter's optimized cold path. The JIT's regression (0.91x speedup) highlights its sensitivity to initial analysis phases.",
+      "optimization_opportunities": [
+        "Improve JIT's cold path analysis to reduce overhead for large, unoptimized contracts.",
+        "Investigate further optimizations for JUMPDEST scanning in T1 interpreters."
+      ],
+      "key_mechanism_tags": [
+        "Cold Bytecode Analysis",
+        "JUMPDEST Scan",
+        "Interpreter Dispatch",
+        "Large Contract"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 280,
+        "slowest_engine": "geth",
+        "slowest_ns": 19150.5,
+        "primary_regime": "cold_analysis",
+        "dispatch_reduction_pct": 25,
+        "loop_count": 0,
+        "code_bytes": 20425
+      }
+    },
+    "loop_keccak_unique": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:37.914Z",
+      "summary": "Guillotine JIT and T1 tie at 510.63 µs/511.06 µs median on 2,048 chained KECCAK256 hashes, with 0% static cache hits. The workload is 4.3% Keccak and 65.2% stack operations, showing minimal JIT overhead.",
+      "why_fastest": "Guillotine JIT and T1 are nearly identical because the workload's Keccak intensity (4.3%) and minimal control flow allow the JIT's overhead to be negligible compared to the precompile cost.",
+      "why_slowest": "geth's Go interpreter incurs significant overhead from its indirect jump-table calls and GC pressure, leading to a 1.10 ms median, far slower than optimized engines.",
+      "guillotine_vs_peers": "Guillotine T1 (511.06 µs) and JIT (510.63 µs) are neck-and-neck, outperforming Kingfisher T1 (573.51 µs) and JIT (545.38 µs) due to efficient handling of the Keccak precompile and tight loop structure.",
+      "optimization_opportunities": [
+        "Optimize Keccak precompile integration within JITted code paths.",
+        "Further reduce interpreter dispatch overhead for tight, repetitive loops."
+      ],
+      "key_mechanism_tags": [
+        "Keccak-256",
+        "Loop Intensity",
+        "Precompile Bound",
+        "Zero Cache Hit"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine-jit",
+        "fastest_ns": 510635,
+        "slowest_engine": "geth",
+        "slowest_ns": 1104563,
+        "primary_regime": "keccak",
+        "dispatch_reduction_pct": 17.4,
+        "loop_count": 1,
+        "code_bytes": 62
+      }
+    },
+    "loop_transient_storage": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:37.914Z",
+      "summary": "Kingfisher T1 leads at 69.66 µs on 2,048 TLOAD/TSTORE cycles, a workload dominated by stack (49.1%) and arithmetic (20.8%) with 20.8% host trampoline for transient storage. Guillotine JIT is 0.84x faster than T1, showing an anti-JIT regression.",
+      "why_fastest": "Kingfisher T1's efficient interpreter and HotSlot storage access likely minimize overhead for the frequent transient storage operations, outperforming other engines.",
+      "why_slowest": "geth's Go interpreter, with its indirect jump-table calls and GC pressure, results in a 639.01 µs median, significantly slower than optimized engines.",
+      "guillotine_vs_peers": "Guillotine T1 (74.14 µs) and JIT (88.35 µs) are slower than Kingfisher T1 (69.66 µs) and JIT (83.51 µs). The JIT's regression (0.84x speedup) indicates overhead from frequent host trampolines (20.8%) impacting its performance.",
+      "optimization_opportunities": [
+        "Reduce host trampoline overhead for storage operations in JIT.",
+        "Optimize transient storage (TLOAD/TSTORE) handling in interpreters."
+      ],
+      "key_mechanism_tags": [
+        "Transient Storage",
+        "Host Trampoline",
+        "Arithmetic Intensity",
+        "Looping Access"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 69662.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 639015,
+        "primary_regime": "storage",
+        "dispatch_reduction_pct": 7.5,
+        "loop_count": 1,
+        "code_bytes": 68
+      }
+    },
+    "deep_call_revert": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:37.914Z",
+      "summary": "Kingfisher T1 achieves 7.57 µs median on a 32-deep recursive CALL chain with 64 SSTOREs, a workload characterized by 53.3% stack operations and 8.3% host trampoline. Guillotine JIT is 0.84x faster than T1, indicating an anti-JIT regression due to call overhead.",
+      "why_fastest": "Kingfisher T1's efficient interpreter dispatch and minimal overhead for recursive calls and state changes allow it to process the deep call stack rapidly.",
+      "why_slowest": "geth's Go interpreter, with its indirect jump-table calls and GC pressure, results in a 135.53 µs median, significantly slower than optimized engines.",
+      "guillotine_vs_peers": "Guillotine T1 (13.42 µs) and JIT (15.89 µs) are slower than Kingfisher T1 (7.57 µs) and JIT (8.27 µs). The JIT's regression (0.84x speedup) suggests that the overhead of managing deep call stacks and reverts impacts its native code generation.",
+      "optimization_opportunities": [
+        "Optimize JIT's handling of deep call stacks and revert mechanisms.",
+        "Reduce interpreter dispatch latency for frequent CALL/REVERT sequences."
+      ],
+      "key_mechanism_tags": [
+        "Deep Call Stack",
+        "Interpreter Dispatch",
+        "Revert Handling",
+        "Host Trampoline"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 7565.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 135535,
+        "primary_regime": "dispatch_baseline",
+        "dispatch_reduction_pct": 16.7,
+        "loop_count": 0,
+        "code_bytes": 73
+      }
+    },
+    "loop_create2_deploy": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:37.914Z",
+      "summary": "Kingfisher T1 leads at 38.30 µs on 32 CREATE2 deployments with unique runtime code hashes, a workload dominated by stack operations (71.4%) and interpreter dispatch. Guillotine JIT is 0.94x faster than T1, showing an anti-JIT regression due to CREATE2 overhead.",
+      "why_fastest": "Kingfisher T1's efficient interpreter dispatch and optimized handling of CREATE2's complex state setup and code hashing minimize overhead, leading to its superior performance.",
+      "why_slowest": "geth's Go interpreter, with its indirect jump-table calls and GC pressure, results in a 241.75 µs median, significantly slower than optimized engines.",
+      "guillotine_vs_peers": "Guillotine T1 (56.39 µs) and JIT (60.08 µs) lag behind Kingfisher T1 (38.30 µs) and JIT (38.53 µs). The JIT's regression (0.94x speedup) indicates that the overhead associated with CREATE2's gas calculations and code deployment impacts its native code generation efficiency.",
+      "optimization_opportunities": [
+        "Optimize JIT code generation for CREATE2 opcode and associated state transitions.",
+        "Reduce interpreter overhead for contract creation and deployment sequences."
+      ],
+      "key_mechanism_tags": [
+        "CREATE2 Deployment",
+        "Interpreter Dispatch",
+        "Stack Intensity",
+        "Contract Creation"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 38296.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 241749,
+        "primary_regime": "dispatch_baseline",
+        "dispatch_reduction_pct": 14.3,
+        "loop_count": 1,
+        "code_bytes": 85
+      }
+    },
+    "bswap64_opt": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:42.911Z",
+      "summary": "The optimized 64-bit byte-swap workload, dominated by stack operations (54.5%) and bitwise/comparison (16.8%), executes 202 ops across 16 basic blocks. Kingfisher T1 and JIT achieve 450 ns medians, outperforming Guillotine JIT's 690 ns and T1's 800 ns.",
+      "why_fastest": "Kingfisher's T1 and JIT engines excel due to their efficient handling of the dense stack manipulation and ALU operations, likely benefiting from optimized instruction scheduling and minimal overhead for this compute-bound task.",
+      "why_slowest": "Geth's 14.28 µs median is significantly impacted by its interpreter overhead and potentially GC pressure, while revm's 1.48 µs median reflects its switch-loop interpreter's higher per-opcode cost compared to native code or optimized dispatch.",
+      "guillotine_vs_peers": "Guillotine JIT (690 ns) is faster than T1 (800 ns) but slower than Kingfisher (450 ns), indicating JIT benefits for ALU-heavy code but Kingfisher's architecture is better suited. No anti-JIT regression observed.",
+      "optimization_opportunities": [
+        "Further optimize superinstruction fusion for common ALU+stack patterns.",
+        "Reduce host trampoline cost for non-storage/non-call operations."
+      ],
+      "key_mechanism_tags": [
+        "ALU-bound",
+        "Stack-heavy",
+        "Dispatch Optimization",
+        "Superinstruction Fusion"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 450,
+        "slowest_engine": "geth",
+        "slowest_ns": 14280,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 12.9,
+        "loop_count": 0,
+        "code_bytes": 455
+      }
+    },
+    "loop_arithmetic": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:42.912Z",
+      "summary": "This workload features a tight loop of 2,048 arithmetic operations (66 bytes, 3 basic blocks), with 66.7% stack operations. Guillotine T1 achieves a 49.85 µs median, outperforming Guillotine JIT's 68.78 µs, which is flagged as an anti-JIT regression.",
+      "why_fastest": "Guillotine T1's interpreter, with its efficient basic-block dispatch and stack batching, likely incurs less overhead than the JIT's compilation and potential deoptimization for this highly repetitive, simple arithmetic loop.",
+      "why_slowest": "Geth's 277.18 µs median is high due to interpreter overhead, while revm's 174.78 µs median shows its switch-loop interpreter's limitations on dense compute loops compared to more optimized interpreters or JITs.",
+      "guillotine_vs_peers": "Guillotine T1 (49.85 µs) is faster than its JIT counterpart (68.78 µs), indicating an anti-JIT regression. Kingfisher T1 (52.75 µs) is competitive, but T1 overall outperforms JITs on this tight loop.",
+      "optimization_opportunities": [
+        "Investigate JIT compilation strategy for tight, short loops to avoid excessive compile time or suboptimal code generation.",
+        "Enhance interpreter's loop unrolling or basic-block optimization for arithmetic-heavy code."
+      ],
+      "key_mechanism_tags": [
+        "Compute Loop",
+        "Arithmetic Intensive",
+        "Interpreter Advantage",
+        "Anti-JIT Regression"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "guillotine",
+        "fastest_ns": 49852,
+        "slowest_engine": "geth",
+        "slowest_ns": 277180.5,
+        "primary_regime": "compute_dispatch",
+        "dispatch_reduction_pct": 18.5,
+        "loop_count": 1,
+        "code_bytes": 66
+      }
+    },
+    "loop_memory": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:42.912Z",
+      "summary": "A 2,048-iteration memory-intensive loop (65 bytes, 3 basic blocks) with 16% memory operations. Kingfisher JIT leads at 16.56 µs, significantly faster than Guillotine JIT's 18.20 µs and T1's 37.10 µs.",
+      "why_fastest": "Kingfisher JIT's native code generation likely optimizes the MLOAD/MSTORE/MCOPY sequence effectively, minimizing the overhead associated with memory access and loop control compared to interpreters.",
+      "why_slowest": "Geth's 293.72 µs median is high due to interpreter overhead, while revm's 110.48 µs median shows its switch-loop interpreter's higher cost for memory operations compared to more optimized engines.",
+      "guillotine_vs_peers": "Guillotine JIT (18.20 µs) shows a strong 2.04x speedup over T1 (37.10 µs), indicating JIT benefits for memory operations. Kingfisher JIT (16.56 µs) is slightly faster, demonstrating effective native code generation.",
+      "optimization_opportunities": [
+        "Improve JIT's memory access patterns and caching for MLOAD/MSTORE.",
+        "Optimize MCOPY superinstruction for common sizes."
+      ],
+      "key_mechanism_tags": [
+        "Memory Bound",
+        "JIT Optimization",
+        "MCOPY",
+        "Interpreter Overhead"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher-jit",
+        "fastest_ns": 16555.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 293716.5,
+        "primary_regime": "dispatch_baseline",
+        "dispatch_reduction_pct": 16,
+        "loop_count": 1,
+        "code_bytes": 65
+      }
+    },
+    "loop_storage": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:42.912Z",
+      "summary": "This workload involves 128 cold SLOADs followed by 512 warm SLOAD/SSTORE mutations (52 bytes, 5 basic blocks), with 7.3% storage operations. Kingfisher T1 leads at 16.38 µs, outperforming Guillotine T1's 24.33 µs and JIT's 25.88 µs.",
+      "why_fastest": "Kingfisher T1's efficient handling of storage access, likely through optimized state probing and minimal interpreter overhead for SLOAD/SSTORE, allows it to achieve the lowest latency.",
+      "why_slowest": "Geth's 499.83 µs median is severely impacted by its interpreter's high overhead for state access, while revm's 132.19 µs median reflects its interpreter's limitations in optimizing storage mutations.",
+      "guillotine_vs_peers": "Guillotine T1 (24.33 µs) is slightly faster than its JIT (25.88 µs), indicating an anti-JIT regression where JIT overhead outweighs benefits for storage-heavy code. Kingfisher T1 (16.38 µs) is notably faster.",
+      "optimization_opportunities": [
+        "Enhance JIT's ability to optimize storage access patterns, especially for warm SLOAD/SSTORE.",
+        "Reduce host trampoline cost for storage operations."
+      ],
+      "key_mechanism_tags": [
+        "Storage Bound",
+        "State Access",
+        "Anti-JIT Regression",
+        "Cold Start Overhead"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 16375.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 499835,
+        "primary_regime": "storage",
+        "dispatch_reduction_pct": 12.2,
+        "loop_count": 2,
+        "code_bytes": 52
+      }
+    },
+    "loop_staticcall": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:42.912Z",
+      "summary": "256 nested STATICCALL frames (65 bytes, 3 basic blocks) with 71.4% stack operations. Kingfisher T1 achieves 17.30 µs, faster than Kingfisher JIT's 20.27 µs and Guillotine T1's 21.77 µs.",
+      "why_fastest": "Kingfisher T1's efficient handling of contract calls and stack management, combined with its optimized dispatch, likely minimizes the overhead associated with deep call stacks.",
+      "why_slowest": "Geth's 228.22 µs median is high due to interpreter overhead and call frame management, while revm's 62.81 µs median shows its interpreter's limitations in efficiently processing nested calls compared to more optimized engines.",
+      "guillotine_vs_peers": "Guillotine T1 (21.77 µs) is faster than its JIT (34.64 µs), indicating an anti-JIT regression. This suggests JIT compilation overhead is detrimental for frequent, shallow calls.",
+      "optimization_opportunities": [
+        "Optimize JIT code generation for frequent, low-overhead CALL/STATICCALL operations.",
+        "Reduce overhead of creating and destroying call contexts."
+      ],
+      "key_mechanism_tags": [
+        "Call Depth",
+        "STATICCALL",
+        "Interpreter Efficiency",
+        "Anti-JIT Regression"
+      ],
+      "evidence_cited": {
+        "fastest_engine": "kingfisher",
+        "fastest_ns": 17300.5,
+        "slowest_engine": "geth",
+        "slowest_ns": 228223.5,
+        "primary_regime": "dispatch_baseline",
+        "dispatch_reduction_pct": 11.4,
+        "loop_count": 1,
+        "code_bytes": 65
+      }
+    }
+  },
+  "pairs": {
+    "guillotine-vs-geth": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:49.832Z",
+      "summary": "Guillotine T1 achieves an 8.255x geomean speedup over geth across 45 warm benchmarks, winning all 45. Guillotine's fused TCO interpreter with basic-block gas/stack batching significantly outperforms geth's reference Go interpreter, especially on mainnet and classic workloads.",
+      "where_a_wins": "Guillotine T1 excels in mainnet (12.501x) and classic (8.133x) categories due to its efficient dispatch and batching, while geth's overhead is exposed on complex contract interactions like fiat_token and seaport.",
+      "where_b_wins": "Geth shows relative strength only on precompiles, with Guillotine still leading but by a smaller margin (2.196x), indicating C/native implementations of precompiles in geth are competitive.",
+      "key_takeaway": "Guillotine's TCO interpreter architecture provides a substantial performance advantage over traditional Go interpreters for general EVM execution."
+    },
+    "guillotine-vs-evmone-advanced": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:49.832Z",
+      "summary": "Guillotine T1 demonstrates a 2.427x geomean advantage over evmone Advanced across 44 warm benchmarks, securing 43 wins and 1 tie. Guillotine's fused TCO interpreter's efficient dispatch and batching outperform evmone's threaded basic-block approach, particularly in compute-intensive and mainnet scenarios.",
+      "where_a_wins": "Guillotine T1 leads significantly in opcode (3.807x) and mainnet (2.543x) categories, leveraging its superinstruction fusion for ALU-heavy operations and efficient handling of contract calls.",
+      "where_b_wins": "Evmone Advanced narrows the gap on precompiles (1.774x) and specific loops like keccak_unique (0.86x), suggesting its C++ implementation and potential for optimized precompile calls are effective.",
+      "key_takeaway": "Guillotine's TCO interpreter's fused superinstructions provide a general performance edge over evmone's basic-block threaded interpreter."
+    },
+    "guillotine-cold-vs-kingfisher-cold": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:49.832Z",
+      "summary": "In cold execution across 45 benchmarks, Kingfisher T1 edges out Guillotine T1 with a 0.942x geomean, achieving 27 wins to Guillotine's 14 and 4 ties. Kingfisher's HotSlot storage and lazy JUMPDEST scan offer advantages in cold scenarios, particularly on deep call chains and specific contract patterns.",
+      "where_a_wins": "Guillotine T1 shows strength in specific workloads like aggregation_router_v6 (4.267x) and precompile_sha256 (4.111x), indicating its fused TCO interpreter can still be faster on certain contract structures.",
+      "where_b_wins": "Kingfisher T1 excels in stress tests (0.533x geomean) and mainnet (0.924x geomean) categories, notably on deep_call_revert (11.90x), benefiting from its optimized cold path and storage access.",
+      "key_takeaway": "Kingfisher's specialized cold-path optimizations, including HotSlot storage, provide a competitive advantage over Guillotine T1 in cold start scenarios."
+    },
+    "guillotine-cold-vs-revm-cold": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:49.832Z",
+      "summary": "Guillotine T1 significantly outperforms revm v43 in cold execution, achieving a 2.002x geomean across 45 benchmarks with 41 wins, 3 losses, and 1 tie. Guillotine's fused TCO interpreter handles cold contract loading and execution more efficiently than revm's switch-loop interpreter, especially on large contracts and storage-intensive operations.",
+      "where_a_wins": "Guillotine T1 dominates classic (2.293x) and opcode (3.515x) categories, showing strong gains on cold_large_contract (6.704x) and loop_storage (5.712x) due to its efficient dispatch and batching.",
+      "where_b_wins": "Revm v43 shows resilience in deep_call_revert (1.53x) and loop_create2_deploy (1.08x), indicating its optimized switch-loop interpreter can compete on specific control flow patterns.",
+      "key_takeaway": "Guillotine T1's fused TCO interpreter architecture provides a substantial cold-start performance advantage over revm's switch-loop interpreter."
+    },
+    "evm2-nightly-vs-revm": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:49.832Z",
+      "summary": "evm2 Nightly TCO achieves a 1.358x geomean speedup over revm v43 across 45 warm benchmarks, with 35 wins, 8 losses, and 2 ties. evm2's tail-call optimized interpreter excels on compute-bound workloads and precompiles, while revm's switch-loop interpreter shows strength on certain mainnet contracts.",
+      "where_a_wins": "evm2 Nightly leads significantly in precompile (1.675x) and classic (1.5x) categories, particularly on precompile_p256verify (4.583x) and compute-heavy tasks like fibonacci (2.596x), benefiting from its TCO and potential LLVM optimizations.",
+      "where_b_wins": "Revm v43 narrows the gap or leads on several mainnet contracts like airdrop (1.19x) and fiat_token (1.17x), suggesting its efficient switch-loop interpreter and per-opcode checks are competitive for general transaction processing.",
+      "key_takeaway": "evm2's TCO interpreter, when warm, offers a performance edge over revm's switch-loop interpreter, especially for precompiles and compute-intensive operations."
+    },
+    "guillotine-jit-vs-revm": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:58.793Z",
+      "summary": "Guillotine JIT achieves a 2.738x geomean speedup over revm v43, winning 42 out of 45 benchmarks. This is attributed to its Tier 2 Zero-LLVM native JIT which excels at compute-bound workloads, while revm's switch-loop interpreter struggles with frequent host trampolines.",
+      "where_a_wins": "Guillotine JIT dominates classic (3.18x) and mainnet (3.077x) categories, particularly in compute-intensive tasks like 'fibonacci' (27.272x) and 'factorial' (15.596x), where its JIT optimizations are most effective.",
+      "where_b_wins": "revm v43 shows a slight advantage in 'precompile_kzg' (0.82x), indicating its C++ precompile implementations may have a slight edge over JIT-generated code for specific, highly optimized native calls.",
+      "key_takeaway": "Native JIT compilation provides a significant performance uplift over interpreter-based designs for typical EVM workloads."
+    },
+    "guillotine-vs-kingfisher": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:58.793Z",
+      "summary": "Guillotine T1 loses to Kingfisher T1 with a geomean of 0.834x and a 10-31 win/loss split. Kingfisher's Tier 1 interpreter with HotSlot storage and lazy JUMPDEST scanning provides a slight edge in general execution, while Guillotine T1's fused superinstructions are only marginally better on specific precompiles.",
+      "where_a_wins": "Guillotine T1 leads in 'precompile_sha256' (2.98x) and 'precompile_p256verify' (1.649x), suggesting its fused TCO interpreter handles these specific precompile opcodes more efficiently than Kingfisher's approach.",
+      "where_b_wins": "Kingfisher T1 wins decisively in mainnet (0.732x geomean) and classic (0.816x geomean) categories, particularly in 'uniswap_v4_pool_manager' (2.28x) and 'counter' (2.09x), likely due to its HotSlot storage optimization and efficient dispatch.",
+      "key_takeaway": "Interpreter-level optimizations like HotSlot storage can outperform fused TCO interpreters in general-purpose execution."
+    },
+    "guillotine-jit-vs-kingfisher-jit": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:58.793Z",
+      "summary": "Guillotine JIT narrowly edges out Kingfisher JIT with a 1.101x geomean and a 21-20 win/loss split. Both are Tier 2 native JITs, but Guillotine's LLVM backend appears to provide a slight advantage in compute-heavy and mainnet workloads, while Kingfisher's JIT is more competitive in stress tests and specific loop scenarios.",
+      "where_a_wins": "Guillotine JIT excels in 'fibonacci' (4.056x) and 'precompile_sha256' (2.865x), indicating its LLVM optimizations are more effective for complex computations and certain precompiles.",
+      "where_b_wins": "Kingfisher JIT shows strength in 'deep_call_revert' (1.92x) and 'loop_staticcall' (1.71x), suggesting its JIT might have better handling of deep call stacks or specific loop structures.",
+      "key_takeaway": "Minor differences in JIT backend optimizations and target architectures lead to close performance races between native JIT engines."
+    },
+    "guillotine-vs-evm2-nightly": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:58.793Z",
+      "summary": "Guillotine T1 demonstrates a strong 1.621x geomean advantage over evm2 Nightly TCO, winning 41 out of 45 benchmarks. Guillotine's fused TCO interpreter with efficient dispatch handles general EVM execution and compute tasks more effectively than evm2's tail-call optimized interpreter.",
+      "where_a_wins": "Guillotine T1 leads significantly in 'deep_call_revert' (5.039x) and 'loop_storage' (3.645x), showcasing its superior performance in deep execution paths and storage-intensive operations.",
+      "where_b_wins": "evm2 Nightly TCO performs comparably or slightly better on some precompiles like 'precompile_kzg' (1.13x), suggesting its specific precompile implementations are competitive.",
+      "key_takeaway": "Fused TCO interpreters with optimized dispatch can outperform tail-call optimized interpreters in a broad range of EVM workloads."
+    },
+    "guillotine-jit-vs-evm2-nightly": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:58.793Z",
+      "summary": "Guillotine JIT achieves a commanding 2.017x geomean speedup against evm2 Nightly TCO, with a 39-3 win/loss record. Guillotine's Tier 2 LLVM JIT significantly outperforms evm2's tail-call interpreter, especially in compute-bound and mainnet scenarios.",
+      "where_a_wins": "Guillotine JIT dominates compute-heavy benchmarks like 'fibonacci' (10.507x) and 'factorial' (7.769x), and also leads in complex mainnet contracts like 'balancer_vault' (4.362x), highlighting the effectiveness of its LLVM optimizations.",
+      "where_b_wins": "evm2 Nightly TCO shows resilience in 'erc20_transfer' (1.45x) and 'hash_10k' (1.31x), and holds its own on 'precompile_kzg' (1.16x), indicating its TCO approach is not entirely outmatched on all workloads.",
+      "key_takeaway": "Advanced native JIT compilation, particularly with a mature backend like LLVM, offers substantial performance gains over interpreter-based execution."
+    },
+    "guillotine-vs-revm": {
+      "source": "llm",
+      "provider": "gemini",
+      "model": "gemini-2.5-flash-lite",
+      "generated_at": "2026-12-06T07:14:58.793Z",
+      "summary": "Guillotine T1 delivers an overwhelming 2.201x geomean performance advantage over revm v43, securing 44 wins and 0 losses. Guillotine's Tier 1 fused TCO interpreter, with its efficient dispatch and superinstruction fusion, significantly outperforms revm's switch-loop interpreter across nearly all benchmark categories.",
+      "where_a_wins": "Guillotine T1 excels in 'loop_storage' (5.433x) and 'deep_call_revert' (5.254x), demonstrating its advantage in handling storage operations and deep execution stacks due to its optimized interpreter structure.",
+      "where_b_wins": "revm v43 shows minor gains in 'loop_create2_deploy' (1.02x) and 'precompile_kzg' (0.80x), suggesting its specific optimizations for deployment or certain precompiles offer marginal benefits in those niche cases.",
+      "key_takeaway": "A highly optimized interpreter like Guillotine T1, leveraging fused superinstructions and efficient dispatch, can significantly outperform simpler interpreter designs."
+    }
+  },
+  "blocks_1000": {
+    "source": "llm",
+    "provider": "gemini",
+    "model": "gemini-2.5-flash-lite",
+    "generated_at": "2026-12-06T07:15:01.174Z",
+    "summary": "The 1,000-block Osaka replay demonstrates that cold execution is bottlenecked by contract discovery and initial JIT compilation, while warm execution benefits from cached code and state. Configurations with sub-millisecond JIT compilation, Out-of-Sample (OOS) PGO/BOLT optimizations, and bounded Keccak caches achieve the highest throughput on a single core by minimizing cold-start overhead and maximizing instruction-level parallelism.",
+    "why_fastest": "Guillotine JIT + PGO+BOLT + KC leads due to its efficient Zig-based T1 interpreter combined with aggressive PGO/BOLT optimizations and a bounded Keccak cache, minimizing JIT compilation latency and maximizing opcode throughput for both cold and warm states.",
+    "why_slowest": "Go interpreters (geth/gevm) incur GC overhead and less efficient dispatch, while unoptimized switch interpreters and single-core LLVM JITs (evm2) suffer from higher JIT compilation times and less efficient host trampoline handling on cold mainnet blocks with diverse contract code.",
+    "guillotine_vs_peers": "Guillotine JIT, especially with PGO/BOLT and KC, outperforms single-core evm2 configurations by having lower JIT compile times and better handling of diverse contract code; however, 5-core evm2 LLVM JIT shows potential for compute-heavy workloads, while revm/ethrex and geth/gevm lag due to interpreter overheads.",
+    "optimization_opportunities": [
+      "Lowering JIT admission thresholds for frequently executed but small contracts to reduce interpreter overhead.",
+      "Exploring Out-of-Sample PGO/BOLT for evm2 on single-core configurations to mitigate its LLVM JIT's cold-start penalty.",
+      "Investigating Keccak cache symmetry and sharding strategies across cores to improve cache hit rates and reduce contention in multi-core environments."
+    ]
+  }
+}

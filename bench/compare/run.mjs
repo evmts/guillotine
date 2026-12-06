@@ -18,6 +18,8 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { evm2Variants, fileSha256, inspectPair, microPairError, pairRequired } from "../evm2.mjs";
+import { analyzeWorkloadJson, buildGitHubIssueMarkdown, diffExecutionOutputs } from "./lib/debug_core.mjs";
+import { generateDebugArtifacts } from "./generate_debug_artifacts.mjs";
 
 const ROOT = path.resolve(import.meta.dirname);
 const REPO_ROOT = path.resolve(ROOT, "../..");
@@ -432,7 +434,15 @@ for (const w of workloads) {
       if (errs.length > 0) {
         r.verified = false;
         r.verification_error = errs.join("; ");
-        discrepancies.push({ mode, engine: engId, error: r.verification_error });
+        const parityDiff =
+          canonicalGas !== null || canonicalOut !== null
+            ? diffExecutionOutputs(
+                r,
+                { success: true, gas_used: canonicalGas, output_hex: canonicalOut || "" },
+              )
+            : null;
+        r.parity_diff = parityDiff;
+        discrepancies.push({ mode, engine: engId, error: r.verification_error, parity_diff: parityDiff });
       } else {
         r.verified = true;
         r.verification_error = null;
@@ -502,6 +512,55 @@ const summaries = {
   cold_vs_evm2_nightly: computeSummary("cold", activeInterpreters, "evm2-nightly"),
 };
 
+// Write per-discrepancy parity reproducer bundles BEFORE stripping output_hex
+const ARTIFACTS_DIR = path.join(RESULTS_DIR, "artifacts");
+const parityIssuesDir = path.join(ARTIFACTS_DIR, "parity-failures");
+for (const w of workloads) {
+  const ver = verification[w.name];
+  if (!ver || ver.all_match) continue;
+  fs.mkdirSync(parityIssuesDir, { recursive: true });
+  const wJson = JSON.parse(fs.readFileSync(path.join(WORKLOADS_DIR, w.file), "utf8"));
+  const wa = analyzeWorkloadJson(wJson);
+  for (const d of ver.discrepancies) {
+    const rawResult = results[d.mode]?.[w.name]?.[d.engine] || null;
+    const slug = `${w.name}-${d.engine}-${d.mode}`.replace(/[^a-z0-9_-]/gi, "_");
+    const reproCmd = `node bench/compare/run.mjs --filter ${w.name} --engines ${d.engine},revm --modes ${d.mode}`;
+    const bundle = {
+      schema_version: "evm-bench-parity-failure.v1",
+      timestamp_iso: new Date().toISOString(),
+      workload: w.name,
+      mode: d.mode,
+      engine: d.engine,
+      error: d.error,
+      parity_diff: d.parity_diff || null,
+      canonical_gas: ver.canonical_gas,
+      canonical_output_prefix: ver.canonical_output_prefix,
+      actual_result: rawResult,
+      bytecode_analysis: wa,
+      repro_cmd: reproCmd,
+      environment: envInfo,
+    };
+    fs.writeFileSync(path.join(parityIssuesDir, `${slug}.json`), JSON.stringify(bundle, null, 2) + "\n");
+    const ghMd = buildGitHubIssueMarkdown({
+      title: `Parity Mismatch: ${d.engine} on ${w.name} (${d.mode})`,
+      issue: {
+        severity: "critical",
+        category: "parity_mismatch",
+        workload: w.name,
+        engine: d.engine,
+        mode: d.mode,
+        metric: d.error,
+        why: d.parity_diff?.gasHints?.join(" ") || "Differential consensus verification gate failed.",
+        reproCmd,
+      },
+      workloadAnalysis: wa,
+      parityDiff: d.parity_diff,
+      environment: envInfo,
+    });
+    fs.writeFileSync(path.join(parityIssuesDir, `${slug}.md`), ghMd + "\n");
+  }
+}
+
 // Strip giant output_hex blobs (e.g. 192 KB burntpix SVG) after 0-tolerance verification,
 // replacing them with exact cryptographic output_sha256 + output_bytes + output_prefix.
 for (const mode of Object.keys(results)) {
@@ -535,6 +594,13 @@ const fullReport = {
 const jsonPath = path.join(RESULTS_DIR, "latest.json");
 fs.writeFileSync(jsonPath + ".tmp", JSON.stringify(fullReport, null, 2) + "\n");
 fs.renameSync(jsonPath + ".tmp", jsonPath);
+
+// Emit machine-readable agent debug artifacts (bytecode disassembly, fusion/JIT stats, diffs, issues, llms.txt)
+const debugArtifacts = generateDebugArtifacts({
+  siteData: fullReport,
+  workloadsDir: WORKLOADS_DIR,
+  outDir: ARTIFACTS_DIR,
+});
 
 // --- Generate RESULTS.md ---
 function buildMarkdown() {
@@ -753,6 +819,18 @@ function buildMarkdown() {
     lines.push(`| \`${w.name}\` | ${w.hardfork} | ${v.canonical_gas?.toLocaleString() || "—"} | ${v.canonical_output_bytes ?? "—"} | ${v.verified_runs}/${v.total_runs} | ${disc} |`);
   }
   lines.push(``);
+  lines.push(`## 6. Debug Artifacts, Bytecode Fingerprints & Flagged Issues`);
+  lines.push(``);
+  lines.push(`Machine-readable agent artifacts generated in \`artifacts/\`: \`index.json\`, \`llms.txt\`, \`issues.json\`, \`workloads/*.json\`, \`diffs/*.json\`.`);
+  lines.push(``);
+  if (debugArtifacts.issues.length > 0) {
+    lines.push(`| ID | Severity | Category | Workload | Engine | Observed | Diagnosis |`);
+    lines.push(`| :--- | :--- | :--- | :--- | :--- | :--- | :--- |`);
+    for (const iss of debugArtifacts.issues.slice(0, 20)) {
+      lines.push(`| \`${iss.id}\` | **${iss.severity.toUpperCase()}** | \`${iss.category}\` | \`${iss.workload}\` | \`${iss.engine}\` | ${iss.metric} | ${iss.why} |`);
+    }
+    lines.push(``);
+  }
   lines.push(`## Caveats & Notes`);
   lines.push(``);
   lines.push(`- **Platform note (\`category-labs/monad\`):** Monad's C++ execution engine explicitly requires Linux + \`libstdc++\` + \`-march=x86-64-v3\` and cannot build natively on Apple Silicon macOS. It is omitted on macOS ARM64 runs.`);
@@ -1058,9 +1136,10 @@ const htmlPath = path.join(RESULTS_DIR, "report.html");
 fs.writeFileSync(htmlPath, buildHtml());
 
 console.log(`\n=== Done ===`);
-console.log(`  JSON:   ${jsonPath}`);
-console.log(`  Report: ${mdPath}`);
-console.log(`  HTML:   ${htmlPath}`);
+console.log(`  JSON:      ${jsonPath}`);
+console.log(`  Report:    ${mdPath}`);
+console.log(`  HTML:      ${htmlPath}`);
+console.log(`  Artifacts: ${path.join(ARTIFACTS_DIR, "index.json")} (${debugArtifacts.issues.length} flagged issues, llms.txt)`);
 
 const anyDiscrepancy = Object.values(verification).some((v) => !v.all_match);
 if (anyDiscrepancy) {
