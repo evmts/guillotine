@@ -175,6 +175,71 @@ theorem frameStackPool_trim_preserves_active (chunkSize active d : Nat)
   have h5 : (active + chunkSize - 1) / chunkSize ≤ keepChunks := Nat.le_max_right _ _
   omega
 
+/-- State of the per-thread `TlsStackCache` bucket (`src/evm.zig`):
+    `count` cached chunks (each `chunkLen = 8` stacks), bounded by `maxChunks = 8`. -/
+structure TlsStackCacheState where
+  count : Nat
+  maxChunks : Nat
+  inv_bounded : count ≤ maxChunks
+
+/-- Pop a chunk from the per-thread stack cache when non-empty. -/
+def tlsCacheAcquire (s : TlsStackCacheState) : TlsStackCacheState :=
+  { s with
+    count := s.count - 1
+    inv_bounded := by have := s.inv_bounded; omega }
+
+/-- Return a chunk to the per-thread stack cache (or free directly when full). -/
+def tlsCacheRelease (s : TlsStackCacheState) : TlsStackCacheState :=
+  if h : s.count < s.maxChunks then
+    { s with
+      count := s.count + 1
+      inv_bounded := by omega }
+  else
+    s
+
+/-- Thread-exit / explicit `deinitThread` frees all cached chunks and resets count to 0. -/
+def tlsCacheDeinit (s : TlsStackCacheState) : TlsStackCacheState :=
+  { s with
+    count := 0
+    inv_bounded := Nat.zero_le _ }
+
+/-- `TlsStackCache` never exceeds `maxChunks` (at most `8 * 8 = 64` stacks per thread),
+    `acquire` after `release` on a non-full cache restores the exact count, and `deinit`
+    leaves zero retained chunks. -/
+theorem tlsStackCache_bounds_and_roundtrip (s : TlsStackCacheState) (hroom : s.count < s.maxChunks) :
+    (tlsCacheRelease s).count ≤ s.maxChunks ∧
+    (tlsCacheAcquire (tlsCacheRelease s)).count = s.count ∧
+    (tlsCacheDeinit s).count = 0 := by
+  unfold tlsCacheRelease tlsCacheAcquire tlsCacheDeinit
+  simp only [hroom, ↓reduceDIte]
+  exact ⟨by omega, by omega, trivial⟩
+
+/-- Geometric growth of `Evm.call_stack_overflow` (`src/evm.zig`):
+    for any depth `idx` with `inlineLen ≤ idx < maxDepth + 1`, the new capacity
+    `min maxCap (max (max 32 (curCap * 2)) (rel + 1))` places `rel = idx - inlineLen`
+    strictly in bounds, never shrinks, and never exceeds `maxCap = maxDepth + 1 - inlineLen`. -/
+theorem callStackOverflow_geometric_in_bounds
+    (maxDepth inlineLen curCap idx : Nat)
+    (hinline : inlineLen ≤ idx)
+    (hdepth : idx < maxDepth + 1)
+    (hcur : curCap ≤ maxDepth + 1 - inlineLen) :
+    let maxCap := maxDepth + 1 - inlineLen
+    let rel := idx - inlineLen
+    let target := max (max 32 (curCap * 2)) (rel + 1)
+    let nextCap := min maxCap target
+    rel < nextCap ∧ nextCap ≤ maxCap ∧ curCap ≤ nextCap := by
+  intro maxCap rel target nextCap
+  have hrel : rel + 1 ≤ maxCap := by omega
+  have h1 : rel + 1 ≤ target := Nat.le_max_right _ _
+  have h2 : curCap ≤ target := by
+    have ha : curCap ≤ curCap * 2 := by omega
+    have hb : curCap * 2 ≤ max 32 (curCap * 2) := Nat.le_max_right _ _
+    have hc : max 32 (curCap * 2) ≤ target := Nat.le_max_left _ _
+    omega
+  refine ⟨?_, Nat.min_le_left _ _, ?_⟩
+  · exact Nat.lt_of_lt_of_le (Nat.lt_succ_self rel) (Nat.le_min.mpr ⟨hrel, h1⟩)
+  · exact Nat.le_min.mpr ⟨hcur, h2⟩
+
 -- ============================================================================
 -- 4. DispatchCache (`src/preprocessor/dispatch_cache.zig`)
 -- ============================================================================
@@ -321,6 +386,99 @@ theorem logSlabLayout_disjoint_partition
   have hmod := Nat.mod_lt (logsBytes + 31) (by decide : 32 > 0)
   have hmul : ((logsBytes + 31) / 32) * 32 = 32 * ((logsBytes + 31) / 32) := Nat.mul_comm _ _
   refine ⟨by omega, Nat.mul_mod_left _ _, by omega, by omega⟩
+
+/-- Model of one flat `StoredLog` header (`src/frame/call_result.zig`). -/
+structure StoredLogHeader where
+  topicsStart : Nat
+  topicsLen : Nat
+  dataStart : Nat
+  dataLen : Nat
+
+/-- Total topics across a list of `StoredLogHeader`s. -/
+def sumStoredTopics : List StoredLogHeader → Nat
+  | [] => 0
+  | h :: t => h.topicsLen + sumStoredTopics t
+
+/-- Total data bytes across a list of `StoredLogHeader`s. -/
+def sumStoredData : List StoredLogHeader → Nat
+  | [] => 0
+  | h :: t => h.dataLen + sumStoredData t
+
+/-- Contiguity predicate for flat `StoredLog` headers starting at `(tOff, dOff)`:
+    each entry begins where the previous ended, and the final cursor equals `(tEnd, dEnd)`. -/
+def flatLogsContiguous (tOff dOff : Nat) : List StoredLogHeader → Nat → Nat → Prop
+  | [], tEnd, dEnd => tOff = tEnd ∧ dOff = dEnd
+  | h :: rest, tEnd, dEnd =>
+    h.topicsStart = tOff ∧
+    h.dataStart = dOff ∧
+    flatLogsContiguous (tOff + h.topicsLen) (dOff + h.dataLen) rest tEnd dEnd
+
+/-- Contiguous flat log headers span exactly `sumStoredTopics` topics and `sumStoredData` bytes. -/
+theorem flatLogsContiguous_totals (tOff dOff tEnd dEnd : Nat) (entries : List StoredLogHeader)
+    (h : flatLogsContiguous tOff dOff entries tEnd dEnd) :
+    tEnd = tOff + sumStoredTopics entries ∧ dEnd = dOff + sumStoredData entries := by
+  induction entries generalizing tOff dOff with
+  | nil =>
+    rcases h with ⟨ht, hd⟩
+    simp [sumStoredTopics, sumStoredData, ht, hd]
+  | cons hd rest ih =>
+    rcases h with ⟨_, _, hrest⟩
+    rcases ih (tOff + hd.topicsLen) (dOff + hd.dataLen) hrest with ⟨ht, hd'⟩
+    simp only [sumStoredTopics, sumStoredData]
+    omega
+
+/-- Appending a log at `(tEnd, dEnd)` preserves flat log contiguity and advances
+    the cursors to `(tEnd + nt, dEnd + nd)`. -/
+theorem flatLogsContiguous_append (tOff dOff tEnd dEnd nt nd : Nat)
+    (entries : List StoredLogHeader)
+    (h : flatLogsContiguous tOff dOff entries tEnd dEnd) :
+    flatLogsContiguous tOff dOff
+      (entries ++ [{ topicsStart := tEnd, topicsLen := nt, dataStart := dEnd, dataLen := nd }])
+      (tEnd + nt) (dEnd + nd) := by
+  induction entries generalizing tOff dOff with
+  | nil =>
+    rcases h with ⟨ht, hd⟩
+    exact ⟨ht.symm, hd.symm, ⟨by dsimp; omega, by dsimp; omega⟩⟩
+  | cons hd rest ih =>
+    rcases h with ⟨ht, hd', hrest⟩
+    exact ⟨ht, hd', ih (tOff + hd.topicsLen) (dOff + hd.dataLen) hrest⟩
+
+/-- O(1) `Evm.rollbackLogs` soundness: truncating a contiguous flat log prefix `pref ++ suff`
+    to `pref` using the first discarded entry's `(topicsStart, dataStart)` (when `suff` is
+    non-empty) restores the exact `(topicsLen, dataLen)` that existed before `suff` was emitted. -/
+theorem flatLogs_rollback_restores_prefix
+    (tOff dOff tEnd dEnd : Nat) (pref suff : List StoredLogHeader)
+    (h : flatLogsContiguous tOff dOff (pref ++ suff) tEnd dEnd) :
+    match suff with
+    | [] => flatLogsContiguous tOff dOff pref tEnd dEnd
+    | first :: _ => flatLogsContiguous tOff dOff pref first.topicsStart first.dataStart := by
+  induction pref generalizing tOff dOff with
+  | nil =>
+    cases suff with
+    | nil => exact h
+    | cons first rest =>
+      rcases h with ⟨ht, hd, _⟩
+      exact ⟨ht.symm, hd.symm⟩
+  | cons hd rest ih =>
+    rcases h with ⟨ht, hd', hrest⟩
+    have hsub := ih (tOff + hd.topicsLen) (dOff + hd.dataLen) hrest
+    cases suff with
+    | nil => exact ⟨ht, hd', hsub⟩
+    | cons first rest' => exact ⟨ht, hd', hsub⟩
+
+/-- `cloneLogsFromFlat` allocates the exact same slab byte count as `cloneLogs` + `freeLogs`:
+    since contiguity from `(0, 0)` guarantees `topicsLen = sumStoredTopics entries` and
+    `dataLen = sumStoredData entries`, both compute identical `(topicsOff, dataOff, totalBytes)`. -/
+theorem cloneLogsFromFlat_matches_freeLogs_layout
+    (entries : List StoredLogHeader) (logSize tEnd dEnd : Nat)
+    (h : flatLogsContiguous 0 0 entries tEnd dEnd) :
+    let logsBytes := entries.length * logSize
+    let topicsOff := ((logsBytes + 31) / 32) * 32
+    topicsOff + tEnd * 32 + dEnd =
+    topicsOff + sumStoredTopics entries * 32 + sumStoredData entries := by
+  rcases flatLogsContiguous_totals 0 0 tEnd dEnd entries h with ⟨ht, hd⟩
+  simp only [Nat.zero_add] at ht hd
+  rw [ht, hd]
 
 -- ============================================================================
 -- 8. StackPool Atomic Refcount (`src/frame/call_result.zig`)

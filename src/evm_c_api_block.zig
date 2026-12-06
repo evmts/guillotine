@@ -429,7 +429,7 @@ fn runTx(vm: *WorkerEvm, db: *SpeculativeDb, tx: Transaction, authorities: []con
     extra.output = try allocator.dupe(u8, result.output);
     extra.created = if (result.success) result.created_address else null;
     extra.gas_left = tx.gas_limit - gas_used;
-    const logs: @FieldType(Receipt, "logs") = if (result.success) vm.logs.items else &.{};
+    const logs: @FieldType(Receipt, "logs") = if (result.success) try vm.materializeLogsInCallArena() else &.{};
     const receipt = try Receipt.withLogs(allocator, result.success, gas_used, logs);
     db.commit_to_depth(depth);
     return receipt;

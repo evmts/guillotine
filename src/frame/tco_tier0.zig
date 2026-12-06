@@ -2381,11 +2381,10 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                                     );
                                 };
                                 const off_usize: usize = if (empty) 0 else @intCast(t0);
-                                var topics: [4]u256 = undefined;
-                                inline for (0..topic_count) |j| topics[j] = sp[2 + j];
+                                const topics_slice: []const u256 = if (comptime topic_count == 0) &.{} else sp[2 .. 2 + topic_count];
                                 const new_sp = sp + (2 + topic_count);
                                 const data: []const u8 = if (empty) &.{} else ctx.frame.memory.flat.data[off_usize .. off_usize + len_usize];
-                                ctx.evm.emit_log(ctx.frame.contract_address, topics[0..topic_count], data) catch {
+                                ctx.evm.emit_log_unchecked(ctx.frame.contract_address, topics_slice, data) catch {
                                     @branchHint(.cold);
                                     flush(ctx, new_sp, gas_after, new_sp[0]);
                                     return .allocation_error;

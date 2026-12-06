@@ -339,7 +339,7 @@ pub fn executeTxWithOptions(
     );
     const owned_output = if (options.clone_output and call_res.output.len > 0) try allocator.dupe(u8, call_res.output) else &.{};
     errdefer if (owned_output.len > 0) allocator.free(owned_output);
-    const owned_logs = if (options.clone_logs and call_res.success) try cloneLogs(allocator, vm.logs.items) else &.{};
+    const owned_logs = if (options.clone_logs and call_res.success) try vm.cloneLogsTo(allocator) else &.{};
 
     const trace = call_res.trace;
     call_res.trace = null;
@@ -797,7 +797,7 @@ pub fn executeFrameTx(
     );
     const owned_output = if (options.clone_output and last_output.len > 0) try allocator.dupe(u8, last_output) else &.{};
     errdefer if (owned_output.len > 0) allocator.free(owned_output);
-    const owned_logs = if (options.clone_logs and vm.logs.items.len > 0) try cloneLogs(allocator, vm.logs.items) else &.{};
+    const owned_logs = if (options.clone_logs and vm.logs.items.len > 0) try vm.cloneLogsTo(allocator) else &.{};
 
     db.commit_to_depth(depth);
     return TxResult{

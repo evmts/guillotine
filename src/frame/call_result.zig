@@ -228,6 +228,17 @@ pub const Log = struct {
     data: []const u8,
 };
 
+/// Compact log header referencing flat transaction-owned topic and data buffers.
+/// Using indices instead of slices keeps references valid across buffer growth and
+/// enables O(1) nested-call rollback and single-pass bulk cloning.
+pub const StoredLog = struct {
+    address: Address,
+    topics_start: u32,
+    topics_len: u8,
+    data_start: u32,
+    data_len: u32,
+};
+
 /// Deep copy of one log. On error nothing is left allocated.
 pub fn cloneLog(allocator: std.mem.Allocator, log: Log) std.mem.Allocator.Error!Log {
     const topics = try allocator.dupe(u256, log.topics);
@@ -297,7 +308,40 @@ pub fn cloneLogs(allocator: std.mem.Allocator, logs: []const Log) std.mem.Alloca
     return copies;
 }
 
-/// Free logs made by `cloneLogs`, with the allocator that made them.
+/// Deep copy of flat-stored logs packed into the same aligned slab layout as `cloneLogs`,
+/// so `freeLogs` releases the returned slice identically while skipping the layout scan and
+/// copying topics and data in two bulk `@memcpy`s instead of per-log copies.
+pub fn cloneLogsFromFlat(
+    allocator: std.mem.Allocator,
+    entries: []const StoredLog,
+    topics: []const u256,
+    data: []const u8,
+) std.mem.Allocator.Error![]Log {
+    if (entries.len == 0) return &.{};
+    const logs_bytes = std.math.mul(usize, entries.len, @sizeOf(Log)) catch return error.OutOfMemory;
+    const topics_off = try alignForwardChecked(logs_bytes, @alignOf(u256));
+    const topics_bytes = std.math.mul(usize, topics.len, @sizeOf(u256)) catch return error.OutOfMemory;
+    const data_off = std.math.add(usize, topics_off, topics_bytes) catch return error.OutOfMemory;
+    const total_bytes = std.math.add(usize, data_off, data.len) catch return error.OutOfMemory;
+    const raw = try allocator.alignedAlloc(u8, .fromByteUnits(log_slab_align), total_bytes);
+    const copies: []Log = @as([*]Log, @ptrCast(@alignCast(raw.ptr)))[0..entries.len];
+    const topics_base: [*]u256 = @ptrCast(@alignCast(raw.ptr + topics_off));
+    if (topics.len != 0) @memcpy(topics_base[0..topics.len], topics);
+    const data_base: [*]u8 = raw.ptr + data_off;
+    if (data.len != 0) @memcpy(data_base[0..data.len], data);
+    for (entries, 0..) |entry, i| {
+        const tlen: usize = entry.topics_len;
+        const dlen: usize = entry.data_len;
+        copies[i] = .{
+            .address = entry.address,
+            .topics = if (tlen == 0) &.{} else topics_base[entry.topics_start .. entry.topics_start + tlen],
+            .data = if (dlen == 0) &.{} else data_base[entry.data_start .. entry.data_start + dlen],
+        };
+    }
+    return copies;
+}
+
+/// Free logs made by `cloneLogs` or `cloneLogsFromFlat`, with the allocator that made them.
 pub fn freeLogs(allocator: std.mem.Allocator, logs: []const Log) void {
     if (logs.len == 0) return;
     const layout = logSlabLayout(logs) catch return;
@@ -1323,4 +1367,47 @@ test "revert_with_data marks the result reverted and toOwnedResult keeps the mar
     defer owned_halt.deinit(allocator);
     try std.testing.expect(!owned_halt.reverted);
     try std.testing.expect(!DefaultCallResult.succeeded_empty(1).isRevert());
+}
+
+test "cloneLogsFromFlat matches cloneLogs, frees cleanly, and survives OOM" {
+    const testing = std.testing;
+    const addr1 = Address{ .bytes = @splat(0x11) };
+    const addr2 = Address{ .bytes = @splat(0x22) };
+    const addr3 = Address{ .bytes = @splat(0x33) };
+
+    const flat_topics = [_]u256{ 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    const flat_data = "hello-flat-logs-payload!";
+    const entries = [_]StoredLog{
+        .{ .address = addr1, .topics_start = 0, .topics_len = 0, .data_start = 0, .data_len = 0 },
+        .{ .address = addr2, .topics_start = 0, .topics_len = 2, .data_start = 0, .data_len = 10 },
+        .{ .address = addr3, .topics_start = 2, .topics_len = 3, .data_start = 10, .data_len = flat_data.len - 10 },
+    };
+    const expected = [_]Log{
+        .{ .address = addr1, .topics = &.{}, .data = &.{} },
+        .{ .address = addr2, .topics = flat_topics[0..2], .data = flat_data[0..10] },
+        .{ .address = addr3, .topics = flat_topics[2..5], .data = flat_data[10..] },
+    };
+
+    const empty = try cloneLogsFromFlat(testing.allocator, &.{}, &.{}, &.{});
+    try testing.expectEqual(@as(usize, 0), empty.len);
+    freeLogs(testing.allocator, empty);
+
+    const cloned_flat = try cloneLogsFromFlat(testing.allocator, &entries, &flat_topics, flat_data);
+    defer freeLogs(testing.allocator, cloned_flat);
+    const cloned_ref = try cloneLogs(testing.allocator, &expected);
+    defer freeLogs(testing.allocator, cloned_ref);
+
+    try testing.expectEqual(cloned_ref.len, cloned_flat.len);
+    for (cloned_ref, cloned_flat) |ref_log, flat_log| {
+        try testing.expectEqual(ref_log.address, flat_log.address);
+        try testing.expectEqualSlices(u256, ref_log.topics, flat_log.topics);
+        try testing.expectEqualSlices(u8, ref_log.data, flat_log.data);
+    }
+
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(
+        error.OutOfMemory,
+        cloneLogsFromFlat(failing.allocator(), &entries, &flat_topics, flat_data),
+    );
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
 }

@@ -885,6 +885,81 @@ pub fn fuzzKeccakCacheAndNativeLog(_: void, input: []const u8) anyerror!void {
             try std.testing.expectEqualSlices(u8, l1.data, l2.data);
         }
     }
+
+    // 6d. Nested CALL + LOG0..LOG4 + REVERT/STOP flat StoredLog rollback differential vs MinimalEvm
+    if (input.len >= 8) {
+        const parent_topics: u8 = input[4] % 5;
+        const child_topics: u8 = input[5] % 5;
+        const parent_data_len: u8 = input[6] & 0x3f;
+        const child_data_len: u8 = input[7] & 0x3f;
+        const child_reverts = (input[4] & 0x80) != 0;
+
+        var child = std.ArrayList(u8).empty;
+        defer child.deinit(allocator);
+        try appendPush32(&child, allocator, readU256Be(input, 2));
+        try child.appendSlice(allocator, &.{ 0x60, 0x00, 0x52 });
+        for (0..child_topics) |t| try appendPush1(&child, allocator, @intCast(0x40 + t));
+        try appendPush1(&child, allocator, child_data_len);
+        try appendPush1(&child, allocator, 0x00);
+        try child.append(allocator, 0xa0 + child_topics);
+        if (child_reverts) {
+            try child.appendSlice(allocator, &.{ 0x60, 0x00, 0x60, 0x00, 0xfd }); // REVERT
+        } else {
+            try child.append(allocator, 0x00); // STOP
+        }
+
+        var parent = std.ArrayList(u8).empty;
+        defer parent.deinit(allocator);
+        try appendPush32(&parent, allocator, readU256Be(input, 0));
+        try parent.appendSlice(allocator, &.{ 0x60, 0x00, 0x52 });
+        // Emit log before child call
+        for (0..parent_topics) |t| try appendPush1(&parent, allocator, @intCast(0x10 + t));
+        try appendPush1(&parent, allocator, parent_data_len);
+        try appendPush1(&parent, allocator, 0x00);
+        try parent.append(allocator, 0xa0 + parent_topics);
+        // CALL(50_000, HELPER, 0, 0, 0, 0, 0)
+        try parent.appendSlice(allocator, &.{ 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00 });
+        try parent.append(allocator, 0x73);
+        try parent.appendSlice(allocator, &HELPER.bytes);
+        try appendPush32(&parent, allocator, 50_000);
+        try parent.appendSlice(allocator, &.{ 0xf1, 0x50 }); // CALL; POP
+        // Emit log after child call (tests flat buffer reuse after rollback)
+        for (0..parent_topics) |t| try appendPush1(&parent, allocator, @intCast(0x80 + t));
+        try appendPush1(&parent, allocator, parent_data_len);
+        try appendPush1(&parent, allocator, 0x00);
+        try parent.append(allocator, 0xa0 + parent_topics);
+        try parent.append(allocator, 0x00); // STOP
+
+        const gas: u64 = 200_000;
+        var db1 = Database.init(allocator);
+        defer db1.deinit();
+        try db1.set_account(TARGET.bytes, .{ .balance = 0, .nonce = 1, .code_hash = try db1.set_code(parent.items), .storage_root = @splat(0) });
+        try db1.set_account(HELPER.bytes, .{ .balance = 0, .nonce = 1, .code_hash = try db1.set_code(child.items), .storage_root = @splat(0) });
+        var vm1 = try CancunFused.init(allocator, &db1, makeBlockInfo(), makeTxContext(gas), 0, CALLER);
+        defer vm1.deinit();
+        var r1 = vm1.call(.{ .call = .{ .caller = CALLER, .to = TARGET, .value = 0, .input = &.{}, .gas = gas } });
+        defer r1.deinit(allocator);
+
+        var db2 = Database.init(allocator);
+        defer db2.deinit();
+        try db2.set_account(TARGET.bytes, .{ .balance = 0, .nonce = 1, .code_hash = try db2.set_code(parent.items), .storage_root = @splat(0) });
+        try db2.set_account(HELPER.bytes, .{ .balance = 0, .nonce = 1, .code_hash = try db2.set_code(child.items), .storage_root = @splat(0) });
+        var vm2 = try CancunPlain.init(allocator, &db2, makeBlockInfo(), makeTxContext(gas), 0, CALLER);
+        defer vm2.deinit();
+        var r2 = vm2.call(.{ .call = .{ .caller = CALLER, .to = TARGET, .value = 0, .input = &.{}, .gas = gas } });
+        defer r2.deinit(allocator);
+
+        try std.testing.expectEqual(r1.success, r2.success);
+        try std.testing.expectEqual(r1.gas_left, r2.gas_left);
+        try std.testing.expectEqual(r1.logs.len, r2.logs.len);
+        const expected_logs: usize = if (child_reverts) 2 else 3;
+        try std.testing.expectEqual(expected_logs, r1.logs.len);
+        for (r1.logs, r2.logs) |l1, l2| {
+            try std.testing.expectEqual(l1.address, l2.address);
+            try std.testing.expectEqualSlices(u256, l1.topics, l2.topics);
+            try std.testing.expectEqualSlices(u8, l1.data, l2.data);
+        }
+    }
 }
 
 // ============================================================================

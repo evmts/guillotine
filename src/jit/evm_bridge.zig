@@ -972,9 +972,8 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         return exitCode(.out_of_gas);
                     }
                     ctx.gas_remaining -= @intCast(total_gas);
-                    var topics: [topic_count]u256 = undefined;
-                    inline for (0..topic_count) |i| topics[i] = sp[2 + i];
-                    evm.emit_log(frame.contract_address, topics[0..topic_count], data) catch {
+                    const topics_slice: []const u256 = if (comptime topic_count == 0) &.{} else sp[2 .. 2 + topic_count];
+                    evm.emit_log_unchecked(frame.contract_address, topics_slice, data) catch {
                         @branchHint(.cold);
                         state.exit = .allocation_error;
                         return haltCode(.allocation_error);

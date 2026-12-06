@@ -182,15 +182,16 @@ pub fn Handlers(FrameType: type) type {
                                 var s = N.StackView.init(sp, t0, t1, t2, t3);
                                 N.before(self, unified_opcode, cursor, s, gas);
                                 const off_usize: usize = if (empty) 0 else @intCast(t0);
-                                var topic_words: [4]u256 = undefined;
-                                inline for (0..topic_count) |j| topic_words[j] = sp[2 + j];
-                                s.sp = sp + (2 + topic_count);
-                                s.tos = s.sp[0];
+                                const topics_slice: []const u256 = if (comptime topic_count == 0) &.{} else sp[2 .. 2 + topic_count];
                                 const data: []const u8 = if (empty) &.{} else self.memory.flat.data[off_usize .. off_usize + len_usize];
-                                evm.emit_log(self.contract_address, topic_words[0..topic_count], data) catch {
+                                evm.emit_log_unchecked(self.contract_address, topics_slice, data) catch {
                                     @branchHint(.cold);
+                                    s.sp = sp + (2 + topic_count);
+                                    s.tos = s.sp[0];
                                     return N.exit(self, unified_opcode, s, gas_after, .allocation_error);
                                 };
+                                s.sp = sp + (2 + topic_count);
+                                s.tos = s.sp[0];
                                 return N.next(self, unified_opcode, cursor, s, gas_after);
                             }
                         }

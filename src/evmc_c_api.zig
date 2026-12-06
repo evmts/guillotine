@@ -272,7 +272,7 @@ fn executeForFork(
 
     if (call_res.success) {
         db.flushToHost();
-        forwardHostSideEffects(host, ctx, vm.logs.items, &vm.self_destruct);
+        forwardHostSideEffects(host, ctx, vm, &vm.self_destruct);
     } else {
         db.rollbackAllHostWrites();
     }
@@ -283,11 +283,12 @@ fn executeForFork(
 fn forwardHostSideEffects(
     host: ?*const EvmcHostInterface,
     ctx: ?*EvmcHostContext,
-    logs: anytype,
+    vm: anytype,
     self_destruct: *evm.SelfDestruct,
 ) void {
     const h = host orelse return;
-    for (logs) |entry| {
+    for (0..vm.logs.items.len) |log_idx| {
+        const entry = vm.logAt(log_idx);
         const c_addr = EvmcAddress{ .bytes = entry.address.bytes };
         var topics_buf: [4]EvmcBytes32 = undefined;
         const n = @min(entry.topics.len, 4);

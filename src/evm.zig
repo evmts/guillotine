@@ -48,6 +48,127 @@ const call_result_module = @import("frame/call_result.zig");
 const call_params_module = @import("frame/call_params.zig");
 const handler_abi = @import("preprocessor/handler_abi.zig");
 
+/// Per-thread free list of page-aligned EVM frame stack chunks (`8 × [1025]u256`).
+/// Reusing mapped chunks across short-lived `Evm` instances eliminates repeated
+/// `mmap`/`munmap` syscalls and minor page faults on cold deep call chains while
+/// freeing every cached chunk automatically on thread exit via `pthread_key_create`.
+const TlsStackCache = struct {
+    const is_wasm = builtin.target.cpu.arch.isWasm();
+    const supported = !is_wasm and builtin.target.os.tag != .freestanding;
+    const use_pthread_cleanup = supported and builtin.link_libc and
+        (builtin.target.os.tag.isDarwin() or
+            builtin.target.os.tag == .linux or
+            builtin.target.os.tag == .freebsd or
+            builtin.target.os.tag == .netbsd or
+            builtin.target.os.tag == .openbsd);
+    const PthreadKey = if (builtin.target.os.tag.isDarwin()) c_ulong else c_uint;
+
+    extern "c" fn pthread_key_create(
+        key: *PthreadKey,
+        destructor: ?*const fn (?*anyopaque) callconv(.c) void,
+    ) c_int;
+    extern "c" fn pthread_setspecific(key: PthreadKey, value: ?*const anyopaque) c_int;
+
+    pub const chunk_len = 8;
+    pub const max_chunks = 8; // 64 stacks (~2 MiB virtual max per thread)
+    pub const Entry = struct {
+        words: [1025]u256 align(64),
+    };
+    pub const Chunk = *align(64) [chunk_len]Entry;
+
+    const Bucket = struct {
+        chunks: [max_chunks]Chunk = undefined,
+        count: usize = 0,
+    };
+
+    var cleanup_key_state: std.atomic.Value(u8) = .init(0);
+    var cleanup_key: PthreadKey = 0;
+    threadlocal var thread_bucket: ?*Bucket = null;
+
+    fn destroyBucket(raw: ?*anyopaque) callconv(.c) void {
+        const ptr = raw orelse return;
+        const bucket: *Bucket = @ptrCast(@alignCast(ptr));
+        if (thread_bucket == bucket) thread_bucket = null;
+        for (bucket.chunks[0..bucket.count]) |chunk| {
+            std.heap.page_allocator.free(chunk);
+        }
+        std.heap.page_allocator.destroy(bucket);
+    }
+
+    fn ensureCleanupKey() ?PthreadKey {
+        if (comptime !use_pthread_cleanup) return null;
+        const state = cleanup_key_state.load(.acquire);
+        if (state == 2) return cleanup_key;
+        if (state == 3) return null;
+        if (cleanup_key_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+            var key: PthreadKey = 0;
+            if (pthread_key_create(&key, destroyBucket) == 0) {
+                cleanup_key = key;
+                cleanup_key_state.store(2, .release);
+                return key;
+            }
+            cleanup_key_state.store(3, .release);
+            return null;
+        }
+        while (cleanup_key_state.load(.acquire) == 1) std.atomic.spinLoopHint();
+        return if (cleanup_key_state.load(.acquire) == 2) cleanup_key else null;
+    }
+
+    fn getOrCreateBucket() ?*Bucket {
+        if (thread_bucket) |b| return b;
+        const bucket = std.heap.page_allocator.create(Bucket) catch return null;
+        bucket.* = .{};
+        if (comptime use_pthread_cleanup) {
+            if (ensureCleanupKey()) |key| {
+                _ = pthread_setspecific(key, bucket);
+            }
+        }
+        thread_bucket = bucket;
+        return bucket;
+    }
+
+    pub fn acquireChunk() error{OutOfMemory}!Chunk {
+        if (thread_bucket) |bucket| {
+            if (bucket.count > 0) {
+                bucket.count -= 1;
+                return bucket.chunks[bucket.count];
+            }
+        }
+        const slice = try std.heap.page_allocator.alignedAlloc(Entry, .@"64", chunk_len);
+        return slice[0..chunk_len];
+    }
+
+    pub fn releaseChunk(chunk: Chunk) void {
+        if (getOrCreateBucket()) |bucket| {
+            if (bucket.count < max_chunks) {
+                bucket.chunks[bucket.count] = chunk;
+                bucket.count += 1;
+                return;
+            }
+        }
+        std.heap.page_allocator.free(chunk);
+    }
+
+    pub fn deinitThread() void {
+        const bucket = thread_bucket orelse return;
+        thread_bucket = null;
+        if (comptime use_pthread_cleanup) {
+            if (cleanup_key_state.load(.acquire) == 2) {
+                _ = pthread_setspecific(cleanup_key, null);
+            }
+        }
+        for (bucket.chunks[0..bucket.count]) |chunk| {
+            std.heap.page_allocator.free(chunk);
+        }
+        std.heap.page_allocator.destroy(bucket);
+    }
+};
+
+/// Release any EVM frame stack chunks cached for the calling thread.
+pub fn deinitThreadStackCache() void {
+    TlsStackCache.deinitThread();
+}
+
 /// Creates a configured EVM instance type.
 pub fn Evm(config: EvmConfig) type {
     return struct {
@@ -257,8 +378,12 @@ pub fn Evm(config: EvmConfig) type {
         // Cache line 3+ - STATE TRACKING: Transaction-level state changes
         /// Journal for tracking state changes and snapshots
         journal: Journal, // Variable size
-        /// Logs emitted during the current call (accessed for LOG0-LOG4 opcodes)
-        logs: std.ArrayList(@import("frame/call_result.zig").Log),
+        /// Logs emitted during the current call (compact headers referencing `log_topics`/`log_data`).
+        logs: std.ArrayList(call_result_module.StoredLog),
+        /// Flat reusable topic buffer backing `logs` (zero per-log allocations).
+        log_topics: std.ArrayList(u256),
+        /// Flat reusable data buffer backing `logs` (zero per-log allocations).
+        log_data: std.ArrayList(u8),
         /// Tracks contracts created in current transaction (EIP-6780)
         created_contracts: CreatedContracts,
 
@@ -439,7 +564,9 @@ pub fn Evm(config: EvmConfig) type {
             self.gas_refund_counter = 0;
             self.warm_slots = null;
             self.journal = journal;
-            self.logs = std.ArrayList(@import("frame/call_result.zig").Log).empty;
+            self.logs = .empty;
+            self.log_topics = .empty;
+            self.log_data = .empty;
             self.created_contracts = CreatedContracts.init(allocator);
             self.block_info = block_info;
             self.context = context;
@@ -527,14 +654,17 @@ pub fn Evm(config: EvmConfig) type {
         const FrameStackPool = struct {
             /// The whole stack buffer, sentinel word included (`Stack.buffer_len`).
             const Buffer = Frame.StackBuffer;
+            /// True when this EVM configuration matches `TlsStackCache`'s standard
+            /// `u256`/`1025`-word layout and runs on an OS-backed target.
+            const tls_layout_compatible = TlsStackCache.supported and
+                Frame.WordType == u256 and Frame.Stack.buffer_len == 1025;
             /// Each chunk entry is 64-byte aligned so every slice in a chunk satisfies
             /// `Frame.StackBuffer` (`*align(64) [Stack.buffer_len]WordType`).
-            const ChunkEntry = struct {
+            const ChunkEntry = if (tls_layout_compatible) TlsStackCache.Entry else struct {
                 words: [Frame.Stack.buffer_len]Frame.WordType align(64),
             };
-            /// Number of stacks allocated per contiguous chunk (avoids per-depth mmap
-            /// syscalls when `Stack.buffer_len * 32` exceeds allocator slab limits).
-            const chunk_len = 16;
+            /// Number of stacks allocated per contiguous chunk (8 × 32.8 KiB = 262 KiB).
+            const chunk_len = TlsStackCache.chunk_len;
             /// Number of outermost call depths served from caller-owned native-stack buffers.
             const inline_depths = 2;
             /// Free stacks kept after a transaction. Must be a multiple of `chunk_len`.
@@ -557,6 +687,12 @@ pub fn Evm(config: EvmConfig) type {
             /// stays compact and shallow calls perform zero heap allocations or `mmap`s.
             roots: ?[inline_depths]Buffer = null,
 
+            inline fn useTlsChunks(self: *const FrameStackPool) bool {
+                if (comptime !tls_layout_compatible) return false;
+                return self.allocator.vtable == std.heap.smp_allocator.vtable or
+                    self.allocator.vtable == std.heap.page_allocator.vtable;
+            }
+
             fn initInPlace(self: *FrameStackPool, allocator: std.mem.Allocator) void {
                 self.allocator = allocator;
                 self.chunks = .empty;
@@ -566,7 +702,11 @@ pub fn Evm(config: EvmConfig) type {
             }
 
             fn deinit(self: *FrameStackPool) void {
-                for (self.chunks.items) |chunk| self.allocator.free(chunk);
+                if (self.useTlsChunks()) {
+                    for (self.chunks.items) |chunk| TlsStackCache.releaseChunk(chunk);
+                } else {
+                    for (self.chunks.items) |chunk| self.allocator.free(chunk);
+                }
                 self.chunks.deinit(self.allocator);
                 self.stacks.deinit(self.allocator);
                 self.in_use = 0;
@@ -574,7 +714,8 @@ pub fn Evm(config: EvmConfig) type {
             }
 
             /// Take the next stack, using `roots` for shallow depths when available and
-            /// allocating a heap stack chunk only when every retained stack is in use.
+            /// acquiring a chunk (from the thread-local cache or allocator) only when
+            /// every retained stack is in use.
             fn acquire(self: *FrameStackPool) error{OutOfMemory}!Buffer {
                 const depth = self.in_use;
                 if (self.roots) |roots| {
@@ -591,8 +732,11 @@ pub fn Evm(config: EvmConfig) type {
                     try self.stacks.ensureUnusedCapacity(self.allocator, 1);
                     if (chunk_idx == self.chunks.items.len) {
                         try self.chunks.ensureUnusedCapacity(self.allocator, 1);
-                        const chunk = try self.allocator.alignedAlloc(ChunkEntry, .@"64", chunk_len);
-                        self.chunks.appendAssumeCapacity(chunk[0..chunk_len]);
+                        const chunk: *align(64) [chunk_len]ChunkEntry = if (self.useTlsChunks())
+                            try TlsStackCache.acquireChunk()
+                        else
+                            (try self.allocator.alignedAlloc(ChunkEntry, .@"64", chunk_len))[0..chunk_len];
+                        self.chunks.appendAssumeCapacity(chunk);
                     }
                     self.stacks.appendAssumeCapacity(&self.chunks.items[chunk_idx][slot_in_chunk].words);
                 }
@@ -615,10 +759,15 @@ pub fn Evm(config: EvmConfig) type {
                     self.stacks.items.len = keep;
                 }
                 const used_chunks = (self.stacks.items.len + chunk_len - 1) / chunk_len;
+                const use_tls = self.useTlsChunks();
                 while (self.chunks.items.len > used_chunks) {
                     const chunk = self.chunks.items[self.chunks.items.len - 1];
                     self.chunks.items.len -= 1;
-                    self.allocator.free(chunk);
+                    if (use_tls) {
+                        TlsStackCache.releaseChunk(chunk);
+                    } else {
+                        self.allocator.free(chunk);
+                    }
                 }
             }
         };
@@ -761,9 +910,10 @@ pub fn Evm(config: EvmConfig) type {
             self.created_contracts.deinit();
             self.self_destruct.deinit();
             self.access_list.deinit();
-            // Log topics and data live in the call arena (LOGn and emit_log allocate them
-            // there); call_arena.deinit below frees them. Only the list itself is owned.
+            // Flat log headers, topics, and payload bytes are owned directly by `self.allocator`.
             self.logs.deinit(self.allocator);
+            self.log_topics.deinit(self.allocator);
+            self.log_data.deinit(self.allocator);
             self.touched_addresses.deinit();
             self.transaction_touched.deinit(self.allocator);
             self.consensus_touched.deinit(self.allocator);
@@ -788,17 +938,27 @@ pub fn Evm(config: EvmConfig) type {
                 self.call_stack[index] = entry;
             } else {
                 @branchHint(.cold);
-                if (self.call_stack_overflow == null) {
-                    const extra = (config.max_call_depth + 1) - inline_call_stack_len;
-                    const buf = self.allocator.alloc(CallStackEntry, extra) catch return error.AllocationError;
-                    @memset(buf, .{ .caller = self.origin, .value = 0, .is_static = false });
-                    self.call_stack_overflow = buf;
-                }
-                const overflow = self.call_stack_overflow orelse return error.AllocationError;
+                const max_extra = (config.max_call_depth + 1) - inline_call_stack_len;
                 const offset = index - inline_call_stack_len;
-                if (offset >= overflow.len) return error.CallDepthExceeded;
-                overflow[offset] = entry;
+                if (offset >= max_extra) return error.CallDepthExceeded;
+                if (self.call_stack_overflow == null or offset >= self.call_stack_overflow.?.len) {
+                    try self.growCallStackOverflow(offset + 1, max_extra);
+                }
+                self.call_stack_overflow.?[offset] = entry;
             }
+        }
+
+        noinline fn growCallStackOverflow(self: *Self, min_len: usize, max_extra: usize) !void {
+            const old_len = if (self.call_stack_overflow) |overflow| overflow.len else 0;
+            var new_len: usize = if (old_len == 0) 32 else old_len * 2;
+            while (new_len < min_len) new_len *= 2;
+            if (new_len > max_extra) new_len = max_extra;
+            const new_buf = if (self.call_stack_overflow) |overflow|
+                self.allocator.realloc(overflow, new_len) catch return error.AllocationError
+            else
+                self.allocator.alloc(CallStackEntry, new_len) catch return error.AllocationError;
+            @memset(new_buf[old_len..new_len], .{ .caller = self.origin, .value = 0, .is_static = false });
+            self.call_stack_overflow = new_buf;
         }
 
         /// Transfer value between accounts with proper balance checks and error handling.
@@ -881,7 +1041,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.journal.clear();
             }
             self.gas_refund_counter = 0;
-            if (self.logs.items.len != 0) self.logs.clearRetainingCapacity();
+            self.clearLogs();
             if (self.created_contracts.count() != 0) self.created_contracts.clear();
             if (self.self_destruct.count() != 0) self.self_destruct.clear();
             if (self.consensus_touched.items.len != 0) self.consensus_touched.clearRetainingCapacity();
@@ -1327,9 +1487,73 @@ pub fn Evm(config: EvmConfig) type {
             return result;
         }
 
-        /// Copy the transaction's logs out of the call arena into `self.allocator`.
+        /// Copy the transaction's flat-stored logs into `self.allocator` in one aligned slab.
         fn copyLogs(self: *Self) ![]const call_result_module.Log {
-            return call_result_module.cloneLogs(self.allocator, self.logs.items);
+            return self.cloneLogsTo(self.allocator);
+        }
+
+        /// Deep-clone the accumulated flat logs into `allocator` (free with `call_result.freeLogs`).
+        pub fn cloneLogsTo(self: *const Self, allocator: std.mem.Allocator) std.mem.Allocator.Error![]call_result_module.Log {
+            return call_result_module.cloneLogsFromFlat(
+                allocator,
+                self.logs.items,
+                self.log_topics.items,
+                self.log_data.items,
+            );
+        }
+
+        /// Materialize `[]const Log` views in `call_arena` for callers that need slice views
+        /// without deep-copying payload bytes (valid until the next call-arena reset).
+        pub fn materializeLogsInCallArena(self: *Self) error{OutOfMemory}![]const call_result_module.Log {
+            if (self.logs.items.len == 0) return &.{};
+            const out = try self.getCallArenaAllocator().alloc(call_result_module.Log, self.logs.items.len);
+            for (0..self.logs.items.len) |i| {
+                out[i] = self.logAt(i);
+            }
+            return out;
+        }
+
+        /// Materialize a single accumulated log as a `Log` view backed by `log_topics`/`log_data`.
+        pub inline fn logAt(self: *const Self, index: usize) call_result_module.Log {
+            const entry = self.logs.items[index];
+            const tlen: usize = entry.topics_len;
+            const dlen: usize = entry.data_len;
+            return .{
+                .address = entry.address,
+                .topics = if (tlen == 0) &.{} else self.log_topics.items[entry.topics_start .. entry.topics_start + tlen],
+                .data = if (dlen == 0) &.{} else self.log_data.items[entry.data_start .. entry.data_start + dlen],
+            };
+        }
+
+        /// Roll back accumulated logs (and their flat topic/data tails) to `logs_before`.
+        inline fn rollbackLogs(self: *Self, logs_before: usize) void {
+            if (self.logs.items.len > logs_before) {
+                const first = self.logs.items[logs_before];
+                self.log_topics.shrinkRetainingCapacity(first.topics_start);
+                self.log_data.shrinkRetainingCapacity(first.data_start);
+                self.logs.shrinkRetainingCapacity(logs_before);
+            }
+        }
+
+        const max_retained_log_entries: usize = 8192;
+        const max_retained_log_topics: usize = 32768;
+        const max_retained_log_data: usize = 1024 * 1024;
+
+        /// Clear accumulated logs between transactions, retaining buffer capacity up to bounded caps.
+        inline fn clearLogs(self: *Self) void {
+            if (self.logs.capacity == 0) return;
+            if (self.logs.items.len != 0) self.logs.clearRetainingCapacity();
+            if (self.log_topics.items.len != 0) self.log_topics.clearRetainingCapacity();
+            if (self.log_data.items.len != 0) self.log_data.clearRetainingCapacity();
+            if (self.logs.capacity > max_retained_log_entries) {
+                self.logs.clearAndFree(self.allocator);
+            }
+            if (self.log_topics.capacity > max_retained_log_topics) {
+                self.log_topics.clearAndFree(self.allocator);
+            }
+            if (self.log_data.capacity > max_retained_log_data) {
+                self.log_data.clearAndFree(self.allocator);
+            }
         }
 
         /// True from Spurious Dragon on: EIP-161 deletes touched empty accounts.
@@ -1429,7 +1653,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.journal.clear();
             }
             self.gas_refund_counter = 0;
-            if (self.logs.items.len != 0) self.logs.clearRetainingCapacity();
+            self.clearLogs();
             if (self.created_contracts.count() != 0) self.created_contracts.clear();
             self.self_destruct.clear();
             if (self.consensus_touched.items.len != 0) self.consensus_touched.clearRetainingCapacity();
@@ -2359,7 +2583,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.journal.revert_to_snapshot(journal_mark);
                 self.database.revert_to_depth(database_depth);
                 self.gas_refund_counter = refund_before;
-                self.logs.shrinkRetainingCapacity(logs_before);
+                self.rollbackLogs(logs_before);
                 self.self_destruct.revert(destructions_mark);
                 // EIP-6780: an address whose creation is rolled back was not created in
                 // this transaction, whether the CREATE itself or an ancestor call failed.
@@ -2509,7 +2733,7 @@ pub fn Evm(config: EvmConfig) type {
                     const evm_self: *Self = @ptrCast(@alignCast(ctx));
                     evm_self.journal.revert_to_snapshot(@intCast(snap.journal_id));
                     evm_self.database.revert_to_depth(snap.db_depth);
-                    evm_self.logs.shrinkRetainingCapacity(snap.logs_len);
+                    evm_self.rollbackLogs(snap.logs_len);
                     evm_self.gas_refund_counter = snap.refund;
                 }
             };
@@ -5136,7 +5360,7 @@ pub fn Evm(config: EvmConfig) type {
             self.journal.revert_to_snapshot(cp.journal_mark);
             self.database.revert_to_depth(cp.database_depth);
             self.gas_refund_counter = cp.refund_before;
-            self.logs.shrinkRetainingCapacity(cp.logs_before);
+            self.rollbackLogs(cp.logs_before);
             self.self_destruct.revert(cp.destructions_mark);
             self.created_contracts.revert(cp.created_mark);
             self.revertTouches(cp.touched_mark, true);
@@ -5256,7 +5480,7 @@ pub fn Evm(config: EvmConfig) type {
                 }
                 break :blk entry;
             } else null;
-            defer if (cached) |entry| self.dispatch_cache.release(entry);
+            defer if (cached) |entry| self.activeDispatch().release(entry);
 
             const gas_cast = std.math.cast(Frame.GasType, gas) orelse {
                 self.failHost(error.GasExceedsFrameCapacity);
@@ -5842,6 +6066,16 @@ pub fn Evm(config: EvmConfig) type {
             return self.noting(self.emitLogUnnoted(contract_address, topics, data));
         }
 
+        /// Emit log event when the caller has already verified `!self.is_static_context()`.
+        pub inline fn emit_log_unchecked(
+            self: *Self,
+            contract_address: primitives.Address,
+            topics: []const u256,
+            data: []const u8,
+        ) error{OutOfMemory}!void {
+            return self.noting(self.emitLogDirect(contract_address, topics, data));
+        }
+
         fn emitLogUnnoted(
             self: *Self,
             contract_address: primitives.Address,
@@ -5850,49 +6084,50 @@ pub fn Evm(config: EvmConfig) type {
         ) error{OutOfMemory}!void {
             // EIP-214: Prevent log emission in static context
             if (!eips.Eips.is_log_emission_allowed(self.is_static_context())) return;
+            return self.emitLogDirect(contract_address, topics, data);
+        }
 
-            // Pack topics and data into one call-arena allocation to cut arena
-            // allocations in half for log-heavy transactions.
-            const topics_bytes = topics.len * @sizeOf(u256);
-            const total_bytes = std.math.add(usize, topics_bytes, data.len) catch return error.OutOfMemory;
-            var topics_copy: []const u256 = &.{};
-            var data_copy: []const u8 = &.{};
-            if (total_bytes > 0) {
-                const buf = try self.getCallArenaAllocator().alignedAlloc(
-                    u8,
-                    .fromByteUnits(@alignOf(u256)),
-                    total_bytes,
-                );
-                if (topics.len > 0) {
-                    const dst_topics: []u256 = @as([*]u256, @ptrCast(buf.ptr))[0..topics.len];
-                    @memcpy(dst_topics, topics);
-                    topics_copy = dst_topics;
-                }
-                if (data.len > 0) {
-                    const dst_data = buf[topics_bytes .. topics_bytes + data.len];
-                    @memcpy(dst_data, data);
-                    data_copy = dst_data;
-                }
-            }
+        inline fn emitLogDirect(
+            self: *Self,
+            contract_address: primitives.Address,
+            topics: []const u256,
+            data: []const u8,
+        ) error{OutOfMemory}!void {
+            const topics_start = std.math.cast(u32, self.log_topics.items.len) orelse return error.OutOfMemory;
+            const topics_len = std.math.cast(u8, topics.len) orelse return error.OutOfMemory;
+            const data_start = std.math.cast(u32, self.log_data.items.len) orelse return error.OutOfMemory;
+            const data_len = std.math.cast(u32, data.len) orelse return error.OutOfMemory;
+            // Verify upper bounds also fit in u32 so `logAt` / `cloneLogsFromFlat` never overflow.
+            _ = std.math.add(u32, topics_start, topics_len) catch return error.OutOfMemory;
+            _ = std.math.add(u32, data_start, data_len) catch return error.OutOfMemory;
 
-            try self.logs.append(self.allocator, @import("frame/call_result.zig").Log{
+            try self.logs.ensureUnusedCapacity(self.allocator, 1);
+            if (topics.len > 0) try self.log_topics.ensureUnusedCapacity(self.allocator, topics.len);
+            if (data.len > 0) try self.log_data.ensureUnusedCapacity(self.allocator, data.len);
+
+            if (topics.len > 0) self.log_topics.appendSliceAssumeCapacity(topics);
+            if (data.len > 0) self.log_data.appendSliceAssumeCapacity(data);
+            self.logs.appendAssumeCapacity(.{
                 .address = contract_address,
-                .topics = topics_copy,
-                .data = data_copy,
+                .topics_start = topics_start,
+                .topics_len = topics_len,
+                .data_start = data_start,
+                .data_len = data_len,
             });
             if (comptime config.InspectorType != void) {
                 if (self.inspector) |insp| {
                     if (comptime @hasDecl(config.InspectorType, "onLog")) {
-                        insp.onLog(self.depth, contract_address, topics_copy, data_copy);
+                        const entry = self.logAt(self.logs.items.len - 1);
+                        insp.onLog(self.depth, contract_address, entry.topics, entry.data);
                     }
                 }
             }
         }
 
         /// Take ownership of the accumulated logs and clear internal storage
-        pub fn takeLogs(self: *Self) ![]@import("frame/call_result.zig").Log {
-            const logs = try call_result_module.cloneLogs(self.allocator, self.logs.items);
-            self.logs.clearRetainingCapacity();
+        pub fn takeLogs(self: *Self) ![]call_result_module.Log {
+            const logs = try self.cloneLogsTo(self.allocator);
+            self.clearLogs();
             return logs;
         }
 
@@ -7765,7 +8000,7 @@ test "EVM logs - emit_log functionality" {
     try evm.emit_log(test_address, &topics, "test log data");
 
     try std.testing.expectEqual(@as(usize, 1), evm.logs.items.len);
-    const event_log = evm.logs.items[0];
+    const event_log = evm.logAt(0);
     try std.testing.expectEqual(test_address, event_log.address);
     try std.testing.expectEqualSlices(u256, &topics, event_log.topics);
     try std.testing.expectEqualStrings("test log data", event_log.data);
@@ -10730,6 +10965,125 @@ test "Logs left by inner_call are arena-owned and freed once by deinit" {
     } });
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 1), evm.logs.items.len);
-    try std.testing.expectEqualSlices(u256, &.{7}, evm.logs.items[0].topics);
-    try std.testing.expectEqual(@as(usize, 32), evm.logs.items[0].data.len);
+    const first_log = evm.logAt(0);
+    try std.testing.expectEqualSlices(u256, &.{7}, first_log.topics);
+    try std.testing.expectEqual(@as(usize, 32), first_log.data.len);
+}
+
+test "TlsStackCache caches up to max_chunks and deinitThreadStackCache frees all" {
+    const testing = std.testing;
+    deinitThreadStackCache();
+    defer deinitThreadStackCache();
+
+    var chunks: [TlsStackCache.max_chunks + 2]TlsStackCache.Chunk = undefined;
+    for (&chunks) |*c| {
+        c.* = try TlsStackCache.acquireChunk();
+    }
+    for (chunks) |c| {
+        TlsStackCache.releaseChunk(c);
+    }
+    try testing.expect(TlsStackCache.thread_bucket != null);
+    try testing.expectEqual(TlsStackCache.max_chunks, TlsStackCache.thread_bucket.?.count);
+
+    // Re-acquiring pops from cache instead of returning null/error.
+    const recycled = try TlsStackCache.acquireChunk();
+    try testing.expectEqual(TlsStackCache.max_chunks - 1, TlsStackCache.thread_bucket.?.count);
+    TlsStackCache.releaseChunk(recycled);
+    try testing.expectEqual(TlsStackCache.max_chunks, TlsStackCache.thread_bucket.?.count);
+
+    deinitThreadStackCache();
+    try testing.expect(TlsStackCache.thread_bucket == null);
+}
+
+test "Geometric call_stack_overflow grows incrementally and preserves entries" {
+    const testing = std.testing;
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const TestEvm = Evm(.{ .eips = .{ .hardfork = .CANCUN } });
+    var evm = try TestEvm.init(
+        testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
+    defer evm.deinit();
+
+    // Depths 0..15 stay inline with zero overflow allocation.
+    for (0..16) |d| {
+        var addr_bytes: [20]u8 = @splat(0);
+        addr_bytes[19] = @intCast(d);
+        try evm.setCallStackAt(d, .{ .caller = .{ .bytes = addr_bytes }, .value = d, .is_static = (d & 1) != 0 });
+    }
+    try testing.expect(evm.call_stack_overflow == null);
+
+    // Depth 16 allocates 32 entries (2 KiB), not the full 1009 entries.
+    try evm.setCallStackAt(16, .{ .caller = regression_sender, .value = 16, .is_static = true });
+    try testing.expectEqual(@as(usize, 32), evm.call_stack_overflow.?.len);
+
+    // Growing across 48, 80, and up to max_call_depth (1024) preserves every entry.
+    var d: usize = 17;
+    while (d <= TestEvm.max_call_depth_const) : (d += 1) {
+        var addr_bytes: [20]u8 = @splat(0);
+        addr_bytes[18] = @intCast(d >> 8);
+        addr_bytes[19] = @intCast(d & 0xff);
+        try evm.setCallStackAt(d, .{ .caller = .{ .bytes = addr_bytes }, .value = d, .is_static = (d % 3) == 0 });
+    }
+    try testing.expectEqual(TestEvm.max_call_depth_const + 1 - 16, evm.call_stack_overflow.?.len);
+    for (17..TestEvm.max_call_depth_const + 1) |check_d| {
+        const entry = evm.callStackAt(check_d).?;
+        try testing.expectEqual(@as(u256, check_d), entry.value);
+        try testing.expectEqual((check_d % 3) == 0, entry.is_static);
+    }
+}
+
+test "Flat StoredLog emit, O(1) rollbackLogs, and clearLogs preserve exact state" {
+    const testing = std.testing;
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const TestEvm = Evm(.{ .eips = .{ .hardfork = .CANCUN } });
+    var evm = try TestEvm.init(
+        testing.allocator,
+        &db,
+        regression_block_info,
+        regression_context,
+        0,
+        regression_sender,
+    );
+    defer evm.deinit();
+
+    // Fast-path clearLogs on untouched EVM is a no-op.
+    evm.clearLogs();
+    try testing.expectEqual(@as(usize, 0), evm.logs.capacity);
+
+    try evm.emit_log_unchecked(regression_contract, &.{ 1, 2 }, "alpha");
+    try evm.emit_log_unchecked(regression_sender, &.{3}, "beta-two");
+    try evm.emit_log_unchecked(regression_contract, &.{}, "gamma");
+    try testing.expectEqual(@as(usize, 3), evm.logs.items.len);
+    try testing.expectEqual(@as(usize, 3), evm.log_topics.items.len);
+    try testing.expectEqual(@as(usize, 5 + 8 + 5), evm.log_data.items.len);
+
+    // Rollback to 3 is a no-op; rollback to 1 truncates topics and data in O(1).
+    evm.rollbackLogs(3);
+    try testing.expectEqual(@as(usize, 3), evm.logs.items.len);
+    evm.rollbackLogs(1);
+    try testing.expectEqual(@as(usize, 1), evm.logs.items.len);
+    try testing.expectEqual(@as(usize, 2), evm.log_topics.items.len);
+    try testing.expectEqual(@as(usize, 5), evm.log_data.items.len);
+    const kept = evm.logAt(0);
+    try testing.expectEqualSlices(u256, &.{ 1, 2 }, kept.topics);
+    try testing.expectEqualSlices(u8, "alpha", kept.data);
+
+    // Re-emitting after rollback reuses flat backing cleanly.
+    try evm.emit_log_unchecked(regression_sender, &.{99}, "delta");
+    try testing.expectEqual(@as(usize, 2), evm.logs.items.len);
+    try testing.expectEqualSlices(u256, &.{99}, evm.logAt(1).topics);
+    try testing.expectEqualSlices(u8, "delta", evm.logAt(1).data);
+
+    // Rollback to 0 clears all three buffers.
+    evm.rollbackLogs(0);
+    try testing.expectEqual(@as(usize, 0), evm.logs.items.len);
+    try testing.expectEqual(@as(usize, 0), evm.log_topics.items.len);
+    try testing.expectEqual(@as(usize, 0), evm.log_data.items.len);
 }

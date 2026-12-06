@@ -1566,7 +1566,6 @@ pub const Database = struct {
     /// created after it. The only error is an unknown snapshot ID; the rollback
     /// itself never allocates and cannot fail.
     pub fn revert_to_snapshot(self: *Database, snapshot_id: u64) Error!void {
-        self.storage_epoch +%= 1;
         const index = self.snapshotIndex(snapshot_id) orelse return Error.SnapshotNotFound;
         self.revert_to_depth(index);
     }
