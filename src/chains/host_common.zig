@@ -39,6 +39,7 @@ const ValidatedTx = struct {
     intrinsic_gas: u64,
     floor_gas: u64,
     upfront_fee: u256,
+    blob_fee: u256,
     sender_acc: Account,
 };
 
@@ -71,11 +72,15 @@ fn makeBlockInfo(block: Block) evm.BlockInfo {
         .base_fee = block.base_fee,
         .prev_randao = block.prev_randao,
         .blob_base_fee = block.blob_base_fee,
+        .excess_blob_gas = block.excess_blob_gas,
         .block_hashes = block.block_hashes,
     };
 }
 
 fn validateTxKind(comptime hardfork: Hardfork, tx: Transaction) !void {
+    if (tx.kind != .eip4844 and (tx.blob_hashes.len != 0 or tx.max_fee_per_blob_gas != null)) {
+        return error.BlobFieldsNotAllowed;
+    }
     switch (tx.kind) {
         .legacy => {
             if (tx.fee != .legacy) return error.FeeTypeMismatch;
@@ -86,7 +91,7 @@ fn validateTxKind(comptime hardfork: Hardfork, tx: Transaction) !void {
             if (tx.fee != .legacy) return error.FeeTypeMismatch;
             if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
         },
-        .eip1559 => {
+        .eip1559, .eip4844 => {
             if (tx.fee != .dynamic) return error.FeeTypeMismatch;
             if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
         },
@@ -182,7 +187,15 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
             const max_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), tx.fee.cap()) catch {
                 return error.FeeOverflow;
             };
-            const max_total = std.math.add(u256, max_gas_cost, tx.value) catch return error.FeeOverflow;
+            const blob_cap = tx.max_fee_per_blob_gas orelse 0;
+            if (tx.kind == .eip4844) {
+                try eips.validate_blob_gas(true, tx.blob_hashes, blob_cap, self.block.blob_base_fee, tx.to);
+            }
+            const blobs = tx.blob_hashes.len;
+            const blob_limit = eips.max_blob_gas_cost(blob_cap, blobs) orelse return error.FeeOverflow;
+            const blob_fee = eips.blob_gas_cost(self.block.blob_base_fee, blobs) orelse return error.FeeOverflow;
+            const max_fee = std.math.add(u256, max_gas_cost, blob_limit) catch return error.FeeOverflow;
+            const max_total = std.math.add(u256, max_fee, tx.value) catch return error.FeeOverflow;
             if (sender_acc.balance < max_total) return error.InsufficientBalance;
             const upfront_fee = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch {
                 return error.FeeOverflow;
@@ -191,7 +204,8 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
                 .effective_price = effective_price,
                 .intrinsic_gas = @intCast(intrinsic_wide),
                 .floor_gas = floor,
-                .upfront_fee = upfront_fee,
+                .upfront_fee = upfront_fee + blob_fee,
+                .blob_fee = blob_fee,
                 .sender_acc = sender_acc,
             };
         }
@@ -311,6 +325,12 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
             try self.database.set_account(tx.sender.bytes, sender);
 
             self.vm.resetForTx();
+            if (comptime spec.collect_blob_fee) try creditAccount(self.database, spec.base_fee_sink.collector, v.blob_fee);
+            self.vm.context.blob_versioned_hashes = tx.blob_hashes;
+            defer self.vm.context.blob_versioned_hashes = &.{};
+            self.vm.context.is_blob_transaction = tx.kind == .eip4844;
+            defer self.vm.context.is_blob_transaction = false;
+            self.vm.context.max_fee_per_blob_gas = tx.max_fee_per_blob_gas orelse 0;
             self.vm.origin = tx.sender;
             self.vm.gas_price = v.effective_price;
             self.vm.context.gas_limit = tx.gas_limit;
@@ -364,6 +384,7 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
                 .effective_gas_price = v.effective_price,
                 .base_fee_paid = settlement.base_fee_paid,
                 .priority_fee_paid = settlement.priority_fee_paid,
+                .blob_fee_paid = v.blob_fee,
                 .created_address = res.created_address,
                 .output = owned_out,
             };

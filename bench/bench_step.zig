@@ -505,6 +505,51 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) bsc_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const bsc_bridge_step = b.step("bench-chain-bsc-bridge", "Build libguillotine_bsc_bench shared library for cross-EVM comparison");
     bsc_bridge_step.dependOn(&b.addInstallArtifact(bsc_bridge_lib, .{}).step);
+    const gnosis_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/gnosis/bench_gnosis.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    gnosis_bench_mod.addImport("evm", evm);
+    gnosis_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        gnosis_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const gnosis_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-gnosis",
+        .root_module = gnosis_bench_mod,
+        .use_llvm = true,
+    });
+    gnosis_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) gnosis_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const gnosis_bench_run = b.addRunArtifact(gnosis_bench_exe);
+    gnosis_bench_run.setCwd(repository);
+    gnosis_bench_run.has_side_effects = true;
+    gnosis_bench_run.addPassthruArgs();
+    const gnosis_bench_step = b.step("bench-chain-gnosis", "Run Gnosis Chain multi-config benchmark (ReleaseFast)");
+    gnosis_bench_step.dependOn(&gnosis_bench_run.step);
+    chains_bench_step.dependOn(&gnosis_bench_run.step);
+
+    const gnosis_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/gnosis/guillotine_gnosis_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    gnosis_bridge_mod.addImport("evm", evm);
+    gnosis_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        gnosis_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const gnosis_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_gnosis_bench",
+        .linkage = .dynamic,
+        .root_module = gnosis_bridge_mod,
+        .use_llvm = true,
+    });
+    gnosis_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) gnosis_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const gnosis_bridge_step = b.step("bench-chain-gnosis-bridge", "Build libguillotine_gnosis_bench shared library for cross-EVM comparison");
+    gnosis_bridge_step.dependOn(&b.addInstallArtifact(gnosis_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

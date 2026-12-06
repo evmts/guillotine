@@ -8,6 +8,7 @@ const std = @import("std");
 const primitives = @import("voltaire");
 const precompiles = @import("precompiles");
 
+pub const BlobScheduleParams = @import("blob_schedule.zig").BlobScheduleParams;
 pub const Address = primitives.Address;
 pub const Hardfork = primitives.Hardfork;
 
@@ -143,6 +144,8 @@ pub const ChainSpec = struct {
     disabled_precompiles: []const Address = &.{},
     /// Chain-specific precompile additions or replacements.
     precompile_entries: []const PrecompileEntry = &.{},
+    blob_schedule: ?BlobScheduleParams = null,
+    collect_blob_fee: bool = false,
     /// Recommended dispatch cache entry count for `.optimized` / `.jit_*` profiles.
     recommended_dispatch_entries: usize = 8_192,
     /// Recommended dispatch cache byte budget for `.optimized` / `.jit_*` profiles.

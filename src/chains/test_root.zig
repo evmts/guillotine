@@ -1,6 +1,7 @@
 //! Unit test aggregator for pure chain consensus modules (`zig build test-chains`).
 
 comptime {
+    _ = @import("gnosis/mod.zig");
     _ = @import("mod.zig");
     _ = @import("chain_spec.zig");
     _ = @import("registry.zig");

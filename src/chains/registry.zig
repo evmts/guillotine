@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const chain_spec = @import("chain_spec.zig");
+const gnosis = @import("gnosis/mod.zig");
 const polygon = @import("polygon/mod.zig");
 const hyperevm = @import("hyperevm/mod.zig");
 const avalanche = @import("avalanche/mod.zig");
@@ -29,6 +30,8 @@ pub const ChainId = enum {
     avalanche,
     bsc,
     bsc_chapel,
+    gnosis,
+    gnosis_chiado,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -44,6 +47,8 @@ pub const ChainId = enum {
         .avalanche,
         .bsc,
         .bsc_chapel,
+        .gnosis,
+        .gnosis_chiado,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -53,6 +58,8 @@ pub const ChainId = enum {
             .op_mainnet => 10,
             .arbitrum_one => 42_161,
             .arbitrum_nova => 42_170,
+            .gnosis => 100,
+            .gnosis_chiado => 10_200,
             .polygon => 137,
             .polygon_amoy => 80_002,
             .hyperevm => 999,
@@ -71,6 +78,8 @@ pub const ChainId = enum {
             10 => .op_mainnet,
             42_161 => .arbitrum_one,
             42_170 => .arbitrum_nova,
+            100 => .gnosis,
+            10_200 => .gnosis_chiado,
             137 => .polygon,
             80_002 => .polygon_amoy,
             999 => .hyperevm,
@@ -90,6 +99,8 @@ pub const ChainId = enum {
             .op_mainnet => "op-mainnet",
             .arbitrum_one => "arbitrum-one",
             .arbitrum_nova => "arbitrum-nova",
+            .gnosis => "gnosis",
+            .gnosis_chiado => "gnosis-chiado",
             .polygon => "polygon",
             .polygon_amoy => "polygon-amoy",
             .hyperevm => "hyperevm",
@@ -206,6 +217,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .op_mainnet => OP_MAINNET_SPEC,
         .arbitrum_one => ARBITRUM_ONE_SPEC,
         .arbitrum_nova => ARBITRUM_NOVA_SPEC,
+        .gnosis => gnosis.MAINNET_SPEC,
+        .gnosis_chiado => gnosis.CHIADO_SPEC,
         .polygon => polygon.MAINNET_SPEC,
         .polygon_amoy => polygon.AMOY_SPEC,
         .hyperevm => hyperevm.MAINNET_SPEC,

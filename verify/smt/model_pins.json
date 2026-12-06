@@ -85,7 +85,7 @@
   "src/core/wide_arith.zig::mulmod": "20665b29a78163b1",
   "src/eips_and_hardforks/beacon_roots.zig::computeSlots": "cf0e5db990d4664d",
   "src/eips_and_hardforks/eips.zig::countZeroBytesNeon": "0f2593d2ea5dd3fc",
-  "src/eips_and_hardforks/eips.zig::excess_blob_gas": "83f177337ecb04d8",
+  "src/eips_and_hardforks/eips.zig::excess_blob_gas": "5c65efb3b58cfb39",
   "src/eips_and_hardforks/eips.zig::handle_selfdestruct": "c4d99aad75c97a42",
   "src/eips_and_hardforks/historical_block_hashes.zig::computeSlot": "1f5f0f970c2babe8",
   "src/evmc_c_api.zig::releaseOutput": "ceef6e0444c16177",

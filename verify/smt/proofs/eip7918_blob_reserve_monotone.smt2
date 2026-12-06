@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/eips_and_hardforks/eips.zig:800 (excess_blob_gas)
+;; --- src/eips_and_hardforks/eips.zig:770 (excess_blob_gas)
 ;;   |     pub fn excess_blob_gas(self: Self, parent_excess: u64, parent_blob_gas_used: u64, parent_base_fee_per_gas: u256) u64 {
 ;;   |         const schedule = self.blob_schedule() orelse return 0;
 ;;   |         const target_blob_gas_value: u128 = schedule.target_blob_gas();
@@ -18,10 +18,7 @@
 ;;   |         if (parent_total < target_blob_gas_value) return 0;
 ;;   | 
 ;;   |         if (self.is_eip_active(7918)) {
-;;   |             const parent_blob_base_fee = primitives.Blob.calculateBlobGasPriceWithFractionU256(
-;;   |                 parent_excess,
-;;   |                 schedule.base_fee_update_fraction,
-;;   |             );
+;;   |             const parent_blob_base_fee = self.blob_gas_price_wide(parent_excess);
 ;;   |             const execution_cost = std.math.mulWide(u256, BLOB_BASE_COST, parent_base_fee_per_gas);
 ;;   |             const blob_cost = std.math.mulWide(u256, GAS_PER_BLOB, parent_blob_base_fee);
 ;;   |             if (execution_cost > blob_cost) {

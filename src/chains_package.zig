@@ -9,6 +9,8 @@ const chains = @import("evm").chains;
 
 pub const chain_spec = chains.chain_spec;
 pub const registry = chains.registry;
+pub const gnosis = chains.gnosis;
+pub const GnosisHost = hosts.gnosis.GnosisHost;
 pub const polygon = chains.polygon;
 pub const hyperevm = chains.hyperevm;
 pub const avalanche = chains.avalanche;

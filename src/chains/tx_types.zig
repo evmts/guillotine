@@ -31,7 +31,8 @@ pub const Block = struct {
     coinbase: Address,
     base_fee: u64,
     prev_randao: [32]u8 = @splat(0),
-    blob_base_fee: u64 = 0,
+    blob_base_fee: u256 = 0,
+    excess_blob_gas: u64 = 0,
     block_hashes: []const [32]u8 = &.{},
     /// Optional per-block base-fee sink override (e.g. Polygon BurntContract changes by block).
     base_fee_sink_override: ?BaseFeeSink = null,
@@ -80,6 +81,7 @@ pub const TxKind = enum(u8) {
     legacy = 0x00,
     eip2930 = 0x01,
     eip1559 = 0x02,
+    eip4844 = 0x03,
     eip7702 = 0x04,
 };
 
@@ -95,6 +97,8 @@ pub const Transaction = struct {
     input: []const u8 = &.{},
     access_list: []const AccessListEntry = &.{},
     authorization_list: []const Authorization = &.{},
+    blob_hashes: []const [32]u8 = &.{},
+    max_fee_per_blob_gas: ?u256 = null,
 };
 
 /// Detailed fee accounting and execution outcome returned by `ChainHost.execute`.
@@ -105,6 +109,7 @@ pub const ExecutionReceipt = struct {
     effective_gas_price: u256,
     base_fee_paid: u256,
     priority_fee_paid: u256,
+    blob_fee_paid: u256 = 0,
     created_address: ?Address = null,
     output: []u8 = &.{},
 

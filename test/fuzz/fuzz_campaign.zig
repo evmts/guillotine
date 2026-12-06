@@ -182,6 +182,8 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "base_native_b20_adversarial", .weight = 8, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeB20AdversarialCalldata },
     .{ .name = "base_native_policy_v3", .weight = 6, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativePolicyRegistryV3 },
     .{ .name = "base_native_tx_ctx_nonce", .weight = 6, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeTxContextAndNonceManager },
+    .{ .name = "chain_gnosis_schedule", .weight = 5, .max_len = 32, .func = chains_fuzz.gnosis.schedule },
+    .{ .name = "chain_gnosis_host", .weight = 8, .max_len = 48, .func = chains_fuzz.gnosis.differential },
     // Multi-chain EVM targets (Polygon PoS pattern + future chains)
     .{ .name = "chain_avalanche", .weight = 8, .max_len = 512, .func = chains_fuzz.avalanche_fuzz.fuzzAvalanche },
     .{ .name = "chain_polygon_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHardforksAndBurntContract },

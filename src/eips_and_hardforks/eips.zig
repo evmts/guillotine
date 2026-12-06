@@ -99,38 +99,7 @@ pub const GAS_PER_BLOB: u64 = 131072;
 /// - BPO1 10/15/8346193 and BPO2 14/21/11684671: go-ethereum params/config.go
 ///   DefaultBPO1BlobConfig and DefaultBPO2BlobConfig (mainnet).
 /// - BPO mainnet timestamps: EIP-7607 (BPO1 epoch 412672, BPO2 epoch 419072).
-pub const BlobScheduleParams = struct {
-    target: u64,
-    max: u64,
-    base_fee_update_fraction: u64,
-
-    pub const CANCUN = BlobScheduleParams{ .target = 3, .max = 6, .base_fee_update_fraction = 3338477 };
-    pub const PRAGUE = BlobScheduleParams{ .target = 6, .max = 9, .base_fee_update_fraction = 5007716 };
-    pub const OSAKA = BlobScheduleParams{ .target = 6, .max = 9, .base_fee_update_fraction = 5007716 };
-    pub const BPO1 = BlobScheduleParams{ .target = 10, .max = 15, .base_fee_update_fraction = 8346193 };
-    pub const BPO2 = BlobScheduleParams{ .target = 14, .max = 21, .base_fee_update_fraction = 11684671 };
-
-    /// Target blob gas per block.
-    pub fn target_blob_gas(self: BlobScheduleParams) u64 {
-        return self.target * GAS_PER_BLOB;
-    }
-
-    /// Maximum blob gas per block.
-    pub fn max_blob_gas(self: BlobScheduleParams) u64 {
-        return self.max * GAS_PER_BLOB;
-    }
-
-    /// Schedule a named hardfork starts with. Forks before Cancun return the
-    /// Cancun schedule, used only when EIP-4844 is enabled by override.
-    /// AMSTERDAM has no schedule of its own yet; per EIP-7892 a fork inherits
-    /// the latest schedule entry, which on mainnet is BPO2.
-    pub fn forHardfork(hardfork: Hardfork) BlobScheduleParams {
-        if (hardfork.isAtLeast(.AMSTERDAM)) return BPO2;
-        if (hardfork.isAtLeast(.OSAKA)) return OSAKA;
-        if (hardfork.isAtLeast(.PRAGUE)) return PRAGUE;
-        return CANCUN;
-    }
-};
+pub const BlobScheduleParams = @import("../chains/blob_schedule.zig").BlobScheduleParams;
 
 /// Every blob schedule entry, including the BPO forks that are not EVM hardforks.
 pub const BlobScheduleFork = enum {
@@ -734,11 +703,12 @@ pub const Eips = struct {
 
     /// Calculate the current blob gas price from excess blob gas.
     pub fn blob_gas_price(self: Self, excess_gas: u64) u64 {
-        if (!self.is_eip_active(4844)) return 0;
-        return primitives.Blob.calculateBlobGasPriceWithFraction(
-            excess_gas,
-            self.blob_base_fee_update_fraction(),
-        );
+        return std.math.cast(u64, self.blob_gas_price_wide(excess_gas)) orelse std.math.maxInt(u64);
+    }
+
+    pub fn blob_gas_price_wide(self: Self, excess: u64) u256 {
+        const schedule = self.blob_schedule() orelse return 0;
+        return primitives.Blob.fakeExponential(schedule.min_blob_fee, excess, schedule.base_fee_update_fraction);
     }
 
     /// Validate all EIP-4844 transaction-level constraints available to the EVM.
@@ -804,10 +774,7 @@ pub const Eips = struct {
         if (parent_total < target_blob_gas_value) return 0;
 
         if (self.is_eip_active(7918)) {
-            const parent_blob_base_fee = primitives.Blob.calculateBlobGasPriceWithFractionU256(
-                parent_excess,
-                schedule.base_fee_update_fraction,
-            );
+            const parent_blob_base_fee = self.blob_gas_price_wide(parent_excess);
             const execution_cost = std.math.mulWide(u256, BLOB_BASE_COST, parent_base_fee_per_gas);
             const blob_cost = std.math.mulWide(u256, GAS_PER_BLOB, parent_blob_base_fee);
             if (execution_cost > blob_cost) {

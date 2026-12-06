@@ -75,34 +75,20 @@ pub fn calculateBlobGasPriceWithFractionU256(excess_blob_gas: u64, update_fracti
     return fakeExponential(MIN_BLOB_BASE_FEE, excess_blob_gas, update_fraction);
 }
 
-/// `fake_exponential` from EIP-4844, computed in u256.
-///
-/// The spec uses unbounded integers. Intermediate products exceed u64 at
-/// mainnet-realistic excess blob gas (about 1.04e8 with the Prague fraction),
-/// so u64 arithmetic overflows. This computes exactly whenever the result fits
-/// in u256 and returns `maxInt(u256)` when it does not.
-fn fakeExponential(factor: u256, numerator: u256, denominator: u256) u256 {
-    const saturated = std.math.maxInt(u256);
-    var output: u256 = 0;
-    const first = @mulWithOverflow(factor, denominator);
-    if (first[1] != 0) return saturated;
-    var numerator_accum = first[0];
-    var i: u256 = 1;
-
-    while (numerator_accum > 0) {
-        const sum = @addWithOverflow(output, numerator_accum);
-        if (sum[1] != 0) return saturated;
-        output = sum[0];
-        const product = @mulWithOverflow(numerator_accum, numerator);
-        if (product[1] != 0) return saturated;
-        const divisor = @mulWithOverflow(denominator, i);
-        // A divisor beyond u256 exceeds every u256 product, so the next term is zero.
-        if (divisor[1] != 0) break;
-        numerator_accum = product[0] / divisor[0];
-        i += 1;
+/// Price with a network-specific minimum, applied before the exponential series rounds.
+pub fn fakeExponential(minimum: u64, excess: u64, fraction: u64) u256 {
+    if (fraction == 0) return std.math.maxInt(u256);
+    // A representable output times its denominator fits in 320 bits.
+    const limit = @as(u512, std.math.maxInt(u256)) * fraction;
+    var term = @as(u512, minimum) * fraction;
+    var sum: u512 = 0;
+    var i: u64 = 1;
+    while (term != 0) : (i += 1) {
+        sum += term;
+        if (sum > limit) return std.math.maxInt(u256);
+        term = term * excess / (@as(u512, fraction) * i);
     }
-
-    return output / denominator;
+    return @intCast(sum / fraction);
 }
 
 // Calculate excess blob gas for next block

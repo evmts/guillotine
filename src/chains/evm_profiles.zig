@@ -93,6 +93,7 @@ pub fn buildEvmConfig(comptime spec: ChainSpec, comptime profile: EvmProfile) ev
         .eips = .{
             .hardfork = spec.hardfork,
             .overrides = buildEipOverrides(spec),
+            .blob_schedule_override = spec.blob_schedule,
         },
         .enable_precompiles = true,
         .enable_fusion = profile != .no_fusion,
