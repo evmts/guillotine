@@ -1070,7 +1070,7 @@ pub fn build(b: *std.Build) void {
     const chains_tests = b.addTest(.{
         .name = "chains-tests",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/chains/test_root.zig"),
+            .root_source_file = b.path("src/chains_test_root.zig"),
             .target = target,
             .optimize = optimize,
             .strip = strip_debug,

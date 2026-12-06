@@ -17,6 +17,8 @@ const plasma_e2e = @import("plasma/host_e2e.zig");
 pub const arc = @import("arc/host.zig");
 pub const tempo = @import("tempo/host.zig");
 const tempo_support = @import("tempo/host_support.zig");
+pub const ink = @import("ink/host.zig");
+const ink_e2e = @import("ink/host_e2e.zig");
 
 test {
     _ = evm_profiles;
@@ -36,4 +38,6 @@ test {
     _ = arc;
     _ = tempo;
     _ = tempo_support;
+    _ = ink;
+    _ = ink_e2e;
 }

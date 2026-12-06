@@ -30,7 +30,7 @@ bench/chains/<chain>/
 ### Minimal Shared Registration Points (1 line each, mechanical merge)
 1. `src/chains/mod.zig` — `pub const <chain> = @import("<chain>/mod.zig");`
 2. `src/chains/registry.zig` — add `<chain>` to `ChainId`, `numericId`, `fromNumericId`, `name`, `specFor`
-3. `src/chains/test_root.zig` — pin every pure `src/chains/<chain>/*.zig` file
+3. `src/chains/test_root.zig` — pin every pure `src/chains/<chain>/*.zig` file (compiled through `src/chains_test_root.zig`, whose `src/` module root lets OP Stack chains import `src/layer2/optimism/`)
 4. `src/chains/host_root.zig` — `pub const <chain> = @import("<chain>/host.zig");`
 5. `src/chains_package.zig` — `pub const <Chain>Host = hosts.<chain>.<Chain>Host;`
 6. `test/fuzz/chains/root.zig` & `test/fuzz/fuzz_campaign.zig` — register fuzz targets
@@ -51,7 +51,7 @@ bench/chains/<chain>/
 | 7 | **Robinhood Chain** | `4663` | `arbitrum_orbit` | Branch `chain-robinhood` | Extends `src/layer2/arbitrum/`: Arbitrum Orbit/Nitro, 100 ms blocks, ETH gas, FIFO sequencer, ArbOS 40+, RWA workloads. |
 | 8 | **Polygon PoS** | `137` | `custom_l1` | **Pattern Reference (`src/chains/polygon/`)** | `0xPolygon/bor`: London..Salvador, `BurntContract` fee collector (`0x70bc...`→`0x7A8e...`→`0x3ef5...`), 32 KiB Ahmedabad code limit, PIP-58 denom=64, PIP-75 target=65%, PIP-79 ±5% Lisovo bound, Bor StateSync. |
 | 9 | **Avalanche C-Chain** | `43114` | `custom_l1` | Branch `chain-avalanche` | `ava-labs/coreth`: Etna/Granite/Cancun/Prague, ACP-176 dynamic fee, Warp precompile (`0x0200...0005`), native minter/fee manager interfaces, AVAX gas. |
-| 10 | **Ink** | `57073` | `op_stack` | Branch `chain-ink` | Extends `src/layer2/optimism/`: Kraken OP Stack Superchain L2, Granite..Jovian timestamps, 1s blocks, Superchain EIP-1559 params. |
+| 10 | **Ink** | `57073` | `op_stack` | Landed (`src/chains/ink/`) | `ethereum-optimism/superchain-registry` `864c1508a49c`: Kraken OP Stack Superchain L2 (`763373` Sepolia), Granite at genesis..Jovian timestamps, 1s blocks, elasticity 6 / denominator 250, four fee vaults via `src/layer2/executor.zig`. Karst and Lagoon return `error.UnmodeledInkUpgrade`. |
 | 11 | **Arc (Circle)** | `5042` | `custom_l1` | Landed (`src/chains/arc/`) | `circlefin/arc-node` v0.9.0 (Reth + Malachite BFT, 0.5s): native 18-decimal USDC gas, `0x3600...0000` 6-decimal ERC-20 genesis contract over the `0x1800...00`..`02` native-coin precompiles, whole fee to the block beneficiary, EMA base fee with a 20 gwei `ProtocolConfig` floor, blocklist, KZG kept. |
 | 12 | **Plasma** | `9745` | `custom_l1` | Landed (`src/chains/plasma/`) | Stock Reth + PlasmaBFT (~1s): Prague from genesis (no Osaka), 36M block gas, XPL gas with burned EIP-1559 base fee, zero blob schedule. Zero-fee USDT0 lane (`BaseFeeSink.sponsored_zero`) and USDT0 gas-token lane are relayer/paymaster host models with configured limits, not consensus rules. |
 | 13 | **OP Mainnet** | `10` | `op_stack` | Branch `chain-op-mainnet` | Extends `src/layer2/optimism/`: explicit OP Mainnet (`10`) & Sepolia (`11155420`) hardfork timestamps, EIP-1559 constants, multi-config benchmark. |

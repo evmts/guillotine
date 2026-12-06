@@ -852,6 +852,51 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) arc_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const arc_bridge_step = b.step("bench-chain-arc-bridge", "Build libguillotine_arc_bench shared library for cross-EVM comparison");
     arc_bridge_step.dependOn(&b.addInstallArtifact(arc_bridge_lib, .{}).step);
+    const ink_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/ink/bench_ink.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    ink_bench_mod.addImport("evm", evm);
+    ink_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        ink_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const ink_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-ink",
+        .root_module = ink_bench_mod,
+        .use_llvm = true,
+    });
+    ink_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) ink_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const ink_bench_run = b.addRunArtifact(ink_bench_exe);
+    ink_bench_run.setCwd(repository);
+    ink_bench_run.has_side_effects = true;
+    ink_bench_run.addPassthruArgs();
+    const ink_bench_step = b.step("bench-chain-ink", "Run Ink multi-config benchmark (ReleaseFast)");
+    ink_bench_step.dependOn(&ink_bench_run.step);
+    chains_bench_step.dependOn(&ink_bench_run.step);
+
+    const ink_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/ink/guillotine_ink_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    ink_bridge_mod.addImport("evm", evm);
+    ink_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        ink_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const ink_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_ink_bench",
+        .linkage = .dynamic,
+        .root_module = ink_bridge_mod,
+        .use_llvm = true,
+    });
+    ink_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) ink_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const ink_bridge_step = b.step("bench-chain-ink-bridge", "Build libguillotine_ink_bench shared library for cross-EVM comparison");
+    ink_bridge_step.dependOn(&b.addInstallArtifact(ink_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

@@ -75,3 +75,17 @@ zig build bench-chain-arc -- --json
 zig build bench-chain-arc-bridge -Dcpu=native
 RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/arc/compare/Cargo.toml
 ```
+
+## Ink (Kraken OP Stack, `57073`)
+
+```sh
+# 1. Run Guillotine multi-config sweep on Ink at Jovian (ReleaseFast, 8 workloads x 7 profiles)
+zig build bench-chain-ink
+zig build bench-chain-ink -- --json
+
+# 2. Build C-ABI bridge and run head-to-head Guillotine vs op-revm 20.0.0 (default vs Ink-tuned)
+zig build bench-chain-ink-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/ink/compare/Cargo.toml
+```
+
+`bench_ink.zig` covers four-vault fee settlement, the FastLZ L1 data fee on 1 KiB of calldata, the Jovian operator fee, a minting `0x7E` deposit, RIP-7212 `P256VERIFY` and a contract deployment. The comparator runs `op-revm` at Isthmus and Jovian in two configurations (fresh EVM reading `L1Block` storage per transaction; persistent EVM with pre-analyzed bytecode and the block's `L1BlockInfo` loaded once) and compares gas, the sender balance, the four fee vaults and storage.

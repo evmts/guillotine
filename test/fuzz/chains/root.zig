@@ -11,6 +11,7 @@ pub const monad_fuzz = @import("monad_fuzz.zig");
 pub const plasma_fuzz = @import("plasma_fuzz.zig");
 pub const arc_fuzz = @import("arc_fuzz.zig");
 pub const tempo_fuzz = @import("tempo_fuzz.zig");
+pub const ink_fuzz = @import("ink_fuzz.zig");
 
 test {
     _ = polygon_fuzz;
@@ -24,4 +25,5 @@ test {
     _ = plasma_fuzz;
     _ = arc_fuzz;
     _ = tempo_fuzz;
+    _ = ink_fuzz;
 }

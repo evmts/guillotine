@@ -129,6 +129,13 @@ comptime {
     _ = @import("tempo/tx_test.zig");
     _ = @import("tempo/precompiles.zig");
     _ = @import("tempo/config.zig");
+    _ = @import("ink/mod.zig");
+    _ = @import("ink/hardforks.zig");
+    _ = @import("ink/system_contracts.zig");
+    _ = @import("ink/eip1559.zig");
+    _ = @import("ink/fees.zig");
+    _ = @import("ink/precompiles.zig");
+    _ = @import("ink/config.zig");
 }
 
 test {

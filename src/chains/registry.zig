@@ -18,6 +18,7 @@ const monad = @import("monad/mod.zig");
 const plasma = @import("plasma/mod.zig");
 const arc = @import("arc/mod.zig");
 const tempo = @import("tempo/mod.zig");
+const ink = @import("ink/mod.zig");
 
 pub const ChainSpec = chain_spec.ChainSpec;
 
@@ -49,6 +50,8 @@ pub const ChainId = enum {
     arc_testnet,
     tempo,
     tempo_moderato,
+    ink,
+    ink_sepolia,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -77,6 +80,8 @@ pub const ChainId = enum {
         .arc_testnet,
         .tempo,
         .tempo_moderato,
+        .ink,
+        .ink_sepolia,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -107,6 +112,8 @@ pub const ChainId = enum {
             .arc_testnet => 5_042_002,
             .tempo => 4_217,
             .tempo_moderato => 42_431,
+            .ink => 57_073,
+            .ink_sepolia => 763_373,
         };
     }
 
@@ -138,6 +145,8 @@ pub const ChainId = enum {
             5_042_002 => .arc_testnet,
             4_217 => .tempo,
             42_431 => .tempo_moderato,
+            57_073 => .ink,
+            763_373 => .ink_sepolia,
             else => null,
         };
     }
@@ -170,6 +179,8 @@ pub const ChainId = enum {
             .arc_testnet => "arc-testnet",
             .tempo => "tempo",
             .tempo_moderato => "tempo-moderato",
+            .ink => "ink",
+            .ink_sepolia => "ink-sepolia",
         };
     }
 };
@@ -299,6 +310,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .arc_testnet => arc.TESTNET_SPEC,
         .tempo => tempo.MAINNET_SPEC,
         .tempo_moderato => tempo.MODERATO_SPEC,
+        .ink => ink.MAINNET_SPEC,
+        .ink_sepolia => ink.SEPOLIA_SPEC,
     };
 }
 
