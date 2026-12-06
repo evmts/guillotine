@@ -1,3 +1,4 @@
+// @guillotine-strict
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const GasConstants = @import("voltaire").GasConstants;
@@ -8,38 +9,23 @@ const wide_arith = @import("../core/wide_arith.zig");
 
 /// Arithmetic opcode handlers for the EVM stack frame.
 /// These are generic structs that return static handlers for a given FrameType.
+///
+/// Written in the Guillotine Zig DSL. A handler binds its stack inputs by name, top
+/// first. `=>` and `-> WordType` handlers replace the inputs with one result; the
+/// inputs stay on the stack until the result is written, so `tailcall` hands the
+/// `.outlined` slow-path twin an untouched stack. Every traced handler checks its
+/// input and output counts against `OPCODE_INFO` at compile time.
 pub fn Handlers(FrameType: type) type {
     return struct {
         pub const Error = FrameType.Error;
         pub const Dispatch = FrameType.Dispatch;
         pub const WordType = FrameType.WordType;
 
-        const dispatch_next = @import("dispatch_next.zig");
         const handler_abi = @import("../preprocessor/handler_abi.zig");
         const N = handler_abi.Native(FrameType);
 
         /// ADD opcode (0x01) - Addition with overflow wrapping.
-        pub fn add(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .ADD, cursor, s, gas);
-
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return top +% second;
-                }
-            }.op);
-
-            return N.next(self, .ADD, cursor, s, gas);
-        }
+        pub opcode add(.ADD) |top, second| => top +% second;
 
         inline fn fitsI64Limbs(l: [4]u64) bool {
             const sign: u64 = @bitCast(@as(i64, @bitCast(l[0])) >> 63);
@@ -48,54 +34,21 @@ pub fn Handlers(FrameType: type) type {
 
         /// MUL opcode (0x02) - Multiplication with overflow wrapping.
         /// Fast inline 64x64->128 path (zero spills); wider operands tail-call `mul_wide`.
-        pub fn mul(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .MUL, cursor, s, gas);
+        pub opcode mul(.MUL) |top, second| -> WordType {
             if (comptime WordType == u256) {
-                const second = s.sp[1];
                 const bl = handler_abi.toLimbs(u256, second);
                 if ((t1 | t2 | t3 | bl[1] | bl[2] | bl[3]) == 0) {
                     @branchHint(.likely);
-                    s.sp += 1;
-                    s.tos = @as(u128, t0) * @as(u128, bl[0]);
-                    return N.next(self, .MUL, cursor, s, gas);
+                    return @as(u128, t0) * @as(u128, bl[0]);
                 }
-                return @call(
-                    handler_abi.tail_mod,
-                    N.outlined(&mul_wide),
-                    .{ self, cursor, sp, gas, t0, t1, t2, t3 },
-                );
+                tailcall mul_wide;
             }
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return top *% second;
-                }
-            }.op);
-            return N.next(self, .MUL, cursor, s, gas);
+            return top *% second;
         }
 
-        fn mul_wide(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            const top = s.pop_unsafe();
-            const second = s.peek_unsafe();
+        /// MUL for operands wider than 64 bits. Entered by tail call from `mul`, after
+        /// `mul` has run the pre-instruction hooks, with the operands still on the stack.
+        opcode mul_wide(.MUL, .outlined) |top, second| -> WordType {
             const al = [4]u64{ t0, t1, t2, t3 };
             const bl = handler_abi.toLimbs(u256, second);
             const result: u256 = if (fitsI64Limbs(al) and fitsI64Limbs(bl))
@@ -106,34 +59,12 @@ pub fn Handlers(FrameType: type) type {
                 top *% @as(u256, bl[0])
             else
                 top *% second;
-            s.set_top_unsafe(result);
-            return N.next(self, .MUL, cursor, s, gas);
+            return result;
         }
 
         /// SUB opcode (0x03) - Subtraction with underflow wrapping.
-        pub fn sub(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SUB, cursor, s, gas);
-
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return top -% second; // SUB: µs[0] - µs[1] = top - second
-                }
-            }.op);
-
-            return N.next(self, .SUB, cursor, s, gas);
-        }
-
-        const Handler = handler_abi.ExitCode;
+        /// SUB: µs[0] - µs[1] = top - second.
+        pub opcode sub(.SUB) |top, second| => top -% second;
 
         /// True when any of `words` has bits above bit 63. Operands that all fit one limb
         /// take the inline path of a division handler: one hardware divide, no call and
@@ -145,83 +76,22 @@ pub fn Handlers(FrameType: type) type {
         }
 
         /// DIV opcode (0x04) - Integer division. Division by zero returns 0.
-        pub fn div(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .DIV, cursor, s, gas);
-            const top = s.tos;
-            const second = s.sp[1];
-            if (anyWide(.{ top, second })) {
-                return @call(
-                    handler_abi.tail_mod,
-                    N.outlined(&div_wide),
-                    .{ self, cursor, sp, gas, t0, t1, t2, t3 },
-                );
-            }
-
-            s.sp += 1;
-            s.tos = wide_arith.div64(@truncate(top), @truncate(second));
-            return N.next(self, .DIV, cursor, s, gas);
+        pub opcode div(.DIV) |top, second| -> WordType {
+            if (anyWide(.{ top, second })) tailcall div_wide;
+            return wide_arith.div64(@truncate(top), @truncate(second));
         }
 
         /// DIV for operands wider than 64 bits. Entered by tail call from `div`, after
         /// `div` has run the pre-instruction hooks, with the operands still on the stack.
-        fn div_wide(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return @intCast(wide_arith.div(top, second));
-                }
-            }.op);
-            return N.next(self, .DIV, cursor, s, gas);
-        }
+        opcode div_wide(.DIV, .outlined) |top, second| => @intCast(wide_arith.div(top, second));
 
         /// SDIV opcode (0x05) - Signed integer division.
         ///
         /// Operands below 2^64 are non-negative, so their signed quotient is the unsigned
         /// one. `sdiv_wide` handles every other input.
-        pub fn sdiv(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SDIV, cursor, s, gas);
-            const top = s.tos;
-            const second = s.sp[1];
-            if (anyWide(.{ top, second })) {
-                return @call(
-                    handler_abi.tail_mod,
-                    N.outlined(&sdiv_wide),
-                    .{ self, cursor, sp, gas, t0, t1, t2, t3 },
-                );
-            }
-
-            s.sp += 1;
-            s.tos = wide_arith.div64(@truncate(top), @truncate(second));
-            return N.next(self, .SDIV, cursor, s, gas);
+        pub opcode sdiv(.SDIV) |top, second| -> WordType {
+            if (anyWide(.{ top, second })) tailcall sdiv_wide;
+            return wide_arith.div64(@truncate(top), @truncate(second));
         }
 
         /// SDIV for operands wider than 64 bits, which includes every negative operand.
@@ -231,119 +101,40 @@ pub fn Handlers(FrameType: type) type {
         /// one the SMT and Lean proofs cover (`sdiv_branchless_equiv`); with
         /// `wide_arith.div(x, 0) == 0` it yields 0 for a zero divisor and `MIN_SIGNED` for
         /// `MIN_SIGNED / -1` without a special case.
-        fn sdiv_wide(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            const top = s.pop_unsafe();
-            const second = s.peek_unsafe();
+        opcode sdiv_wide(.SDIV, .outlined) |top, second| -> WordType {
             if (comptime WordType == u256) {
-                if (second == 0) {
-                    s.set_top_unsafe(0);
-                    return N.next(self, .SDIV, cursor, s, gas);
-                }
+                if (second == 0) return 0;
                 const al = [4]u64{ t0, t1, t2, t3 };
                 const bl = handler_abi.toLimbs(u256, second);
                 if (fitsI64Limbs(al) and fitsI64Limbs(bl)) {
                     const a64: i64 = @bitCast(t0);
                     const b64: i64 = @bitCast(bl[0]);
                     if (!(a64 == std.math.minInt(i64) and b64 == -1)) {
-                        s.set_top_unsafe(@bitCast(@as(i256, @divTrunc(a64, b64))));
-                        return N.next(self, .SDIV, cursor, s, gas);
+                        return @bitCast(@as(i256, @divTrunc(a64, b64)));
                     }
                 }
             }
 
             const quotient = wide_arith.div(verified_ops.absTwoComp(top), verified_ops.absTwoComp(second));
-
-            s.set_top_unsafe(verified_ops.sdivFromUnsignedQuotient(top, second, quotient));
-            return N.next(self, .SDIV, cursor, s, gas);
+            return verified_ops.sdivFromUnsignedQuotient(top, second, quotient);
         }
 
         /// MOD opcode (0x06) - Modulo operation. Modulo by zero returns 0.
-        pub fn mod(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .MOD, cursor, s, gas);
-            const top = s.tos;
-            const second = s.sp[1];
-            if (anyWide(.{ top, second })) {
-                return @call(
-                    handler_abi.tail_mod,
-                    N.outlined(&mod_wide),
-                    .{ self, cursor, sp, gas, t0, t1, t2, t3 },
-                );
-            }
-
-            s.sp += 1;
-            s.tos = wide_arith.rem64(@truncate(top), @truncate(second));
-            return N.next(self, .MOD, cursor, s, gas);
+        pub opcode mod(.MOD) |top, second| -> WordType {
+            if (anyWide(.{ top, second })) tailcall mod_wide;
+            return wide_arith.rem64(@truncate(top), @truncate(second));
         }
 
         /// MOD for operands wider than 64 bits. Entered by tail call from `mod`.
-        fn mod_wide(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return @intCast(wide_arith.rem(top, second));
-                }
-            }.op);
-            return N.next(self, .MOD, cursor, s, gas);
-        }
+        opcode mod_wide(.MOD, .outlined) |top, second| => @intCast(wide_arith.rem(top, second));
 
         /// SMOD opcode (0x07) - Signed modulo operation.
         ///
         /// Operands below 2^64 are non-negative, so their signed remainder is the unsigned
         /// one. `smod_wide` handles every other input.
-        pub fn smod(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SMOD, cursor, s, gas);
-            const top = s.tos;
-            const second = s.sp[1];
-            if (anyWide(.{ top, second })) {
-                return @call(
-                    handler_abi.tail_mod,
-                    N.outlined(&smod_wide),
-                    .{ self, cursor, sp, gas, t0, t1, t2, t3 },
-                );
-            }
-
-            s.sp += 1;
-            s.tos = wide_arith.rem64(@truncate(top), @truncate(second));
-            return N.next(self, .SMOD, cursor, s, gas);
+        pub opcode smod(.SMOD) |top, second| -> WordType {
+            if (anyWide(.{ top, second })) tailcall smod_wide;
+            return wide_arith.rem64(@truncate(top), @truncate(second));
         }
 
         /// SMOD for operands wider than 64 bits, which includes every negative operand.
@@ -352,149 +143,50 @@ pub fn Handlers(FrameType: type) type {
         /// sign is re-applied by `verified_ops.smodFromUnsignedRem`, the function the SMT
         /// and Lean proofs cover (`smod_branchless_equiv`). With `wide_arith.rem(x, 0) == 0`
         /// it yields 0 for a zero divisor and for `MIN_SIGNED % -1` without a special case.
-        fn smod_wide(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            const top = s.pop_unsafe();
-            const second = s.peek_unsafe();
+        opcode smod_wide(.SMOD, .outlined) |top, second| -> WordType {
             if (comptime WordType == u256) {
-                if (second == 0) {
-                    s.set_top_unsafe(0);
-                    return N.next(self, .SMOD, cursor, s, gas);
-                }
+                if (second == 0) return 0;
                 const al = [4]u64{ t0, t1, t2, t3 };
                 const bl = handler_abi.toLimbs(u256, second);
                 if (fitsI64Limbs(al) and fitsI64Limbs(bl)) {
                     const a64: i64 = @bitCast(t0);
                     const b64: i64 = @bitCast(bl[0]);
                     if (!(a64 == std.math.minInt(i64) and b64 == -1)) {
-                        s.set_top_unsafe(@bitCast(@as(i256, @rem(a64, b64))));
-                        return N.next(self, .SMOD, cursor, s, gas);
+                        return @bitCast(@as(i256, @rem(a64, b64)));
                     }
                 }
             }
 
             const remainder = wide_arith.rem(verified_ops.absTwoComp(top), verified_ops.absTwoComp(second));
-
-            s.set_top_unsafe(verified_ops.smodFromUnsignedRem(top, remainder));
-            return N.next(self, .SMOD, cursor, s, gas);
+            return verified_ops.smodFromUnsignedRem(top, remainder);
         }
 
         /// ADDMOD opcode (0x08) - (a + b) % N. All intermediate calculations are performed with arbitrary precision.
-        pub fn addmod(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .ADDMOD, cursor, s, gas);
-            const addend1 = s.tos; // Top of stack (a)
-            const addend2 = s.sp[1]; // Second on stack (b)
-            const modulus = s.sp[2]; // Third on stack (N)
+        /// Stack: `addend1` (a) on top, then `addend2` (b), then `modulus` (N).
+        pub opcode addmod(.ADDMOD) |addend1, addend2, modulus| -> WordType {
             // The inline path needs one-limb operands whose sum also fits one limb.
             const sum = @addWithOverflow(@as(u64, @truncate(addend1)), @as(u64, @truncate(addend2)));
-            if (anyWide(.{ addend1, addend2, modulus }) or sum[1] != 0) {
-                return @call(
-                    handler_abi.tail_mod,
-                    N.outlined(&addmod_wide),
-                    .{ self, cursor, sp, gas, t0, t1, t2, t3 },
-                );
-            }
-
-            s.sp += 2;
-            s.tos = wide_arith.rem64(sum[0], @truncate(modulus));
-            return N.next(self, .ADDMOD, cursor, s, gas);
+            if (anyWide(.{ addend1, addend2, modulus }) or sum[1] != 0) tailcall addmod_wide;
+            return wide_arith.rem64(sum[0], @truncate(modulus));
         }
 
         /// ADDMOD for operands or sums wider than 64 bits. Entered by tail call from
         /// `addmod`. The sum is reduced as a 257-bit value, so it never wraps.
-        fn addmod_wide(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            const addend1 = s.pop_unsafe(); // Top of stack (a)
-            const addend2 = s.pop_unsafe(); // Second on stack (b)
-            const modulus = s.peek_unsafe(); // Third on stack (N)
-            s.set_top_unsafe(@intCast(wide_arith.addmod(addend1, addend2, modulus)));
-            return N.next(self, .ADDMOD, cursor, s, gas);
-        }
+        opcode addmod_wide(.ADDMOD, .outlined) |addend1, addend2, modulus|
+            => @intCast(wide_arith.addmod(addend1, addend2, modulus));
 
         /// MULMOD opcode (0x09) - (a * b) % N. All intermediate calculations are performed with arbitrary precision.
-        pub fn mulmod(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .MULMOD, cursor, s, gas);
-            const factor1 = s.tos; // Top of stack (a)
-            const factor2 = s.sp[1]; // Second on stack (b)
-            const modulus = s.sp[2]; // Third on stack (N)
-            if (anyWide(.{ factor1, factor2, modulus })) {
-                return @call(
-                    handler_abi.tail_mod,
-                    N.outlined(&mulmod_wide),
-                    .{ self, cursor, sp, gas, t0, t1, t2, t3 },
-                );
-            }
-
-            s.sp += 2;
-            s.tos = wide_arith.mulmod64(@truncate(factor1), @truncate(factor2), @truncate(modulus));
-            return N.next(self, .MULMOD, cursor, s, gas);
+        /// Stack: `factor1` (a) on top, then `factor2` (b), then `modulus` (N).
+        pub opcode mulmod(.MULMOD) |factor1, factor2, modulus| -> WordType {
+            if (anyWide(.{ factor1, factor2, modulus })) tailcall mulmod_wide;
+            return wide_arith.mulmod64(@truncate(factor1), @truncate(factor2), @truncate(modulus));
         }
 
         /// MULMOD for operands wider than 64 bits. Entered by tail call from `mulmod`.
         /// The product is reduced as a 512-bit value, so it never wraps.
-        fn mulmod_wide(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            const factor1 = s.pop_unsafe(); // Top of stack (a)
-            const factor2 = s.pop_unsafe(); // Second on stack (b)
-            const modulus = s.peek_unsafe(); // Third on stack (N)
-            s.set_top_unsafe(@intCast(wide_arith.mulmod(factor1, factor2, modulus)));
-            return N.next(self, .MULMOD, cursor, s, gas);
-        }
+        opcode mulmod_wide(.MULMOD, .outlined) |factor1, factor2, modulus|
+            => @intCast(wide_arith.mulmod(factor1, factor2, modulus));
 
-        /// EXP opcode (0x0a) - `base ^ exponent` modulo 2^256.
-        /// Stack: [base, exponent] → [result], base on top.
-        ///
-        /// EXP costs 10 + byte_gas * byte_len(exponent), where byte_gas is 10 before
-        /// EIP-160 (Spurious Dragon) and 50 from then on. The 10 gas base is static and
-        /// already charged with the basic block (OPCODE_INFO[EXP].gas_cost); the handler
-        /// charges only the dynamic part, from the verified branchless byte length
         /// Single-limb exponentiation (`exponent <= maxInt(u64)`) skipping the
         /// trailing squaring after the highest set bit.
         inline fn expU64(base: u256, exponent: u64) u256 {
@@ -510,90 +202,42 @@ pub fn Handlers(FrameType: type) type {
             }
         }
 
-        /// EXP opcode (0x0a) - Exponential operation.
-        /// Native `preserve_none` handler: charges dynamic EIP-160 gas directly in registers,
-        /// handles single-limb exponents inline without wasted trailing squaring, and
-        /// tail-calls `exp_wide` for multi-limb exponents (> 2^64 - 1).
-        pub fn exp(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .EXP, cursor, s, gas);
-            const base = s.tos; // Top of stack (base)
-            const exponent = s.sp[1]; // Below top (exponent)
-
+        /// EXP opcode (0x0a) - `base ^ exponent` modulo 2^256.
+        /// Stack: [base, exponent] → [result], base on top.
+        ///
+        /// EXP costs 10 + byte_gas * byte_len(exponent), where byte_gas is 10 before
+        /// EIP-160 (Spurious Dragon) and 50 from then on. The 10 gas base is static and
+        /// already charged with the basic block (OPCODE_INFO[EXP].gas_cost); the handler
+        /// charges only the dynamic part, from the verified branchless byte length
+        /// (`verified_ops.expGasByteLenFast`), directly in registers. An out-of-gas halt
+        /// leaves both operands on the stack.
+        ///
+        /// Single-limb exponents run inline without wasted trailing squaring;
+        /// multi-limb exponents (> 2^64 - 1) tail-call `exp_wide`.
+        pub opcode exp(.EXP) |base, exponent| -> WordType {
             const exp_bytes: u64 = verified_ops.expGasByteLenFast(exponent);
             const fork_eips = comptime eips.Eips{ .hardfork = FrameType.config.hardfork };
             const exp_byte_gas: u64 = comptime @intCast(fork_eips.eip_160_exp_byte_gas_cost());
-            const gas_after = if (comptime FrameType.gas_checks_disabled)
-                gas
-            else
-                verified_ops.chargeGasChecked(FrameType.GasType, gas, exp_byte_gas * exp_bytes) orelse {
-                    @branchHint(.unlikely);
-                    return N.exit(self, .EXP, s, gas, .out_of_gas);
-                };
+            charge_gas(exp_byte_gas * exp_bytes);
 
             if (!wide_arith.fitsU64(exponent)) {
                 @branchHint(.unlikely);
-                return @call(
-                    handler_abi.tail_mod,
-                    N.outlined(&exp_wide),
-                    .{ self, cursor, sp, gas_after, t0, t1, t2, t3 },
-                );
+                tailcall exp_wide;
             }
 
-            s.sp += 1;
-            s.tos = @truncate(expU64(base, @truncate(exponent)));
-            return N.next(self, .EXP, cursor, s, gas_after);
+            return @truncate(expU64(base, @truncate(exponent)));
         }
 
         /// EXP for multi-limb exponents (> 2^64 - 1). Entered by tail call from `exp`
         /// after dynamic gas has already been charged.
-        fn exp_wide(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) Handler {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            const base = s.pop_unsafe();
-            const exponent = s.peek_unsafe();
-            const power = @call(.never_inline, verified_ops.expBySquaring, .{ base, exponent });
-            s.set_top_unsafe(@truncate(power));
-            return N.next(self, .EXP, cursor, s, gas);
-        }
+        opcode exp_wide(.EXP, .outlined) |base, exponent|
+            => @truncate(@call(.never_inline, verified_ops.expBySquaring, .{ base, exponent }));
 
         /// SIGNEXTEND opcode (0x0b) - Sign extend operation.
+        /// `ext` is the extension byte index (top of stack), `value` the word to extend.
         /// Uses `verified_ops.signextendFast`, the branchless form the SMT and Lean
         /// proofs show equal to the Yellow Paper definition (`signextend_branchless_equiv`).
-        pub fn signextend(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SIGNEXTEND, cursor, s, gas);
-            const ext = s.pop_unsafe(); // Extension byte index (top of stack)
-            const value = s.peek_unsafe(); // Value to extend (second element)
-            s.set_top_unsafe(verified_ops.signextendFast(ext, value));
-            return N.next(self, .SIGNEXTEND, cursor, s, gas);
-        }
+        pub opcode signextend(.SIGNEXTEND) |ext, value| => verified_ops.signextendFast(ext, value);
     };
 }
 

@@ -1,3 +1,4 @@
+// @guillotine-strict
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
@@ -7,111 +8,48 @@ const OpcodeSynthetic = @import("../opcodes/opcode_synthetic.zig").OpcodeSynthet
 
 /// Synthetic arithmetic opcode handlers for the EVM stack frame.
 /// These handle fused PUSH+arithmetic operations for optimization.
+///
+/// The inline fusions are written in the Guillotine Zig DSL: `|name: u64, top|` binds
+/// the inline operand stored after the handler and the top stack item, and the result
+/// replaces that item. `wide` stays plain Zig: it builds its handler for a comptime
+/// `synthetic` opcode, and a DSL `fusion` declaration names its opcode with a literal tag.
 pub fn Handlers(FrameType: type) type {
     return struct {
         pub const Error = FrameType.Error;
         pub const Dispatch = FrameType.Dispatch;
         pub const WordType = FrameType.WordType;
 
-        const dispatch_next = @import("dispatch_next.zig");
         const handler_abi = @import("../preprocessor/handler_abi.zig");
         const N = handler_abi.Native(FrameType);
-        const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
 
         /// PUSH_ADD_INLINE - Fused PUSH+ADD with inline value (≤8 bytes).
         /// Basic-block entry validation guarantees stack.size() >= 1 (proven by BLOCK-SOUND).
-        pub fn push_add_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_ADD_INLINE, cursor, s, gas);
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_ADD_INLINE, Dispatch, Dispatch.Item, cursor);
-            s.set_top_unsafe(op_data.metadata.value +% s.peek_unsafe());
-            return N.next(self, .PUSH_ADD_INLINE, cursor, s, gas);
-        }
+        pub fusion push_add_inline(.PUSH_ADD_INLINE) |push_value: u64, top| => push_value +% top;
 
         /// PUSH_MUL_INLINE - Fused PUSH+MUL with inline value (≤8 bytes).
-        pub fn push_mul_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_MUL_INLINE, cursor, s, gas);
-
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_MUL_INLINE, Dispatch, Dispatch.Item, cursor);
-            const factor: u64 = op_data.metadata.value;
+        pub fusion push_mul_inline(.PUSH_MUL_INLINE) |factor: u64, top| -> WordType {
             if (comptime WordType == u256) {
                 if ((t1 | t2 | t3) == 0) {
                     @branchHint(.likely);
-                    s.set_top_unsafe(@as(u128, factor) * @as(u128, t0));
-                    return N.next(self, .PUSH_MUL_INLINE, cursor, s, gas);
+                    return @as(u128, factor) * @as(u128, t0);
                 }
             }
-            const top = s.peek_unsafe();
-            s.set_top_unsafe(@as(WordType, @truncate(factor)) *% top);
-
-            return N.next(self, .PUSH_MUL_INLINE, cursor, s, gas);
+            return @as(WordType, @truncate(factor)) *% top;
         }
 
         /// PUSH_DIV_INLINE - Fused PUSH+DIV with inline value (≤8 bytes).
         ///
         /// The pushed dividend fits 64 bits, so a divisor of 2^64 or more gives 0 and
         /// every other divisor needs one hardware divide. Division by zero gives 0.
-        pub fn push_div_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_DIV_INLINE, cursor, s, gas);
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_DIV_INLINE, Dispatch, Dispatch.Item, cursor);
-            // PUSH puts its value on top and DIV computes `top / second`, so the pushed
-            // value is the dividend and the item it replaces is the divisor.
-            const dividend: u64 = op_data.metadata.value;
-            const divisor = s.peek_unsafe();
-            s.set_top_unsafe(verified_ops.pushDivU64(dividend, divisor));
-
-            return N.next(self, .PUSH_DIV_INLINE, cursor, s, gas);
-        }
+        ///
+        /// PUSH puts its value on top and DIV computes `top / second`, so the pushed
+        /// value is the dividend and the item it replaces is the divisor.
+        pub fusion push_div_inline(.PUSH_DIV_INLINE) |dividend: u64, divisor|
+            => verified_ops.pushDivU64(dividend, divisor);
 
         /// PUSH_SUB_INLINE - Fused PUSH+SUB with inline value (≤8 bytes).
-        pub fn push_sub_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_SUB_INLINE, cursor, s, gas);
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_SUB_INLINE, Dispatch, Dispatch.Item, cursor);
-            const push_value = op_data.metadata.value;
-            const top = s.peek_unsafe();
-            const result = push_value -% top;
-            s.set_top_unsafe(result);
-            return N.next(self, .PUSH_SUB_INLINE, cursor, s, gas);
-        }
+        /// PUSH puts its value on top and SUB computes `top - second`: `push_value - top`.
+        pub fusion push_sub_inline(.PUSH_SUB_INLINE) |push_value: u64, top| => push_value -% top;
 
         /// `PUSH pushed; ADD` on a wide operand: `pushed + top`, wrapping.
         fn pushAddWide(pushed: WordType, top: WordType) WordType {

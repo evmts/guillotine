@@ -1,3 +1,4 @@
+// @guillotine-strict
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
@@ -6,6 +7,13 @@ const fused_limb_ops = @import("fused_limb_ops.zig");
 
 /// Synthetic bitwise opcode handlers for the EVM stack frame.
 /// These handle fused PUSH+bitwise operations for optimization.
+///
+/// The inline fusions are written in the Guillotine Zig DSL. `|name: u64, top|` binds
+/// the inline operand stored after the handler and the top stack item. `|limbs: Limbs|`
+/// binds the top item as its four register limbs and writes the result back to the
+/// registers, with no stack view and no 256-bit recombination. `wide` stays plain Zig:
+/// it builds its handler for a comptime `synthetic` opcode, and a DSL `fusion`
+/// declaration names its opcode with a literal tag.
 pub fn Handlers(FrameType: type) type {
     return struct {
         pub const Error = FrameType.Error;
@@ -15,82 +23,13 @@ pub fn Handlers(FrameType: type) type {
         const N = handler_abi.Native(FrameType);
 
         /// PUSH_AND_INLINE - Fused PUSH+AND with inline value (≤8 bytes).
-        pub fn push_and_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_AND_INLINE, cursor, s, gas);
-            const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_AND_INLINE, Dispatch, Dispatch.Item, cursor);
-
-            // For synthetic opcodes, cursor now points to metadata
-            const push_value = op_data.metadata.value;
-
-            const top = s.peek_unsafe();
-            const result = top & push_value;
-            s.set_top_unsafe(result);
-
-            return N.next(self, .PUSH_AND_INLINE, cursor, s, gas);
-        }
+        pub fusion push_and_inline(.PUSH_AND_INLINE) |push_value: u64, top| => top & push_value;
 
         /// PUSH_OR_INLINE - Fused PUSH+OR with inline value (≤8 bytes).
-        pub fn push_or_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_OR_INLINE, cursor, s, gas);
-            const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_OR_INLINE, Dispatch, Dispatch.Item, cursor);
-
-            // For synthetic opcodes, cursor now points to metadata
-            const push_value = op_data.metadata.value;
-
-            const top = s.peek_unsafe();
-            const result = top | push_value;
-            s.set_top_unsafe(result);
-
-            return N.next(self, .PUSH_OR_INLINE, cursor, s, gas);
-        }
+        pub fusion push_or_inline(.PUSH_OR_INLINE) |push_value: u64, top| => top | push_value;
 
         /// PUSH_XOR_INLINE - Fused PUSH+XOR with inline value (≤8 bytes).
-        pub fn push_xor_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_XOR_INLINE, cursor, s, gas);
-            const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
-            const op_data = dispatch_opcode_data.getOpData(.PUSH_XOR_INLINE, Dispatch, Dispatch.Item, cursor);
-
-            // For synthetic opcodes, cursor now points to metadata
-            const push_value = op_data.metadata.value;
-
-            const top = s.peek_unsafe();
-            const result = top ^ push_value;
-            s.set_top_unsafe(result);
-
-            return N.next(self, .PUSH_XOR_INLINE, cursor, s, gas);
-        }
+        pub fusion push_xor_inline(.PUSH_XOR_INLINE) |push_value: u64, top| => top ^ push_value;
 
         /// `PUSH pushed; AND` on a wide operand.
         fn pushAndWide(pushed: WordType, top: WordType) WordType {
@@ -142,61 +81,19 @@ pub fn Handlers(FrameType: type) type {
         /// AND_MASK160 - Fused `PUSH (2^160 - 1); AND`, the address mask.
         /// It has no metadata: the mask is applied to the top-of-stack registers, so
         /// limbs 0 and 1 pass through untouched.
-        pub fn and_mask160(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            N.before(self, .AND_MASK160, cursor, N.StackView.init(sp, t0, t1, t2, t3), gas);
-            const masked = fused_limb_ops.maskAddressLimbs(.{ t0, t1, t2, t3 });
-            const s = N.StackView.init(sp, masked[0], masked[1], masked[2], masked[3]);
-            return N.next(self, .AND_MASK160, cursor, s, gas);
-        }
+        pub fusion and_mask160(.AND_MASK160) |limbs: Limbs| => fused_limb_ops.maskAddressLimbs(limbs);
 
         /// PUSH_SHL_INLINE - Fused `PUSH shift; SHL` with the shift stored inline.
         /// The schedule builder stores a shift below 256 (`Dispatch.handleShiftFusion`),
         /// so the `shift >= 256` case of SHL cannot occur here.
-        pub fn push_shl_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            N.before(self, .PUSH_SHL_INLINE, cursor, N.StackView.init(sp, t0, t1, t2, t3), gas);
-            const shift: u8 = @truncate(cursor[1].push_inline.value);
-            const shifted = fused_limb_ops.shlLimbs(.{ t0, t1, t2, t3 }, shift);
-            const s = N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]);
-            return N.next(self, .PUSH_SHL_INLINE, cursor, s, gas);
-        }
+        pub fusion push_shl_inline(.PUSH_SHL_INLINE) |shift: u64, limbs: Limbs|
+            => fused_limb_ops.shlLimbs(limbs, @truncate(shift));
 
         /// PUSH_SHR_INLINE - Fused `PUSH shift; SHR` with the shift stored inline.
         /// The schedule builder stores a shift below 256 (`Dispatch.handleShiftFusion`),
         /// so the `shift >= 256` case of SHR cannot occur here.
-        pub fn push_shr_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            N.before(self, .PUSH_SHR_INLINE, cursor, N.StackView.init(sp, t0, t1, t2, t3), gas);
-            const shift: u8 = @truncate(cursor[1].push_inline.value);
-            const shifted = fused_limb_ops.shrLimbs(.{ t0, t1, t2, t3 }, shift);
-            const s = N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]);
-            return N.next(self, .PUSH_SHR_INLINE, cursor, s, gas);
-        }
+        pub fusion push_shr_inline(.PUSH_SHR_INLINE) |shift: u64, limbs: Limbs|
+            => fused_limb_ops.shrLimbs(limbs, @truncate(shift));
     };
 }
 

@@ -1,3 +1,4 @@
+// @guillotine-strict
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
@@ -5,28 +6,25 @@ const verified_ops = @import("../core/verified_ops.zig");
 
 /// Bitwise opcode handlers for the EVM stack frame.
 /// These are generic structs that return static handlers for a given FrameType.
+///
+/// Written in the Guillotine Zig DSL: each handler binds its stack inputs by name,
+/// top first, and its expression replaces them with one result word.
 pub fn Handlers(FrameType: type) type {
     return struct {
         pub const Error = FrameType.Error;
         pub const Dispatch = FrameType.Dispatch;
         pub const WordType = FrameType.WordType;
-        const dispatch_next = @import("dispatch_next.zig");
         const handler_abi = @import("../preprocessor/handler_abi.zig");
         const N = handler_abi.Native(FrameType);
 
         /// CLZ (0x1e), EIP-7939: replace one word with its leading-zero count.
         /// Available from Osaka; zero produces 256. Dispatch charges five gas.
-        pub fn clz(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
+        ///
+        /// A `.raw` handler: the hardfork gate and the underflow check run before the
+        /// pre-instruction hooks and halt without the post-instruction hook, which the
+        /// structured forms cannot express. Its stack effect is checked explicitly.
+        pub opcode clz(.CLZ, .raw) {
+            comptime FrameType.verifyOpcodeStackEffect(.CLZ, 1, 1);
             if (comptime FrameType.config.hardfork.isBefore(.OSAKA)) {
                 N.flush(self, s, 0);
                 return .invalid_opcode;
@@ -36,178 +34,43 @@ pub fn Handlers(FrameType: type) type {
                 N.flush(self, s, 0);
                 return .stack_underflow;
             }
-            N.before(self, .CLZ, cursor, s, gas);
+            N.before(self, .CLZ, cursor, s, _gas);
             // `verified_ops.clzFast` is the form the proofs cover (`clz_fast_equiv`): 256 for zero.
             s.set_top_unsafe(verified_ops.clzFast(s.peek_unsafe()));
-            return N.next(self, .CLZ, cursor, s, gas);
+            return N.next(self, .CLZ, cursor, s, _gas);
         }
 
         /// AND opcode (0x16) - Bitwise AND operation.
-        pub fn @"and"(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .AND, cursor, s, gas);
-
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return top & second;
-                }
-            }.op);
-
-            return N.next(self, .AND, cursor, s, gas);
-        }
+        pub opcode @"and"(.AND) |top, second| => top & second;
 
         /// OR opcode (0x17) - Bitwise OR operation.
-        pub fn @"or"(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .OR, cursor, s, gas);
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return top | second;
-                }
-            }.op);
-            return N.next(self, .OR, cursor, s, gas);
-        }
+        pub opcode @"or"(.OR) |top, second| => top | second;
 
         /// XOR opcode (0x18) - Bitwise XOR operation.
-        pub fn xor(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .XOR, cursor, s, gas);
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return top ^ second;
-                }
-            }.op);
-            return N.next(self, .XOR, cursor, s, gas);
-        }
+        pub opcode xor(.XOR) |top, second| => top ^ second;
 
         /// NOT opcode (0x19) - Bitwise NOT operation.
-        pub fn not(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .NOT, cursor, s, gas);
-            const value = s.peek_unsafe();
-            s.set_top_unsafe(~value);
-            return N.next(self, .NOT, cursor, s, gas);
-        }
+        pub opcode not(.NOT) |value| => ~value;
 
         /// BYTE opcode (0x1a) - Extract byte from word.
         /// Takes byte index from stack top, value from second position.
         /// Returns the byte at that index or 0 if index >= 32.
-        pub fn byte(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .BYTE, cursor, s, gas);
-            const byte_index = s.pop_unsafe(); // Top of stack - byte index
-            const value = s.peek_unsafe(); // Second from top - value to extract from
-            // `verified_ops.byteFast` is the form the proofs cover (`byte_fast_equiv`).
-            s.set_top_unsafe(verified_ops.byteFast(byte_index, value));
-            return N.next(self, .BYTE, cursor, s, gas);
-        }
+        /// `verified_ops.byteFast` is the form the proofs cover (`byte_fast_equiv`).
+        pub opcode byte(.BYTE) |byte_index, value| => verified_ops.byteFast(byte_index, value);
 
         /// SHL opcode (0x1b) - Shift left operation.
-        pub fn shl(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SHL, cursor, s, gas);
-            const shift = s.pop_unsafe(); // Top of stack - shift amount
-            const value = s.peek_unsafe(); // Second from top - value to shift
-            const result = if (shift >= 256) 0 else value << @intCast(shift);
-            s.set_top_unsafe(result);
-            return N.next(self, .SHL, cursor, s, gas);
-        }
+        /// `shift` is the top of the stack, `value` the word below it.
+        pub opcode shl(.SHL) |shift, value| => if (shift >= 256) 0 else value << @intCast(shift);
 
         /// SHR opcode (0x1c) - Logical shift right operation.
-        pub fn shr(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SHR, cursor, s, gas);
-            const shift = s.pop_unsafe(); // Top of stack - shift amount
-            const value = s.peek_unsafe(); // Second from top - value to shift
-            const result = if (shift >= 256) 0 else value >> @intCast(shift);
-            s.set_top_unsafe(result);
-            return N.next(self, .SHR, cursor, s, gas);
-        }
+        /// `shift` is the top of the stack, `value` the word below it.
+        pub opcode shr(.SHR) |shift, value| => if (shift >= 256) 0 else value >> @intCast(shift);
 
         /// SAR opcode (0x1d) - Arithmetic shift right operation.
         /// Preserves the sign bit during shift.
-        pub fn sar(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SAR, cursor, s, gas);
-            const shift = s.pop_unsafe(); // Top of stack - shift amount
-            const value = s.peek_unsafe(); // Second from top - value to shift
-            // `verified_ops.sarFast` is the branchless form the proofs cover (`sar_branchless_equiv`):
-            // clamping the shift to 255 yields all sign bits for any shift >= 256.
-            s.set_top_unsafe(verified_ops.sarFast(shift, value));
-            return N.next(self, .SAR, cursor, s, gas);
-        }
+        /// `verified_ops.sarFast` is the branchless form the proofs cover (`sar_branchless_equiv`):
+        /// clamping the shift to 255 yields all sign bits for any shift >= 256.
+        pub opcode sar(.SAR) |shift, value| => verified_ops.sarFast(shift, value);
     };
 }
 

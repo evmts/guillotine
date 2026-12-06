@@ -1,3 +1,4 @@
+// @guillotine-strict
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
@@ -25,19 +26,8 @@ pub fn Handlers(FrameType: type) type {
         /// entering the target block here (`takeStaticJump`).
         /// The cursor points to: [0] = handler, [1] = jump_static metadata,
         /// [2] = jump_dest metadata of the target block.
-        pub fn jump_to_static_location(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            const s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .JUMP_TO_STATIC_LOCATION, cursor, s, gas);
-            return Jump.takeStaticJump(self, .JUMP_TO_STATIC_LOCATION, staticTarget(cursor[1]), cursor[2].jump_dest, s, gas);
+        pub fusion jump_to_static_location(.JUMP_TO_STATIC_LOCATION) || -> void {
+            return Jump.takeStaticJump(self, .JUMP_TO_STATIC_LOCATION, staticTarget(cursor[1]), cursor[2].jump_dest, s, _gas);
         }
 
         /// Conditionally jump to a statically known location without a jump table
@@ -45,59 +35,29 @@ pub fn Handlers(FrameType: type) type {
         /// The cursor points to: [0] = handler, [1] = jump_static metadata,
         /// [2] = jump_dest metadata of the target block, [3] = jump_dest metadata of
         /// the fall-through block.
-        pub fn jumpi_to_static_location(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .JUMPI_TO_STATIC_LOCATION, cursor, s, gas);
-            const condition = s.pop_unsafe();
+        pub fusion jumpi_to_static_location(.JUMPI_TO_STATIC_LOCATION) |condition| -> void {
             if (condition != 0) {
-                return Jump.takeStaticJump(self, .JUMPI_TO_STATIC_LOCATION, staticTarget(cursor[1]), cursor[2].jump_dest, s, gas);
+                return Jump.takeStaticJump(self, .JUMPI_TO_STATIC_LOCATION, staticTarget(cursor[1]), cursor[2].jump_dest, s, _gas);
             }
-            return Jump.fallThroughStaticJump(self, .JUMPI_TO_STATIC_LOCATION, cursor, cursor[3].jump_dest, s, gas);
+            return Jump.fallThroughStaticJump(self, .JUMPI_TO_STATIC_LOCATION, cursor, cursor[3].jump_dest, s, _gas);
         }
 
         /// INVALID_JUMP_TARGET - where a static jump to a non-JUMPDEST lands. Invalid
         /// targets in unreachable code are legal, so preprocessing points such jumps here
         /// and the error surfaces only when the jump is taken. It maps to no bytecode
         /// instruction: the jump handler already stepped MinimalEvm through the failed JUMP.
-        pub fn invalid_jump_target(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            _ = cursor;
-            return N.exit(self, .INVALID_JUMP_TARGET, N.StackView.init(sp, t0, t1, t2, t3), gas, .invalid_jump);
+        /// `.no_trace` for that reason: it runs no pre-instruction hooks.
+        pub fusion invalid_jump_target(.INVALID_JUMP_TARGET, .no_trace) || -> void {
+            halt .invalid_jump;
         }
 
         /// BLOCK_BEGIN - start of a basic block reached by falling through a non-taken JUMPI
         /// or a gas-observing instruction. It maps to no bytecode instruction. Like JUMPDEST
         /// it charges the block's static gas and validates the block's stack bounds in one
-        /// shot, but it charges no gas of its own.
-        pub fn block_begin(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            const stack_view = N.StackView.init(sp, t0, t1, t2, t3);
-            return Jump.enterBlock(self, .BLOCK_BEGIN, cursor, stack_view, gas);
+        /// shot, but it charges no gas of its own. A `.raw` handler: `Jump.enterBlock`
+        /// runs the pre-instruction hooks itself.
+        pub fusion block_begin(.BLOCK_BEGIN, .raw) {
+            return Jump.enterBlock(self, .BLOCK_BEGIN, cursor, s, _gas);
         }
     };
 }

@@ -1,3 +1,4 @@
+// @guillotine-strict
 const std = @import("std");
 const builtin = @import("builtin");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
@@ -31,46 +32,33 @@ pub fn Handlers(FrameType: type) type {
         /// The handler does not check the stack depth: the entry of the basic block
         /// that contains this JUMP validated the block's deepest stack access, and
         /// JUMP's one input is part of it (`Iterator.calculateBlockInfo`).
-        pub fn jump(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .JUMP, cursor, s, gas);
+        ///
+        /// A `.raw` handler: hooked builds assert the validated depth before the pop,
+        /// which a consuming `|dest| -> void` handler would run after it. The stack
+        /// effect is checked against `OPCODE_INFO` explicitly instead.
+        pub opcode jump(.JUMP, .raw) {
+            comptime FrameType.verifyOpcodeStackEffect(.JUMP, 1, 0);
+            N.before(self, .JUMP, cursor, s, _gas);
             if (comptime N.traced) (&self.getEvm().tracer).assert(s.size(self) >= 1, "JUMP: block entry must have validated one stack item");
             const dest = s.pop_unsafe();
-            const target = resolve(self, dest) orelse return N.exit(self, .JUMP, s, gas, .invalid_jump);
-            return N.jump(self, .JUMP, target, s, gas);
+            const target = resolve(self, dest) orelse halt .invalid_jump;
+            jump target;
         }
 
         /// JUMPI opcode (0x57) - Conditional jump.
         /// Pops destination and condition from stack.
         /// Jumps to destination if condition is non-zero, otherwise continues to next instruction.
-        /// As for JUMP, block entry validated the two stack inputs.
-        pub fn jumpi(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .JUMPI, cursor, s, gas);
+        /// As for JUMP, block entry validated the two stack inputs, and the handler is
+        /// `.raw` so the depth assertion of hooked builds runs before the pops.
+        pub opcode jumpi(.JUMPI, .raw) {
+            comptime FrameType.verifyOpcodeStackEffect(.JUMPI, 2, 0);
+            N.before(self, .JUMPI, cursor, s, _gas);
             if (comptime N.traced) (&self.getEvm().tracer).assert(s.size(self) >= 2, "JUMPI: block entry must have validated two stack items");
             const dest = s.pop_unsafe();
             const condition = s.pop_unsafe();
-            if (condition == 0) return N.next(self, .JUMPI, cursor, s, gas);
-            const target = resolve(self, dest) orelse return N.exit(self, .JUMPI, s, gas, .invalid_jump);
-            return N.jump(self, .JUMPI, target, s, gas);
+            if (condition == 0) return N.next(self, .JUMPI, cursor, s, _gas);
+            const target = resolve(self, dest) orelse halt .invalid_jump;
+            jump target;
         }
 
         /// Outcome of entering a basic block: the gas left after its static charge, or
@@ -225,17 +213,10 @@ pub fn Handlers(FrameType: type) type {
 
         /// JUMPDEST opcode (0x5b) - Mark valid jump destination.
         /// It is also the gas consumption and stack validation point for its basic block.
-        pub fn jumpdest(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            return enterBlock(self, .JUMPDEST, cursor, N.StackView.init(sp, t0, t1, t2, t3), gas);
+        /// A `.raw` handler: `enterBlock` runs the pre-instruction hooks itself and
+        /// continues with the gas left after the block charge.
+        pub opcode jumpdest(.JUMPDEST, .raw) {
+            return enterBlock(self, .JUMPDEST, cursor, s, _gas);
         }
     };
 }

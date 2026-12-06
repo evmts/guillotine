@@ -724,7 +724,7 @@ test "EvmConfig - precompile overrides" {
 }
 
 test "EvmConfig - disabled precompiles and custom bytecode size limits" {
-    const kzg_addr = Address.fromU256(0x0A);
+    const kzg_addr = comptime Address.fromU256(0x0A);
     const config = comptime EvmConfig{
         .max_bytecode_size = 32_768,
         .max_initcode_size = 49_152,

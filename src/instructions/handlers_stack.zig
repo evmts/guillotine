@@ -1,3 +1,4 @@
+// @guillotine-strict
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
@@ -8,6 +9,10 @@ const UnifiedOpcode = @import("../opcodes/opcode.zig").UnifiedOpcode;
 ///
 /// Basic-block entry validation (first block, JUMPDEST, BLOCK_BEGIN) guarantees the
 /// stack bounds for every instruction in the block, so these handlers do not check them.
+///
+/// POP and PUSH0 are written in the Guillotine Zig DSL. The PUSHn, DUPn and SWAPn
+/// handlers stay plain Zig: each factory builds its handler for a comptime-computed
+/// opcode, and a DSL `opcode` declaration names its opcode with a literal tag.
 pub fn Handlers(FrameType: type) type {
     return struct {
         pub const Error = FrameType.Error;
@@ -17,38 +22,10 @@ pub fn Handlers(FrameType: type) type {
         const N = handler_abi.Native(FrameType);
 
         /// POP opcode (0x50) - Remove item from stack.
-        pub fn pop(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .POP, cursor, s, gas);
-            _ = s.pop_unsafe();
-            return N.next(self, .POP, cursor, s, gas);
-        }
+        pub opcode pop(.POP) |_| -> void {}
 
         /// PUSH0 opcode (0x5f) - Push 0 onto stack.
-        pub fn push0(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH0, cursor, s, gas);
-            s.push_unsafe(0);
-            return N.next(self, .PUSH0, cursor, s, gas);
-        }
+        pub opcode push0(.PUSH0) || => 0;
 
         fn pushLimbsHandler(comptime limbs: u8) FrameType.OpcodeHandler {
             const push_base = @backingInt(UnifiedOpcode.PUSH1);

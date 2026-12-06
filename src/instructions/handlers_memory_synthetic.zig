@@ -1,3 +1,4 @@
+// @guillotine-strict
 const std = @import("std");
 const verified_ops = @import("../core/verified_ops.zig");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
@@ -18,66 +19,42 @@ pub fn Handlers(FrameType: type) type {
 
         // As in handlers_memory.zig: the native handlers take the in-bounds case inline
         // and tail-call the general handler for expansion, gas, and errors.
+        //
+        // The native handlers are `.raw` DSL fusions: the bounds test runs before the
+        // pre-instruction hooks, and the general handlers run those hooks themselves.
+        // The general handlers are step functions adapted by `handler_abi.wrap`, not
+        // register-ABI handlers, so they stay plain Zig and are tail-called directly.
         const push_mload_inline_general_handler = handler_abi.wrap(FrameType, push_mload_inline_general);
         const push_mstore_inline_general_handler = handler_abi.wrap(FrameType, push_mstore_inline_general);
         const push_mstore8_inline_general_handler = handler_abi.wrap(FrameType, push_mstore8_inline_general);
 
         /// PUSH_MLOAD_INLINE - Fused PUSH+MLOAD with inline offset (fits in 8 bytes).
-        pub fn push_mload_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+        pub fusion push_mload_inline(.PUSH_MLOAD_INLINE, .raw) {
             if (self.memory.word_in_bounds(cursor[1].push_inline.value)) {
                 @branchHint(.likely);
                 const word = self.memory.word_ptr_unchecked(cursor[1].push_inline.value);
-                var s = N.StackView.init(sp, t0, t1, t2, t3);
-                N.before(self, .PUSH_MLOAD_INLINE, cursor, s, gas);
+                N.before(self, .PUSH_MLOAD_INLINE, cursor, s, _gas);
                 s.push_unsafe(@truncate(memory_mod.loadWordBigEndian(word)));
-                return N.next(self, .PUSH_MLOAD_INLINE, cursor, s, gas);
+                return N.next(self, .PUSH_MLOAD_INLINE, cursor, s, _gas);
             }
-            return @call(handler_abi.tail_mod, push_mload_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, push_mload_inline_general_handler, .{ self, cursor, sp, _gas, t0, t1, t2, t3 });
         }
 
         /// PUSH_MSTORE_INLINE - Fused PUSH+MSTORE with inline offset (fits in 8 bytes).
-        pub fn push_mstore_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+        pub fusion push_mstore_inline(.PUSH_MSTORE_INLINE, .raw) {
             if (self.memory.word_in_bounds(cursor[1].push_inline.value)) {
                 @branchHint(.likely);
                 const word = self.memory.word_ptr_unchecked(cursor[1].push_inline.value);
-                var s = N.StackView.init(sp, t0, t1, t2, t3);
-                N.before(self, .PUSH_MSTORE_INLINE, cursor, s, gas);
+                N.before(self, .PUSH_MSTORE_INLINE, cursor, s, _gas);
                 memory_mod.storeWordBigEndian(word, s.pop_unsafe());
-                return N.next(self, .PUSH_MSTORE_INLINE, cursor, s, gas);
+                return N.next(self, .PUSH_MSTORE_INLINE, cursor, s, _gas);
             }
-            return @call(handler_abi.tail_mod, N.outlined(&push_mstore_inline_grow), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            tailcall push_mstore_inline_grow;
         }
 
         /// Outlined fast path for `PUSH_MSTORE_INLINE` past the current memory end
         /// (notably `PUSH0; MSTORE` and Solidity's `PUSH1 0x40; MSTORE` prologue).
-        fn push_mstore_inline_grow(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+        fusion push_mstore_inline_grow(.PUSH_MSTORE_INLINE, .raw, .outlined) {
             if (comptime !N.traced) grown: {
                 const offset: u64 = cursor[1].push_inline.value;
                 if (offset > MEMORY_LIMIT - 32) break :grown;
@@ -85,40 +62,29 @@ pub fn Handlers(FrameType: type) type {
                 const end = offset_usize + 32;
                 const cost = self.memory.get_expansion_cost(end);
                 const gas_after = if (comptime FrameType.gas_checks_disabled)
-                    gas
+                    _gas
                 else
-                    verified_ops.chargeGasChecked(FrameType.GasType, gas, cost) orelse break :grown;
+                    verified_ops.chargeGasChecked(FrameType.GasType, _gas, cost) orelse break :grown;
                 if (!self.memory.growWithinCapacityForWordWrite(offset_usize)) {
                     self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch break :grown;
                     if (!self.memory.word_in_bounds(offset)) break :grown;
                 }
-                var s = N.StackView.init(sp, t0, t1, t2, t3);
                 memory_mod.storeWordBigEndian(self.memory.word_ptr_unchecked(offset), s.pop_unsafe());
                 return N.next(self, .PUSH_MSTORE_INLINE, cursor, s, gas_after);
             }
-            return @call(handler_abi.tail_mod, push_mstore_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, push_mstore_inline_general_handler, .{ self, cursor, sp, _gas, t0, t1, t2, t3 });
         }
 
         /// PUSH_MSTORE8_INLINE - Fused PUSH+MSTORE8 with inline offset (fits in 8 bytes).
-        pub fn push_mstore8_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+        pub fusion push_mstore8_inline(.PUSH_MSTORE8_INLINE, .raw) {
             if (self.memory.byte_in_bounds(cursor[1].push_inline.value)) {
                 @branchHint(.likely);
                 const byte = self.memory.byte_ptr_unchecked(cursor[1].push_inline.value);
-                var s = N.StackView.init(sp, t0, t1, t2, t3);
-                N.before(self, .PUSH_MSTORE8_INLINE, cursor, s, gas);
+                N.before(self, .PUSH_MSTORE8_INLINE, cursor, s, _gas);
                 byte.* = @truncate(s.pop_unsafe());
-                return N.next(self, .PUSH_MSTORE8_INLINE, cursor, s, gas);
+                return N.next(self, .PUSH_MSTORE8_INLINE, cursor, s, _gas);
             }
-            return @call(handler_abi.tail_mod, push_mstore8_inline_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+            return @call(handler_abi.tail_mod, push_mstore8_inline_general_handler, .{ self, cursor, sp, _gas, t0, t1, t2, t3 });
         }
 
         /// PUSH_MEMORY_OUT_OF_BOUNDS - Fused `PUSH offset; MLOAD`, `PUSH offset; MSTORE` or
@@ -127,19 +93,8 @@ pub fn Handlers(FrameType: type) type {
         /// No memory can be that large, and the unfused MLOAD, MSTORE and MSTORE8 all
         /// halt with OutOfBounds on such an offset before they charge any dynamic gas.
         /// This handler halts the same way. It reads no metadata and no stack item.
-        pub fn push_memory_out_of_bounds(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            const s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_MEMORY_OUT_OF_BOUNDS, cursor, s, gas);
-            return N.exit(self, .PUSH_MEMORY_OUT_OF_BOUNDS, s, gas, .out_of_bounds);
+        pub fusion push_memory_out_of_bounds(.PUSH_MEMORY_OUT_OF_BOUNDS) || -> void {
+            halt .out_of_bounds;
         }
 
         /// Memory never grows past this many bytes: the frame's configured memory limit,

@@ -654,6 +654,25 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             (&self.getEvm().tracer).after_complete(self, opcode);
         }
 
+        /// Comptime stack-effect verification invoked automatically by every lowered `opcode` handler.
+        /// A regular opcode whose DSL handler binds `inputs` stack words and produces `outputs`
+        /// results must match `OPCODE_INFO`; a mismatch is a compile error. Synthetic opcodes
+        /// have no `OPCODE_INFO` entry and are not checked.
+        pub fn verifyOpcodeStackEffect(
+            comptime op: Dispatch.UnifiedOpcode,
+            comptime inputs: usize,
+            comptime outputs: usize,
+        ) void {
+            if (comptime !op.isRegular()) return;
+            const info = comptime opcode_data.OPCODE_INFO[@backingInt(op.toOpcode())];
+            if (comptime (info.stack_inputs != inputs or info.stack_outputs != outputs)) {
+                @compileError(std.fmt.comptimePrint(
+                    "opcode .{s} expects ({d} inputs, {d} outputs) per OPCODE_INFO, got ({d}, {d})",
+                    .{ @tagName(op), info.stack_inputs, info.stack_outputs, inputs, outputs },
+                ));
+            }
+        }
+
         const PrintColors = struct {
             const reset = "\x1b[0m";
             const bold = "\x1b[1m";

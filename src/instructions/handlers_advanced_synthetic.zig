@@ -1,3 +1,4 @@
+// @guillotine-strict
 /// Fusion handlers for three-opcode patterns.
 ///
 /// Every handler here is emitted by the schedule builder (`dispatch.zig`):
@@ -8,6 +9,11 @@
 /// None of them touches memory. The block entry already charged the static gas of
 /// the fused instructions and validated the stack bounds; the fused conditional jumps
 /// then enter their successor block themselves, like the other static jumps.
+///
+/// ISZERO_JUMPI and PUSH_ADD_DUP1_INLINE are written in the Guillotine Zig DSL. The
+/// wide PUSH_ADD_DUP1 and the compare-and-branch factories stay plain Zig: each builds
+/// its handler for a comptime `synthetic` opcode, and a DSL `fusion` declaration names
+/// its opcode with a literal tag.
 const std = @import("std");
 const OpcodeSynthetic = @import("../opcodes/opcode_synthetic.zig").OpcodeSynthetic;
 const fused_limb_ops = @import("fused_limb_ops.zig");
@@ -24,44 +30,20 @@ pub fn Handlers(FrameType: type) type {
 
         /// ISZERO_JUMPI - Combined zero check and conditional jump
         /// Replaces ISZERO, PUSH target, JUMPI with a single operation
-        pub fn iszero_jumpi(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .ISZERO_JUMPI, cursor, s, gas);
-            const value = s.pop_unsafe();
+        pub fusion iszero_jumpi(.ISZERO_JUMPI) |value| -> void {
             // Either way the successor block is entered here, from the metadata stored
             // with the jump: cursor[3] for the fall-through block, cursor[2] for the
             // target block. cursor[1] is the statically resolved target: the first
             // instruction after the JUMPDEST, or the invalid-jump item when the target
             // is not a JUMPDEST.
-            if (value != 0) return Jump.fallThroughStaticJump(self, .ISZERO_JUMPI, cursor, cursor[3].jump_dest, s, gas);
+            if (value != 0) return Jump.fallThroughStaticJump(self, .ISZERO_JUMPI, cursor, cursor[3].jump_dest, s, _gas);
             const target: [*]const Dispatch.Item = @ptrCast(@alignCast(cursor[1].jump_static.dispatch));
-            return Jump.takeStaticJump(self, .ISZERO_JUMPI, target, cursor[2].jump_dest, s, gas);
+            return Jump.takeStaticJump(self, .ISZERO_JUMPI, target, cursor[2].jump_dest, s, _gas);
         }
 
         /// PUSH_ADD_DUP1_INLINE - `PUSH v; ADD; DUP1` with `v` stored inline (fits 64 bits).
-        pub fn push_add_dup1_inline(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .PUSH_ADD_DUP1_INLINE, cursor, s, gas);
-            push_add_dup1(&s, cursor[1].push_inline.value);
-            return N.next(self, .PUSH_ADD_DUP1_INLINE, cursor, s, gas);
+        pub fusion push_add_dup1_inline(.PUSH_ADD_DUP1_INLINE) |push_value: u64| -> void {
+            push_add_dup1(&s, push_value);
         }
 
         /// The handler of `PUSH v; ADD; DUP1` with `v` wider than 64 bits

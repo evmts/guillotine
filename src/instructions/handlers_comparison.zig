@@ -1,150 +1,48 @@
+// @guillotine-strict
 const std = @import("std");
 const FrameConfig = @import("../frame/frame_config.zig").FrameConfig;
 const log = @import("../log.zig");
 
 /// Comparison opcode handlers for the EVM stack frame.
 /// These are generic structs that return static handlers for a given FrameType.
+///
+/// Written in the Guillotine Zig DSL: each handler binds its stack inputs by name,
+/// top first, and its expression replaces them with one result word.
 pub fn Handlers(FrameType: type) type {
     return struct {
         pub const Error = FrameType.Error;
         pub const Dispatch = FrameType.Dispatch;
         pub const WordType = FrameType.WordType;
-        const dispatch_next = @import("dispatch_next.zig");
         const handler_abi = @import("../preprocessor/handler_abi.zig");
         const N = handler_abi.Native(FrameType);
 
+        /// The stack word reinterpreted as a two's complement integer.
+        const SignedWord = @Int(.signed, @bitSizeOf(WordType));
+
         /// LT opcode (0x10) - Less than comparison.
-        pub fn lt(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .LT, cursor, s, gas);
-            // EVM: pops a (top), then b (second); pushes (a < b)
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return @intFromBool(top < second);
-                }
-            }.op);
-            return N.next(self, .LT, cursor, s, gas);
-        }
+        /// EVM: pops a (top), then b (second); pushes (a < b).
+        pub opcode lt(.LT) |top, second| => @intFromBool(top < second);
 
         /// GT opcode (0x11) - Greater than comparison.
-        pub fn gt(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .GT, cursor, s, gas);
-            // EVM: pops a (top), then b (second); pushes (a > b)
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return @intFromBool(top > second);
-                }
-            }.op);
-            return N.next(self, .GT, cursor, s, gas);
-        }
+        /// EVM: pops a (top), then b (second); pushes (a > b).
+        pub opcode gt(.GT) |top, second| => @intFromBool(top > second);
 
         /// SLT opcode (0x12) - Signed less than comparison.
-        pub fn slt(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SLT, cursor, s, gas);
-            const a = s.pop_unsafe(); // Top of stack (second pushed value)
-            const b = s.peek_unsafe(); // Second from top (first pushed value)
-            const a_signed = @as(@Int(.signed, @bitSizeOf(WordType)), @bitCast(a));
-            const b_signed = @as(@Int(.signed, @bitSizeOf(WordType)), @bitCast(b));
-            // EVM: pops a (top), then b; pushes (a < b) with signed comparison
-            const result: WordType = @intFromBool(a_signed < b_signed);
-            s.set_top_unsafe(result);
-            return N.next(self, .SLT, cursor, s, gas);
-        }
+        /// EVM: pops a (top), then b; pushes (a < b) with signed comparison.
+        pub opcode slt(.SLT) |a, b|
+            => @intFromBool(@as(SignedWord, @bitCast(a)) < @as(SignedWord, @bitCast(b)));
 
         /// SGT opcode (0x13) - Signed greater than comparison.
-        pub fn sgt(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .SGT, cursor, s, gas);
-            const a = s.pop_unsafe(); // Top of stack (second pushed value)
-            const b = s.peek_unsafe(); // Second from top (first pushed value)
-            const a_signed = @as(@Int(.signed, @bitSizeOf(WordType)), @bitCast(a));
-            const b_signed = @as(@Int(.signed, @bitSizeOf(WordType)), @bitCast(b));
-            // EVM: pops a (top), then b; pushes (a > b) with signed comparison
-            const result: WordType = @intFromBool(a_signed > b_signed);
-            s.set_top_unsafe(result);
-            return N.next(self, .SGT, cursor, s, gas);
-        }
+        /// EVM: pops a (top), then b; pushes (a > b) with signed comparison.
+        pub opcode sgt(.SGT) |a, b|
+            => @intFromBool(@as(SignedWord, @bitCast(a)) > @as(SignedWord, @bitCast(b)));
 
         /// EQ opcode (0x14) - Equality comparison.
-        pub fn eq(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .EQ, cursor, s, gas);
-
-            // EVM: pops top, then second, and pushes (top == second)
-            s.binary_op_unsafe(struct {
-                fn op(top: WordType, second: WordType) WordType {
-                    return @intFromBool(top == second);
-                }
-            }.op);
-
-            return N.next(self, .EQ, cursor, s, gas);
-        }
+        /// EVM: pops top, then second, and pushes (top == second).
+        pub opcode eq(.EQ) |top, second| => @intFromBool(top == second);
 
         /// ISZERO opcode (0x15) - Check if value is zero.
-        pub fn iszero(
-            self: *FrameType,
-            cursor: [*]const Dispatch.Item,
-            sp: [*]WordType,
-            gas: FrameType.GasType,
-            t0: u64,
-            t1: u64,
-            t2: u64,
-            t3: u64,
-        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
-            var s = N.StackView.init(sp, t0, t1, t2, t3);
-            N.before(self, .ISZERO, cursor, s, gas);
-            const value = s.peek_unsafe();
-            const result: WordType = @intFromBool(value == 0);
-            s.set_top_unsafe(result);
-            return N.next(self, .ISZERO, cursor, s, gas);
-        }
+        pub opcode iszero(.ISZERO) |value| => @intFromBool(value == 0);
     };
 }
 
