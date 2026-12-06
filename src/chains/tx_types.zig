@@ -116,6 +116,8 @@ pub const ExecutionReceipt = struct {
     base_fee_paid: u256,
     priority_fee_paid: u256,
     blob_fee_paid: u256 = 0,
+    l1_fee_paid: u256 = 0,
+    operator_fee_paid: u256 = 0,
     created_address: ?Address = null,
     output: []u8 = &.{},
 

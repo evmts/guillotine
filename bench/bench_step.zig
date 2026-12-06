@@ -897,6 +897,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) ink_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const ink_bridge_step = b.step("bench-chain-ink-bridge", "Build libguillotine_ink_bench shared library for cross-EVM comparison");
     ink_bridge_step.dependOn(&b.addInstallArtifact(ink_bridge_lib, .{}).step);
+
+    const mantle_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/mantle/bench_mantle.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    mantle_bench_mod.addImport("evm", evm);
+    mantle_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        mantle_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const mantle_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-mantle",
+        .root_module = mantle_bench_mod,
+        .use_llvm = true,
+    });
+    mantle_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) mantle_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const mantle_bench_run = b.addRunArtifact(mantle_bench_exe);
+    mantle_bench_run.setCwd(repository);
+    mantle_bench_run.has_side_effects = true;
+    mantle_bench_run.addPassthruArgs();
+    const mantle_bench_step = b.step("bench-chain-mantle", "Run Mantle multi-config benchmark (ReleaseFast)");
+    mantle_bench_step.dependOn(&mantle_bench_run.step);
+    chains_bench_step.dependOn(&mantle_bench_run.step);
+
+    const mantle_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/mantle/guillotine_mantle_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    mantle_bridge_mod.addImport("evm", evm);
+    mantle_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        mantle_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const mantle_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_mantle_bench",
+        .linkage = .dynamic,
+        .root_module = mantle_bridge_mod,
+        .use_llvm = true,
+    });
+    mantle_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) mantle_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const mantle_bridge_step = b.step("bench-chain-mantle-bridge", "Build libguillotine_mantle_bench shared library for cross-EVM comparison");
+    mantle_bridge_step.dependOn(&b.addInstallArtifact(mantle_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

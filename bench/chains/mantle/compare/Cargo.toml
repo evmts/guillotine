@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "mantle-compare"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+revm = { git = "https://github.com/bluealloy/revm", rev = "61eb0f231227", features = ["std", "secp256k1", "blst", "c-kzg", "portable", "asm-keccak"] }
+op-revm = { version = "=20.0.0", default-features = false, features = ["std"] }
+hex = "0.4"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "thin"
+codegen-units = 1

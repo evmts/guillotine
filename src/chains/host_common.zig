@@ -48,7 +48,7 @@ fn hasNonEmptyCode(acc: Account) bool {
         !std.mem.eql(u8, &acc.code_hash, &primitives.EMPTY_CODE_HASH);
 }
 
-fn creditAccount(db: *Database, addr: Address, amount: u256) !void {
+pub fn creditAccount(db: *Database, addr: Address, amount: u256) !void {
     if (amount == 0) return;
     var acc = (try db.get_account(addr.bytes)) orelse Account.zero();
     acc.balance = std.math.add(u256, acc.balance, amount) catch return error.BalanceOverflow;
@@ -200,12 +200,16 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             const effective_price = try tx.fee.effectiveGasPrice(self.block.base_fee);
             const is_create = tx.to == null;
             const eips = config.eips;
-            const tokens = eips.tokens_in_calldata(tx.input);
-            const calldata_gas = eips.calldata_gas_cost(tokens, is_create, tx.input.len);
+            const data = if (@hasDecl(Hooks, "intrinsicInput")) Hooks.intrinsicInput(self, tx) else tx.input;
+            const tokens = eips.tokens_in_calldata(data);
+            const calldata_gas = eips.calldata_gas_cost(tokens, is_create, data.len);
             const intrinsic_wide = @as(u128, eips.intrinsic_gas_cost(is_create)) +
                 calldata_gas +| (self.list_gas orelse tx_types.listIntrinsicGas(tx));
             const floor = eips.floor_gas_cost(tokens);
-            if (tx.gas_limit < intrinsic_wide or tx.gas_limit < floor) return error.IntrinsicGasTooLow;
+            if (intrinsic_wide > std.math.maxInt(u64)) return error.IntrinsicGasTooLow;
+            if (comptime @hasDecl(Hooks, "gasBudget")) {
+                _ = try Hooks.gasBudget(self, tx.gas_limit, @intCast(intrinsic_wide), floor);
+            } else if (tx.gas_limit < intrinsic_wide or tx.gas_limit < floor) return error.IntrinsicGasTooLow;
             if (comptime spec.hardfork.isAtLeast(.SHANGHAI)) {
                 if (is_create and tx.input.len > spec.max_initcode_size) return error.CreateInitCodeSizeLimit;
             }
@@ -344,6 +348,11 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                     try creditAccount(self.database, collector_addr, settlement.base_fee_paid);
                 },
             }
+            try self.prune(succeeded);
+            return settlement;
+        }
+
+        pub fn prune(self: *Self, succeeded: bool) !void {
             if (succeeded) {
                 if (comptime @hasDecl(Hooks, "afterSettlement")) try Hooks.afterSettlement(self);
                 var iter = self.vm.self_destruct.iterator();
@@ -356,7 +365,6 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                     if (acc.is_empty()) try self.database.delete_account(addr.bytes);
                 }
             }
-            return settlement;
         }
 
         /// Execute one validated user transaction with exact fee settlement and snapshot hygiene.
@@ -390,7 +398,10 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 0;
             try self.vm.warmDelegatedTarget(tx.to);
 
-            const execution_gas = tx.gas_limit - v.intrinsic_gas;
+            const execution_gas = if (comptime @hasDecl(Hooks, "gasBudget"))
+                try Hooks.gasBudget(self, tx.gas_limit, v.intrinsic_gas, v.floor_gas)
+            else
+                tx.gas_limit - v.intrinsic_gas;
             const params: evm.CallParams = if (tx.to) |to|
                 .{ .call = .{
                     .caller = tx.sender,
@@ -429,7 +440,9 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 raw_used,
                 exec_refund +| auth_refund,
             );
-            const gas_used = if (comptime spec.gas_accounting == .cosmos_ethermint) blk: {
+            const gas_used = if (comptime @hasDecl(Hooks, "gasUsed"))
+                Hooks.gasUsed(self, tx.gas_limit, res.gas_left, exec_refund +| auth_refund, v.floor_gas)
+            else if (comptime spec.gas_accounting == .cosmos_ethermint) blk: {
                 const minimum: u64 = @intCast(@as(u128, tx.gas_limit) * self.block.min_gas_multiplier /
                     tx_types.fee_market_decimal_scale);
                 const measured = if (self.block.bill_pre_refund_gas) raw_used else raw_used - capped_refund;

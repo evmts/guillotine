@@ -1,6 +1,15 @@
 //! Unit test aggregator for pure chain consensus modules (`zig build test-chains`).
 
 comptime {
+    _ = @import("mantle/mod.zig");
+    _ = @import("mantle/meta.zig");
+    _ = @import("mantle/rollup.zig");
+    _ = @import("mantle/fees.zig");
+    _ = @import("mantle/hardforks.zig");
+    _ = @import("mantle/system_contracts.zig");
+    _ = @import("mantle/eip1559.zig");
+    _ = @import("mantle/config.zig");
+    _ = @import("mantle/precompiles.zig");
     _ = @import("gnosis/mod.zig");
     _ = @import("mod.zig");
     _ = @import("chain_spec.zig");

@@ -89,3 +89,12 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chain
 ```
 
 `bench_ink.zig` covers four-vault fee settlement, the FastLZ L1 data fee on 1 KiB of calldata, the Jovian operator fee, a minting `0x7E` deposit, RIP-7212 `P256VERIFY` and a contract deployment. The comparator runs `op-revm` at Isthmus and Jovian in two configurations (fresh EVM reading `L1Block` storage per transaction; persistent EVM with pre-analyzed bytecode and the block's `L1BlockInfo` loaded once) and compares gas, the sender balance, the four fee vaults and storage.
+
+## Mantle (5000)
+
+Run `zig build bench-chain-mantle` for all seven Arsia profiles. Add `-- --json` for machine-readable medians. The native comparator uses revm fresh and persistent contexts with OP-revm Fjord compression and Mantle MNT settlement. Both runners use the same signed transactions, including a revert, a sender-balance read during execution and a 512-byte calldata payload.
+
+```sh
+zig build bench-chain-mantle-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --locked --manifest-path bench/chains/mantle/compare/Cargo.toml
+```

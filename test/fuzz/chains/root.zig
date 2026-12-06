@@ -2,6 +2,7 @@
 
 pub const gnosis = @import("gnosis_fuzz.zig");
 pub const cronos_fuzz = @import("cronos_fuzz.zig");
+pub const mantle = @import("mantle_fuzz.zig");
 pub const polygon_fuzz = @import("polygon_fuzz.zig");
 pub const hyperevm_fuzz = @import("hyperevm_fuzz.zig");
 pub const avalanche_fuzz = @import("avalanche_fuzz.zig");
@@ -14,6 +15,7 @@ pub const tempo_fuzz = @import("tempo_fuzz.zig");
 pub const ink_fuzz = @import("ink_fuzz.zig");
 
 test {
+    _ = mantle;
     _ = polygon_fuzz;
     _ = hyperevm_fuzz;
     _ = avalanche_fuzz;

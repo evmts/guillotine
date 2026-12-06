@@ -230,6 +230,14 @@ const CHAIN_TARGETS = blk: {
             .{ .name = "chain_cronos_profiles", .weight = 8, .max_len = 128, .func = chains_fuzz.cronos_fuzz.fuzzCronosProfiles },
         });
     }
+    if (chainEnabled("mantle")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_mantle_schedule", .weight = 5, .max_len = 64, .func = chains_fuzz.mantle.schedule },
+            .{ .name = "chain_mantle_dataFee", .weight = 5, .max_len = 64, .func = chains_fuzz.mantle.dataFee },
+            .{ .name = "chain_mantle_legacyGas", .weight = 5, .max_len = 64, .func = chains_fuzz.mantle.legacyGas },
+            .{ .name = "chain_mantle_differential", .weight = 5, .max_len = 64, .func = chains_fuzz.mantle.differential },
+        });
+    }
     if (chainEnabled("polygon")) {
         add(&buf, &n, &.{
             .{ .name = "chain_polygon_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHardforksAndBurntContract },

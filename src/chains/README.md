@@ -15,6 +15,7 @@ First-class multi-chain EVM specifications, comptime-optimized `EvmConfig` profi
 - **`arc/`** — **Arc (Circle)** (`5042` mainnet, `5042002` testnet) Zero6..Zero9, pinned to `circlefin/arc-node` v0.9.0: native 18-decimal USDC with the 6-decimal ERC-20 interface at `0x3600...0000` running genesis bytecode over the NativeCoinAuthority/NativeCoinControl/SystemAccounting precompiles, whole fee to the block beneficiary, EMA-smoothed base fee from `ProtocolConfig`, transaction-level blocklist, and two Mainnet transaction replays.
 - **`tempo/`** — **Tempo** (`4217` mainnet, `42431` Moderato), pinned to `tempoxyz/tempo`: host executes T0 (schedule data T0–T14); TIP-20 stablecoin gas through the fee manager and Fee AMM, TIP-20 / fee manager / nonce manager native precompiles, type `0x76` batched and sponsored transactions with 2D nonces and P256/WebAuthn signers.
 - **`ink/`** — **Ink** (`57073` mainnet, `763373` Sepolia), Kraken's OP Stack Superchain L2, pinned to `ethereum-optimism/superchain-registry`: Granite at genesis through Jovian, one-second blocks, Superchain EIP-1559 constants (elasticity 6, denominator 250), and `InkHost`, which runs `src/layer2/executor.zig` (L1 data fee, operator fee, deposits, four fee vaults) over a persistent profile-specialized `Evm`. Karst and Lagoon return `error.UnmodeledInkUpgrade`.
+- **`mantle/`** supports Mantle V2 mainnet (5000) and Sepolia (5003), including MNT fee settlement, sponsored transactions, deposits and the Arsia OP Stack rules. [Execution rules and upstream references](mantle/README.md)
 
 ## Verification
 
