@@ -312,13 +312,14 @@ const Scanner = struct {
         self.edges.deinit(self.allocator);
     }
 
-    /// True while another state, frame or waiting state fits the budget.
-    /// Records the failure otherwise.
-    fn hasRoom(self: *Scanner) bool {
+    /// Inserts `seg` into `pool` in a single hash lookup when state budget
+    /// remains; only falls back to a containment check when full so duplicates
+    /// never trigger `gave_up`.
+    fn addToPool(self: *Scanner, pool: *Pool, seg: *const Seg) error{OutOfMemory}!?u32 {
         const used = self.states.items.items.len + self.frames.items.items.len + self.waits.items.items.len;
-        if (used < self.limits.max_states) return true;
-        self.gave_up = true;
-        return false;
+        if (used < self.limits.max_states) return pool.add(self.allocator, seg);
+        if (!pool.contains(seg)) self.gave_up = true;
+        return null;
     }
 
     /// Queues the state `from` at `pc` unless it was explored before.
@@ -326,8 +327,7 @@ const Scanner = struct {
         var state = from.*;
         state.pc = pc;
         state.trim();
-        if (self.states.contains(&state) or !self.hasRoom()) return;
-        _ = try self.states.add(self.allocator, &state);
+        _ = try self.addToPool(&self.states, &state);
     }
 
     /// Records that the jump at `site` reaches the JUMPDEST at `target`.
@@ -413,8 +413,7 @@ const Scanner = struct {
     fn wait(self: *Scanner, state: *const Seg, pc: u16) error{OutOfMemory}!void {
         var waiter = state.*;
         waiter.pc = pc;
-        if (self.waits.contains(&waiter) or !self.hasRoom()) return;
-        const at = (try self.waits.add(self.allocator, &waiter)).?;
+        const at = (try self.addToPool(&self.waits, &waiter)) orelse return;
         try self.cuts.items[waiter.below].waiting.append(self.allocator, at);
         for (self.cuts.items[waiter.below].frames.items) |frame| {
             try self.enqueue(&waiter.over(&self.frames.items.items[frame]), pc);
@@ -438,8 +437,7 @@ const Scanner = struct {
         const cut = try self.cutFor(callee, arguments);
         var frame = Seg{ .len = @intCast(ret + 1), .below = state.below, .owner = cut };
         @memcpy(frame.vals[0 .. ret + 1], state.vals[0 .. ret + 1]);
-        if (!self.frames.contains(&frame) and self.hasRoom()) {
-            const at = (try self.frames.add(self.allocator, &frame)).?;
+        if (try self.addToPool(&self.frames, &frame)) |at| {
             try self.cuts.items[cut].frames.append(self.allocator, at);
             for (self.cuts.items[cut].waiting.items) |waiter| {
                 const parked = &self.waits.items.items[waiter];

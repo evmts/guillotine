@@ -168,7 +168,7 @@ test "llvm: loop variables kept on the EVM stack never touch the in-memory stack
     const main = text[0..main_end];
     try testing.expect(std.mem.count(u8, main, "phi i256") >= 2);
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, main, "align 32"));
-    try testing.expect(std.mem.indexOf(u8, text, "define internal i64 @slow_store") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "define internal preserve_mostcc i64 @slow_store") != null);
 
     var agreed = try expectTiersAgree(engine, &code, 100_000, &.{});
     defer agreed.deinit();
@@ -327,4 +327,164 @@ test "llvm: a destination that matches no guess still goes through the dispatch"
             out.deinit();
         }
     }
+}
+
+test "llvm: within-capacity inline memory growth matches Tier 2 at every gas value" {
+    const engine = try Engine.create(std.heap.c_allocator, .{});
+    defer engine.destroy();
+    // Loop growing memory across 32B -> 64B -> ... -> 512B (within 4096B capacity)
+    // using MSTORE, MSTORE8, and MLOAD, then jumping past 4096B (> inline_grow_max_bytes)
+    // to exercise both `@grow_mem` inline growth and `@slow_store` fallback.
+    //  0: PUSH1 0 (off)
+    //  2: JUMPDEST: DUP1 PUSH2 0x0200 GT ISZERO PUSH1 29 JUMPI
+    // 12: DUP1 DUP1 MSTORE; DUP1 PUSH1 33 ADD PUSH1 0xAB SWAP1 MSTORE8
+    // 23: PUSH1 64 ADD PUSH1 2 JUMP
+    // 29: JUMPDEST: POP PUSH2 0x1100 MLOAD PUSH2 0x1100 MSTORE
+    // 39: PUSH1 64 PUSH1 0 RETURN
+    const code = [_]u8{
+        0x60, 0x00, 0x5B, 0x80, 0x61, 0x02, 0x00, 0x11, 0x15, 0x60,
+        0x1D, 0x57, 0x80, 0x80, 0x52, 0x80, 0x60, 0x21, 0x01, 0x60,
+        0xAB, 0x90, 0x53, 0x60, 0x40, 0x01, 0x60, 0x02, 0x56, 0x5B,
+        0x50, 0x61, 0x11, 0x00, 0x51, 0x61, 0x11, 0x00, 0x52, 0x60,
+        0x40, 0x60, 0x00, 0xF3,
+    };
+    var gas: i64 = 0;
+    while (gas < 1200) : (gas += 1) {
+        var out = try expectTiersAgree(engine, &code, gas, &.{});
+        out.deinit();
+    }
+    var full = try expectTiersAgree(engine, &code, 100_000, &.{});
+    defer full.deinit();
+    try testing.expectEqual(root.ExitCode.return_ok, full.code);
+    try testing.expectEqual(@as(usize, 64), full.output.len);
+    try testing.expectEqual(@as(u8, 0xAB), full.output[33]);
+}
+
+test "llvm: outlined grow_mem (>32 blocks) matches Tier 2 and respects custom memory_resize" {
+    const engine = try Engine.create(std.heap.c_allocator, .{});
+    defer engine.destroy();
+    // Build a >32-block contract (36 JUMPDESTs) so `@grow_mem` stays out-of-line inside `@slow_*`.
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(testing.allocator);
+    for (0..36) |_| try code.append(testing.allocator, 0x5B); // JUMPDEST
+    // MSTORE at 0 (allocates 4096B cap), MSTORE at 64 (grows inline via @grow_mem),
+    // MSTORE8 at 129 (grows inline via @grow_mem), MLOAD at 160 (grows inline via @grow_mem),
+    // MSTORE at 0, RETURN 192 bytes.
+    try code.appendSlice(testing.allocator, &.{
+        0x60, 0x11, 0x5F, 0x52,
+        0x60, 0x22, 0x60, 0x40,
+        0x52, 0x60, 0x33, 0x60,
+        0x81, 0x53, 0x60, 0xA0,
+        0x51, 0x5F, 0x52, 0x60,
+        0xC0, 0x5F, 0xF3,
+    });
+    var agreed = try expectTiersAgree(engine, code.items, 100_000, &.{});
+    defer agreed.deinit();
+    try testing.expectEqual(root.ExitCode.return_ok, agreed.code);
+    try testing.expectEqual(@as(u8, 0x22), agreed.output[64 + 31]);
+    try testing.expectEqual(@as(u8, 0x33), agreed.output[129]);
+
+    // Verify a non-null `memory_resize` hook bypasses `@grow_mem` and is always invoked.
+    const Hook = struct {
+        var calls: u32 = 0;
+        fn resize(ctx: *root.JitContext, new_len: usize) callconv(.c) u32 {
+            calls += 1;
+            const rc = root.default_helpers.memory_grow(ctx, new_len);
+            if (rc != 0) return rc;
+            const ptr = ctx.memory_ptr orelse return @backingInt(root.ExitCode.fallback);
+            @memset(ptr[ctx.memory_len..new_len], 0);
+            ctx.memory_len = new_len;
+            return 0;
+        }
+    };
+    Hook.calls = 0;
+    var helpers = root.default_helpers;
+    helpers.memory_resize = &Hook.resize;
+    const compiled = (try engine.compile(code.items, .{ .clz = true })).?;
+    defer engine.free(compiled);
+    const tier3 = llvm.programOf(compiled, false);
+    const frame = try testing.allocator.create(root.Frame);
+    defer testing.allocator.destroy(frame);
+    frame.init(100_000, &.{}, &helpers);
+    defer frame.deinit();
+    const exit = try tier3.run(&frame.ctx);
+    try testing.expectEqual(root.ExitCode.return_ok, exit);
+    try testing.expect(Hook.calls >= 4);
+}
+
+test "llvm: signed-i64 narrow dynamic MUL matches Tier 2 on edge and random operands" {
+    const engine = try Engine.create(std.heap.c_allocator, .{});
+    defer engine.destroy();
+    // PUSH1 32 CALLDATALOAD PUSH0 CALLDATALOAD MUL PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+    const code = [_]u8{ 0x60, 0x20, 0x35, 0x5F, 0x35, 0x02, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+    const options = root.Options{ .clz = true };
+    var tier2 = (try root.compile(testing.allocator, &code, options)).?;
+    defer tier2.deinit();
+    const compiled = (try engine.compile(&code, options)).?;
+    defer engine.free(compiled);
+    const tier3 = llvm.programOf(compiled, false);
+
+    const max: u256 = std.math.maxInt(u256);
+    const neg_min_i64: u256 = max - ((@as(u256, 1) << 63) - 1); // -2^63 in two's complement
+    const edges = [_]u256{
+        0,
+        1,
+        max, // -1
+        (@as(u256, 1) << 63) - 1, // maxInt(i64)
+        @as(u256, 1) << 63, // first unsigned outside signed i64
+        neg_min_i64, // minInt(i64)
+        neg_min_i64 - 1, // -2^63 - 1 (just outside signed i64)
+        (@as(u256, 1) << 64) - 1,
+        @as(u256, 1) << 64,
+        @as(u256, 1) << 127,
+        @as(u256, 1) << 255,
+    };
+    for (edges) |a| {
+        for (edges) |b| {
+            var calldata: [64]u8 = undefined;
+            std.mem.writeInt(u256, calldata[0..32], a, .big);
+            std.mem.writeInt(u256, calldata[32..64], b, .big);
+            var want = try runProgram(&tier2, 100_000, &calldata);
+            defer want.deinit();
+            var got = try runProgram(&tier3, 100_000, &calldata);
+            defer got.deinit();
+            try testing.expectEqual(want.code, got.code);
+            try testing.expectEqual(want.gas, got.gas);
+            try testing.expectEqualSlices(u8, want.output, got.output);
+            try testing.expectEqual(a *% b, std.mem.readInt(u256, got.output[0..32], .big));
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x71e3_0001_5a17_c0de);
+    const rand = prng.random();
+    for (0..128) |i| {
+        const a: u256 = if (i % 2 == 0) @bitCast(@as(i256, rand.int(i64))) else rand.int(u256);
+        const b: u256 = if (i % 3 == 0) @bitCast(@as(i256, rand.int(i64))) else rand.int(u256);
+        var calldata: [64]u8 = undefined;
+        std.mem.writeInt(u256, calldata[0..32], a, .big);
+        std.mem.writeInt(u256, calldata[32..64], b, .big);
+        var got = try runProgram(&tier3, 100_000, &calldata);
+        defer got.deinit();
+        try testing.expectEqual(root.ExitCode.return_ok, got.code);
+        try testing.expectEqual(a *% b, std.mem.readInt(u256, got.output[0..32], .big));
+    }
+}
+
+test "llvm: frame-invariant calldata and env loads survive memory growth" {
+    const engine = try Engine.create(std.heap.c_allocator, .{});
+    defer engine.destroy();
+    // CALLDATASIZE, PUSH0 CALLDATALOAD, ADD, PUSH1 0 MSTORE (grows mem),
+    // CALLDATASIZE, PUSH0 CALLDATALOAD, ADD, PUSH1 32 MSTORE (grows mem),
+    // PUSH1 0 MLOAD, PUSH1 32 MLOAD, SUB (must be 0!), PUSH1 64 MSTORE, PUSH1 32 PUSH1 64 RETURN
+    const code = [_]u8{
+        0x36, 0x5F, 0x35, 0x01, 0x5F, 0x52,
+        0x36, 0x5F, 0x35, 0x01, 0x60, 0x20,
+        0x52, 0x5F, 0x51, 0x60, 0x20, 0x51,
+        0x03, 0x60, 0x40, 0x52, 0x60, 0x20,
+        0x60, 0x40, 0xF3,
+    };
+    var calldata: [40]u8 = @splat(0x42);
+    var out = try expectTiersAgree(engine, &code, 100_000, &calldata);
+    defer out.deinit();
+    try testing.expectEqual(root.ExitCode.return_ok, out.code);
+    try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, out.output[0..32], .big));
 }

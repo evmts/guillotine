@@ -79,9 +79,10 @@ pub const Service = struct {
     posted: std.c.pthread_cond_t = .{},
     jobs: std.ArrayList(Job) = .empty,
     done: std.ArrayList(Done) = .empty,
-    /// Entries in `done`; the owner polls it without taking the lock.
-    ready: std.atomic.Value(u32) = .init(0),
-    stopping: bool = false,
+    /// Entries in `done`; isolated on its own cache line so hot-path polling
+    /// by the owner never false-shares with worker mutations of `lock`/`jobs`.
+    ready: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
+    stopping: bool align(std.atomic.cache_line) = false,
     submitted: u64 = 0,
     finished: u64 = 0,
 

@@ -90,6 +90,7 @@ pub const Emitter = struct {
 
     nodes: []Node = &.{},
     phis: std.ArrayList(Value) = .empty,
+    cold_blocks: std.ArrayList(Block) = .empty,
     exits: [6]?Block = @splat(null),
     helper_err: ?HelperErr = null,
     dispatch: ?Dispatch = null,
@@ -112,6 +113,7 @@ pub const Emitter = struct {
     pub fn deinit(self: *Emitter) void {
         self.allocator.free(self.nodes);
         self.phis.deinit(self.allocator);
+        self.cold_blocks.deinit(self.allocator);
         self.saved.deinit(self.allocator);
         self.st.deinit();
     }
@@ -122,6 +124,14 @@ pub const Emitter = struct {
 
     pub fn loadCtx(self: *const Emitter, ty: c.TypeRef, comptime field: []const u8) Value {
         return self.ir.load(ty, self.ctxPtr(field), 8, .context);
+    }
+
+    pub fn loadConstCtx(self: *const Emitter, ty: c.TypeRef, comptime field: []const u8) Value {
+        return self.ir.load(ty, self.ctxPtr(field), 8, .frame_const);
+    }
+
+    pub fn markCold(self: *Emitter, block: Block) error{OutOfMemory}!void {
+        try self.cold_blocks.append(self.allocator, block);
     }
 
     pub fn storeCtx(self: *const Emitter, value: Value, comptime field: []const u8) void {
@@ -522,5 +532,10 @@ pub const Emitter = struct {
             try self.emitBlock();
         }
         try self.finishDispatch();
+        for (self.cold_blocks.items) |cold| self.ir.moveBlockToEnd(cold);
+        for (self.exits) |maybe_exit| {
+            if (maybe_exit) |exit| self.ir.moveBlockToEnd(exit);
+        }
+        if (self.helper_err) |err| self.ir.moveBlockToEnd(err.block);
     }
 };

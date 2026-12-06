@@ -13,7 +13,7 @@ const c = @import("c.zig");
 pub const Value = c.ValueRef;
 pub const Block = c.BasicBlockRef;
 
-pub const Region = enum { stack, memory, calldata, context, table };
+pub const Region = enum { stack, memory, calldata, context, frame_const, table };
 pub const Hint = enum { none, likely, unlikely };
 
 pub const Ir = struct {
@@ -143,7 +143,9 @@ pub const Ir = struct {
         const value = c.LLVMBuildLoad2(self.b, ty, pointer, "");
         c.LLVMSetAlignment(value, alignment);
         c.LLVMSetMetadata(value, self.kind_tbaa, self.tags[@backingInt(region)]);
-        if (region == .table) c.LLVMSetMetadata(value, self.kind_invariant, self.empty_node);
+        if (region == .table or region == .frame_const) {
+            c.LLVMSetMetadata(value, self.kind_invariant, self.empty_node);
+        }
         return value;
     }
 
@@ -188,6 +190,17 @@ pub const Ir = struct {
 
     pub fn call(self: *const Ir, fn_ty: c.TypeRef, callee: Value, args: []const Value) Value {
         return c.LLVMBuildCall2(self.b, fn_ty, callee, args.ptr, @intCast(args.len), "");
+    }
+
+    pub fn callCc(self: *const Ir, fn_ty: c.TypeRef, callee: Value, args: []const Value, cc: c.CallConv) Value {
+        const inst = self.call(fn_ty, callee, args);
+        c.LLVMSetInstructionCallConv(inst, cc);
+        return inst;
+    }
+
+    pub fn moveBlockToEnd(self: *const Ir, target: Block) void {
+        const last = c.LLVMGetLastBasicBlock(self.func);
+        if (last != target) c.LLVMMoveBasicBlockAfter(target, last);
     }
 
     pub fn fnType(self: *const Ir, ret: c.TypeRef, params: []const c.TypeRef) c.TypeRef {

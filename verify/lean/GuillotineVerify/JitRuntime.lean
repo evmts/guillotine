@@ -452,4 +452,62 @@ theorem endsSegment_covers_exactGas (k : JitKind) :
     k.needsExactGas = true → k.endsSegment = true := by
   cases k <;> decide
 
+-- ============================================================================
+-- 5. Tier 3 Inline Memory Growth & Signed-i64 Narrow MUL Soundness
+-- ============================================================================
+
+/-- `emit_outline.zig:buildGrowMemory`: for `offset < 2^32` and `size ≤ 32`,
+    word count `nw = (offset + size + 31) / 32` is strictly `< 2^28`, so
+    `nw * nw` fits `u64`, `3 * nw + (nw * nw) / 512` fits signed `i64` and
+    equals exact Yellow Paper `memoryGasCost nw`. -/
+theorem tier3_inlineGrow_cost_bounds_and_exact (offset size : Nat)
+    (hoff : offset < 2 ^ 32) (hsize : size ≤ 32) :
+    let nw := (offset + size + 31) / 32
+    nw < 2 ^ 28 ∧
+    nw * nw < 2 ^ 64 ∧
+    3 * nw + (nw * nw) / 512 < 2 ^ 63 ∧
+    3 * nw + (nw * nw) / 512 = GuillotineVerify.Memory.memoryGasCost nw := by
+  intro nw
+  have hnw : nw < 2 ^ 28 := by
+    change (offset + size + 31) / 32 < 2 ^ 28
+    omega
+  have hnw_le : nw ≤ 2 ^ 28 - 1 := by omega
+  have hsq : nw * nw < 2 ^ 56 := by
+    calc
+      nw * nw ≤ (2 ^ 28 - 1) * (2 ^ 28 - 1) := Nat.mul_le_mul hnw_le hnw_le
+      _ < 2 ^ 56 := by decide
+  refine ⟨hnw, ?_, ?_, ?_⟩
+  · show nw * nw < 2 ^ 64
+    omega
+  · show 3 * nw + (nw * nw) / 512 < 2 ^ 63
+    omega
+  · show 3 * nw + (nw * nw) / 512 = GuillotineVerify.Memory.memoryGasCost nw
+    unfold GuillotineVerify.Memory.memoryGasCost
+    omega
+
+/-- `emit_outline.zig:buildGrowMemory`: signed `gasNow ≥ newCost - oldCost`
+    with `oldCost ≤ newCost` implies `gasNow ≥ 0` (preserving deferred-gas
+    soundness) and non-negative post-growth gas. -/
+theorem tier3_inlineGrow_deferredGas_nonneg (gasNow : Int) (oldCost newCost : Nat)
+    (hmono : oldCost ≤ newCost)
+    (hgas : gasNow ≥ (newCost : Int) - (oldCost : Int)) :
+    gasNow ≥ 0 ∧ gasNow - ((newCost : Int) - (oldCost : Int)) ≥ 0 := by
+  omega
+
+/-- `emit_ops.zig:mulDynamic`: product of any two signed 64-bit integers lies
+    strictly within signed 128-bit range `[-2^127, 2^127)`, so `i128`
+    multiplication never overflows before sign-extending to `i256`. -/
+theorem tier3_signedI64Mul_i128_no_overflow (a b : Int)
+    (ha_lo : -(2 ^ 63 : Int) ≤ a) (ha_hi : a < (2 ^ 63 : Int))
+    (hb_lo : -(2 ^ 63 : Int) ≤ b) (hb_hi : b < (2 ^ 63 : Int)) :
+    -(2 ^ 127 : Int) ≤ a * b ∧ a * b < (2 ^ 127 : Int) := by
+  have ha_abs : a.natAbs ≤ 2 ^ 63 := by omega
+  have hb_abs : b.natAbs ≤ 2 ^ 63 := by omega
+  have hab_abs : (a * b).natAbs ≤ 2 ^ 126 := by
+    rw [Int.natAbs_mul]
+    calc
+      a.natAbs * b.natAbs ≤ 2 ^ 63 * 2 ^ 63 := Nat.mul_le_mul ha_abs hb_abs
+      _ = 2 ^ 126 := by decide
+  omega
+
 end GuillotineVerify.JitRuntime

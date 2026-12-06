@@ -36,7 +36,7 @@ pub fn emit(e: *Emitter, instr: Instr) Error!void {
         .dup => try st.dup(instr.op - 0x7F),
         .swap => try st.swap(instr.op - 0x8F),
         .codesize => try st.push(ir.word(e.code.len)),
-        .calldatasize => try pushU64(e, e.loadCtx(ir.i64, "calldata_len")),
+        .calldatasize => try pushU64(e, e.loadConstCtx(ir.i64, "calldata_len")),
         .msize => try pushU64(e, e.loadCtx(ir.i64, "memory_len")),
         .gas => {
             e.settleGas();
@@ -44,9 +44,9 @@ pub fn emit(e: *Emitter, instr: Instr) Error!void {
         },
         .env_address, .env_word => {
             const field = ir.bytePtr(e.ctx_arg, helper);
-            try st.push(ir.load(ir.i256, field, 8, .context));
+            try st.push(ir.load(ir.i256, field, 8, .frame_const));
         },
-        .env_u64 => try pushU64(e, ir.load(ir.i64, ir.bytePtr(e.ctx_arg, helper), 8, .context)),
+        .env_u64 => try pushU64(e, ir.load(ir.i64, ir.bytePtr(e.ctx_arg, helper), 8, .frame_const)),
         .add, .sub, .mul, .and_, .or_, .xor => try binary(e, instr.kind),
         .lt, .gt, .slt, .sgt, .eq => try compare(e, instr.kind),
         .iszero => {
@@ -128,6 +128,7 @@ fn returnOrRevert(e: *Emitter, revert: bool) Error!void {
     const direct = c.LLVMBuildOr(b, empty, c.LLVMBuildAnd(b, small, inside, ""), "");
     const fast = ir.block("");
     const slow = ir.block("");
+    try e.markCold(slow);
     ir.condBr(direct, fast, slow, .likely);
 
     const tracked = try e.st.snapshot(&e.saved);
@@ -148,6 +149,44 @@ fn pushU64(e: *Emitter, value: Value) Error!void {
     try e.st.push(c.LLVMBuildZExt(e.ir.b, value, e.ir.i256, ""));
 }
 
+fn mulDynamic(e: *Emitter, top: Value, second: Value) Error!Value {
+    const ir = &e.ir;
+    const b = ir.b;
+    if (c.LLVMIsAConstantInt(top) != null or c.LLVMIsAConstantInt(second) != null) {
+        return c.LLVMBuildMul(b, top, second, "");
+    }
+    // Any two signed i64 operands satisfy a*b in [-2^126 + 2^63, 2^126], which
+    // fits signed i128 with zero overflow so sext(i128(a64)*i128(b64), i256)
+    // equals (a *% b) mod 2^256 identically (covering both small unsigned and
+    // negative two's-complement fixed-point values).
+    const narrow = c.LLVMBuildAnd(b, fitsSigned(e, top), fitsSigned(e, second), "");
+    const fast = ir.block("");
+    const slow = ir.block("");
+    const join = ir.block("");
+    try e.markCold(slow);
+    ir.condBr(narrow, fast, slow, .likely);
+
+    ir.at(fast);
+    const i128_ty = c.LLVMIntTypeInContext(ir.ctx, 128);
+    const lhs = c.LLVMBuildSExt(b, c.LLVMBuildTrunc(b, top, ir.i64, ""), i128_ty, "");
+    const rhs = c.LLVMBuildSExt(b, c.LLVMBuildTrunc(b, second, ir.i64, ""), i128_ty, "");
+    const fast_val = c.LLVMBuildSExt(b, c.LLVMBuildMul(b, lhs, rhs, ""), ir.i256, "");
+    const fast_end = ir.current();
+    ir.br(join);
+
+    ir.at(slow);
+    const slow_fn = outline.get(e, .slow_mul);
+    const slow_val = ir.callCc(outline.typeOf(ir, .slow_mul), slow_fn, &.{ top, second }, .preserve_most);
+    const slow_end = ir.current();
+    ir.br(join);
+
+    ir.at(join);
+    const result = ir.phi(ir.i256);
+    ir.incoming(result, fast_val, fast_end);
+    ir.incoming(result, slow_val, slow_end);
+    return result;
+}
+
 fn binary(e: *Emitter, kind: analysis.Kind) Error!void {
     const b = e.ir.b;
     const top = try e.st.pop();
@@ -155,7 +194,7 @@ fn binary(e: *Emitter, kind: analysis.Kind) Error!void {
     try e.st.push(switch (kind) {
         .add => c.LLVMBuildAdd(b, top, second, ""),
         .sub => c.LLVMBuildSub(b, top, second, ""),
-        .mul => c.LLVMBuildMul(b, top, second, ""),
+        .mul => try mulDynamic(e, top, second),
         .and_ => c.LLVMBuildAnd(b, top, second, ""),
         .or_ => c.LLVMBuildOr(b, top, second, ""),
         .xor => c.LLVMBuildXor(b, top, second, ""),
@@ -263,7 +302,8 @@ fn divMod(e: *Emitter, op: u8, helper: u16) Error!void {
     const fast = ir.block("");
     const slow = ir.block("");
     const join = ir.block("");
-    ir.condBr(narrow, fast, slow, .none);
+    try e.markCold(slow);
+    ir.condBr(narrow, fast, slow, .likely);
 
     ir.at(fast);
     const num = c.LLVMBuildTrunc(b, top, ir.i64, "");

@@ -130,6 +130,8 @@ const Walk = struct {
     allocator: std.mem.Allocator,
     /// Entry items at this depth or deeper are never carried.
     limit: u8 = max_carry_depth,
+    /// Only track `from` value origins when jump guessing is enabled.
+    track_from: bool = false,
     syms: std.ArrayList(Sym) = .empty,
     /// Per item of `syms`: where its value came from. Unlike `syms`, reading
     /// an item does not forget this.
@@ -140,7 +142,7 @@ const Walk = struct {
 
     fn reset(self: *Walk) void {
         self.syms.clearRetainingCapacity();
-        self.from.clearRetainingCapacity();
+        if (self.track_from) self.from.clearRetainingCapacity();
         self.tracked = 0;
         self.carry = 0;
         self.dead = 0;
@@ -149,7 +151,7 @@ const Walk = struct {
     fn need(self: *Walk, count: usize) error{OutOfMemory}!void {
         while (self.syms.items.len < count) {
             try self.syms.insert(self.allocator, 0, .{ .entry = self.tracked });
-            try self.from.insert(self.allocator, 0, .{ .entry = self.tracked });
+            if (self.track_from) try self.from.insert(self.allocator, 0, .{ .entry = self.tracked });
             self.tracked += 1;
         }
     }
@@ -169,7 +171,7 @@ const Walk = struct {
         switch (instr.kind) {
             .push => {
                 try self.syms.append(self.allocator, .{ .konst = instr.pc });
-                try self.from.append(self.allocator, .{ .konst = instr.pc });
+                if (self.track_from) try self.from.append(self.allocator, .{ .konst = instr.pc });
             },
             .pop => {
                 try self.need(1);
@@ -180,7 +182,7 @@ const Walk = struct {
                     else => {},
                 }
                 self.syms.items.len -= 1;
-                self.from.items.len -= 1;
+                if (self.track_from) self.from.items.len -= 1;
             },
             .dup => {
                 const depth: usize = instr.op - 0x7F;
@@ -188,7 +190,7 @@ const Walk = struct {
                 const index = self.syms.items.len - depth;
                 self.read(index);
                 try self.syms.append(self.allocator, self.syms.items[index]);
-                try self.from.append(self.allocator, self.from.items[index]);
+                if (self.track_from) try self.from.append(self.allocator, self.from.items[index]);
             },
             .swap => {
                 const depth: usize = instr.op - 0x8F;
@@ -197,7 +199,7 @@ const Walk = struct {
                 self.read(top);
                 self.read(top - depth);
                 std.mem.swap(Sym, &self.syms.items[top], &self.syms.items[top - depth]);
-                std.mem.swap(Sym, &self.from.items[top], &self.from.items[top - depth]);
+                if (self.track_from) std.mem.swap(Sym, &self.from.items[top], &self.from.items[top - depth]);
             },
             else => {
                 try self.need(shape.pops);
@@ -206,9 +208,11 @@ const Walk = struct {
                     for (len - shape.pops..len) |index| self.read(index);
                 }
                 self.syms.items.len = len - shape.pops;
-                self.from.items.len = len - shape.pops;
                 try self.syms.appendNTimes(self.allocator, .other, shape.pushes);
-                try self.from.appendNTimes(self.allocator, .other, shape.pushes);
+                if (self.track_from) {
+                    self.from.items.len = len - shape.pops;
+                    try self.from.appendNTimes(self.allocator, .other, shape.pushes);
+                }
             },
         }
     }
@@ -502,11 +506,18 @@ pub fn plan(
     @memset(plans, .{});
     var out = Plans{ .items = plans };
     errdefer out.deinit(allocator);
-    var walk = Walk{ .allocator = allocator, .limit = @min(options.carry_depth, max_carry_depth) };
+    var walk = Walk{
+        .allocator = allocator,
+        .limit = @min(options.carry_depth, max_carry_depth),
+        .track_from = options.guess_jumps,
+    };
     defer walk.syms.deinit(allocator);
     defer walk.from.deinit(allocator);
-    const summaries = try allocator.alloc(guess.Summary, blocks.len);
-    defer allocator.free(summaries);
+    const summaries: []guess.Summary = if (options.guess_jumps)
+        try allocator.alloc(guess.Summary, blocks.len)
+    else
+        &.{};
+    defer if (options.guess_jumps) allocator.free(summaries);
     const resolver = Resolver{ .code = code, .kinds = kinds, .an = an };
 
     for (blocks, 0..) |block, index| {
@@ -522,7 +533,9 @@ pub fn plan(
                 try walk.need(if (instr.kind == .jump) 1 else 2);
                 const dest = walk.syms.items[walk.syms.items.len - 1];
                 const target = targetOf(an, code, kinds, dest) orelse resolvedOf(an, instr.pc);
-                jump_origin = if (instr.kind == .jump and target == null) walk.origin(0, resolver) else .other;
+                if (options.guess_jumps and instr.kind == .jump and target == null) {
+                    jump_origin = walk.origin(0, resolver);
+                }
                 term = if (instr.kind == .jump)
                     (if (target) |t| Term{ .jump = t } else .jump_dynamic)
                 else
@@ -535,8 +548,10 @@ pub fn plan(
         plans[index].delta = walk.delta();
         plans[index].alive = walk.alive();
         plans[index].dead = walk.dead;
-        summaries[index] = walk.summary(resolver);
-        summaries[index].jump = jump_origin;
+        if (options.guess_jumps) {
+            summaries[index] = walk.summary(resolver);
+            summaries[index].jump = jump_origin;
+        }
     }
 
     try proveJumps(allocator, an, &out);

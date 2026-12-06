@@ -57,11 +57,10 @@ pub fn ctxCall(e: *Emitter, offset: u16, arg: ?u32, pops: usize, pushes: usize, 
 }
 
 /// The slow path of MLOAD, MSTORE and MSTORE8: one call of the out-of-line
-/// function that writes the operands to their slots and runs the helper. It
-/// returns the gas left, or the complement of the exit code.
-fn slowMemory(e: *Emitter, helper: u16, offset: Value, value: ?Value) void {
+/// function that tries within-capacity growth first and otherwise runs the
+/// helper. It returns the gas left, or the complement of the exit code.
+fn slowMemory(e: *Emitter, kind: outline.Kind, helper: u16, offset: Value, value: ?Value) void {
     const ir = &e.ir;
-    const kind: outline.Kind = if (value == null) .slow_load else .slow_store;
     if (e.unchecked) e.testGas();
     const lent = ir.int(ir.i64, e.seg_remaining);
     const callee = helperPtr(e, helper);
@@ -69,9 +68,9 @@ fn slowMemory(e: *Emitter, helper: u16, offset: Value, value: ?Value) void {
     const function = outline.get(e, kind);
     const ty = outline.typeOf(ir, kind);
     const result = if (value) |stored|
-        ir.call(ty, function, &.{ e.ctx_arg, top, offset, stored, e.gas(), lent, callee })
+        ir.callCc(ty, function, &.{ e.ctx_arg, top, offset, stored, e.gas(), lent, callee }, .preserve_most)
     else
-        ir.call(ty, function, &.{ e.ctx_arg, top, offset, e.gas(), lent, callee });
+        ir.callCc(ty, function, &.{ e.ctx_arg, top, offset, e.gas(), lent, callee }, .preserve_most);
     const failed = ir.icmp(.slt, result, ir.int(ir.i64, 0));
     const code = c.LLVMBuildTrunc(ir.b, c.LLVMBuildNot(ir.b, result, ""), ir.i32, "");
     e.guard(failed, e.helperFailed(code));
@@ -90,6 +89,27 @@ fn inRange(e: *Emitter, offset: Value, size: u64, len: Value) Range {
     return .{ .ok = c.LLVMBuildAnd(ir.b, small, fits, ""), .offset = low };
 }
 
+/// Calls `@grow_mem` (`preserve_mostcc`, inlined only on small contracts) for
+/// within-capacity growth: on success updates gas and jumps to `fast`, else
+/// falls through to `slow`.
+fn tryInlineGrow(e: *Emitter, offset: Value, size: u64, fast: ir_mod.Block, slow: ir_mod.Block) Error!void {
+    const ir = &e.ir;
+    const grow_fn = outline.get(e, .grow_mem);
+    const grown_gas = ir.callCc(
+        outline.typeOf(ir, .grow_mem),
+        grow_fn,
+        &.{ e.ctx_arg, offset, ir.int(ir.i64, size), e.gas() },
+        .preserve_most,
+    );
+    const grow_ok = ir.block("");
+    try e.markCold(grow_ok);
+    ir.condBr(ir.icmp(.sge, grown_gas, ir.int(ir.i64, 0)), grow_ok, slow, .likely);
+
+    ir.at(grow_ok);
+    e.setGas(grown_gas);
+    ir.br(fast);
+}
+
 fn noteAccess(e: *Emitter, known: ?u64, size: u64) void {
     const offset = known orelse return;
     const end = (offset + size + 31) & ~@as(u64, 31);
@@ -103,7 +123,7 @@ fn proven(e: *const Emitter, known: ?u64, size: u64) bool {
 
 fn readWord(e: *Emitter, kind: LoadKind, offset: Value) Value {
     const ir = &e.ir;
-    const base = if (kind == .mload) e.loadCtx(ir.ptr, "memory_ptr") else e.loadCtx(ir.ptr, "calldata_ptr");
+    const base = if (kind == .mload) e.loadCtx(ir.ptr, "memory_ptr") else e.loadConstCtx(ir.ptr, "calldata_ptr");
     const region: ir_mod.Region = if (kind == .mload) .memory else .calldata;
     return bswap(e, ir.load(ir.i256, ir.bytePtrAt(base, offset), 1, region));
 }
@@ -117,12 +137,22 @@ pub fn loadWord(e: *Emitter, kind: LoadKind, helper: u16) Error!void {
         const low = c.LLVMBuildTrunc(ir.b, offset, ir.i64, "");
         return e.st.replaceTop(readWord(e, kind, low));
     }
-    const len = if (kind == .mload) e.loadCtx(ir.i64, "memory_len") else e.loadCtx(ir.i64, "calldata_len");
+    const len = if (kind == .mload) e.loadCtx(ir.i64, "memory_len") else e.loadConstCtx(ir.i64, "calldata_len");
     const range = inRange(e, offset, 32, len);
     const fast = ir.block("");
     const slow = ir.block("");
     const join = ir.block("");
-    ir.condBr(range.ok, fast, slow, .likely);
+    try e.markCold(slow);
+    const inline_grow = kind == .mload and e.an.blocks.items.len <= outline.inline_grow_max_blocks;
+    if (inline_grow) {
+        const grow_check = ir.block("");
+        try e.markCold(grow_check);
+        ir.condBr(range.ok, fast, grow_check, .likely);
+        ir.at(grow_check);
+        try tryInlineGrow(e, offset, 32, fast, slow);
+    } else {
+        ir.condBr(range.ok, fast, slow, .likely);
+    }
 
     ir.at(fast);
     const fast_value = readWord(e, kind, range.offset);
@@ -131,11 +161,16 @@ pub fn loadWord(e: *Emitter, kind: LoadKind, helper: u16) Error!void {
 
     ir.at(slow);
     if (kind == .mload) {
-        slowMemory(e, helper, offset, null);
+        slowMemory(e, .slow_load, helper, offset, null);
     } else {
         const callee = helperPtr(e, helper);
         const slow_fn = outline.get(e, .slow_calldata);
-        _ = ir.call(outline.typeOf(ir, .slow_calldata), slow_fn, &.{ e.ctx_arg, e.st.topPtr(), offset, callee });
+        _ = ir.callCc(
+            outline.typeOf(ir, .slow_calldata),
+            slow_fn,
+            &.{ e.ctx_arg, e.st.topPtr(), offset, callee },
+            .preserve_most,
+        );
     }
     const slow_value = ir.load(ir.i256, e.st.slotPtr(e.st.len() - 1), 32, .stack);
     const slow_end = ir.current();
@@ -167,18 +202,28 @@ pub fn storeWord(e: *Emitter, byte: bool, helper: u16) Error!void {
         writeValue(e, byte, c.LLVMBuildTrunc(ir.b, offset, ir.i64, ""), value);
         return e.st.drop(2);
     }
-    const range = inRange(e, offset, size, e.loadCtx(ir.i64, "memory_len"));
+    const len = e.loadCtx(ir.i64, "memory_len");
+    const range = inRange(e, offset, size, len);
     const fast = ir.block("");
     const slow = ir.block("");
     const join = ir.block("");
-    ir.condBr(range.ok, fast, slow, .likely);
+    try e.markCold(slow);
+    if (e.an.blocks.items.len <= outline.inline_grow_max_blocks) {
+        const grow_check = ir.block("");
+        try e.markCold(grow_check);
+        ir.condBr(range.ok, fast, grow_check, .likely);
+        ir.at(grow_check);
+        try tryInlineGrow(e, offset, size, fast, slow);
+    } else {
+        ir.condBr(range.ok, fast, slow, .likely);
+    }
 
     ir.at(fast);
     writeValue(e, byte, range.offset, value);
     ir.br(join);
 
     ir.at(slow);
-    slowMemory(e, helper, offset, value);
+    slowMemory(e, if (byte) .slow_store8 else .slow_store, helper, offset, value);
     ir.br(join);
 
     ir.at(join);

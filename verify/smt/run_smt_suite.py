@@ -7087,6 +7087,92 @@ theorem(
     )
 )
 
+TIER3_OUTLINE = "src/jit/tier3/emit_outline.zig"
+TIER3_OPS = "src/jit/tier3/emit_ops.zig"
+
+theorem(
+    Theorem(
+        name="tier3_inline_grow_cost_and_gas_exact",
+        claim="""For ALL offsets `offset < 2^32`, access sizes `size in {1, 32}`, 32-byte-aligned
+`old_len < new_len <= old_len + 4096` where `nw = (offset + size + 31) >> 5` and
+`new_len = nw << 5`, and `old_cost <= new_cost`:
+1) `nw < 2^28`, so `nw * nw < 2^56 < 2^64` (zero u64 wrap) and
+   `new_cost = 3 * nw + (nw * nw) / 512 < 2^46 < 2^63` (zero i64 wrap) and equals exact
+   Yellow Paper memory cost;
+2) signed `gas_now >= new_cost - old_cost` implies `gas_now >= 0` (preserving deferred-gas
+   soundness) and `gas_now - (new_cost - old_cost) >= 0`;
+3) `(new_len - old_len)` is a positive multiple of 32 in `[32, 4096]`, so the 32-byte zero
+   loop terminates in `1..128` iterations.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls="""(declare-const offset Int)
+(declare-const size Int)
+(declare-const old_words Int)
+(declare-const old_cost Int)
+(declare-const gas_now Int)
+(define-fun end_pos () Int (+ offset size))
+(define-fun nw () Int (div (+ end_pos 31) 32))
+(define-fun new_len () Int (* nw 32))
+(define-fun old_len () Int (* old_words 32))
+(define-fun new_cost () Int (+ (* 3 nw) (div (* nw nw) 512)))
+(define-fun delta_gas () Int (- new_cost old_cost))
+(define-fun span () Int (- new_len old_len))""",
+        hyps=[
+            ("0 <= offset < 2^32", f"(and (<= 0 offset) (< offset {1 << 32}))"),
+            ("size in {1, 32}", "(or (= size 1) (= size 32))"),
+            ("old_words >= 0 and new_len > old_len", "(and (<= 0 old_words) (> new_len old_len))"),
+            ("span <= 4096", "(<= span 4096)"),
+            ("0 <= old_cost <= new_cost", "(and (<= 0 old_cost) (<= old_cost new_cost))"),
+            ("gas_now >= delta_gas and fits signed i64", f"(and (>= gas_now delta_gas) (< gas_now {1 << 63}))"),
+        ],
+        goal=f"""(and (< nw {1 << 28})
+     (< (* nw nw) {1 << 64})
+     (<= 0 new_cost)
+     (< new_cost {1 << 63})
+     (>= gas_now 0)
+     (>= (- gas_now delta_gas) 0)
+     (= (mod span 32) 0)
+     (>= (div span 32) 1)
+     (<= (div span 32) 128))""",
+        sources=src(TIER3_OUTLINE, "buildGrowMemory"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="tier3_signed_i64_mul_equiv",
+        claim="""For ALL signed 64-bit operands `a64, b64 in [-2^63, 2^63 - 1]` sign-extended
+to 256-bit two's-complement EVM words `a = a64 mod 2^256`, `b = b64 mod 2^256` (the exact
+`fitsSigned` guard in `src/jit/tier3/emit_ops.zig:mulDynamic`):
+1) the exact signed product `p = a64 * b64` lies strictly in `[-2^127, 2^127 - 1]`, so
+   widening to `i128` and multiplying never overflows signed `i128`;
+2) sign-extending `p` from `i128` to `i256` (`p mod 2^256`) equals exact 256-bit wrapping
+   multiplication `(a * b) mod 2^256`.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const a64 Int)
+(declare-const b64 Int)
+(define-fun B63 () Int {1 << 63})
+(define-fun B127 () Int {1 << 127})
+(define-fun B256 () Int {_U256_MOD})
+(define-fun a_u256 () Int (ite (< a64 0) (+ a64 B256) a64))
+(define-fun b_u256 () Int (ite (< b64 0) (+ b64 B256) b64))
+(define-fun p () Int (* a64 b64))
+(define-fun fast_u256 () Int (ite (< p 0) (+ p B256) p))
+(define-fun ref_u256 () Int (mod (* a_u256 b_u256) B256))""",
+        hyps=[
+            ("a64 in signed i64", "(and (<= (- B63) a64) (< a64 B63))"),
+            ("b64 in signed i64", "(and (<= (- B63) b64) (< b64 B63))"),
+        ],
+        goal="""(and (<= (- B127) p)
+     (< p B127)
+     (<= 0 fast_u256)
+     (< fast_u256 B256)
+     (= fast_u256 ref_u256))""",
+        sources=src(TIER3_OPS, "mulDynamic"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

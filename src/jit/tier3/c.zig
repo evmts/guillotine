@@ -48,6 +48,7 @@ pub const IntPredicate = enum(c_int) {
 };
 
 pub const Linkage = enum(c_int) { external = 0, internal = 8, private = 9 };
+pub const CallConv = enum(c_uint) { c = 0, fast = 8, preserve_most = 14, preserve_all = 15 };
 pub const UnnamedAddr = enum(c_int) { none = 0, local = 1, global = 2 };
 pub const VerifierFailureAction = enum(c_int) { abort_process = 0, print_message = 1, return_status = 2 };
 pub const CodeGenOptLevel = enum(c_int) { none = 0, less = 1, default = 2, aggressive = 3 };
@@ -108,8 +109,12 @@ pub extern fn LLVMSetAlignment(value: ValueRef, bytes: c_uint) void;
 
 // Core: functions, blocks, attributes, metadata.
 pub extern fn LLVMAddFunction(module: ModuleRef, name: [*:0]const u8, ty: TypeRef) ValueRef;
+pub extern fn LLVMSetFunctionCallConv(function: ValueRef, cc: CallConv) void;
+pub extern fn LLVMSetInstructionCallConv(instr: ValueRef, cc: CallConv) void;
 pub extern fn LLVMGetParam(function: ValueRef, index: c_uint) ValueRef;
 pub extern fn LLVMAppendBasicBlockInContext(ctx: ContextRef, function: ValueRef, name: [*:0]const u8) BasicBlockRef;
+pub extern fn LLVMGetLastBasicBlock(function: ValueRef) BasicBlockRef;
+pub extern fn LLVMMoveBasicBlockAfter(block: BasicBlockRef, move_pos: BasicBlockRef) void;
 pub extern fn LLVMGetEnumAttributeKindForName(name: [*]const u8, len: usize) c_uint;
 pub extern fn LLVMCreateEnumAttribute(ctx: ContextRef, kind: c_uint, value: u64) AttributeRef;
 pub extern fn LLVMCreateStringAttribute(

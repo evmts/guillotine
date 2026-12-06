@@ -34,7 +34,7 @@ pub const Config = struct {
     pipeline: ?[:0]const u8 = null,
     codegen: c.CodeGenOptLevel = .default,
     /// Run the IR verifier on every module before optimizing it.
-    verify: bool = true,
+    verify: bool = builtin.mode != .fast,
     /// See `emit.Config.preserve_stack`.
     preserve_stack: bool = true,
     /// Stack items a block may receive as SSA values (`prepass.Plan.carry`):
@@ -77,7 +77,7 @@ pub const Code = struct {
 };
 
 const fast_pipeline =
-    "function(sroa,early-cse,simplifycfg,instcombine<no-verify-fixpoint>,jump-threading," ++
+    "always-inline,function(sroa,early-cse,simplifycfg,instcombine<no-verify-fixpoint>,jump-threading," ++
     "correlated-propagation,simplifycfg,instcombine<no-verify-fixpoint>,early-cse,sccp," ++
     "instcombine<no-verify-fixpoint>,dse,simplifycfg)";
 
