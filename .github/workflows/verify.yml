@@ -37,8 +37,21 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Install Z3
-        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Install Bitwuzla 0.11.1 (pinned static Linux binary) & Z3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y z3 unzip
+          BITWUZLA_VER="0.11.1"
+          BITWUZLA_URL="https://github.com/bitwuzla/bitwuzla/releases/download/${BITWUZLA_VER}/Bitwuzla-Linux-x86_64-static.zip"
+          BITWUZLA_SHA256="d826fd0ea337f30f988657b44ce3e4867fc81f093f54c8b92178093fad3b4cbb"
+          curl -fsSL "$BITWUZLA_URL" -o "$RUNNER_TEMP/bitwuzla.zip"
+          echo "${BITWUZLA_SHA256}  $RUNNER_TEMP/bitwuzla.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/bitwuzla.zip" -d "$RUNNER_TEMP/bitwuzla"
+          chmod +x "$RUNNER_TEMP/bitwuzla/Bitwuzla-Linux-x86_64-static/bin/bitwuzla"
+          echo "$RUNNER_TEMP/bitwuzla/Bitwuzla-Linux-x86_64-static/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bitwuzla/Bitwuzla-Linux-x86_64-static/bin/bitwuzla" --version
+          z3 --version
       - name: Cache Zig
         uses: actions/cache@v6
         with:
@@ -48,8 +61,8 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-verify-${{ hashFiles('src/core/**/*.zig', 'src/frame/fork_gas.zig', 'src/layer2/optimism/fast_lz.zig', 'src/layer2/arbitrum/chain_config.zig', 'verify/zig/**/*.zig', 'build.zig') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-verify-
-      - name: Verify SMT-LIB2 formal proofs, model pins & opcode audit (Z3)
-        run: python3 verify/smt/run_smt_suite.py --solver z3 --strict-audit
+      - name: Verify SMT-LIB2 formal proofs, model pins & opcode audit (Bitwuzla + Z3)
+        run: python3 verify/smt/run_smt_suite.py --solver auto --strict-audit --timeout 180
       - name: Verify compiled Zig ReleaseFast LLVM 20 IR equivalence & UB-freedom
         run: zig build verify-ir -j1
       - name: Run verified_ops and verified_evm ReleaseSafe unit tests

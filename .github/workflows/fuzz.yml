@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   zig-fuzz-ubuntu:
-    name: Zig Native --fuzz & Multi-Threaded Campaign (Ubuntu)
+    name: Zig Native --fuzz & Corpus Suite (Ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -68,28 +68,11 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-
 
       # ReleaseFast retains std.testing.allocator GPA leak checks, exercises
-      # `!N.traced` untraced fast paths, and compiles all 20 fuzz modules (103
-      # targets in fuzz-campaign) well within the 16 GiB hosted runner budget
-      # (while fuzz-campaign below exercises ReleaseSafe runtime safety traps).
+      # `!N.traced` untraced fast paths, and compiles all fuzz modules well
+      # within the 16 GiB hosted runner budget (while zig-fuzz-campaign below
+      # runs all 5 shards in parallel under ReleaseSafe runtime safety traps).
       - name: Run Zig fuzz corpus & leak regression suite
         run: zig build test-fuzz -j1 -Doptimize=ReleaseFast -Dstrip=true
-
-      - name: Run multi-threaded cross-subsystem fuzz campaign (sharded ReleaseSafe)
-        env:
-          SECONDS_INPUT: ${{ inputs.duration_seconds || (github.event_name == 'schedule' && '300' || '45') }}
-        run: |
-          set -euo pipefail
-          case "$SECONDS_INPUT" in
-            ''|*[!0-9]*) echo "::error::duration_seconds must be a positive integer" >&2; exit 1 ;;
-          esac
-          THREADS_INPUT="$(nproc)"
-          SHARD_SECS=$(( (SECONDS_INPUT + 3) / 4 ))
-          for SUITE in core evm ffi l2; do
-            echo "=== fuzz-campaign shard=${SUITE} (${SHARD_SECS}s, ${THREADS_INPUT} threads) ==="
-            zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite="${SUITE}" -Dstrip=true -- --seconds="${SHARD_SECS}" --threads="${THREADS_INPUT}"
-          done
-          echo "=== fuzz-campaign-chains (${SHARD_SECS}s, ${THREADS_INPUT} threads) ==="
-          zig build fuzz-campaign-chains -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds="${SHARD_SECS}" --threads="${THREADS_INPUT}"
 
       - name: Run Zig LLVM coverage-guided --fuzz on high-ROI targets
         env:
@@ -127,10 +110,83 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: zig-fuzz-crashes
+          name: zig-fuzz-corpus-crashes
           path: |
             .fuzz-crashes/
             .zig-cache/f/
+          if-no-files-found: ignore
+
+  zig-fuzz-campaign:
+    name: Zig ReleaseSafe Campaign (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, evm, ffi, l2, chains]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Zig
+        uses: actions/cache@v6
+        with:
+          path: |
+            .smithers/cache/tools/zig/global
+            .smithers/cache/tools/zig/local
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-${{ matrix.shard }}-${{ hashFiles('**/*.zig', '**/*.zig.zon', '**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-${{ matrix.shard }}-
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-fuzz-v2-
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-fuzz-
+
+      - name: Run multi-threaded ReleaseSafe fuzz campaign (${{ matrix.shard }})
+        env:
+          SHARD: ${{ matrix.shard }}
+          SECONDS_INPUT: ${{ inputs.duration_seconds || (github.event_name == 'schedule' && '180' || '30') }}
+        run: |
+          set -euo pipefail
+          case "$SECONDS_INPUT" in
+            ''|*[!0-9]*) echo "::error::duration_seconds must be a positive integer" >&2; exit 1 ;;
+          esac
+          THREADS_INPUT="$(nproc)"
+          if [ "$SHARD" = "chains" ]; then
+            zig build fuzz-campaign-chains -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds="${SECONDS_INPUT}" --threads="${THREADS_INPUT}"
+          else
+            zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite="${SHARD}" -Dstrip=true -- --seconds="${SECONDS_INPUT}" --threads="${THREADS_INPUT}"
+          fi
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: zig-fuzz-crashes-${{ matrix.shard }}
+          path: |
+            .fuzz-crashes/
           if-no-files-found: ignore
 
   rust-ark-fuzz:

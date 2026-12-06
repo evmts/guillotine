@@ -453,7 +453,7 @@ test "EvmcHostDb stores and retrieves local storage without a host" {
     try std.testing.expectEqual(@as(u256, 99), try db.get_storage(addr, 3));
 }
 
-test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_undo clear), and flushToHost" {
+test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_undo preserved), flushToHost, and top-level rollback" {
     const MockHost = struct {
         storage: std.AutoHashMap(u256, u256),
         transient: std.AutoHashMap(u256, u256),
@@ -596,7 +596,9 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
     try std.testing.expectEqual(@as(u256, 555), try db.get_storage(addr, 1));
     try std.testing.expectEqual(@as(u256, 666), try db.get_transient_storage(addr, 2));
 
-    // Append another host_storage_undo entry in outer snapshot, then commit outer -> ALL 6 logs MUST clear!
+    // Append another host_storage_undo entry in outer snapshot, then commit outer:
+    // the 5 local snapshot logs MUST clear, while `host_storage_undo` MUST be preserved
+    // so `rollbackAllHostWrites()` can still undo live host writes if the outer EVMC call reverts.
     try db.host_storage_undo.append(allocator, .{ .key = .{ .address = addr, .key = 10 }, .prev = 88 });
     try db.commit_snapshot(outer);
     try std.testing.expectEqual(@as(usize, 0), db.snap_marks.items.len);
@@ -605,10 +607,15 @@ test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_u
     try std.testing.expectEqual(@as(usize, 0), db.loaded_transient_log.items.len);
     try std.testing.expectEqual(@as(usize, 0), db.dirty_storage_log.items.len);
     try std.testing.expectEqual(@as(usize, 0), db.dirty_transient_log.items.len);
-    try std.testing.expectEqual(@as(usize, 0), db.host_storage_undo.items.len);
+    try std.testing.expectEqual(@as(usize, 1), db.host_storage_undo.items.len);
 
     // flushToHost persists net committed storage and transient writes.
     db.flushToHost();
     try std.testing.expectEqual(@as(?u256, 555), mock.storage.get(1));
     try std.testing.expectEqual(@as(?u256, 666), mock.transient.get(2));
+
+    // Top-level rollbackAllHostWrites replays the preserved host_storage_undo trail and drains it.
+    db.rollbackAllHostWrites();
+    try std.testing.expectEqual(@as(?u256, 88), mock.storage.get(10));
+    try std.testing.expectEqual(@as(usize, 0), db.host_storage_undo.items.len);
 }

@@ -197,7 +197,9 @@ jobs:
             echo "ZIG_CI_FLAGS=-j1 -Dstrip=true" >> "$GITHUB_ENV"
           else
             test "$(uname -m)" = arm64
-            echo "ZIG_CI_FLAGS=-j2" >> "$GITHUB_ENV"
+            # Strip DWARF while keeping all Debug runtime safety checks so macOS arm64
+            # stays well below hosted runner RAM and finishes `test-opcodes` quickly.
+            echo "ZIG_CI_FLAGS=-j2 -Dstrip=true" >> "$GITHUB_ENV"
           fi
           echo "rust=$(rustc --version | tr ' ' '-')" >> "$GITHUB_OUTPUT"
       - name: Cache Zig
@@ -260,13 +262,13 @@ jobs:
       - name: Integration tests
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: /usr/bin/time -v zig build test-integration -j1 -Dseparate-opcode-tests=true -Dstrip=true --summary all
-      - name: Fuzz campaign smoke run (sharded core/evm/ffi/l2, ReleaseSafe)
+      # Fast ReleaseSafe smoke of core + FFI campaign shards inside build-test;
+      # all 5 shards (core, evm, ffi, l2, chains) run in parallel in fuzz.yml.
+      - name: Fuzz campaign smoke run (core/ffi, ReleaseSafe)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=core -Dstrip=true -- --seconds=5
-          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=evm -Dstrip=true -- --seconds=5
           zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=ffi -Dstrip=true -- --seconds=5
-          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=l2 -Dstrip=true -- --seconds=5
       - name: FFI, Node-API, EVMC, and static libraries (macOS ReleaseFast)
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: zig build shared napi static evmc -j2 -Doptimize=ReleaseFast -Dstrip=true

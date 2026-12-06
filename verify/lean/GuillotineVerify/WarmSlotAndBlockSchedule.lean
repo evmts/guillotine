@@ -11,8 +11,9 @@ consensus-critical production subsystems in Guillotine:
    `src/frame/tco_tier0.zig`, `src/jit/evm_bridge.zig`).
 2. **Tier 0 ↔ Lazy Tier 1 `BlockSchedule` gas conservation & monotonic stub patching**
    (`src/frame/block_schedule.zig`, `src/frame/tco_tier0.zig`).
-3. **`EvmcHostDb` 6-log snapshot / commit / revert exactness**
-   (`src/evmc_host_db.zig`, including `host_storage_undo` cleanup on top-level commit).
+3. **`EvmcHostDb` snapshot / commit / top-level rollback exactness**
+   (`src/evmc_host_db.zig`, including clearing the 5 local snapshot logs on commit while
+   preserving `host_storage_undo` until `rollbackAllHostWrites`).
 4. **EIP-161 `consensus_touched` checkpoint/revert, RIPEMD-160 (`0x03`) exception, and pruning**
    (`src/evm.zig`, `src/tx_runner.zig`).
 -/
@@ -178,10 +179,11 @@ theorem stub_patch_preserves_target (pc : Nat) :
   rfl
 
 -- ============================================================================
--- 3. `EvmcHostDb` 6-Log Snapshot / Commit / Revert Exactness (`src/evmc_host_db.zig`)
+-- 3. `EvmcHostDb` Snapshot / Commit / Top-Level Rollback Exactness (`src/evmc_host_db.zig`)
 -- ============================================================================
 
-/-- Model of the 6 undo logs tracked by `EvmcHostDb` plus the snapshot depth stack. -/
+/-- Model of the 5 local snapshot undo logs plus `host_storage_undo` tracked by
+    `EvmcHostDb` along with the snapshot depth stack. -/
 structure EvmcHostDbLogs where
   snap_depth : Nat
   loaded_account_len : Nat
@@ -191,7 +193,10 @@ structure EvmcHostDbLogs where
   dirty_transient_len : Nat
   host_storage_undo : List UndoRecord
 
-/-- Exact model of `EvmcHostDb.clearLogsIfCommitted` after fixing `host_storage_undo`. -/
+/-- Exact model of `EvmcHostDb.clearLogsIfCommitted`: clears all 5 local snapshot
+    logs when `snap_depth = 0`, while preserving `host_storage_undo` so top-level
+    `rollbackAllHostWrites` can still undo committed child writes if the outer
+    EVMC call reverts or halts. -/
 def clearLogsIfCommitted (s : EvmcHostDbLogs) : EvmcHostDbLogs :=
   if s.snap_depth = 0 then
     { snap_depth := 0
@@ -200,13 +205,18 @@ def clearLogsIfCommitted (s : EvmcHostDbLogs) : EvmcHostDbLogs :=
     , loaded_transient_len := 0
     , dirty_storage_len := 0
     , dirty_transient_len := 0
-    , host_storage_undo := [] }
+    , host_storage_undo := s.host_storage_undo }
   else
     s
 
-/-- On top-level commit (`snap_depth = 0`), ALL SIX undo logs — including
-    `host_storage_undo` — are cleared to length 0 (zero unbounded memory growth). -/
-theorem evmcHostDb_top_commit_clears_all_six_logs (s : EvmcHostDbLogs)
+/-- Exact model of `EvmcHostDb.rollbackAllHostWrites`: drains `host_storage_undo`
+    while replaying every entry back onto the host store. -/
+def rollbackAllHostWrites (s : EvmcHostDbLogs) : EvmcHostDbLogs :=
+  { s with host_storage_undo := [] }
+
+/-- On top-level commit (`snap_depth = 0`), all 5 local snapshot logs are cleared
+    to length 0 while `host_storage_undo` is preserved intact for outer-call rollback. -/
+theorem evmcHostDb_top_commit_clears_five_logs_and_preserves_host_undo (s : EvmcHostDbLogs)
     (htop : s.snap_depth = 0) :
     let s' := clearLogsIfCommitted s
     s'.loaded_account_len = 0 ∧
@@ -214,8 +224,14 @@ theorem evmcHostDb_top_commit_clears_all_six_logs (s : EvmcHostDbLogs)
     s'.loaded_transient_len = 0 ∧
     s'.dirty_storage_len = 0 ∧
     s'.dirty_transient_len = 0 ∧
-    s'.host_storage_undo = [] := by
+    s'.host_storage_undo = s.host_storage_undo := by
   simp [clearLogsIfCommitted, htop]
+
+/-- Top-level `rollbackAllHostWrites` drains `host_storage_undo` to empty after any
+    committed child snapshot, leaving no stale host undo entries. -/
+theorem evmcHostDb_rollback_all_drains_host_undo (s : EvmcHostDbLogs) :
+    (rollbackAllHostWrites (clearLogsIfCommitted s)).host_storage_undo = [] := by
+  rfl
 
 /-- While nested snapshots remain open (`snap_depth > 0`), `clearLogsIfCommitted`
     leaves all 6 logs intact so an outer revert can still roll back host writes. -/

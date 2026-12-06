@@ -457,7 +457,19 @@ test "AsyncCompiler compiles contracts off-thread without leaks or races" {
     for (0..12) |i| {
         var hash: [32]u8 = @splat(0);
         hash[0] = @intCast(i + 1);
-        try std.testing.expect(pool.submit(hash, i + 1, i + 1, opts, opts_bits, 4, &code));
+        // `submit` is intentionally non-blocking (`tryLock`) so the execution thread
+        // never stalls behind a worker popping or pushing results; retry briefly when
+        // a worker holds the queue lock rather than failing on lock contention.
+        var submitted = false;
+        for (0..1_000_000) |_| {
+            if (pool.submit(hash, i + 1, i + 1, opts, opts_bits, 4, &code)) {
+                submitted = true;
+                break;
+            }
+            try std.testing.expectEqual(@as(u64, 0), pool.submit_failures.load(.monotonic));
+            std.atomic.spinLoopHint();
+        }
+        try std.testing.expect(submitted);
     }
     pool.waitIdle();
     try std.testing.expect(pool.hasCompleted());

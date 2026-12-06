@@ -5,7 +5,7 @@
     "path": "docs/src/pages/status.mdx",
     "digest": "98626286135c369113dc3b1dcbc008afacd1c1a4e24445e398981f320e7913d8"
   },
-  "closure": "a08a8c22c51f36618d4d5b457ba6292dae86a210e84ec2d2a444d8009768113c",
+  "closure": "0937e1b1f1206b1fce4f6d53a38f27614c56ff3af62a059bccc757b17953a516",
   "inputs": [
     {
       "path": "src/layer2/README.md",
@@ -13,15 +13,15 @@
     },
     {
       "path": "src/layer2/arbitrum/chain_config.zig",
-      "digest": "4d081a48c05863a1244bb70f4f040402051556ead75d79ba846c7804a2d36a8a"
+      "digest": "3ef2d674e4821368d0fe7f068341fd8adc163cded3592bc67d14a79222507e8f"
     },
     {
       "path": "src/layer2/arbitrum/gas_model.zig",
-      "digest": "cd651404a481527dba599ab0bbdcf9bdf358d1027cad24c4d6502ea56e441c98"
+      "digest": "4981ad0335112cce39d7632f3e5bdf8e5f9923ee177f03bf36275fffe49b0091"
     },
     {
       "path": "src/layer2/arbitrum/precompiles_sys.zig",
-      "digest": "94d71e6b12abc6cd7f77c4467a830172c23c9d46c91391ed8b8f0742f8f28310"
+      "digest": "cdbfda347a76cf029153f1e96c00ac2abd3230c99075bbd49e975f1d763dd14a"
     }
   ]
 }
