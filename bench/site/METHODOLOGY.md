@@ -11,10 +11,23 @@
 Replaying 1,000 contiguous Ethereum mainnet blocks (`298,346` transactions, `30.29 GGas`, `15,136` unique contracts) is our primary realistic benchmark. Every engine is measured across **three explicitly separated cache regimes** — never conflated:
 
 1. **Cold (Empty Cache) — Primary Realistic Metric:** Starts from a completely empty bytecode analysis, dispatch schedule, and JIT cache and times all 1,000 blocks (`0..999`) on the first pass. Every one of the `15,136` contracts is encountered cold on first call. This is the hardest and most realistic test of startup, analysis, and JIT admission overhead.
-2. **Realistic Warm (500-Block Prefix Warmup):** Executes blocks `0..499` untimed so the EVM's caches warm up naturally on real preceding mainnet traffic (~100 minutes of chain history), then times blocks `500..999` (`~15.1 GGas`). Popular contracts (USDT, USDC, Uniswap, routers) are naturally warm; newly deployed or rare contracts in blocks `500..999` remain genuinely cold.
-3. **Fully Cached (Unrealistic Ceiling):** Re-executes the exact same 1,000 blocks after warming on those same 1,000 blocks (`100%` cache hit rate). **This is NOT realistic for a live syncing validator** because real blocks continuously introduce unseen contracts; we publish it strictly as an upper-bound execution ceiling and label it `(Unrealistic)` everywhere.
+2. **Realistic Warm (500-Block Prefix Warmup):** Executes blocks `0..499` untimed so the EVM's caches warm up naturally on real preceding mainnet traffic (~100 minutes of chain history), then times blocks `500..999` (`14.97 GGas`). Popular contracts (USDT, USDC, Uniswap, routers) are naturally warm; newly deployed or rare contracts in blocks `500..999` remain genuinely cold.
+3. **Fully Cached (Unrealistic Ceiling):** Re-executes the exact same 1,000 blocks after a full pass over those same 1,000 blocks, so every bytecode-analysis, JIT and Keccak cache is already warm (state is reset to the pre-state before each pass). **This is NOT realistic for a live syncing validator** because real blocks continuously introduce unseen contracts; we publish it strictly as an upper-bound execution ceiling and label it `(Unrealistic)` for every engine.
 
 > **No silent substitution:** If an engine lacks a measurement for a regime, that cell renders `—` (`null`). We never substitute warm numbers under a Cold label.
+
+### Realism Flags (`⚠ unrealistic`) and Neutral Badges
+
+The `⚠` flag has one meaning: **the timed number depends on the timed blocks themselves**, so a node executing blocks it has never seen cannot reproduce it. The same rule applies to every engine.
+
+- **Flagged `⚠`: Fully Cached columns (all engines).** The same 1,000 blocks are replayed with caches warmed by those blocks.
+- **Flagged `⚠`: in-sample PGO / BOLT.** The compiler or binary-layout profile was trained on blocks inside the timed range. Two `evm2` rows are flagged: their profiles were trained on blocks `26,498,000..26,498,099`, the first 100 of the 1,000 timed blocks. Cold and Fully Cached time those blocks; Realistic Warm (blocks `500..999`) does not overlap them. Training on all 1,000 blocks measured the same speed (`12.80 s` vs `12.83 s` Cold), which suggests the profile is not overfit, but no profile trained outside the timed range has been measured yet. PGO and BOLT trained on blocks outside the timed range are realistic and would not be flagged.
+- **Flagged `⚠`: a cache filled from the timed blocks before the timer starts**, when the effect is not provably below noise (see section 6).
+- **Not flagged: a bounded Keccak-256 cache.** It is a production configuration (see section 6). The row states the exact size in a `KC 2^N` tag.
+- **Not flagged: more than one CPU core.** Real nodes have many cores. A row with a larger core budget carries a neutral `N cores` badge, is excluded from the 1-core headline tiles, and can be hidden with the `Show 1-Core Only` filter. One row uses 5 cores (`evm2` LLVM 23 JIT: 1 executing thread plus 4 background compile workers, `57.4 s` of CPU time for `11.5 s` of wall time).
+- **Not flagged: harness-layering differences** that do not use information from the timed blocks (for example the `emptydb` tag, or Guillotine's `Direct-Tx` tag). They are disclosed on the row and in section 7.
+
+`⚠ Hide Unrealistic` removes the flagged rows and the Fully Cached columns. The headline tiles rank 1-core rows that carry no flag.
 
 ---
 
@@ -28,7 +41,8 @@ We never pit a hand-tuned Guillotine build against a single unoptimized peer bui
 
 ## 3. Hardware, Pinning & Isolation
 
-- **Linux x86-64 Host (`nyc-01`):** Bare-metal AMD EPYC (Zen 4 / AVX-512), Linux kernel, pinned to a single dedicated core via `taskset -c 8` for all single-threaded (`1T`) runs.
+- **Linux x86-64 Host (`nyc-01`):** Bare-metal AMD EPYC 7443P (24 cores, Zen 3, AVX2; no AVX-512), Ubuntu 24.04. Single-threaded (`1T`) runs start under `taskset -c 8` and use a 1-core budget. A host cron job resets process affinity every 2 minutes, so a `1T` process can migrate between cores during a run; the `evm2` rows added on 2026-12-05 re-pin within `0.2 s`, the other rows do not yet.
+- **Core budget:** Every row is 1 core unless it carries an `N cores` badge.
 - **Apple Silicon ARM64 Host:** MacBook Pro M-series (Darwin ARM64) for ARM64 cross-architecture comparisons.
 - **Peak RSS:** Measured externally by the parent harness via `os.wait4` (`ru_maxrss / 1024.0` MiB) on Linux, capturing total process peak resident memory (including JIT `MAP_JIT`/RWX executable pools, bytecode caches, and pre-state).
 
@@ -54,20 +68,26 @@ We never pit a hand-tuned Guillotine build against a single unoptimized peer bui
 
 ---
 
-## 6. Keccak-256 Memoization Policy
+## 6. Keccak-256 Cache Policy
 
-- By default, all headline comparisons run with **Keccak memoization OFF** (`keccak_memo = false`) so repeated hash inputs are genuinely hashed on every call.
-- Where Keccak-cached A/B numbers are shown, both engines are tested with caching ON and OFF side by side and explicitly labeled.
+- **A bounded Keccak-256 cache is a production configuration, not a realism flag.** Keccak-256 is a pure function and Solidity mapping-slot preimages repeat constantly on mainnet. `evm2`'s CLI enables `alloy-primitives`' `keccak-cache-global` (`131,072` entries, `16 MiB`, direct-mapped, inputs up to `87` bytes) and Guillotine ships the same design in `src/instructions/keccak_cache.zig` (off by default).
+- **1,000-block table:** every Guillotine, Kingfisher, `revm`, `ethrex`, `gevm` and `geth` row runs with its Keccak cache **OFF**. `evm2` rows run with it OFF unless tagged `KC 2^N`, where `2^N` is the exact entry count (`KC 2^17` = 16 MiB, the `evm2` default; `KC 2^19` = 64 MiB). A `KC` row compared with a cache-OFF row is an asymmetric comparison in `evm2`'s favor; the tag states it. A Guillotine row with its own cache enabled has not been measured on this benchmark yet.
+- **Cache start state:** each runner replays the blocks once, untimed, to discover the pre-state. A process-global Keccak cache keeps entries from that pass. On a direct-mapped cache this saves at most one hash per entry: at most `131,072` hashes for `KC 2^17` (under `0.4%` of the Cold pass, below run-to-run noise, not flagged) and at most `524,288` for `KC 2^19` (the same leak measured `2%` at `2^21` entries; listed in that row's `⚠` reason). The `evm2 TCO + Fat-LTO + Keccak Cache 2^17 (cold-started)` row runs discovery in a forked child, so its cache is empty at block 0.
+- **Live suite and Criterion chapters:** cached and uncached configurations are shown side by side and labeled (`131k Keccak Cache` vs `Uncached`).
 
 ---
 
 ## 7. Known Asymmetries & Open Disclosures
 
 We proactively surface known harness asymmetries rather than hiding them:
-1. **Transaction-envelope boundary:** In the 1,000-block benchmark, Guillotine's runner executes its direct known-valid transaction path (including its production 21k plain-transfer fast path), while `evm2`, `revm`, `ethrex`, `gevm`, and `geth` call their full transaction-transition APIs. We document this explicitly and track production-entrypoint parity as an active improvement.
-2. **`evm2` LLVM 23 JIT on 1,000 blocks:** `alloy-rs/evm2`'s LLVM JIT (`evm2-jit`) requires LLVM 23 (`llvm-sys 231`), which is not packaged on our Ubuntu 24.04 host (Ubuntu ships LLVM 18). Until LLVM 23 is available on the block runner host, 1,000-block `evm2` rows are interpreter-only (TCO/nightly/tuned) while the 66-workload JIT chapter compares Guillotine JIT directly against `evm2` LLVM 23 JIT.
-3. **Commit provenance:** Each chapter lists the exact commit SHA of every engine measured in that chapter. Different chapters may reflect different snapshots when hardware (e.g., M3 Max vs EPYC) or third-party suites were run at different dates.
-4. **Corrections Log:** When we discover a harness bug that disadvantaged a competitor (such as `evmone-advanced` previously re-running `analyze()` on every warm call, which moved `evmone-advanced` from `~0.35×` to `0.90×` once fixed), we publish the before/after correction prominently in the Changelog & Corrections section.
+1. **Transaction-envelope boundary (favors Guillotine; tag `Direct-Tx` on every Guillotine row):** Guillotine's runner applies each transaction with a bench-side transition (`bench/blocks/main.zig`, `executeOneTx`) that does not check the sender nonce, balance, or fee caps, and sends plain transfers through `vm.plainTransfer`. `evm2`, `revm`, `ethrex`, `gevm`, `geth` and Kingfisher rows call their engine's validating transaction API. The skipped checks are a few comparisons on already-loaded data (estimated under `15 ms` per pass, under `0.2%`); this has not been measured, and a Guillotine run through a validating entry point is an open item.
+2. **`evm2` LLVM 23 JIT on 1,000 blocks:** `evm2-jit` is built against the official LLVM 23.1.7 release. Its compile queue does not drain on one core, so the 1-core row is 2x slower than the `evm2` interpreter; the `5 cores` row moves compilation to 4 other cores. Guillotine's and Kingfisher's JITs compile on the executing thread and have no multi-core row.
+3. **Keccak cache ON vs OFF (favors `evm2` on `KC` rows):** see section 6.
+4. **Kingfisher per-block state flush (may disfavor Kingfisher):** our Kingfisher runner resets its state cache and flushes to the in-memory database at every block boundary inside the timer. The Guillotine and `evm2` runners commit per transaction and never reset. The cost has not been measured.
+5. **In-memory state for every engine:** no engine reads a disk database or computes state roots in this benchmark. The `emptydb` tag on one `evm2` row removes an empty `InMemoryDB` layer under `evm2`'s own overlay (`-80 MiB` RSS, time inside noise).
+6. **Untimed discovery pass:** every runner replays the blocks once before the Cold pass to find the pre-state, using a separate VM instance (Guillotine, Kingfisher) or separate bytecode objects (`evm2`), so bytecode analysis and JIT code start cold. Process-wide state (allocator, CPU caches, a global Keccak cache) carries over; section 6 bounds the Keccak effect.
+7. **Commit provenance:** Each chapter lists the exact commit SHA of every engine measured in that chapter. Different chapters may reflect different snapshots when hardware (e.g., M3 Max vs EPYC) or third-party suites were run at different dates.
+8. **Corrections Log:** When we discover a harness bug that disadvantaged a competitor (such as `evmone-advanced` previously re-running `analyze()` on every warm call, which moved `evmone-advanced` from `~0.35×` to `0.90×` once fixed), we publish the before/after correction prominently in the Changelog & Corrections section.
 
 ---
 
