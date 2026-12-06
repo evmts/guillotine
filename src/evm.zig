@@ -3500,7 +3500,7 @@ pub fn Evm(config: EvmConfig) type {
             /// Additional cached-JumpDests Tier 0 calls in large caches (block replay)
             /// before emitting Tier 1 blocks for non-looping contracts.
             const tier1_admit_calls: u16 = if (max_entries >= 1024) 64 else 0;
-            /// Use geometric 32 KiB..1 MiB slabs for large block-replay caches to avoid
+            /// Use geometric 32 KiB..2 MiB slabs for large block-replay caches to avoid
             /// SmpAllocator 64 KiB slab trimming churn, while keeping small single-tx
             /// caches on the backing allocator's thread-local freelists (zero mmap per tx).
             const use_slab_pool: bool = cold_tier0_enabled and max_entries >= 1024;

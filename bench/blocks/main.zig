@@ -1919,7 +1919,9 @@ fn printPhases(out: *std.Io.Writer, label: []const u8, stats: *const ReplayStats
 /// Replay the bundle on `Vm` (serial) and, with `--threads` above one, on
 /// workers of type `W`. Discovery and the serial oracle always interpret.
 fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: CliOpts, bundle: *const Bundle) !void {
-    const allocator = std.heap.smp_allocator;
+    // Blocks of 2 MiB and more (schedule slabs, database tables) go on huge pages.
+    var huge_pages = evm.HugePageAllocator.init(std.heap.smp_allocator);
+    const allocator = huge_pages.allocator();
     var dummy_db = evm.Database.init(allocator);
     defer dummy_db.deinit();
 

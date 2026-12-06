@@ -4,13 +4,18 @@
 //! `std.heap.SmpAllocator` when populating `DispatchCache` schedules, while
 //! freeing retired slabs back to the backing allocator as soon as all live
 //! entries in a slab are evicted or destroyed.
+//!
+//! Slabs grow geometrically from 32 KiB to 2 MiB. A full-size slab is exactly
+//! one transparent huge page, so a backing `HugePageAllocator`
+//! (`huge_page_allocator.zig`) places the schedules of a large cache on 2 MiB
+//! pages; small caches never reach that size and stay on base pages.
 const std = @import("std");
 
 pub const SlabPool = struct {
     const Self = @This();
 
     const initial_slab_size: usize = 32 * 1024;
-    const max_slab_size: usize = 1024 * 1024;
+    const max_slab_size: usize = 2 * 1024 * 1024;
     const header_align = @alignOf(usize);
     const tag_size = @sizeOf(*Slab);
     const slab_header_len = std.mem.alignForward(usize, @sizeOf(Slab), @alignOf(*Slab));
@@ -198,7 +203,7 @@ test "SlabPool allocates, aligns, resizes, reclaims retired slabs, and deinitial
     try std.testing.expect(pool.slabs.?.next != null);
 
     // Dedicated oversized allocation reclaims immediately on free.
-    const big = try a.alloc(u8, 600 * 1024);
+    const big = try a.alloc(u8, 1200 * 1024);
     @memset(big, 0xAB);
     a.free(big);
 
@@ -295,4 +300,28 @@ test "SlabPool frees an empty current slab when a larger request replaces it" {
     defer a.free(third);
     try std.testing.expect(pool.slabs.?.next != null);
     try std.testing.expectEqual(@as(u8, 0xCD), second[second.len - 1]);
+}
+
+test "SlabPool full-size slabs are one huge page behind a HugePageAllocator" {
+    const HugePageAllocator = @import("huge_page_allocator.zig").HugePageAllocator;
+    var huge = HugePageAllocator.init(std.testing.allocator);
+    var pool = SlabPool.init(huge.allocator());
+    defer pool.deinit();
+    const a = pool.allocator();
+
+    var blocks = std.ArrayList([]u8).empty;
+    defer blocks.deinit(std.testing.allocator);
+    defer for (blocks.items) |block| a.free(block);
+    // 6 MiB of 64 KiB blocks walks the geometric growth up to full-size slabs.
+    for (0..96) |i| {
+        const block = try a.alloc(u8, 64 * 1024);
+        @memset(block, @truncate(i));
+        try blocks.append(std.testing.allocator, block);
+    }
+    const newest = pool.current.?;
+    try std.testing.expectEqual(SlabPool.max_slab_size, newest.mem.len);
+    try std.testing.expectEqual(HugePageAllocator.huge_page_size, SlabPool.max_slab_size);
+    if (!HugePageAllocator.enabled) return;
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(newest.mem.ptr) % HugePageAllocator.huge_page_size);
+    try std.testing.expect(huge.advised >= SlabPool.max_slab_size or huge.refused > 0);
 }

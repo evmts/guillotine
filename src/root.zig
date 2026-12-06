@@ -248,6 +248,8 @@ pub const wide_arith = @import("core/wide_arith.zig");
 pub const address_utils = @import("instructions/address_utils.zig");
 pub const keccak_cache = @import("instructions/keccak_cache.zig");
 pub const slab_pool = @import("internal/slab_pool.zig");
+pub const huge_page_allocator = @import("internal/huge_page_allocator.zig");
+pub const HugePageAllocator = huge_page_allocator.HugePageAllocator;
 pub const safety_counter = @import("internal/safety_counter.zig");
 pub const frame_tx_state = @import("frame/frame_tx_state.zig");
 pub const jit = @import("jit/root.zig");
@@ -279,6 +281,7 @@ test {
     _ = @import("stack/stack_bench.zig");
     _ = @import("internal/safety_counter.zig");
     _ = @import("internal/slab_pool.zig");
+    _ = @import("internal/huge_page_allocator.zig");
     _ = @import("core/verified_ops.zig");
     _ = @import("core/verified_evm.zig");
     _ = @import("core/verified_evm_ops.zig");

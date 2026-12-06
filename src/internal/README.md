@@ -8,6 +8,20 @@ The internal module contains low-level utilities, safety mechanisms, and infrast
 
 ## Files
 
+### huge_page_allocator.zig
+
+`HugePageAllocator` wraps the allocator an embedder gives `Evm` and `Database`. Requests of 2 MiB and more are 2 MiB-aligned and hinted with `madvise(MADV_HUGEPAGE)`, so `DispatchCache` schedule slabs and database tables land on transparent huge pages on Linux hosts that run THP in `madvise` mode. Smaller requests pass through unchanged, and the adapter forwards every call unchanged off 64-bit Linux.
+
+```zig
+var huge_pages = HugePageAllocator.init(std.heap.smp_allocator);
+const allocator = huge_pages.allocator();
+var db = Database.init(allocator);
+```
+
+### slab_pool.zig
+
+`SlabPool` is the refcounted bump allocator behind `DispatchCache` schedules. Slabs grow from 32 KiB to 2 MiB; a full-size slab is one huge page when the backing allocator is a `HugePageAllocator`.
+
 ### safety_counter.zig
 
 A configurable safety counter utility that provides runtime protection against infinite loops, excessive iterations, and resource exhaustion attacks.
