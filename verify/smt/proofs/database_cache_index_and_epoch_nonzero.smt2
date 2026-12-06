@@ -10,15 +10,15 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:598 (transientCacheIndex)
+;; --- src/storage/database.zig:606 (transientCacheIndex)
 ;;   |     inline fn transientCacheIndex(address: [20]u8, key: u256) usize {
 ;;   |         return (@as(usize, @truncate(key)) ^ @as(usize, address[19])) & 15;
 ;;   |     }
-;; --- src/storage/database.zig:288 (codeIndex)
+;; --- src/storage/database.zig:291 (codeIndex)
 ;;   |     fn codeIndex(address: [20]u8) u8 {
 ;;   |         return address[0] ^ address[9] ^ address[19];
 ;;   |     }
-;; --- src/storage/database.zig:602 (bumpTransientEpoch)
+;; --- src/storage/database.zig:610 (bumpTransientEpoch)
 ;;   |     inline fn bumpTransientEpoch(self: *Database) void {
 ;;   |         self.transient_epoch = if (self.transient_epoch == std.math.maxInt(u64)) 1 else self.transient_epoch + 1;
 ;;   |     }
