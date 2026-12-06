@@ -5,7 +5,7 @@ tags: [sdks, ffi, zevm, voltaire]
 
 # SDKs and Tevm / ZEVM Ecosystem
 
-Guillotine is designed to be embedded cleanly from Zig, C, TypeScript, and any language with a C FFI, while dogfooding Smithers Cloud across the Tevm ecosystem.
+Guillotine is designed to be embedded cleanly from Zig, C, TypeScript, and any language with a C FFI as the high-performance execution engine in the Tevm Ethereum stack.
 
 ## Four Supported Surfaces
 
@@ -16,14 +16,28 @@ Guillotine is designed to be embedded cleanly from Zig, C, TypeScript, and any l
 
 For Python, Go, Rust, Swift, or Kotlin bindings, use the Custom SDK Builder skill (`.agents/skills/guillotine-sdk-builder/SKILL.md` and `docs/building-custom-sdks.md`).
 
-## Dogfooding Across Tevm Repositories
+## The Tevm Ethereum Stack
 
-- **`evmts/voltaire`** (`https://smithers.sh/evmts/voltaire`): Supplies core Ethereum primitives and native cryptography (`blst`, `c-kzg-4844`, `libcrypto_wrappers.a`) vendored into `lib/voltaire/`.
-- **`evmts/zevm`** (`https://smithers.sh/evmts/zevm`): Embeddable Zig Ethereum node with JSON-RPC, beacon light client, and N-API bindings sharing the same `smthrs` incremental graph and `build.smithers.sh` cloud object store.
-- **`evmts/guillotine-mini`**: Standalone readable reference EVM for spec clarity and cross-checking.
-- **`evmts/guillotine-rs`**: REVM 30-compatible Rust EVM adapter backed by vendored `guillotine-mini`.
+- **Primitives & Crypto (Foundation)**:
+  - **`evmts/voltaire`** (`https://voltaire.tevm.sh`): Ethereum primitives (`Address`, `Hash`, `U256`, RLP, ABI, SSZ) and native cryptography (`blst`, `c-kzg-4844`, `libcrypto_wrappers.a`) in Zig, TypeScript, and C ABI; vendored into Guillotine at `lib/voltaire/`.
+- **EVM Engines**:
+  - **`evmts/guillotine`** (`https://guillotine.tevm.sh`, this repository): High-performance Zig `0.17.1` EVM (3-tier adaptive execution, native JIT, Block-STM, OP Stack/Base Denim L2, Polygon PoS multi-chain, Bogotá/Hegotá PQ).
+  - **`evmts/guillotine-mini`** (`https://mini.tevm.sh`): Minimal, spec-first Zig reference EVM (Frontier–Osaka + Bogotá EIP-8141, compact WASM ABI, Lean 4 oracle).
+  - **`evmts/guillotine-rs`**: REVM-compatible Rust EVM adapter backed by vendored `guillotine-mini`.
+- **Execution Nodes & Plugins**:
+  - **`evmts/zevm`** (`https://zevm.sh`): Embeddable Zig Ethereum execution and light-client node built on Voltaire and Guillotine (`flat_lsm` storage, JSON-RPC, Engine API, live Geth shadow-diff, MCP).
+  - **`evmts/ape-zevm`**: ApeWorX Python plugin for ZEVM.
+  - **`evmts/tevm`** (`https://tevm.sh`): TypeScript Ethereum node and developer toolkit for Browser, Bun, Deno, and Node.js.
+  - **`evmts/tevm-effect`**: Effect-native Tevm interface over ZEVM and Voltaire.
+- **App Frameworks & Flagship Apps**:
+  - **`evmts/stax`** (`https://stack.tevm.sh`): Local-first, agentic full-stack Ethereum framework, Simulator Studio, and trustless wallet browser.
+  - **`evmts/tevm-games`** (`https://games.tevm.sh`): Local-first browser arcade with Zig/WASM games and verifiable state channels on Base.
+- **Benchmarks**:
+  - **`evmts/benchmark-methodology`** and **`evmts/evm-client-benchmarks`** (`https://benchmarks.tevm.sh`): Cross-client Ethereum execution benchmarks.
 
-All agents operating across these repositories connect to their respective `https://smithers.sh/evmts/<repo>/mcp` endpoints using one-time PKCE auth (`scripts/smithers-auth.mjs`) to create issues, draft TODOs, inspect PRs, and land stacked changesets cleanly (`[[Trust-Model-and-Factory]]`).
+## Engineering & CI Tooling (Smithers)
+
+Repository maintainers use **[Smithers](https://smithers.sh)** (`https://smithers.sh/evmts/<repo>`) as the engineering/CI/coding-factory platform for incremental target graphs (`smthrs`), remote build caching (`build.smithers.sh`), automated audits, and stacked PR landing (`[[Trust-Model-and-Factory]]`). Smithers is maintainer infrastructure only and is never required to consume or run Guillotine or any Tevm runtime.
 
 ## Related Pages
 

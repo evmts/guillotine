@@ -329,11 +329,28 @@ $ zig build bench-chains          # multi-chain 7-profile sweeps
 $ zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=30
 ```
 
-Incremental subsystem builds and benchmarks are also wired as Smithers targets (`.smithers/PACKAGE.ts`, `scripts/smthrs targets`).
+Incremental subsystem builds, caching, and CI workflows are orchestrated with [Smithers](https://smithers.sh) (`.smithers/PACKAGE.ts`, `scripts/smthrs targets`), which is maintainer engineering/CI tooling and is never required to embed or run Guillotine.
+
+## Tevm Ecosystem
+
+Guillotine is the high-performance Zig execution engine in the **Tevm** Ethereum stack:
+
+| Layer | Project | Role |
+| --- | --- | --- |
+| **Primitives & Crypto** | [Voltaire](https://voltaire.tevm.sh) (`evmts/voltaire`) | Ethereum primitives (`Address`, `Hash`, `U256`, RLP, ABI, SSZ) and native cryptography in Zig, TypeScript, and C ABI |
+| **EVM Engines** | **Guillotine** ([guillotine.tevm.sh](https://guillotine.tevm.sh), `evmts/guillotine`) | High-performance Zig `0.17.1` EVM (3-tier adaptive execution, native JIT, Block-STM, L2/multi-chain, C/EVMC/Node-API/Bun) |
+| | [guillotine-mini](https://mini.tevm.sh) (`evmts/guillotine-mini`) | Minimal, spec-first Zig reference EVM (Frontier–Osaka + Bogotá EIP-8141, compact WASM ABI, Lean 4 oracle) |
+| **Nodes & Plugins** | [ZEVM](https://zevm.sh) (`evmts/zevm`) | Embeddable Zig Ethereum execution and light-client node (`Voltaire` + `Guillotine`, `flat_lsm`, JSON-RPC, Engine API, shadow-diff, MCP) |
+| | [`ape-zevm`](https://github.com/evmts/ape-zevm) (`evmts/ape-zevm`) | ApeWorX Python plugin for ZEVM |
+| | [Tevm](https://tevm.sh) (`evmts/tevm`) | TypeScript Ethereum node and developer toolkit for Browser, Bun, Deno, and Node.js |
+| | [`tevm-effect`](https://github.com/evmts/tevm-effect) (`evmts/tevm-effect`) | Effect-native Tevm interface over ZEVM and Voltaire |
+| **Apps & Frameworks** | [Stax](https://stack.tevm.sh) (`evmts/stax`) | Local-first, agentic full-stack Ethereum framework, Simulator Studio, and trustless wallet browser |
+| | [Tevm Games](https://games.tevm.sh) (`evmts/tevm-games`) | Local-first browser arcade with Zig/WASM games and verifiable state channels on Base |
+| **Benchmarks** | [`benchmark-methodology`](https://github.com/evmts/benchmark-methodology) · [`evm-client-benchmarks`](https://github.com/evmts/evm-client-benchmarks) | Cross-client Ethereum execution benchmarks ([benchmarks.tevm.sh](https://benchmarks.tevm.sh)) |
 
 ## Documentation
 
-- Public docs site: [guillotine.tevm.sh](https://guillotine.tevm.sh)
+- Public docs site: [guillotine.tevm.sh](https://guillotine.tevm.sh) · [The Tevm stack](docs/src/pages/stack.mdx)
 - Docs index: [docs/README.md](docs/README.md)
 - Memory safety audit & proof registry: [MEMORY.md](MEMORY.md) · [guillotine.tevm.sh/guides/memory-safety](https://guillotine.tevm.sh/guides/memory-safety)
 - Multi-chain pattern & top-20 spec matrix: [docs/dev/CHAINS-PATTERN.md](docs/dev/CHAINS-PATTERN.md)
