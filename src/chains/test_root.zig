@@ -77,6 +77,15 @@ comptime {
     _ = @import("monad/reserve.zig");
     _ = @import("monad/config.zig");
     _ = @import("monad/staking/test_root.zig");
+    _ = @import("plasma/mod.zig");
+    _ = @import("plasma/hardforks.zig");
+    _ = @import("plasma/system_contracts.zig");
+    _ = @import("plasma/eip1559.zig");
+    _ = @import("plasma/fees.zig");
+    _ = @import("plasma/paymaster.zig");
+    _ = @import("plasma/gas_token.zig");
+    _ = @import("plasma/precompiles.zig");
+    _ = @import("plasma/config.zig");
 }
 
 test {

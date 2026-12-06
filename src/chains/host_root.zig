@@ -11,6 +11,8 @@ const hyperevm_e2e = @import("hyperevm/host_e2e.zig");
 pub const avalanche = @import("avalanche/host.zig");
 pub const bsc = @import("bsc/host.zig");
 pub const monad = @import("monad/host.zig");
+pub const plasma = @import("plasma/host.zig");
+const plasma_e2e = @import("plasma/host_e2e.zig");
 
 test {
     _ = evm_profiles;
@@ -24,4 +26,6 @@ test {
     _ = gnosis;
     _ = monad;
     _ = cronos;
+    _ = plasma;
+    _ = plasma_e2e;
 }

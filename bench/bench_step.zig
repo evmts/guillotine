@@ -623,6 +623,51 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) monad_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const monad_bridge_step = b.step("bench-chain-monad-bridge", "Build libguillotine_monad_bench shared library for cross-EVM comparison");
     monad_bridge_step.dependOn(&b.addInstallArtifact(monad_bridge_lib, .{}).step);
+    const plasma_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/plasma/bench_plasma.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    plasma_bench_mod.addImport("evm", evm);
+    plasma_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        plasma_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const plasma_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-plasma",
+        .root_module = plasma_bench_mod,
+        .use_llvm = true,
+    });
+    plasma_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) plasma_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const plasma_bench_run = b.addRunArtifact(plasma_bench_exe);
+    plasma_bench_run.setCwd(repository);
+    plasma_bench_run.has_side_effects = true;
+    plasma_bench_run.addPassthruArgs();
+    const plasma_bench_step = b.step("bench-chain-plasma", "Run Plasma multi-config benchmark (ReleaseFast)");
+    plasma_bench_step.dependOn(&plasma_bench_run.step);
+    chains_bench_step.dependOn(&plasma_bench_run.step);
+
+    const plasma_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/plasma/guillotine_plasma_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    plasma_bridge_mod.addImport("evm", evm);
+    plasma_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        plasma_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const plasma_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_plasma_bench",
+        .linkage = .dynamic,
+        .root_module = plasma_bridge_mod,
+        .use_llvm = true,
+    });
+    plasma_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) plasma_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const plasma_bridge_step = b.step("bench-chain-plasma-bridge", "Build libguillotine_plasma_bench shared library for cross-EVM comparison");
+    plasma_bridge_step.dependOn(&b.addInstallArtifact(plasma_bridge_lib, .{}).step);
 
     const cronos_bench_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/cronos/bench_cronos.zig"),

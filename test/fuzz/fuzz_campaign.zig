@@ -258,6 +258,15 @@ const CHAIN_TARGETS = blk: {
             .{ .name = "chain_monad_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.monad_fuzz.fuzzMonadHostAndProfileDifferential },
         });
     }
+    if (chainEnabled("plasma")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_plasma_schedule", .weight = 5, .max_len = 32, .func = chains_fuzz.plasma_fuzz.fuzzPlasmaScheduleAndBaseFee },
+            .{ .name = "chain_plasma_fees", .weight = 5, .max_len = 96, .func = chains_fuzz.plasma_fuzz.fuzzPlasmaFeeSettlementConservation },
+            .{ .name = "chain_plasma_paymaster", .weight = 6, .max_len = 128, .func = chains_fuzz.plasma_fuzz.fuzzPlasmaPaymasterPolicy },
+            .{ .name = "chain_plasma_gas_token", .weight = 6, .max_len = 96, .func = chains_fuzz.plasma_fuzz.fuzzPlasmaGasTokenSettlement },
+            .{ .name = "chain_plasma_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.plasma_fuzz.fuzzPlasmaHostAndProfileDifferential },
+        });
+    }
     break :blk buf[0..n].*;
 };
 

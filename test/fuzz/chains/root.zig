@@ -7,6 +7,7 @@ pub const hyperevm_fuzz = @import("hyperevm_fuzz.zig");
 pub const avalanche_fuzz = @import("avalanche_fuzz.zig");
 pub const bsc_fuzz = @import("bsc_fuzz.zig");
 pub const monad_fuzz = @import("monad_fuzz.zig");
+pub const plasma_fuzz = @import("plasma_fuzz.zig");
 
 test {
     _ = polygon_fuzz;
@@ -16,4 +17,5 @@ test {
     _ = gnosis;
     _ = monad_fuzz;
     _ = cronos_fuzz;
+    _ = plasma_fuzz;
 }

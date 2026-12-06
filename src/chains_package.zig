@@ -17,6 +17,7 @@ pub const hyperevm = chains.hyperevm;
 pub const avalanche = chains.avalanche;
 pub const bsc = chains.bsc;
 pub const monad = chains.monad;
+pub const plasma = chains.plasma;
 pub const ChainId = chains.ChainId;
 pub const ChainSpec = chains.ChainSpec;
 pub const ChainFamily = chains.ChainFamily;
@@ -33,6 +34,7 @@ pub const HyperEvmHost = hosts.hyperevm.HyperEvmHost;
 pub const AvalancheHost = hosts.avalanche.AvalancheHost;
 pub const BscHost = hosts.bsc.BscHost;
 pub const MonadHost = hosts.monad.MonadHost;
+pub const PlasmaHost = hosts.plasma.PlasmaHost;
 
 test {
     _ = hosts;
@@ -58,4 +60,11 @@ test "chains_package re-exports bsc and BscHost" {
     const cfg = comptime evm_profiles.buildEvmConfig(bsc.MAINNET_SPEC, .optimized);
     try std.testing.expectEqual(@as(u64, 140_000_000), cfg.block_gas_limit);
     try std.testing.expectEqual(@as(u64, 56), BscHost(.mainnet, .PASTEUR, .optimized).Spec.chain_id);
+}
+
+test "chains_package re-exports plasma and PlasmaHost" {
+    const std = @import("std");
+    const cfg = comptime evm_profiles.buildEvmConfig(plasma.MAINNET_SPEC, .optimized);
+    try std.testing.expectEqual(@as(u64, 36_000_000), cfg.block_gas_limit);
+    try std.testing.expectEqual(@as(u64, 9745), PlasmaHost(.mainnet, .optimized).Spec.chain_id);
 }

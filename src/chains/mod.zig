@@ -9,6 +9,7 @@ pub const hyperevm = @import("hyperevm/mod.zig");
 pub const avalanche = @import("avalanche/mod.zig");
 pub const bsc = @import("bsc/mod.zig");
 pub const monad = @import("monad/mod.zig");
+pub const plasma = @import("plasma/mod.zig");
 
 pub const ChainId = registry.ChainId;
 pub const ChainSpec = chain_spec.ChainSpec;
@@ -34,4 +35,11 @@ test "chains mod exports HyperEvm" {
     const std = @import("std");
     try std.testing.expectEqual(@as(u64, 999), hyperevm.MAINNET_SPEC.chain_id);
     try std.testing.expectEqual(ChainId.hyperevm, ChainId.fromNumericId(999).?);
+}
+
+test "chains mod exports Plasma" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u64, 9745), plasma.MAINNET_SPEC.chain_id);
+    try std.testing.expectEqual(ChainId.plasma, ChainId.fromNumericId(9745).?);
+    try std.testing.expectEqual(ChainId.plasma_testnet, ChainId.fromNumericId(9746).?);
 }
