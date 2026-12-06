@@ -20,6 +20,7 @@ const plasma = @import("plasma/mod.zig");
 const arc = @import("arc/mod.zig");
 const tempo = @import("tempo/mod.zig");
 const ink = @import("ink/mod.zig");
+const op_mainnet = @import("op_mainnet/mod.zig");
 
 pub const ChainSpec = chain_spec.ChainSpec;
 
@@ -55,6 +56,7 @@ pub const ChainId = enum {
     ink_sepolia,
     mantle,
     mantle_sepolia,
+    op_sepolia,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -87,6 +89,7 @@ pub const ChainId = enum {
         .tempo_moderato,
         .ink,
         .ink_sepolia,
+        .op_sepolia,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -121,6 +124,7 @@ pub const ChainId = enum {
             .tempo_moderato => 42_431,
             .ink => 57_073,
             .ink_sepolia => 763_373,
+            .op_sepolia => 11_155_420,
         };
     }
 
@@ -156,6 +160,7 @@ pub const ChainId = enum {
             42_431 => .tempo_moderato,
             57_073 => .ink,
             763_373 => .ink_sepolia,
+            11_155_420 => .op_sepolia,
             else => null,
         };
     }
@@ -192,6 +197,7 @@ pub const ChainId = enum {
             .tempo_moderato => "tempo-moderato",
             .ink => "ink",
             .ink_sepolia => "ink-sepolia",
+            .op_sepolia => "op-sepolia",
         };
     }
 };
@@ -238,23 +244,9 @@ pub const BASE_SPEC = ChainSpec{
     .recommended_jit_capacity = 8_192,
 };
 
-/// OP Mainnet `ChainSpec` (Jovian / Prague tip; L2 execution in `src/layer2/optimism/`).
-pub const OP_MAINNET_SPEC = ChainSpec{
-    .name = "op-mainnet",
-    .chain_id = 10,
-    .native_symbol = "ETH",
-    .family = .op_stack,
-    .hardfork = .PRAGUE,
-    .max_bytecode_size = 24_576,
-    .max_initcode_size = 49_152,
-    .block_gas_limit = 60_000_000,
-    .block_time_ms = 2_000,
-    .base_fee_sink = .burn,
-    .gas_accounting = .op_stack_l1_da,
-    .recommended_dispatch_entries = 16_384,
-    .recommended_dispatch_bytes = 512 * 1024 * 1024,
-    .recommended_jit_capacity = 8_192,
-};
+/// OP Mainnet `ChainSpec` at the Jovian tip (`src/chains/op_mainnet/`; L2 execution in
+/// `src/layer2/optimism/`).
+pub const OP_MAINNET_SPEC: ChainSpec = op_mainnet.MAINNET_SPEC;
 
 /// Arbitrum One `ChainSpec` (ArbOS 40 Callisto / Prague; L2 execution in `src/layer2/arbitrum/`).
 pub const ARBITRUM_ONE_SPEC = ChainSpec{
@@ -297,7 +289,7 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
     return switch (chain) {
         .ethereum => ETHEREUM_SPEC,
         .base => BASE_SPEC,
-        .op_mainnet => OP_MAINNET_SPEC,
+        .op_mainnet => op_mainnet.MAINNET_SPEC,
         .arbitrum_one => ARBITRUM_ONE_SPEC,
         .arbitrum_nova => ARBITRUM_NOVA_SPEC,
         .gnosis => gnosis.MAINNET_SPEC,
@@ -325,6 +317,7 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .tempo_moderato => tempo.MODERATO_SPEC,
         .ink => ink.MAINNET_SPEC,
         .ink_sepolia => ink.SEPOLIA_SPEC,
+        .op_sepolia => op_mainnet.SEPOLIA_SPEC,
     };
 }
 

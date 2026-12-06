@@ -943,6 +943,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) mantle_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const mantle_bridge_step = b.step("bench-chain-mantle-bridge", "Build libguillotine_mantle_bench shared library for cross-EVM comparison");
     mantle_bridge_step.dependOn(&b.addInstallArtifact(mantle_bridge_lib, .{}).step);
+
+    const opm_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/op_mainnet/bench_op_mainnet.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    opm_bench_mod.addImport("evm", evm);
+    opm_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        opm_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const opm_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-op_mainnet",
+        .root_module = opm_bench_mod,
+        .use_llvm = true,
+    });
+    opm_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) opm_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const opm_bench_run = b.addRunArtifact(opm_bench_exe);
+    opm_bench_run.setCwd(repository);
+    opm_bench_run.has_side_effects = true;
+    opm_bench_run.addPassthruArgs();
+    const opm_bench_step = b.step("bench-chain-op_mainnet", "Run OP Mainnet multi-config benchmark (ReleaseFast)");
+    opm_bench_step.dependOn(&opm_bench_run.step);
+    chains_bench_step.dependOn(&opm_bench_run.step);
+
+    const opm_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/op_mainnet/guillotine_op_mainnet_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    opm_bridge_mod.addImport("evm", evm);
+    opm_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        opm_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const opm_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_op_mainnet_bench",
+        .linkage = .dynamic,
+        .root_module = opm_bridge_mod,
+        .use_llvm = true,
+    });
+    opm_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) opm_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const opm_bridge_step = b.step("bench-chain-op_mainnet-bridge", "Build libguillotine_op_mainnet_bench shared library for cross-EVM comparison");
+    opm_bridge_step.dependOn(&b.addInstallArtifact(opm_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

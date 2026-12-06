@@ -98,3 +98,16 @@ Run `zig build bench-chain-mantle` for all seven Arsia profiles. Add `-- --json`
 zig build bench-chain-mantle-bridge -Dcpu=native
 RUSTFLAGS="-C target-cpu=native" cargo run --release --locked --manifest-path bench/chains/mantle/compare/Cargo.toml
 ```
+
+## OP Mainnet (`10`, Jovian)
+
+Block context and L1 attributes are OP Mainnet block `147,200,612`. Eight workloads: ETH transfer, `0x7E` deposit with mint, L1 attributes deposit into `L1Block`, compute loop, keccak mapping, AMM quote, P256VERIFY (`0x100`), and a 4 KiB calldata transaction that exercises the FastLZ L1 data fee. Parity covers gas, sender balance, the four fee vaults, and storage.
+
+```sh
+zig build bench-chain-op_mainnet
+zig build bench-chain-op_mainnet -- --json
+zig build bench-chain-op_mainnet-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/op_mainnet/compare/Cargo.toml
+```
+
+The comparator runs `op-revm` `20.0.0` at `OpSpecId::JOVIAN` in two configurations: a fresh EVM over unanalyzed bytecode per transaction, and one persistent EVM over pre-analyzed bytecode.

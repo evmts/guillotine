@@ -16,6 +16,7 @@ First-class multi-chain EVM specifications, comptime-optimized `EvmConfig` profi
 - **`tempo/`** — **Tempo** (`4217` mainnet, `42431` Moderato), pinned to `tempoxyz/tempo`: host executes T0 (schedule data T0–T14); TIP-20 stablecoin gas through the fee manager and Fee AMM, TIP-20 / fee manager / nonce manager native precompiles, type `0x76` batched and sponsored transactions with 2D nonces and P256/WebAuthn signers.
 - **`ink/`** — **Ink** (`57073` mainnet, `763373` Sepolia), Kraken's OP Stack Superchain L2, pinned to `ethereum-optimism/superchain-registry`: Granite at genesis through Jovian, one-second blocks, Superchain EIP-1559 constants (elasticity 6, denominator 250), and `InkHost`, which runs `src/layer2/executor.zig` (L1 data fee, operator fee, deposits, four fee vaults) over a persistent profile-specialized `Evm`. Karst and Lagoon return `error.UnmodeledInkUpgrade`.
 - **`mantle/`** supports Mantle V2 mainnet (5000) and Sepolia (5003), including MNT fee settlement, sponsored transactions, deposits and the Arsia OP Stack rules. [Execution rules and upstream references](mantle/README.md)
+- **`op_mainnet/`** — **OP Mainnet** (`10`) and **OP Sepolia** (`11155420`) Bedrock..Jovian, pinned to `ethereum-optimism/superchain-registry` @ `864c1508`: timestamp schedules, the four fee vaults, Fjord FastLZ L1 data fee, operator fee, Jovian DA footprint, `L1Block` attributes and `GasPriceOracle` models, and `OpMainnetHost` over `src/layer2/executor.zig`. Karst and Lagoon are not modeled and fail closed.
 
 ## Verification
 

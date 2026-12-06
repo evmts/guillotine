@@ -13,6 +13,7 @@ pub const plasma_fuzz = @import("plasma_fuzz.zig");
 pub const arc_fuzz = @import("arc_fuzz.zig");
 pub const tempo_fuzz = @import("tempo_fuzz.zig");
 pub const ink_fuzz = @import("ink_fuzz.zig");
+pub const op_mainnet_fuzz = @import("op_mainnet_fuzz.zig");
 
 test {
     _ = mantle;
@@ -28,4 +29,5 @@ test {
     _ = arc_fuzz;
     _ = tempo_fuzz;
     _ = ink_fuzz;
+    _ = op_mainnet_fuzz;
 }

@@ -310,6 +310,15 @@ const CHAIN_TARGETS = blk: {
             .{ .name = "chain_ink_host_diff", .weight = 8, .max_len = 96, .func = chains_fuzz.ink_fuzz.fuzzInkHostAndProfileDifferential },
         });
     }
+    if (chainEnabled("op_mainnet")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_op_mainnet_schedule", .weight = 5, .max_len = 32, .func = chains_fuzz.op_mainnet_fuzz.fuzzOpMainnetScheduleAndConfig },
+            .{ .name = "chain_op_mainnet_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.op_mainnet_fuzz.fuzzOpMainnetEip1559Invariants },
+            .{ .name = "chain_op_mainnet_fees", .weight = 5, .max_len = 160, .func = chains_fuzz.op_mainnet_fuzz.fuzzOpMainnetFeeSettlementConservation },
+            .{ .name = "chain_op_mainnet_l1_attributes", .weight = 6, .max_len = 260, .func = chains_fuzz.op_mainnet_fuzz.fuzzOpMainnetL1AttributesCodec },
+            .{ .name = "chain_op_mainnet_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.op_mainnet_fuzz.fuzzOpMainnetHostAndProfileDifferential },
+        });
+    }
     break :blk buf[0..n].*;
 };
 

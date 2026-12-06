@@ -145,6 +145,10 @@ comptime {
     _ = @import("ink/fees.zig");
     _ = @import("ink/precompiles.zig");
     _ = @import("ink/config.zig");
+    _ = @import("op_mainnet/mod.zig");
+    _ = @import("op_mainnet/hardforks.zig");
+    _ = @import("op_mainnet/system_contracts.zig");
+    _ = @import("op_mainnet/config.zig");
 }
 
 test {

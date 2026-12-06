@@ -20,6 +20,7 @@ pub const tempo = @import("tempo/host.zig");
 const tempo_support = @import("tempo/host_support.zig");
 pub const ink = @import("ink/host.zig");
 const ink_e2e = @import("ink/host_e2e.zig");
+pub const op_mainnet = @import("op_mainnet/host.zig");
 
 test {
     _ = evm_profiles;
@@ -42,4 +43,5 @@ test {
     _ = tempo_support;
     _ = ink;
     _ = ink_e2e;
+    _ = op_mainnet;
 }

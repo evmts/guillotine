@@ -1,0 +1,447 @@
+//! Real-EVM execution host for OP Mainnet (`10`) and OP Sepolia (`11155420`).
+//!
+//! Owned by the `chains` package module (`src/chains_package.zig`). The transaction
+//! boundary (deposit rules, nonce and balance checks, L1 data fee, operator fee,
+//! vault credits) is `src/layer2/executor.zig`, the op-revm port Base runs on. This
+//! host implements that executor's host contract over one persistent,
+//! profile-specialized `Evm`, so the dispatch cache, Keccak cache, and JIT survive
+//! across transactions, and adds the block rules the executor does not carry:
+//! the fork/timestamp binding, the block gas pool, and the Jovian DA footprint limit.
+
+const std = @import("std");
+const evm = @import("evm");
+const primitives = @import("voltaire");
+
+const op = evm.chains.op_mainnet;
+const optimism = evm.layer2.optimism;
+const executor = evm.layer2.executor;
+const deposits = optimism.deposit;
+
+pub const eip1559 = @import("eip1559.zig");
+pub const fees = @import("fees.zig");
+pub const precompiles = @import("precompiles.zig");
+pub const l1_attributes = @import("l1_attributes.zig");
+pub const gas_price_oracle = @import("gas_price_oracle.zig");
+const host_e2e = @import("host_e2e.zig");
+
+pub const OpChain = op.OpChain;
+pub const OpFork = op.OpFork;
+pub const EvmProfile = precompiles.EvmProfile;
+pub const Address = primitives.Address;
+pub const Database = evm.Database;
+pub const Account = evm.Account;
+pub const Transaction = executor.Transaction;
+pub const Fee = executor.Fee;
+pub const AccessListEntry = executor.AccessListEntry;
+pub const Authorization = executor.Authorization;
+pub const DepositTransactionParts = optimism.DepositTransactionParts;
+pub const L1BlockInfo = optimism.L1BlockInfo;
+pub const Outcome = deposits.Outcome;
+
+/// Block header fields the EVM and the block rules read.
+pub const Block = struct {
+    number: u64,
+    timestamp: u64,
+    gas_limit: u64 = op.config.BLOCK_GAS_LIMIT,
+    base_fee: u64,
+    /// Block coinbase. Every OP Mainnet block names the SequencerFeeVault.
+    coinbase: Address = op.system_contracts.SEQUENCER_FEE_VAULT,
+    prev_randao: [32]u8 = @splat(0),
+    /// BLOBBASEFEE. Null selects the fork default: 1 from Ecotone on, else 0.
+    blob_base_fee: ?u64 = null,
+    /// Hashes of recent ancestors, newest first.
+    block_hashes: []const [32]u8 = &.{},
+};
+
+/// Gas and DA footprint consumed by the transactions executed in the current block.
+pub const BlockUsage = struct {
+    gas_used: u64 = 0,
+    /// Jovian: the header `blobGasUsed`. Zero before Jovian.
+    da_footprint: u64 = 0,
+
+    /// Gas the EIP-1559 update meters for this block (`max(gasUsed, blobGasUsed)` from Jovian).
+    pub fn gasMetered(self: BlockUsage) u64 {
+        return optimism.da_footprint.gasMetered(self.gas_used, self.da_footprint);
+    }
+};
+
+/// Outcome and exact fee distribution of one executed transaction.
+pub const Receipt = struct {
+    success: bool,
+    outcome: Outcome,
+    gas_used: u64,
+    /// `Settlement.ZERO` for a deposit.
+    settlement: fees.Settlement,
+};
+
+const Validated = struct {
+    price: u256,
+    intrinsic: u64,
+    floor: u64,
+    origin: Account,
+};
+
+/// EIP-3860 limit, enforced from Canyon (Shanghai) on.
+const MAX_INITCODE_SIZE: usize = 49_152;
+
+fn listIntrinsicGas(tx: Transaction) u128 {
+    var gas: u128 = 0;
+    for (tx.access_list) |entry| {
+        gas +|= executor.ACCESS_LIST_ADDRESS_COST;
+        gas +|= @as(u128, executor.ACCESS_LIST_STORAGE_KEY_COST) *| entry.storage_keys.len;
+    }
+    gas +|= @as(u128, executor.AUTHORIZATION_COST) *| tx.authorization_list.len;
+    return gas;
+}
+
+fn hasNonEmptyCode(account: Account) bool {
+    return !std.mem.allEqual(u8, &account.code_hash, 0) and
+        !std.mem.eql(u8, &account.code_hash, &primitives.EMPTY_CODE_HASH);
+}
+
+/// Comptime-specialized host of `chain` at `fork` running `profile`.
+pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime profile: EvmProfile) type {
+    const config = comptime precompiles.evmConfig(chain, fork, profile);
+    const EvmType = evm.Evm(config);
+    const op_spec = comptime precompiles.opSpecId(fork);
+    const hardfork = comptime fork.ethHardfork();
+
+    return struct {
+        const Self = @This();
+        pub const Chain = chain;
+        pub const Fork = fork;
+        pub const Profile = profile;
+        pub const Spec = op.chainSpec(chain, fork);
+        pub const Config = config;
+        pub const Evm = EvmType;
+
+        allocator: std.mem.Allocator,
+        database: *Database,
+        block: Block,
+        vm: EvmType,
+        usage: BlockUsage = .{},
+
+        /// Checkpoint handle of the `executor` host contract: the snapshot depth to return to.
+        pub const Token = struct { depth: usize };
+
+        /// Post-fee effects of the last frame, applied by `finalize`.
+        pub const Finalization = struct {
+            succeeded: bool = false,
+
+            pub fn deinit(self: *Finalization, allocator: std.mem.Allocator) void {
+                _ = allocator;
+                self.succeeded = false;
+            }
+        };
+
+        /// Fails unless `fork` is the spec the schedule assigns to `block.timestamp`.
+        pub fn init(allocator: std.mem.Allocator, database: *Database, block: Block) !Self {
+            try checkFork(block);
+            const context = evm.TransactionContext{
+                .gas_limit = block.gas_limit,
+                .coinbase = block.coinbase,
+                .chain_id = if (comptime std.math.maxInt(@FieldType(evm.TransactionContext, "chain_id")) >=
+                    std.math.maxInt(u64)) chain.chainId() else 0,
+                .allow_gas_price_below_base_fee = true,
+            };
+            const vm = try EvmType.init(allocator, database, blockInfo(block), context, 0, primitives.ZERO_ADDRESS);
+            return .{ .allocator = allocator, .database = database, .block = block, .vm = vm };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.vm.deinit();
+        }
+
+        /// Start a new block: replaces the block context and clears `usage`.
+        pub fn setBlock(self: *Self, block: Block) !void {
+            try checkFork(block);
+            self.block = block;
+            self.usage = .{};
+            self.vm.setBlockInfo(blockInfo(block));
+            self.vm.context.coinbase = block.coinbase;
+        }
+
+        fn checkFork(block: Block) !void {
+            const active = try chain.schedule().specAt(block.timestamp);
+            if (active != fork) return error.ForkMismatch;
+        }
+
+        fn blockInfo(block: Block) evm.BlockInfo {
+            return .{
+                .chain_id = chain.chainId(),
+                .number = block.number,
+                .timestamp = block.timestamp,
+                .difficulty = 0,
+                .gas_limit = block.gas_limit,
+                .coinbase = block.coinbase,
+                .base_fee = block.base_fee,
+                .prev_randao = block.prev_randao,
+                .blob_base_fee = block.blob_base_fee orelse if (comptime fork.isAtLeast(.ECOTONE)) 1 else 0,
+                .block_hashes = block.block_hashes,
+            };
+        }
+
+        /// L1 attributes as `L1Block` storage holds them now.
+        pub fn l1BlockInfo(self: *Self) !L1BlockInfo {
+            return L1BlockInfo.tryFetch(Database, self.database, self.block.number, op_spec);
+        }
+
+        /// Write L1 attributes calldata into `L1Block` storage without running bytecode.
+        pub fn applyL1Attributes(self: *Self, calldata: []const u8) !void {
+            try l1_attributes.apply(self.database, try l1_attributes.decode(calldata));
+        }
+
+        /// Execute `tx` with L1 attributes read from `L1Block` storage (deposits read none).
+        pub fn executeFromState(self: *Self, tx: Transaction) !Receipt {
+            const info = if (tx.deposit != null) L1BlockInfo.empty() else try self.l1BlockInfo();
+            return self.execute(info, tx);
+        }
+
+        /// Execute one deposit or user transaction under `info`.
+        pub fn execute(self: *Self, info: L1BlockInfo, tx: Transaction) !Receipt {
+            const footprint = try self.reserveBlockSpace(info, tx);
+            const result = try executor.execute(self, info, op_spec, tx, self.block.coinbase);
+            self.usage.gas_used += result.gas_used;
+            self.usage.da_footprint += footprint;
+            const settlement = if (tx.deposit != null)
+                fees.Settlement.ZERO
+            else
+                try fees.settle(
+                    info,
+                    fork,
+                    tx.envelope,
+                    tx.gas_limit,
+                    result.gas_used,
+                    tx.base_fee,
+                    try executor.gasPrice(tx),
+                );
+            return .{
+                .success = result.outcome == .success,
+                .outcome = result.outcome,
+                .gas_used = result.gas_used,
+                .settlement = settlement,
+            };
+        }
+
+        /// Block gas pool (op-geth `buyGas`) and Jovian DA footprint limit. Returns the
+        /// DA footprint of `tx`. A Bedrock system transaction does not draw on the pool.
+        fn reserveBlockSpace(self: *Self, info: L1BlockInfo, tx: Transaction) !u64 {
+            const system = if (tx.deposit) |parts| parts.is_system_transaction and fork.isBefore(.REGOLITH) else false;
+            const available = self.block.gas_limit -| self.usage.gas_used;
+            if (!system and tx.gas_limit > available) return error.BlockGasLimitReached;
+            const footprint = fees.daFootprint(info, fork, tx.envelope);
+            const total = std.math.add(u64, self.usage.da_footprint, footprint) catch {
+                return error.DaFootprintExceedsGasLimit;
+            };
+            try optimism.da_footprint.validateBlockDaFootprint(total, self.block.gas_limit);
+            return footprint;
+        }
+
+        // --- `executor.execute` host contract -----------------------------------
+
+        pub fn configure(self: *Self, spec: optimism.OpSpecId) !void {
+            _ = self;
+            if (spec != op_spec) return error.ForkMismatch;
+        }
+
+        pub fn checkpoint(self: *Self) !Token {
+            const depth = self.database.snapshot_depth();
+            _ = try self.database.create_snapshot();
+            return .{ .depth = depth };
+        }
+
+        pub fn rollback(self: *Self, token: Token) void {
+            self.database.revert_to_depth(token.depth);
+        }
+
+        pub fn commit(self: *Self, token: Token) void {
+            self.database.commit_to_depth(token.depth);
+        }
+
+        pub fn caller(self: *Self, address: Address) !deposits.CallerState {
+            const account = (try self.database.get_account(address.bytes)) orelse Account.zero();
+            return .{ .balance = account.balance, .nonce = account.nonce };
+        }
+
+        pub fn setCaller(self: *Self, address: Address, state: deposits.CallerState) !void {
+            var account = (try self.database.get_account(address.bytes)) orelse Account.zero();
+            account.balance = state.balance;
+            account.nonce = state.nonce;
+            try self.database.set_account(address.bytes, account);
+        }
+
+        pub fn credit(self: *Self, address: Address, amount: u256) !void {
+            if (amount == 0) return;
+            var account = (try self.database.get_account(address.bytes)) orelse Account.zero();
+            account.balance = std.math.add(u256, account.balance, amount) catch return error.BalanceOverflow;
+            try self.database.set_account(address.bytes, account);
+        }
+
+        /// SELFDESTRUCT removal and EIP-161 pruning, after the vaults were credited.
+        pub fn finalize(self: *Self, effects: *const Finalization) !void {
+            if (effects.succeeded) {
+                var destroyed = self.vm.self_destruct.iterator();
+                while (destroyed.next()) |entry| try self.database.delete_account(entry.key_ptr.bytes);
+            }
+            for (self.vm.consensus_touched.items) |address| {
+                if (try self.database.get_account(address.bytes)) |account| {
+                    if (account.is_empty()) try self.database.delete_account(address.bytes);
+                }
+            }
+        }
+
+        pub fn executeFrame(self: *Self, tx: Transaction) !executor.Result {
+            var effects = Finalization{};
+            const result = try self.executeFrameBeforeFees(tx, &effects);
+            try self.finalize(&effects);
+            return result;
+        }
+
+        /// Transaction validity (revm `validate_env` and `validate_initial_tx_gas`). Null
+        /// is an invalid deposit, which the executor includes as a failed deposit.
+        fn validateFrame(self: *Self, tx: Transaction) !?Validated {
+            const eips = config.eips;
+            const is_deposit = tx.deposit != null;
+            const is_create = !tx.is_call;
+            const price = try executor.gasPrice(tx);
+            if (tx.base_fee != self.block.base_fee) return error.BaseFeeMismatch;
+            if (tx.gas_limit > precompiles.EVM_GAS_CAPACITY) return error.GasLimitExceedsEvmCapacity;
+            if (!is_deposit) try eips.validate_transaction_gas_limit(tx.gas_limit);
+            if (tx.is_call != (tx.to != null)) return error.CallTargetMismatch;
+            if (tx.authorization_list.len != 0 and (comptime !hardfork.isAtLeast(.PRAGUE))) {
+                return error.AuthorizationListUnsupported;
+            }
+            const origin = (try self.database.get_account(tx.sender.bytes)) orelse Account.zero();
+            const tokens = eips.tokens_in_calldata(tx.input);
+            const calldata_gas = eips.calldata_gas_cost(tokens, is_create, tx.input.len);
+            const intrinsic = @as(u128, eips.intrinsic_gas_cost(is_create)) + calldata_gas +| listIntrinsicGas(tx);
+            const floor = eips.floor_gas_cost(tokens);
+            const below_intrinsic = tx.gas_limit < intrinsic or tx.gas_limit < floor;
+            const has_shanghai = comptime hardfork.isAtLeast(.SHANGHAI);
+            const initcode_too_large = has_shanghai and is_create and tx.input.len > MAX_INITCODE_SIZE;
+            if (is_deposit) {
+                if (below_intrinsic or initcode_too_large or tx.value > origin.balance) return null;
+            } else {
+                if (below_intrinsic) return error.IntrinsicGasTooLow;
+                if (initcode_too_large) return error.CreateInitCodeSizeLimit;
+                if (hasNonEmptyCode(origin)) return error.SenderHasCode;
+            }
+            return .{ .price = price, .intrinsic = @intCast(intrinsic), .floor = floor, .origin = origin };
+        }
+
+        fn applyAuthorizations(self: *Self, list: []const Authorization) !u64 {
+            var unmetered: i64 = std.math.maxInt(i64);
+            var processor = evm.AuthorizationProcessor{
+                .db = self.database,
+                .chain_id = chain.chainId(),
+                .gas_remaining = &unmetered,
+                .eips = config.eips,
+            };
+            var applied = try processor.processAuthorizationListWithResults(self.allocator, list);
+            defer applied.deinit(self.allocator);
+            for (applied.results) |tuple| {
+                if (tuple.authority) |authority| try self.vm.access_list.pre_warm_addresses(&[_]Address{authority});
+            }
+            return std.math.cast(u64, applied.refund) orelse error.AuthorizationRefundOutOfRange;
+        }
+
+        /// EIP-2929 warm set: sender, destination, coinbase (EIP-3651), the fork's
+        /// precompiles, the OP overrides, then the EIP-2930 access list.
+        fn warmTransactionAccess(self: *Self, tx: Transaction) !void {
+            const list = &self.vm.access_list;
+            try config.eips.pre_warm_transaction_addresses(list, tx.sender, tx.to, self.block.coinbase);
+            const last = comptime evm.precompiles.lastContiguousPrecompile(hardfork);
+            var index: u16 = 0x01;
+            while (index <= last) : (index += 1) {
+                try list.pre_warm_addresses(&[_]Address{Address.fromU256(index)});
+            }
+            inline for (config.precompile_overrides) |override| {
+                try list.pre_warm_addresses(&[_]Address{override.address});
+            }
+            for (tx.access_list) |entry| {
+                try list.pre_warm_addresses(&[_]Address{entry.address});
+                for (entry.storage_keys) |key| _ = try list.access_storage_slot(entry.address, key);
+            }
+        }
+
+        fn runFrameChecked(self: *Self, params: evm.CallParams, gas_budget: u64) !evm.CallResult {
+            self.database.failure = null;
+            const depth = self.database.snapshot_depth();
+            const result = self.vm.runInnerWithRoots(params);
+            if (self.vm.host_failure) |err| {
+                if (self.database.snapshot_depth() > depth) self.database.revert_to_depth(depth);
+                return err;
+            }
+            if (self.database.snapshot_depth() != depth) {
+                if (self.database.snapshot_depth() > depth) self.database.revert_to_depth(depth);
+                return error.FrameSnapshotImbalance;
+            }
+            if (result.gas_left > gas_budget) return error.GasAccountingMismatch;
+            return result;
+        }
+
+        /// One transaction's EVM execution in the order of execution-specs
+        /// `process_transaction`: validity, sender nonce, warm set, authorization list,
+        /// message call, refunds, EIP-7623 floor. Moves no gas money.
+        pub fn executeFrameBeforeFees(self: *Self, tx: Transaction, effects: *Finalization) !executor.Result {
+            self.vm.resetForTx();
+            const valid = (try self.validateFrame(tx)) orelse {
+                return .{ .outcome = .halt, .gas_used = tx.gas_limit, .invalid = true };
+            };
+            // The executor already incremented the nonce of a CALL deposit.
+            if (!(tx.deposit != null and tx.is_call)) {
+                var origin = valid.origin;
+                if (origin.nonce == std.math.maxInt(u64)) return error.NonceOverflow;
+                origin.nonce += 1;
+                try self.database.set_account(tx.sender.bytes, origin);
+            }
+            defer self.database.clear_transient_storage();
+            self.vm.origin = tx.sender;
+            self.vm.gas_price = valid.price;
+            self.vm.context.gas_limit = tx.gas_limit;
+            try self.warmTransactionAccess(tx);
+            const authorization_refund: u64 = if (tx.authorization_list.len != 0)
+                try self.applyAuthorizations(tx.authorization_list)
+            else
+                0;
+            try self.vm.warmDelegatedTarget(tx.to);
+
+            const gas = tx.gas_limit - valid.intrinsic;
+            const params: evm.CallParams = if (tx.to) |to|
+                .{ .call = .{ .caller = tx.sender, .to = to, .value = tx.value, .input = tx.input, .gas = gas } }
+            else
+                .{ .create = .{ .caller = tx.sender, .value = tx.value, .init_code = tx.input, .gas = gas } };
+            if (!tx.is_call) self.vm.tx_sender_nonce_incremented = true;
+            var result = try self.runFrameChecked(params, gas);
+            defer if (result.trace) |*trace| trace.deinit();
+            effects.succeeded = result.success;
+            try self.vm.touchForPruning(self.block.coinbase);
+
+            const used_before_refund = tx.gas_limit - result.gas_left;
+            const refund_counter = authorization_refund +| (if (result.success) self.vm.gas_refund_counter else 0);
+            const refund = config.eips.eip_3529_gas_refund_cap(used_before_refund, refund_counter);
+            const outcome: Outcome = if (result.success) .success else if (result.reverted) .revert else .halt;
+            return .{ .outcome = outcome, .gas_used = @max(used_before_refund - refund, valid.floor) };
+        }
+    };
+}
+
+test {
+    _ = eip1559;
+    _ = fees;
+    _ = precompiles;
+    _ = l1_attributes;
+    _ = gas_price_oracle;
+    _ = host_e2e;
+}
+
+test "OpMainnetHost binds chain, fork, and profile at comptime" {
+    const Host = OpMainnetHost(.mainnet, .JOVIAN, .optimized);
+    try std.testing.expectEqual(@as(u64, 10), Host.Spec.chain_id);
+    try std.testing.expectEqual(OpFork.JOVIAN, Host.Fork);
+    try std.testing.expectEqual(@as(usize, 5), Host.Config.precompile_overrides.len);
+    const Sepolia = OpMainnetHost(.sepolia, .FJORD, .portable);
+    try std.testing.expectEqual(@as(u64, 11_155_420), Sepolia.Spec.chain_id);
+    try std.testing.expectEqual(@as(usize, 1), Sepolia.Config.precompile_overrides.len);
+    try std.testing.expectEqual(@as(u64, 7), (BlockUsage{ .gas_used = 3, .da_footprint = 7 }).gasMetered());
+}
