@@ -73,6 +73,7 @@ pub const SHA256_Accel = @import("sha256_accel.zig");
 pub const Keccak256_Accel = @import("keccak256_accel.zig");
 pub const keccak_asm = @import("keccak_asm.zig");
 pub const keccak_fast = @import("keccak_fast.zig");
+const keccak_x64 = @import("keccak_x64.zig");
 
 // Rust FFI wrappers (compiled from src/crypto/*.rs)
 pub const bn254_wrapper = @import("bn254_wrapper.rs");
