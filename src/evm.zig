@@ -3505,7 +3505,7 @@ pub fn Evm(config: EvmConfig) type {
             };
 
             /// Direct-mapped tag filter size for cold calls in Tier 0.
-            const seen_cold_len: usize = if (max_entries >= 1024) 1024 else 64;
+            const seen_cold_len: usize = if (max_entries >= 1024) 8192 else 64;
             /// Number of cold calls before admitting a contract into `DispatchCache`
             /// to share its `JumpDests` bitmap across subsequent calls.
             const cold_admit_calls: u32 = 2;
@@ -5657,7 +5657,12 @@ pub fn Evm(config: EvmConfig) type {
         /// database without hashed lookups ignores the hash.
         pub fn get_storage_hashed(self: *Self, address: primitives.Address, slot: u256, hash: u64) u256 {
             if (comptime @hasDecl(Db, "read_storage_hashed")) {
-                return self.database.read_storage_hashed(address.bytes, slot, hash);
+                const loaded = self.database.read_storage_hashed(address.bytes, slot, hash);
+                if (comptime !slot_hash.readCanFail(Db)) return loaded;
+                return loaded catch |err| {
+                    self.failHost(err);
+                    return 0;
+                };
             }
             return self.get_storage(address, slot);
         }

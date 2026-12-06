@@ -99,6 +99,7 @@ const EMPTY_STORAGE_ROOT = [_]u8{
 
 const slot_store = @import("slot_store.zig");
 const slot_hash = @import("slot_hash.zig");
+const code_pad = @import("code_pad.zig");
 const slot_key = @import("slot_key.zig");
 const undo = @import("undo_log.zig");
 const SlotKey = slot_store.SlotKey;
@@ -203,7 +204,8 @@ pub const Database = struct {
 
     /// Code by code hash.
     /// Stored bytecode slices in `code_storage`/`overlay_code` are allocated with
-    /// a trailing `0x00` (`STOP`) sentinel byte so Tier 0 dispatch can omit per-opcode
+    /// `code_pad.len` trailing zero bytes (`code_pad.alloc`, released by
+    /// `code_pad.free`), so Tier 0 dispatch and PUSH decoding omit their
     /// `pc < code_end` bounds checks without copying.
     pub const code_has_stop_sentinel = true;
 
@@ -341,7 +343,7 @@ pub const Database = struct {
     fn freeAllCodeInMap(self: *Database, code_map: *CodeMap) void {
         var it = code_map.iterator();
         while (it.next()) |entry| {
-            self.allocator.free(entry.value_ptr.*);
+            code_pad.free(self.allocator, entry.value_ptr.*);
         }
     }
 
@@ -715,8 +717,8 @@ pub const Database = struct {
                 }
             },
             .code => |e| switch (e.layer) {
-                .base => if (self.code_storage.fetchRemove(e.hash)) |removed| self.allocator.free(removed.value),
-                .overlay => if (self.overlay_code.fetchRemove(e.hash)) |removed| self.allocator.free(removed.value),
+                .base => if (self.code_storage.fetchRemove(e.hash)) |removed| code_pad.free(self.allocator, removed.value),
+                .overlay => if (self.overlay_code.fetchRemove(e.hash)) |removed| code_pad.free(self.allocator, removed.value),
             },
         }
     }
@@ -1157,10 +1159,9 @@ pub const Database = struct {
 
         try self.reserveUndo(.code);
 
-        // Make a zero-terminated copy of the code so Tier 0 can rely on a trailing STOP sentinel.
-        const code_copy = self.allocator.allocSentinel(u8, code.len, 0) catch return Error.OutOfMemory;
-        errdefer self.allocator.free(code_copy);
-        @memcpy(code_copy, code);
+        // Copy the code with its zero pad, which Tier 0 reads past the last opcode.
+        const code_copy = code_pad.alloc(self.allocator, code) catch return Error.OutOfMemory;
+        errdefer code_pad.free(self.allocator, code_copy);
 
         if (self.overlay_active) {
             self.overlay_dirty.code = true;

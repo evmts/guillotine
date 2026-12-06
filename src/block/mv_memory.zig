@@ -2,6 +2,8 @@
 //! at most one incarnation of each writer visible. Readers never see their own writes.
 const std = @import("std");
 const Account = @import("../storage/database_interface_account.zig").Account;
+const slot_hash = @import("../storage/slot_hash.zig");
+const code_pad = @import("../storage/code_pad.zig");
 
 pub const Slot = struct { addr: [20]u8, slot: u256 };
 const Range = struct { addr: [20]u8, tx_idx: u32 };
@@ -49,7 +51,7 @@ pub const WriteSet = struct {
         /// but never published, so it cannot invalidate a reader.
         quiet: bool = false,
     };
-    latest: std.AutoHashMapUnmanaged(Key, usize) = .empty,
+    latest: KeyMap(usize) = .empty,
     writes: std.ArrayList(Write) = .empty,
     /// Live `.cleared` writes. Zero lets slot reads skip the wipe lookup.
     wipes: usize = 0,
@@ -185,14 +187,35 @@ pub const Hashed = struct {
 /// published account key reports the readers of this hash as affected.
 pub const account_scan: u64 = 0x5ca9_acc0_0975_a11e;
 
+/// Hash of `key` in every table keyed by `Key`. A storage key hashes to the
+/// `slot_hash` of its slot, so SLOAD and SSTORE hash `(address, slot)` once for
+/// the access list, the journal, this memory and the base slot store.
 pub fn hashKey(key: Key) u64 {
-    return (std.hash_map.AutoContext(Key){}).hash(key);
+    return switch (key) {
+        .storage => |slot| slot_hash.hash(slot.addr, slot.slot),
+        else => (std.hash_map.AutoContext(Key){}).hash(key),
+    };
+}
+
+/// Table context that hashes with `hashKey`, so `Hashed` lookups agree with it.
+pub const KeyContext = struct {
+    pub fn hash(_: KeyContext, key: Key) u64 {
+        return hashKey(key);
+    }
+    pub fn eql(_: KeyContext, a: Key, b: Key) bool {
+        return std.meta.eql(a, b);
+    }
+};
+
+/// A hash table keyed by `Key` under `hashKey`.
+pub fn KeyMap(comptime V: type) type {
+    return std.HashMapUnmanaged(Key, V, KeyContext, std.hash_map.default_max_load_percentage);
 }
 
 const History = std.ArrayList(Entry);
 const Shard = struct {
     mutex: std.atomic.Mutex align(std.atomic.cache_line) = .unlocked,
-    histories: std.AutoHashMapUnmanaged(Key, History) = .empty,
+    histories: KeyMap(History) = .empty,
     // Histories, bytecode and slot enumerations live until the block ends, so a
     // reader still executing code from an invalidated version keeps a stable address.
     arena: std.heap.ArenaAllocator,
@@ -204,7 +227,7 @@ const Shard = struct {
     fn persist(self: *Shard, value: Value) !Value {
         const allocator = self.arena.allocator();
         return switch (value) {
-            .code => |bytes| .{ .code = try allocator.dupe(u8, bytes) },
+            .code => |bytes| .{ .code = try code_pad.dupe(allocator, bytes) },
             .storage_keys => |keys| .{ .storage_keys = try allocator.dupe(u256, keys) },
             else => value,
         };

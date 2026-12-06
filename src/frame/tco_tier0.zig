@@ -52,7 +52,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         /// Per-frame execution context passed in register 0. Hot read-only bounds
         /// sit in cache line 0 for single-instruction memory-operand compares.
         pub const Context = struct {
-            code_end: [*]const u8,
             stack_base: [*]Word,
             stack_limit: [*]Word,
             frame: *FrameType,
@@ -135,9 +134,10 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         const exitOverflow = makeExit(.stack_overflow, false);
         const exitInvalidOp = makeExit(.invalid_opcode, true);
 
-        /// Dispatch to the next opcode. Every bytecode buffer entering Tier 0 has a
-        /// guaranteed trailing `0x00` (`STOP`) sentinel byte at `code_end[0]`, so
-        /// sequential `+1` advances never need a per-opcode `pc < code_end` branch.
+        /// Dispatch to the next opcode. Every bytecode buffer entering Tier 0 is
+        /// followed by `code_pad.len` zero bytes, so neither a sequential `+1`
+        /// advance nor a PUSH that runs past the last code byte needs a
+        /// `pc < code_end` branch: the pad supplies zero push data and a `STOP`.
         inline fn next(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, tos: Word) ExitCode {
             const limbs = handler_abi.toLimbs(Word, tos);
             return @call(handler_abi.tail_mod, table[pc[0]], .{ ctx, pc, sp, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
@@ -1042,7 +1042,11 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             const addr = ctx.frame.contract_address;
             const db = ctx.frame.getDatabase();
             const hash = slot_hash.hash(addr.bytes, slot);
-            const current = db.read_storage_hashed(addr.bytes, slot, hash);
+            const loaded = db.read_storage_hashed(addr.bytes, slot, hash);
+            const current = if (comptime Baseline.read_can_fail) loaded catch {
+                flush(ctx, new_sp, gas_in, new_sp[0]);
+                return .allocation_error;
+            } else loaded;
             const access_cost = ctx.evm.access_storage_slot_hashed(addr, slot, hash) catch {
                 flush(ctx, new_sp, gas_in, new_sp[0]);
                 return .allocation_error;
@@ -1439,20 +1443,6 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return nextLimbs(ctx, pc + 1, sp - 1, gas, 0, 0, 0, 0);
         }
 
-        fn pushEdgeSlow(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, t0: u64, t1: u64, t2: u64, t3: u64) callconv(handler_abi.handler_cc) ExitCode {
-            @branchHint(.cold);
-            const size: usize = pc[0] - 0x5F;
-            const offset = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
-            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
-            const val = Baseline.pushValue(ctx.code_ptr[0..ctx.code_len], offset, size);
-            const next_off = offset + 1 + size;
-            if (next_off >= ctx.code_len) {
-                const limbs = handler_abi.toLimbs(Word, val);
-                return @call(handler_abi.tail_mod, outlined(exitStop), .{ ctx, ctx.code_end, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
-            }
-            return next(ctx, pc + (1 + size), sp - 1, gas, val);
-        }
-
         /// Check whether `imm` is a bitmap-cached JUMPDEST that does not trigger OSR promotion.
         inline fn canTakeCachedJump(ctx: *Context, jump_pc: [*]const u8, imm: usize) ?[*]const u8 {
             if (imm >= ctx.code_len) return null;
@@ -1524,27 +1514,23 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                         @branchHint(.cold);
                         return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
                     }
-                    if (@intFromPtr(ctx.code_end) - @intFromPtr(pc) > 1 + size) {
-                        @branchHint(.likely);
-                        const next_pc = pc + (1 + size);
-                        if (comptime size == 1) {
-                            return pushImmWithJumpFusion(ctx, next_pc, sp, gas, t0, t1, t2, t3, pc[1]);
-                        } else if (comptime size == 2) {
-                            const imm: u64 = std.mem.bigToNative(u16, @bitCast(pc[1..][0..2].*));
-                            return pushImmWithJumpFusion(ctx, next_pc, sp, gas, t0, t1, t2, t3, imm);
-                        }
-                        handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
-                        if (comptime size == 4) {
-                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, std.mem.bigToNative(u32, @bitCast(pc[1..][0..4].*)), 0, 0, 0 });
-                        } else if (comptime size == 20) {
-                            const limbs = handler_abi.toLimbs(Word, loadU160BigEndian(pc[1..][0..20]));
-                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
-                        } else {
-                            const limbs = handler_abi.toLimbs(Word, memory_mod.loadWordBigEndian(pc[1..][0..32]));
-                            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
-                        }
+                    const next_pc = pc + (1 + size);
+                    if (comptime size == 1) {
+                        return pushImmWithJumpFusion(ctx, next_pc, sp, gas, t0, t1, t2, t3, pc[1]);
+                    } else if (comptime size == 2) {
+                        const imm: u64 = std.mem.bigToNative(u16, @bitCast(pc[1..][0..2].*));
+                        return pushImmWithJumpFusion(ctx, next_pc, sp, gas, t0, t1, t2, t3, imm);
                     }
-                    return @call(handler_abi.tail_mod, outlined(&pushEdgeSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+                    handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                    if (comptime size == 4) {
+                        return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, std.mem.bigToNative(u32, @bitCast(pc[1..][0..4].*)), 0, 0, 0 });
+                    } else if (comptime size == 20) {
+                        const limbs = handler_abi.toLimbs(Word, loadU160BigEndian(pc[1..][0..20]));
+                        return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+                    } else {
+                        const limbs = handler_abi.toLimbs(Word, memory_mod.loadWordBigEndian(pc[1..][0..32]));
+                        return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
+                    }
                 }
             }.run;
         }
@@ -1561,14 +1547,10 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             const size: usize = pc[0] - 0x5F;
-            if (@intFromPtr(ctx.code_end) - @intFromPtr(pc) > 9) {
-                @branchHint(.likely);
-                handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
-                const next_pc = pc + (1 + size);
-                const w64 = std.mem.bigToNative(u64, @bitCast(pc[1..][0..8].*)) >> @intCast((8 - size) * 8);
-                return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, w64, 0, 0, 0 });
-            }
-            return @call(handler_abi.tail_mod, outlined(&pushEdgeSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            const next_pc = pc + (1 + size);
+            const w64 = std.mem.bigToNative(u64, @bitCast(pc[1..][0..8].*)) >> @intCast((8 - size) * 8);
+            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, w64, 0, 0, 0 });
         }
 
         /// Shared handler for PUSH9..PUSH19 and PUSH21..PUSH31 using four 64-bit bswaps + shift.
@@ -1583,15 +1565,11 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 return @call(handler_abi.tail_mod, outlined(exitOverflow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
             }
             const size: usize = pc[0] - 0x5F;
-            if (@intFromPtr(ctx.code_end) - @intFromPtr(pc) >= 33) {
-                @branchHint(.likely);
-                handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
-                const next_pc = pc + (1 + size);
-                const w256 = memory_mod.loadWordBigEndian(pc[1..][0..32]) >> @intCast((32 - size) * 8);
-                const limbs = handler_abi.toLimbs(Word, w256);
-                return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
-            }
-            return @call(handler_abi.tail_mod, outlined(&pushEdgeSlow), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
+            handler_abi.spill(Word, &sp[0], handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+            const next_pc = pc + (1 + size);
+            const w256 = memory_mod.loadWordBigEndian(pc[1..][0..32]) >> @intCast((32 - size) * 8);
+            const limbs = handler_abi.toLimbs(Word, w256);
+            return @call(handler_abi.tail_mod, table[next_pc[0]], .{ ctx, next_pc, sp - 1, gas, limbs[0], limbs[1], limbs[2], limbs[3] });
         }
 
         fn makeDup(comptime n: u8) Handler {

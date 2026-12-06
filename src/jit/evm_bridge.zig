@@ -622,6 +622,8 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             @hasDecl(EvmType.Db, "read_storage_hashed") and
             @hasDecl(EvmType.Db, "set_storage_hashed");
 
+        /// True when a hashed storage read can fail (`SpeculativeDb`).
+        const read_can_fail = hashed_storage and slot_hash.readCanFail(EvmType.Db);
         const has_fast_slot_update = @hasDecl(EvmType.Db, "read_storage_entry_hashed") and
             @hasDecl(EvmType.Db, "try_update_slot_fast");
         const has_warm_slots = has_fast_slot_update and
@@ -748,7 +750,12 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 ctx.stack_ptr[0] = read_entry.value;
                 return 0;
             }
-            ctx.stack_ptr[0] = db.read_storage_hashed(addr.bytes, slot, hash);
+            const loaded = db.read_storage_hashed(addr.bytes, slot, hash);
+            ctx.stack_ptr[0] = if (comptime read_can_fail) loaded catch {
+                @branchHint(.cold);
+                state.exit = .allocation_error;
+                return haltCode(.allocation_error);
+            } else loaded;
             return 0;
         }
 
@@ -820,6 +827,15 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             const db = frame.getDatabase();
             const read_entry = if (comptime has_fast_slot_update)
                 db.read_storage_entry_hashed(addr.bytes, slot, hash)
+            else if (comptime read_can_fail)
+                .{
+                    .value = db.read_storage_hashed(addr.bytes, slot, hash) catch {
+                        @branchHint(.cold);
+                        state.exit = .allocation_error;
+                        return haltCode(.allocation_error);
+                    },
+                    .slot_ptr = @as(?*u256, null),
+                }
             else
                 .{ .value = db.read_storage_hashed(addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
             const current = read_entry.value;

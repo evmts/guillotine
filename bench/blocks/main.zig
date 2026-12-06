@@ -482,6 +482,13 @@ pub fn nowNs(io: std.Io) u64 {
     return @intCast(@max(ts.nanoseconds, 0));
 }
 
+/// CPU time this process has used, over all threads. Unlike `nowNs` it does not
+/// advance while the scheduler runs another process on the benchmark's core.
+pub fn cpuNs(io: std.Io) u64 {
+    const ts = std.Io.Timestamp.now(io, .cpu_process);
+    return @intCast(@max(ts.nanoseconds, 0));
+}
+
 fn trimHex(s: []const u8) []const u8 {
     var t = std.mem.trim(u8, s, " \t\n\r");
     if (std.mem.startsWith(u8, t, "0x") or std.mem.startsWith(u8, t, "0X")) t = t[2..];
@@ -1010,6 +1017,8 @@ pub fn populateFromTruePrestate(db: *evm.Database, bundle: *const Bundle, pre: *
 
 pub const ReplayStats = struct {
     elapsed_ns: u64,
+    /// Process CPU time of the pass (`cpuNs`), summed over threads.
+    cpu_ns: u64 = 0,
     realistic_warm_ns: u64 = 0,
     realistic_warm_gas: u64 = 0,
     reexecutions: u64,
@@ -1700,6 +1709,7 @@ pub fn replayAllBlocks(
     var t_split: u64 = 0;
     var realistic_warm_gas: u64 = 0;
     const t0 = nowNs(io);
+    const cpu0 = cpuNs(io);
 
     for (bundle.blocks, 0..) |blk, bi| {
         if (comptime @TypeOf(vm.*).jit_audit_enabled) {
@@ -1779,6 +1789,7 @@ pub fn replayAllBlocks(
     const realistic_warm_ns = if (t_split > 0) t_end -| t_split else elapsed_ns;
     return .{
         .elapsed_ns = elapsed_ns,
+        .cpu_ns = cpuNs(io) -| cpu0,
         .realistic_warm_ns = realistic_warm_ns,
         .realistic_warm_gas = realistic_warm_gas,
         .reexecutions = phases.reexecutions,
@@ -1969,6 +1980,8 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     var times_ns = try allocator.alloc(u64, opts.iterations);
     defer allocator.free(times_ns);
     var last_stats: ReplayStats = undefined;
+    var cpu_ns = try allocator.alloc(u64, opts.iterations);
+    defer allocator.free(cpu_ns);
 
     for (0..opts.iterations) |iter| {
         var db = evm.Database.init(allocator);
@@ -1985,11 +1998,13 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (workers.len > 1) try verifyState(io, &oracle, &db);
         times_ns[iter] = st.elapsed_ns;
+        cpu_ns[iter] = st.cpu_ns;
         last_stats = st;
         vm.database = &dummy_db;
     }
 
     std.mem.sort(u64, times_ns, {}, std.sort.asc(u64));
+    std.mem.sort(u64, cpu_ns, {}, std.sort.asc(u64));
     const median_ns = times_ns[times_ns.len / 2];
     var sum_ns: u128 = 0;
     for (times_ns) |t| sum_ns += t;
@@ -2159,6 +2174,14 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         min_ms,
         opts.iterations,
         opts.warmup,
+    });
+    // Process CPU time separates the engine's work from time lost to other
+    // processes on a shared host. With threads it sums over the workers.
+    const cold_cpu_ns = if (have_cold) cold_stats.cpu_ns else last_stats.cpu_ns;
+    try out.print("CPU time:     cold {d:.2} ms, warm median {d:.2} ms (min: {d:.2} ms)\n", .{
+        @as(f64, @floatFromInt(cold_cpu_ns)) / 1_000_000.0,
+        @as(f64, @floatFromInt(cpu_ns[cpu_ns.len / 2])) / 1_000_000.0,
+        @as(f64, @floatFromInt(cpu_ns[0])) / 1_000_000.0,
     });
     try out.flush();
 

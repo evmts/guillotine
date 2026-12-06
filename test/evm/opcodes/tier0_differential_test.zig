@@ -915,6 +915,61 @@ test "tiers agree: trailing PUSH1..PUSH32 at exact end of bytecode" {
     }
 }
 
+test "tiers agree: PUSH1..PUSH32 truncated by the end of bytecode push zero-padded data and stop" {
+    const allocator = std.testing.allocator;
+    var buf: [40]u8 = undefined;
+    // A complete `JUMPDEST PUSH1 0` costs what every truncated variant must cost.
+    var whole = try expectTiersAgree(
+        allocator,
+        &.{.{ .address = addr(0x10), .code = &.{ 0x5B, 0x60, 0x00 } }},
+        .{ .to = addr(0x10), .gas = 100_000 },
+    );
+    defer whole.deinit(allocator);
+    try std.testing.expect(whole.first.success);
+    for (1..33) |size| {
+        // No data byte, half of them, and all but one.
+        for ([_]usize{ 0, size / 2, size - 1 }) |present| {
+            // JUMPDEST first, so the truncated PUSH is not the frame's first opcode.
+            buf[0] = 0x5B;
+            buf[1] = @intCast(0x5F + size);
+            for (0..present) |i| buf[2 + i] = 0xFF;
+            const call: Call = .{ .to = addr(0x10), .gas = 100_000 };
+            var run = try expectTiersAgree(
+                allocator,
+                &.{.{ .address = addr(0x10), .code = buf[0 .. 2 + present] }},
+                call,
+            );
+            defer run.deinit(allocator);
+            try std.testing.expect(run.first.success);
+            try std.testing.expect(run.second.success);
+            // JUMPDEST and the PUSH are charged; the implicit STOP is free.
+            try std.testing.expectEqual(whole.first.gas_left, run.first.gas_left);
+            try std.testing.expectEqual(@as(usize, 0), run.first.output.len);
+        }
+    }
+}
+
+test "tiers agree: init code that ends in a truncated PUSH32 deploys empty code" {
+    const allocator = std.testing.allocator;
+    // MSTORE a word whose first byte is PUSH32, then CREATE with that one byte as
+    // init code: it runs from a per-frame copy, not from database-owned code.
+    const code = [_]u8{0x7F} ++ [_]u8{0x7F} ++ @as([31]u8, @splat(0)) ++ [_]u8{
+        0x5F, 0x52, // PUSH0 MSTORE
+        0x60, 0x01, 0x5F, 0x5F, 0xF0, // PUSH1 1 PUSH0 PUSH0 CREATE
+        0x5F, 0x55, // PUSH0 SSTORE
+        0x00,
+    };
+    var run = try expectTiersAgree(
+        allocator,
+        &.{.{ .address = addr(0x10), .code = &code }},
+        .{ .to = addr(0x10) },
+    );
+    defer run.deinit(allocator);
+    try std.testing.expect(run.first.success);
+    // Slot 0 of the caller holds the new contract's address.
+    try std.testing.expect(run.first.state[0] != 0);
+}
+
 test "fast delegatecall and staticcall halt OOG on cold address gas shortage" {
     const allocator = std.testing.allocator;
     // Matches EEST test_value_transfer_gas_calculation[gas_shortage_1-callee_opcode_DELEGATECALL]

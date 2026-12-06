@@ -49,6 +49,13 @@ pub inline fn hash(address: [20]u8, key: u256) u64 {
     return h ^ (h >> 31);
 }
 
+/// True when `Db.read_storage_hashed` returns an error union. A `Database` read
+/// cannot fail; a speculative database fails a read to stop its incarnation.
+pub fn readCanFail(comptime Db: type) bool {
+    const result = @typeInfo(@TypeOf(Db.read_storage_hashed)).@"fn".return_type orelse return false;
+    return @typeInfo(result) == .error_union;
+}
+
 /// Adapted `std.HashMap` context for a lookup whose hash is already known.
 /// `eqlFn(lookup_key, stored_key)` compares keys, so each table keeps its own
 /// key type.

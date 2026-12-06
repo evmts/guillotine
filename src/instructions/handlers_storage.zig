@@ -37,6 +37,8 @@ pub fn Handlers(FrameType: type) type {
             @hasDecl(FrameType.Evm, "record_storage_change_hashed") and
             @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed") and
             @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed");
+        /// True when a hashed read can fail (`SpeculativeDb`).
+        const read_can_fail = hashed and slot_hash.readCanFail(FrameType.config.DatabaseType);
 
         /// Native `preserve_none` SLOAD (0x54) for hashed storage databases.
         /// Hot warm-slot hits perform zero calls and zero stack spills; cache
@@ -99,7 +101,11 @@ pub fn Handlers(FrameType: type) type {
                         @branchHint(.cold);
                         return N.exit(self, .SLOAD, s, gas, .out_of_gas);
                     };
-                s.set_top_unsafe(database.read_storage_hashed(contract_addr.bytes, slot, hash));
+                const loaded = database.read_storage_hashed(contract_addr.bytes, slot, hash);
+                s.set_top_unsafe(if (comptime read_can_fail) loaded catch {
+                    @branchHint(.cold);
+                    return N.exit(self, .SLOAD, s, gas_after, .allocation_error);
+                } else loaded);
                 return N.next(self, .SLOAD, cursor, s, gas_after);
             }
             return @call(handler_abi.tail_mod, N.outlined(sload_general_handler), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
@@ -359,6 +365,14 @@ pub fn Handlers(FrameType: type) type {
             }
             const read_entry = if (comptime has_fast_slot_update)
                 database.read_storage_entry_hashed(contract_addr.bytes, slot, hash)
+            else if (comptime read_can_fail)
+                .{
+                    .value = database.read_storage_hashed(contract_addr.bytes, slot, hash) catch {
+                        @branchHint(.cold);
+                        return N.exit(self, .SSTORE, s, gas, .allocation_error);
+                    },
+                    .slot_ptr = @as(?*u256, null),
+                }
             else
                 .{ .value = database.read_storage_hashed(contract_addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
             const current_value = read_entry.value;
@@ -499,8 +513,13 @@ pub fn Handlers(FrameType: type) type {
             }
 
             // Load value from storage through direct database pointer for better cache locality
-            const value = if (comptime hashed)
+            const value = if (comptime hashed and !read_can_fail)
                 database.read_storage_hashed(contract_addr.bytes, slot, hash)
+            else if (comptime hashed)
+                database.read_storage_hashed(contract_addr.bytes, slot, hash) catch {
+                    self.afterComplete(.SLOAD);
+                    return Error.AllocationError;
+                }
             else
                 database.get_storage(contract_addr.bytes, slot) catch |err| switch (err) {
                     else => {
@@ -588,8 +607,13 @@ pub fn Handlers(FrameType: type) type {
             const hash: u64 = if (comptime hashed) slot_hash.hash(contract_addr.bytes, slot) else 0;
 
             // Get current value for gas calculation (through direct database pointer)
-            const current_value = if (comptime hashed)
+            const current_value = if (comptime hashed and !read_can_fail)
                 database.read_storage_hashed(contract_addr.bytes, slot, hash)
+            else if (comptime hashed)
+                database.read_storage_hashed(contract_addr.bytes, slot, hash) catch {
+                    self.afterComplete(.SSTORE);
+                    return Error.AllocationError;
+                }
             else
                 database.get_storage(contract_addr.bytes, slot) catch |err| switch (err) {
                     else => {

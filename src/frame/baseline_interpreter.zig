@@ -18,6 +18,7 @@ const block_schedule = @import("block_schedule.zig");
 const verified_ops = @import("../core/verified_ops.zig");
 const memory_mod = @import("../memory/memory.zig");
 const slot_hash = @import("../storage/slot_hash.zig");
+const code_pad = @import("../storage/code_pad.zig");
 const tco_tier0 = @import("tco_tier0.zig");
 
 /// Largest code whose JUMPDEST bitmap fits the interpreter's own stack buffer: the
@@ -231,6 +232,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
 
         const hashed_storage = @hasDecl(FrameType.Evm, "access_storage_slot_hashed") and
             @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed");
+        /// True when a hashed storage read can fail (`SpeculativeDb`).
+        pub const read_can_fail = hashed_storage and slot_hash.readCanFail(FrameType.config.DatabaseType);
         const memory_limit: u64 = @min(FrameType.Memory.MEMORY_LIMIT, std.math.maxInt(u32));
         const sload_base_gas: u64 = opcode_data.OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost;
 
@@ -245,15 +248,12 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         const db_has_sentinel: bool = @hasDecl(FrameType.config.DatabaseType, "code_has_stop_sentinel") and
             FrameType.config.DatabaseType.code_has_stop_sentinel;
 
-        /// Return a slice with the same bytes and length as `code` whose byte at
-        /// `result.ptr[result.len]` is guaranteed to be `0x00` (`STOP`). Zero-cost
-        /// when `has_sentinel` is true (database-owned `[:0]const u8` bytecode).
+        /// Return a slice with the same bytes and length as `code` that is followed
+        /// by `code_pad.len` zero bytes. Zero-cost when `has_sentinel` is true
+        /// (database-owned bytecode, stored with the pad).
         inline fn ensureSentinel(code: []const u8, has_sentinel: bool, scratch: std.mem.Allocator) Blocks.Error![]const u8 {
             if (has_sentinel or code.len == 0) return code;
-            const buf = scratch.alloc(u8, code.len + 1) catch return error.AllocationError;
-            @memcpy(buf[0..code.len], code);
-            buf[code.len] = 0x00;
-            return buf[0..code.len];
+            return code_pad.dupe(scratch, code) catch return error.AllocationError;
         }
 
         /// One entry per opcode byte.
@@ -447,7 +447,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                 };
                 gas.* = gas_after;
             }
-            slot_ptr.* = frame.getDatabase().read_storage_hashed(contract_addr.bytes, slot, hash);
+            const loaded = frame.getDatabase().read_storage_hashed(contract_addr.bytes, slot, hash);
+            slot_ptr.* = if (comptime read_can_fail) loaded catch return .allocation_error else loaded;
             return null;
         }
 
@@ -529,7 +530,6 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             frame.blocks = @ptrCast(schedule);
 
             var ctx = Tco.Context{
-                .code_end = safe_code.ptr + safe_code.len,
                 .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
                 .stack_limit = frame.stack.buf_ptr,
                 .frame = frame,
@@ -666,7 +666,6 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             frame.blocks = null;
 
             var ctx = Tco.Context{
-                .code_end = safe_code.ptr + safe_code.len,
                 .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
                 .stack_limit = frame.stack.buf_ptr,
                 .frame = frame,
@@ -733,7 +732,6 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
 
             const code_len = safe_code.len;
             var block_ctx = TcoBlock.Context{
-                .code_end = safe_code.ptr + code_len,
                 .stack_base = @as([*]Word, frame.stack.buf_ptr) + stack_capacity,
                 .stack_limit = frame.stack.buf_ptr,
                 .frame = frame,

@@ -9,6 +9,9 @@ const Addr = [20]u8;
 const Hash = [32]u8;
 const Allocator = std.mem.Allocator;
 const Slot = mv.Slot;
+const slot_hash = @import("../storage/slot_hash.zig");
+const code_pad = @import("../storage/code_pad.zig");
+const SlotKey = @import("../storage/slot_store.zig").SlotKey;
 const read_set = @import("read_set.zig");
 const settle = @import("settle.zig");
 const publication = @import("publication.zig");
@@ -16,6 +19,10 @@ const publication = @import("publication.zig");
 pub const SpeculativeDb = struct {
     const Self = @This();
     pub const Error = Database.Error;
+    /// Every slice `get_code` returns is followed by `code_pad.len` zero bytes:
+    /// base code is stored that way, and `set_code` and `MVMemory` copy with the
+    /// pad. Tier 0 then runs the code in place instead of copying it per frame.
+    pub const code_has_stop_sentinel = true;
     const Snapshot = struct { id: u64, writes: usize, transient: usize, start: usize, reward: u256 };
     const Transient = struct { key: Slot, value: u256 };
     /// One read: the version and value seen, and `hashKey` of its key.
@@ -36,7 +43,7 @@ pub const SpeculativeDb = struct {
     read_coinbase_balance: bool = false,
     coinbase_reward: u256 = 0,
     designators: std.AutoHashMapUnmanaged(Hash, Addr) = .empty,
-    reads: std.AutoHashMapUnmanaged(mv.Key, Observed) = .empty,
+    reads: mv.KeyMap(Observed) = .empty,
     overlay: mv.WriteSet = .{},
     transient: std.ArrayList(Transient) = .empty,
     transient_start: usize = 0,
@@ -255,8 +262,14 @@ pub const SpeculativeDb = struct {
     }
 
     pub fn get_storage(self: *Self, addr: Addr, slot: u256) Error!u256 {
+        return self.read_storage_hashed(addr, slot, slot_hash.hash(addr, slot));
+    }
+
+    /// `get_storage` for a caller that already has the slot's `slot_hash`, which
+    /// is also `mv.hashKey` of the slot's key. Unlike `Database`, the read can
+    /// fail: it stops an incarnation that a lower transaction invalidated.
+    pub fn read_storage_hashed(self: *Self, addr: Addr, slot: u256, hash: u64) Error!u256 {
         const key: mv.Key = .{ .storage = .{ .addr = addr, .slot = slot } };
-        const hash = mv.hashKey(key);
         const cleared = self.overlay.wipe(addr);
         if (self.overlay.index(key, hash)) |i| {
             return if (cleared != null and i < cleared.?) 0 else self.overlay.writes.items[i].value.storage;
@@ -267,7 +280,7 @@ pub const SpeculativeDb = struct {
         if (wipe.origin) |v| {
             if (seen.origin == null or seen.origin.?.tx_idx < v.tx_idx) return 0;
         }
-        return if (seen.value) |v| v.storage else self.baseStorage(addr, slot);
+        return if (seen.value) |v| v.storage else self.baseStorageHashed(addr, slot, hash);
     }
 
     /// The storage wipe visible to this transaction. Consecutive slot reads of
@@ -283,15 +296,24 @@ pub const SpeculativeDb = struct {
     }
 
     pub fn baseStorage(self: *const Self, addr: Addr, slot: u256) u256 {
-        const basekey: @import("../storage/slot_store.zig").SlotKey = .{ .address = addr, .key = slot };
+        return self.baseStorageHashed(addr, slot, slot_hash.hash(addr, slot));
+    }
+
+    fn baseStorageHashed(self: *const Self, addr: Addr, slot: u256, hash: u64) u256 {
+        const basekey: SlotKey = .{ .address = addr, .key = slot };
         if (self.base.overlay_active) {
-            if (self.base.overlay_storage.get(basekey)) |v| return v;
+            if (self.base.overlay_storage.getHashed(basekey, hash)) |v| return v;
         }
-        return self.base.storage.get(basekey) orelse 0;
+        return self.base.storage.getHashed(basekey, hash) orelse 0;
     }
 
     pub fn set_storage(self: *Self, addr: Addr, slot: u256, value: u256) Error!void {
-        try self.write(.{ .storage = .{ .addr = addr, .slot = slot } }, .{ .storage = value });
+        return self.set_storage_hashed(addr, slot, slot_hash.hash(addr, slot), value);
+    }
+
+    /// `set_storage` for a caller that already has the slot's `slot_hash`.
+    pub fn set_storage_hashed(self: *Self, addr: Addr, slot: u256, hash: u64, value: u256) Error!void {
+        try self.writeHashed(.{ .storage = .{ .addr = addr, .slot = slot } }, hash, .{ .storage = value });
     }
 
     pub fn has_storage(self: *Self, addr: Addr) Error!bool {
@@ -322,7 +344,7 @@ pub const SpeculativeDb = struct {
         }
         if ((try self.lookupCode(hash)) == null) {
             errdefer self.note(error.OutOfMemory);
-            const copy = try self.arena.allocator().dupe(u8, code);
+            const copy = try code_pad.dupe(self.arena.allocator(), code);
             try self.write(.{ .code = hash }, .{ .code = copy });
         }
         return hash;
@@ -676,4 +698,77 @@ test "SpeculativeDb nested snapshots, commit, revert, and transaction helpers" {
     try db.rollback_transaction(tx_id);
     try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 1));
     try std.testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+}
+
+test "SpeculativeDb code carries the zero pad from every source" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(2);
+    try std.testing.expect(SpeculativeDb.code_has_stop_sentinel);
+
+    // A truncated PUSH32 is the code Tier 0 reads past the end of.
+    const stored = [_]u8{ 0x60, 0x01, 0x7F };
+    const base_hash = try base.set_code(&stored);
+    const local = [_]u8{ 0x5B, 0x7F, 0xAA };
+
+    var writer = SpeculativeDb.start(allocator, &memory, &base, 0, @splat(0));
+    defer writer.deinit();
+    const local_hash = try writer.set_code(&local);
+    const own = try writer.get_code(local_hash);
+    try std.testing.expectEqualSlices(u8, &local, own);
+    for (own.ptr[own.len .. own.len + code_pad.len]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+    const from_base = try writer.get_code(base_hash);
+    try std.testing.expectEqualSlices(u8, &stored, from_base);
+    for (from_base.ptr[from_base.len .. from_base.len + code_pad.len]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+
+    var affected: [1]u64 = .{0};
+    try writer.publish(0, 0, null, &affected);
+    var reader = SpeculativeDb.start(allocator, &memory, &base, 1, @splat(0));
+    defer reader.deinit();
+    const published = try reader.get_code(local_hash);
+    try std.testing.expectEqualSlices(u8, &local, published);
+    for (published.ptr[published.len .. published.len + code_pad.len]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+}
+
+test "SpeculativeDb hashed storage calls agree with the plain ones" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    const addr: Addr = @splat(0x5a);
+    try base.set_storage(addr, 1, 111);
+    var memory = mv.MVMemory.init(allocator);
+    defer memory.deinit();
+    try memory.reset(3);
+
+    const slot: u256 = (@as(u256, 0xdead) << 200) | 9;
+    const hash = slot_hash.hash(addr, slot);
+    try std.testing.expectEqual(hash, mv.hashKey(.{ .storage = .{ .addr = addr, .slot = slot } }));
+
+    var writer = SpeculativeDb.start(allocator, &memory, &base, 0, @splat(0));
+    defer writer.deinit();
+    try std.testing.expectEqual(@as(u256, 111), try writer.read_storage_hashed(addr, 1, slot_hash.hash(addr, 1)));
+    try std.testing.expectEqual(@as(u256, 0), try writer.read_storage_hashed(addr, slot, hash));
+    try writer.set_storage_hashed(addr, slot, hash, 42);
+    try std.testing.expectEqual(@as(u256, 42), try writer.get_storage(addr, slot));
+    try writer.set_storage(addr, slot, 43);
+    try std.testing.expectEqual(@as(u256, 43), try writer.read_storage_hashed(addr, slot, hash));
+
+    // A hashed read joins the read set: a lower publication invalidates it.
+    var reader = SpeculativeDb.start(allocator, &memory, &base, 2, @splat(0));
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(u256, 0), try reader.read_storage_hashed(addr, slot, hash));
+    var affected: [1]u64 = .{0};
+    try writer.publish(0, 0, null, &affected);
+    try std.testing.expectEqual(SpeculativeDb.Verdict.invalid, try reader.validate());
+
+    var later = SpeculativeDb.start(allocator, &memory, &base, 1, @splat(0));
+    defer later.deinit();
+    try std.testing.expectEqual(@as(u256, 43), try later.read_storage_hashed(addr, slot, hash));
+
+    // A failed incarnation fails its hashed reads instead of returning a value.
+    later.note(error.Stale);
+    try std.testing.expectError(error.DatabaseCorrupted, later.read_storage_hashed(addr, 77, slot_hash.hash(addr, 77)));
 }
