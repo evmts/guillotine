@@ -18,33 +18,12 @@
 //!   zig build fuzz-campaign -- --iters=20000 --target=differential --seed=42
 
 const std = @import("std");
+const fuzz_options = @import("fuzz_options");
 
 pub const std_options: std.Options = .{
     .log_level = .err,
 };
 
-const bytecode_fuzz = @import("bytecode_fuzz.zig");
-const stack_fuzz = @import("stack_fuzz.zig");
-const memory_fuzz = @import("memory_fuzz.zig");
-const storage_journal_fuzz = @import("storage_journal_fuzz.zig");
-const arithmetic_u256_fuzz = @import("arithmetic_u256_fuzz.zig");
-const differential_evm_fuzz = @import("differential_evm_fuzz.zig");
-const superinstruction_fuzz = @import("superinstruction_fuzz.zig");
-const precompiles_fuzz = @import("precompiles_fuzz.zig");
-const trie_fuzz = @import("trie_fuzz.zig");
-const eip_hardfork_fuzz = @import("eip_hardfork_fuzz.zig");
-const c_api_fuzz = @import("c_api_fuzz.zig");
-const limb_fast_paths_fuzz = @import("limb_fast_paths_fuzz.zig");
-const block_stm_fuzz = @import("block_stm_fuzz.zig");
-const jump_table_undo_fuzz = @import("jump_table_undo_fuzz.zig");
-const jit_tier0_fuzz = @import("jit_tier0_fuzz.zig");
-const core_caches_fuzz = @import("core_caches_fuzz.zig");
-const layer2_fuzz = @import("layer2_fuzz.zig");
-const tx_eips_pq_fuzz = @import("tx_eips_pq_fuzz.zig");
-const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
-const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
-const base_native_fuzz = @import("base_native_fuzz.zig");
-const memory_oom_audit_fuzz = @import("memory_oom_audit_fuzz.zig");
 const chains_fuzz = @import("chains/root.zig");
 
 const TargetFn = *const fn (void, []const u8) anyerror!void;
@@ -56,164 +35,238 @@ const TargetSpec = struct {
     func: TargetFn,
 };
 
-const TARGETS = [_]TargetSpec{
-    .{ .name = "differential_evm", .weight = 25, .max_len = 256, .func = differential_evm_fuzz.fuzzDifferentialFusionAndSimulate },
-    .{ .name = "differential_hardforks", .weight = 10, .max_len = 160, .func = differential_evm_fuzz.fuzzMultiHardforkDifferential },
-    .{ .name = "differential_create", .weight = 8, .max_len = 160, .func = differential_evm_fuzz.fuzzCreateAndCreate2Parity },
-    .{ .name = "differential_jumps_memory", .weight = 12, .max_len = 192, .func = differential_evm_fuzz.fuzzStaticJumpsMemoryAndReturnData },
-    .{ .name = "superinstructions", .weight = 12, .max_len = 192, .func = superinstruction_fuzz.fuzzSuperinstructions },
-    .{ .name = "arithmetic_u256", .weight = 14, .max_len = 128, .func = arithmetic_u256_fuzz.fuzzBinaryAndTernaryArithmetic },
-    .{ .name = "arithmetic_mulmod_push_div", .weight = 6, .max_len = 128, .func = arithmetic_u256_fuzz.fuzzMulmodAndPushDiv },
-    .{ .name = "bytecode_oracle", .weight = 8, .max_len = 512, .func = bytecode_fuzz.fuzzBytecodeJumpdestOracle },
-    .{ .name = "bytecode_fusions", .weight = 8, .max_len = 256, .func = bytecode_fuzz.fuzzStructuredFusionPatterns },
-    .{ .name = "bytecode_pretty_print", .weight = 2, .max_len = 64, .func = bytecode_fuzz.fuzzPrettyPrintNeverTraps },
-    .{ .name = "bytecode_pc_width", .weight = 2, .max_len = 16, .func = bytecode_fuzz.fuzzPcTypeAndCodeSize },
-    .{ .name = "memory_gas_charge", .weight = 4, .max_len = 32, .func = memory_fuzz.fuzzHugeExpansionAndGasCharge },
-    .{ .name = "stack_model", .weight = 6, .max_len = 256, .func = stack_fuzz.fuzzDefaultStack },
-    .{ .name = "stack_overflow", .weight = 5, .max_len = 192, .func = stack_fuzz.fuzzSmallStackOverflow },
-    .{ .name = "stack_dup_swap_domain", .weight = 3, .max_len = 96, .func = stack_fuzz.fuzzCheckedDupSwapDomain },
-    .{ .name = "arena_capacity", .weight = 3, .max_len = 64, .func = memory_fuzz.fuzzGrowingArenaCapacity },
-    .{ .name = "memory_word_endian", .weight = 1, .max_len = 32, .func = memory_fuzz.fuzzWordBigEndianRoundtrip },
-    .{ .name = "bytecode_block_info_invalid", .weight = 4, .max_len = 128, .func = bytecode_fuzz.fuzzBlockInfoStopsAtInvalidOpcodes },
-    .{ .name = "bytecode_analyze_jumps", .weight = 4, .max_len = 128, .func = bytecode_fuzz.fuzzBytecodeAnalyzeStaticJumps },
-    .{ .name = "memory_model", .weight = 8, .max_len = 192, .func = memory_fuzz.fuzzMemoryModel },
-    .{ .name = "frame_memory_pool", .weight = 6, .max_len = 192, .func = memory_fuzz.fuzzFrameMemoryPool },
-    .{ .name = "storage_db", .weight = 8, .max_len = 192, .func = storage_journal_fuzz.fuzzDatabaseSnapshotsAndViews },
-    .{ .name = "storage_slot_store", .weight = 8, .max_len = 192, .func = storage_journal_fuzz.fuzzSlotStoreAndOverlayDirtiness },
-    .{ .name = "storage_journal", .weight = 6, .max_len = 192, .func = storage_journal_fuzz.fuzzJournalOriginalStorageIndex },
-    .{ .name = "storage_sequence", .weight = 8, .max_len = 384, .func = storage_journal_fuzz.fuzzStorageSequenceModel },
-    .{ .name = "access_list", .weight = 4, .max_len = 128, .func = storage_journal_fuzz.fuzzAccessListWarmCold },
-    .{ .name = "precompiles_hash", .weight = 5, .max_len = 256, .func = precompiles_fuzz.fuzzSha256AndIdentityAndRipemd },
-    .{ .name = "precompiles_modexp", .weight = 6, .max_len = 128, .func = precompiles_fuzz.fuzzModExpOracle },
-    .{ .name = "precompiles_bn254", .weight = 4, .max_len = 256, .func = precompiles_fuzz.fuzzBn254GroupAxiomsAndAdversarial },
-    .{ .name = "precompiles_blake2_bls", .weight = 5, .max_len = 256, .func = precompiles_fuzz.fuzzBlake2fAndEcrecoverAndBls },
-    .{ .name = "trie_mpt", .weight = 6, .max_len = 192, .func = trie_fuzz.fuzzMerkleTrieModelAndOrderIndependence },
-    .{ .name = "eip_blob_1559", .weight = 4, .max_len = 64, .func = eip_hardfork_fuzz.fuzzBlobGasAndEip1559Invariants },
-    .{ .name = "eip_sstore_refunds", .weight = 4, .max_len = 64, .func = eip_hardfork_fuzz.fuzzSstoreGasAndRefundAcrossHardforks },
-    .{ .name = "eip_tx_admission", .weight = 8, .max_len = 16, .func = eip_hardfork_fuzz.fuzzTransactionAdmission },
-    .{ .name = "eip_blob_fee", .weight = 2, .max_len = 40, .func = eip_hardfork_fuzz.fuzzCheckedBlobFee },
-    .{ .name = "eip_7685_requests", .weight = 3, .max_len = 64, .func = eip_hardfork_fuzz.fuzzRequestsHashOrdering },
-    .{ .name = "eip_1283_overrides", .weight = 1, .max_len = 8, .func = eip_hardfork_fuzz.fuzzEip1283AndOverrides },
-    .{ .name = "eip_7702_list_oom", .weight = 2, .max_len = 8, .func = eip_hardfork_fuzz.fuzzAuthorizationListAtomicUnderOom },
-    .{ .name = "eip_7702", .weight = 4, .max_len = 64, .func = eip_hardfork_fuzz.fuzzEip7702AuthorizationProcessor },
-    .{ .name = "c_api_ffi", .weight = 6, .max_len = 160, .func = c_api_fuzz.fuzzCApiLifecycleAndExecution },
-    .{ .name = "c_api_pretty_print", .weight = 2, .max_len = 64, .func = c_api_fuzz.fuzzCApiPrettyPrint },
-    .{ .name = "c_api_bytecode_null", .weight = 2, .max_len = 64, .func = c_api_fuzz.fuzzBytecodeCNullSafety },
-    .{ .name = "c_api_trace_budget", .weight = 2, .max_len = 8, .func = c_api_fuzz.fuzzSimulateIsolationAndTraceBudget },
-    .{ .name = "c_api_handle_lifetime", .weight = 2, .max_len = 48, .func = c_api_fuzz.fuzzCApiHandleLifetime },
-    .{ .name = "limb_calldataload", .weight = 4, .max_len = 96, .func = limb_fast_paths_fuzz.fuzzCalldataLoadBoundaries },
-    .{ .name = "limb_addmod", .weight = 4, .max_len = 104, .func = limb_fast_paths_fuzz.fuzzAddmodModulusEdges },
-    .{ .name = "limb_exp", .weight = 4, .max_len = 72, .func = limb_fast_paths_fuzz.fuzzExpLimbBoundaries },
-    .{ .name = "block_stm_mv_memory", .weight = 6, .max_len = 192, .func = block_stm_fuzz.fuzzMvMemoryWriteSetModel },
-    .{ .name = "block_stm_parallel_vs_serial", .weight = 6, .max_len = 96, .func = block_stm_fuzz.fuzzBlockStmParallelVsSerial },
-    .{ .name = "jump_table_open_addressed", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzJumpTableOpenAddressed },
-    .{ .name = "undo_log_model", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzUndoLogModel },
-    .{ .name = "inline_access_list_spill", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzInlineAccessListSpillAndRevert },
-    // Extended differential EVM, superinstruction, and Block-STM targets
-    .{ .name = "differential_transient_multi", .weight = 8, .max_len = 192, .func = differential_evm_fuzz.fuzzTransientStorageMultiContract },
-    .{ .name = "differential_create2_selfdestruct", .weight = 8, .max_len = 192, .func = differential_evm_fuzz.fuzzCreate2SelfDestructMultiFork },
-    .{ .name = "superinstructions_ctrl_mem", .weight = 10, .max_len = 192, .func = superinstruction_fuzz.fuzzControlFlowAndMemoryFusions },
-    .{ .name = "superinstructions_all", .weight = 10, .max_len = 192, .func = superinstruction_fuzz.fuzzAllSyntheticFusions },
-    .{ .name = "block_stm_speculative_db", .weight = 6, .max_len = 256, .func = block_stm_fuzz.fuzzSpeculativeDbFullModel },
-    .{ .name = "block_stm_scheduler_pool", .weight = 6, .max_len = 192, .func = block_stm_fuzz.fuzzBlockStmSchedulerAndWorkerPool },
-    .{ .name = "block_stm_parallel_auth_oom", .weight = 5, .max_len = 192, .func = block_stm_fuzz.fuzzBlockStmParallelAuthAndOom },
-    // JIT & Tier 0 targets
-    .{ .name = "jit_five_way_tier_diff", .weight = 16, .max_len = 256, .func = jit_tier0_fuzz.fuzzFiveWayTierDifferential },
-    .{ .name = "jit_stateful_trampolines", .weight = 12, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitStatefulTrampolines },
-    .{ .name = "jit_cache_pin_evict_decay", .weight = 6, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitCachePinEvictDecay },
-    .{ .name = "jit_exec_pool_slabs", .weight = 4, .max_len = 192, .func = jit_tier0_fuzz.fuzzJitExecPoolSlabs },
-    .{ .name = "jit_jumpdests_block_sched", .weight = 6, .max_len = 256, .func = jit_tier0_fuzz.fuzzJumpDestsAndBlockSchedule },
-    .{ .name = "tier0_tco_fast_paths", .weight = 10, .max_len = 256, .func = jit_tier0_fuzz.fuzzTcoTier0FastPaths },
-    .{ .name = "jit_fast_paths_proj_shift", .weight = 10, .max_len = 192, .func = jit_tier0_fuzz.fuzzJitFastPathsAndProjectedShift },
-    .{ .name = "jit_keccak_copy_direct", .weight = 8, .max_len = 192, .func = jit_tier0_fuzz.fuzzJitKeccakAndCopyDirect },
-    .{ .name = "jit_run_guard_fallback", .weight = 6, .max_len = 128, .func = jit_tier0_fuzz.fuzzJitRunGuardFallback },
-    .{ .name = "jit_ski_rental_admission", .weight = 8, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitSkiRentalAdmission },
-    .{ .name = "jit_audit_static_profile", .weight = 6, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitAuditRecorderAndStaticProfile },
-    // Core, preprocessor, wide-arith & cache targets
-    .{ .name = "core_dispatch_single_vs_two", .weight = 6, .max_len = 256, .func = core_caches_fuzz.fuzzDispatchSingleVsTwoPass },
-    .{ .name = "core_jump_table_all_widths", .weight = 5, .max_len = 256, .func = core_caches_fuzz.fuzzJumpTableAllPcWidths },
-    .{ .name = "core_stack_view_abi", .weight = 6, .max_len = 256, .func = core_caches_fuzz.fuzzStackViewAbiModel },
-    .{ .name = "core_wide_arith_limbs", .weight = 10, .max_len = 192, .func = core_caches_fuzz.fuzzWideArithAndLimbFastPaths },
-    .{ .name = "core_addr_extcodehash", .weight = 5, .max_len = 160, .func = core_caches_fuzz.fuzzAddressUtilsAndExtcodehash },
-    .{ .name = "core_keccak_cache_log", .weight = 6, .max_len = 192, .func = core_caches_fuzz.fuzzKeccakCacheAndNativeLog },
-    .{ .name = "core_warm_slots_transient", .weight = 8, .max_len = 192, .func = core_caches_fuzz.fuzzWarmSlotsAndTransient },
-    .{ .name = "core_slab_arena_safety", .weight = 5, .max_len = 256, .func = core_caches_fuzz.fuzzSlabPoolAndArenaAndSafety },
-    .{ .name = "core_frame_ops_verified_evm", .weight = 8, .max_len = 192, .func = core_caches_fuzz.fuzzFrameOpcodesAndVerifiedEvm },
-    // Layer 2 (OP Stack, Base, Arbitrum Nitro) targets
-    .{ .name = "l2_op_fastlz_fjord_da", .weight = 5, .max_len = 256, .func = layer2_fuzz.fuzzOpFastLzAndFjordDa },
-    .{ .name = "l2_op_l1_block_fees", .weight = 5, .max_len = 192, .func = layer2_fuzz.fuzzOpL1BlockInfoAndFees },
-    .{ .name = "l2_op_eip1559_da_foot", .weight = 5, .max_len = 192, .func = layer2_fuzz.fuzzOpEip1559AndDaFootprint },
-    .{ .name = "l2_op_deposit_precompiles", .weight = 5, .max_len = 192, .func = layer2_fuzz.fuzzOpDepositAndPrecompiles },
-    .{ .name = "l2_op_base_executor", .weight = 6, .max_len = 256, .func = layer2_fuzz.fuzzOpBaseExecutorConservation },
-    .{ .name = "l2_arb_abi_addr_table", .weight = 5, .max_len = 256, .func = layer2_fuzz.fuzzArbAbiAndAddressTable },
-    .{ .name = "l2_arb_gas_backlog", .weight = 5, .max_len = 192, .func = layer2_fuzz.fuzzArbGasModelAndBacklog },
-    .{ .name = "l2_arb_os_state_precompiles", .weight = 6, .max_len = 256, .func = layer2_fuzz.fuzzArbOsStateAndPrecompiles },
-    .{ .name = "l2_arb_host_alias_escrow", .weight = 6, .max_len = 256, .func = layer2_fuzz.fuzzArbHostAndAliasConservation },
-    // EIPs, tx_runner, EIP-8141 & PQ precompile targets
-    .{ .name = "eip_beacon_block_hashes", .weight = 5, .max_len = 192, .func = tx_eips_pq_fuzz.fuzzBeaconRootsAndBlockHashesParity },
-    .{ .name = "eip_6110_deposits_parser", .weight = 4, .max_len = 640, .func = tx_eips_pq_fuzz.fuzzValidatorDepositsParser },
-    .{ .name = "tx_runner_full_lifecycle", .weight = 10, .max_len = 256, .func = tx_eips_pq_fuzz.fuzzTxRunnerFullLifecycle },
-    .{ .name = "tx_frame_eip8141", .weight = 6, .max_len = 256, .func = tx_eips_pq_fuzz.fuzzFrameTxEip8141 },
-    .{ .name = "pq_precompiles_and_kzg", .weight = 5, .max_len = 512, .func = tx_eips_pq_fuzz.fuzzPqPrecompilesAndKzg },
-    // EVMC & extended C ABI targets
-    .{ .name = "evmc_execute_revisions", .weight = 8, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcExecuteAndRevisions },
-    .{ .name = "evmc_host_db_snapshots", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcHostDbSnapshots },
-    .{ .name = "c_api_block_parallel", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCApiBlockParallel },
-    .{ .name = "c_api_callback_host_db", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCallbackHostDbModel },
-    .{ .name = "c_api_ext_tiers_dump", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCApiExtendedTiersAndDump },
-    // Extended Storage & Trie targets
-    .{ .name = "storage_state_root_canon", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzStateRootCanonicalAndOrderIndependence },
-    .{ .name = "storage_lru_cache_model", .weight = 5, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzLruCacheModel },
-    .{ .name = "storage_selfdestruct_created", .weight = 5, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzSelfDestructAndCreatedContracts },
-    .{ .name = "storage_memdb_proxy_model", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzMemoryDatabaseAndProxyModel },
-    .{ .name = "storage_db_ephemeral_tcache", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzDatabaseEphemeralSpillAndTransientCache },
-    .{ .name = "trie_proofs_codec_compact", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzTrieProofsAndPathCodecAndCompactBranch },
-    // Memory Safety Audit & Exhaustive OOM targets
-    .{ .name = "audit_alloc_oom_reclaim", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzAllocatorOomAndReclamation },
-    .{ .name = "audit_trie_oom_nodoublefree", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzTrieHashBuilderOomNoDoubleFree },
-    .{ .name = "audit_storage_root_journal_oom", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzStorageStateRootAndJournalOom },
-    .{ .name = "audit_provider_pool_jsonrpc_oom", .weight = 5, .max_len = 256, .func = memory_oom_audit_fuzz.fuzzProviderPoolAndJsonRpcOom },
-    .{ .name = "audit_l2_bytecode_tracer_oom", .weight = 5, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzBaseNativeAndBytecodeTracerOom },
-    .{ .name = "audit_jit_blockstm_guards", .weight = 5, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzJitAndBlockStmMemoryGuards },
-    // Base Native Stateful Precompiles (Beryl, Cobalt, Denim) targets
-    .{ .name = "base_native_abi_codec", .weight = 5, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeAbiCodec },
-    .{ .name = "base_native_activation_route", .weight = 5, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeActivationAndRouting },
-    .{ .name = "base_native_b20_token_model", .weight = 10, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeB20TokenModel },
-    .{ .name = "base_native_b20_adversarial", .weight = 8, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeB20AdversarialCalldata },
-    .{ .name = "base_native_policy_v3", .weight = 6, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativePolicyRegistryV3 },
-    .{ .name = "base_native_tx_ctx_nonce", .weight = 6, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeTxContextAndNonceManager },
-    .{ .name = "chain_gnosis_schedule", .weight = 5, .max_len = 32, .func = chains_fuzz.gnosis.schedule },
-    .{ .name = "chain_gnosis_host", .weight = 8, .max_len = 48, .func = chains_fuzz.gnosis.differential },
-    // Multi-chain EVM targets (Polygon PoS pattern + future chains)
-    .{ .name = "chain_avalanche", .weight = 8, .max_len = 512, .func = chains_fuzz.avalanche_fuzz.fuzzAvalanche },
-    .{ .name = "chain_cronos_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.cronos_fuzz.fuzzCronosFees },
-    .{ .name = "chain_cronos_profiles", .weight = 8, .max_len = 128, .func = chains_fuzz.cronos_fuzz.fuzzCronosProfiles },
-    .{ .name = "chain_polygon_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHardforksAndBurntContract },
-    .{ .name = "chain_polygon_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonEip1559Invariants },
-    .{ .name = "chain_polygon_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonFeeSettlementConservation },
-    .{ .name = "chain_polygon_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHostAndProfileDifferential },
-    // HyperEVM (Hyperliquid) targets
-    .{ .name = "chain_hyperevm_dual_block", .weight = 5, .max_len = 32, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmDualBlockAndSchedule },
-    .{ .name = "chain_hyperevm_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmEip1559Invariants },
-    .{ .name = "chain_hyperevm_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmFeeSettlementConservation },
-    .{ .name = "chain_hyperevm_core_writer", .weight = 6, .max_len = 256, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmCoreWriterCodec },
-    .{ .name = "chain_hyperevm_read_precompiles", .weight = 6, .max_len = 128, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmReadPrecompiles },
-    .{ .name = "chain_hyperevm_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmHostAndProfileDifferential },
-    .{ .name = "chain_bsc_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.bsc_fuzz.fuzzBscHardforksAndSystemContracts },
-    .{ .name = "chain_bsc_header_rules", .weight = 5, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscHeaderRules },
-    .{ .name = "chain_bsc_fees_bep95", .weight = 5, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscFeeSettlementAndBep95 },
-    .{ .name = "chain_bsc_precompiles", .weight = 8, .max_len = 512, .func = chains_fuzz.bsc_fuzz.fuzzBscPrecompiles },
-    .{ .name = "chain_bsc_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscHostAndProfileDifferential },
-    .{ .name = "chain_monad_revisions", .weight = 5, .max_len = 32, .func = chains_fuzz.monad_fuzz.fuzzMonadRevisionSchedule },
-    .{ .name = "chain_monad_base_fee", .weight = 5, .max_len = 64, .func = chains_fuzz.monad_fuzz.fuzzMonadBaseFeeInvariants },
-    .{ .name = "chain_monad_fees", .weight = 5, .max_len = 96, .func = chains_fuzz.monad_fuzz.fuzzMonadFeeSettlementConservation },
-    .{ .name = "chain_monad_staking", .weight = 6, .max_len = 128, .func = chains_fuzz.monad_fuzz.fuzzMonadStakingPrecompile },
-    .{ .name = "chain_monad_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.monad_fuzz.fuzzMonadHostAndProfileDifferential },
+const CoreSuite = struct {
+    const bytecode_fuzz = @import("bytecode_fuzz.zig");
+    const stack_fuzz = @import("stack_fuzz.zig");
+    const memory_fuzz = @import("memory_fuzz.zig");
+    const storage_journal_fuzz = @import("storage_journal_fuzz.zig");
+    const arithmetic_u256_fuzz = @import("arithmetic_u256_fuzz.zig");
+    const differential_evm_fuzz = @import("differential_evm_fuzz.zig");
+    const superinstruction_fuzz = @import("superinstruction_fuzz.zig");
+    const precompiles_fuzz = @import("precompiles_fuzz.zig");
+    const trie_fuzz = @import("trie_fuzz.zig");
+    const eip_hardfork_fuzz = @import("eip_hardfork_fuzz.zig");
+    const c_api_fuzz = @import("c_api_fuzz.zig");
+    const limb_fast_paths_fuzz = @import("limb_fast_paths_fuzz.zig");
+    const block_stm_fuzz = @import("block_stm_fuzz.zig");
+    const jump_table_undo_fuzz = @import("jump_table_undo_fuzz.zig");
+    const jit_tier0_fuzz = @import("jit_tier0_fuzz.zig");
+    const core_caches_fuzz = @import("core_caches_fuzz.zig");
+    const layer2_fuzz = @import("layer2_fuzz.zig");
+    const tx_eips_pq_fuzz = @import("tx_eips_pq_fuzz.zig");
+    const evmc_c_api_ext_fuzz = @import("evmc_c_api_ext_fuzz.zig");
+    const storage_trie_ext_fuzz = @import("storage_trie_ext_fuzz.zig");
+    const base_native_fuzz = @import("base_native_fuzz.zig");
+    const memory_oom_audit_fuzz = @import("memory_oom_audit_fuzz.zig");
+
+    const targets = [_]TargetSpec{
+        .{ .name = "differential_evm", .weight = 25, .max_len = 256, .func = differential_evm_fuzz.fuzzDifferentialFusionAndSimulate },
+        .{ .name = "differential_hardforks", .weight = 10, .max_len = 160, .func = differential_evm_fuzz.fuzzMultiHardforkDifferential },
+        .{ .name = "differential_create", .weight = 8, .max_len = 160, .func = differential_evm_fuzz.fuzzCreateAndCreate2Parity },
+        .{ .name = "differential_jumps_memory", .weight = 12, .max_len = 192, .func = differential_evm_fuzz.fuzzStaticJumpsMemoryAndReturnData },
+        .{ .name = "superinstructions", .weight = 12, .max_len = 192, .func = superinstruction_fuzz.fuzzSuperinstructions },
+        .{ .name = "arithmetic_u256", .weight = 14, .max_len = 128, .func = arithmetic_u256_fuzz.fuzzBinaryAndTernaryArithmetic },
+        .{ .name = "arithmetic_mulmod_push_div", .weight = 6, .max_len = 128, .func = arithmetic_u256_fuzz.fuzzMulmodAndPushDiv },
+        .{ .name = "bytecode_oracle", .weight = 8, .max_len = 512, .func = bytecode_fuzz.fuzzBytecodeJumpdestOracle },
+        .{ .name = "bytecode_fusions", .weight = 8, .max_len = 256, .func = bytecode_fuzz.fuzzStructuredFusionPatterns },
+        .{ .name = "bytecode_pretty_print", .weight = 2, .max_len = 64, .func = bytecode_fuzz.fuzzPrettyPrintNeverTraps },
+        .{ .name = "bytecode_pc_width", .weight = 2, .max_len = 16, .func = bytecode_fuzz.fuzzPcTypeAndCodeSize },
+        .{ .name = "memory_gas_charge", .weight = 4, .max_len = 32, .func = memory_fuzz.fuzzHugeExpansionAndGasCharge },
+        .{ .name = "stack_model", .weight = 6, .max_len = 256, .func = stack_fuzz.fuzzDefaultStack },
+        .{ .name = "stack_overflow", .weight = 5, .max_len = 192, .func = stack_fuzz.fuzzSmallStackOverflow },
+        .{ .name = "stack_dup_swap_domain", .weight = 3, .max_len = 96, .func = stack_fuzz.fuzzCheckedDupSwapDomain },
+        .{ .name = "arena_capacity", .weight = 3, .max_len = 64, .func = memory_fuzz.fuzzGrowingArenaCapacity },
+        .{ .name = "memory_word_endian", .weight = 1, .max_len = 32, .func = memory_fuzz.fuzzWordBigEndianRoundtrip },
+        .{ .name = "bytecode_block_info_invalid", .weight = 4, .max_len = 128, .func = bytecode_fuzz.fuzzBlockInfoStopsAtInvalidOpcodes },
+        .{ .name = "bytecode_analyze_jumps", .weight = 4, .max_len = 128, .func = bytecode_fuzz.fuzzBytecodeAnalyzeStaticJumps },
+        .{ .name = "memory_model", .weight = 8, .max_len = 192, .func = memory_fuzz.fuzzMemoryModel },
+        .{ .name = "frame_memory_pool", .weight = 6, .max_len = 192, .func = memory_fuzz.fuzzFrameMemoryPool },
+        .{ .name = "storage_db", .weight = 8, .max_len = 192, .func = storage_journal_fuzz.fuzzDatabaseSnapshotsAndViews },
+        .{ .name = "storage_slot_store", .weight = 8, .max_len = 192, .func = storage_journal_fuzz.fuzzSlotStoreAndOverlayDirtiness },
+        .{ .name = "storage_journal", .weight = 6, .max_len = 192, .func = storage_journal_fuzz.fuzzJournalOriginalStorageIndex },
+        .{ .name = "storage_sequence", .weight = 8, .max_len = 384, .func = storage_journal_fuzz.fuzzStorageSequenceModel },
+        .{ .name = "access_list", .weight = 4, .max_len = 128, .func = storage_journal_fuzz.fuzzAccessListWarmCold },
+        .{ .name = "precompiles_hash", .weight = 5, .max_len = 256, .func = precompiles_fuzz.fuzzSha256AndIdentityAndRipemd },
+        .{ .name = "precompiles_modexp", .weight = 6, .max_len = 128, .func = precompiles_fuzz.fuzzModExpOracle },
+        .{ .name = "precompiles_bn254", .weight = 4, .max_len = 256, .func = precompiles_fuzz.fuzzBn254GroupAxiomsAndAdversarial },
+        .{ .name = "precompiles_blake2_bls", .weight = 5, .max_len = 256, .func = precompiles_fuzz.fuzzBlake2fAndEcrecoverAndBls },
+        .{ .name = "trie_mpt", .weight = 6, .max_len = 192, .func = trie_fuzz.fuzzMerkleTrieModelAndOrderIndependence },
+        .{ .name = "eip_blob_1559", .weight = 4, .max_len = 64, .func = eip_hardfork_fuzz.fuzzBlobGasAndEip1559Invariants },
+        .{ .name = "eip_sstore_refunds", .weight = 4, .max_len = 64, .func = eip_hardfork_fuzz.fuzzSstoreGasAndRefundAcrossHardforks },
+        .{ .name = "eip_tx_admission", .weight = 8, .max_len = 16, .func = eip_hardfork_fuzz.fuzzTransactionAdmission },
+        .{ .name = "eip_blob_fee", .weight = 2, .max_len = 40, .func = eip_hardfork_fuzz.fuzzCheckedBlobFee },
+        .{ .name = "eip_7685_requests", .weight = 3, .max_len = 64, .func = eip_hardfork_fuzz.fuzzRequestsHashOrdering },
+        .{ .name = "eip_1283_overrides", .weight = 1, .max_len = 8, .func = eip_hardfork_fuzz.fuzzEip1283AndOverrides },
+        .{ .name = "eip_7702_list_oom", .weight = 2, .max_len = 8, .func = eip_hardfork_fuzz.fuzzAuthorizationListAtomicUnderOom },
+        .{ .name = "eip_7702", .weight = 4, .max_len = 64, .func = eip_hardfork_fuzz.fuzzEip7702AuthorizationProcessor },
+        .{ .name = "c_api_ffi", .weight = 6, .max_len = 160, .func = c_api_fuzz.fuzzCApiLifecycleAndExecution },
+        .{ .name = "c_api_pretty_print", .weight = 2, .max_len = 64, .func = c_api_fuzz.fuzzCApiPrettyPrint },
+        .{ .name = "c_api_bytecode_null", .weight = 2, .max_len = 64, .func = c_api_fuzz.fuzzBytecodeCNullSafety },
+        .{ .name = "c_api_trace_budget", .weight = 2, .max_len = 8, .func = c_api_fuzz.fuzzSimulateIsolationAndTraceBudget },
+        .{ .name = "c_api_handle_lifetime", .weight = 2, .max_len = 48, .func = c_api_fuzz.fuzzCApiHandleLifetime },
+        .{ .name = "limb_calldataload", .weight = 4, .max_len = 96, .func = limb_fast_paths_fuzz.fuzzCalldataLoadBoundaries },
+        .{ .name = "limb_addmod", .weight = 4, .max_len = 104, .func = limb_fast_paths_fuzz.fuzzAddmodModulusEdges },
+        .{ .name = "limb_exp", .weight = 4, .max_len = 72, .func = limb_fast_paths_fuzz.fuzzExpLimbBoundaries },
+        .{ .name = "block_stm_mv_memory", .weight = 6, .max_len = 192, .func = block_stm_fuzz.fuzzMvMemoryWriteSetModel },
+        .{ .name = "block_stm_parallel_vs_serial", .weight = 6, .max_len = 96, .func = block_stm_fuzz.fuzzBlockStmParallelVsSerial },
+        .{ .name = "jump_table_open_addressed", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzJumpTableOpenAddressed },
+        .{ .name = "undo_log_model", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzUndoLogModel },
+        .{ .name = "inline_access_list_spill", .weight = 5, .max_len = 256, .func = jump_table_undo_fuzz.fuzzInlineAccessListSpillAndRevert },
+        // Extended differential EVM, superinstruction, and Block-STM targets
+        .{ .name = "differential_transient_multi", .weight = 8, .max_len = 192, .func = differential_evm_fuzz.fuzzTransientStorageMultiContract },
+        .{ .name = "differential_create2_selfdestruct", .weight = 8, .max_len = 192, .func = differential_evm_fuzz.fuzzCreate2SelfDestructMultiFork },
+        .{ .name = "superinstructions_ctrl_mem", .weight = 10, .max_len = 192, .func = superinstruction_fuzz.fuzzControlFlowAndMemoryFusions },
+        .{ .name = "superinstructions_all", .weight = 10, .max_len = 192, .func = superinstruction_fuzz.fuzzAllSyntheticFusions },
+        .{ .name = "block_stm_speculative_db", .weight = 6, .max_len = 256, .func = block_stm_fuzz.fuzzSpeculativeDbFullModel },
+        .{ .name = "block_stm_scheduler_pool", .weight = 6, .max_len = 192, .func = block_stm_fuzz.fuzzBlockStmSchedulerAndWorkerPool },
+        .{ .name = "block_stm_parallel_auth_oom", .weight = 5, .max_len = 192, .func = block_stm_fuzz.fuzzBlockStmParallelAuthAndOom },
+        // JIT & Tier 0 targets
+        .{ .name = "jit_five_way_tier_diff", .weight = 16, .max_len = 256, .func = jit_tier0_fuzz.fuzzFiveWayTierDifferential },
+        .{ .name = "jit_stateful_trampolines", .weight = 12, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitStatefulTrampolines },
+        .{ .name = "jit_cache_pin_evict_decay", .weight = 6, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitCachePinEvictDecay },
+        .{ .name = "jit_exec_pool_slabs", .weight = 4, .max_len = 192, .func = jit_tier0_fuzz.fuzzJitExecPoolSlabs },
+        .{ .name = "jit_jumpdests_block_sched", .weight = 6, .max_len = 256, .func = jit_tier0_fuzz.fuzzJumpDestsAndBlockSchedule },
+        .{ .name = "tier0_tco_fast_paths", .weight = 10, .max_len = 256, .func = jit_tier0_fuzz.fuzzTcoTier0FastPaths },
+        .{ .name = "jit_fast_paths_proj_shift", .weight = 10, .max_len = 192, .func = jit_tier0_fuzz.fuzzJitFastPathsAndProjectedShift },
+        .{ .name = "jit_keccak_copy_direct", .weight = 8, .max_len = 192, .func = jit_tier0_fuzz.fuzzJitKeccakAndCopyDirect },
+        .{ .name = "jit_run_guard_fallback", .weight = 6, .max_len = 128, .func = jit_tier0_fuzz.fuzzJitRunGuardFallback },
+        .{ .name = "jit_ski_rental_admission", .weight = 8, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitSkiRentalAdmission },
+        .{ .name = "jit_audit_static_profile", .weight = 6, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitAuditRecorderAndStaticProfile },
+        // Core, preprocessor, wide-arith & cache targets
+        .{ .name = "core_dispatch_single_vs_two", .weight = 6, .max_len = 256, .func = core_caches_fuzz.fuzzDispatchSingleVsTwoPass },
+        .{ .name = "core_jump_table_all_widths", .weight = 5, .max_len = 256, .func = core_caches_fuzz.fuzzJumpTableAllPcWidths },
+        .{ .name = "core_stack_view_abi", .weight = 6, .max_len = 256, .func = core_caches_fuzz.fuzzStackViewAbiModel },
+        .{ .name = "core_wide_arith_limbs", .weight = 10, .max_len = 192, .func = core_caches_fuzz.fuzzWideArithAndLimbFastPaths },
+        .{ .name = "core_addr_extcodehash", .weight = 5, .max_len = 160, .func = core_caches_fuzz.fuzzAddressUtilsAndExtcodehash },
+        .{ .name = "core_keccak_cache_log", .weight = 6, .max_len = 192, .func = core_caches_fuzz.fuzzKeccakCacheAndNativeLog },
+        .{ .name = "core_warm_slots_transient", .weight = 8, .max_len = 192, .func = core_caches_fuzz.fuzzWarmSlotsAndTransient },
+        .{ .name = "core_slab_arena_safety", .weight = 5, .max_len = 256, .func = core_caches_fuzz.fuzzSlabPoolAndArenaAndSafety },
+        .{ .name = "core_frame_ops_verified_evm", .weight = 8, .max_len = 192, .func = core_caches_fuzz.fuzzFrameOpcodesAndVerifiedEvm },
+        // Layer 2 (OP Stack, Base, Arbitrum Nitro) targets
+        .{ .name = "l2_op_fastlz_fjord_da", .weight = 5, .max_len = 256, .func = layer2_fuzz.fuzzOpFastLzAndFjordDa },
+        .{ .name = "l2_op_l1_block_fees", .weight = 5, .max_len = 192, .func = layer2_fuzz.fuzzOpL1BlockInfoAndFees },
+        .{ .name = "l2_op_eip1559_da_foot", .weight = 5, .max_len = 192, .func = layer2_fuzz.fuzzOpEip1559AndDaFootprint },
+        .{ .name = "l2_op_deposit_precompiles", .weight = 5, .max_len = 192, .func = layer2_fuzz.fuzzOpDepositAndPrecompiles },
+        .{ .name = "l2_op_base_executor", .weight = 6, .max_len = 256, .func = layer2_fuzz.fuzzOpBaseExecutorConservation },
+        .{ .name = "l2_arb_abi_addr_table", .weight = 5, .max_len = 256, .func = layer2_fuzz.fuzzArbAbiAndAddressTable },
+        .{ .name = "l2_arb_gas_backlog", .weight = 5, .max_len = 192, .func = layer2_fuzz.fuzzArbGasModelAndBacklog },
+        .{ .name = "l2_arb_os_state_precompiles", .weight = 6, .max_len = 256, .func = layer2_fuzz.fuzzArbOsStateAndPrecompiles },
+        .{ .name = "l2_arb_host_alias_escrow", .weight = 6, .max_len = 256, .func = layer2_fuzz.fuzzArbHostAndAliasConservation },
+        // EIPs, tx_runner, EIP-8141 & PQ precompile targets
+        .{ .name = "eip_beacon_block_hashes", .weight = 5, .max_len = 192, .func = tx_eips_pq_fuzz.fuzzBeaconRootsAndBlockHashesParity },
+        .{ .name = "eip_6110_deposits_parser", .weight = 4, .max_len = 640, .func = tx_eips_pq_fuzz.fuzzValidatorDepositsParser },
+        .{ .name = "tx_runner_full_lifecycle", .weight = 10, .max_len = 256, .func = tx_eips_pq_fuzz.fuzzTxRunnerFullLifecycle },
+        .{ .name = "tx_frame_eip8141", .weight = 6, .max_len = 256, .func = tx_eips_pq_fuzz.fuzzFrameTxEip8141 },
+        .{ .name = "pq_precompiles_and_kzg", .weight = 5, .max_len = 512, .func = tx_eips_pq_fuzz.fuzzPqPrecompilesAndKzg },
+        // EVMC & extended C ABI targets
+        .{ .name = "evmc_execute_revisions", .weight = 8, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcExecuteAndRevisions },
+        .{ .name = "evmc_host_db_snapshots", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzEvmcHostDbSnapshots },
+        .{ .name = "c_api_block_parallel", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCApiBlockParallel },
+        .{ .name = "c_api_callback_host_db", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCallbackHostDbModel },
+        .{ .name = "c_api_ext_tiers_dump", .weight = 6, .max_len = 256, .func = evmc_c_api_ext_fuzz.fuzzCApiExtendedTiersAndDump },
+        // Extended Storage & Trie targets
+        .{ .name = "storage_state_root_canon", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzStateRootCanonicalAndOrderIndependence },
+        .{ .name = "storage_lru_cache_model", .weight = 5, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzLruCacheModel },
+        .{ .name = "storage_selfdestruct_created", .weight = 5, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzSelfDestructAndCreatedContracts },
+        .{ .name = "storage_memdb_proxy_model", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzMemoryDatabaseAndProxyModel },
+        .{ .name = "storage_db_ephemeral_tcache", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzDatabaseEphemeralSpillAndTransientCache },
+        .{ .name = "trie_proofs_codec_compact", .weight = 6, .max_len = 256, .func = storage_trie_ext_fuzz.fuzzTrieProofsAndPathCodecAndCompactBranch },
+        // Memory Safety Audit & Exhaustive OOM targets
+        .{ .name = "audit_alloc_oom_reclaim", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzAllocatorOomAndReclamation },
+        .{ .name = "audit_trie_oom_nodoublefree", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzTrieHashBuilderOomNoDoubleFree },
+        .{ .name = "audit_storage_root_journal_oom", .weight = 6, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzStorageStateRootAndJournalOom },
+        .{ .name = "audit_provider_pool_jsonrpc_oom", .weight = 5, .max_len = 256, .func = memory_oom_audit_fuzz.fuzzProviderPoolAndJsonRpcOom },
+        .{ .name = "audit_l2_bytecode_tracer_oom", .weight = 5, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzBaseNativeAndBytecodeTracerOom },
+        .{ .name = "audit_jit_blockstm_guards", .weight = 5, .max_len = 128, .func = memory_oom_audit_fuzz.fuzzJitAndBlockStmMemoryGuards },
+        // Base Native Stateful Precompiles (Beryl, Cobalt, Denim) targets
+        .{ .name = "base_native_abi_codec", .weight = 5, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeAbiCodec },
+        .{ .name = "base_native_activation_route", .weight = 5, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeActivationAndRouting },
+        .{ .name = "base_native_b20_token_model", .weight = 10, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeB20TokenModel },
+        .{ .name = "base_native_b20_adversarial", .weight = 8, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativeB20AdversarialCalldata },
+        .{ .name = "base_native_policy_v3", .weight = 6, .max_len = 256, .func = base_native_fuzz.fuzzBaseNativePolicyRegistryV3 },
+        .{ .name = "base_native_tx_ctx_nonce", .weight = 6, .max_len = 192, .func = base_native_fuzz.fuzzBaseNativeTxContextAndNonceManager },
+    };
 };
+
+fn chainEnabled(comptime slug: []const u8) bool {
+    const flt = fuzz_options.chain_filter;
+    return flt.len == 0 or std.mem.eql(u8, flt, slug);
+}
+
+const CHAIN_TARGETS = blk: {
+    @setEvalBranchQuota(10_000);
+    var buf: [256]TargetSpec = undefined;
+    var n: usize = 0;
+    const add = struct {
+        fn push(out: *[256]TargetSpec, idx: *usize, items: []const TargetSpec) void {
+            for (items) |item| {
+                out[idx.*] = item;
+                idx.* += 1;
+            }
+        }
+    }.push;
+    if (chainEnabled("gnosis")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_gnosis_schedule", .weight = 5, .max_len = 32, .func = chains_fuzz.gnosis.schedule },
+            .{ .name = "chain_gnosis_host", .weight = 8, .max_len = 48, .func = chains_fuzz.gnosis.differential },
+        });
+    }
+    if (chainEnabled("avalanche")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_avalanche", .weight = 8, .max_len = 512, .func = chains_fuzz.avalanche_fuzz.fuzzAvalanche },
+        });
+    }
+    if (chainEnabled("cronos")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_cronos_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.cronos_fuzz.fuzzCronosFees },
+            .{ .name = "chain_cronos_profiles", .weight = 8, .max_len = 128, .func = chains_fuzz.cronos_fuzz.fuzzCronosProfiles },
+        });
+    }
+    if (chainEnabled("polygon")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_polygon_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHardforksAndBurntContract },
+            .{ .name = "chain_polygon_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonEip1559Invariants },
+            .{ .name = "chain_polygon_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonFeeSettlementConservation },
+            .{ .name = "chain_polygon_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHostAndProfileDifferential },
+        });
+    }
+    if (chainEnabled("hyperevm")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_hyperevm_dual_block", .weight = 5, .max_len = 32, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmDualBlockAndSchedule },
+            .{ .name = "chain_hyperevm_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmEip1559Invariants },
+            .{ .name = "chain_hyperevm_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmFeeSettlementConservation },
+            .{ .name = "chain_hyperevm_core_writer", .weight = 6, .max_len = 256, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmCoreWriterCodec },
+            .{ .name = "chain_hyperevm_read_precompiles", .weight = 6, .max_len = 128, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmReadPrecompiles },
+            .{ .name = "chain_hyperevm_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmHostAndProfileDifferential },
+        });
+    }
+    if (chainEnabled("bsc")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_bsc_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.bsc_fuzz.fuzzBscHardforksAndSystemContracts },
+            .{ .name = "chain_bsc_header_rules", .weight = 5, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscHeaderRules },
+            .{ .name = "chain_bsc_fees_bep95", .weight = 5, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscFeeSettlementAndBep95 },
+            .{ .name = "chain_bsc_precompiles", .weight = 8, .max_len = 512, .func = chains_fuzz.bsc_fuzz.fuzzBscPrecompiles },
+            .{ .name = "chain_bsc_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscHostAndProfileDifferential },
+        });
+    }
+    if (chainEnabled("monad")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_monad_revisions", .weight = 5, .max_len = 32, .func = chains_fuzz.monad_fuzz.fuzzMonadRevisionSchedule },
+            .{ .name = "chain_monad_base_fee", .weight = 5, .max_len = 64, .func = chains_fuzz.monad_fuzz.fuzzMonadBaseFeeInvariants },
+            .{ .name = "chain_monad_fees", .weight = 5, .max_len = 96, .func = chains_fuzz.monad_fuzz.fuzzMonadFeeSettlementConservation },
+            .{ .name = "chain_monad_staking", .weight = 6, .max_len = 128, .func = chains_fuzz.monad_fuzz.fuzzMonadStakingPrecompile },
+            .{ .name = "chain_monad_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.monad_fuzz.fuzzMonadHostAndProfileDifferential },
+        });
+    }
+    break :blk buf[0..n].*;
+};
+
+const TARGETS = if (fuzz_options.chains_only) CHAIN_TARGETS else CoreSuite.targets ++ CHAIN_TARGETS;
 
 const MAX_BUF_LEN: usize = 1024;
 
 comptime {
+    if (TARGETS.len == 0) @compileError("fuzz_campaign matched zero targets for -Dchain filter");
     for (TARGETS) |t| {
         if (t.max_len > MAX_BUF_LEN) @compileError("fuzz_campaign target max_len exceeds MAX_BUF_LEN");
     }

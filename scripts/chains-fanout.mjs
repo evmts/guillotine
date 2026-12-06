@@ -13,7 +13,7 @@
  *   node scripts/chains-fanout.mjs --verify /tmp/guillotine-chain-bsc --chain bsc [--cfbox]
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 export const TOP_20_CHAINS = [
@@ -60,7 +60,7 @@ export function renderChainPrompt(chain) {
     `1. Every \`src/chains/${chain.slug}/*.zig\` file <= 500 lines, every function <= 70 lines, every line <= 120 chars, \`zig fmt --check\`, inline \`test\` blocks, and concise \`README.md\`.`,
     `2. \`python3 scripts/check-unit-test-inventory.py && python3 scripts/check-tigerstyle.py && python3 scripts/check-memory-audit.py\` all exit 0 (add any new \`src/chains/${chain.slug}/\` alloc/deinit scopes to \`MEMORY.md\`).`,
     `3. \`zig build && zig build test-chains && zig build test-opcodes\` passes. Keep unit/fuzz CI to <= 3 EvmProfiles (\`portable\`, \`optimized\`, \`jit_aggressive\`) for fast 20-chain compiles; sweep all 7 EvmProfiles in \`bench_${chain.slug}.zig\`.`,
-    `4. Always use \`fuzz_alloc.get()\` (never \`std.testing.allocator\`) in exported fuzz functions. \`zig build test-fuzz -Dtest-filter='${chain.name}'\` AND \`zig build fuzz-campaign -Doptimize=ReleaseSafe -- --target=chain_${chain.slug} --iters=5000 --threads=4\` pass with 0 crashes/leaks.`,
+    `4. Always use \`fuzz_alloc.get()\` (never \`std.testing.allocator\`) in exported fuzz functions. \`zig build test-fuzz -Dtest-filter='${chain.name}'\` AND \`zig build fuzz-campaign-chains -Dchain=${chain.slug} -Doptimize=ReleaseSafe -Dstrip=true -- --iters=5000 --threads=4\` pass with 0 crashes/leaks.`,
     `5. \`zig build bench-chain-${chain.slug}\` passes 0-tolerance parity across all 7 \`EvmProfile\`s.`,
     `6. \`zig build bench-chain-${chain.slug}-bridge -Dcpu=native\` + Rust comparator (\`bench/chains/${chain.slug}/compare/\`) passes 0-tolerance wei/gas/storage parity against >= 2 tuned peer EVM configs (\`revm\`/\`op-revm\`/\`evm2\`).`,
     `7. Commit cleanly with \`jj\` (never raw git CLI).`,
@@ -127,6 +127,7 @@ function main() {
       `zig fmt --check src/chains/${opts.chain}/`,
       `zig build test-chains`,
       `zig build test-fuzz -Dtest-filter=${opts.chain}`,
+      `zig build fuzz-campaign-chains -Dchain=${opts.chain} -Doptimize=ReleaseSafe -Dstrip=true -- --iters=5000 --threads=4`,
       `zig build bench-chain-${opts.chain}`,
     ].join(' && ');
     if (opts.cfbox) {
@@ -139,4 +140,4 @@ function main() {
   console.log('Usage: node scripts/chains-fanout.mjs --list | --prompt <slug> | --create-workspaces --all-remaining | --verify <dir> --chain <slug> [--cfbox]');
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+if (process.argv[1] && import.meta.url === `file://${realpathSync(process.argv[1])}`) main();

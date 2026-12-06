@@ -1278,6 +1278,11 @@ pub fn build(b: *std.Build) void {
         fuzz_fast_step.dependOn(&run_fuzz_fast_tests.step);
 
         // Standalone multi-threaded cross-platform fuzz campaign runner (macOS + Linux)
+        const fuzz_chain = b.option([]const u8, "chain", "Optional single chain slug for fuzz-campaign-chains (e.g. -Dchain=polygon)");
+        const fuzz_campaign_options = b.addOptions();
+        fuzz_campaign_options.addOption(bool, "chains_only", false);
+        fuzz_campaign_options.addOption([]const u8, "chain_filter", "");
+
         const fuzz_campaign_exe = b.addExecutable(.{
             .name = "guillotine-fuzz-campaign",
             .root_module = b.createModule(.{
@@ -1299,6 +1304,7 @@ pub fn build(b: *std.Build) void {
         fuzz_campaign_exe.root_module.addImport("layer2", modules.layer2_mod);
         fuzz_campaign_exe.root_module.addImport("provider", modules.provider_mod);
         fuzz_campaign_exe.root_module.addImport("chains", modules.chains_mod);
+        fuzz_campaign_exe.root_module.addOptions("fuzz_options", fuzz_campaign_options);
         if (bn254_lib) |bn254| fuzz_campaign_exe.root_module.linkLibrary(bn254);
         fuzz_campaign_exe.root_module.link_libc = true;
 
@@ -1306,6 +1312,37 @@ pub fn build(b: *std.Build) void {
         run_fuzz_campaign.addPassthruArgs();
         const fuzz_campaign_step = b.step("fuzz-campaign", "Run multi-threaded cross-platform fuzz campaign (pass -- --seconds=N --threads=M)");
         fuzz_campaign_step.dependOn(&run_fuzz_campaign.step);
+
+        // Fast chains-only havoc fuzz campaign runner (skips non-chain fuzz modules; pass -Dchain=<slug> for O(1) compile)
+        const fuzz_campaign_chains_options = b.addOptions();
+        fuzz_campaign_chains_options.addOption(bool, "chains_only", true);
+        fuzz_campaign_chains_options.addOption([]const u8, "chain_filter", fuzz_chain orelse "");
+
+        const fuzz_campaign_chains_exe = b.addExecutable(.{
+            .name = "guillotine-fuzz-campaign-chains",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("test/fuzz/fuzz_campaign.zig"),
+                .target = target,
+                .optimize = if (optimize == .debug) .safe else optimize,
+                .strip = strip_debug,
+            }),
+            .use_llvm = true,
+        });
+        fuzz_campaign_chains_exe.root_module.addImport("evm", modules.evm_mod);
+        fuzz_campaign_chains_exe.root_module.addImport("voltaire", modules.primitives_mod);
+        fuzz_campaign_chains_exe.root_module.addImport("crypto", modules.crypto_mod);
+        fuzz_campaign_chains_exe.root_module.addImport("precompiles", modules.precompiles_mod);
+        fuzz_campaign_chains_exe.root_module.addImport("build_options", options_mod);
+        fuzz_campaign_chains_exe.root_module.addImport("layer2", modules.layer2_mod);
+        fuzz_campaign_chains_exe.root_module.addImport("chains", modules.chains_mod);
+        fuzz_campaign_chains_exe.root_module.addOptions("fuzz_options", fuzz_campaign_chains_options);
+        if (bn254_lib) |bn254| fuzz_campaign_chains_exe.root_module.linkLibrary(bn254);
+        fuzz_campaign_chains_exe.root_module.link_libc = true;
+
+        const run_fuzz_campaign_chains = b.addRunArtifact(fuzz_campaign_chains_exe);
+        run_fuzz_campaign_chains.addPassthruArgs();
+        const fuzz_campaign_chains_step = b.step("fuzz-campaign-chains", "Run fast multi-chain havoc fuzz campaign (pass -- --target=chain_<slug> --iters=N --threads=M)");
+        fuzz_campaign_chains_step.dependOn(&run_fuzz_campaign_chains.step);
     }
 
     // Zig-vs-Lean differential fuzz suite: Guillotine against the executable Lean 4

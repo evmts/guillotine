@@ -81,7 +81,7 @@ Before any chain branch may merge onto `main`, ALL of the following must pass wi
    - Keep per-chain unit/fuzz CI fast at 20-chain scale: instantiate at most 3–4 `EvmProfile`s (`portable`, `optimized`, `jit_aggressive`, plus any historical fork flip) in `host.zig` and `<chain>_fuzz.zig`; sweep all 7 `EvmProfile`s with 0-tolerance parity in `bench/chains/<chain>/bench_<chain>.zig`.
 4. **Fuzzing Gates:**
    - `zig build test-fuzz -Dtest-filter='<Chain>'` passes with leak checks (`fuzz_alloc.get()` — never raw `std.testing.allocator` in exported fuzz functions).
-   - `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --target=chain_<chain> --iters=5000 --threads=4` passes with 0 crashes.
+   - `zig build fuzz-campaign-chains -Dchain=<chain> -Doptimize=ReleaseSafe -Dstrip=true -- --iters=5000 --threads=4` passes with 0 crashes.
 5. **Benchmark & Cross-EVM Parity Gates:**
    - `zig build bench-chain-<chain>` passes 0-tolerance parity across all 7 `EvmProfile`s (`portable`, `optimized`, `keccak-cached`, `jit-balanced`, `jit-aggressive`, `tier1-only`, `no-fusion`).
    - `zig build bench-chain-<chain>-bridge -Dcpu=native` + `cargo run --release --manifest-path bench/chains/<chain>/compare/Cargo.toml` passes 0-tolerance wei/gas/storage parity against `>= 2` tuned peer EVM configs (`revm` / `op-revm` / `evm2`).
