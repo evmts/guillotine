@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "disable_gas_checks", b.option(bool, "evm-disable-gas", "Disable gas checks for testing") orelse false);
     const enable_fusion = b.option(bool, "evm-enable-fusion", "Enable bytecode fusion (also selects the state-tests EVM)") orelse true;
     build_options.addOption(bool, "enable_fusion", enable_fusion);
+    build_options.addOption([]const u8, "fusion_mask", b.option([]const u8, "evm-fusion-mask", "Tier 1 handler names separated by commas, all, or none") orelse "all");
     build_options.addOption([]const u8, "optimize_strategy", b.option([]const u8, "evm-optimize", "EVM optimization strategy") orelse "safe");
     build_options.addOption(u11, "max_call_depth", b.option(u11, "max-call-depth", "Maximum call depth (default: 1024)") orelse 1024);
     build_options.addOption(u12, "stack_size", b.option(u12, "stack-size", "Maximum stack size (default: 1024)") orelse 1024);

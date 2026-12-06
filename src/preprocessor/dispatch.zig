@@ -702,7 +702,7 @@ pub fn Preprocessor(FrameType: type) type {
                     try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_div);
                 },
                 .push_and_fusion => |data| {
-                    if (data.value == address_mask) {
+                    if (FrameType.config.fusion_profile.has(.AND_MASK160) and data.value == address_mask) {
                         try Self.appendSynthetic(schedule_items, allocator, .AND_MASK160);
                     } else {
                         try Self.handleFusionOperation(schedule_items, allocator, data.value, .push_and);
@@ -781,6 +781,7 @@ pub fn Preprocessor(FrameType: type) type {
         fn plainOpcodes(comptime BytecodeType: type) [256]bool {
             const Iterator = BytecodeType.Iterator;
             var entries: [256]bool = undefined;
+            @setEvalBranchQuota(20_000);
             for (&entries, 0..) |*entry, byte| {
                 const op: u8 = @intCast(byte);
                 entry.* = !(Iterator.halts_as_invalid[op] or
@@ -788,8 +789,8 @@ pub fn Preprocessor(FrameType: type) type {
                     Iterator.endsBlockWithoutFallthrough(op) or
                     Iterator.instructionLen(op) != 1 or
                     BytecodeType.fusablePushSize(op) != null or
-                    BytecodeType.isBranchCompare(op) or
-                    op == 0x15 or op == 0x5B or op == 0x58);
+                    (BytecodeType.fusions_enabled and BytecodeType.branchEnabled(op)) or
+                    (BytecodeType.fusions_enabled and BytecodeType.profile.has(.ISZERO_JUMPI) and op == 0x15) or op == 0x5B or op == 0x58);
             }
             return entries;
         }
@@ -1322,39 +1323,9 @@ pub fn Preprocessor(FrameType: type) type {
             }
         }
 
-        const ValueFusionType = enum {
-            push_add,
-            push_mul,
-            push_sub,
-            push_div,
-            push_and,
-            push_or,
-            push_xor,
-            push_add_dup1,
-        };
-
+        const ValueFusionType = @import("../opcodes/fusion_profile.zig").Family;
+        const getSyntheticOpcode = @import("../opcodes/fusion_profile.zig").variant;
         const MemoryFusionType = enum { push_mload, push_mstore, push_mstore8 };
-
-        /// The handler of a fused PUSH + op whose operand occupies `limbs` inline
-        /// limbs (`operandLimbCount`, 1 to 4).
-        fn getSyntheticOpcode(fusion_type: ValueFusionType, limbs: u8) OpcodeSynthetic {
-            const variants: [4]OpcodeSynthetic = switch (fusion_type) {
-                .push_add => .{ .PUSH_ADD_INLINE, .PUSH_ADD_LIMBS2, .PUSH_ADD_LIMBS3, .PUSH_ADD_LIMBS4 },
-                .push_mul => .{ .PUSH_MUL_INLINE, .PUSH_MUL_LIMBS2, .PUSH_MUL_LIMBS3, .PUSH_MUL_LIMBS4 },
-                .push_sub => .{ .PUSH_SUB_INLINE, .PUSH_SUB_LIMBS2, .PUSH_SUB_LIMBS3, .PUSH_SUB_LIMBS4 },
-                .push_div => .{ .PUSH_DIV_INLINE, .PUSH_DIV_LIMBS2, .PUSH_DIV_LIMBS3, .PUSH_DIV_LIMBS4 },
-                .push_and => .{ .PUSH_AND_INLINE, .PUSH_AND_LIMBS2, .PUSH_AND_LIMBS3, .PUSH_AND_LIMBS4 },
-                .push_or => .{ .PUSH_OR_INLINE, .PUSH_OR_LIMBS2, .PUSH_OR_LIMBS3, .PUSH_OR_LIMBS4 },
-                .push_xor => .{ .PUSH_XOR_INLINE, .PUSH_XOR_LIMBS2, .PUSH_XOR_LIMBS3, .PUSH_XOR_LIMBS4 },
-                .push_add_dup1 => .{
-                    .PUSH_ADD_DUP1_INLINE,
-                    .PUSH_ADD_DUP1_LIMBS2,
-                    .PUSH_ADD_DUP1_LIMBS3,
-                    .PUSH_ADD_DUP1_LIMBS4,
-                },
-            };
-            return variants[std.math.clamp(limbs, 1, 4) - 1];
-        }
 
         pub const DispatchSchedule = struct {
             items: []Item,
@@ -1488,6 +1459,7 @@ fn expectSameSchedule(comptime FrameType: type, comptime fusions_enabled: bool, 
         .max_bytecode_size = FrameType.config.max_bytecode_size,
         .max_initcode_size = FrameType.config.max_initcode_size,
         .fusions_enabled = fusions_enabled,
+        .fusion_profile = FrameType.config.fusion_profile,
         .hardfork = FrameType.config.hardfork,
     });
 
@@ -1601,5 +1573,17 @@ test "initFromCode: same schedule as the two-pass builder on generated code" {
             byte.* = if (random.uintLessThan(u8, 8) == 0) random.int(u8) else common[random.uintLessThan(usize, common.len)];
         }
         try expectSameScheduleEverywhere(code[0..len]);
+    }
+}
+
+test "selective fusion schedules preserve metadata and jump patching" {
+    const profile = @import("../opcodes/fusion_profile.zig");
+    const selected = comptime profile.FusionProfile{ .mask = profile.FusionMask.initMany(&.{
+        .PUSH_ADD_INLINE, .PUSH_DIV_LIMBS2, .EQ_JUMPI, .PUSH_AND_LIMBS3,
+    }) };
+    const code = [_]u8{ 0x60, 1, 1, 0x80, 0x68, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0x14, 0x60, 19, 0x57, 0x5b, 0 };
+    inline for (.{ profile.FusionProfile.legacy, profile.FusionProfile.off, selected }) |policy| {
+        const Vm = @import("../evm.zig").Evm(.{ .fusion_profile = policy });
+        try expectSameSchedule(Vm.Frame, true, &code);
     }
 }

@@ -11,6 +11,7 @@ pub const BytecodeConfig = struct {
     const Self = @This();
     // whether to fuze multiple opcodes into a single instruction for performance
     // defaults to true
+    fusion_profile: @import("../opcodes/fusion_profile.zig").FusionProfile = .legacy,
     fusions_enabled: bool = true,
     /// Execution fork. Selects the static gas schedule used for basic-block gas.
     hardfork: Hardfork = .CANCUN,

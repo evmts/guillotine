@@ -388,7 +388,7 @@ fn itemTypeOf(comptime DebugInfo: type, kind: ItemKind) DebugInfo.ItemType {
 fn fusedOperandLimbs(comptime FrameType: type, op_data: anytype) u8 {
     const Dispatch = FrameType.Dispatch;
     return switch (op_data) {
-        .push_and_fusion => |fusion| if (fusion.value == Dispatch.address_mask)
+        .push_and_fusion => |fusion| if (FrameType.config.fusion_profile.has(.AND_MASK160) and fusion.value == Dispatch.address_mask)
             0
         else
             Dispatch.operandLimbCount(fusion.value),
@@ -458,6 +458,7 @@ pub fn getDebugInfo(
 
     // Map synthetic opcodes
     inline for (comptime std.meta.tags(OpcodeSynthetic)) |synthetic_opcode| {
+        if (comptime !frame_handlers.syntheticEnabled(FrameType, synthetic_opcode)) continue;
         const handler = frame_handlers.getSyntheticHandler(FrameType, synthetic_opcode);
         const handler_ptr = @as(*const anyopaque, @ptrCast(handler));
         try debug_info.handler_map.put(handler_ptr, .{

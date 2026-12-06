@@ -731,3 +731,84 @@ test {
     _ = @import("fusion/superinstruction_execution_test.zig");
     _ = @import("fusion/superinstruction_bounds_test.zig");
 }
+
+test "selective fusion falls back by prefix and significant width" {
+    const B = evm_mod.Bytecode(.{ .fusion_profile = .{ .mask = evm_mod.FusionMask.initMany(&.{
+        .PUSH_ADD_INLINE, .PUSH_DIV_LIMBS2, .AND_MASK160, .EQ_JUMPI,
+    }) } });
+    const add = [_]u8{ 0x68, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0x80 };
+    try testing.expect(B.fusionAt(&add, 0).? == .push_add_fusion);
+    const div = [_]u8{ 0x68, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4 };
+    try testing.expect(B.fusionAt(&div, 0).? == .push_div_fusion);
+    try testing.expect(B.fusionAt(&.{ 0x60, 4, 4 }, 0) == null);
+    const mask = [_]u8{0x73} ++ @as([20]u8, @splat(0xff)) ++ [_]u8{0x16};
+    try testing.expect(B.fusionAt(&mask, 0).? == .push_and_fusion);
+    try testing.expect(B.fusionAt(&.{ 0x14, 0x60, 0, 0x57 }, 0).? == .compare_jumpi);
+    try testing.expect(B.fusionAt(&.{ 0x10, 0x60, 0, 0x57 }, 0) == null);
+}
+
+test "all selective and disabled Tier 1 schedules return identical gas and output" {
+    const allocator = testing.allocator;
+    const contract = Address{ .bytes = @splat(0x42) };
+    const selected = comptime evm_mod.FusionProfile{ .mask = evm_mod.FusionMask.initOne(.PUSH_ADD_INLINE) };
+    var expected_gas: ?u64 = null;
+    inline for (.{ evm_mod.FusionProfile.off, selected, evm_mod.FusionProfile.legacy }) |profile| {
+        const Vm = Evm(.{ .enable_cold_tier0 = false, .fusion_profile = profile });
+        var db = evm_mod.Database.init(allocator);
+        defer db.deinit();
+        // PUSH 3, PUSH 5, ADD, DUP1, MUL, PUSH0, MSTORE, return word 64.
+        const hash = try db.set_code(&.{ 0x60, 3, 0x60, 5, 1, 0x80, 2, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3 });
+        try db.set_account(contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = hash, .storage_root = @splat(0) });
+        var vm = try Vm.init(allocator, &db, evm_mod.BlockInfo.init(), .{
+            .gas_limit = 100000, .chain_id = 1, .coinbase = Address.ZERO, .allow_gas_price_below_base_fee = true,
+        }, 0, Address.ZERO);
+        defer vm.deinit();
+        var result = vm.call(.{ .call = .{ .caller = Address.ZERO, .to = contract, .input = &.{}, .gas = 100000, .value = 0 } });
+        defer result.deinit(allocator);
+        try testing.expect(result.success);
+        try testing.expectEqualSlices(u8, &(@as([31]u8, @splat(0)) ++ [_]u8{64}), result.output);
+        if (expected_gas) |gas| try testing.expectEqual(gas, result.gas_left);
+        expected_gas = result.gas_left;
+
+        var exhausted = vm.call(.{ .call = .{ .caller = Address.ZERO, .to = contract, .input = &.{}, .gas = 1, .value = 0 } });
+        defer exhausted.deinit(allocator);
+        try testing.expect(!exhausted.success);
+        try testing.expectEqual(@as(u64, 0), exhausted.gas_left);
+        try testing.expectEqual(@as(usize, 0), exhausted.output.len);
+    }
+}
+
+test "lazy and whole builders agree on each profile's PUSH ADD DUP1 schedule" {
+    const allocator = testing.allocator;
+    const profiles = comptime .{
+        evm_mod.FusionProfile.off,
+        evm_mod.FusionProfile{ .mask = evm_mod.FusionMask.initOne(.PUSH_ADD_INLINE) },
+        evm_mod.FusionProfile.legacy,
+    };
+    inline for (profiles, .{ 5, 4, 3 }) |profile, slots| {
+        const Vm = Evm(.{ .fusion_profile = profile });
+        const Frame = Vm.Frame;
+        const D = Frame.Dispatch;
+        const code = [_]u8{ 0x60, 5, 1, 0x80, 0 };
+        var whole = try D.initFromCode(Vm.Bytecode, allocator, &code, &Frame.opcode_handlers);
+        defer whole.deinit();
+        var items: std.ArrayList(D.Item) = .empty;
+        defer items.deinit(allocator);
+        var jumps: std.ArrayList(D.UnresolvedJump) = .empty;
+        defer jumps.deinit(allocator);
+        const exit = try D.emitBlock(Vm.Bytecode, allocator, &items, &jumps, &code, 0, &Frame.opcode_handlers, .{
+            .jump = Frame.opcode_handlers[0x56], .jumpi = Frame.opcode_handlers[0x57],
+        });
+        try testing.expectEqual(code.len, exit.closed);
+        try testing.expectEqual(slots + 2, items.items.len);
+        try testing.expectEqual(whole.items[0].first_block_gas.gas, items.items[1].jump_dest.gas);
+        for (items.items[2..], whole.items[1..][0..slots], 0..) |lazy, eager, i| {
+            if (i == 1) {
+                try testing.expectEqual(@as(u64, 5), lazy.push_inline.value);
+                try testing.expectEqual(lazy.push_inline.value, eager.push_inline.value);
+            } else {
+                try testing.expectEqual(lazy.opcode_handler, eager.opcode_handler);
+            }
+        }
+    }
+}

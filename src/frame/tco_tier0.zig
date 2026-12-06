@@ -1475,7 +1475,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             imm: u64,
         ) ExitCode {
             const next_op = next_pc[0];
-            if (comptime !single_block) {
+            if (comptime !single_block and FrameType.config.fusion_profile.tier0_jumps) {
                 if (next_op == 0x56) {
                     const g_after = checkGas(0x5B, checkGas(0x56, gas));
                     if (g_after >= 0) {

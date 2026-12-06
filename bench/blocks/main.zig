@@ -17,6 +17,7 @@ pub const std_options: std.Options = .{ .log_level = .err };
 pub const EvmConfig = evm.EvmConfig{
     .eips = .{ .hardfork = .OSAKA },
     .enable_fusion = true,
+    .fusion_profile = evm.getBuildConfig().fusion_profile,
     .track_state_dump = false,
     .dispatch_cache_entries = 24576,
     .dispatch_cache_bytes = 1024 * 1024 * 1024,

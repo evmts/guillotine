@@ -30,7 +30,9 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
     return struct {
         const Self = @This();
 
-        pub const fusions_enabled = cfg.fusions_enabled;
+        pub const profile = cfg.fusion_profile;
+        const mask = profile.mask;
+        pub const fusions_enabled = cfg.fusions_enabled and mask.bits != 0;
         pub const ValidationError = error{
             InvalidOpcode,
             TruncatedPush,
@@ -484,13 +486,20 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// `getFusionData` decodes exactly the same set.
         pub fn fusesAfterPush(push_size: u8, opcode: u8) bool {
             return switch (opcode) {
-                0x01, 0x02, 0x03, 0x04 => true, // ADD, MUL, SUB, DIV
-                0x16, 0x17, 0x18 => true, // AND, OR, XOR
-                0x51, 0x52, 0x53 => true, // MLOAD, MSTORE, MSTORE8
-                0x56, 0x57 => true, // JUMP, JUMPI
-                // A one-byte immediate keeps the shift below 256, so the fused
-                // handler never needs the `shift >= 256` case.
-                0x1B, 0x1C => shift_fusable and push_size <= 1, // SHL, SHR
+                0x01 => comptime profile.widths(.push_add) != 0 or profile.widths(.push_add_dup1) != 0,
+                0x02 => comptime profile.widths(.push_mul) != 0,
+                0x03 => comptime profile.widths(.push_sub) != 0,
+                0x04 => comptime profile.widths(.push_div) != 0,
+                0x16 => comptime profile.widths(.push_and) != 0 or profile.has(.AND_MASK160),
+                0x17 => comptime profile.widths(.push_or) != 0,
+                0x18 => comptime profile.widths(.push_xor) != 0,
+                0x51 => comptime profile.has(.PUSH_MLOAD_INLINE) or profile.has(.PUSH_MEMORY_OUT_OF_BOUNDS),
+                0x52 => comptime profile.has(.PUSH_MSTORE_INLINE) or profile.has(.PUSH_MEMORY_OUT_OF_BOUNDS),
+                0x53 => comptime profile.has(.PUSH_MSTORE8_INLINE) or profile.has(.PUSH_MEMORY_OUT_OF_BOUNDS),
+                0x56 => comptime profile.has(.JUMP_TO_STATIC_LOCATION),
+                0x57 => comptime profile.has(.JUMPI_TO_STATIC_LOCATION),
+                0x1B => profile.has(.PUSH_SHL_INLINE) and shift_fusable and push_size <= 1,
+                0x1C => profile.has(.PUSH_SHR_INLINE) and shift_fusable and push_size <= 1,
                 else => false,
             };
         }
@@ -526,18 +535,6 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 .compare = compare,
                 .target = jumpi.target,
                 .original_length = @intCast(jumpi.end_pc - pc),
-            } };
-        }
-
-        fn checkPushAddDup1Pattern(code: []const u8, pc: usize) ?OpcodeData {
-            const push_size = fusablePushSize(code[pc]) orelse return null;
-            const add_pc = pc + 1 + push_size;
-            if (add_pc + 2 > code.len) return null;
-            if (code[add_pc] != 0x01) return null; // ADD
-            if (code[add_pc + 1] != 0x80) return null; // DUP1
-            return OpcodeData{ .push_add_dup1 = .{
-                .value = pushValueIn(code, pc, push_size),
-                .original_length = @intCast(1 + @as(usize, push_size) + 2),
             } };
         }
 
@@ -596,41 +593,57 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             return fusionDataIn(self.runtime_code, pc);
         }
 
+        pub fn branchEnabled(op: u8) bool {
+            return switch (op) {
+                0x14 => profile.has(.EQ_JUMPI),
+                0x10 => profile.has(.LT_JUMPI),
+                0x11 => profile.has(.GT_JUMPI),
+                else => false,
+            };
+        }
+
+        inline fn memoryEnabled(comptime tag: @import("../opcodes/opcode_synthetic.zig").OpcodeSynthetic, value: u256) bool {
+            if (comptime profile.has(tag) == profile.has(.PUSH_MEMORY_OUT_OF_BOUNDS)) return profile.has(tag);
+            return (value <= std.math.maxInt(u64)) == profile.has(tag);
+        }
+
         /// The fused instruction that starts at `pc` of raw `code`, or null when the
         /// instruction there runs unfused. Decides in a single pass exactly what the
         /// validation pass's candidate bit followed by `getFusionData` decides.
         pub inline fn fusionAt(code: []const u8, pc: usize) ?OpcodeData {
             if (comptime !fusions_enabled) return null;
             const first_op = code[pc];
-            if (first_op == 0x15) return checkIszeroJumpiPattern(code, pc);
-            if (isBranchCompare(first_op)) return checkCompareJumpiPattern(code, pc);
+            if (profile.has(.ISZERO_JUMPI) and first_op == 0x15) return checkIszeroJumpiPattern(code, pc);
+            if (branchEnabled(first_op)) return checkCompareJumpiPattern(code, pc);
             const push_size = fusablePushSize(first_op) orelse return null;
             const second_op_pc = pc + 1 + @as(usize, push_size);
             if (second_op_pc >= code.len) return null;
             const second_op = code[second_op_pc];
             if (!fusesAfterPush(push_size, second_op)) return null;
             const value = pushValueIn(code, pc, push_size);
-            if (second_op == 0x01 and second_op_pc + 1 < code.len and code[second_op_pc + 1] == 0x80) {
+            if (profile.accepts(.push_add_dup1, value) and (profile.prefer_add_dup1 or !profile.accepts(.push_add, value)) and
+                second_op == 0x01 and second_op_pc + 1 < code.len and code[second_op_pc + 1] == 0x80)
+            {
                 return .{ .push_add_dup1 = .{
                     .value = value,
                     .original_length = @intCast(1 + @as(usize, push_size) + 2),
                 } };
             }
             return switch (second_op) {
-                0x01 => .{ .push_add_fusion = .{ .value = value } },
-                0x02 => .{ .push_mul_fusion = .{ .value = value } },
-                0x03 => .{ .push_sub_fusion = .{ .value = value } },
-                0x04 => .{ .push_div_fusion = .{ .value = value } },
-                0x16 => .{ .push_and_fusion = .{ .value = value } },
-                0x17 => .{ .push_or_fusion = .{ .value = value } },
-                0x18 => .{ .push_xor_fusion = .{ .value = value } },
-                0x1B => .{ .push_shl_fusion = .{ .value = value } },
-                0x1C => .{ .push_shr_fusion = .{ .value = value } },
-                0x51 => .{ .push_mload_fusion = .{ .value = value } },
-                0x52 => .{ .push_mstore_fusion = .{ .value = value } },
-                0x53 => .{ .push_mstore8_fusion = .{ .value = value } },
-                0x56 => .{ .push_jump_fusion = .{ .value = value } },
-                0x57 => .{ .push_jumpi_fusion = .{ .value = value } },
+                0x01 => if (profile.accepts(.push_add, value)) .{ .push_add_fusion = .{ .value = value } } else null,
+                0x02 => if (profile.accepts(.push_mul, value)) .{ .push_mul_fusion = .{ .value = value } } else null,
+                0x03 => if (profile.accepts(.push_sub, value)) .{ .push_sub_fusion = .{ .value = value } } else null,
+                0x04 => if (profile.accepts(.push_div, value)) .{ .push_div_fusion = .{ .value = value } } else null,
+                0x16 => if (profile.accepts(.push_and, value) or (profile.has(.AND_MASK160) and value == std.math.maxInt(u160))) .{ .push_and_fusion = .{ .value = value } } else null,
+                0x17 => if (profile.accepts(.push_or, value)) .{ .push_or_fusion = .{ .value = value } } else null,
+                0x18 => if (profile.accepts(.push_xor, value)) .{ .push_xor_fusion = .{ .value = value } } else null,
+                0x1B => if (profile.has(.PUSH_SHL_INLINE)) .{ .push_shl_fusion = .{ .value = value } } else null,
+                0x1C => if (profile.has(.PUSH_SHR_INLINE)) .{ .push_shr_fusion = .{ .value = value } } else null,
+                0x51 => if (memoryEnabled(.PUSH_MLOAD_INLINE, value)) .{ .push_mload_fusion = .{ .value = value } } else null,
+                0x52 => if (memoryEnabled(.PUSH_MSTORE_INLINE, value)) .{ .push_mstore_fusion = .{ .value = value } } else null,
+                0x53 => if (memoryEnabled(.PUSH_MSTORE8_INLINE, value)) .{ .push_mstore8_fusion = .{ .value = value } } else null,
+                0x56 => if (profile.has(.JUMP_TO_STATIC_LOCATION)) .{ .push_jump_fusion = .{ .value = value } } else null,
+                0x57 => if (profile.has(.JUMPI_TO_STATIC_LOCATION)) .{ .push_jumpi_fusion = .{ .value = value } } else null,
                 else => null,
             };
         }
@@ -638,40 +651,10 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// `getFusionData` on raw code. `pc` is inside `code`.
         /// The three-opcode patterns are checked before the two-opcode ones.
         pub fn fusionDataIn(code: []const u8, pc: usize) OpcodeData {
-            // Three-opcode patterns take priority over the two-opcode PUSH + op fusions.
-            if (checkIszeroJumpiPattern(code, pc)) |fusion| return fusion;
-            if (checkCompareJumpiPattern(code, pc)) |fusion| return fusion;
-            if (checkPushAddDup1Pattern(code, pc)) |fusion| return fusion;
-
+            if (fusionAt(code, pc)) |fusion| return fusion;
             const first_op = code[pc];
-            const push_size = fusablePushSize(first_op) orelse {
-                return OpcodeData{ .regular = .{ .opcode = first_op } };
-            };
+            const push_size = fusablePushSize(first_op) orelse return .{ .regular = .{ .opcode = first_op } };
             const value = pushValueIn(code, pc, push_size);
-
-            // The second opcode comes AFTER the push data
-            const second_op_pc = pc + 1 + push_size;
-            const second_op: u8 = if (second_op_pc < code.len) code[second_op_pc] else 0x00;
-            if (fusesAfterPush(push_size, second_op)) {
-                switch (second_op) {
-                    0x01 => return OpcodeData{ .push_add_fusion = .{ .value = value } },
-                    0x02 => return OpcodeData{ .push_mul_fusion = .{ .value = value } },
-                    0x03 => return OpcodeData{ .push_sub_fusion = .{ .value = value } },
-                    0x04 => return OpcodeData{ .push_div_fusion = .{ .value = value } },
-                    0x16 => return OpcodeData{ .push_and_fusion = .{ .value = value } },
-                    0x17 => return OpcodeData{ .push_or_fusion = .{ .value = value } },
-                    0x18 => return OpcodeData{ .push_xor_fusion = .{ .value = value } },
-                    0x1B => return OpcodeData{ .push_shl_fusion = .{ .value = value } },
-                    0x1C => return OpcodeData{ .push_shr_fusion = .{ .value = value } },
-                    0x51 => return OpcodeData{ .push_mload_fusion = .{ .value = value } },
-                    0x52 => return OpcodeData{ .push_mstore_fusion = .{ .value = value } },
-                    0x53 => return OpcodeData{ .push_mstore8_fusion = .{ .value = value } },
-                    0x56 => return OpcodeData{ .push_jump_fusion = .{ .value = value } },
-                    0x57 => return OpcodeData{ .push_jumpi_fusion = .{ .value = value } },
-                    else => {},
-                }
-            }
-
             // No fusion: an ordinary PUSH. PUSH0 carries no immediate and is a regular opcode.
             if (push_size == 0) return OpcodeData{ .regular = .{ .opcode = first_op } };
             return OpcodeData{ .push = .{ .value = value, .size = push_size } };
@@ -931,10 +914,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                     const n: u8 = op - (@backingInt(Opcode.PUSH1) - 1);
                     const available: PcType = @intCast(@min(@as(usize, n), validate_up_to - @as(usize, i) - 1));
                     const push_end: PcType = i + 1 + available;
-                    const is_fusion = comptime_blk: {
-                        if (comptime !fusions_enabled) break :comptime_blk false;
-                        break :comptime_blk available == n and push_end < validate_up_to and fusesAfterPush(n, code[push_end]);
-                    };
+                    const is_fusion = startsFusionIn(code, i, validate_up_to);
                     bitmap[i] = .{ .is_push_data = false, .is_op_start = true, .is_jumpdest = false, .is_fusion_candidate = is_fusion };
                     if (available > 0) @memset(bitmap[i + 1 .. push_end], push_data_bits);
                     if (comptime has_tracer) {
@@ -958,18 +938,10 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                             if (tracer) |tr| tr.onJumpdestFound(@intCast(i), 1);
                         }
                     } else if (comptime fusions_enabled) {
-                        if (op == @backingInt(Opcode.ISZERO) or isBranchCompare(op)) {
-                            if (startsFusionIn(code, i, validate_up_to)) {
-                                bits.is_fusion_candidate = true;
-                                if (comptime has_tracer) {
-                                    if (op == @backingInt(Opcode.ISZERO)) {
-                                        if (tracer) |tr| tr.debug("Marked ISZERO at PC {} as ISZERO+PUSH+JUMPI fusion candidate", .{i});
-                                    }
-                                }
-                            }
-                        } else if (comptime push0_fusable) {
-                            if (op == 0x5F and @as(usize, i) + 1 < validate_up_to and fusesAfterPush(0, code[@as(usize, i) + 1])) {
-                                bits.is_fusion_candidate = true;
+                        bits.is_fusion_candidate = startsFusionIn(code, i, validate_up_to);
+                        if (comptime has_tracer) {
+                            if (bits.is_fusion_candidate and op == @backingInt(Opcode.ISZERO)) {
+                                if (tracer) |tr| tr.debug("Marked ISZERO at PC {} as ISZERO+PUSH+JUMPI fusion candidate", .{i});
                             }
                         }
                     }
@@ -995,23 +967,8 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// the first `limit` bytes of the code: ISZERO, EQ, LT or GT followed by
         /// `PUSH target; JUMPI`, or a PUSH followed by an opcode `fusesAfterPush`
         /// accepts. PUSH0, SHL and SHR qualify only on forks that define them.
-        fn startsFusion(self: *const Self, pc: usize, limit: usize) bool {
-            return startsFusionIn(self.runtime_code, pc, limit);
-        }
-
-        /// `startsFusion` on raw code.
         pub fn startsFusionIn(code: []const u8, pc: usize, limit: usize) bool {
-            const op = code[pc];
-            if (op == 0x15 or isBranchCompare(op)) {
-                const push_pc = pc + 1;
-                if (push_pc >= limit) return false;
-                const push_size = fusablePushSize(code[push_pc]) orelse return false;
-                const jumpi_pc = push_pc + 1 + @as(usize, push_size);
-                return jumpi_pc < limit and code[jumpi_pc] == 0x57;
-            }
-            const push_size = fusablePushSize(op) orelse return false;
-            const next_pc = pc + 1 + @as(usize, push_size);
-            return next_pc < limit and fusesAfterPush(push_size, code[next_pc]);
+            return pc < limit and fusionAt(code[0..limit], pc) != null;
         }
 
         /// Pretty print bytecode with human-readable formatting, colors, and metadata

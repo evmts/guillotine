@@ -1,3 +1,5 @@
+pub const FusionProfile = @import("opcodes/fusion_profile.zig").FusionProfile;
+pub const FusionMask = @import("opcodes/fusion_profile.zig").FusionMask;
 const std = @import("std");
 const builtin = @import("builtin");
 const FrameConfig = @import("frame/frame_config.zig").FrameConfig;
@@ -125,6 +127,7 @@ pub const EvmConfig = struct {
 
     /// Enable bytecode fusion optimizations (default: true)
     /// When enabled, common opcode patterns like PUSH+ADD are fused into single operations
+    fusion_profile: FusionProfile = .legacy,
     enable_fusion: bool = true,
 
     /// Record every address and storage slot a call touches so that
@@ -335,6 +338,7 @@ pub const EvmConfig = struct {
             .disable_gas_checks = self.disable_gas_checks,
             .disable_balance_checks = self.disable_balance_checks,
             .disable_fusion = !self.enable_fusion,
+            .fusion_profile = self.fusion_profile,
             .enable_keccak_cache = self.enable_keccak_cache,
             .vector_length = self.getVectorLength(),
             .loop_quota = self.loop_quota,

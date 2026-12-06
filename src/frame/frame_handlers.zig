@@ -219,9 +219,23 @@ pub fn getOpcodeHandlers(
     return h;
 }
 
+pub fn syntheticEnabled(comptime FrameType: type, comptime tag: OpcodeSynthetic) bool {
+    return tag == .BLOCK_BEGIN or tag == .INVALID_JUMP_TARGET or
+        (!FrameType.config.disable_fusion and FrameType.config.fusion_profile.has(tag));
+}
+
 /// Get a synthetic opcode handler by its enum tag (exhaustive at compile time).
 /// This is separate from the main handlers array to ensure synthetic opcodes are only used internally.
 pub fn getSyntheticHandler(FrameType: type, synthetic_opcode: OpcodeSynthetic) FrameType.OpcodeHandler {
+    return switch (synthetic_opcode) {
+        inline else => |tag| if (comptime syntheticEnabled(FrameType, tag))
+            selectedHandler(FrameType, tag)
+        else
+            invalidHandler(FrameType),
+    };
+}
+
+fn selectedHandler(FrameType: type, comptime synthetic_opcode: OpcodeSynthetic) FrameType.OpcodeHandler {
     // Import synthetic handler modules
     const ArithmeticSyntheticHandlers = stack_frame_arithmetic_synthetic.Handlers(FrameType);
     const BitwiseSyntheticHandlers = stack_frame_bitwise_synthetic.Handlers(FrameType);
@@ -294,4 +308,17 @@ pub fn getSyntheticHandlerForByte(comptime FrameType: type, synthetic_byte: u8) 
 
 test "frame_handlers exports handler lookup function" {
     try std.testing.expect(@typeInfo(@TypeOf(getOpcodeHandlers)) == .@"fn");
+}
+
+test "raw synthetic bytes respect the compiled profile and preserve schedule infrastructure" {
+    const profiles = @import("../opcodes/fusion_profile.zig");
+    const Vm = @import("../evm.zig").Evm(.{ .fusion_profile = .{
+        .mask = profiles.FusionMask.initOne(.PUSH_DIV_LIMBS2),
+    } });
+    const Frame = Vm.Frame;
+    inline for (comptime std.meta.tags(OpcodeSynthetic)) |tag| {
+        const handler = getSyntheticHandlerForByte(Frame, @backingInt(tag));
+        const enabled = tag == .PUSH_DIV_LIMBS2 or tag == .BLOCK_BEGIN or tag == .INVALID_JUMP_TARGET;
+        try std.testing.expectEqual(enabled, handler != invalidHandler(Frame));
+    }
 }

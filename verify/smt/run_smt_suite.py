@@ -1342,7 +1342,7 @@ which is when the inline handler is chosen.""",
      (= (above count) {w(0)})
      (=> (bvugt count {w(1)}) (not (= (above (bvsub count {w(1)})) {w(0)})))
      (= (= count {w(1)}) (bvule v {w((1 << 64) - 1)})))""",
-        sources=src(DISPATCH, "operandLimbCount", "getSyntheticOpcode"),
+        sources=src(DISPATCH, "operandLimbCount") + src("src/opcodes/fusion_profile.zig", "variant"),
     )
 )
 

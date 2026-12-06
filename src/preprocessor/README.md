@@ -318,3 +318,30 @@ The preprocessor includes extensive tests covering:
 5. **Execute** - Use preprocessed schedule for high-performance execution
 
 The preprocessor is a critical component enabling Guillotine's exceptional performance, transforming bytecode analysis from a runtime cost to a one-time preprocessing step that enables optimal execution performance.
+
+### Selecting Tier 1 fusions
+
+`EvmConfig.fusion_profile` defaults to `.legacy`. A custom profile selects
+synthetic opcode names, including individual significant-limb variants.
+For example, `.fusion_profile = .{ .mask = FusionMask.initMany(&.{ .PUSH_ADD_INLINE, .EQ_JUMPI }) }`
+keeps narrow ADD and static EQ branches. Disabling ADD-DUP1 lets a matching
+PUSH use ordinary fused ADD. Clear `prefer_add_dup1` to prefer ADD when both
+rules match. `BLOCK_BEGIN` and `INVALID_JUMP_TARGET` are always available.
+`FusionProfile.off` also disables the Tier 0 static-jump lookahead.
+
+Run the offline tuner on a chronological training bundle from the same chain
+and fork as the intended workload. Reserve later blocks for validation.
+
+```sh
+python3 scripts/tune-fusions.py prior-blocks.json
+python3 scripts/tune-fusions.py prior-blocks.json --replay --zig /path/to/zig
+```
+
+The first command scans each distinct bytecode in the bundle's `codes` array
+once. It maximizes eliminated opcode dispatches at those static sites, with
+`--handler-cost N` charging N dispatches per retained handler. Each distinct bytecode contributes its static sites once. The second command builds finalists, verifies
+transaction receipts with the Osaka mainnet block runner, and ranks candidates
+by median warm replay time over repeated runs. For another chain's runner,
+`--measure` accepts an executable that verifies the sample and returns replay
+cycles. Output includes training bundle hashes, a `FusionMask` expression,
+and the `-Devm-fusion-mask` argument for DefaultEvm and the block benchmark.

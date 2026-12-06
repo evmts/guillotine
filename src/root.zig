@@ -3,6 +3,8 @@
 //! This is the main entry point for the Guillotine implementation.
 //! It re-exports all the modules from their new organized structure.
 
+pub const FusionProfile = @import("opcodes/fusion_profile.zig").FusionProfile;
+pub const FusionMask = @import("opcodes/fusion_profile.zig").FusionMask;
 const std = @import("std");
 
 // Re-export everything from evm/root.zig
@@ -102,6 +104,9 @@ pub fn getBuildConfig() EvmConfig {
             else
                 defaults.eips.hardfork,
         },
+        .fusion_profile = .{ .mask = comptime @import("opcodes/fusion_profile.zig").parseMask(
+            buildOption([]const u8, "fusion_mask", "all"),
+        ) },
         .enable_fusion = buildOption(bool, "enable_fusion", defaults.enable_fusion),
         .disable_gas_checks = buildOption(bool, "disable_gas_checks", defaults.disable_gas_checks),
         .disable_balance_checks = buildOption(bool, "disable_balance_checks", defaults.disable_balance_checks),

@@ -83,6 +83,7 @@ pub fn Evm(config: EvmConfig) type {
             .max_bytecode_size = config.max_bytecode_size,
             .max_initcode_size = config.max_initcode_size,
             .fusions_enabled = config.enable_fusion,
+            .fusion_profile = config.fusion_profile,
             .hardfork = config.eips.hardfork,
         });
 
