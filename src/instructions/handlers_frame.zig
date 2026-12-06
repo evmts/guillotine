@@ -287,3 +287,26 @@ pub fn Handlers(FrameType: type) type {
         }
     };
 }
+
+test "handlers_frame: memoryEnd bounds & overflow and readWordFromSlice zero-padding" {
+    const FrameType = @import("../evm.zig").Evm(.{}).Frame;
+    const H = Handlers(FrameType);
+    const testing = std.testing;
+
+    // size == 0 always returns 0 regardless of huge offset.
+    try testing.expectEqual(@as(?u32, 0), H.memoryEnd(std.math.maxInt(u256), 0));
+    try testing.expectEqual(@as(?u32, 64), H.memoryEnd(32, 32));
+    // Exceeding MEMORY_LIMIT or overflowing u64 returns null.
+    const limit: u256 = @min(FrameType.Memory.MEMORY_LIMIT, std.math.maxInt(u32));
+    try testing.expectEqual(@as(?u32, @intCast(limit)), H.memoryEnd(limit - 1, 1));
+    try testing.expectEqual(@as(?u32, null), H.memoryEnd(limit, 1));
+    try testing.expectEqual(@as(?u32, null), H.memoryEnd(std.math.maxInt(u256), 1));
+    try testing.expectEqual(@as(?u32, null), H.memoryEnd(0, limit + 1));
+
+    // readWordFromSlice: exact, partial tail zero-padded, and out-of-bounds.
+    const payload = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
+    try testing.expectEqual(@as(u256, 0xdeadbeef) << (28 * 8), H.readWordFromSlice(&payload, 0));
+    try testing.expectEqual(@as(u256, 0xbeef) << (30 * 8), H.readWordFromSlice(&payload, 2));
+    try testing.expectEqual(@as(u256, 0), H.readWordFromSlice(&payload, 4));
+    try testing.expectEqual(@as(u256, 0), H.readWordFromSlice(&payload, std.math.maxInt(u256)));
+}

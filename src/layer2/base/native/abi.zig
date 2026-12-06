@@ -347,3 +347,57 @@ test "native abi: dynamic address arrays and strings follow alloy decoder" {
     try testing.expectEqual(@as(?Arguments, null), decodeArguments(&data, &kinds, 1, &failure));
     try testing.expectEqual(DecodeFailure.type_check, failure);
 }
+
+test "native abi: static type validation, invalid UTF-8 string, uint64_array, and overrun/offset failures" {
+    var failure: DecodeFailure = .overrun;
+
+    // Short calldata fails with .overrun.
+    const short = [_]u8{ 0, 1, 2 };
+    try testing.expectEqual(@as(?Arguments, null), decodeArguments(&short, &.{.uint64}, 0, &failure));
+    try testing.expectEqual(DecodeFailure.overrun, failure);
+
+    // bytes4 validates trailing 28 bytes are zero; uint8/uint16/uint48 validate leading bytes are zero.
+    var word: [32]u8 = @splat(0);
+    word[0] = 0xde;
+    word[3] = 0xad;
+    try testing.expect(decodeArguments(&word, &.{.bytes4}, 0, &failure) != null);
+    word[4] = 0x01;
+    try testing.expectEqual(@as(?Arguments, null), decodeArguments(&word, &.{.bytes4}, 0, &failure));
+    try testing.expectEqual(DecodeFailure.type_check, failure);
+
+    // enumeration > enumeration_max fails .type_check.
+    word = @splat(0);
+    word[31] = 3;
+    try testing.expect(decodeArguments(&word, &.{.enumeration}, 3, &failure) != null);
+    try testing.expectEqual(@as(?Arguments, null), decodeArguments(&word, &.{.enumeration}, 2, &failure));
+    try testing.expectEqual(DecodeFailure.type_check, failure);
+
+    // Dynamic string validates UTF-8.
+    var str_buf: [3 * 32]u8 = @splat(0);
+    str_buf[31] = 0x20; // offset = 32
+    str_buf[63] = 2; // length = 2
+    str_buf[64] = 'o';
+    str_buf[65] = 'k';
+    const str_args = decodeArguments(&str_buf, &.{.string}, 0, &failure).?;
+    try testing.expectEqualSlices(u8, "ok", str_args.bytes(0));
+    str_buf[64] = 0xff; // invalid UTF-8 lead byte
+    str_buf[65] = 0xfe;
+    try testing.expectEqual(@as(?Arguments, null), decodeArguments(&str_buf, &.{.string}, 0, &failure));
+    try testing.expectEqual(DecodeFailure.type_check, failure);
+    // Same invalid UTF-8 bytes ARE accepted for raw .bytes.
+    const raw_args = decodeArguments(&str_buf, &.{.bytes}, 0, &failure).?;
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xff, 0xfe }, raw_args.bytes(0));
+
+    // uint64_array rejects dirty upper 24 bytes on any element.
+    var arr_buf: [4 * 32]u8 = @splat(0);
+    arr_buf[31] = 0x20;
+    arr_buf[63] = 2;
+    arr_buf[95] = 11;
+    arr_buf[127] = 22;
+    const arr_args = decodeArguments(&arr_buf, &.{.uint64_array}, 0, &failure).?;
+    try testing.expectEqual(@as(u64, 11), arr_args.list(0).uint64(0));
+    try testing.expectEqual(@as(u64, 22), arr_args.list(0).uint64(1));
+    arr_buf[96] = 1; // dirty high byte in element 1
+    try testing.expectEqual(@as(?Arguments, null), decodeArguments(&arr_buf, &.{.uint64_array}, 0, &failure));
+    try testing.expectEqual(DecodeFailure.type_check, failure);
+}

@@ -1,6 +1,4 @@
 const std = @import("std");
-const evm = @import("evm");
-const primitives = @import("voltaire");
 const common = @import("common.zig");
 
 // Helper function to convert signed integer to two's complement u256
@@ -23,123 +21,23 @@ test "SMOD: basic positive (10 % 3 = 1)" {
 }
 
 fn run_smod_test(allocator: std.mem.Allocator, a: u256, b: u256) !void {
-    // Build custom bytecode for SMOD test
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    
-    // Push a (first operand)
-    if (a == 0) {
-        try buf.append(allocator, 0x5f); // PUSH0
-    } else {
-        var tmp: [32]u8 = @as([32]u8, @splat(0));
-        std.mem.writeInt(u256, &tmp, a, .big);
-        const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
-        const slice = tmp[first_non_zero..];
-        if (slice.len > 0 and slice.len <= 32) {
-            const op: u8 = 0x60 + @as(u8, @intCast(slice.len - 1));
-            try buf.append(allocator, op);
-            try buf.appendSlice(allocator, slice);
-        }
-    }
-    
-    // Push b (second operand)
-    if (b == 0) {
-        try buf.append(allocator, 0x5f); // PUSH0
-    } else {
-        var tmp: [32]u8 = @as([32]u8, @splat(0));
-        std.mem.writeInt(u256, &tmp, b, .big);
-        const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
-        const slice = tmp[first_non_zero..];
-        if (slice.len > 0 and slice.len <= 32) {
-            const op: u8 = 0x60 + @as(u8, @intCast(slice.len - 1));
-            try buf.append(allocator, op);
-            try buf.appendSlice(allocator, slice);
-        }
-    }
-    
-    // SMOD opcode
+    try common.appendPushU256(allocator, &buf, b);
+    try common.appendPushU256(allocator, &buf, a);
     try buf.append(allocator, 0x07);
-    
-    // Store result and return
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x00); // 0 (memory offset)
-    try buf.append(allocator, 0x52); // MSTORE
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x20); // 32 (length)
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x00); // 0 (offset)
-    try buf.append(allocator, 0xf3); // RETURN
-    
-    const bytecode = try buf.toOwnedSlice(allocator);
-    defer allocator.free(bytecode);
-    
-    // Setup Guillotine EVM
-    var database = evm.Database.init(allocator);
-    defer database.deinit();
-    
-    const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
-    const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
-    const code_hash = try database.set_code(bytecode);
-    
-    try database.set_account(contract_address.bytes, .{
-        .balance = 0,
-        .nonce = 0,
-        .code_hash = code_hash,
-        .storage_root = @as([32]u8, @splat(0)),
+    try common.appendReturnTop32(allocator, &buf);
+    const expected: u256 = blk: {
+        if (b == 0) break :blk 0;
+        const sa: i256 = @bitCast(a);
+        const sb: i256 = @bitCast(b);
+        if (sa == std.math.minInt(i256) and sb == -1) break :blk 0;
+        break :blk @bitCast(@rem(sa, sb));
+    };
+    _ = try common.expectDifferential(allocator, buf.items, .{
+        .expected_success = true,
+        .expected_word = expected,
     });
-    
-    try database.set_account(caller_address.bytes, .{
-        .balance = std.math.maxInt(u256),
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    });
-    
-    const block_info = evm.BlockInfo{
-        .chain_id = 1,
-        .number = 20_000_000,
-        .timestamp = 1_800_000_000,
-        .difficulty = 0,
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 7,
-        .prev_randao = @as([32]u8, @splat(0)),
-        .blob_base_fee = 1000000000,
-        .blob_versioned_hashes = &.{},
-    };
-
-    const tx_context = evm.TransactionContext{
-        .gas_limit = 1_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
-
-    );
-    defer guillotine_evm.deinit();
-    
-    const call_params = evm.CallParams{
-        .call = .{
-            .caller = caller_address,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 1_000_000,
-        },
-    };
-    
-    var guillotine_result = guillotine_evm.call(call_params);
-    defer guillotine_result.deinit(allocator);
 }
 
 test "SMOD: negative dividend (-10 % 3 = -1)" {
@@ -299,134 +197,25 @@ test "SMOD: negative consecutive (-100 % -99 = -1)" {
 }
 
 fn run_smod_test_with_jump(allocator: std.mem.Allocator, a: u256, b: u256) !void {
-    // Build custom bytecode for SMOD test with jump to prevent fusion
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    
-    // Push a (first operand)
-    if (a == 0) {
-        try buf.append(allocator, 0x5f); // PUSH0
-    } else {
-        var tmp: [32]u8 = @as([32]u8, @splat(0));
-        std.mem.writeInt(u256, &tmp, a, .big);
-        const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
-        const slice = tmp[first_non_zero..];
-        if (slice.len > 0 and slice.len <= 32) {
-            const op: u8 = 0x60 + @as(u8, @intCast(slice.len - 1));
-            try buf.append(allocator, op);
-            try buf.appendSlice(allocator, slice);
-        }
-    }
-    
-    // Push b (second operand)
-    if (b == 0) {
-        try buf.append(allocator, 0x5f); // PUSH0
-    } else {
-        var tmp: [32]u8 = @as([32]u8, @splat(0));
-        std.mem.writeInt(u256, &tmp, b, .big);
-        const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
-        const slice = tmp[first_non_zero..];
-        if (slice.len > 0 and slice.len <= 32) {
-            const op: u8 = 0x60 + @as(u8, @intCast(slice.len - 1));
-            try buf.append(allocator, op);
-            try buf.appendSlice(allocator, slice);
-        }
-    }
-    
-    // Jump to SMOD (prevents fusion)
-    const jump_dest = buf.items.len + 4;
-    
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, @intCast(jump_dest)); // destination
-    try buf.append(allocator, 0x56); // JUMP
-    
-    // Invalid opcode (should never be executed)
-    try buf.append(allocator, 0xfe); // INVALID
-    
-    // JUMPDEST + SMOD
-    try buf.append(allocator, 0x5b); // JUMPDEST
-    try buf.append(allocator, 0x07); // SMOD opcode
-    
-    // Store result and return
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x00); // 0 (memory offset)
-    try buf.append(allocator, 0x52); // MSTORE
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x20); // 32 (length)
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x00); // 0 (offset)
-    try buf.append(allocator, 0xf3); // RETURN
-    
-    const bytecode = try buf.toOwnedSlice(allocator);
-    defer allocator.free(bytecode);
-    
-    // Setup Guillotine EVM
-    var database = evm.Database.init(allocator);
-    defer database.deinit();
-    
-    const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
-    const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
-    const code_hash = try database.set_code(bytecode);
-    
-    try database.set_account(contract_address.bytes, .{
-        .balance = 0,
-        .nonce = 0,
-        .code_hash = code_hash,
-        .storage_root = @as([32]u8, @splat(0)),
+    try common.appendPushU256(allocator, &buf, b);
+    try common.appendPushU256(allocator, &buf, a);
+    const jump_dest: u8 = @intCast(buf.items.len + 3);
+    try buf.appendSlice(allocator, &[_]u8{ 0x60, jump_dest, 0x56, 0x5b });
+    try buf.append(allocator, 0x07);
+    try common.appendReturnTop32(allocator, &buf);
+    const expected: u256 = blk: {
+        if (b == 0) break :blk 0;
+        const sa: i256 = @bitCast(a);
+        const sb: i256 = @bitCast(b);
+        if (sa == std.math.minInt(i256) and sb == -1) break :blk 0;
+        break :blk @bitCast(@rem(sa, sb));
+    };
+    _ = try common.expectDifferential(allocator, buf.items, .{
+        .expected_success = true,
+        .expected_word = expected,
     });
-    
-    try database.set_account(caller_address.bytes, .{
-        .balance = std.math.maxInt(u256),
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    });
-    
-    const block_info = evm.BlockInfo{
-        .chain_id = 1,
-        .number = 20_000_000,
-        .timestamp = 1_800_000_000,
-        .difficulty = 0,
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 7,
-        .prev_randao = @as([32]u8, @splat(0)),
-        .blob_base_fee = 1000000000,
-        .blob_versioned_hashes = &.{},
-    };
-
-    const tx_context = evm.TransactionContext{
-        .gas_limit = 1_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
-
-    );
-    defer guillotine_evm.deinit();
-    
-    const call_params = evm.CallParams{
-        .call = .{
-            .caller = caller_address,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 1_000_000,
-        },
-    };
-    
-    var guillotine_result = guillotine_evm.call(call_params);
-    defer guillotine_result.deinit(allocator);
 }
 
 test "SMOD with JUMP: basic signed modulo (-20 % 7 = -6)" {

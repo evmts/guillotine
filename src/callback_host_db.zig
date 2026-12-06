@@ -440,3 +440,38 @@ test "CallbackHostDb lazily loads accounts, code, and storage once and caches" {
     try std.testing.expectError(error.DatabaseCorrupted, db.get_storage(addr, 6));
     try std.testing.expectEqual(@as(?CallbackHostDb.Error, error.DatabaseCorrupted), db.failure);
 }
+
+test "CallbackHostDb commit_to_depth, revert_to_depth, null callbacks, and set_code" {
+    const allocator = std.testing.allocator;
+    // Null callbacks behave like an isolated local Database with snapshot/commit/revert.
+    var db = CallbackHostDb.init(allocator, .{
+        .get_account = null,
+        .get_storage = null,
+        .get_code = null,
+    }, null);
+    defer db.deinit();
+
+    const addr: [20]u8 = @splat(0x33);
+    try std.testing.expectEqual(@as(?Account, null), try db.get_account(addr));
+    try std.testing.expectEqual(@as(u256, 0), try db.get_storage(addr, 1));
+
+    const code = [_]u8{ 0x60, 0x2a, 0x00 };
+    const hash = try db.set_code(&code);
+    try std.testing.expectEqualSlices(u8, &code, try db.get_code(hash));
+
+    const d0 = db.snapshot_depth();
+    _ = try db.create_snapshot();
+    try db.set_storage(addr, 1, 42);
+    const d1 = db.snapshot_depth();
+    _ = try db.create_snapshot();
+    try db.set_storage(addr, 1, 99);
+    try std.testing.expectEqual(@as(u256, 99), try db.get_storage(addr, 1));
+
+    db.revert_to_depth(d1);
+    try std.testing.expectEqual(@as(u256, 42), try db.get_storage(addr, 1));
+    db.commit_to_depth(d0);
+    try std.testing.expectEqual(@as(usize, 0), db.snap_marks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), db.loaded_account_log.items.len);
+    try std.testing.expectEqual(@as(usize, 0), db.loaded_storage_log.items.len);
+    try std.testing.expectEqual(@as(u256, 42), try db.get_storage(addr, 1));
+}

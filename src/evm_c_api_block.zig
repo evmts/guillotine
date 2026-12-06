@@ -914,3 +914,149 @@ test "block execution equals serial tx_runner execution with access list and EIP
     try testing.expectError(error.EmptyAuthorizationList, execute(&rejected, info, context, &bad_auth_tx, 1, &failed));
     try testing.expectEqual(@as(?usize, 0), failed);
 }
+
+test "decodeTx rejects every malformed BlockTxFFI with its exact DecodeError" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base_tx = BlockTxFFI{
+        .params = .{
+            .from = @splat(0x11),
+            .to = @splat(0x22),
+            .has_to = true,
+            .value = @splat(0),
+            .input = null,
+            .input_len = 0,
+            .gas_limit = 21_000,
+            .gas_price = @splat(0),
+            .max_fee_per_gas = @splat(0),
+            .max_priority_fee_per_gas = @splat(0),
+            .has_max_fee = true,
+            .nonce = 0,
+            .has_nonce = true,
+            .tx_type = 2,
+            .disable_balance_check = false,
+        },
+        .access_list = null,
+        .access_list_len = 0,
+        .blob_hashes = null,
+        .blob_hashes_len = 0,
+        .max_fee_per_blob_gas = null,
+        .authorizations = null,
+        .authorizations_len = 0,
+    };
+
+    // 1. InvalidTransactionType (> 4)
+    var tx = base_tx;
+    tx.params.tx_type = 5;
+    try testing.expectError(error.InvalidTransactionType, decodeTx(arena, &tx));
+
+    // 2. MissingMaxFeePerGas (type >= 2 with has_max_fee = false)
+    tx = base_tx;
+    tx.params.has_max_fee = false;
+    try testing.expectError(error.MissingMaxFeePerGas, decodeTx(arena, &tx));
+
+    // 3. NullInput (input_len > 0 with null ptr)
+    tx = base_tx;
+    tx.params.input_len = 4;
+    try testing.expectError(error.NullInput, decodeTx(arena, &tx));
+
+    // 4. AccessListNotAllowed (type 0 with access_list_len > 0)
+    tx = base_tx;
+    tx.params.tx_type = 0;
+    tx.access_list_len = 1;
+    try testing.expectError(error.AccessListNotAllowed, decodeTx(arena, &tx));
+
+    // 5. NullAccessList (type 1 with access_list_len > 0 and null ptr)
+    tx = base_tx;
+    tx.params.tx_type = 1;
+    tx.access_list_len = 1;
+    try testing.expectError(error.NullAccessList, decodeTx(arena, &tx));
+
+    // 6. NullStorageKeys (access list entry has storage_keys_len > 0 and null ptr)
+    const bad_al = [_]api.AccessListEntryFFI{.{
+        .address = @splat(0x33),
+        .storage_keys = null,
+        .storage_keys_len = 1,
+    }};
+    tx = base_tx;
+    tx.access_list = &bad_al;
+    tx.access_list_len = 1;
+    try testing.expectError(error.NullStorageKeys, decodeTx(arena, &tx));
+
+    // 7. BlobFieldsNotAllowed (type 2 with blob_hashes_len > 0 or non-null max_fee_per_blob_gas)
+    const cap_bytes: [32]u8 = @splat(0);
+    tx = base_tx;
+    tx.max_fee_per_blob_gas = &cap_bytes;
+    try testing.expectError(error.BlobFieldsNotAllowed, decodeTx(arena, &tx));
+
+    // 8. BlobContractCreation (type 3 with has_to = false)
+    tx = base_tx;
+    tx.params.tx_type = 3;
+    tx.params.has_to = false;
+    tx.blob_hashes_len = 1;
+    try testing.expectError(error.BlobContractCreation, decodeTx(arena, &tx));
+
+    // 9. EmptyBlobList (type 3 with blob_hashes_len == 0)
+    tx = base_tx;
+    tx.params.tx_type = 3;
+    try testing.expectError(error.EmptyBlobList, decodeTx(arena, &tx));
+
+    // 10. NullBlobHashes (type 3 with blob_hashes_len > 0 and null ptr)
+    tx = base_tx;
+    tx.params.tx_type = 3;
+    tx.blob_hashes_len = 1;
+    try testing.expectError(error.NullBlobHashes, decodeTx(arena, &tx));
+
+    // 11. AuthorizationContractCreation (type 4 with has_to = false)
+    tx = base_tx;
+    tx.params.tx_type = 4;
+    tx.params.has_to = false;
+    tx.authorizations_len = 1;
+    try testing.expectError(error.AuthorizationContractCreation, decodeTx(arena, &tx));
+
+    // 12. EmptyAuthorizationList (type 4 with authorizations_len == 0)
+    tx = base_tx;
+    tx.params.tx_type = 4;
+    try testing.expectError(error.EmptyAuthorizationList, decodeTx(arena, &tx));
+
+    // 13. AuthorizationsNotAllowed (type 2 with authorizations_len > 0)
+    tx = base_tx;
+    tx.authorizations_len = 1;
+    try testing.expectError(error.AuthorizationsNotAllowed, decodeTx(arena, &tx));
+
+    // 14. NullAuthorizations (type 4 with authorizations_len > 0 and null ptr)
+    tx = base_tx;
+    tx.params.tx_type = 4;
+    tx.authorizations_len = 1;
+    try testing.expectError(error.NullAuthorizations, decodeTx(arena, &tx));
+
+    // 15. BlockBlobGasLimitExceeded: execute() rejects a block with > max blobs and leaves DB untouched.
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    var hashes: [16][32]u8 = @splat([_]u8{0x01} ++ @as([31]u8, @splat(0xaa)));
+    var blob_tx = base_tx;
+    blob_tx.params.tx_type = 3;
+    blob_tx.blob_hashes = &hashes;
+    blob_tx.blob_hashes_len = hashes.len;
+    const blob_block = [_]BlockTxFFI{blob_tx};
+    var failed: ?usize = null;
+    try testing.expectError(error.BlockBlobGasLimitExceeded, execute(&db, .{
+        .chain_id = 1,
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = Address.ZERO_ADDRESS,
+        .base_fee = 1,
+        .prev_randao = @splat(0),
+        .blob_base_fee = 1,
+    }, .{
+        .gas_limit = 30_000_000,
+        .coinbase = Address.ZERO_ADDRESS,
+        .chain_id = 1,
+    }, &blob_block, 1, &failed));
+    try testing.expectEqual(@as(?usize, 0), failed);
+}

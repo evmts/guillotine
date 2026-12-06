@@ -738,3 +738,50 @@ test "BlockSchedule init, visit, visitEager, jump target lookup, and exit cleari
     try std.testing.expectEqual(@as(u64, 4), taken.?.pc);
     try std.testing.expect(sched.takeExit() == null);
 }
+
+test "BlockSchedule bucket rehash across 40+ JUMPDESTs, chunk growth, kindOf, and OOM cleanup" {
+    const allocator = std.testing.allocator;
+    const EvmType = @import("../evm.zig").Evm(.{});
+    const Schedule = EvmType.Baseline.Blocks;
+
+    // Build bytecode with 48 distinct JUMPDEST basic blocks (forces multiple bucket table rehashes + chunk growth).
+    var code_list = std.ArrayList(u8).empty;
+    defer code_list.deinit(allocator);
+    var pcs: [48]usize = undefined;
+    for (0..48) |i| {
+        pcs[i] = code_list.items.len;
+        // JUMPDEST; PUSH1 i; POP; STOP
+        try code_list.appendSlice(allocator, &[_]u8{ 0x5b, 0x60, @intCast(i), 0x50, 0x00 });
+    }
+
+    var sched = try Schedule.init(allocator, code_list.items.len);
+    defer sched.deinit();
+    var scratch = Schedule.Scratch.init(allocator);
+    defer scratch.deinit();
+
+    var heads: [48]?[*]const Schedule.Item = @splat(null);
+    for (pcs, 0..) |pc, i| {
+        heads[i] = try sched.visitEager(&scratch, code_list.items, pc);
+        try std.testing.expect(heads[i] != null);
+    }
+    try std.testing.expectEqual(@as(u32, 48), sched.readyCount());
+    // Every published JUMPDEST must remain reachable after rehashes.
+    for (pcs, 0..) |pc, i| {
+        try std.testing.expectEqual(heads[i], sched.readyJumpTarget(pc));
+        try std.testing.expectEqual(heads[i], sched.readyHead(pc));
+    }
+    // Non-JUMPDEST PCs must never hit readyJumpTarget.
+    try std.testing.expect(sched.readyJumpTarget(pcs[0] + 1) == null);
+    try std.testing.expect(sched.readyJumpTarget(code_list.items.len) == null);
+
+    // kindOf classifies internal bridge handlers cleanly.
+    try std.testing.expectEqual(Schedule.ItemKind.leave_fall, Schedule.kindOf(&Schedule.leaveFall));
+    try std.testing.expectEqual(Schedule.ItemKind.leave_static, Schedule.kindOf(&Schedule.leaveStatic));
+    try std.testing.expectEqual(Schedule.ItemKind.goto, Schedule.kindOf(&Schedule.goto));
+    try std.testing.expectEqual(Schedule.ItemKind.jump, Schedule.kindOf(&Schedule.jump));
+    try std.testing.expectEqual(Schedule.ItemKind.jumpi, Schedule.kindOf(&Schedule.jumpi));
+
+    // FailingAllocator on init returns AllocationError cleanly with zero leaks.
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.AllocationError, Schedule.init(failing.allocator(), code_list.items.len));
+}

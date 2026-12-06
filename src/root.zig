@@ -376,6 +376,7 @@ test {
     _ = @import("frame/call_params.zig");
     _ = @import("frame/frame.zig");
     _ = @import("frame/baseline_interpreter.zig");
+    _ = @import("frame/tco_tier0.zig");
     _ = @import("frame/frame_handlers.zig");
     _ = @import("evm_config.zig");
     _ = @import("instructions/address_utils.zig");
@@ -386,6 +387,7 @@ test {
     _ = @import("instructions/handlers_bitwise_synthetic.zig");
     _ = @import("instructions/handlers_comparison.zig");
     _ = @import("instructions/handlers_context.zig");
+    _ = @import("instructions/handlers_frame.zig");
     _ = @import("instructions/handlers_jump.zig");
     _ = @import("instructions/handlers_jump_synthetic.zig");
     _ = @import("instructions/handlers_keccak.zig");
@@ -407,5 +409,6 @@ test {
     _ = block;
     _ = @import("tx_runner.zig");
     _ = @import("frame/frame_tx_state.zig");
+    _ = @import("jit/evm_bridge.zig");
     _ = @import("pq_precompiles.zig");
 }

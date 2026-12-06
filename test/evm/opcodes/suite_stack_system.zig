@@ -68,6 +68,7 @@ test {
     _ = @import("a2_test.zig");
     _ = @import("a3_test.zig");
     _ = @import("a4_test.zig");
+    _ = @import("8141_opcodes_test.zig");
     _ = @import("f0_test.zig");
     _ = @import("f1_test.zig");
     _ = @import("f2_test.zig");

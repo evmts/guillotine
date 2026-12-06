@@ -1,6 +1,4 @@
 const std = @import("std");
-const evm = @import("evm");
-const primitives = @import("voltaire");
 const common = @import("common.zig");
 
 test "DIV: basic (10 / 2 = 5)" {
@@ -8,123 +6,17 @@ test "DIV: basic (10 / 2 = 5)" {
 }
 
 fn run_div_test(allocator: std.mem.Allocator, a: u256, b: u256) !void {
-    // Build custom bytecode for DIV test
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    
-    // Push a
-    if (a == 0) {
-        try buf.append(allocator, 0x5f); // PUSH0
-    } else {
-        var tmp: [32]u8 = @as([32]u8, @splat(0));
-        std.mem.writeInt(u256, &tmp, a, .big);
-        const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
-        const slice = tmp[first_non_zero..];
-        if (slice.len > 0 and slice.len <= 32) {
-            const op: u8 = 0x60 + @as(u8, @intCast(slice.len - 1));
-            try buf.append(allocator, op);
-            try buf.appendSlice(allocator, slice);
-        }
-    }
-    
-    // Push b
-    if (b == 0) {
-        try buf.append(allocator, 0x5f); // PUSH0
-    } else {
-        var tmp: [32]u8 = @as([32]u8, @splat(0));
-        std.mem.writeInt(u256, &tmp, b, .big);
-        const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
-        const slice = tmp[first_non_zero..];
-        if (slice.len > 0 and slice.len <= 32) {
-            const op: u8 = 0x60 + @as(u8, @intCast(slice.len - 1));
-            try buf.append(allocator, op);
-            try buf.appendSlice(allocator, slice);
-        }
-    }
-    
-    // DIV opcode
+    try common.appendPushU256(allocator, &buf, b);
+    try common.appendPushU256(allocator, &buf, a);
     try buf.append(allocator, 0x04);
-    
-    // Store result and return
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x00); // 0 (memory offset)
-    try buf.append(allocator, 0x52); // MSTORE
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x20); // 32 (length)
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x00); // 0 (offset)
-    try buf.append(allocator, 0xf3); // RETURN
-    
-    const bytecode = try buf.toOwnedSlice(allocator);
-    defer allocator.free(bytecode);
-    
-    // Setup Guillotine EVM
-    var database = evm.Database.init(allocator);
-    defer database.deinit();
-    
-    const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
-    const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
-    const code_hash = try database.set_code(bytecode);
-    
-    try database.set_account(contract_address.bytes, .{
-        .balance = 0,
-        .nonce = 0,
-        .code_hash = code_hash,
-        .storage_root = @as([32]u8, @splat(0)),
+    try common.appendReturnTop32(allocator, &buf);
+    const expected: u256 = if (b == 0) 0 else a / b;
+    _ = try common.expectDifferential(allocator, buf.items, .{
+        .expected_success = true,
+        .expected_word = expected,
     });
-    
-    try database.set_account(caller_address.bytes, .{
-        .balance = std.math.maxInt(u256),
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    });
-    
-    const block_info = evm.BlockInfo{
-        .chain_id = 1,
-        .number = 20_000_000,
-        .timestamp = 1_800_000_000,
-        .difficulty = 0,
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 7,
-        .prev_randao = @as([32]u8, @splat(0)),
-        .blob_base_fee = 1000000000,
-        .blob_versioned_hashes = &.{},
-    };
-
-    const tx_context = evm.TransactionContext{
-        .gas_limit = 1_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
-
-    );
-    defer guillotine_evm.deinit();
-    
-    const call_params = evm.CallParams{
-        .call = .{
-            .caller = caller_address,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 1_000_000,
-        },
-    };
-    
-    var guillotine_result = guillotine_evm.call(call_params);
-    defer guillotine_result.deinit(allocator);
 }
 
 test "DIV: division by zero (42 / 0 = 0)" {
@@ -264,136 +156,19 @@ test "DIV: remainder truncated large (999999 / 1000000 = 0)" {
 }
 
 fn run_div_test_with_jump(allocator: std.mem.Allocator, a: u256, b: u256) !void {
-    // Build custom bytecode for DIV test with jump to prevent fusion
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    
-    // Push a
-    if (a == 0) {
-        try buf.append(allocator, 0x5f); // PUSH0
-    } else {
-        var tmp: [32]u8 = @as([32]u8, @splat(0));
-        std.mem.writeInt(u256, &tmp, a, .big);
-        const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
-        const slice = tmp[first_non_zero..];
-        if (slice.len > 0 and slice.len <= 32) {
-            const op: u8 = 0x60 + @as(u8, @intCast(slice.len - 1));
-            try buf.append(allocator, op);
-            try buf.appendSlice(allocator, slice);
-        }
-    }
-    
-    // Push b
-    if (b == 0) {
-        try buf.append(allocator, 0x5f); // PUSH0
-    } else {
-        var tmp: [32]u8 = @as([32]u8, @splat(0));
-        std.mem.writeInt(u256, &tmp, b, .big);
-        const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
-        const slice = tmp[first_non_zero..];
-        if (slice.len > 0 and slice.len <= 32) {
-            const op: u8 = 0x60 + @as(u8, @intCast(slice.len - 1));
-            try buf.append(allocator, op);
-            try buf.appendSlice(allocator, slice);
-        }
-    }
-    
-    // Jump to DIV (prevents fusion)
-    // First calculate the jump destination
-    // We need PUSH1 (1) + dest byte (1) + JUMP (1) + JUMPDEST (1) = 4 bytes ahead
-    const jump_dest = buf.items.len + 4;
-    
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, @intCast(jump_dest)); // destination
-    try buf.append(allocator, 0x56); // JUMP
-    
-    // Invalid opcode (should never be executed)
-    try buf.append(allocator, 0xfe); // INVALID
-    
-    // JUMPDEST + DIV
-    try buf.append(allocator, 0x5b); // JUMPDEST
-    try buf.append(allocator, 0x04); // DIV opcode
-    
-    // Store result and return
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x00); // 0 (memory offset)
-    try buf.append(allocator, 0x52); // MSTORE
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x20); // 32 (length)
-    try buf.append(allocator, 0x60); // PUSH1
-    try buf.append(allocator, 0x00); // 0 (offset)
-    try buf.append(allocator, 0xf3); // RETURN
-    
-    const bytecode = try buf.toOwnedSlice(allocator);
-    defer allocator.free(bytecode);
-    
-    // Setup Guillotine EVM
-    var database = evm.Database.init(allocator);
-    defer database.deinit();
-    
-    const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
-    const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
-    const code_hash = try database.set_code(bytecode);
-    
-    try database.set_account(contract_address.bytes, .{
-        .balance = 0,
-        .nonce = 0,
-        .code_hash = code_hash,
-        .storage_root = @as([32]u8, @splat(0)),
+    try common.appendPushU256(allocator, &buf, b);
+    try common.appendPushU256(allocator, &buf, a);
+    const jump_dest: u8 = @intCast(buf.items.len + 3);
+    try buf.appendSlice(allocator, &[_]u8{ 0x60, jump_dest, 0x56, 0x5b });
+    try buf.append(allocator, 0x04);
+    try common.appendReturnTop32(allocator, &buf);
+    const expected: u256 = if (b == 0) 0 else a / b;
+    _ = try common.expectDifferential(allocator, buf.items, .{
+        .expected_success = true,
+        .expected_word = expected,
     });
-    
-    try database.set_account(caller_address.bytes, .{
-        .balance = std.math.maxInt(u256),
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    });
-    
-    const block_info = evm.BlockInfo{
-        .chain_id = 1,
-        .number = 20_000_000,
-        .timestamp = 1_800_000_000,
-        .difficulty = 0,
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 7,
-        .prev_randao = @as([32]u8, @splat(0)),
-        .blob_base_fee = 1000000000,
-        .blob_versioned_hashes = &.{},
-    };
-
-    const tx_context = evm.TransactionContext{
-        .gas_limit = 1_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
-
-    );
-    defer guillotine_evm.deinit();
-    
-    const call_params = evm.CallParams{
-        .call = .{
-            .caller = caller_address,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 1_000_000,
-        },
-    };
-    
-    var guillotine_result = guillotine_evm.call(call_params);
-    defer guillotine_result.deinit(allocator);
 }
 
 test "DIV with JUMP: basic (10 / 2 = 5)" {

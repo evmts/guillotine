@@ -257,3 +257,85 @@ test "trieRoot returns canonical Ethereum empty trie root for zero entries" {
     const root = try trieRoot(std.testing.allocator, &.{});
     try std.testing.expectEqualSlices(u8, &empty_trie_root, &root);
 }
+
+test "trieRoot is order-independent, deduplicates keys, and handles extension, branch, and <32B inline nodes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Two keys sharing 30 leading bytes (60 shared nibbles -> extension node + branch + tiny <32B leaves!).
+    var k1: [32]u8 = @splat(0xab);
+    var k2: [32]u8 = @splat(0xab);
+    k1[31] = 0x10;
+    k2[31] = 0x20;
+    var k3: [32]u8 = @splat(0xcd);
+    k3[0] = 0x01;
+
+    var e_fwd = [_]TrieEntry{
+        .{ .key = k1, .value = &[_]u8{0x01} },
+        .{ .key = k2, .value = &[_]u8{0x02} },
+        .{ .key = k3, .value = "a value longer than thirty-two bytes to force hashed child ref" },
+    };
+    var e_rev = [_]TrieEntry{ e_fwd[2], e_fwd[1], e_fwd[0] };
+    const r_fwd = try trieRoot(a, &e_fwd);
+    const r_rev = try trieRoot(a, &e_rev);
+    try std.testing.expectEqualSlices(u8, &r_fwd, &r_rev);
+    try std.testing.expect(!std.mem.eql(u8, &empty_trie_root, &r_fwd));
+
+    // Duplicate keys collapse to the last value (matching Map overwrite semantics).
+    var dup = [_]TrieEntry{
+        .{ .key = k1, .value = &[_]u8{0x01} },
+        .{ .key = k1, .value = &[_]u8{0x09} },
+    };
+    var single = [_]TrieEntry{.{ .key = k1, .value = &[_]u8{0x09} }};
+    try std.testing.expectEqualSlices(u8, &(try trieRoot(a, &single)), &(try trieRoot(a, &dup)));
+}
+
+test "stateRoot handles EIP-7702 delegation code hash, zero-slot omission, and storage updates" {
+    const Database = @import("database.zig").Database;
+    const Account = @import("database_interface_account.zig").Account;
+    const Address = @import("voltaire").Address;
+
+    var db = Database.init(std.testing.allocator);
+    defer db.deinit();
+
+    // Empty database -> canonical empty trie root.
+    try std.testing.expectEqualSlices(u8, &empty_trie_root, &(try stateRoot(std.testing.allocator, &db)));
+
+    const alice: [20]u8 = @splat(0x11);
+    const target = Address{ .bytes = @splat(0x99) };
+    var acc = Account.zero();
+    acc.nonce = 3;
+    acc.balance = 500;
+    try db.set_account(alice, acc);
+    const root_eoa = try stateRoot(std.testing.allocator, &db);
+
+    // Zero storage slot must NOT alter the state root.
+    try db.set_storage(alice, 42, 0);
+    try std.testing.expectEqualSlices(u8, &root_eoa, &(try stateRoot(std.testing.allocator, &db)));
+
+    // Non-zero storage slot alters the root; clearing it back to 0 restores the exact EOA root.
+    try db.set_storage(alice, 42, 777);
+    const root_with_slot = try stateRoot(std.testing.allocator, &db);
+    try std.testing.expect(!std.mem.eql(u8, &root_eoa, &root_with_slot));
+    try db.set_storage(alice, 42, 0);
+    try std.testing.expectEqualSlices(u8, &root_eoa, &(try stateRoot(std.testing.allocator, &db)));
+
+    // EIP-7702 delegated_address must produce the exact same root as setting code_hash = keccak(0xef0100 ++ target).
+    acc.delegated_address = target;
+    try db.set_account(alice, acc);
+    const root_delegated = try stateRoot(std.testing.allocator, &db);
+    try std.testing.expect(!std.mem.eql(u8, &root_eoa, &root_delegated));
+
+    var db_explicit = Database.init(std.testing.allocator);
+    defer db_explicit.deinit();
+    var designator: [23]u8 = undefined;
+    @memcpy(designator[0..3], &delegation_prefix);
+    @memcpy(designator[3..23], &target.bytes);
+    var acc_explicit = Account.zero();
+    acc_explicit.nonce = 3;
+    acc_explicit.balance = 500;
+    acc_explicit.code_hash = keccak(&designator);
+    try db_explicit.set_account(alice, acc_explicit);
+    try std.testing.expectEqualSlices(u8, &(try stateRoot(std.testing.allocator, &db_explicit)), &root_delegated);
+}

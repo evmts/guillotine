@@ -1203,3 +1203,228 @@ test "EIP-8141 security invariants: C1 unauthorized approver, C2 unapproved defa
     const expected_sponsor_bal = sponsor_init_bal - @as(u256, res.gas_used) * res.effective_gas_price;
     try testing.expectEqual(expected_sponsor_bal, (try db.get_account(sponsor.bytes)).?.balance);
 }
+
+test "tx_runner applyWithdrawals handles zero-skip, accumulation, new account, and u256 overflow" {
+    const Database = @import("storage/database.zig").Database;
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+
+    const validator_a = Address{ .bytes = [_]u8{0xaa} ++ @as([19]u8, @splat(0)) };
+    const validator_b = Address{ .bytes = [_]u8{0xbb} ++ @as([19]u8, @splat(0)) };
+    const zero_target = Address{ .bytes = [_]u8{0xcc} ++ @as([19]u8, @splat(0)) };
+
+    try db.set_account(validator_a.bytes, .{ .balance = 1_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    try applyWithdrawals(&db, &[_]Withdrawal{
+        .{ .address = zero_target, .amount_wei = 0 },
+        .{ .address = validator_a, .amount_wei = 500 },
+        .{ .address = validator_b, .amount_wei = 2_500 },
+    });
+    try testing.expect((try db.get_account(zero_target.bytes)) == null);
+    try testing.expectEqual(@as(u256, 1_500), (try db.get_account(validator_a.bytes)).?.balance);
+    try testing.expectEqual(@as(u256, 2_500), (try db.get_account(validator_b.bytes)).?.balance);
+
+    // Checked u256 addition must return error.HostFailure instead of panicking on overflow.
+    try db.set_account(validator_a.bytes, .{ .balance = std.math.maxInt(u256) - 5, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    try testing.expectError(error.HostFailure, applyWithdrawals(&db, &[_]Withdrawal{
+        .{ .address = validator_a, .amount_wei = 10 },
+    }));
+    try testing.expectEqual(std.math.maxInt(u256) - 5, (try db.get_account(validator_a.bytes)).?.balance);
+}
+
+test "tx_runner executeTx Types 0-3, admission errors, EIP-1559/3529/7623 settlement, and runSystemCall" {
+    const allocator = testing.allocator;
+    const Evm = @import("evm.zig").Evm;
+    const Database = @import("storage/database.zig").Database;
+    const BlockInfo = @import("block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("block/transaction_context.zig").TransactionContext;
+
+    const OsakaEvm = Evm(.{ .eips = .{ .hardfork = .OSAKA } });
+    const alice = Address{ .bytes = [_]u8{0x11} ++ @as([19]u8, @splat(0)) };
+    const bob = Address{ .bytes = [_]u8{0x22} ++ @as([19]u8, @splat(0)) };
+    const coinbase = Address{ .bytes = [_]u8{0x99} ++ @as([19]u8, @splat(0)) };
+    const sstore_contract = Address{ .bytes = [_]u8{0x33} ++ @as([19]u8, @splat(0)) };
+    const sys_contract = Address{ .bytes = [_]u8{0x44} ++ @as([19]u8, @splat(0)) };
+
+    var db = Database.init(allocator);
+    defer db.deinit();
+    try db.set_account(alice.bytes, .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+
+    // Contract that stores calldata word 0 into slot 0 and stops.
+    const store_code = [_]u8{ 0x5f, 0x35, 0x5f, 0x55, 0x00 };
+    const store_hash = try db.set_code(&store_code);
+    try db.set_account(sstore_contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = store_hash, .storage_root = @splat(0) });
+    // System contract writes 0xCAFE to slot 7 when called by SYSTEM_ADDRESS.
+    const sys_code = [_]u8{ 0x61, 0xca, 0xfe, 0x60, 0x07, 0x55, 0x00 };
+    const sys_hash = try db.set_code(&sys_code);
+    try db.set_account(sys_contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = sys_hash, .storage_root = @splat(0) });
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 24_000_000,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = coinbase,
+        .base_fee = 10,
+        .prev_randao = @splat(0),
+        .blob_base_fee = 2,
+    };
+    const tx_ctx = TransactionContext{
+        .gas_limit = 30_000_000,
+        .coinbase = coinbase,
+        .chain_id = 1,
+    };
+
+    var vm = try OsakaEvm.init(allocator, &db, block_info, tx_ctx, 0, alice);
+    defer vm.deinit();
+
+    // 1) runSystemCall mutates system contract storage without charging alice or bumping nonces.
+    try runSystemCall(OsakaEvm, &vm, sys_contract, &.{});
+    try testing.expectEqual(@as(u256, 0xCAFE), try db.get_storage(sys_contract.bytes, 7));
+    try testing.expectEqual(@as(u64, 0), (try db.get_account(alice.bytes)).?.nonce);
+
+    // 2) Admission rejections leave state untouched.
+    try testing.expectError(error.NonceMismatch, executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = bob,
+        .nonce = 5,
+        .gas_limit = 21_000,
+        .max_fee_per_gas = 20,
+        .max_priority_fee_per_gas = 2,
+    }));
+    try testing.expectError(error.GasBelowIntrinsic, executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = bob,
+        .nonce = 0,
+        .gas_limit = 20_999,
+        .max_fee_per_gas = 20,
+    }));
+    try testing.expectError(error.GasLimitExceedsCap, executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = bob,
+        .nonce = 0,
+        .gas_limit = 16_777_217, // EIP-7825 Osaka cap = 2^24
+        .max_fee_per_gas = 20,
+    }));
+    try testing.expectError(error.SenderHasCode, executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = sstore_contract,
+        .to = bob,
+        .gas_limit = 21_000,
+        .max_fee_per_gas = 20,
+    }));
+    try testing.expectError(error.InsufficientBalance, executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = bob,
+        .nonce = 0,
+        .value = 1_000_000_001,
+        .gas_limit = 21_000,
+        .max_fee_per_gas = 20,
+    }));
+
+    // 3) Type 0 legacy plain ETH transfer (exercises plainTransfer fast path + coinbase tip + burn).
+    const alice_before = (try db.get_account(alice.bytes)).?.balance;
+    var r0 = try executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 0,
+        .from = alice,
+        .to = bob,
+        .nonce = 0,
+        .value = 5_000,
+        .gas_limit = 21_000,
+        .gas_price = 15,
+    });
+    defer r0.deinit(allocator);
+    try testing.expect(r0.success);
+    try testing.expectEqual(@as(u64, 21_000), r0.gas_used);
+    try testing.expectEqual(@as(u256, 15), r0.effective_gas_price);
+    try testing.expectEqual(@as(u256, 5_000), (try db.get_account(bob.bytes)).?.balance);
+    try testing.expectEqual(@as(u256, 21_000 * 5), (try db.get_account(coinbase.bytes)).?.balance);
+    try testing.expectEqual(alice_before - 5_000 - 21_000 * 15, (try db.get_account(alice.bytes)).?.balance);
+
+    // 4) Type 1 EIP-2930 access list + Type 2 EIP-1559 SSTORE set->clear refund (EIP-3529 1/5 cap).
+    const al_keys = [_]u256{0};
+    const al = [_]AccessListEntry{.{ .address = sstore_contract, .storage_keys = &al_keys }};
+    var word_one: [32]u8 = @splat(0);
+    word_one[31] = 1;
+    var r1 = try executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 1,
+        .from = alice,
+        .to = sstore_contract,
+        .nonce = 1,
+        .gas_limit = 100_000,
+        .gas_price = 12,
+        .input = &word_one,
+        .access_list = &al,
+    });
+    defer r1.deinit(allocator);
+    try testing.expect(r1.success);
+    try testing.expectEqual(@as(u256, 1), try db.get_storage(sstore_contract.bytes, 0));
+
+    // Clear slot 0 back to 0 -> triggers EIP-3529 refund.
+    const word_zero: [32]u8 = @splat(0);
+    var r2 = try executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = sstore_contract,
+        .nonce = 2,
+        .gas_limit = 100_000,
+        .max_fee_per_gas = 20,
+        .max_priority_fee_per_gas = 3,
+        .input = &word_zero,
+    });
+    defer r2.deinit(allocator);
+    try testing.expect(r2.success);
+    try testing.expect(r2.refund > 0);
+    try testing.expectEqual(@as(u256, 0), try db.get_storage(sstore_contract.bytes, 0));
+
+    // 5) Type 3 EIP-4844 blob fee check + deduction.
+    const blob_hashes = [_][32]u8{[_]u8{0x01} ++ @as([31]u8, @splat(0xab))};
+    try testing.expectError(error.InvalidBlobTransaction, executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 3,
+        .from = alice,
+        .to = bob,
+        .nonce = 3,
+        .gas_limit = 21_000,
+        .max_fee_per_gas = 20,
+        .blob_hashes = &blob_hashes,
+        .max_fee_per_blob_gas = 1, // below block blob_base_fee = 2
+    }));
+    const alice_pre_blob = (try db.get_account(alice.bytes)).?.balance;
+    var r3 = try executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 3,
+        .from = alice,
+        .to = bob,
+        .nonce = 3,
+        .gas_limit = 21_000,
+        .max_fee_per_gas = 20,
+        .max_priority_fee_per_gas = 0,
+        .blob_hashes = &blob_hashes,
+        .max_fee_per_blob_gas = 5,
+    });
+    defer r3.deinit(allocator);
+    try testing.expect(r3.success);
+    const blob_fee: u256 = 131_072 * 2;
+    try testing.expectEqual(alice_pre_blob - 21_000 * 10 - blob_fee, (try db.get_account(alice.bytes)).?.balance);
+
+    // 6) Contract creation via to == null returns created_address and deploys runtime code.
+    // Initcode: PUSH1 0x00, PUSH1 0x00, MSTORE8, PUSH1 0x01, PUSH1 0x00, RETURN -> deploys [0x00].
+    const initcode = [_]u8{ 0x5f, 0x5f, 0x53, 0x60, 0x01, 0x5f, 0xf3 };
+    var r4 = try executeTx(OsakaEvm, allocator, &vm, .{
+        .tx_type = 2,
+        .from = alice,
+        .to = null,
+        .nonce = 4,
+        .gas_limit = 200_000,
+        .max_fee_per_gas = 20,
+        .input = &initcode,
+    });
+    defer r4.deinit(allocator);
+    try testing.expect(r4.success);
+    try testing.expect(r4.created_address != null);
+    const created_acc = (try db.get_account(r4.created_address.?.bytes)).?;
+    try testing.expectEqualSlices(u8, &[_]u8{0x00}, try db.get_code(created_acc.code_hash));
+}

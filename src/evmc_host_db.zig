@@ -452,3 +452,163 @@ test "EvmcHostDb stores and retrieves local storage without a host" {
     try db.set_storage(addr, 3, 99);
     try std.testing.expectEqual(@as(u256, 99), try db.get_storage(addr, 3));
 }
+
+test "EvmcHostDb lazy hydration, nested snapshot rollback/commit (host_storage_undo clear), and flushToHost" {
+    const MockHost = struct {
+        storage: std.AutoHashMap(u256, u256),
+        transient: std.AutoHashMap(u256, u256),
+        account_queries: usize = 0,
+        storage_queries: usize = 0,
+        set_storage_calls: usize = 0,
+        set_transient_calls: usize = 0,
+
+        const Self = @This();
+        fn fromCtx(ctx: ?*EvmcHostContext) *Self {
+            return @ptrCast(@alignCast(ctx.?));
+        }
+        fn accountExists(ctx: ?*EvmcHostContext, addr: *const EvmcAddress) callconv(.c) bool {
+            const self = fromCtx(ctx);
+            self.account_queries += 1;
+            return addr.bytes[19] == 0xAA;
+        }
+        fn getStorage(ctx: ?*EvmcHostContext, _: *const EvmcAddress, key: *const EvmcBytes32) callconv(.c) EvmcBytes32 {
+            const self = fromCtx(ctx);
+            self.storage_queries += 1;
+            return u256ToBytes32(self.storage.get(bytes32ToU256(key.*)) orelse 0);
+        }
+        fn setStorage(ctx: ?*EvmcHostContext, _: *const EvmcAddress, key: *const EvmcBytes32, val: *const EvmcBytes32) callconv(.c) types.EvmcStorageStatus {
+            const self = fromCtx(ctx);
+            self.set_storage_calls += 1;
+            self.storage.put(bytes32ToU256(key.*), bytes32ToU256(val.*)) catch {};
+            return .modified;
+        }
+        fn getBalance(_: ?*EvmcHostContext, addr: *const EvmcAddress) callconv(.c) EvmcBytes32 {
+            return u256ToBytes32(if (addr.bytes[19] == 0xAA) 50_000 else 0);
+        }
+        fn getCodeSize(_: ?*EvmcHostContext, addr: *const EvmcAddress) callconv(.c) usize {
+            return if (addr.bytes[19] == 0xAA) 3 else 0;
+        }
+        fn getCodeHash(_: ?*EvmcHostContext, _: *const EvmcAddress) callconv(.c) EvmcBytes32 {
+            return .{ .bytes = @splat(0) };
+        }
+        fn copyCode(_: ?*EvmcHostContext, addr: *const EvmcAddress, off: usize, out: [*]u8, size: usize) callconv(.c) usize {
+            if (addr.bytes[19] != 0xAA) return 0;
+            const code = [_]u8{ 0x60, 0x01, 0x00 };
+            if (off >= code.len) return 0;
+            const n = @min(size, code.len - off);
+            @memcpy(out[0..n], code[off .. off + n]);
+            return n;
+        }
+        fn selfdestruct(_: ?*EvmcHostContext, _: *const EvmcAddress, _: *const EvmcAddress) callconv(.c) bool {
+            return false;
+        }
+        fn call(_: ?*EvmcHostContext, _: *const types.EvmcMessage) callconv(.c) types.EvmcResult {
+            return .{
+                .status_code = .failure,
+                .gas_left = 0,
+                .gas_refund = 0,
+                .output_data = null,
+                .output_size = 0,
+                .release = null,
+                .create_address = .{ .bytes = @splat(0) },
+            };
+        }
+        fn getTxContext(_: ?*EvmcHostContext) callconv(.c) types.EvmcTxContext {
+            return std.mem.zeroes(types.EvmcTxContext);
+        }
+        fn getBlockHash(_: ?*EvmcHostContext, _: i64) callconv(.c) EvmcBytes32 {
+            return .{ .bytes = @splat(0) };
+        }
+        fn emitLog(_: ?*EvmcHostContext, _: *const EvmcAddress, _: ?[*]const u8, _: usize, _: ?[*]const EvmcBytes32, _: usize) callconv(.c) void {}
+        fn accessAccount(_: ?*EvmcHostContext, _: *const EvmcAddress) callconv(.c) types.EvmcAccessStatus {
+            return .warm;
+        }
+        fn accessStorage(_: ?*EvmcHostContext, _: *const EvmcAddress, _: *const EvmcBytes32) callconv(.c) types.EvmcAccessStatus {
+            return .warm;
+        }
+        fn getTransient(ctx: ?*EvmcHostContext, _: *const EvmcAddress, key: *const EvmcBytes32) callconv(.c) EvmcBytes32 {
+            const self = fromCtx(ctx);
+            return u256ToBytes32(self.transient.get(bytes32ToU256(key.*)) orelse 0);
+        }
+        fn setTransient(ctx: ?*EvmcHostContext, _: *const EvmcAddress, key: *const EvmcBytes32, val: *const EvmcBytes32) callconv(.c) void {
+            const self = fromCtx(ctx);
+            self.set_transient_calls += 1;
+            self.transient.put(bytes32ToU256(key.*), bytes32ToU256(val.*)) catch {};
+        }
+
+        const iface = EvmcHostInterface{
+            .account_exists = accountExists,
+            .get_storage = getStorage,
+            .set_storage = setStorage,
+            .get_balance = getBalance,
+            .get_code_size = getCodeSize,
+            .get_code_hash = getCodeHash,
+            .copy_code = copyCode,
+            .selfdestruct = selfdestruct,
+            .call = call,
+            .get_tx_context = getTxContext,
+            .get_block_hash = getBlockHash,
+            .emit_log = emitLog,
+            .access_account = accessAccount,
+            .access_storage = accessStorage,
+            .get_transient_storage = getTransient,
+            .set_transient_storage = setTransient,
+        };
+    };
+
+    const allocator = std.testing.allocator;
+    var mock = MockHost{
+        .storage = std.AutoHashMap(u256, u256).init(allocator),
+        .transient = std.AutoHashMap(u256, u256).init(allocator),
+    };
+    defer mock.storage.deinit();
+    defer mock.transient.deinit();
+    try mock.storage.put(1, 111);
+    try mock.transient.put(2, 222);
+
+    var db = EvmcHostDb.init(allocator, &MockHost.iface, @ptrCast(&mock));
+    defer db.deinit();
+    var addr: [20]u8 = @splat(0);
+    addr[19] = 0xAA;
+
+    // Lazy account & code hydration caches after first read.
+    const acc = (try db.get_account(addr)).?;
+    try std.testing.expectEqual(@as(u256, 50_000), acc.balance);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x60, 0x01, 0x00 }, try db.get_code(acc.code_hash));
+    _ = try db.get_account(addr);
+    try std.testing.expectEqual(@as(usize, 1), mock.account_queries);
+
+    // Nested snapshot: write storage + transient + host_storage_undo, revert inner, commit outer.
+    const outer = try db.create_snapshot();
+    try std.testing.expectEqual(@as(u256, 111), try db.get_storage(addr, 1));
+    try std.testing.expectEqual(@as(u256, 222), try db.get_transient_storage(addr, 2));
+    try db.set_storage(addr, 1, 555);
+    try db.set_transient_storage(addr, 2, 666);
+
+    const inner = try db.create_snapshot();
+    try db.host_storage_undo.append(allocator, .{ .key = .{ .address = addr, .key = 9 }, .prev = 77 });
+    try db.set_storage(addr, 1, 999);
+    try db.set_transient_storage(addr, 2, 888);
+    try db.revert_to_snapshot(inner);
+
+    // Inner revert restored host_storage_undo to mock host (slot 9 -> 77) and restored dirty values.
+    try std.testing.expectEqual(@as(?u256, 77), mock.storage.get(9));
+    try std.testing.expectEqual(@as(u256, 555), try db.get_storage(addr, 1));
+    try std.testing.expectEqual(@as(u256, 666), try db.get_transient_storage(addr, 2));
+
+    // Append another host_storage_undo entry in outer snapshot, then commit outer -> ALL 6 logs MUST clear!
+    try db.host_storage_undo.append(allocator, .{ .key = .{ .address = addr, .key = 10 }, .prev = 88 });
+    try db.commit_snapshot(outer);
+    try std.testing.expectEqual(@as(usize, 0), db.snap_marks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), db.loaded_account_log.items.len);
+    try std.testing.expectEqual(@as(usize, 0), db.loaded_storage_log.items.len);
+    try std.testing.expectEqual(@as(usize, 0), db.loaded_transient_log.items.len);
+    try std.testing.expectEqual(@as(usize, 0), db.dirty_storage_log.items.len);
+    try std.testing.expectEqual(@as(usize, 0), db.dirty_transient_log.items.len);
+    try std.testing.expectEqual(@as(usize, 0), db.host_storage_undo.items.len);
+
+    // flushToHost persists net committed storage and transient writes.
+    db.flushToHost();
+    try std.testing.expectEqual(@as(?u256, 555), mock.storage.get(1));
+    try std.testing.expectEqual(@as(?u256, 666), mock.transient.get(2));
+}

@@ -1876,3 +1876,86 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         }
     };
 }
+
+test "TcoTier0 exact 1024 stack boundary, underflow, invalid jump, and OOG match Tier 1" {
+    const allocator = std.testing.allocator;
+    const testing = std.testing;
+    const primitives = @import("voltaire");
+    const Database = @import("../storage/database.zig").Database;
+    const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("../block/transaction_context.zig").TransactionContext;
+
+    const T0Evm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = true, .enable_fusion = true });
+    const T1Evm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = false, .enable_fusion = false });
+
+    const caller = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+    const contract = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+
+    // Build exact 1024 PUSH0s (succeeds) and 1025 PUSH0s (stack overflow).
+    var push1024: [1025]u8 = @splat(0x5f);
+    push1024[1024] = 0x00;
+    var push1025: [1026]u8 = @splat(0x5f);
+    push1025[1025] = 0x00;
+
+    // Loop jumping 5 times to exercise Tier 0 single_block / promotion across JUMPDEST.
+    const loop_code = [_]u8{
+        0x60, 0x05, // PUSH1 5 (counter)
+        0x5b, // JUMPDEST (PC 2)
+        0x60, 0x01, 0x90, 0x03, // PUSH1 1; SWAP1; SUB (counter - 1)
+        0x80, 0x60, 0x02, 0x57, // DUP1; PUSH1 2; JUMPI
+        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, // MSTORE(0); RETURN(0, 32)
+    };
+
+    const Case = struct { code: []const u8, gas: u64, expect_ok: bool };
+    const cases = [_]Case{
+        .{ .code = &push1024, .gas = 100_000, .expect_ok = true },
+        .{ .code = &push1025, .gas = 100_000, .expect_ok = false },
+        .{ .code = &[_]u8{ 0x01, 0x00 }, .gas = 100_000, .expect_ok = false }, // underflow
+        .{ .code = &[_]u8{ 0x60, 0x04, 0x56, 0x00, 0x00 }, .gas = 100_000, .expect_ok = false }, // invalid jump
+        .{ .code = &loop_code, .gas = 100_000, .expect_ok = true },
+        .{ .code = &loop_code, .gas = 21_030, .expect_ok = false }, // OOG mid-loop
+    };
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 0,
+        .prev_randao = @splat(0),
+    };
+    const tx_ctx = TransactionContext{
+        .gas_limit = 100_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    for (cases) |c| {
+        var db0 = Database.init(allocator);
+        defer db0.deinit();
+        var db1 = Database.init(allocator);
+        defer db1.deinit();
+        for ([_]*Database{ &db0, &db1 }) |db| {
+            const h = try db.set_code(c.code);
+            try db.set_account(contract.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h, .storage_root = @splat(0) });
+            try db.set_account(caller.bytes, .{ .balance = 1_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+        }
+        var vm0 = try T0Evm.init(allocator, &db0, block_info, tx_ctx, 0, caller);
+        defer vm0.deinit();
+        var vm1 = try T1Evm.init(allocator, &db1, block_info, tx_ctx, 0, caller);
+        defer vm1.deinit();
+
+        var r0 = vm0.call(.{ .call = .{ .caller = caller, .to = contract, .value = 0, .input = &.{}, .gas = c.gas } });
+        defer r0.deinit(allocator);
+        var r1 = vm1.call(.{ .call = .{ .caller = caller, .to = contract, .value = 0, .input = &.{}, .gas = c.gas } });
+        defer r1.deinit(allocator);
+
+        try testing.expectEqual(c.expect_ok, r0.success);
+        try testing.expectEqual(r1.success, r0.success);
+        try testing.expectEqual(r1.gas_left, r0.gas_left);
+        try testing.expectEqualSlices(u8, r1.output, r0.output);
+    }
+}

@@ -1912,3 +1912,138 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         }
     };
 }
+
+test "evm_bridge: hasGas guards negative i64 gas and status maps native + handler exits" {
+    const Evm = @import("../evm.zig").Evm(.{ .enable_jit = true, .jit_hot_threshold = 1 });
+    const B = JitBridge(Evm, .{});
+    const testing = std.testing;
+
+    // Negative gas MUST always return false (never panic on @intCast(u64)).
+    try testing.expect(!B.hasGas(-1, 0));
+    try testing.expect(!B.hasGas(-1, 1));
+    try testing.expect(!B.hasGas(std.math.minInt(i64), 0));
+    try testing.expect(!B.hasGas(std.math.minInt(i64), std.math.maxInt(u64)));
+    // Non-negative boundary checks.
+    try testing.expect(B.hasGas(0, 0));
+    try testing.expect(!B.hasGas(0, 1));
+    try testing.expect(B.hasGas(100, 100));
+    try testing.expect(!B.hasGas(99, 100));
+    try testing.expect(B.hasGas(std.math.maxInt(i64), @as(u64, std.math.maxInt(i64))));
+    try testing.expect(!B.hasGas(std.math.maxInt(i64), @as(u64, std.math.maxInt(i64)) + 1));
+
+    // status() maps native ExitCode and prefers handler_abi ExitCode when a trampoline halted the frame.
+    try testing.expectEqual(Evm.Frame.Error.InvalidOpcode, B.status(null, null));
+    try testing.expectEqual(Evm.Frame.Error.Stop, B.status(.stop, null));
+    try testing.expectEqual(Evm.Frame.Error.Return, B.status(.return_ok, null));
+    try testing.expectEqual(Evm.Frame.Error.REVERT, B.status(.revert, null));
+    try testing.expectEqual(Evm.Frame.Error.OutOfGas, B.status(.out_of_gas, null));
+    try testing.expectEqual(Evm.Frame.Error.SafetyLimitExceeded, B.status(.fallback, null));
+    try testing.expectEqual(Evm.Frame.Error.WriteProtection, B.status(.invalid_opcode, .write_protection));
+}
+
+test "evm_bridge: Tier 2 JIT direct trampolines match Tier 1 on storage, memory, env, keccak, and nested revert" {
+    const allocator = std.testing.allocator;
+    const testing = std.testing;
+    const Database = @import("../storage/database.zig").Database;
+    const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("../block/transaction_context.zig").TransactionContext;
+
+    const JitEvm = @import("../evm.zig").Evm(.{ .enable_jit = true, .jit_hot_threshold = 1 });
+    const RefEvm = @import("../evm.zig").Evm(.{ .enable_jit = false, .enable_cold_tier0 = false });
+
+    const caller = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+    const main_addr = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+    const sub_addr = primitives.Address{ .bytes = [_]u8{0x30} ++ @as([19]u8, @splat(0)) };
+
+    // Child contract: writes 0x9999 to slot 0, then REVERTs (tests warm-slot epoch rollback!).
+    const sub_code = [_]u8{
+        0x61, 0x99, 0x99, 0x5f, 0x55, // SSTORE(0, 0x9999)
+        0x5f, 0x5f, 0xfd, // REVERT(0, 0)
+    };
+    // Main contract exercises:
+    //   SSTORE(0, 0x1111) -> CALL(sub_addr, reverts!) -> SLOAD(0) (must see 0x1111, not 0x9999)
+    //   + SELFBALANCE + BALANCE(sub_addr) + EXTCODESIZE(sub_addr) + EXTCODEHASH(sub_addr)
+    //   + MSTORE + MCOPY + KECCAK256 -> RETURN(0, 32)
+    var main_code = std.ArrayList(u8).empty;
+    defer main_code.deinit(allocator);
+    try main_code.appendSlice(allocator, &[_]u8{
+        0x61, 0x11, 0x11, 0x5f, 0x55, // SSTORE(0, 0x1111)
+        // CALL(gas=50000, addr=sub_addr, val=0, inOff=0, inLen=0, outOff=0, outLen=0)
+        0x5f, 0x5f, 0x5f, 0x5f, 0x5f,
+        0x73,
+    });
+    try main_code.appendSlice(allocator, &sub_addr.bytes);
+    try main_code.appendSlice(allocator, &[_]u8{
+        0x61, 0xc3, 0x50, 0xf1, 0x50, // CALL; POP
+        0x5f, 0x54, // SLOAD(0) -> 0x1111
+        0x47, 0x01, // + SELFBALANCE
+        0x73,
+    });
+    try main_code.appendSlice(allocator, &sub_addr.bytes);
+    try main_code.appendSlice(allocator, &[_]u8{
+        0x31, 0x01, // + BALANCE(sub_addr)
+        0x73,
+    });
+    try main_code.appendSlice(allocator, &sub_addr.bytes);
+    try main_code.appendSlice(allocator, &[_]u8{
+        0x3b, 0x01, // + EXTCODESIZE(sub_addr)
+        0x73,
+    });
+    try main_code.appendSlice(allocator, &sub_addr.bytes);
+    try main_code.appendSlice(allocator, &[_]u8{
+        0x3f, 0x18, // ^ EXTCODEHASH(sub_addr)
+        0x5f, 0x52, // MSTORE(0, acc)
+        0x60, 0x20, 0x5f, 0x60, 0x20, 0x5e, // MCOPY(32, 0, 32)
+        0x60, 0x40, 0x5f, 0x20, // KECCAK256(0, 64)
+        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, // MSTORE(0); RETURN(0, 32)
+    });
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 24_000_000,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @splat(0),
+    };
+    const tx_ctx = TransactionContext{
+        .gas_limit = 500_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var db_jit = Database.init(allocator);
+    defer db_jit.deinit();
+    var db_ref = Database.init(allocator);
+    defer db_ref.deinit();
+    for ([_]*Database{ &db_jit, &db_ref }) |db| {
+        const mh = try db.set_code(main_code.items);
+        const sh = try db.set_code(&sub_code);
+        try db.set_account(main_addr.bytes, .{ .balance = 7_777, .nonce = 1, .code_hash = mh, .storage_root = @splat(0) });
+        try db.set_account(sub_addr.bytes, .{ .balance = 3_333, .nonce = 1, .code_hash = sh, .storage_root = @splat(0) });
+        try db.set_account(caller.bytes, .{ .balance = 1_000_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) });
+    }
+
+    var vm_jit = try JitEvm.init(allocator, &db_jit, block_info, tx_ctx, 0, caller);
+    defer vm_jit.deinit();
+    var vm_ref = try RefEvm.init(allocator, &db_ref, block_info, tx_ctx, 0, caller);
+    defer vm_ref.deinit();
+
+    // Call twice so the second call is guaranteed hot on Tier 2 JIT even if threshold/compile warms on call 1.
+    for (0..2) |_| {
+        var r_jit = vm_jit.call(.{ .call = .{ .caller = caller, .to = main_addr, .value = 0, .input = &.{}, .gas = 500_000 } });
+        defer r_jit.deinit(allocator);
+        var r_ref = vm_ref.call(.{ .call = .{ .caller = caller, .to = main_addr, .value = 0, .input = &.{}, .gas = 500_000 } });
+        defer r_ref.deinit(allocator);
+
+        try testing.expect(r_ref.success);
+        try testing.expectEqual(r_ref.success, r_jit.success);
+        try testing.expectEqual(r_ref.gas_left, r_jit.gas_left);
+        try testing.expectEqualSlices(u8, r_ref.output, r_jit.output);
+        try testing.expectEqual(@as(u256, 0x1111), try db_jit.get_storage(main_addr.bytes, 0));
+        try testing.expectEqual(@as(u256, 0), try db_jit.get_storage(sub_addr.bytes, 0));
+    }
+}

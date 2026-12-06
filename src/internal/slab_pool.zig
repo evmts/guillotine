@@ -225,3 +225,37 @@ test "SlabPool handles zero-length alloc/resize/realloc and overflow cleanly" {
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, std.math.maxInt(usize)));
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, std.math.maxInt(usize) - 64));
 }
+
+test "SlabPool in-place tail resize, non-tail shrink/reject, remap, 64B align, and OOM" {
+    var pool = SlabPool.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+
+    // 64-byte alignment check.
+    const aligned64 = try a.alignedAlloc(u8, .fromByteUnits(64), 128);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(aligned64.ptr) % 64);
+
+    // Tail allocation can grow and shrink in place via resize & remap.
+    const tail = try a.alloc(u8, 64);
+    @memset(tail, 0x55);
+    try std.testing.expect(a.resize(tail, 192));
+    const grown = tail.ptr[0..192];
+    try std.testing.expect(a.resize(grown, 96));
+    const remapped = a.remap(grown[0..96], 160) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromPtr(tail.ptr), @intFromPtr(remapped.ptr));
+    try std.testing.expectEqual(@as(u8, 0x55), remapped[0]);
+
+    // Non-tail allocation can shrink in place but must refuse in-place grow.
+    try std.testing.expect(a.resize(aligned64, 64));
+    try std.testing.expect(!a.resize(aligned64[0..64], 256));
+    try std.testing.expect(a.remap(aligned64[0..64], 256) == null);
+
+    a.free(remapped);
+    a.free(aligned64[0..64]);
+
+    // Backing allocator OOM returns OutOfMemory cleanly with zero leaks.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var oom_pool = SlabPool.init(failing.allocator());
+    defer oom_pool.deinit();
+    try std.testing.expectError(error.OutOfMemory, oom_pool.allocator().alloc(u8, 128));
+}

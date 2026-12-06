@@ -483,3 +483,41 @@ test "UndoLog matches a naive record list under random pushes, discards and pops
         try testing.expectEqual(naive.items.len, log.len());
     }
 }
+
+test "UndoLog isTopLiveSlot window bounds, min_len, dead tags, and kind/layer boundaries" {
+    var log: UndoLog = .empty;
+    defer log.deinit(testing.allocator);
+    const addr: [20]u8 = @splat(0x42);
+
+    // Empty log returns false.
+    try testing.expect(!log.isTopLiveSlot(0, .storage, .base, SlotKey.init(addr, 1)));
+
+    // Push 5 distinct storage slots on .base: slots 2..5 are within the 4-entry window, slot 1 is outside.
+    for (1..6) |k| {
+        try log.reserve(testing.allocator, .storage);
+        log.pushSlot(.storage, .base, SlotKey.init(addr, k), k * 10);
+    }
+    try testing.expect(!log.isTopLiveSlot(0, .storage, .base, SlotKey.init(addr, 1)));
+    try testing.expect(log.isTopLiveSlot(0, .storage, .base, SlotKey.init(addr, 2)));
+    try testing.expect(log.isTopLiveSlot(0, .storage, .base, SlotKey.init(addr, 5)));
+
+    // Respects min_len snapshot fence: slot 2 (index 1) is below min_len=3.
+    try testing.expect(!log.isTopLiveSlot(3, .storage, .base, SlotKey.init(addr, 2)));
+    try testing.expect(log.isTopLiveSlot(3, .storage, .base, SlotKey.init(addr, 4)));
+
+    // Mismatched layer or kind must return false.
+    try testing.expect(!log.isTopLiveSlot(0, .storage, .overlay, SlotKey.init(addr, 5)));
+    try testing.expect(!log.isTopLiveSlot(0, .transient, .base, SlotKey.init(addr, 5)));
+
+    // Interleaved non-matching kind stops the backwards walk cleanly.
+    try log.reserve(testing.allocator, .account);
+    log.pushAccount(.base, addr, .absent);
+    try testing.expect(!log.isTopLiveSlot(0, .storage, .base, SlotKey.init(addr, 5)));
+
+    // Dead (discarded) records must never match.
+    try log.reserve(testing.allocator, .transient);
+    log.pushSlot(.transient, .overlay, SlotKey.init(addr, 99), null);
+    try testing.expect(log.isTopLiveSlot(0, .transient, .overlay, SlotKey.init(addr, 99)));
+    log.discardTransient(.overlay, 0);
+    try testing.expect(!log.isTopLiveSlot(0, .transient, .overlay, SlotKey.init(addr, 99)));
+}

@@ -1,5 +1,260 @@
 const std = @import("std");
+const evm = @import("evm");
+const primitives = @import("voltaire");
 const ArrayList = std.ArrayList;
+
+pub const default_caller = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
+pub const default_contract = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
+pub const default_coinbase = primitives.Address{ .bytes = [_]u8{0x99} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x42} };
+pub const default_prev_randao: [32]u8 = [_]u8{
+    0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04,
+    0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+    0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+    0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe,
+};
+pub const default_blob_hashes = [_][32]u8{
+    [_]u8{0x01} ++ @as([30]u8, @splat(0xab)) ++ [_]u8{0xef},
+};
+
+pub const DifferentialOptions = struct {
+    caller: primitives.Address = default_caller,
+    contract: primitives.Address = default_contract,
+    caller_balance: u256 = 1_000_000_000_000_000_000,
+    contract_balance: u256 = 123_456,
+    value: u256 = 0,
+    input: []const u8 = &.{},
+    gas: u64 = 1_000_000,
+    gas_price: u256 = 10,
+    block_number: u64 = 20_000_000,
+    block_timestamp: u64 = 1_800_000_000,
+    block_gas_limit: u64 = 1_000_000_000,
+    chain_id: u64 = 1,
+    base_fee: u64 = 7,
+    blob_base_fee: u64 = 1_000_000_000,
+    coinbase: primitives.Address = default_coinbase,
+    prev_randao: [32]u8 = default_prev_randao,
+    blob_versioned_hashes: []const [32]u8 = &default_blob_hashes,
+    block_hashes: []const [32]u8 = &.{},
+    /// MinimalEvm.execute omits calldata/EIP-7623 intrinsic gas; set false when input.len > 0.
+    compare_minimal_gas: bool = true,
+    expected_success: ?bool = null,
+    expected_word: ?u256 = null,
+};
+
+pub const DifferentialOutcome = struct {
+    success: bool,
+    gas_left: u64,
+    output_len: usize,
+    output_word: ?u256,
+    logs_len: usize,
+};
+
+const Tier0Evm = evm.Evm(.{ .enable_cold_tier0 = true, .enable_fusion = true });
+const Tier1FusedEvm = evm.Evm(.{ .enable_cold_tier0 = false, .enable_fusion = true });
+const Tier1UnfusedEvm = evm.Evm(.{ .enable_cold_tier0 = false, .enable_fusion = false });
+
+fn runGuillotineTier(
+    comptime Engine: type,
+    allocator: std.mem.Allocator,
+    bytecode: []const u8,
+    opts: DifferentialOptions,
+) !evm.CallResult {
+    var database = evm.Database.init(allocator);
+    defer database.deinit();
+
+    const code_hash = try database.set_code(bytecode);
+    if (opts.contract.equals(opts.caller)) {
+        try database.set_account(opts.caller.bytes, .{
+            .balance = opts.caller_balance,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+    } else {
+        try database.set_account(opts.contract.bytes, .{
+            .balance = opts.contract_balance,
+            .nonce = 0,
+            .code_hash = code_hash,
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+        try database.set_account(opts.caller.bytes, .{
+            .balance = opts.caller_balance,
+            .nonce = 0,
+            .code_hash = @as([32]u8, @splat(0)),
+            .storage_root = @as([32]u8, @splat(0)),
+        });
+    }
+
+    const block_info = evm.BlockInfo{
+        .chain_id = opts.chain_id,
+        .number = opts.block_number,
+        .timestamp = opts.block_timestamp,
+        .difficulty = 0,
+        .gas_limit = opts.block_gas_limit,
+        .coinbase = opts.coinbase,
+        .base_fee = opts.base_fee,
+        .prev_randao = opts.prev_randao,
+        .blob_base_fee = opts.blob_base_fee,
+        .block_hashes = opts.block_hashes,
+    };
+
+    const tx_context = evm.TransactionContext{
+        .gas_limit = opts.gas,
+        .coinbase = opts.coinbase,
+        .chain_id = opts.chain_id,
+        .blob_versioned_hashes = opts.blob_versioned_hashes,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var vm = try Engine.init(
+        allocator,
+        &database,
+        block_info,
+        tx_context,
+        opts.gas_price,
+        opts.caller,
+    );
+    defer vm.deinit();
+
+    return vm.call(.{
+        .call = .{
+            .caller = opts.caller,
+            .to = opts.contract,
+            .value = opts.value,
+            .input = opts.input,
+            .gas = opts.gas,
+        },
+    });
+}
+
+fn expectLogsEqual(expected: anytype, actual: anytype) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |lhs, rhs| {
+        try std.testing.expectEqualSlices(u8, &lhs.address.bytes, &rhs.address.bytes);
+        try std.testing.expectEqualSlices(u256, lhs.topics, rhs.topics);
+        try std.testing.expectEqualSlices(u8, lhs.data, rhs.data);
+    }
+}
+
+/// Executes `bytecode` across 4 engines (Tier 0 cold, Tier 1 fused, Tier 1 unfused,
+/// and the MinimalEvm reference interpreter) and asserts identical success, gas_left,
+/// output bytes, and logs (plus optional expected_success / expected_word).
+pub fn expectDifferential(
+    allocator: std.mem.Allocator,
+    bytecode: []const u8,
+    opts: DifferentialOptions,
+) !DifferentialOutcome {
+    var tier0 = try runGuillotineTier(Tier0Evm, allocator, bytecode, opts);
+    defer tier0.deinit(allocator);
+
+    var fused = try runGuillotineTier(Tier1FusedEvm, allocator, bytecode, opts);
+    defer fused.deinit(allocator);
+
+    var unfused = try runGuillotineTier(Tier1UnfusedEvm, allocator, bytecode, opts);
+    defer unfused.deinit(allocator);
+
+    // Tier 0 vs Tier 1 fused vs Tier 1 unfused must match bit-for-bit on everything.
+    try std.testing.expectEqual(fused.success, tier0.success);
+    try std.testing.expectEqual(fused.gas_left, tier0.gas_left);
+    try std.testing.expectEqualSlices(u8, fused.output, tier0.output);
+    try expectLogsEqual(fused.logs, tier0.logs);
+
+    try std.testing.expectEqual(fused.success, unfused.success);
+    try std.testing.expectEqual(fused.gas_left, unfused.gas_left);
+    try std.testing.expectEqualSlices(u8, fused.output, unfused.output);
+    try expectLogsEqual(fused.logs, unfused.logs);
+
+    // Reference oracle: MinimalEvm configured with the identical block/tx/account context.
+    const minimal = try evm.MinimalEvm.initPtr(allocator);
+    defer minimal.deinitPtr(allocator);
+    minimal.setHardfork(evm.Hardfork.DEFAULT);
+    minimal.setBlockchainContext(
+        opts.chain_id,
+        opts.block_number,
+        opts.block_timestamp,
+        0,
+        std.mem.readInt(u256, &opts.prev_randao, .big),
+        opts.coinbase,
+        opts.block_gas_limit,
+        opts.base_fee,
+        opts.blob_base_fee,
+    );
+    minimal.setTransactionContext(opts.caller, opts.gas_price);
+    minimal.setBlobVersionedHashes(opts.blob_versioned_hashes);
+    if (opts.block_hashes.len > 0) minimal.setBlockHashes(opts.block_hashes);
+    try minimal.setBalance(opts.caller, opts.caller_balance);
+    if (!opts.contract.equals(opts.caller)) {
+        try minimal.setBalance(opts.contract, opts.contract_balance);
+    }
+    try minimal.setCode(opts.contract, bytecode);
+
+    const ref = try minimal.execute(
+        bytecode,
+        @intCast(opts.gas),
+        opts.caller,
+        opts.contract,
+        opts.value,
+        opts.input,
+    );
+
+    try std.testing.expectEqual(ref.success, fused.success);
+    try std.testing.expectEqualSlices(u8, ref.output, fused.output);
+    if (opts.compare_minimal_gas and opts.input.len == 0) {
+        try std.testing.expectEqual(ref.gas_left, fused.gas_left);
+    }
+
+    const output_word: ?u256 = if (fused.output.len == 32)
+        std.mem.readInt(u256, fused.output[0..32], .big)
+    else
+        null;
+
+    if (opts.expected_success) |want| {
+        try std.testing.expectEqual(want, fused.success);
+    }
+    if (opts.expected_word) |want_word| {
+        try std.testing.expect(fused.success);
+        try std.testing.expectEqual(@as(usize, 32), fused.output.len);
+        try std.testing.expectEqual(want_word, output_word.?);
+    }
+
+    return .{
+        .success = fused.success,
+        .gas_left = fused.gas_left,
+        .output_len = fused.output.len,
+        .output_word = output_word,
+        .logs_len = fused.logs.len,
+    };
+}
+
+pub fn expectOpcodeDifferential(
+    allocator: std.mem.Allocator,
+    opcode: u8,
+    opts: DifferentialOptions,
+) !DifferentialOutcome {
+    const bytecode = try build_bytecode(allocator, opcode);
+    defer allocator.free(bytecode);
+    return expectDifferential(allocator, bytecode, opts);
+}
+
+pub fn appendPushU256(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: u256) !void {
+    if (value == 0) {
+        try buf.append(allocator, 0x5f); // PUSH0
+        return;
+    }
+    var tmp: [32]u8 = @as([32]u8, @splat(0));
+    std.mem.writeInt(u256, &tmp, value, .big);
+    const first_non_zero = std.mem.indexOfNonePos(u8, &tmp, 0, &[_]u8{0}) orelse 32;
+    const slice = tmp[first_non_zero..];
+    try buf.append(allocator, 0x60 + @as(u8, @intCast(slice.len - 1)));
+    try buf.appendSlice(allocator, slice);
+}
+
+pub fn appendReturnTop32(allocator: std.mem.Allocator, buf: *std.ArrayList(u8)) !void {
+    try buf.appendSlice(allocator, &[_]u8{
+        0x60, 0x00, 0x52, // PUSH1 0; MSTORE
+        0x60, 0x20, 0x60, 0x00, 0xf3, // PUSH1 32; PUSH1 0; RETURN
+    });
+}
 
 pub fn build_bytecode(allocator: std.mem.Allocator, opcode: u8) ![]u8 {
     var buf = ArrayList(u8).empty;
@@ -451,17 +706,17 @@ pub fn build_bytecode(allocator: std.mem.Allocator, opcode: u8) ![]u8 {
         0x57 => { // JUMPI
             // Test both branches: condition true AND false
             // First: condition false (no jump)
-            try helpers.push_u8(allocator, &buf, 0x00); // Condition false
-            try helpers.push_u8(allocator, &buf, 0xFF); // Invalid destination (doesn't matter)
-            try buf.append(allocator, 0x57); // JUMPI - should NOT jump
-            
+            try helpers.push_u8(allocator, &buf, 0x00); // Condition false (PUSH0: PC 0)
+            try helpers.push_u8(allocator, &buf, 0xFF); // Invalid destination (PC 1..2)
+            try buf.append(allocator, 0x57); // JUMPI - should NOT jump (PC 3)
+
             // Then: condition true (jump)
-            try helpers.push_u8(allocator, &buf, 0x01); // Condition true
-            try helpers.push_u8(allocator, &buf, 0x0C); // Jump to position 12 (JUMPDEST)
-            try buf.append(allocator, 0x57); // JUMPI - should jump
-            try buf.append(allocator, 0x00); // Should be skipped
-            try buf.append(allocator, 0x00); // Should be skipped
-            try buf.append(allocator, 0x5b); // JUMPDEST at position 12
+            try helpers.push_u8(allocator, &buf, 0x01); // Condition true (PC 4..5)
+            try helpers.push_u8(allocator, &buf, 0x0B); // Jump to position 11 (JUMPDEST) (PC 6..7)
+            try buf.append(allocator, 0x57); // JUMPI - should jump (PC 8)
+            try buf.append(allocator, 0x00); // Should be skipped (PC 9)
+            try buf.append(allocator, 0x00); // Should be skipped (PC 10)
+            try buf.append(allocator, 0x5b); // JUMPDEST at position 11
             try helpers.ret_const(allocator, &buf, 1);
         },
         0x58 => { // PC
@@ -644,8 +899,8 @@ pub fn build_bytecode(allocator: std.mem.Allocator, opcode: u8) ![]u8 {
             try helpers.push_u256(allocator, &buf, 0xcafebabe);
             try helpers.push_u8(allocator, &buf, 0x00);
             try buf.append(allocator, 0x52); // MSTORE
+            try helpers.push_u8(allocator, &buf, 0x20); // length
             try helpers.push_u8(allocator, &buf, 0x00); // offset
-            try helpers.push_u8(allocator, &buf, 0x20); // length 
             try buf.append(allocator, 0xf3);
         },
         0xf4 => { // DELEGATECALL
@@ -705,8 +960,8 @@ pub fn build_bytecode(allocator: std.mem.Allocator, opcode: u8) ![]u8 {
             try helpers.push_u256(allocator, &buf, 0xdeadbeef);
             try helpers.push_u8(allocator, &buf, 0x00);
             try buf.append(allocator, 0x52); // MSTORE
-            try helpers.push_u8(allocator, &buf, 0x00); // offset
             try helpers.push_u8(allocator, &buf, 0x20); // length
+            try helpers.push_u8(allocator, &buf, 0x00); // offset
             try buf.append(allocator, 0xfd);
         },
         0xfe => { // INVALID

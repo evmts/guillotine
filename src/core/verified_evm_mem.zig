@@ -283,3 +283,151 @@ pub noinline fn stepDataOps(
     regs[reg_pc] += 1;
     return Status.running;
 }
+
+const std = @import("std");
+const testing = std.testing;
+
+test "verified_evm_mem: haltError, chargeGas, and chargeGasAndGrowMem bounds & zero-fill" {
+    var regs: [reg_count]u64 = @splat(0);
+    regs[reg_gas] = 100;
+    regs[reg_mem_cap] = 128;
+    var mem: [128]u8 = @splat(0xAA);
+
+    try testing.expect(chargeGas(&regs, 40));
+    try testing.expectEqual(@as(u64, 60), regs[reg_gas]);
+    try testing.expect(!chargeGas(&regs, 61));
+    try testing.expectEqual(@as(u64, 0), regs[reg_gas]);
+
+    regs[reg_gas] = 50;
+    try testing.expectEqual(Status.invalid_jump, haltError(&regs, Status.invalid_jump));
+    try testing.expectEqual(@as(u64, 0), regs[reg_gas]);
+
+    // Size 0 never expands memory even for huge offset.
+    regs[reg_gas] = 100;
+    try testing.expectEqual(Status.running, chargeGasAndGrowMem(&regs, &mem, 3, std.math.maxInt(u256), 0));
+    try testing.expectEqual(@as(u64, 0), regs[reg_mem_len]);
+    try testing.expectEqual(@as(u64, 97), regs[reg_gas]);
+
+    // Grow to 33 bytes -> rounds up to 64 bytes (2 words, growth gas = 6), zero-fills [0..64).
+    try testing.expectEqual(Status.running, chargeGasAndGrowMem(&regs, &mem, 3, 1, 32));
+    try testing.expectEqual(@as(u64, 64), regs[reg_mem_len]);
+    try testing.expectEqual(@as(u64, 97 - 3 - 6), regs[reg_gas]);
+    for (mem[0..64]) |b| try testing.expectEqual(@as(u8, 0), b);
+    try testing.expectEqual(@as(u8, 0xAA), mem[64]);
+
+    // Exceeding mem_cap returns mem_cap_exceeded without mutating gas or mem_len.
+    const gas_before = regs[reg_gas];
+    try testing.expectEqual(Status.mem_cap_exceeded, chargeGasAndGrowMem(&regs, &mem, 3, 100, 32));
+    try testing.expectEqual(gas_before, regs[reg_gas]);
+    try testing.expectEqual(@as(u64, 64), regs[reg_mem_len]);
+
+    // Insufficient gas for base + growth returns out_of_gas and zeroes gas without growing mem_len.
+    regs[reg_gas] = 5;
+    try testing.expectEqual(Status.out_of_gas, chargeGasAndGrowMem(&regs, &mem, 3, 96, 32));
+    try testing.expectEqual(@as(u64, 0), regs[reg_gas]);
+    try testing.expectEqual(@as(u64, 64), regs[reg_mem_len]);
+}
+
+test "verified_evm_mem: loadBeWord, storeBeWord, copyFromBufZeroPadded, and memmoveBytes overlap" {
+    var mem: [64]u8 = @splat(0);
+    const val: u256 = 0x0102030405060708_1112131415161718_2122232425262728_3132333435363738;
+    storeBeWord(&mem, 0, val);
+    try testing.expectEqual(val, loadBeWord(&mem, mem.len, 0, 32));
+    // Partial read past end zero-pads trailing bytes.
+    try testing.expectEqual(@as(u256, 0x37380000), loadBeWord(&mem, 32, 30, 4));
+    try testing.expectEqual(@as(u256, 0), loadBeWord(&mem, 32, 32, 32));
+
+    // copyFromBufZeroPadded with partial tail & out-of-bounds offset.
+    const src = [_]u8{ 0xde, 0xad, 0xbe, 0xef };
+    var dst: [8]u8 = @splat(0xff);
+    copyFromBufZeroPadded(&dst, 0, &src, src.len, 2, 6);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xbe, 0xef, 0, 0, 0, 0 }, dst[0..6]);
+    copyFromBufZeroPadded(&dst, 0, &src, src.len, std.math.maxInt(u256), 4);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0 }, dst[0..4]);
+
+    // memmoveBytes overlapping forward (dst > src) and backward (dst < src).
+    var buf = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    memmoveBytes(&buf, 2, 0, 4); // [1, 2, 1, 2, 3, 4, 7, 8]
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 1, 2, 3, 4, 7, 8 }, &buf);
+    memmoveBytes(&buf, 0, 2, 4); // [1, 2, 3, 4, 3, 4, 7, 8]
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 3, 4, 7, 8 }, &buf);
+}
+
+test "verified_evm_mem: stepMemory (MSTORE/MLOAD/MSTORE8/MCOPY/RETURN/REVERT) and stepDataOps" {
+    var regs: [reg_count]u64 = @splat(0);
+    var stack: [16]u256 = @splat(0);
+    var mem: [256]u8 = @splat(0);
+    const code = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 };
+    const calldata = [_]u8{ 0xca, 0xfe, 0xba, 0xbe };
+    const returndata = [_]u8{ 0xaa, 0xbb, 0xcc };
+
+    regs[reg_gas] = 10_000;
+    regs[reg_mem_cap] = mem.len;
+    regs[reg_code_len] = code.len;
+    regs[reg_calldata_len] = calldata.len;
+    regs[reg_returndata_len] = returndata.len;
+
+    // Stack underflow on MLOAD / MSTORE / MCOPY / RETURN.
+    try testing.expectEqual(Status.stack_underflow, stepMemory(0x51, &regs, &stack, &mem));
+    regs[reg_gas] = 10_000;
+    try testing.expectEqual(Status.stack_underflow, stepMemory(0x5e, &regs, &stack, &mem));
+
+    // MSTORE(0, 0xdeadbeef), MSTORE8(31, 0x42), MLOAD(0) -> 0xdeadbe42.
+    regs[reg_gas] = 10_000;
+    stack[0] = 0xdeadbeef;
+    stack[1] = 0;
+    regs[reg_sp] = 2;
+    try testing.expectEqual(Status.running, stepMemory(0x52, &regs, &stack, &mem));
+    try testing.expectEqual(@as(u64, 0), regs[reg_sp]);
+
+    stack[0] = 0x142;
+    stack[1] = 31;
+    regs[reg_sp] = 2;
+    try testing.expectEqual(Status.running, stepMemory(0x53, &regs, &stack, &mem));
+
+    stack[0] = 0;
+    regs[reg_sp] = 1;
+    try testing.expectEqual(Status.running, stepMemory(0x51, &regs, &stack, &mem));
+    try testing.expectEqual(@as(u256, 0xdeadbe42), stack[0]);
+
+    // MCOPY(dst=32, src=0, len=32), then RETURN(32, 32).
+    stack[0] = 32; // len
+    stack[1] = 0; // src
+    stack[2] = 32; // dst
+    regs[reg_sp] = 3;
+    try testing.expectEqual(Status.running, stepMemory(0x5e, &regs, &stack, &mem));
+    try testing.expectEqual(@as(u256, 0xdeadbe42), loadBeWord(&mem, regs[reg_mem_len], 32, 32));
+
+    stack[0] = 32; // size
+    stack[1] = 32; // offset
+    regs[reg_sp] = 2;
+    try testing.expectEqual(Status.ret, stepMemory(0xf3, &regs, &stack, &mem));
+    try testing.expectEqual(@as(u64, 32), regs[reg_out_offset]);
+    try testing.expectEqual(@as(u64, 32), regs[reg_out_size]);
+
+    // stepDataOps: CALLDATASIZE, CALLDATALOAD, RETURNDATASIZE, RETURNDATACOPY (ok + OOB wraparound).
+    regs[reg_sp] = 0;
+    try testing.expectEqual(Status.running, stepDataOps(0x36, &regs, &stack, &mem, &code, &calldata, &returndata));
+    try testing.expectEqual(@as(u256, calldata.len), stack[0]);
+
+    stack[0] = 0;
+    regs[reg_sp] = 1;
+    try testing.expectEqual(Status.running, stepDataOps(0x35, &regs, &stack, &mem, &code, &calldata, &returndata));
+    try testing.expectEqual(@as(u256, 0xcafebabe) << (28 * 8), stack[0]);
+
+    // RETURNDATACOPY ok: dst=64, src_off=0, size=3
+    stack[0] = 3;
+    stack[1] = 0;
+    stack[2] = 64;
+    regs[reg_sp] = 3;
+    try testing.expectEqual(Status.running, stepDataOps(0x3e, &regs, &stack, &mem, &code, &calldata, &returndata));
+    try testing.expectEqualSlices(u8, &returndata, mem[64..67]);
+
+    // RETURNDATACOPY OOB: src_off=2, size=2 (> 3) -> out_of_bounds with 0 gas.
+    stack[0] = 2;
+    stack[1] = 2;
+    stack[2] = 64;
+    regs[reg_sp] = 3;
+    try testing.expectEqual(Status.out_of_bounds, stepDataOps(0x3e, &regs, &stack, &mem, &code, &calldata, &returndata));
+    try testing.expectEqual(@as(u64, 0), regs[reg_gas]);
+}

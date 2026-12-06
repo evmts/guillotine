@@ -281,21 +281,23 @@ pub const MinimalFrame = struct {
         return self.memoryExpansionCost(max_end);
     }
 
-    /// Calculate gas cost for external account operations (EIP-150 aware)
-    fn externalAccountGasCost(self: *Self, address: Address) !u64 {
+    /// Calculate gas cost for external account operations (Yellow Paper / EIP-150 / EIP-1884 / EIP-2929)
+    fn externalAccountGasCost(self: *Self, opcode: u8, address: Address) !u64 {
         const evm = self.getEvm();
 
         if (self.hardfork.isAtLeast(.BERLIN)) {
-            // Post-Berlin: Cold/warm access pattern
+            // Post-Berlin: Cold/warm access pattern (EIP-2929)
             @branchHint(.likely);
             return try evm.access_address(address);
-        } else if (self.hardfork.isAtLeast(.TANGERINE_WHISTLE)) {
-            // Post-EIP-150, Pre-Berlin: Fixed higher cost
-            return GasConstants.GasExtStep;
-        } else {
-            // Pre-EIP-150: Lower cost
-            return GasConstants.GasQuickStep;
         }
+        const tangerine = self.hardfork.isAtLeast(.TANGERINE_WHISTLE);
+        const istanbul = self.hardfork.isAtLeast(.ISTANBUL);
+        return switch (opcode) {
+            0x31 => if (istanbul) 700 else if (tangerine) 400 else 20, // BALANCE
+            0x3b, 0x3c => if (tangerine) 700 else 20, // EXTCODESIZE, EXTCODECOPY
+            0x3f => if (istanbul) 700 else 400, // EXTCODEHASH (Constantinople+)
+            else => if (tangerine) GasConstants.GasExtStep else 20,
+        };
     }
 
     /// Calculate SELFDESTRUCT gas cost (EIP-150 aware)
@@ -934,8 +936,8 @@ pub const MinimalFrame = struct {
                 }
                 const addr = Address{ .bytes = addr_bytes };
 
-                // EIP-150/EIP-2929: hardfork-aware account access cost
-                const access_cost = try self.externalAccountGasCost(addr);
+                // EIP-150/EIP-1884/EIP-2929: hardfork-aware account access cost
+                const access_cost = try self.externalAccountGasCost(0x31, addr);
                 try self.consumeGas(access_cost);
                 const balance = evm.get_balance(addr);
                 try self.pushStack(balance);
@@ -1741,7 +1743,7 @@ pub const MinimalFrame = struct {
                 const ext_addr = primitives.Address.fromU256(try self.popStack());
 
                 // EIP-150/EIP-2929: hardfork-aware account access cost
-                const access_cost = try self.externalAccountGasCost(ext_addr);
+                const access_cost = try self.externalAccountGasCost(0x3b, ext_addr);
                 try self.consumeGas(access_cost);
 
                 try self.pushStack(evm.get_code(ext_addr).len);
@@ -1756,7 +1758,7 @@ pub const MinimalFrame = struct {
                 const size = try self.popStack();
 
                 // EIP-150/EIP-2929: the account access is charged whatever the size.
-                const access_cost = try self.externalAccountGasCost(ext_addr);
+                const access_cost = try self.externalAccountGasCost(0x3c, ext_addr);
                 try self.copyToMemory(evm.get_code(ext_addr), dest_offset, offset, size, access_cost);
                 self.pc += 1;
             },
@@ -1768,8 +1770,8 @@ pub const MinimalFrame = struct {
 
                 const ext_addr = primitives.Address.fromU256(try self.popStack());
 
-                // EIP-150/EIP-2929: hardfork-aware account access cost
-                const access_cost = try self.externalAccountGasCost(ext_addr);
+                // EIP-150/EIP-1884/EIP-2929: hardfork-aware account access cost
+                const access_cost = try self.externalAccountGasCost(0x3f, ext_addr);
                 try self.consumeGas(access_cost);
 
                 // EIP-1052: 0 for an account that does not exist or is empty (EIP-161),

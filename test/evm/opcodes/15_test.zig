@@ -1,184 +1,30 @@
 const std = @import("std");
-const evm = @import("evm");
-const primitives = @import("voltaire");
 const common = @import("common.zig");
 
 fn run_iszero_test(allocator: std.mem.Allocator, value: u256, expected: u256) !void {
-    _ = expected; // TODO: Use when stack comparison is re-enabled
-    // Build bytecode: PUSH value, ISZERO
-    var bytecode = try std.ArrayList(u8).initCapacity(allocator, 0);
-    defer bytecode.deinit(allocator);
-    
-    // PUSH value
-    try bytecode.append(allocator, 0x7f); // PUSH32
-    var value_bytes: [32]u8 = undefined;
-    std.mem.writeInt(u256, &value_bytes, value, .big);
-    try bytecode.appendSlice(allocator, &value_bytes);
-    
-    // ISZERO
-    try bytecode.append(allocator, 0x15);
-    
-    // Setup Guillotine EVM
-    var database = evm.Database.init(allocator);
-    defer database.deinit();
-    
-    const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
-    const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
-    const code_hash = try database.set_code(bytecode.items);
-    
-    try database.set_account(contract_address.bytes, .{
-        .balance = 0,
-        .nonce = 0,
-        .code_hash = code_hash,
-        .storage_root = @as([32]u8, @splat(0)),
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try common.appendPushU256(allocator, &buf, value);
+    try buf.append(allocator, 0x15);
+    try common.appendReturnTop32(allocator, &buf);
+    _ = try common.expectDifferential(allocator, buf.items, .{
+        .expected_success = true,
+        .expected_word = expected,
     });
-    
-    try database.set_account(caller_address.bytes, .{
-        .balance = std.math.maxInt(u256),
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    });
-    
-    const block_info = evm.BlockInfo{
-        .chain_id = 1,
-        .number = 20_000_000,
-        .timestamp = 1_800_000_000,
-        .difficulty = 0,
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 7,
-        .prev_randao = @as([32]u8, @splat(0)),
-        .blob_base_fee = 1000000000,
-        .blob_versioned_hashes = &.{},
-    };
-
-    const tx_context = evm.TransactionContext{
-        .gas_limit = 1_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
-
-    );
-    defer guillotine_evm.deinit();
-    
-    const call_params = evm.CallParams{
-        .call = .{
-            .caller = caller_address,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 1_000_000,
-        },
-    };
-    
-    var guillotine_result = guillotine_evm.call(call_params);
-    defer guillotine_result.deinit(allocator);
 }
 
 fn run_iszero_test_with_jump(allocator: std.mem.Allocator, value: u256, expected: u256) !void {
-    _ = expected; // TODO: Use when stack comparison is re-enabled
-    // Build bytecode with JUMP to prevent opcode fusion: PUSH value, PUSH dest, JUMP, JUMPDEST, ISZERO
-    var bytecode = try std.ArrayList(u8).initCapacity(allocator, 0);
-    defer bytecode.deinit(allocator);
-    
-    // PUSH value
-    try bytecode.append(allocator, 0x7f); // PUSH32
-    var value_bytes: [32]u8 = undefined;
-    std.mem.writeInt(u256, &value_bytes, value, .big);
-    try bytecode.appendSlice(allocator, &value_bytes);
-    
-    // PUSH destination (JUMPDEST is at position 36: PUSH32_op(1) + data(32) + PUSH1_op(1) + data(1) + JUMP_op(1) = 36)
-    try bytecode.append(allocator, 0x60); // PUSH1
-    try bytecode.append(allocator, 36);
-    
-    // JUMP
-    try bytecode.append(allocator, 0x56);
-    
-    // JUMPDEST
-    try bytecode.append(allocator, 0x5b);
-    
-    // ISZERO
-    try bytecode.append(allocator, 0x15);
-    
-    // Setup and execute (same as regular test)
-    var database = evm.Database.init(allocator);
-    defer database.deinit();
-    
-    const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
-    const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
-    const code_hash = try database.set_code(bytecode.items);
-    
-    try database.set_account(contract_address.bytes, .{
-        .balance = 0,
-        .nonce = 0,
-        .code_hash = code_hash,
-        .storage_root = @as([32]u8, @splat(0)),
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(allocator);
+    try common.appendPushU256(allocator, &buf, value);
+    const jump_dest: u8 = @intCast(buf.items.len + 3);
+    try buf.appendSlice(allocator, &[_]u8{ 0x60, jump_dest, 0x56, 0x5b });
+    try buf.append(allocator, 0x15);
+    try common.appendReturnTop32(allocator, &buf);
+    _ = try common.expectDifferential(allocator, buf.items, .{
+        .expected_success = true,
+        .expected_word = expected,
     });
-    
-    try database.set_account(caller_address.bytes, .{
-        .balance = std.math.maxInt(u256),
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)),
-        .storage_root = @as([32]u8, @splat(0)),
-    });
-    
-    const block_info = evm.BlockInfo{
-        .chain_id = 1,
-        .number = 20_000_000,
-        .timestamp = 1_800_000_000,
-        .difficulty = 0,
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 7,
-        .prev_randao = @as([32]u8, @splat(0)),
-        .blob_base_fee = 1000000000,
-        .blob_versioned_hashes = &.{},
-    };
-
-    const tx_context = evm.TransactionContext{
-        .gas_limit = 1_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
-
-    );
-    defer guillotine_evm.deinit();
-    
-    const call_params = evm.CallParams{
-        .call = .{
-            .caller = caller_address,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{},
-            .gas = 1_000_000,
-        },
-    };
-    
-    var guillotine_result = guillotine_evm.call(call_params);
-    defer guillotine_result.deinit(allocator);
 }
 
 test "ISZERO: zero value" {
@@ -274,80 +120,8 @@ test "ISZERO: half-filled patterns" {
 }
 
 test "opcode 0x15 differential test" {
-    const allocator = std.testing.allocator;
-    
-    // Build bytecode for this opcode
-    const bytecode = try common.build_bytecode(allocator, 0x15);
-    defer allocator.free(bytecode);
-    
-    // Setup Guillotine EVM
-    var database = evm.Database.init(allocator);
-    defer database.deinit();
-    
-    const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
-    const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
-    // Set the bytecode on the contract account
-    const code_hash = try database.set_code(bytecode);
-    
-    try database.set_account(contract_address.bytes, .{
-        .balance = 0,
-        .nonce = 0,
-        .code_hash = code_hash,
-        .storage_root = @as([32]u8, @splat(0)),
+    _ = try common.expectOpcodeDifferential(std.testing.allocator, 0x15, .{
+        .expected_success = true,
+        .expected_word = 1,
     });
-    
-    // Set up caller as EOA with balance
-    try database.set_account(caller_address.bytes, .{
-        .balance = std.math.maxInt(u256),
-        .nonce = 0,
-        .code_hash = @as([32]u8, @splat(0)), // Empty code hash for EOA
-        .storage_root = @as([32]u8, @splat(0)),
-    });
-    
-    const block_info = evm.BlockInfo{
-        .chain_id = 1,
-        .number = 20_000_000,
-        .timestamp = 1_800_000_000,
-        .difficulty = 0,
-        .gas_limit = 1_000_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .base_fee = 7,
-        .prev_randao = @as([32]u8, @splat(0)),
-        .blob_base_fee = 1000000000,
-        .blob_versioned_hashes = &.{},
-    };
-
-    const tx_context = evm.TransactionContext{
-        .gas_limit = 1_000_000,
-        .coinbase = primitives.ZERO_ADDRESS,
-        .chain_id = 1,
-        .allow_gas_price_below_base_fee = true,
-    };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
-
-    );
-    defer guillotine_evm.deinit();
-    
-    // Execute with Guillotine using call
-    const call_params = evm.CallParams{
-        .call = .{
-            .caller = caller_address,
-            .to = contract_address,
-            .value = 0,
-            .input = &.{}, // Empty input - code is on the account
-            .gas = 1_000_000,
-        },
-    };
-    
-    var guillotine_result = guillotine_evm.call(call_params);
-    defer guillotine_result.deinit(allocator);
 }
