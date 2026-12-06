@@ -1283,11 +1283,16 @@ pub fn build(b: *std.Build) void {
         const fuzz_fast_step = b.step("test-fuzz-fast", "Run all Zig fuzz targets in ReleaseFast to exercise untraced fast paths");
         fuzz_fast_step.dependOn(&run_fuzz_fast_tests.step);
 
-        // Standalone multi-threaded cross-platform fuzz campaign runner (macOS + Linux)
+        // Standalone multi-threaded cross-platform fuzz campaign runner (macOS + Linux).
+        // Shards (`-Dfuzz-suite=core|evm|ffi|l2|chains`) keep ReleaseSafe compilation
+        // well within 16 GiB GitHub hosted runners; `-Dfuzz-suite=all` (default) compiles every target.
+        const FuzzSuite = enum { all, core, evm, ffi, l2, chains };
+        const fuzz_suite = b.option(FuzzSuite, "fuzz-suite", "Fuzz campaign shard: all (default), core, evm, ffi, l2, or chains") orelse .all;
         const fuzz_chain = b.option([]const u8, "chain", "Optional single chain slug for fuzz-campaign-chains (e.g. -Dchain=polygon)");
         const fuzz_campaign_options = b.addOptions();
-        fuzz_campaign_options.addOption(bool, "chains_only", false);
-        fuzz_campaign_options.addOption([]const u8, "chain_filter", "");
+        fuzz_campaign_options.addOption(FuzzSuite, "suite", fuzz_suite);
+        fuzz_campaign_options.addOption(bool, "chains_only", fuzz_suite == .chains);
+        fuzz_campaign_options.addOption([]const u8, "chain_filter", fuzz_chain orelse "");
 
         const fuzz_campaign_exe = b.addExecutable(.{
             .name = "guillotine-fuzz-campaign",
@@ -1321,6 +1326,7 @@ pub fn build(b: *std.Build) void {
 
         // Fast chains-only havoc fuzz campaign runner (skips non-chain fuzz modules; pass -Dchain=<slug> for O(1) compile)
         const fuzz_campaign_chains_options = b.addOptions();
+        fuzz_campaign_chains_options.addOption(FuzzSuite, "suite", .chains);
         fuzz_campaign_chains_options.addOption(bool, "chains_only", true);
         fuzz_campaign_chains_options.addOption([]const u8, "chain_filter", fuzz_chain orelse "");
 

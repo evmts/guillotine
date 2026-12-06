@@ -1725,3 +1725,93 @@ fn fallible_reservation_rejects_capacity_overflow() {
     assert!(reserved::<BlsG2Affine>(usize::MAX).is_err());
     assert!(reserved::<u8>(0).unwrap().is_empty());
 }
+
+#[test]
+fn randomized_adversarial_ffi_fuzz_across_all_16_exports() {
+    assert_eq!(bn254_init(), 0);
+    assert_eq!(bn254_ecmul_output_size(), 64);
+    assert_eq!(bn254_ecpairing_output_size(), 32);
+    assert_eq!(bls12_381_g1_output_size(), 128);
+    assert_eq!(bls12_381_pairing_output_size(), 32);
+    assert_eq!(bls12_381_g2_output_size(), 256);
+
+    // Deterministic xorshift64* PRNG so CI is 100% reproducible while testing 1,500+
+    // adversarial lengths, null pointers, truncated buffers, and malformed curve points.
+    let mut state: u64 = 0x517cc1b727220a95;
+    let mut next_u64 = || -> u64 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545f4914f6cdd1d)
+    };
+
+    let mut in_buf = [0u8; 768];
+    let mut out_buf = [0u8; 256];
+
+    for iter in 0..1500usize {
+        let len_choices = [0usize, 1, 31, 63, 64, 95, 96, 128, 160, 192, 256, 288, 384, 512, 768];
+        let in_len = if iter % 3 == 0 {
+            len_choices[(next_u64() as usize) % len_choices.len()]
+        } else {
+            (next_u64() as usize) % (in_buf.len() + 1)
+        };
+        for chunk in in_buf[..in_len].chunks_mut(8) {
+            let v = next_u64().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+        // Bias some inputs toward near-zero / canonical-padded values to probe curve membership checks.
+        if iter % 5 == 0 && in_len >= 16 {
+            for b in in_buf[..16].iter_mut() {
+                *b = 0;
+            }
+        }
+        let out_len = if iter % 7 == 0 {
+            (next_u64() as usize) % 64 // intentionally undersized output buffer
+        } else {
+            out_buf.len()
+        };
+        let in_ptr = if iter % 19 == 0 {
+            std::ptr::null()
+        } else {
+            in_buf.as_ptr()
+        };
+        let out_ptr = if iter % 23 == 0 {
+            std::ptr::null_mut()
+        } else {
+            out_buf.as_mut_ptr()
+        };
+
+        unsafe {
+            let _ = bn254_ecmul_validate_input(in_ptr, in_len as c_uint);
+            let _ = bn254_ecpairing_validate_input(in_ptr, in_len as c_uint);
+            let _ = bn254_ecmul(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+            let _ = bn254_ecpairing(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+            let _ = bls12_381_g1_add(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+            let _ = bls12_381_g1_mul(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+            let _ = bls12_381_g1_multiexp(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+            let _ = bls12_381_pairing(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+            let _ = bls12_381_g2_add(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+            let _ = bls12_381_g2_mul(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+            let _ = bls12_381_g2_multiexp(in_ptr, in_len as c_uint, out_ptr, out_len as c_uint);
+        }
+    }
+
+    // Algebraic sanity: BN254 0 * G == O, 1 * G == G, empty pairing == 1.
+    let mut mul_in = [0u8; 96];
+    mul_in[31] = 1;
+    mul_in[63] = 2;
+    let mut mul_out = [0xffu8; 64];
+    let rc0 = unsafe { bn254_ecmul(mul_in.as_ptr(), 96, mul_out.as_mut_ptr(), 64) };
+    assert_eq!(rc0, 0);
+    assert_eq!(mul_out, [0u8; 64]);
+
+    mul_in[95] = 1;
+    let rc1 = unsafe { bn254_ecmul(mul_in.as_ptr(), 96, mul_out.as_mut_ptr(), 64) };
+    assert_eq!(rc1, 0);
+    assert_eq!(&mul_out[..64], &mul_in[..64]);
+
+    let mut pair_out = [0u8; 32];
+    let rcp = unsafe { bn254_ecpairing(in_buf.as_ptr(), 0, pair_out.as_mut_ptr(), 32) };
+    assert_eq!(rcp, 0);
+    assert_eq!(pair_out[31], 1);
+}

@@ -164,10 +164,11 @@ pub fn fuzzSmallStackOverflow(_: void, input: []const u8) !void {
 }
 
 pub fn fuzzBorrowedStack(_: void, input: []const u8) !void {
-    // Exercise pre-validated *_unsafe fast paths & LIFO slice invariants against a reference model
+    // Exercise borrowed-buffer initialization (zero heap alloc for stack buffer)
+    // plus pre-validated *_unsafe fast paths & LIFO slice invariants against a reference model.
     const allocator = fuzz_alloc.get();
-    var stack = try SmallStack.init(allocator, null);
-    defer stack.deinit(allocator);
+    var backing: [SmallStack.buffer_len]u256 align(64) = undefined;
+    var stack = SmallStack.initBorrowed(&backing);
 
     var model = std.ArrayList(u256).empty;
     defer model.deinit(allocator);

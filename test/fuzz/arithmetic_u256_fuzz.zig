@@ -560,3 +560,41 @@ test "arithmetic_u256: MULMOD and PUSH+DIV boundary grid" {
         }
     }
 }
+
+/// Fuzz Osaka CLZ (0x1e, EIP-7939) across random and single-bit boundary words:
+/// fusion-ON vs fusion-OFF must agree with `@clz(val)` and spend exact gas.
+pub fn fuzzOsakaClzOracle(_: void, input: []const u8) !void {
+    if (input.len == 0) return;
+    const allocator = fuzz_alloc.get();
+
+    const val: u256 = if ((input[0] & 0x80) != 0) blk: {
+        const bit_pos: u8 = input[0] & 0x7f;
+        const shift: u8 = if (input.len >= 2 and (input[1] & 1) != 0) bit_pos + 128 else bit_pos;
+        break :blk @as(u256, 1) << shift;
+    } else decodeWord(input, 0);
+
+    var code = std.ArrayList(u8).empty;
+    defer code.deinit(allocator);
+    try appendPush32(&code, allocator, val);
+    try code.append(allocator, 0x1e); // CLZ
+    try appendReturnTop(&code, allocator);
+
+    const out = try runAndCompareWord(allocator, code.items);
+    const expected: u256 = @clz(val);
+    try std.testing.expectEqual(expected, out.word);
+    // 21_000 intrinsic + PUSH32(3) + CLZ(5) + PUSH1(3) + MSTORE(3) + mem(3) + PUSH1(3) + PUSH1(3) + RETURN(0) = 21_023
+    try std.testing.expectEqual(@as(u64, 1_000_000 - 21_023), out.gas_left);
+}
+
+test "fuzz Osaka CLZ opcode (0x1e) vs @clz reference oracle" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzOsakaClzOracle), .{
+        .corpus = &.{
+            &.{0},
+            &.{1},
+            &.{21},
+            &.{ 0x80, 0 },
+            &.{ 0xff, 1 },
+            &.{ 0x7f, 0xaa, 0xbb, 0xcc },
+        },
+    });
+}

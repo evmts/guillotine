@@ -7,11 +7,12 @@ Guillotine's fuzzing architecture is designed to guarantee **correctness** (not 
 | Layer | Engine | Runs On | Command |
 | :--- | :--- | :--- | :--- |
 | **Zig Core Corpus & Leak Suite** | `std.testing.fuzz` + `std.testing.allocator` | macOS & Linux | `zig build test-fuzz` |
-| **Zig LLVM Coverage-Guided Fuzzer** | `zig build test-fuzz --fuzz` (`-ffuzz`) | Ubuntu / Linux (`nyc-01` Latitude) | `./scripts/fuzz-remote-linux.sh --mode=zig-fuzz` |
+| **Zig LLVM Coverage-Guided Fuzzer** | `zig build test-fuzz --fuzz` (`-ffuzz`) | Ubuntu / Linux (`nyc-01` / `nyc-02` Latitude) | `./scripts/fuzz-remote-linux.sh --mode=zig-fuzz` |
 | **Zig Multi-Threaded Campaign** | Structure-aware + havoc mutator (`fuzz_campaign.zig`) | macOS & Linux | `zig build fuzz-campaign -- --seconds=60 --threads=8` |
+| **Crash Replay** | Deterministic one-command artifact replay (`--replay` / `--replay-dir`) | macOS & Linux | `zig build fuzz-campaign -- --replay-dir=.fuzz-crashes` |
 | **Rust Arkworks FFI (`lib/ark`)** | Property & adversarial FFI fuzzer | macOS & Linux | `cargo test -p bn254_wrapper` |
 | **TypeScript SDK (`@tevm/guillotine`)** | Effect-Fuzz-style tape + feedback + shrinker (`engine.ts`) | macOS & Linux (Bun) | `cd sdks/typescript && bun run test:fuzz` |
-| **Bare-Metal Latitude Server** | Turnkey sync + 48-core Linux fuzzing | `nyc-01` (Ubuntu 24.04) | `./scripts/fuzz-remote-linux.sh --seconds=300 --threads=32` |
+| **Bare-Metal Latitude Server** | Turnkey sync + 48-core Linux fuzzing (`--host=auto` balances `nyc-01`/`nyc-02`) | `nyc-01` / `nyc-02` (Ubuntu 24.04) | `./scripts/fuzz-remote-linux.sh --seconds=300 --threads=32` |
 
 ## Zig Fuzz Targets (`test/fuzz/`)
 
@@ -38,34 +39,46 @@ Guillotine's fuzzing architecture is designed to guarantee **correctness** (not 
 21. **`base_native_fuzz.zig`** — Base Native Stateful Precompiles (`Beryl`, `Cobalt`, `Denim`): custom `abi.zig` codec, `ActivationRegistry` & `DELEGATECALL`/static routing, `B20Factory`/`B20Token` stateful ERC-20 supply/allowance/role/pause conservation + adversarial calldata, `PolicyRegistry` V1–V3 (composite & inverted IDs), and `TxContext`/`NonceManager`.
 22. **`memory_oom_audit_fuzz.zig`** — Exhaustive `std.testing.FailingAllocator` OOM injection sweeps across `SlabPool`, `GrowingArenaAllocator`, `keccak_cache`, `HashBuilder`, `ProofNodes`, `CompactBranchNode`, `state_root.trieRoot`, `Database.simulate()`, `Journal`, `ConnectionPool`, `ProviderConfig`, `BoundedAllocatingWriter`, `JsonRpc*`, Base native `Context`, `BytecodeStats`, `dispatch_pretty_print`, `CallTracer`, `jit.analysis`, `MVMemory`, and `FrameTxState`.
 23. **`chains/polygon_fuzz.zig`** — Multi-chain Polygon PoS (`137`/`80002`) fuzz targets (`4` targets, registered via `chains/root.zig`): Bor hardfork schedules, PIP-58/75/79 EIP-1559 fee math, `BurntContract` wei conservation, and differential comptime `EvmProfile` parity.
+24. **`calls_eip161_eip3860_fuzz.zig`** — Multi-contract `CALL`/`DELEGATECALL`/`STATICCALL` cold-warm OOG + EIP-161 empty-account pruning + RIPEMD-160 (`0x03`) revert exemption + EIP-3860 `49150..49154` boundary 4-way differential fuzzer (`Tier0`, `Tier1Fused`, `Tier1Unfused`, `MinimalEvm`) with full MPT `get_state_root()` equivalence.
 
 ## Running Locally (macOS or Linux)
 
 ```bash
-# 1. Run all 23 Zig std.testing.fuzz modules (144 test blocks) over seed corpora with strict leak checking
+# 1. Run all 24 Zig std.testing.fuzz modules over seed corpora with strict leak checking
 zig build test-fuzz
 
-# 1b. Run all 23 modules in ReleaseFast to exercise `!N.traced` untraced fast paths
+# 1b. Run all 24 modules in ReleaseFast to exercise `!N.traced` untraced fast paths
 zig build test-fuzz-fast
 
-# 2. Run multi-threaded structure-aware + havoc mutational fuzz campaign (120 targets, macOS & Linux)
+# 2. Run multi-threaded structure-aware + havoc mutational fuzz campaign (128 targets, macOS & Linux)
 zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8
+
+# 2b. Build and run a single shard (`core`, `evm`, `ffi`, `l2`, or `chains`) for faster compiles and bounded RAM
+zig build fuzz-campaign -Doptimize=ReleaseSafe -Dfuzz-suite=core -- --seconds=30 --threads=8
+zig build fuzz-campaign -Doptimize=ReleaseSafe -Dfuzz-suite=evm -- --seconds=30 --threads=8
+zig build fuzz-campaign -Doptimize=ReleaseSafe -Dfuzz-suite=ffi -- --seconds=30 --threads=8
+zig build fuzz-campaign -Doptimize=ReleaseSafe -Dfuzz-suite=l2 -- --seconds=30 --threads=8
+zig build fuzz-campaign-chains -Doptimize=ReleaseSafe -- --seconds=30 --threads=8
 
 # 3. Filter to a specific subsystem
 zig build fuzz-campaign -- --seconds=30 --threads=4 --target=differential
 
-# 4. Run Rust BN254/BLS12-381 FFI fuzz tests
+# 4. Deterministically replay a saved crash artifact (target inferred from filename prefix, or override with --target=<name>)
+zig build fuzz-campaign -Doptimize=ReleaseSafe -- --replay=.fuzz-crashes/<target>_seed<S>_iter<I>.bin
+zig build fuzz-campaign -Doptimize=ReleaseSafe -- --replay-dir=.fuzz-crashes
+
+# 5. Run Rust BN254/BLS12-381 FFI fuzz tests (including randomized adversarial FFI across all 16 exports)
 cargo test -p bn254_wrapper
 
-# 5. Run TypeScript SDK feedback-guided mutational + shrinking fuzz tests
+# 6. Run TypeScript SDK feedback-guided mutational + shrinking fuzz tests
 zig build shared -Doptimize=ReleaseFast
 (cd sdks/typescript && bun run test:fuzz)
 (cd sdks/typescript && bun run fuzz -- --executions=5000)
 ```
 
-## Running Native LLVM Coverage-Guided `--fuzz` on Ubuntu / Latitude (`nyc-01`)
+## Running Native LLVM Coverage-Guided `--fuzz` on Ubuntu / Latitude (`nyc-01` / `nyc-02`)
 
-Zig's `--fuzz` flag requires Linux ELF debug info. Use the remote runner script to execute native coverage-guided fuzzing on our 48-core bare-metal Ubuntu Latitude server (`nyc-01`):
+Zig's `--fuzz` flag requires Linux ELF debug info. Use the remote runner script to execute native coverage-guided fuzzing on our 48-core bare-metal Ubuntu Latitude servers (`--host=auto` picks the least-loaded host via `best-host`):
 
 ```bash
 # Run full suite (Zig corpus + multi-threaded campaign + LLVM --fuzz + Rust + TypeScript)
@@ -77,5 +90,5 @@ Zig's `--fuzz` flag requires Linux ELF debug info. Use the remote runner script 
 
 ## Crash Artifacts & Reproducibility
 
-- **Zig `fuzz-campaign`**: Saves reproducing raw bytes to `.fuzz-crashes/<target>_seed<S>_iter<I>.bin` and prints the hex payload and seed.
+- **Zig `fuzz-campaign`**: Saves reproducing raw bytes to `.fuzz-crashes/<target>_seed<S>_iter<I>.bin` and prints the hex payload, seed, and exact `--replay=...` command. Replay a single artifact with `--replay=<path>` or a whole corpus directory with `--replay-dir=.fuzz-crashes`.
 - **TypeScript SDK fuzzer**: Automatically delta-shrinks failing inputs to minimal counterexamples and prints a deterministic `gfuzz1:...` replay token.

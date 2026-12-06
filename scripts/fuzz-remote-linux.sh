@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Run Guillotine's coverage-guided Zig `--fuzz` suite, multi-threaded fuzz campaign,
 # Rust BN254/BLS12-381 fuzz tests, and TypeScript SDK fuzz suite on an Ubuntu/Linux
-# bare-metal Latitude host (default: `nyc-01`, 48 cores / 251 GiB RAM).
+# bare-metal Latitude host (`nyc-01` or `nyc-02`, 48 cores / 251 GiB RAM).
 #
-# Why Linux? Zig 0.15.x native `--fuzz` (LLVM coverage-guided in-process fuzzing)
+# Why Linux? Zig 0.17.1 native `--fuzz` (LLVM coverage-guided in-process fuzzing)
 # requires ELF debug info and runs natively on Linux (fails with InvalidElfMagic on macOS).
 #
 # Usage:
-#   ./scripts/fuzz-remote-linux.sh                    # default: nyc-01, 60s campaign + --fuzz smoke
-#   ./scripts/fuzz-remote-linux.sh --host=nyc-01 --seconds=300 --threads=32 --mode=all
+#   ./scripts/fuzz-remote-linux.sh                    # default: auto host (nyc-01/nyc-02), 60s campaign + --fuzz smoke
+#   ./scripts/fuzz-remote-linux.sh --host=nyc-02 --seconds=300 --threads=32 --mode=all
 #   ./scripts/fuzz-remote-linux.sh --mode=zig-fuzz --filter="fuzz differential" --seconds=120
 #   ./scripts/fuzz-remote-linux.sh --mode=campaign --seconds=600 --threads=40
 
 set -euo pipefail
 
-HOST="${FUZZ_HOST:-nyc-01}"
+HOST="${FUZZ_HOST:-auto}"
 REMOTE_DIR="${FUZZ_REMOTE_DIR:-~/guillotine-fuzz}"
 SECONDS_BUDGET="${FUZZ_SECONDS:-60}"
 THREADS="${FUZZ_THREADS:-16}"
@@ -32,7 +32,7 @@ for arg in "$@"; do
     --filter=*) FILTER="${arg#--filter=}" ;;
     --zig-version=*) ZIG_VERSION="${arg#--zig-version=}" ;;
     --help|-h)
-      echo "Usage: $0 [--host=nyc-01] [--seconds=60] [--threads=16] [--mode=all|zig-fuzz|campaign|rust|ts] [--filter=PATTERN]"
+      echo "Usage: $0 [--host=auto|nyc-01|nyc-02] [--seconds=60] [--threads=16] [--mode=all|zig-fuzz|campaign|rust|ts] [--filter=PATTERN]"
       exit 0
       ;;
     *)
@@ -41,6 +41,18 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+if [ "${HOST}" = "auto" ]; then
+  if [ -x "$HOME/.vibe-orch/bin/best-host" ]; then
+    BEST="$("$HOME/.vibe-orch/bin/best-host" 2>/dev/null || true)"
+    case "${BEST}" in
+      *nyc2*|*nyc-02*) HOST="nyc-02" ;;
+      *) HOST="nyc-01" ;;
+    esac
+  else
+    HOST="nyc-01"
+  fi
+fi
 
 echo "[fuzz-remote] host=${HOST} remote_dir=${REMOTE_DIR} mode=${MODE} seconds=${SECONDS_BUDGET} threads=${THREADS}"
 
@@ -62,7 +74,8 @@ rsync -az --delete \
   --exclude 'specs/execution-specs/' \
   ./ "${HOST}:${REMOTE_DIR}/"
 
-# 2. Ensure Zig 0.15.2 is installed in isolated ~/.local/opt/zig-${ZIG_VERSION} without touching host default zig
+# 2. Ensure Zig ${ZIG_VERSION} is available (prefer existing ~/.local/zig-${ZIG_VERSION} on nyc-01/nyc-02)
+set +e
 ssh "${HOST}" bash -s -- "${REMOTE_DIR}" "${ZIG_VERSION}" "${MODE}" "${SECONDS_BUDGET}" "${THREADS}" "${FILTER}" <<'REMOTE_EOF'
 set -euo pipefail
 REMOTE_DIR="$1"
@@ -74,15 +87,21 @@ FILTER="$6"
 
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:/usr/local/bin:$PATH"
 
-ZIG_OPT="$HOME/.local/opt/zig-x86_64-linux-${ZIG_VERSION}"
-ZIG_BIN="${ZIG_OPT}/zig"
-if [ ! -x "${ZIG_BIN}" ]; then
-  echo "[remote] installing Zig ${ZIG_VERSION} into ${ZIG_OPT}..."
-  mkdir -p "$HOME/.local/opt"
-  TARBALL="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-  curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${TARBALL}" -o "/tmp/${TARBALL}"
-  tar -xf "/tmp/${TARBALL}" -C "$HOME/.local/opt/"
-  rm -f "/tmp/${TARBALL}"
+if [ -x "$HOME/.local/zig-${ZIG_VERSION}/zig" ]; then
+  ZIG_BIN="$HOME/.local/zig-${ZIG_VERSION}/zig"
+elif [ -x "$HOME/zig-${ZIG_VERSION}/zig" ]; then
+  ZIG_BIN="$HOME/zig-${ZIG_VERSION}/zig"
+else
+  ZIG_OPT="$HOME/.local/opt/zig-x86_64-linux-${ZIG_VERSION}"
+  ZIG_BIN="${ZIG_OPT}/zig"
+  if [ ! -x "${ZIG_BIN}" ]; then
+    echo "[remote] installing Zig ${ZIG_VERSION} into ${ZIG_OPT}..."
+    mkdir -p "$HOME/.local/opt"
+    TARBALL="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/${TARBALL}" -o "/tmp/${TARBALL}"
+    tar -xf "/tmp/${TARBALL}" -C "$HOME/.local/opt/"
+    rm -f "/tmp/${TARBALL}"
+  fi
 fi
 
 echo "[remote] zig: $(${ZIG_BIN} version) | cpus: $(nproc) | host: $(hostname)"
@@ -110,7 +129,7 @@ run_zig_corpus() {
 run_zig_coverage_fuzz() {
   ensure_crypto_wrappers
   echo "[remote] === 2. Zig LLVM coverage-guided --fuzz (${SECONDS_BUDGET}s) ==="
-  # Zig 0.15.2 --fuzz runs continuously until interrupted; bound cleanly with timeout (exit 124 = clean timeout, no crash!)
+  # Zig 0.17.1 --fuzz runs continuously until interrupted; bound cleanly with timeout (exit 124 = clean timeout, no crash!)
   local filter_args=()
   if [ -n "${FILTER}" ]; then
     filter_args=(-Dtest-filter="${FILTER}")
@@ -177,3 +196,14 @@ case "${MODE}" in
     ;;
 esac
 REMOTE_EOF
+REMOTE_RC=$?
+set -e
+
+# 3. Pull back any saved crash artifacts so they can be reproduced locally with `--replay`
+if ssh "${HOST}" "[ -d ${REMOTE_DIR}/.fuzz-crashes ] && ls ${REMOTE_DIR}/.fuzz-crashes/*.bin >/dev/null 2>&1"; then
+  mkdir -p .fuzz-crashes
+  rsync -az "${HOST}:${REMOTE_DIR}/.fuzz-crashes/" .fuzz-crashes/
+  echo "[fuzz-remote] synced crash artifacts into .fuzz-crashes/ (reproduce with: zig build fuzz-campaign -- --replay-dir=.fuzz-crashes)"
+fi
+
+exit "${REMOTE_RC}"

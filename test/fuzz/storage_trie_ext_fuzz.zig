@@ -911,6 +911,19 @@ pub fn fuzzTrieProofsAndPathCodecAndCompactBranch(_: void, input: []const u8) an
                 const wrong: ?[]const u8 = if (expected == null) "unexpected" else null;
                 const invalid = try mt.verify_proof(root, k, proof_list, wrong);
                 try std.testing.expect(!invalid);
+
+                // Tampering any byte of a proof node MUST fail verification against `root`.
+                if (proof_list.len > 0 and proof_list[0].len > 0) {
+                    const tampered = try allocator.alloc([]const u8, proof_list.len);
+                    defer allocator.free(tampered);
+                    @memcpy(tampered, proof_list);
+                    const mutated_first = try allocator.dupe(u8, proof_list[0]);
+                    defer allocator.free(mutated_first);
+                    mutated_first[mutated_first.len - 1] ^= 0x01;
+                    tampered[0] = mutated_first;
+                    const forged_ok = mt.verify_proof(root, k, tampered, expected) catch false;
+                    try std.testing.expect(!forged_ok);
+                }
             }
 
             // Adversarial mutated RLP into `ProofNodes.verify`: bounded termination, zero leaks.
@@ -963,6 +976,14 @@ pub fn fuzzTrieProofsAndPathCodecAndCompactBranch(_: void, input: []const u8) an
             } else {
                 const h = state_root.keccak(&[_]u8{ mode, @as(u8, nibble) });
                 try compact.add_child(nibble, .{ .Hash = h }, true, true);
+            }
+        }
+        // Also exercise branch-node terminator `.value` (both Raw and Hash variants).
+        if (input.len >= 2 and (input[0] & 0x03) != 0) {
+            if ((input[0] & 1) == 0) {
+                compact.value = .{ .Raw = try allocator.dupe(u8, &[_]u8{ input[1], 0x42 }) };
+            } else {
+                compact.value = .{ .Hash = state_root.keccak(&[_]u8{ input[1], 0x99 }) };
             }
         }
 

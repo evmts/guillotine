@@ -193,6 +193,24 @@ pub fn fuzzModExpOracle(_: void, input: []const u8) !void {
     defer res.deinit(allocator);
     try std.testing.expectEqualSlices(u8, expected, res.output);
 
+    // 1b. Osaka EIP-7883 gas floor (>= 500) & exact OOG boundary + output parity with Cancun.
+    var res_osaka = try precompiles.modexp.execute(allocator, payload.items, 10_000_000, .OSAKA);
+    defer res_osaka.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, expected, res_osaka.output);
+    try std.testing.expect(res_osaka.gas_used >= 500);
+    try std.testing.expectError(error.OutOfGas, precompiles.modexp.execute(allocator, payload.items, res_osaka.gas_used - 1, .OSAKA));
+
+    // 1c. Osaka EIP-7823 (>1024B input length cap): reject on OSAKA, accept on PRAGUE.
+    var cap_hdr: [96]u8 = @splat(0);
+    const which = input[0] % 3;
+    const big_len: u64 = 1025 + @as(u64, input[1] % 16);
+    std.mem.writeInt(u64, cap_hdr[24..32], if (which == 0) big_len else 1, .big);
+    std.mem.writeInt(u64, cap_hdr[56..64], if (which == 1) big_len else 1, .big);
+    std.mem.writeInt(u64, cap_hdr[88..96], if (which == 2) big_len else 1, .big);
+    try std.testing.expectError(error.InvalidInput, precompiles.modexp.execute(allocator, &cap_hdr, 10_000_000, .OSAKA));
+    var prague_ok = try precompiles.modexp.execute(allocator, &cap_hdr, 10_000_000, .PRAGUE);
+    prague_ok.deinit(allocator);
+
     // 2. Arbitrary raw bytes into ModExp across hardforks (must NEVER crash or leak!)
     for ([_]Hardfork{ .BYZANTIUM, .BERLIN, .CANCUN, .PRAGUE, .OSAKA }) |hf| {
         var raw_res = precompiles.modexp.execute(allocator, input[0..@min(input.len, 512)], 500_000, hf) catch continue;
@@ -322,7 +340,7 @@ pub fn fuzzBlake2fAndEcrecoverAndBls(_: void, input: []const u8) !void {
     }
 
     // --- 0x0B..0x11 BLS12-381 Precompiles (Final EIP-2537 Prague) & 0x100 P256VERIFY (EIP-7951 Osaka) ---
-    // Verify none crash, panic, or leak on arbitrary/malformed inputs
+    // 1. Adversarial raw inputs across all 7 EIP-2537 precompiles + P256VERIFY.
     if (input.len >= 1) {
         const sel = input[0] % 8;
         const addr = if (sel < 7) Address.fromU256(0x0b + sel) else Address.fromU256(0x100);
@@ -332,6 +350,62 @@ pub fn fuzzBlake2fAndEcrecoverAndBls(_: void, input: []const u8) !void {
             defer res.deinit(allocator);
             try std.testing.expect(res.gas_used <= 200_000);
         } else |_| {}
+    }
+
+    // 2. BLS12-381 G1 algebraic group laws (0x0b G1ADD, 0x0c G1MSM):
+    //    O + O = O, and G1 + O = G1, and G1 + G1 == 2 * G1.
+    {
+        // Canonical BLS12-381 G1 generator in EIP-2537 128-byte encoding (64B padded X, 64B padded Y).
+        const g1_gen = [128]u8{
+            // x (16 zero pad + 48 bytes)
+            0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+            0x17, 0xf1, 0xd3, 0xa7, 0x31, 0x97, 0xd7, 0x94, 0x26, 0x95, 0x63, 0x8c, 0x4f, 0xa9, 0xac, 0x0f,
+            0xc3, 0x68, 0x8c, 0x4f, 0x97, 0x74, 0xb9, 0x05, 0xa1, 0x4e, 0x3a, 0x3f, 0x17, 0x1b, 0xac, 0x58,
+            0x6c, 0x55, 0xe8, 0x3f, 0xf9, 0x7a, 0x1a, 0xef, 0xfb, 0x3a, 0xf0, 0x0a, 0xdb, 0x22, 0xc6, 0xbb,
+            // y (16 zero pad + 48 bytes)
+            0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+            0x08, 0xb3, 0xf4, 0x81, 0xe3, 0xaa, 0xa0, 0xf1, 0xa0, 0x9e, 0x30, 0xed, 0x74, 0x1d, 0x8a, 0xe4,
+            0xfc, 0xf5, 0xe0, 0x95, 0xd5, 0xd0, 0x0a, 0xf6, 0x00, 0xdb, 0x18, 0xcb, 0x2c, 0x04, 0xb3, 0xed,
+            0xd0, 0x3c, 0xc7, 0x44, 0xa2, 0x88, 0x8a, 0xe4, 0x0c, 0xaa, 0x23, 0x29, 0x46, 0xc5, 0xe7, 0xe1,
+        };
+        var add_id: [256]u8 = @splat(0);
+        @memcpy(add_id[0..128], &g1_gen);
+        var r_id = try precompiles.execute(allocator, Address.fromU256(0x0b), &add_id, 50_000, .PRAGUE);
+        defer r_id.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, &g1_gen, r_id.output);
+
+        // G1 + G1 == MSM([(G1, 2)])
+        var add_2g: [256]u8 = undefined;
+        @memcpy(add_2g[0..128], &g1_gen);
+        @memcpy(add_2g[128..256], &g1_gen);
+        var r_add2 = try precompiles.execute(allocator, Address.fromU256(0x0b), &add_2g, 50_000, .PRAGUE);
+        defer r_add2.deinit(allocator);
+
+        var msm_2g: [160]u8 = @splat(0);
+        @memcpy(msm_2g[0..128], &g1_gen);
+        msm_2g[159] = 2;
+        var r_msm2 = try precompiles.execute(allocator, Address.fromU256(0x0c), &msm_2g, 50_000, .PRAGUE);
+        defer r_msm2.deinit(allocator);
+        try std.testing.expectEqualSlices(u8, r_add2.output, r_msm2.output);
+
+        // MSM([(G1, 0)]) == O (128 zero bytes)
+        msm_2g[159] = 0;
+        var r_msm0 = try precompiles.execute(allocator, Address.fromU256(0x0c), &msm_2g, 50_000, .PRAGUE);
+        defer r_msm0.deinit(allocator);
+        const zero_g1: [128]u8 = @splat(0);
+        try std.testing.expectEqualSlices(u8, &zero_g1, r_msm0.output);
+    }
+
+    // 3. EIP-7951 P256VERIFY (0x0100) exact 6900 gas cost and 6899 OOG check.
+    {
+        var p256_in: [160]u8 = @splat(0);
+        const n = @min(raw.len, 160);
+        @memcpy(p256_in[0..n], raw[0..n]);
+        try std.testing.expectError(error.OutOfGas, precompiles.execute(allocator, Address.fromU256(0x100), &p256_in, 6899, .OSAKA));
+        var r_p256 = try precompiles.execute(allocator, Address.fromU256(0x100), &p256_in, 6900, .OSAKA);
+        defer r_p256.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, 6900), r_p256.gas_used);
+        try std.testing.expect(r_p256.output.len == 0 or r_p256.output.len == 32);
     }
 }
 

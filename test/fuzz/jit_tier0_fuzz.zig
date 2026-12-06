@@ -86,7 +86,7 @@ const TracedVm = evm.Evm(.{
     .eips = .{ .hardfork = .OSAKA },
     .tracer_config = .{
         .enabled = true,
-        .enable_validation = false,
+        .enable_validation = true,
         .enable_pc_tracking = true,
         .enable_gas_tracking = true,
     },
@@ -100,6 +100,7 @@ const Snapshot = struct {
     log_count: usize,
     slots_a: [4]u256,
     slots_b: [4]u256,
+    state_root: [32]u8,
 
     fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.output);
@@ -113,6 +114,7 @@ const Snapshot = struct {
         try std.testing.expectEqual(expected.log_count, actual.log_count);
         try std.testing.expectEqualSlices(u256, &expected.slots_a, &actual.slots_a);
         try std.testing.expectEqualSlices(u256, &expected.slots_b, &actual.slots_b);
+        try std.testing.expectEqualSlices(u8, &expected.state_root, &actual.state_root);
     }
 };
 
@@ -215,11 +217,15 @@ fn runVm(
             .log_count = res.logs.len,
             .slots_a = undefined,
             .slots_b = undefined,
+            .state_root = try db.get_state_root(),
         };
         errdefer snap.deinit(allocator);
         for (0..4) |k| {
             snap.slots_a[k] = try db.get_storage(CONTRACT_A.bytes, k);
             snap.slots_b[k] = try db.get_storage(CONTRACT_B.bytes, k);
+        }
+        if (comptime Vm == TracedVm) {
+            try std.testing.expectEqual(@as(u64, 0), vm.tracer.failed_checks);
         }
         last_snap = snap;
     }
@@ -281,6 +287,7 @@ fn runVmWithAudit(
             .log_count = res.logs.len,
             .slots_a = undefined,
             .slots_b = undefined,
+            .state_root = try db.get_state_root(),
         };
         errdefer snap.deinit(allocator);
         for (0..4) |k| {
@@ -1182,9 +1189,9 @@ pub fn fuzzJitKeccakAndCopyDirect(_: void, input: []const u8) anyerror!void {
     try code_a.appendSlice(allocator, &.{ 0x60, 0x60, 0x60, 0x00, 0xF3 });
 
     const calldata = if (payload.len > 96) payload[0..96] else payload;
-    var s_plain = try runVm(Tier1FusionOnVm, allocator, code_a.items, &code_b, calldata, gas_limit, 0, seed_byte, 1);
+    var s_plain = try runVm(Tier1FusionOnVm, allocator, code_a.items, &code_b, calldata, gas_limit, 0, seed_byte, 2);
     defer s_plain.deinit(allocator);
-    var s_jit_nocache = try runVm(Tier2JitVm, allocator, code_a.items, &code_b, calldata, gas_limit, 0, seed_byte, 1);
+    var s_jit_nocache = try runVm(Tier2JitVm, allocator, code_a.items, &code_b, calldata, gas_limit, 0, seed_byte, 2);
     defer s_jit_nocache.deinit(allocator);
     var s_jit_cache = try runVm(Tier2JitKeccakCacheVm, allocator, code_a.items, &code_b, calldata, gas_limit, 0, seed_byte, 2);
     defer s_jit_cache.deinit(allocator);
@@ -1936,6 +1943,112 @@ test "fuzz jit audit recorder and static profile" {
             &.{ 2, 1, 2, 0, 7, 30, 0, 8, 20, 2, 1, 10, 2, 0, 5 },
             // Mode 3: truncated PUSH near end of bytecode
             &.{ 3, 31, 0, 5, 0x5B, 0xAA, 0xBB, 0xCC, 0xDD },
+        },
+    });
+}
+
+// =============================================================================
+// 12. Tier 0 Large-Bytecode OSR & Truncated PUSH1..PUSH32 Boundary Fuzzer
+// =============================================================================
+
+/// Exercises Tier 0 cold interpreter + BlockSchedule OSR promotion across large
+/// jump-padded bytecodes (up to >24 KiB, hitting u16/u32 jumpdest bitmaps and
+/// multi-block schedules) AND truncated PUSH1..PUSH32 opcodes at EOF.
+pub fn fuzzTier0OsrAndPushBoundary(_: void, input: []const u8) anyerror!void {
+    if (input.len < 4) return;
+    const allocator = fuzz_alloc.get();
+
+    const mode = input[0] % 3;
+    const seed_byte = input[1];
+    const gas_limit: u64 = 150_000 + @as(u64, input[2]) * 1_024;
+    const iters: u8 = 1 + (input[3] % 8);
+
+    var code = std.ArrayList(u8).empty;
+    defer code.deinit(allocator);
+
+    switch (mode) {
+        0 => {
+            // Large padded contract (>20 KiB) with a jump over a huge JUMPDEST/PUSH32 sled
+            // into a loop that triggers Tier 0 -> BlockSchedule OSR promotion.
+            const pad_len: usize = 4096 + (@as(usize, seed_byte) * 80); // 4 KiB .. 24.4 KiB
+            // PUSH2 target_pc; JUMP
+            const target_pc: u16 = @intCast(4 + pad_len);
+            try code.appendSlice(allocator, &.{ 0x61, @intCast(target_pc >> 8), @intCast(target_pc & 0xff), 0x56 });
+            // Fill dead zone with alternating PUSH32 + 0x5b bytes (testing JUMPDEST bitmap scanning).
+            try code.appendNTimes(allocator, if ((seed_byte & 1) == 0) 0x5b else 0x7f, pad_len);
+            // Hot loop at target_pc: JUMPDEST; PUSH1 iters; JUMPDEST; DUP1; ISZERO; PUSH2 done; JUMPI; ...
+            const loop_head: u16 = @intCast(code.items.len + 3);
+            const done_pc: u16 = loop_head + 15;
+            try code.appendSlice(allocator, &.{
+                0x5b, // target_pc
+                0x60,
+                iters,
+                0x5b, // loop_head
+                0x80, 0x15, // DUP1; ISZERO
+                0x61, @intCast(done_pc >> 8), @intCast(done_pc & 0xff), 0x57, // JUMPI done
+                0x60, 0x01, 0x90, 0x03, // n - 1
+                0x61, @intCast(loop_head >> 8), @intCast(loop_head & 0xff), 0x56, // JUMP loop_head
+                0x5b, // done_pc
+                0x5f,
+                0x52,
+                0x60,
+                0x20,
+                0x5f,
+                0xf3,
+            });
+        },
+        1 => {
+            // Truncated PUSH1..PUSH32 at EOF (1..32 bytes requested, 0..k-1 bytes present).
+            const push_n: u8 = 1 + (seed_byte % 32);
+            const avail: usize = input[3] % push_n;
+            // Prefix with an arithmetic op or storage write so post-state differs if truncated push misreads.
+            try code.appendSlice(allocator, &.{ 0x60, 0x07, 0x5f, 0x55 });
+            try code.append(allocator, 0x5f + push_n); // PUSH1..PUSH32
+            for (0..avail) |k| {
+                try code.append(allocator, input[(4 + k) % input.len]);
+            }
+        },
+        else => {
+            // Multi-block jump fan-out (16 distinct JUMPDESTs) forcing BlockSchedule bucket rehash.
+            const targets: usize = 16;
+            const stride: usize = 8;
+            // Jump directly into block (seed_byte % targets).
+            const start_block: usize = seed_byte % targets;
+            const entry_pc: u16 = @intCast(4 + start_block * stride);
+            try code.appendSlice(allocator, &.{ 0x61, @intCast(entry_pc >> 8), @intCast(entry_pc & 0xff), 0x56 });
+            for (0..targets) |b| {
+                const next_pc: u16 = if (b + 1 < targets) @intCast(4 + (b + 1) * stride) else @intCast(4 + targets * stride);
+                // 8 bytes per block: JUMPDEST (1) + PUSH1 b (2) + POP (1) + PUSH2 next (3) + JUMP (1)
+                try code.appendSlice(allocator, &.{ 0x5b, 0x60, @intCast(b), 0x50, 0x61, @intCast(next_pc >> 8), @intCast(next_pc & 0xff), 0x56 });
+            }
+            // Exit block: JUMPDEST; PUSH1 seed_byte; MSTORE(0); RETURN(0,32)
+            try code.appendSlice(allocator, &.{ 0x5b, 0x60, seed_byte, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 });
+        },
+    }
+
+    var s_t0 = try runVm(Tier0Vm, allocator, code.items, &.{0x00}, &.{}, gas_limit, 0, seed_byte, 2);
+    defer s_t0.deinit(allocator);
+    var s_t1f = try runVm(Tier1FusionOnVm, allocator, code.items, &.{0x00}, &.{}, gas_limit, 0, seed_byte, 2);
+    defer s_t1f.deinit(allocator);
+    var s_t1u = try runVm(Tier1FusionOffVm, allocator, code.items, &.{0x00}, &.{}, gas_limit, 0, seed_byte, 2);
+    defer s_t1u.deinit(allocator);
+    var s_jit = try runVm(Tier2JitVm, allocator, code.items, &.{0x00}, &.{}, gas_limit, 0, seed_byte, 2);
+    defer s_jit.deinit(allocator);
+
+    try Snapshot.expectEqual(s_t1u, s_t0);
+    try Snapshot.expectEqual(s_t1u, s_t1f);
+    try Snapshot.expectEqual(s_t1u, s_jit);
+}
+
+test "fuzz tier0 large bytecode OSR and truncated PUSH boundary" {
+    try std.testing.fuzz({}, fuzz_alloc.bytes(fuzzTier0OsrAndPushBoundary), .{
+        .corpus = &.{
+            &.{ 0, 10, 4, 5 },
+            &.{ 0, 200, 10, 6 },
+            &.{ 1, 31, 1, 17, 0xaa, 0xbb, 0xcc },
+            &.{ 1, 0, 1, 0 },
+            &.{ 2, 0, 5, 3 },
+            &.{ 2, 13, 5, 3 },
         },
     });
 }

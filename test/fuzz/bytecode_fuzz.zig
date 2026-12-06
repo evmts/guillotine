@@ -98,30 +98,42 @@ pub fn fuzzBytecodeJumpdestOracle(_: void, input: []const u8) !void {
     try std.testing.expectEqual(expected_jumpdests, seen_jumpdests);
 }
 
+const FrameFusionOn = evm.Evm(.{ .enable_fusion = true }).Frame;
+const FrameFusionOff = evm.Evm(.{ .enable_fusion = false }).Frame;
+
 pub fn fuzzDispatchScheduleBuild(_: void, input: []const u8) !void {
     const allocator = fuzz_alloc.get();
     const code = input[0..@min(input.len, 8192)];
 
-    // Test bytecode analysis + iterator traversal + stats with fusion enabled and disabled
+    // Build real DispatchSchedule + JumpTable for BOTH fusion-ON and fusion-OFF,
+    // verifying schedule construction never traps/leaks and JumpTable lookup matches Bytecode.
     {
         var bc = BytecodeFusionOn.init(allocator, code) catch return;
         defer bc.deinit();
-        var iter = bc.createIterator();
-        var count: usize = 0;
-        while (try iter.next()) |_| {
-            count += 1;
-            try std.testing.expect(count <= code.len + 1);
+        var sched = FrameFusionOn.Dispatch.DispatchSchedule.init(allocator, bc, &FrameFusionOn.opcode_handlers, null) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer sched.deinit();
+        try std.testing.expect(sched.items.len > 0);
+        try std.testing.expect(sched.endsWithStops());
+        for (0..@min(code.len, 256)) |pc| {
+            try std.testing.expectEqual(bc.isValidJumpDest(@intCast(pc)), sched.jump_table.findJumpTarget(@intCast(pc)) != null);
         }
     }
 
     {
         var bc = BytecodeFusionOff.init(allocator, code) catch return;
         defer bc.deinit();
-        var iter = bc.createIterator();
-        var count: usize = 0;
-        while (try iter.next()) |_| {
-            count += 1;
-            try std.testing.expect(count <= code.len + 1);
+        var sched = FrameFusionOff.Dispatch.DispatchSchedule.init(allocator, bc, &FrameFusionOff.opcode_handlers, null) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        defer sched.deinit();
+        try std.testing.expect(sched.items.len > 0);
+        try std.testing.expect(sched.endsWithStops());
+        for (0..@min(code.len, 256)) |pc| {
+            try std.testing.expectEqual(bc.isValidJumpDest(@intCast(pc)), sched.jump_table.findJumpTarget(@intCast(pc)) != null);
         }
     }
 }

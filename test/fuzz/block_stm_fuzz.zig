@@ -296,6 +296,12 @@ pub fn fuzzBlockStmParallelVsSerial(_: void, input: []const u8) !void {
         for (0..tx_count) |idx| {
             try std.testing.expectEqual(expected[idx].success, receipts[idx].success);
             try std.testing.expectEqual(expected[idx].gas_used, receipts[idx].gas_used);
+            try std.testing.expectEqual(expected[idx].logs.len, receipts[idx].logs.len);
+            for (expected[idx].logs, receipts[idx].logs) |el, al| {
+                try std.testing.expectEqualSlices(u8, &el.address.bytes, &al.address.bytes);
+                try std.testing.expectEqualSlices(u256, el.topics, al.topics);
+                try std.testing.expectEqualSlices(u8, el.data, al.data);
+            }
         }
         for (senders) |s| {
             try std.testing.expectEqual(try serial_db.get_balance(s.bytes), try par_db.get_balance(s.bytes));
@@ -306,6 +312,7 @@ pub fn fuzzBlockStmParallelVsSerial(_: void, input: []const u8) !void {
             try std.testing.expectEqual(try serial_db.get_storage(contract_rw.bytes, slot), try par_db.get_storage(contract_rw.bytes, slot));
         }
         try std.testing.expectEqual(try serial_db.get_storage(contract_revert.bytes, 0), try par_db.get_storage(contract_revert.bytes, 0));
+        try std.testing.expectEqualSlices(u8, &(try serial_db.get_state_root()), &(try par_db.get_state_root()));
     }
 }
 
@@ -461,6 +468,18 @@ pub fn fuzzSpeculativeDbFullModel(_: void, input: []const u8) anyerror!void {
                     oracle_view_floors[view_count] = oracle.snapshot_depth();
                     view_count += 1;
                 } else if (view_count > 0) {
+                    const sf = spec_view_floors[view_count - 1];
+                    const of = oracle_view_floors[view_count - 1];
+                    // Close snapshots opened inside the view before discarding it (LIFO EVM frame nesting):
+                    // Database's outermost view preserves outer snapshots across discard, whereas SpeculativeDb
+                    // marks every view with a snapshot and unwinds to it.
+                    if ((val & 2) == 0) {
+                        spec.revert_to_depth(sf);
+                        oracle.revert_to_depth(of);
+                    } else {
+                        spec.commit_to_depth(sf);
+                        oracle.commit_to_depth(of);
+                    }
                     spec.discard_ephemeral_view();
                     oracle.discard_ephemeral_view();
                     view_count -= 1;
@@ -483,6 +502,8 @@ pub fn fuzzSpeculativeDbFullModel(_: void, input: []const u8) anyerror!void {
 
     // Close any open ephemeral views and snapshots before settling.
     while (view_count > 0) {
+        spec.revert_to_depth(spec_view_floors[view_count - 1]);
+        oracle.revert_to_depth(oracle_view_floors[view_count - 1]);
         spec.discard_ephemeral_view();
         oracle.discard_ephemeral_view();
         view_count -= 1;
@@ -881,6 +902,8 @@ const seed_corpus = &[_][]const u8{
     "\x86\x7e\x07\x96\x14\xff\x18\x5c\x7c\xca\x9f\xe8\xb4\x1d\xbe\x68\xf2\x7d\x11\xc6\x5e\x86\xf3\xe3\x1b\x30\xea\x80\x7f\x64\x2f\x34\x8e\xbf\xdd\x6e\x98\x06\xda\xd6\x93\xa5\xcb\xa5\xcd\x2f\x4c\x9d\x2d\x30\xea\xa0\x7f\x64\x2f\x34\x8e\xa5\xcd\x2f\x4c\x9d\x2d\x30\xea\xa0\x7f\x64\x2f",
     // Regression: Database.clear_transient_storage inside ephemeral view must shadow base transient slots
     "\xf9\x37\x4f\x74\xb6\xb9\x98\xfb\xb2\x5b\x8d\xa8\xfe\xb0\xfe\xe5\xbc\x27\xdb\xa4\x8c\xec\x1b\xb5\xeb\x74\x61\x45\xf0\x91\xb9\xe1\xdf\x7e\x2b\xa8\xb9\x25\x80\x1b\xef\x01\xdf\xf3\x0a\x22\x44\xa5\xc0\x0f\xdb\xa4\x3b\xf2\x76\x49\x87\xe8\x80\x68\x34\x82\x83\x0c\xea\xb1\xe5\x99\xad\xda\xa4\x39\xf2\x76\x73\x64\xfd\x11\x95\x26\xf3\x16\xa7\x30\x82\x83\x5e\xea\xb1\xe5\x9f\xad\x9b\x7a\x3b\xf2\xde\x56\xd7\x49\x9b\xf3\x0a\x22\x44\xa5\xa7\x30\x82\x83\x5e\xea\xb1\xe5\x9f\xf2\xde\x56\xd7\x49\x9b",
+    // Regression: SpeculativeDb vs Database snapshot created inside outermost ephemeral view before discard
+    "\x97\x2f\x65\xf1\xf2\xa9\x62\xc2\x21\x04\xb3\x5e\x18\x47\x18\x91\x33\xc1\xe8\x20\x54\x24\xc6\xcd\xc0\x08\xd7\xcc\xa2\xa7\x4e\x99\x4d\x4f\x82\x07\x52\x47\x86\xab\x18\x6b\xe6\x50\xde\xb7\xb1\x60\x70\x51\x0e\x01\xaf\x95\x10\x85\x28\x7f\x47\x94\xa0\x35\x05\x76\x3e\x40\x2c\x85\x6d\x7d\xe9\xcb\xcc\x85\x54\x2e\x95\x84\xb4\xa0\x82\x84\x40\xaf\xb8\xdd\xcf\xf7\x1a\xee\xd7\x3e\xae\xa9\x75\x0d\xf1\xbc\x9c\xa1\x11\x66\xe8\xb1\xa6\xc3\xc8\x70\x7e\x9f\xb2\x97\x30\x1c\x1b\xf1\x8b\x04\x9f\x09\x52\x7c\xcf\xa7\xb8\x9b\xc2\x3e",
 };
 
 test "fuzz Block-STM MVMemory and WriteSet model" {

@@ -74,7 +74,7 @@ jobs:
       - name: Run Zig fuzz corpus & leak regression suite
         run: zig build test-fuzz -j1 -Doptimize=ReleaseFast -Dstrip=true
 
-      - name: Run multi-threaded cross-subsystem fuzz campaign
+      - name: Run multi-threaded cross-subsystem fuzz campaign (sharded ReleaseSafe)
         env:
           SECONDS_INPUT: ${{ inputs.duration_seconds || (github.event_name == 'schedule' && '300' || '45') }}
         run: |
@@ -83,7 +83,13 @@ jobs:
             ''|*[!0-9]*) echo "::error::duration_seconds must be a positive integer" >&2; exit 1 ;;
           esac
           THREADS_INPUT="$(nproc)"
-          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds="$SECONDS_INPUT" --threads="$THREADS_INPUT"
+          SHARD_SECS=$(( (SECONDS_INPUT + 3) / 4 ))
+          for SUITE in core evm ffi l2; do
+            echo "=== fuzz-campaign shard=${SUITE} (${SHARD_SECS}s, ${THREADS_INPUT} threads) ==="
+            zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite="${SUITE}" -Dstrip=true -- --seconds="${SHARD_SECS}" --threads="${THREADS_INPUT}"
+          done
+          echo "=== fuzz-campaign-chains (${SHARD_SECS}s, ${THREADS_INPUT} threads) ==="
+          zig build fuzz-campaign-chains -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds="${SHARD_SECS}" --threads="${THREADS_INPUT}"
 
       - name: Run Zig LLVM coverage-guided --fuzz on high-ROI targets
         env:
@@ -97,6 +103,9 @@ jobs:
             "fuzz differential EVM execution" \
             "fuzz five-way tier differential" \
             "fuzz jit stateful trampolines" \
+            "fuzz tier0 large bytecode OSR" \
+            "fuzz multi-contract CALL/DELEGATECALL/STATICCALL" \
+            "fuzz Osaka CLZ opcode" \
             "fuzz all synthetic fusions" \
             "fuzz tx_runner full lifecycle" \
             "fuzz EVMC v12 execute" \

@@ -253,9 +253,13 @@ jobs:
       - name: Integration tests
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: /usr/bin/time -v zig build test-integration -j1 -Dseparate-opcode-tests=true -Dstrip=true --summary all
-      - name: Fuzz campaign smoke run (5 s)
+      - name: Fuzz campaign smoke run (sharded core/evm/ffi/l2, ReleaseSafe)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds=5
+        run: |
+          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=core -Dstrip=true -- --seconds=5
+          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=evm -Dstrip=true -- --seconds=5
+          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=ffi -Dstrip=true -- --seconds=5
+          zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dfuzz-suite=l2 -Dstrip=true -- --seconds=5
       - name: FFI, Node-API, EVMC, and static libraries (macOS ReleaseFast)
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: zig build shared napi static evmc -j2 -Doptimize=ReleaseFast -Dstrip=true
