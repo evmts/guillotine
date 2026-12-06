@@ -150,10 +150,14 @@ pub const Predicate = struct {
 
 /// Avalanche linear codec v0, payload type 1 (AddressedCall).
 pub fn unsigned(buf: []u8, net: Network, caller: Address, data: []const u8) !void {
+    return unsignedFrom(buf, if (net == .mainnet) 1 else 5, blockchainId(net), caller, data);
+}
+
+pub fn unsignedFrom(buf: []u8, network: u32, source: [32]u8, caller: Address, data: []const u8) !void {
     if (data.len > 24576 - 34 or buf.len != 76 + data.len) return error.InvalidPayload;
     @memset(buf, 0);
-    std.mem.writeInt(u32, buf[2..6], if (net == .mainnet) 1 else 5, .big);
-    buf[6..38].* = blockchainId(net);
+    std.mem.writeInt(u32, buf[2..6], network, .big);
+    buf[6..38].* = source;
     std.mem.writeInt(u32, buf[38..42], @intCast(data.len + 34), .big);
     buf[47] = 1;
     buf[51] = 20;

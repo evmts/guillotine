@@ -211,6 +211,14 @@ const CHAIN_TARGETS = blk: {
             .{ .name = "chain_gnosis_host", .weight = 8, .max_len = 48, .func = chains_fuzz.gnosis.differential },
         });
     }
+    if (chainEnabled("flare")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_flare_schedule", .weight = 3, .max_len = 256, .func = chains_fuzz.flare_fuzz.fuzzFlareSchedule },
+            .{ .name = "chain_flare_price", .weight = 3, .max_len = 256, .func = chains_fuzz.flare_fuzz.fuzzFlarePrice },
+            .{ .name = "chain_flare_fees", .weight = 3, .max_len = 256, .func = chains_fuzz.flare_fuzz.fuzzFlareFees },
+            .{ .name = "chain_flare_host", .weight = 3, .max_len = 256, .func = chains_fuzz.flare_fuzz.fuzzFlareHost },
+        });
+    }
     if (chainEnabled("avalanche")) {
         add(&buf, &n, &.{
             .{ .name = "chain_avalanche", .weight = 8, .max_len = 512, .func = chains_fuzz.avalanche_fuzz.fuzzAvalanche },

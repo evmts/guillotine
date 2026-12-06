@@ -8,7 +8,8 @@ const Call = evm.StatefulPrecompileCall;
 const Output = evm.StatefulPrecompileOutput;
 
 pub const Context = struct {
-    network: ava.Network,
+    network: u32,
+    source: [32]u8,
     granite: bool,
     predicates: []const warp.Predicate,
 
@@ -24,7 +25,7 @@ pub const Context = struct {
         switch (method) {
             .id => {
                 if (gas.id > call.gas_limit) return halt(call);
-                const result = try call.allocator.dupe(u8, &warp.blockchainId(ctx.network));
+                const result = try call.allocator.dupe(u8, &ctx.source);
                 return .{ .status = .success, .gas_used = gas.id, .output = result };
             },
             .send => |data| return try send(ctx, call, data),
@@ -51,7 +52,7 @@ pub const Context = struct {
         event[31] = 32;
         std.mem.writeInt(u256, event[32..64], n, .big);
         const msg = event[64..][0..n];
-        try warp.unsigned(msg, ctx.network, call.caller, data);
+        try warp.unsignedFrom(msg, ctx.network, ctx.source, call.caller, data);
         const id = try call.allocator.create([32]u8);
         std.crypto.hash.sha2.Sha256.hash(msg, id, .{});
         const topics = [_]u256{

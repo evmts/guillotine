@@ -66,7 +66,12 @@ pub fn AvalancheHost(comptime net: ava.Network, comptime fork: ava.Fork, comptim
                 count += 1;
             }
             if (count != results.len) return error.UnexpectedPredicate;
-            var ctx = Context{ .network = net, .granite = fork.active(.Granite), .predicates = predicates };
+            var ctx = Context{
+                .network = if (net == .mainnet) 1 else 5,
+                .source = warp.blockchainId(net),
+                .granite = fork.active(.Granite),
+                .predicates = predicates,
+            };
             self.inner.list_gas = gas;
             defer self.inner.list_gas = null;
             self.inner.setStatefulPrecompileDispatcher(.{ .context = &ctx, .execute = Context.dispatch });

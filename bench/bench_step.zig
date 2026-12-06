@@ -488,6 +488,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     const hyper_bridge_step = b.step("bench-chain-hyperevm-bridge", "Build libguillotine_hyperevm_bench shared library for cross-EVM comparison");
     hyper_bridge_step.dependOn(&b.addInstallArtifact(hyper_bridge_lib, .{}).step);
 
+    const flare_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/flare/bench_flare.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    flare_bench_mod.addImport("evm", evm);
+    flare_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        flare_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const flare_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-flare",
+        .root_module = flare_bench_mod,
+        .use_llvm = true,
+    });
+    flare_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) flare_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const flare_bench_run = b.addRunArtifact(flare_bench_exe);
+    flare_bench_run.setCwd(repository);
+    flare_bench_run.has_side_effects = true;
+    flare_bench_run.addPassthruArgs();
+    const flare_bench_step = b.step("bench-chain-flare", "Run Flare multi-config benchmark (ReleaseFast)");
+    flare_bench_step.dependOn(&flare_bench_run.step);
+    chains_bench_step.dependOn(&flare_bench_run.step);
+
+    const flare_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/flare/guillotine_flare_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    flare_bridge_mod.addImport("evm", evm);
+    flare_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        flare_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const flare_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_flare_bench",
+        .linkage = .dynamic,
+        .root_module = flare_bridge_mod,
+        .use_llvm = true,
+    });
+    flare_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) flare_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const flare_bridge_step = b.step("bench-chain-flare-bridge", "Build libguillotine_flare_bench shared library for cross-EVM comparison");
+    flare_bridge_step.dependOn(&b.addInstallArtifact(flare_bridge_lib, .{}).step);
+
     const ava_bench_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/avalanche/bench_avalanche.zig"),
         .target = options.target,

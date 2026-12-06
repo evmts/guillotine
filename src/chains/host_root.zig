@@ -9,6 +9,7 @@ pub const polygon = @import("polygon/host.zig");
 pub const hyperevm = @import("hyperevm/host.zig");
 const hyperevm_e2e = @import("hyperevm/host_e2e.zig");
 pub const avalanche = @import("avalanche/host.zig");
+pub const flare = @import("flare/host.zig");
 pub const bsc = @import("bsc/host.zig");
 pub const monad = @import("monad/host.zig");
 pub const plasma = @import("plasma/host.zig");
@@ -25,6 +26,7 @@ test {
     _ = hyperevm;
     _ = hyperevm_e2e;
     _ = avalanche;
+    _ = flare;
     _ = bsc;
     _ = gnosis;
     _ = monad;

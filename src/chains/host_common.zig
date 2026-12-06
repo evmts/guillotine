@@ -122,6 +122,7 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
 /// - `sender_must_fund_value: bool` (default true): when false, a transaction is
 ///   valid if the sender can pay `gas_limit * effective_gas_price`; a value the
 ///   sender cannot fund fails the top-level call instead of the transaction.
+/// - `settle(block, tx, price, used, success, output)`: customize billing before any credits.
 /// - `State: type`: per-host hook state, held in the `hook_state` field.
 /// - `revertAfterFrame(host, tx, validated) !bool`: runs after the top-level frame.
 ///   True reverts the frame's state changes and fails the transaction; the fee
@@ -316,14 +317,21 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             effective_price: u256,
             gas_used: u64,
             succeeded: bool,
+            output: []const u8,
         ) !FeeSettlement {
-            const settlement = try computeFeeSettlement(
-                tx.gas_limit,
-                gas_used,
-                self.block.base_fee,
-                effective_price,
-                spec.gas_accounting,
-            );
+            const settlement = if (comptime @hasDecl(Hooks, "settle"))
+                try Hooks.settle(self.block, tx, effective_price, gas_used, succeeded, output)
+            else
+                try computeFeeSettlement(
+                    tx.gas_limit,
+                    gas_used,
+                    self.block.base_fee,
+                    effective_price,
+                    spec.gas_accounting,
+                );
+            if (comptime @hasDecl(Hooks, "beforeSettlement")) {
+                if (succeeded) try Hooks.beforeSettlement(self, tx, output);
+            }
             try creditAccount(self.database, tx.sender, settlement.sender_refund);
             const fee_recipient = self.block.fee_recipient_override orelse
                 spec.priority_fee_collector orelse
@@ -337,6 +345,7 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 },
             }
             if (succeeded) {
+                if (comptime @hasDecl(Hooks, "afterSettlement")) try Hooks.afterSettlement(self);
                 var iter = self.vm.self_destruct.iterator();
                 while (iter.next()) |entry| {
                     try self.database.delete_account(entry.key_ptr.bytes);
@@ -426,16 +435,15 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 const measured = if (self.block.bill_pre_refund_gas) raw_used else raw_used - capped_refund;
                 break :blk @max(minimum, measured);
             } else @max(raw_used - capped_refund, v.floor_gas);
-            const settlement = try self.settleFeesAndPrune(tx, v.effective_price, gas_used, res.success);
-
             const owned_out: []u8 = if (res.output.len > 0) try self.allocator.dupe(u8, res.output) else &.{};
             errdefer if (owned_out.len > 0) self.allocator.free(owned_out);
+            const settlement = try self.settleFeesAndPrune(tx, v.effective_price, gas_used, res.success, owned_out);
 
             try self.database.commit_snapshot(tx_snap);
             committed = true;
             return .{
                 .success = res.success,
-                .gas_used = gas_used,
+                .gas_used = if (comptime @hasDecl(Hooks, "settle")) settlement.gas_billed else gas_used,
                 .gas_billed = settlement.gas_billed,
                 .effective_gas_price = v.effective_price,
                 .base_fee_paid = settlement.base_fee_paid,

@@ -7,6 +7,7 @@ pub const cronos = @import("cronos/mod.zig");
 pub const polygon = @import("polygon/mod.zig");
 pub const hyperevm = @import("hyperevm/mod.zig");
 pub const avalanche = @import("avalanche/mod.zig");
+pub const flare = @import("flare/mod.zig");
 pub const bsc = @import("bsc/mod.zig");
 pub const monad = @import("monad/mod.zig");
 pub const plasma = @import("plasma/mod.zig");

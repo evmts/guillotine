@@ -5,6 +5,7 @@ pub const cronos_fuzz = @import("cronos_fuzz.zig");
 pub const polygon_fuzz = @import("polygon_fuzz.zig");
 pub const hyperevm_fuzz = @import("hyperevm_fuzz.zig");
 pub const avalanche_fuzz = @import("avalanche_fuzz.zig");
+pub const flare_fuzz = @import("flare_fuzz.zig");
 pub const bsc_fuzz = @import("bsc_fuzz.zig");
 pub const monad_fuzz = @import("monad_fuzz.zig");
 pub const plasma_fuzz = @import("plasma_fuzz.zig");
@@ -15,6 +16,7 @@ test {
     _ = polygon_fuzz;
     _ = hyperevm_fuzz;
     _ = avalanche_fuzz;
+    _ = flare_fuzz;
     _ = bsc_fuzz;
     _ = gnosis;
     _ = monad_fuzz;

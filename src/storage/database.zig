@@ -139,6 +139,10 @@ pub const Database = struct {
     /// Monotonic epoch bumped on any storage map structural change, revert, or overlay switch.
     /// `try_update_slot_fast` updates in place without bumping, preserving valid cached `*u256` pointers.
     storage_epoch: u64 = 1,
+    /// Coreth partitions persistent slots by bit 0 of the first big-endian byte.
+    /// The execution host scopes this flag to a transaction. Raw state import stays unmodified.
+    partition_storage: bool = false,
+
     /// Monotonic non-zero epoch bumped on any snapshot or ephemeral-view boundary.
     /// Allows warm-slot SSTORE fast paths to skip duplicate undo_log entries within the same snapshot.
     snapshot_epoch: u64 = 1,
@@ -860,6 +864,12 @@ pub const Database = struct {
 
     // Storage operations
 
+    pub const asset_bit: u256 = 1 << 248;
+
+    inline fn contractKey(self: *const Database, key: u256) u256 {
+        return if (self.partition_storage) key & ~asset_bit else key;
+    }
+
     /// Get storage value for the given address and key
     pub fn get_storage(self: *Database, address: [20]u8, key: u256) Error!u256 {
         return self.read_storage(address, key);
@@ -880,7 +890,9 @@ pub const Database = struct {
     };
 
     /// Read a slot and return a pointer into the active write layer if already present.
-    pub inline fn read_storage_entry_hashed(self: *Database, address: [20]u8, key: u256, hash: u64) StorageReadEntry {
+    pub inline fn read_storage_entry_hashed(self: *Database, address: [20]u8, raw: u256, hint: u64) StorageReadEntry {
+        const key = self.contractKey(raw);
+        const hash = if (key == raw) hint else slot_hash.hash(address, key);
         const storage_key = StorageKey{ .address = address, .key = key };
         if (self.overlay_active) {
             if (self.overlay_dirty.storage) {
@@ -909,7 +921,7 @@ pub const Database = struct {
     ) bool {
         if ((current == 0) != (value == 0)) return false;
         if (self.snapshots.items.len != 0) {
-            const storage_key = StorageKey{ .address = address, .key = key };
+            const storage_key = StorageKey{ .address = address, .key = self.contractKey(key) };
             const layer: Layer = if (self.overlay_active) .overlay else .base;
             const min_len = self.snapshots.items[self.snapshots.items.len - 1].undo_len;
             if (!self.undo_log.isTopLiveSlot(min_len, .storage, layer, storage_key)) {
@@ -922,7 +934,9 @@ pub const Database = struct {
     }
 
     /// `read_storage` for a caller that already has the slot's `slot_hash`.
-    pub fn read_storage_hashed(self: *Database, address: [20]u8, key: u256, hash: u64) u256 {
+    pub fn read_storage_hashed(self: *Database, address: [20]u8, raw: u256, hint: u64) u256 {
+        const key = self.contractKey(raw);
+        const hash = if (key == raw) hint else slot_hash.hash(address, key);
         const storage_key = StorageKey{ .address = address, .key = key };
         if (self.overlay_active and self.overlay_dirty.storage) {
             if (self.overlay_storage.getPtrHashed(storage_key, hash)) |ptr| return ptr.*;
@@ -937,7 +951,9 @@ pub const Database = struct {
     }
 
     /// `set_storage` for a caller that already has the slot's `slot_hash`.
-    pub fn set_storage_hashed(self: *Database, address: [20]u8, key: u256, hash: u64, value: u256) Error!void {
+    pub fn set_storage_hashed(self: *Database, address: [20]u8, raw: u256, hint: u64, value: u256) Error!void {
+        const key = self.contractKey(raw);
+        const hash = if (key == raw) hint else slot_hash.hash(address, key);
         errdefer self.noteAllocationFailure();
         const storage_key = StorageKey{ .address = address, .key = key };
         if (self.overlay_active) {
@@ -948,7 +964,15 @@ pub const Database = struct {
 
     /// Like `set_storage_hashed`, but returns the live `*u256` slot pointer and
     /// only bumps `storage_epoch` when the underlying map reallocates.
-    pub fn set_storage_hashed_ptr(self: *Database, address: [20]u8, key: u256, hash: u64, value: u256) Error!*u256 {
+    pub fn set_storage_hashed_ptr(
+        self: *Database,
+        address: [20]u8,
+        raw: u256,
+        hint: u64,
+        value: u256,
+    ) Error!*u256 {
+        const key = self.contractKey(raw);
+        const hash = if (key == raw) hint else slot_hash.hash(address, key);
         errdefer self.noteAllocationFailure();
         const storage_key = StorageKey{ .address = address, .key = key };
         if (self.overlay_active) {

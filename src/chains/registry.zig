@@ -12,6 +12,7 @@ const cronos = @import("cronos/mod.zig");
 const polygon = @import("polygon/mod.zig");
 const hyperevm = @import("hyperevm/mod.zig");
 const avalanche = @import("avalanche/mod.zig");
+const flare = @import("flare/mod.zig");
 const bsc = @import("bsc/mod.zig");
 const monad = @import("monad/mod.zig");
 const plasma = @import("plasma/mod.zig");
@@ -33,6 +34,7 @@ pub const ChainId = enum {
     hyperevm_testnet,
     avalanche_fuji,
     avalanche,
+    flare,
     bsc,
     bsc_chapel,
     gnosis,
@@ -60,6 +62,7 @@ pub const ChainId = enum {
         .hyperevm_testnet,
         .avalanche_fuji,
         .avalanche,
+        .flare,
         .bsc,
         .bsc_chapel,
         .gnosis,
@@ -91,6 +94,7 @@ pub const ChainId = enum {
             .hyperevm_testnet => 998,
             .avalanche_fuji => 43_113,
             .avalanche => 43_114,
+            .flare => 14,
             .bsc => 56,
             .bsc_chapel => 97,
             .monad => 143,
@@ -121,6 +125,7 @@ pub const ChainId = enum {
             998 => .hyperevm_testnet,
             43_113 => .avalanche_fuji,
             43_114 => .avalanche,
+            14 => .flare,
             56 => .bsc,
             97 => .bsc_chapel,
             143 => .monad,
@@ -152,6 +157,7 @@ pub const ChainId = enum {
             .hyperevm_testnet => "hyperevm-testnet",
             .avalanche_fuji => "avalanche-fuji",
             .avalanche => "avalanche",
+            .flare => "flare",
             .bsc => "bsc",
             .bsc_chapel => "bsc-chapel",
             .monad => "monad",
@@ -280,6 +286,7 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .hyperevm_testnet => hyperevm.TESTNET_SPEC,
         .avalanche_fuji => avalanche.FUJI_SPEC,
         .avalanche => avalanche.MAINNET_SPEC,
+        .flare => flare.MAINNET_SPEC,
         .bsc => bsc.MAINNET_SPEC,
         .bsc_chapel => bsc.CHAPEL_SPEC,
         .monad => monad.MAINNET_SPEC,

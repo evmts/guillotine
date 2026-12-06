@@ -11,6 +11,13 @@ comptime {
     _ = @import("cronos/abi.zig");
     _ = @import("cronos/native_methods.zig");
     _ = @import("polygon/mod.zig");
+    _ = @import("flare/mod.zig");
+    _ = @import("flare/config.zig");
+    _ = @import("flare/hardforks.zig");
+    _ = @import("flare/system_contracts.zig");
+    _ = @import("flare/fees.zig");
+    _ = @import("flare/eip1559.zig");
+    _ = @import("flare/precompiles.zig");
     _ = @import("avalanche/mod.zig");
     _ = @import("avalanche/hardforks.zig");
     _ = @import("avalanche/acp176.zig");
