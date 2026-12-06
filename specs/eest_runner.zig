@@ -34,6 +34,7 @@ var io: std.Io = undefined;
 var environ_map: *const std.process.Environ.Map = undefined;
 const evm = @import("evm");
 const crypto = @import("crypto");
+const eest_options = @import("eest_options");
 
 const primitives = evm.Primitives;
 const Database = evm.Database;
@@ -107,7 +108,7 @@ pub const Fork = enum {
     }
 
     pub fn atLeast(self: Fork, other: Fork) bool {
-        return @intFromEnum(self) >= @intFromEnum(other);
+        return @backingInt(self) >= @backingInt(other);
     }
 };
 
@@ -121,6 +122,8 @@ fn VmFor(comptime fork: Fork) type {
         // Fixtures use transaction gas limits far above 30M.
         .block_gas_limit = std.math.maxInt(i64),
         .loop_quota = null,
+        .enable_jit = eest_options.enable_jit,
+        .tier_policy = if (eest_options.enable_jit) .eager else .{},
         // State tests run one transaction and no block-level system calls.
         .enable_beacon_roots = false,
         .enable_historical_block_hashes = false,
@@ -2100,8 +2103,8 @@ const Supervisor = struct {
 
         const how = switch (term) {
             .exited => |code| try std.fmt.allocPrint(self.a, "worker exited with code {d}", .{code}),
-            .signal => |signal| try std.fmt.allocPrint(self.a, "worker killed by signal {d}", .{@intFromEnum(signal)}),
-            .stopped => |signal| try std.fmt.allocPrint(self.a, "worker stopped by signal {d}", .{@intFromEnum(signal)}),
+            .signal => |signal| try std.fmt.allocPrint(self.a, "worker killed by signal {d}", .{@backingInt(signal)}),
+            .stopped => |signal| try std.fmt.allocPrint(self.a, "worker stopped by signal {d}", .{@backingInt(signal)}),
             .unknown => |status| try std.fmt.allocPrint(self.a, "worker ended with status {d}", .{status}),
         };
         const category: []const u8 = if (worker.timed_out) "timeout" else "crash";
@@ -2367,7 +2370,7 @@ fn renderReport(a: Allocator, aggregator: *const Aggregator, info: RunInfo) ![]u
 fn forkOrder(_: void, lhs: []const u8, rhs: []const u8) bool {
     const left = Fork.parse(lhs);
     const right = Fork.parse(rhs);
-    if (left != null and right != null) return @intFromEnum(left.?) < @intFromEnum(right.?);
+    if (left != null and right != null) return @backingInt(left.?) < @backingInt(right.?);
     if (left != null) return true;
     if (right != null) return false;
     return std.mem.order(u8, lhs, rhs) == .lt;

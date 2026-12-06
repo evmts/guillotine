@@ -296,8 +296,130 @@ static void test_execute_tx(void) {
     tx.nonce = 1;
     assert(guillotine_execute_tx(evm, &tx) == NULL);
 
+    /* guillotine_simulate_tx must leave sender nonce, balance, and target untouched */
+    uint64_t nonce_before = 0;
+    assert(guillotine_get_nonce(evm, sender, &nonce_before));
+    uint8_t bal_before[32] = {0}, bal_after[32] = {0};
+    assert(guillotine_get_balance(evm, sender, bal_before));
+    tx.gas_limit = 100000;
+    tx.nonce = nonce_before;
+    EvmResult *sim = guillotine_simulate_tx(evm, &tx);
+    assert(sim != NULL && sim->success && sim->output_len == 32);
+    assert(u256_tail_u64(sim->output) == 12);
+    guillotine_free_result(sim);
+    uint64_t nonce_after = 0;
+    assert(guillotine_get_nonce(evm, sender, &nonce_after));
+    assert(nonce_after == nonce_before);
+    assert(guillotine_get_balance(evm, sender, bal_after));
+    assert(memcmp(bal_before, bal_after, 32) == 0);
+
     guillotine_evm_destroy(evm);
-    puts("ok: guillotine_execute_tx enforces EIP-1559 fees, nonce, coinbase tip, and EIP-7825");
+    puts("ok: guillotine_execute_tx and guillotine_simulate_tx enforce EIP-1559, EIP-7825, and simulation isolation");
+}
+
+static bool fail_get_storage(void *ctx, const uint8_t address[20], const uint8_t key[32], uint8_t value_out[32]) {
+    (void)ctx;
+    (void)address;
+    (void)key;
+    (void)value_out;
+    return false;
+}
+
+static void test_v3_setters_and_host_error(void) {
+    BlockInfoFFI b = make_block(100, 10);
+    EvmHandle *evm = guillotine_evm_create_tracing(&b);
+    assert(evm != NULL);
+
+    uint8_t gas_price[32], blob_fee[32], blob_cap[32];
+    u256_from_u64(gas_price, 33);
+    u256_from_u64(blob_fee, 7);
+    u256_from_u64(blob_cap, 15);
+    assert(guillotine_set_gas_price(evm, gas_price));
+    assert(guillotine_set_blob_base_fee(evm, blob_fee));
+    assert(guillotine_set_max_fee_per_blob_gas(evm, blob_cap));
+
+    uint8_t bhashes[2][32];
+    memset(bhashes, 0, sizeof bhashes);
+    bhashes[0][31] = 0x99; /* block 99 */
+    bhashes[1][31] = 0x98; /* block 98 */
+    assert(guillotine_set_block_hashes(evm, bhashes, 2));
+    uint8_t h97[32] = {0};
+    h97[31] = 0x97;
+    assert(guillotine_set_block_hash(evm, 97, h97));
+    /* Out-of-range block number (>= current block) must be rejected */
+    assert(!guillotine_set_block_hash(evm, 100, h97));
+
+    uint8_t blobs[1][32];
+    memset(blobs, 0, sizeof blobs);
+    blobs[0][0] = 0x01;
+    blobs[0][31] = 0x44;
+    assert(guillotine_set_blob_hashes(evm, blobs, 1));
+
+    /* Contract reads GASPRICE, BLOBBASEFEE, BLOBHASH(0), BLOCKHASH(97), returns sum of last bytes */
+    uint8_t target[20] = {0};
+    target[18] = 0x20;
+    target[19] = 0x01;
+    const uint8_t code[] = {
+        0x3a,                   /* GASPRICE = 33 */
+        0x4a, 0x01,             /* + BLOBBASEFEE (7) = 40 */
+        0x60, 0x61, 0x40, 0x01, /* + BLOCKHASH(97) (0x97 = 151) = 191 */
+        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3
+    };
+    assert(guillotine_set_code(evm, target, code, sizeof code));
+
+    AccessListEntryFFI al;
+    memset(&al, 0, sizeof al);
+    memcpy(al.address, target, 20);
+    assert(guillotine_set_access_list(evm, &al, 1));
+    assert(guillotine_set_authorization_list(evm, NULL, 0));
+    assert(guillotine_set_trace_limits(evm, 3, GUILLOTINE_TRACE_UNLIMITED));
+
+    CallParams p;
+    memset(&p, 0, sizeof p);
+    p.caller[19] = 0xA2;
+    memcpy(p.to, target, 20);
+    p.gas = 200000;
+    uint8_t caller_bal[32];
+    u256_from_u64(caller_bal, 1000000000ULL);
+    assert(guillotine_set_balance(evm, p.caller, caller_bal));
+    EvmResult *r = guillotine_call(evm, &p);
+    assert(r != NULL && r->success && r->output_len == 32);
+    assert(u256_tail_u64(r->output) == 33 + 7 + 0x97);
+    /* max_steps=3 must truncate trace JSON cleanly without altering execution */
+    assert(r->trace_json != NULL && r->trace_json_len > 0);
+    char tbuf[4096];
+    size_t copy_len = r->trace_json_len < sizeof tbuf - 1 ? r->trace_json_len : sizeof tbuf - 1;
+    memcpy(tbuf, r->trace_json, copy_len);
+    tbuf[copy_len] = '\0';
+    assert(strstr(tbuf, "\"truncated\":true") != NULL);
+    guillotine_free_result(r);
+
+    assert(guillotine_reset_touched(evm));
+    assert(guillotine_set_access_list(evm, NULL, 0));
+    assert(guillotine_set_blob_hashes(evm, NULL, 0));
+    assert(guillotine_set_max_fee_per_blob_gas(evm, NULL));
+    guillotine_evm_destroy(evm);
+
+    /* Host error injection: get_storage returning false must fail cleanly (no crash) */
+    MockHost host = {0, 0, 0};
+    GuillotineHostVTable bad_vt = {
+        .get_account = mock_get_account,
+        .get_storage = fail_get_storage,
+        .get_code = mock_get_code,
+    };
+    EvmHandle *bad_evm = guillotine_evm_create_with_host(&b, &bad_vt, &host);
+    assert(bad_evm != NULL);
+    CallParams bp;
+    memset(&bp, 0, sizeof bp);
+    bp.caller[19] = 0x01;
+    bp.to[19] = 0x55;
+    bp.gas = 100000;
+    EvmResult *br = guillotine_call(bad_evm, &bp);
+    assert(br == NULL || !br->success);
+    if (br != NULL) guillotine_free_result(br);
+    guillotine_evm_destroy(bad_evm);
+
+    puts("ok: C ABI v3 setters, bounded tracing, reset_touched, and host error injection");
 }
 
 int main(void) {
@@ -307,6 +429,7 @@ int main(void) {
     test_call_tracer();
     test_host_vtable();
     test_execute_tx();
+    test_v3_setters_and_host_error();
     guillotine_cleanup();
     puts("ALL C ABI V2 TESTS PASSED");
     return 0;

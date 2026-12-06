@@ -591,6 +591,127 @@ static void test_recursion_agrees(void) {
     puts("ok: a self-recursive contract reaches the depth limit with the same gas in all 8 tier combinations");
 }
 
+static void test_parallel_block_mixed_tx_types(void) {
+    BlockInfoFFI b = make_block(10);
+    EvmHandle *evm = guillotine_evm_create(&b);
+    CHECK(evm != NULL);
+    if (evm == NULL) return;
+
+    uint8_t blob_fee[32], blob_cap[32];
+    u256_from_u64(blob_fee, 5);
+    u256_from_u64(blob_cap, 10);
+    CHECK(guillotine_set_blob_base_fee(evm, blob_fee));
+
+    uint8_t s0[20], s1[20], s2[20], s3[20], s4[20], target[20], bal[32];
+    addr(s0, 0x50); addr(s1, 0x51); addr(s2, 0x52); addr(s3, 0x53); addr(s4, 0x54);
+    addr(target, 0x60); target[18] = 0x20;
+    u256_from_u64(bal, 100000000000ULL);
+    CHECK(guillotine_set_balance(evm, s0, bal));
+    CHECK(guillotine_set_balance(evm, s1, bal));
+    CHECK(guillotine_set_balance(evm, s2, bal));
+    CHECK(guillotine_set_balance(evm, s3, bal));
+    CHECK(guillotine_set_balance(evm, s4, bal));
+    CHECK(guillotine_set_code(evm, target, COUNTER_CODE, sizeof COUNTER_CODE));
+
+    uint8_t slot0[1][32];
+    memset(slot0, 0, sizeof slot0);
+    AccessListEntryFFI al;
+    memset(&al, 0, sizeof al);
+    memcpy(al.address, target, 20);
+    al.storage_keys = slot0;
+    al.storage_keys_len = 1;
+
+    uint8_t bhash[1][32];
+    memset(bhash, 0, sizeof bhash);
+    bhash[0][0] = 0x01;
+    bhash[0][31] = 0xab;
+
+    AuthorizationFFI auth;
+    memset(&auth, 0, sizeof auth);
+    auth.chain_id = 1;
+    memcpy(auth.address, target, 20);
+    auth.nonce = 0;
+    auth.y_parity = 0;
+    auth.r[31] = 1;
+    auth.s[31] = 1;
+
+    GuillotineBlockTx txs[5];
+    memset(txs, 0, sizeof txs);
+    /* Tx 0: Legacy (type 0) */
+    txs[0].params.tx_type = 0;
+    memcpy(txs[0].params.from, s0, 20);
+    memcpy(txs[0].params.to, target, 20);
+    txs[0].params.has_to = true;
+    txs[0].params.has_nonce = true;
+    txs[0].params.gas_limit = 100000;
+    u256_from_u64(txs[0].params.gas_price, 15);
+
+    /* Tx 1: EIP-2930 (type 1) with access list */
+    txs[1].params.tx_type = 1;
+    memcpy(txs[1].params.from, s1, 20);
+    memcpy(txs[1].params.to, target, 20);
+    txs[1].params.has_to = true;
+    txs[1].params.has_nonce = true;
+    txs[1].params.gas_limit = 100000;
+    u256_from_u64(txs[1].params.gas_price, 15);
+    txs[1].access_list = &al;
+    txs[1].access_list_len = 1;
+
+    /* Tx 2: EIP-1559 (type 2) */
+    txs[2].params.tx_type = 2;
+    memcpy(txs[2].params.from, s2, 20);
+    memcpy(txs[2].params.to, target, 20);
+    txs[2].params.has_to = true;
+    txs[2].params.has_nonce = true;
+    txs[2].params.gas_limit = 100000;
+    u256_from_u64(txs[2].params.max_fee_per_gas, 20);
+    txs[2].params.has_max_fee = true;
+    u256_from_u64(txs[2].params.max_priority_fee_per_gas, 2);
+
+    /* Tx 3: EIP-4844 (type 3) with blob hash + cap */
+    txs[3].params.tx_type = 3;
+    memcpy(txs[3].params.from, s3, 20);
+    memcpy(txs[3].params.to, target, 20);
+    txs[3].params.has_to = true;
+    txs[3].params.has_nonce = true;
+    txs[3].params.gas_limit = 100000;
+    u256_from_u64(txs[3].params.max_fee_per_gas, 20);
+    txs[3].params.has_max_fee = true;
+    u256_from_u64(txs[3].params.max_priority_fee_per_gas, 2);
+    txs[3].blob_hashes = bhash;
+    txs[3].blob_hashes_len = 1;
+    txs[3].max_fee_per_blob_gas = blob_cap;
+
+    /* Tx 4: EIP-7702 (type 4) with authorization tuple */
+    txs[4].params.tx_type = 4;
+    memcpy(txs[4].params.from, s4, 20);
+    memcpy(txs[4].params.to, target, 20);
+    txs[4].params.has_to = true;
+    txs[4].params.has_nonce = true;
+    txs[4].params.gas_limit = 150000;
+    u256_from_u64(txs[4].params.max_fee_per_gas, 20);
+    txs[4].params.has_max_fee = true;
+    u256_from_u64(txs[4].params.max_priority_fee_per_gas, 2);
+    txs[4].authorizations = &auth;
+    txs[4].authorizations_len = 1;
+
+    GuillotineBlockResult *r = guillotine_execute_block_parallel(evm, txs, 5, 4);
+    CHECK(r != NULL);
+    if (r != NULL) {
+        CHECK(r->results_len == 5);
+        for (size_t i = 0; i < 5; i++) {
+            CHECK(r->results[i].success);
+            CHECK(r->results[i].output_len == 32);
+            if (r->results[i].output_len == 32) {
+                CHECK(u256_tail_u64(r->results[i].output) == (uint64_t)(i + 1));
+            }
+        }
+        guillotine_free_block_result(r);
+    }
+    guillotine_evm_destroy(evm);
+    puts("ok: parallel block execution handles mixed tx types 0, 1, 2, 3, and 4");
+}
+
 int main(void) {
     if (sizeof(GuillotineExecutionOptions) != 24 || sizeof(GuillotineJitStats) != 32 ||
         offsetof(GuillotineExecutionOptions, cold_tier0_osr_gas) != 16) {
@@ -613,6 +734,7 @@ int main(void) {
     test_parallel_block();
     test_block_rejected();
     test_block_on_tier_handle();
+    test_parallel_block_mixed_tx_types();
     guillotine_cleanup();
     if (failures != 0) {
         fprintf(stderr, "%d C ABI V4 CHECK(S) FAILED\n", failures);

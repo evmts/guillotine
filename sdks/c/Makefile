@@ -13,11 +13,11 @@ BUILDDIR = sdks/c/build
 #   make -f sdks/c/Makefile test ZIG=$$HOME/.zvm/0.17.1/zig
 ZIG ?= zig
 
-.PHONY: all test basic simple safety v2 v4 clean build-core libs test-abi fmt-check help
+.PHONY: all test basic simple safety v2 v4 evmc clean build-core libs test-abi fmt-check help
 all: test
 
 build-core:
-	$(ZIG) build shared
+	$(ZIG) build shared evmc
 
 # Every native artifact a C host can link: libguillotine_ffi (shared and static),
 # libguillotine_evmc (EVMC v12) and the Node-API addon.
@@ -50,6 +50,9 @@ $(BUILDDIR)/v2_test: $(TESTDIR)/v2_test.c sdks/c/include/guillotine.h build-core
 $(BUILDDIR)/v4_test: $(TESTDIR)/v4_test.c sdks/c/include/guillotine.h build-core | $(BUILDDIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) $(LDLIBS)
 
+$(BUILDDIR)/evmc_test: $(TESTDIR)/evmc_test.c sdks/c/include/evmc_guillotine.h build-core | $(BUILDDIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< -o $@ $(LDFLAGS) -lguillotine_evmc
+
 basic: $(BUILDDIR)/basic_test
 	./$(BUILDDIR)/basic_test
 
@@ -65,7 +68,10 @@ v2: $(BUILDDIR)/v2_test
 v4: $(BUILDDIR)/v4_test
 	./$(BUILDDIR)/v4_test
 
-test: simple basic v2 v4 safety
+evmc: $(BUILDDIR)/evmc_test
+	./$(BUILDDIR)/evmc_test
+
+test: simple basic v2 v4 evmc safety
 
 clean:
 	rm -rf $(BUILDDIR)

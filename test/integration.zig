@@ -1,6 +1,6 @@
 // Integration test aggregator
 // This file imports all integration tests from the test directory
-// Unit tests are now in src/root.zig, library tests in lib/root.zig
+// Unit tests are in src/root.zig, library tests in lib/root.zig
 
 const std = @import("std");
 
@@ -12,108 +12,47 @@ pub const std_options = std.Options{
 test {
     _ = @import("blob_gas_test.zig");
     _ = @import("embedding_and_inspectors_test.zig");
-    // Integration tests - testing EVM behavior with fixtures and differential testing
-
-    // Test snailtracer first
-    // _ = @import("evm/snailtracer_test.zig"); // File not present
-
-    // Fixtures tests
     _ = @import("fixtures.zig");
-
-    // High gas limit crash reproduction test
     _ = @import("high_gas_limit_test.zig");
-
-    // Minimal EVM differential test
     _ = @import("minimal_evm_revm_differential_test.zig");
-    // Zean-verified EVM differential test against MinimalEvm & DefaultEvm
     _ = @import("differential/verified_evm_differential_test.zig");
 
-    // Differential tests - gradually re-enabling
-    // These tests work without hanging:
-    _ = @import("differential/stop_opcode_test.zig");
-    _ = @import("differential/debug_math_only.zig");
-    _ = @import("differential/math_operations_test.zig");
-    _ = @import("differential/stack_operations_test.zig");
-    // _ = @import("differential/bitwise_extended_test.zig"); // CAUSES CRASH
-    _ = @import("differential/memory_operations_test.zig");
-    _ = @import("differential/storage_operations_test.zig");
-    _ = @import("differential/jump_handlers_test.zig");
+    // Differential test suites
+    _ = @import("differential/arithmetic_minimal_test.zig");
+    _ = @import("differential/bitwise_extended_test.zig");
+    _ = @import("differential/call_stack_edge_cases_test.zig");
+    _ = @import("differential/comparison_opcodes_test.zig");
     _ = @import("differential/context_operations_test.zig");
+    _ = @import("differential/create_failure_test.zig");
+    _ = @import("differential/debug_math_only.zig");
     _ = @import("differential/env_operations_test.zig");
-    // Testing which test causes hanging - adding one by one
+    _ = @import("differential/environmental_extended_test.zig");
+    _ = @import("differential/gas_edge_cases_test.zig");
+    _ = @import("differential/jump_handlers_test.zig");
     _ = @import("differential/keccak_logs_test.zig");
     _ = @import("differential/log_operations_test.zig");
-    _ = @import("differential/push_comprehensive_test.zig");
-    _ = @import("differential/stack_edge_cases_test.zig");
+    _ = @import("differential/math_operations_test.zig");
     _ = @import("differential/memory_edge_cases_test.zig");
-    // _ = @import("differential/gas_edge_cases_test.zig"); // CAUSES INFINITE LOOP/HANG
-
-    // Comprehensive contract differential tests
-    // (removed temporarily due to API changes)
-
-    // Re-enabling most tests except the problematic ones
-    _ = @import("differential/comparison_opcodes_test.zig");
-    _ = @import("differential/call_stack_edge_cases_test.zig");
-    _ = @import("differential/create_failure_test.zig");
-    _ = @import("differential/environmental_extended_test.zig");
     _ = @import("differential/memory_missing_operations_test.zig");
+    _ = @import("differential/memory_operations_test.zig");
+    _ = @import("differential/precompile_comprehensive_test.zig");
+    _ = @import("differential/precompiles_test.zig");
+    _ = @import("differential/push_comprehensive_test.zig");
     _ = @import("differential/revert_scenarios_test.zig");
+    _ = @import("differential/stack_edge_cases_test.zig");
+    _ = @import("differential/stack_operations_test.zig");
+    _ = @import("differential/stop_opcode_test.zig");
+    _ = @import("differential/storage_operations_test.zig");
     _ = @import("differential/synthetic_toggle_test.zig");
     _ = @import("differential/system_extended_test.zig");
     _ = @import("differential/system_handlers_test.zig");
     _ = @import("differential/system_operations_test.zig");
+    _ = @import("differential/ten_thousand_hashes_test.zig");
 
-    // Precompiles tests
-    _ = @import("differential/precompiles_test.zig");
-
-    // These tests are known to be problematic or very slow:
-    // _ = @import("differential/all_tests.zig");
-    // _ = @import("differential/comprehensive_contract_tests.zig");
-    // _ = @import("differential/differential_testor.zig");
-    // _ = @import("differential/fixture_comprehensive_test.zig");
-    // _ = @import("differential/fixtures_comprehensive_differential_test.zig");
-    // _ = @import("differential/fixtures_contract_test.zig");
-    // _ = @import("differential/fixtures_test.zig");
-    // _ = @import("differential/popular_contracts_test.zig");
-    // _ = @import("differential/precompile_comprehensive_test.zig");
-    // _ = @import("differential/specific_fixtures_test.zig");
-    // _ = @import("differential/usdc_proxy_test.zig");
-
-    // EVM tests - commented out tests with broken imports
-    // Many of these tests rely on outdated APIs and need to be rewritten
-    // _ = @import("evm/test_traced_handlers.zig"); // File not present after rebase
-    // _ = @import("evm/eip7702_test.zig");
-    // _ = @import("evm/eip_3651_test.zig");
-    // _ = @import("evm/eip_4788_test.zig");
-    // _ = @import("evm/eip_4844_test.zig");
-    // _ = @import("evm/eip_integration_test.zig");
-    // _ = @import("evm/eip_test.zig");
-    // _ = @import("evm/eip_tests.zig");
-    // _ = @import("evm/evm_added_tests.zig");
-    // _ = @import("evm/evm_test_msg_propagation.zig");
-    // _ = @import("evm/frame_integration_test.zig");
+    // EVM integration & state atomicity tests
     _ = @import("evm/transfer_test.zig");
     _ = @import("evm/access_list_test.zig");
-
-    // ERC20 deployment differential test
     _ = @import("evm/erc20_deployment_issue.zig");
-
-    // Ten thousand hashes differential test
-    _ = @import("differential/ten_thousand_hashes_test.zig");
-    // _ = @import("evm/frame_interpreter_create_edge_tests.zig");
-    // _ = @import("evm/frame_interpreter_host_test.zig");
-    // _ = @import("evm/frame_interpreter_integration_test.zig");
-    // _ = @import("evm/frame_opcode_integration_test.zig");
-    // _ = @import("evm/frame_system_opcodes_test.zig");
-    // _ = @import("evm/gas_edge_case_tests.zig");
-    // _ = @import("evm/journal_snapshot_test.zig");
-    // _ = @import("evm/log_static_context_tests.zig");
-    // _ = @import("evm/newevm_test.zig");
-    // _ = @import("evm/precompiles_regression_test.zig");
-    // _ = @import("evm/precompiles_test.zig");
-    // _ = @import("evm/snapshot_propagation_tests.zig");
-    // C API tests removed - these APIs are not exported from evm module
-    // _ = @import("evm/warm_cold_access_tests.zig");
     _ = @import("evm/selfdestruct_records_test.zig");
     _ = @import("evm/allocation_failure_snapshot_test.zig");
     _ = @import("evm/transaction_admission_test.zig");
@@ -121,17 +60,11 @@ test {
     _ = @import("evm/eip161_state_clearing_test.zig");
     _ = @import("evm/host_oom_abort_test.zig");
     _ = @import("evm/gas_and_code_bounds_test.zig");
-
-    // Issue #852: Frame coupled to DefaultEvm type breaks custom configs
     _ = @import("evm/custom_evm_config_test.zig");
 
-    // Trace validation tests
+    // Trace validation, C ABI, and frame debug printer tests
     _ = @import("trace_validation_test.zig");
-
-    // C ABI tests: additive setters, bounded tracing, simulate isolation, structLogs
     _ = @import("c_api/c_abi_extensions_test.zig");
-
-    // Frame debug printer
     _ = @import("frame/frame_pretty_print_test.zig");
 
     // Provider integration tests
@@ -139,6 +72,7 @@ test {
     _ = @import("provider/provider_integration_test.zig");
     _ = @import("provider/provider_advanced_test.zig");
 
-    // Benchmarks
-    // _ = @import("benchmark/baseline_benchmark.zig");
+    // End-to-end full-block Osaka and cross-tier equivalence suites
+    _ = @import("e2e/block_execution_e2e_test.zig");
+    _ = @import("e2e/cross_tier_equivalence_test.zig");
 }

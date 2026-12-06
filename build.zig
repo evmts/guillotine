@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "hardfork", b.option([]const u8, "evm-hardfork", "EVM hardfork (default: OSAKA)") orelse "OSAKA");
     build_options.addOption(bool, "disable_gas_checks", b.option(bool, "evm-disable-gas", "Disable gas checks for testing") orelse false);
     const enable_fusion = b.option(bool, "evm-enable-fusion", "Enable bytecode fusion (also selects the state-tests EVM)") orelse true;
+    const enable_jit_specs = b.option(bool, "evm-enable-jit", "Enable Tier 2 native JIT (.eager) in the EEST state-tests runner") orelse false;
     build_options.addOption(bool, "enable_fusion", enable_fusion);
     build_options.addOption([]const u8, "fusion_mask", b.option([]const u8, "evm-fusion-mask", "Tier 1 handler names separated by commas, all, or none") orelse "all");
     build_options.addOption([]const u8, "optimize_strategy", b.option([]const u8, "evm-optimize", "EVM optimization strategy") orelse "safe");
@@ -993,8 +994,11 @@ pub fn build(b: *std.Build) void {
         .strip = strip_debug,
     });
     evm_fusion_off_mod.addImport("evm_base", modules.evm_mod);
+    const eest_options = b.addOptions();
+    eest_options.addOption(bool, "enable_jit", enable_jit_specs);
     eest_mod.addImport("evm", if (enable_fusion) modules.evm_mod else evm_fusion_off_mod);
     eest_mod.addImport("crypto", modules.crypto_mod);
+    eest_mod.addImport("eest_options", eest_options.createModule());
     const evm_fusion_off_tests = b.addTest(.{
         .name = "evm-fusion-off",
         .root_module = evm_fusion_off_mod,
@@ -1070,6 +1074,34 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .linux) layer2_host_tests.root_module.linkSystemLibrary("unwind", .{});
     if (test_filters.len > 0) layer2_host_tests.filters = test_filters;
     layer2_tests_step.dependOn(&b.addRunArtifact(layer2_host_tests).step);
+
+    // Full-block Layer 2 E2E tests (Base Denim + Arbitrum Nitro)
+    const layer2_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/layer2/evm_host.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip_debug,
+    });
+    layer2_host_mod.addImport("evm", modules.evm_mod);
+    layer2_host_mod.addImport("voltaire", modules.primitives_mod);
+    const layer2_e2e_tests = b.addTest(.{
+        .name = "layer2-block-e2e-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/e2e/layer2_block_e2e_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip_debug,
+        }),
+        .use_llvm = true,
+    });
+    layer2_e2e_tests.root_module.addImport("evm", modules.evm_mod);
+    layer2_e2e_tests.root_module.addImport("voltaire", modules.primitives_mod);
+    layer2_e2e_tests.root_module.addImport("layer2_host", layer2_host_mod);
+    if (bn254_lib) |bn254| layer2_e2e_tests.root_module.linkLibrary(bn254);
+    layer2_e2e_tests.root_module.link_libc = true;
+    if (target.result.os.tag == .linux) layer2_e2e_tests.root_module.linkSystemLibrary("unwind", .{});
+    if (test_filters.len > 0) layer2_e2e_tests.filters = test_filters;
+    layer2_tests_step.dependOn(&b.addRunArtifact(layer2_e2e_tests).step);
 
     // Multi-chain EVM support tests (`test-chains`: pure chain specs + real-EVM hosts)
     const chains_tests = b.addTest(.{

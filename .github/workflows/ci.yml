@@ -42,6 +42,10 @@ jobs:
         run: |
           python3 scripts/check-unit-test-inventory.py --self-test
           python3 scripts/check-unit-test-inventory.py
+      - name: Test tree orphan inventory (every test/**/*.zig file is reachable from build graph)
+        run: |
+          python3 scripts/check-test-inventory.py --stats
+          python3 -m unittest scripts/test_check_test_inventory.py
       - name: Memory safety audit linter (every allocation/free documented and proved in MEMORY.md)
         run: |
           python3 scripts/check-memory-audit.py --self-test
@@ -289,6 +293,13 @@ jobs:
           npm run test:node
           bun run test:napi
           bun run lint:package
+      - name: Packed npm tarball consumer smoke test (macOS Node + Bun)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          set -euo pipefail
+          tarball_name=$(npm pack ./sdks/typescript --pack-destination /tmp | tail -n 1)
+          trap 'rm -f "/tmp/$tarball_name"' EXIT
+          bash sdks/typescript/scripts/test-tarball.sh "/tmp/$tarball_name"
 
   # Keep macOS to a single hosted runner per CI run so it never queues out under
   # GitHub's macOS arm64 concurrency cap; Linux runs SDKs in parallel.
@@ -357,6 +368,13 @@ jobs:
           npm run test:node
           bun run test:napi
           bun run lint:package
+      - name: Packed npm tarball consumer smoke test (Linux Node + Bun)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          tarball_name=$(npm pack ./sdks/typescript --pack-destination /tmp | tail -n 1)
+          trap 'rm -f "/tmp/$tarball_name"' EXIT
+          bash sdks/typescript/scripts/test-tarball.sh "/tmp/$tarball_name"
 
   # Linux Debug compiles the opcode suite in five bounded shards (omitting DWARF
   # while retaining all Debug safety checks) so each runner stays well below

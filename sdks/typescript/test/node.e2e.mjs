@@ -215,3 +215,150 @@ test('Node.js native Node-API addon executes a parallel block like serial execut
 		}
 	}
 })
+
+test('Node.js native Node-API addon E2E: CREATE/CREATE2, DELEGATECALL, STATICCALL, LOG1, REVERT, precompiles, and dispose guard', async () => {
+	const evm = await GuillotineEvm.create({ number: 24_000_000n, baseFee: 10n, coinbase })
+	try {
+		await evm.setBalance(alice, U256.fromBigInt(10_000_000_000n))
+
+		// 1. CREATE deploys counterCode and returns its runtime code at createdAddress
+		const initCode = Bytes.fromBytes(
+			new Uint8Array([
+				0x60, 0x12, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x12, 0x60, 0x00, 0xf3,
+				...counterCode.toBytes(),
+			]),
+		)
+		const created = await evm.call({
+			caller: alice,
+			to: Address.zero(),
+			value: U256.zero(),
+			input: initCode,
+			gas: 300_000n,
+			callType: CallType.CREATE,
+		})
+		assert.equal(created.success, true)
+		assert.ok(created.createdAddress, 'expected CREATE to return createdAddress')
+		const deployedAddr = created.createdAddress
+		assert.deepEqual((await evm.getCode(deployedAddr)).toBytes(), counterCode.toBytes())
+
+		// 2. CREATE2 with deterministic salt deploys same contract to a distinct address
+		const created2 = await evm.call({
+			caller: alice,
+			to: Address.zero(),
+			value: U256.zero(),
+			input: initCode,
+			gas: 300_000n,
+			callType: CallType.CREATE2,
+			salt: U256.fromBigInt(0x1234n),
+		})
+		assert.equal(created2.success, true)
+		assert.ok(created2.createdAddress)
+		assert.notEqual(created2.createdAddress.toHex(), deployedAddr.toHex())
+
+		// 3. CALL increments storage; STATICCALL to SSTORE contract fails and preserves storage
+		const c1 = await evm.call({
+			caller: alice,
+			to: deployedAddr,
+			value: U256.zero(),
+			input: Bytes.empty(),
+			gas: 100_000n,
+			callType: CallType.CALL,
+		})
+		assert.equal(c1.success, true)
+		assert.equal(U256.fromBytes(c1.output.toBytes()).toBigInt(), 1n)
+
+		const sc = await evm.call({
+			caller: alice,
+			to: deployedAddr,
+			value: U256.zero(),
+			input: Bytes.empty(),
+			gas: 100_000n,
+			callType: CallType.STATICCALL,
+		})
+		assert.equal(sc.success, false)
+		assert.equal((await evm.getStorage(deployedAddr, U256.zero())).toBigInt(), 1n)
+
+		// 4. LOG1 capture & REVERT payload + state rollback
+		const loggerAddr = Address.fromHex('0x5000000000000000000000000000000000000005')
+		// PUSH1 0x42 PUSH0 MSTORE PUSH1 0xAA PUSH1 32 PUSH0 LOG1 STOP
+		await evm.setCode(
+			loggerAddr,
+			Bytes.fromBytes(new Uint8Array([0x60, 0x42, 0x5f, 0x52, 0x60, 0xaa, 0x60, 0x20, 0x5f, 0xa1, 0x00])),
+		)
+		const logRes = await evm.call({
+			caller: alice,
+			to: loggerAddr,
+			value: U256.zero(),
+			input: Bytes.empty(),
+			gas: 100_000n,
+		})
+		assert.equal(logRes.success, true)
+		assert.equal(logRes.logs.length, 1)
+		assert.equal(logRes.logs[0].topics.length, 1)
+		assert.equal(logRes.logs[0].topics[0].toBigInt(), 0xaan)
+
+		const reverterAddr = Address.fromHex('0x6000000000000000000000000000000000000006')
+		// PUSH1 0x99 PUSH0 SSTORE PUSH1 0xde PUSH0 MSTORE PUSH1 32 PUSH0 REVERT
+		await evm.setCode(
+			reverterAddr,
+			Bytes.fromBytes(new Uint8Array([0x60, 0x99, 0x5f, 0x55, 0x60, 0xde, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xfd])),
+		)
+		const revRes = await evm.call({
+			caller: alice,
+			to: reverterAddr,
+			value: U256.zero(),
+			input: Bytes.empty(),
+			gas: 100_000n,
+		})
+		assert.equal(revRes.success, false)
+		assert.equal(U256.fromBytes(revRes.output.toBytes()).toBigInt(), 0xden)
+		assert.equal((await evm.getStorage(reverterAddr, U256.zero())).toBigInt(), 0n)
+
+		// 5. simulate() does NOT mutate storage
+		const sim = await evm.simulate({
+			caller: alice,
+			to: deployedAddr,
+			value: U256.zero(),
+			input: Bytes.empty(),
+			gas: 100_000n,
+		})
+		assert.equal(sim.success, true)
+		assert.equal(U256.fromBytes(sim.output.toBytes()).toBigInt(), 2n)
+		assert.equal((await evm.getStorage(deployedAddr, U256.zero())).toBigInt(), 1n)
+
+		// 6. Precompiles: SHA256 (0x02) and BN254-add (0x06, G + G = 2*G)
+		const shaRes = await evm.call({
+			caller: alice,
+			to: Address.fromHex('0x0000000000000000000000000000000000000002'),
+			value: U256.zero(),
+			input: Bytes.fromBytes(new TextEncoder().encode('guillotine')),
+			gas: 100_000n,
+		})
+		assert.equal(shaRes.success, true)
+		assert.equal(shaRes.output.toBytes().length, 32)
+
+		const bnAddIn = new Uint8Array(128)
+		bnAddIn[31] = 1
+		bnAddIn[63] = 2
+		bnAddIn[95] = 1
+		bnAddIn[127] = 2
+		const bnRes = await evm.call({
+			caller: alice,
+			to: Address.fromHex('0x0000000000000000000000000000000000000006'),
+			value: U256.zero(),
+			input: Bytes.fromBytes(bnAddIn),
+			gas: 100_000n,
+		})
+		assert.equal(bnRes.success, true)
+		assert.equal(
+			bnRes.output.toHex(),
+			'0x030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4',
+		)
+	} finally {
+		evm.dispose()
+	}
+
+	// 7. Disposing twice is a no-op; calling after dispose throws VMNotInitialized
+	evm.dispose()
+	await assert.rejects(() => evm.getBalance(alice), { type: 'VMNotInitialized' })
+})
