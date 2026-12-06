@@ -1238,3 +1238,58 @@ test "a polymorphic return jump leaves static jumps resolved and unreached JUMPD
         try std.testing.expect(an_off.dynamicDest(an_off.blocks.items[an_off.destBlock(pc).?]));
     }
 }
+
+test "scanJumpTargets handles multi-callsite bailout, SWAP16 widening, and coalesced JUMPDEST with truncated PUSH" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(Options.forFork(.osaka));
+
+    // 1. Multi-callsite subroutine: two callsites push distinct return PCs (16 and 18)
+    // and jump to shared helper at 20 (`JUMPDEST; JUMP`). Must bail to dynamic and preserve
+    // all JUMPDESTs in `dest_map`.
+    const sub_code = [_]u8{
+        0x5F, 0x35, // 0: PUSH0 CALLDATALOAD
+        0x60, 10, 0x57, // 2: PUSH1 10 JUMPI
+        0x60, 16, 0x60, 20, 0x56, // 5: PUSH1 16 PUSH1 20 JUMP (callsite 1 -> helper)
+        0x5B, // 10: JUMPDEST
+        0x60, 18, 0x60, 20, 0x56, // 11: PUSH1 18 PUSH1 20 JUMP (callsite 2 -> helper)
+        0x5B, 0x00, // 16: JUMPDEST STOP (return 1)
+        0x5B, 0x00, // 18: JUMPDEST STOP (return 2)
+        0x5B, 0x56, // 20: JUMPDEST JUMP (shared helper)
+    };
+
+    var an_sub: Analysis = .{};
+    defer an_sub.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &sub_code, &kinds, &an_sub));
+    try std.testing.expectEqual(@as(?u256, null), an_sub.resolvedTarget(21));
+    try std.testing.expect(an_sub.destBlock(10) != null);
+    try std.testing.expect(an_sub.destBlock(16) != null);
+    try std.testing.expect(an_sub.destBlock(18) != null);
+    try std.testing.expect(an_sub.destBlock(20) != null);
+
+    // 2. SWAP16 widening: valid target pushed at depth 16 (>= AbsStack.abs_depth),
+    // swapped to top via SWAP16 (0x9F), then JUMP. AbsStack must widen top to null
+    // and bail to dynamic rather than resolving a stale target.
+    var swap16_code: std.ArrayList(u8) = .empty;
+    defer swap16_code.deinit(allocator);
+    try swap16_code.appendSlice(allocator, &.{ 0x60, 21 }); // push target pc 21 (depth 16 after 16 PUSH0s)
+    for (0..16) |_| try swap16_code.append(allocator, 0x5F); // 16x PUSH0
+    try swap16_code.appendSlice(allocator, &.{ 0x9F, 0x56 }); // SWAP16 (pc 18), JUMP (pc 19)
+    try swap16_code.appendSlice(allocator, &.{ 0x00, 0x5B, 0x00 }); // STOP (20), JUMPDEST (21), STOP (22)
+
+    var an_swap: Analysis = .{};
+    defer an_swap.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, swap16_code.items, &kinds, &an_swap));
+    try std.testing.expectEqual(@as(?u256, null), an_swap.resolvedTarget(19));
+    try std.testing.expect(an_swap.destBlock(21) != null);
+
+    // 3. Coalesced JUMPDEST followed by truncated PUSH32 at end of code.
+    const trunc_code = [_]u8{
+        0x5F, // 0: PUSH0
+        0x5B, // 1: JUMPDEST (coalesced — no static jump targets it)
+        0x7F, 0xAA, 0xBB, // 2: truncated PUSH32 (only 2 immediate bytes)
+    };
+    var an_trunc: Analysis = .{};
+    defer an_trunc.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &trunc_code, &kinds, &an_trunc));
+    try std.testing.expectEqual(@as(usize, 1), an_trunc.blocks.items.len);
+}

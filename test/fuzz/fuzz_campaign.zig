@@ -123,6 +123,8 @@ const evm_targets = blk: {
     const differential_evm_fuzz = @import("differential_evm_fuzz.zig");
     const superinstruction_fuzz = @import("superinstruction_fuzz.zig");
     const jit_tier0_fuzz = @import("jit_tier0_fuzz.zig");
+    const jit_cross_isa_fuzz = @import("jit_cross_isa_fuzz.zig");
+    const perf_kernels_fuzz = @import("perf_kernels_fuzz.zig");
     const tx_eips_pq_fuzz = @import("tx_eips_pq_fuzz.zig");
     const calls_eip161_eip3860_fuzz = @import("calls_eip161_eip3860_fuzz.zig");
     break :blk [_]TargetSpec{
@@ -147,6 +149,13 @@ const evm_targets = blk: {
         .{ .name = "jit_run_guard_fallback", .weight = 6, .max_len = 128, .func = jit_tier0_fuzz.fuzzJitRunGuardFallback },
         .{ .name = "jit_ski_rental_admission", .weight = 8, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitSkiRentalAdmission },
         .{ .name = "jit_audit_static_profile", .weight = 6, .max_len = 256, .func = jit_tier0_fuzz.fuzzJitAuditRecorderAndStaticProfile },
+        .{ .name = "jit_dual_isa_cfg_inline_ret", .weight = 14, .max_len = 192, .func = jit_cross_isa_fuzz.fuzzDualIsaCfgAndInlineReturn },
+        .{ .name = "jit_dual_isa_shifts_signext", .weight = 14, .max_len = 192, .func = jit_cross_isa_fuzz.fuzzDualIsaShiftsSignextBytePressure },
+        .{ .name = "perf_barrett_mulmod", .weight = 10, .max_len = 256, .func = perf_kernels_fuzz.fuzzBarrettMulmodDifferential },
+        .{ .name = "perf_keccak_fast_round0", .weight = 8, .max_len = 256, .func = perf_kernels_fuzz.fuzzKeccakFastRound0Differential },
+        .{ .name = "perf_bn254_fpmont_cios", .weight = 10, .max_len = 128, .func = perf_kernels_fuzz.fuzzBn254FpMontCiosDifferential },
+        .{ .name = "perf_neon_calldata_gas", .weight = 8, .max_len = 256, .func = perf_kernels_fuzz.fuzzNeonCalldataGasDifferential },
+        .{ .name = "perf_jit_async_compiler", .weight = 8, .max_len = 192, .func = perf_kernels_fuzz.fuzzJitAsyncCompilerDifferential },
         .{ .name = "eip_beacon_block_hashes", .weight = 5, .max_len = 192, .func = tx_eips_pq_fuzz.fuzzBeaconRootsAndBlockHashesParity },
         .{ .name = "eip_6110_deposits_parser", .weight = 4, .max_len = 640, .func = tx_eips_pq_fuzz.fuzzValidatorDepositsParser },
         .{ .name = "tx_runner_full_lifecycle", .weight = 10, .max_len = 256, .func = tx_eips_pq_fuzz.fuzzTxRunnerFullLifecycle },
@@ -485,31 +494,104 @@ const WorkerConfig = struct {
     max_iters: u64,
     end_ns: ?i96,
     filter: ?[]const u8,
+    minimize: bool,
     io: std.Io,
     total_execs: *std.atomic.Value(u64),
     failures: *std.atomic.Value(u64),
     stop_flag: *std.atomic.Value(bool),
 };
 
-fn saveCrash(io: std.Io, target_name: []const u8, seed: u64, iter: u64, input: []const u8, err: anyerror) void {
+/// Delta-debugging crash minimizer: shrinks a failing input by (1) deleting chunks
+/// of halving size, (2) deleting individual bytes, and (3) zeroing bytes to produce
+/// a minimal, canonical regression seed in milliseconds.
+fn minimizeCrash(func: TargetFn, input: []const u8, out_buf: *[MAX_BUF_LEN]u8) usize {
+    var best_len: usize = @min(input.len, MAX_BUF_LEN);
+    @memcpy(out_buf[0..best_len], input[0..best_len]);
+    if (best_len <= 1) return best_len;
+
+    var cand: [MAX_BUF_LEN]u8 = undefined;
+    var trials: usize = 0;
+    const max_trials: usize = 256;
+
+    // Pass 1: binary chunk deletion (ddmin style)
+    var chunk: usize = best_len / 2;
+    while (chunk >= 1 and trials < max_trials) : (chunk /= 2) {
+        var pos: usize = 0;
+        while (pos < best_len and best_len > 1 and trials < max_trials) {
+            const end = @min(pos + chunk, best_len);
+            const new_len = best_len - (end - pos);
+            if (new_len == 0) break;
+            @memcpy(cand[0..pos], out_buf[0..pos]);
+            @memcpy(cand[pos..new_len], out_buf[end..best_len]);
+            trials += 1;
+            if (func({}, cand[0..new_len])) |_| {
+                pos += chunk;
+            } else |_| {
+                @memcpy(out_buf[0..new_len], cand[0..new_len]);
+                best_len = new_len;
+            }
+        }
+    }
+
+    // Pass 2: canonicalize bytes toward 0x00 while preserving the failure
+    for (0..best_len) |idx| {
+        if (trials >= max_trials) break;
+        if (out_buf[idx] == 0) continue;
+        const saved = out_buf[idx];
+        out_buf[idx] = 0;
+        trials += 1;
+        if (func({}, out_buf[0..best_len])) |_| {
+            out_buf[idx] = saved;
+        } else |_| {}
+    }
+
+    return best_len;
+}
+
+fn printZigSlice(bytes: []const u8) void {
+    std.debug.print("  zig=&.{{", .{});
+    const cap = @min(bytes.len, 64);
+    for (bytes[0..cap], 0..) |b, i| {
+        if (i > 0) std.debug.print(",", .{});
+        std.debug.print(" 0x{x:0>2}", .{b});
+    }
+    if (bytes.len > cap) std.debug.print(", ...", .{});
+    std.debug.print(" }},\n", .{});
+}
+
+fn saveCrash(io: std.Io, target: TargetSpec, seed: u64, iter: u64, input: []const u8, err: anyerror, do_minimize: bool) void {
     var path_buf: [256]u8 = undefined;
-    const saved: []const u8 = if (writeCrash(io, &path_buf, target_name, seed, iter, input)) |path| path else |save_err| @errorName(save_err);
+    const saved: []const u8 = if (writeCrash(io, &path_buf, target.name, seed, iter, "", input)) |path| path else |save_err| @errorName(save_err);
 
     std.debug.print(
         "\n[FUZZ FAILURE] target={s} err={s} seed={d} iter={d} len={d} saved={s}\n  hex=",
-        .{ target_name, @errorName(err), seed, iter, input.len, saved },
+        .{ target.name, @errorName(err), seed, iter, input.len, saved },
     );
     for (input[0..@min(input.len, 128)]) |b| {
         std.debug.print("{x:0>2}", .{b});
     }
     std.debug.print("\n", .{});
+
+    if (do_minimize and input.len > 1) {
+        var min_buf: [MAX_BUF_LEN]u8 = undefined;
+        const min_len = minimizeCrash(target.func, input, &min_buf);
+        var min_path_buf: [256]u8 = undefined;
+        const min_saved: []const u8 = if (writeCrash(io, &min_path_buf, target.name, seed, iter, "_min", min_buf[0..min_len])) |p| p else |save_err| @errorName(save_err);
+        std.debug.print(
+            "[FUZZ MINIMIZED] target={s} {d}B -> {d}B saved={s}\n",
+            .{ target.name, input.len, min_len, min_saved },
+        );
+        printZigSlice(min_buf[0..min_len]);
+    } else {
+        printZigSlice(input);
+    }
 }
 
 /// Write the failing input to `.fuzz-crashes/` and return its path.
-fn writeCrash(io: std.Io, path_buf: []u8, target_name: []const u8, seed: u64, iter: u64, input: []const u8) ![]const u8 {
+fn writeCrash(io: std.Io, path_buf: []u8, target_name: []const u8, seed: u64, iter: u64, suffix: []const u8, input: []const u8) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, ".fuzz-crashes");
-    const path = try std.fmt.bufPrint(path_buf, ".fuzz-crashes/{s}_seed{d}_iter{d}.bin", .{ target_name, seed, iter });
+    const path = try std.fmt.bufPrint(path_buf, ".fuzz-crashes/{s}_seed{d}_iter{d}{s}.bin", .{ target_name, seed, iter, suffix });
     try cwd.writeFile(io, .{ .sub_path = path, .data = input });
     return path;
 }
@@ -584,7 +666,7 @@ fn workerMain(cfg: WorkerConfig) void {
 
         // Execute target!
         target.func({}, work_buf[0..mutated_len]) catch |err| {
-            saveCrash(cfg.io, target.name, cfg.base_seed, iter, work_buf[0..mutated_len], err);
+            saveCrash(cfg.io, target, cfg.base_seed, iter, work_buf[0..mutated_len], err, cfg.minimize);
             _ = cfg.failures.fetchAdd(1, .acq_rel);
             cfg.stop_flag.store(true, .release);
             return;
@@ -654,6 +736,7 @@ pub fn main(init: std.process.Init) !void {
     var filter: ?[]const u8 = null;
     var replay_file: ?[]const u8 = null;
     var replay_dir: ?[]const u8 = null;
+    var minimize = true;
 
     for (args[1..]) |arg| {
         if (std.mem.startsWith(u8, arg, "--seconds=")) {
@@ -671,6 +754,8 @@ pub fn main(init: std.process.Init) !void {
             replay_file = arg["--replay=".len..];
         } else if (std.mem.startsWith(u8, arg, "--replay-dir=")) {
             replay_dir = arg["--replay-dir=".len..];
+        } else if (std.mem.eql(u8, arg, "--no-minimize")) {
+            minimize = false;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             std.debug.print(
                 \\Guillotine Cross-Platform Multi-Threaded Fuzz Campaign Runner
@@ -683,6 +768,7 @@ pub fn main(init: std.process.Init) !void {
                 \\  --target=STR      Substring filter on target name (or explicit target for --replay)
                 \\  --replay=PATH     Replay a single saved crash file (.fuzz-crashes/<target>_seed*.bin)
                 \\  --replay-dir=DIR  Replay every .bin crash artifact under DIR
+                \\  --no-minimize     Disable automatic delta-debugging crash minimization
                 \\
                 \\Targets ({d}):
                 \\
@@ -719,7 +805,6 @@ pub fn main(init: std.process.Init) !void {
         if (failed > 0) std.process.exit(1);
         return;
     }
-
     const start_ns = nowNs(io);
     const end_ns: ?i96 = if (seconds > 0) start_ns + @as(i96, seconds) * std.time.ns_per_s else null;
 
@@ -743,6 +828,7 @@ pub fn main(init: std.process.Init) !void {
             .max_iters = max_iters,
             .end_ns = end_ns,
             .filter = filter,
+            .minimize = minimize,
             .io = io,
             .total_execs = &total_execs,
             .failures = &failures,

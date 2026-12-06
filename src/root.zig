@@ -245,6 +245,7 @@ pub const dispatch_pretty_print = @import("preprocessor/dispatch_pretty_print.zi
 pub const handler_abi = @import("preprocessor/handler_abi.zig");
 pub const verified_ops = @import("core/verified_ops.zig");
 pub const wide_arith = @import("core/wide_arith.zig");
+pub const barrett_mulmod = @import("core/barrett_mulmod.zig");
 pub const address_utils = @import("instructions/address_utils.zig");
 pub const keccak_cache = @import("instructions/keccak_cache.zig");
 pub const slab_pool = @import("internal/slab_pool.zig");

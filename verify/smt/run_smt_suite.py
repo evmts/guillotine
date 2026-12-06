@@ -3591,8 +3591,10 @@ exact original `non_zero` count.""",
 
 JIT_X86_LOWER = "src/jit/x86_64_lower.zig"
 JIT_X86_CODEGEN = "src/jit/x86_64_codegen.zig"
+JIT_X86_FAST = "src/jit/x86_64_fast.zig"
 JIT_FAST_PATHS = "src/jit/fast_paths.zig"
 JIT_EVM_BRIDGE = "src/jit/evm_bridge.zig"
+JIT_ASYNC_COMPILER = "src/jit/async_compiler.zig"
 HANDLERS_STORAGE = "src/instructions/handlers_storage.zig"
 BARRETT_MULMOD = "src/core/barrett_mulmod.zig"
 SECP256K1_FIELD = "lib/voltaire/src/crypto/secp256k1_field.zig"
@@ -4002,8 +4004,8 @@ theorem(
    `stays` is false iff `hole` lies strictly on the linear probe chain `[origin, next)`
    (i.e. circular_dist(origin, hole) < circular_dist(origin, next)), so shifting `next`
    into `hole` strictly reduces probe distance and preserves reachability.
-2) jit/options.zig `Options.bits()` is strictly injective over all 15 bools + u8 exp_byte_gas
-   (23 bits total < 64).""",
+2) jit/options.zig `Options.bits()` is strictly injective over all 16 bools + u8 exp_byte_gas
+   (24 bits total < 64, including `inline_return`).""",
         logic="QF_BV",
         decls="""(declare-const hole (_ BitVec 4))
 (declare-const next (_ BitVec 4))
@@ -4015,13 +4017,13 @@ theorem(
 (define-fun dist_hole () (_ BitVec 4) (bvsub hole origin))
 (define-fun dist_next () (_ BitVec 4) (bvsub next origin))
 
-; Options.bits(): 15 bools (1 bit each) followed by exp_byte_gas (8 bits)
-(declare-const a_flags (_ BitVec 15))
+; Options.bits(): 16 bools (1 bit each, incl. inline_return) followed by exp_byte_gas (8 bits)
+(declare-const a_flags (_ BitVec 16))
 (declare-const a_exp (_ BitVec 8))
-(declare-const b_flags (_ BitVec 15))
+(declare-const b_flags (_ BitVec 16))
 (declare-const b_exp (_ BitVec 8))
-(define-fun pack_opts ((flags (_ BitVec 15)) (exp (_ BitVec 8))) (_ BitVec 64)
-  (bvor (bvshl ((_ zero_extend 49) flags) #x0000000000000008)
+(define-fun pack_opts ((flags (_ BitVec 16)) (exp (_ BitVec 8))) (_ BitVec 64)
+  (bvor (bvshl ((_ zero_extend 48) flags) #x0000000000000008)
         ((_ zero_extend 56) exp)))""",
         hyps=[
             ("hole and next are distinct slots", "(not (= hole next))"),
@@ -4030,7 +4032,7 @@ theorem(
      (=> stays (bvult dist_next dist_hole))
      (=> (= (pack_opts a_flags a_exp) (pack_opts b_flags b_exp))
          (and (= a_flags b_flags) (= a_exp b_exp)))
-     (bvult (pack_opts a_flags a_exp) #x0000000000800000))""",
+     (bvult (pack_opts a_flags a_exp) #x0000000001000000))""",
         sources=src(JIT_CACHE, "removeSlot") + src(JIT_OPTIONS, "bits"),
     )
 )
@@ -5201,12 +5203,13 @@ theorem(
         hyps=[],
         goal="""(and (= will_free has_buf)
      (=> (= output_size #x0000000000000000) (and (not has_buf) (not will_free)))
+     (= post_h_undo h_undo)
      (=> committed
          (and (= (bvor post_l_acc (bvor post_l_sto (bvor post_l_tra (bvor post_d_sto post_d_tra))))
                  #x00000000)
               (= post_h_undo h_undo)))
      (=> (not committed)
-         (and (= post_l_acc l_acc) (= post_h_undo h_undo))))""",
+         (= post_l_acc l_acc)))""",
         sources=src(EVMC_C_API, "releaseOutput") + src(EVMC_HOST_DB, "clearLogsIfCommitted"),
     )
 )
@@ -6644,6 +6647,400 @@ undo_log.isTopLiveSlot walks at most 4 entries backwards with `tag_idx >= min_le
     )
 )
 
+# ---------------------------------------------------------------------------
+# Wave 3 Optimization-Safety Proofs: JIT CFG/Async/Inline-Return/x86-Fast,
+# Barrett u320 Tail & BN254 Small-Multiple Reduction
+# ---------------------------------------------------------------------------
+
+theorem(
+    Theorem(
+        name="jit_analysis_abs_stack_join_lattice",
+        claim="""For ALL abstract stack slot values (none / some u16) in `src/jit/analysis.zig`:
+1) `AbsStack.joinInto` (meet toward `null`/unknown) is idempotent, commutative, associative,
+   and sound (if dst and src disagree on a known constant, result widens to unknown `null`);
+2) whenever `joinInto` reports `changed == true`, the slot transitions strictly from
+   known (`some c`) to unknown (`null`), decreasing known-slot count by 1 (so any JUMPDEST
+   can be re-enqueued at most `abs_depth = 16` times, guaranteeing worklist termination).""",
+        logic="QF_BV",
+        decls="""(declare-const a_k Bool)
+(declare-const a_v (_ BitVec 16))
+(declare-const b_k Bool)
+(declare-const b_v (_ BitVec 16))
+(declare-const c_k Bool)
+(declare-const c_v (_ BitVec 16))
+; Canonicalize unknown slots so (false, _) represents `null`.
+(define-fun join_k ((xk Bool) (xv (_ BitVec 16)) (yk Bool) (yv (_ BitVec 16))) Bool
+  (and xk yk (= xv yv)))
+(define-fun join_changed ((dk Bool) (dv (_ BitVec 16)) (sk Bool) (sv (_ BitVec 16))) Bool
+  (and dk (not (and sk (= dv sv)))))
+(define-fun rk_ab () Bool (join_k a_k a_v b_k b_v))
+(define-fun rk_ba () Bool (join_k b_k b_v a_k a_v))
+(define-fun rk_abc () Bool (join_k rk_ab a_v c_k c_v))
+(define-fun rk_bc () Bool (join_k b_k b_v c_k c_v))
+(define-fun rk_a_bc () Bool (join_k a_k a_v rk_bc b_v))""",
+        hyps=[],
+        goal="""(and (= (join_k a_k a_v a_k a_v) a_k)
+     (not (join_changed a_k a_v a_k a_v))
+     (= rk_ab rk_ba)
+     (= rk_abc rk_a_bc)
+     (=> (join_changed a_k a_v b_k b_v) (and a_k (not rk_ab)))
+     (=> (not (join_changed a_k a_v b_k b_v)) (= rk_ab a_k)))""",
+        sources=src(JIT_ANALYSIS, "joinInto", "enqueueDest"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_inline_return_bounds_equiv",
+        claim="""For ALL 256-bit (offset, size) and 64-bit `memory_len`:
+the inline `RETURN`/`REVERT` fast-path guard in `src/jit/codegen.zig:emitReturn` and
+`src/jit/x86_64_codegen.zig:emitReturn` (branching on `size == 0` first, then checking
+high limbs zero, `memory_len >= size_lo`, and `offset_lo <= memory_len - size_lo`)
+is bit-exact equivalent to:
+  `size == 0` OR (`offset + size <= memory_len` in exact 257-bit arithmetic),
+with zero u64 wraparound and zero false positives when `offset` is huge and `size == 0`.""",
+        logic="QF_BV",
+        decls="""(declare-const o0 (_ BitVec 64))
+(declare-const o1 (_ BitVec 64))
+(declare-const o2 (_ BitVec 64))
+(declare-const o3 (_ BitVec 64))
+(declare-const s0 (_ BitVec 64))
+(declare-const s1 (_ BitVec 64))
+(declare-const s2 (_ BitVec 64))
+(declare-const s3 (_ BitVec 64))
+(declare-const mem_len (_ BitVec 64))
+(define-fun z64 () (_ BitVec 64) #x0000000000000000)
+(define-fun off () Word (concat o3 o2 o1 o0))
+(define-fun sz () Word (concat s3 s2 s1 s0))
+(define-fun sz_hi_zero () Bool (= (bvor s1 (bvor s2 s3)) z64))
+(define-fun off_hi_zero () Bool (= (bvor o1 (bvor o2 o3)) z64))
+(define-fun fast_zero_out () Bool (and sz_hi_zero (= s0 z64)))
+(define-fun fast_in_bounds () Bool
+  (and sz_hi_zero (not (= s0 z64))
+       off_hi_zero
+       (bvuge mem_len s0)
+       (bvule o0 (bvsub mem_len s0))))
+(define-fun fast_takes_inline () Bool (or fast_zero_out fast_in_bounds))
+(define-fun spec_zero_out () Bool (= sz #x0000000000000000000000000000000000000000000000000000000000000000))
+(define-fun off257 () (_ BitVec 257) ((_ zero_extend 1) off))
+(define-fun sz257 () (_ BitVec 257) ((_ zero_extend 1) sz))
+(define-fun mem257 () (_ BitVec 257) ((_ zero_extend 193) mem_len))
+(define-fun spec_inline () Bool (or spec_zero_out (bvule (bvadd off257 sz257) mem257)))""",
+        hyps=[],
+        goal="""(and (= fast_zero_out spec_zero_out)
+     (= fast_takes_inline spec_inline))""",
+        sources=src(JIT_CODEGEN, "emitReturn") + src(JIT_X86_CODEGEN, "emitReturn"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_async_compiler_reservation_invariant",
+        claim="""For `src/jit/async_compiler.zig` (`submit`, `pushResult`, `drain`):
+maintaining the pre-reservation invariant `completed_len + reserved <= completed_cap`:
+1) `submit` ensures unused capacity >= `reserved + 1` before incrementing `reserved`, preserving
+   the invariant with zero overflow;
+2) `pushResult` (worker thread, infallible `appendAssumeCapacity`) always sees
+   `reserved >= 1` and `completed_len < completed_cap`, and preserves `completed_len + reserved <= cap`;
+3) `drain` clears `completed_len` to 0 while retaining capacity, preserving `0 + reserved <= cap`.""",
+        logic="QF_BV",
+        decls="""(declare-const comp_len (_ BitVec 64))
+(declare-const reserved (_ BitVec 64))
+(declare-const comp_cap (_ BitVec 64))
+(declare-const new_cap (_ BitVec 64))
+(define-fun one64 () (_ BitVec 64) #x0000000000000001)
+(define-fun max_q () (_ BitVec 64) #x0000000000010000)
+(define-fun inv ((l (_ BitVec 64)) (r (_ BitVec 64)) (c (_ BitVec 64))) Bool
+  (and (bvule l c) (bvule r (bvsub c l))))""",
+        hyps=[
+            ("bounded queue sizes", "(and (bvule comp_len max_q) (bvule reserved max_q) (bvule comp_cap #x0000000000100000) (bvule new_cap #x0000000000100000))"),
+            ("current state satisfies reservation invariant", "(inv comp_len reserved comp_cap)"),
+            ("ensureUnusedCapacity(reserved + 1) postcondition", "(and (bvuge new_cap comp_cap) (bvuge (bvsub new_cap comp_len) (bvadd reserved one64)))"),
+        ],
+        goal="""(and (inv comp_len (bvadd reserved one64) new_cap)
+     (=> (bvuge reserved one64)
+         (and (bvult comp_len comp_cap)
+              (inv (bvadd comp_len one64) (bvsub reserved one64) comp_cap)))
+     (inv #x0000000000000000 reserved comp_cap))""",
+        sources=src(JIT_ASYNC_COMPILER, "submit", "pushResult", "drain"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_cache_byte_budget_and_gas_shift",
+        claim="""For `src/jit/jit_cache.zig` (`canAdmitBytes`, `makeByteRoom`, `recordGas`):
+1) When `budget > 0`, `needed <= budget`, `total <= budget`, and `total + needed > budget`,
+   evicting victims totaling `freed` bytes with `deficit <= freed <= total` yields
+   `new_total = total - freed` with zero underflow and `new_total + needed <= budget`;
+2) `recordGas` credits `min(gas_used >> shift, 1024)` lie in `[0, 1024]` and saturating
+   addition into `u32` `slot.hits` never wraps around.""",
+        logic="QF_BV",
+        decls="""(declare-const budget (_ BitVec 64))
+(declare-const total (_ BitVec 64))
+(declare-const needed (_ BitVec 64))
+(declare-const freed (_ BitVec 64))
+(declare-const gas_used (_ BitVec 64))
+(declare-const shift (_ BitVec 6))
+(declare-const hits (_ BitVec 32))
+(define-fun max_b () (_ BitVec 64) #x0000000040000000)
+(define-fun deficit () (_ BitVec 64) (bvsub (bvadd total needed) budget))
+(define-fun new_total () (_ BitVec 64) (bvsub total freed))
+(define-fun shifted () (_ BitVec 64) (bvlshr gas_used ((_ zero_extend 58) shift)))
+(define-fun credits64 () (_ BitVec 64) (ite (bvule shifted #x0000000000000400) shifted #x0000000000000400))
+(define-fun credits32 () (_ BitVec 32) ((_ extract 31 0) credits64))
+(define-fun sat_sum33 () (_ BitVec 33) (bvadd ((_ zero_extend 1) hits) ((_ zero_extend 1) credits32)))
+(define-fun next_hits () (_ BitVec 32) (ite (= ((_ extract 32 32) sat_sum33) #b1) #xffffffff ((_ extract 31 0) sat_sum33)))""",
+        hyps=[
+            ("positive budget <= 1 GiB, total <= budget, needed <= budget", "(and (bvugt budget #x0000000000000000) (bvule budget max_b) (bvule total budget) (bvule needed budget))"),
+            ("budget exceeded so eviction required", "(bvugt (bvadd total needed) budget)"),
+            ("sampled victims cover deficit without exceeding total", "(and (bvuge freed deficit) (bvule freed total))"),
+        ],
+        goal="""(and (bvule new_total total)
+     (bvule (bvadd new_total needed) budget)
+     (bvule credits32 #x00000400)
+     (bvuge next_hits hits))""",
+        sources=src(JIT_CACHE, "canAdmitBytes", "makeByteRoom", "recordGas"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_push_immediate_fast_equiv",
+        claim="""For ALL bytes (b0..b7): `src/jit/analysis.zig:pushImmediate`'s fast-path
+big-endian reads for 1-, 2-, 4-, and 8-byte PUSH immediates (when `avail >= len`) are
+bit-exact identical to the general 32-byte zero-padded big-endian buffer decoding.""",
+        logic="QF_BV",
+        decls="""(declare-const b0 (_ BitVec 8))
+(declare-const b1 (_ BitVec 8))
+(declare-const b2 (_ BitVec 8))
+(declare-const b3 (_ BitVec 8))
+(declare-const b4 (_ BitVec 8))
+(declare-const b5 (_ BitVec 8))
+(declare-const b6 (_ BitVec 8))
+(declare-const b7 (_ BitVec 8))
+(define-fun z8 () (_ BitVec 8) #x00)
+(define-fun fast1 () Word ((_ zero_extend 248) b0))
+(define-fun fast2 () Word ((_ zero_extend 240) (concat b0 b1)))
+(define-fun fast4 () Word ((_ zero_extend 224) (concat b0 b1 b2 b3)))
+(define-fun fast8 () Word ((_ zero_extend 192) (concat b0 b1 b2 b3 b4 b5 b6 b7)))
+; General byte-by-byte shift-left accumulation over 1, 2, 4, 8 bytes
+(define-fun gen1 () Word ((_ zero_extend 248) b0))
+(define-fun gen2 () Word (bvor (bvshl gen1 #x0000000000000000000000000000000000000000000000000000000000000008) ((_ zero_extend 248) b1)))
+(define-fun gen3 () Word (bvor (bvshl gen2 #x0000000000000000000000000000000000000000000000000000000000000008) ((_ zero_extend 248) b2)))
+(define-fun gen4 () Word (bvor (bvshl gen3 #x0000000000000000000000000000000000000000000000000000000000000008) ((_ zero_extend 248) b3)))
+(define-fun gen5 () Word (bvor (bvshl gen4 #x0000000000000000000000000000000000000000000000000000000000000008) ((_ zero_extend 248) b4)))
+(define-fun gen6 () Word (bvor (bvshl gen5 #x0000000000000000000000000000000000000000000000000000000000000008) ((_ zero_extend 248) b5)))
+(define-fun gen7 () Word (bvor (bvshl gen6 #x0000000000000000000000000000000000000000000000000000000000000008) ((_ zero_extend 248) b6)))
+(define-fun gen8 () Word (bvor (bvshl gen7 #x0000000000000000000000000000000000000000000000000000000000000008) ((_ zero_extend 248) b7)))""",
+        hyps=[],
+        goal="(and (= fast1 gen1) (= fast2 gen2) (= fast4 gen4) (= fast8 gen8))",
+        sources=src(JIT_ANALYSIS, "pushImmediate"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_x86_narrow_addmod_mulmod_equiv",
+        claim="""For ALL 64-bit operands (a, b, hi, lo, m) with m >= 2 in `src/jit/x86_64_fast.zig`:
+1) `emitNarrowAddMod`: carry `c = floor((a + b) / 2^64) in {0, 1} < m`, so x86 `DIV rcx`
+   NEVER raises `#DE` (quotient < 2^64) and yields exact `(a + b) mod m`;
+2) `emitNarrowMulMod`: for ANY 128-bit dividend `hi * 2^64 + lo`, if `hi < m` then single
+   x86 `DIV rcx` satisfies `quot < 2^64` (no `#DE`); else first `DIV rcx` on `0:hi` produces
+   `hi' = hi mod m < m` (no `#DE`), and second `DIV rcx` on `hi':lo` satisfies `quot < 2^64`
+   (no `#DE`) and yields `(hi' * 2^64 + lo) mod m == (hi * 2^64 + lo) mod m`.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const a Int)
+(declare-const b Int)
+(declare-const hi Int)
+(declare-const lo Int)
+(declare-const m Int)
+(declare-const q_hi Int)
+(declare-const hi_red Int)
+(declare-const q_lo Int)
+(declare-const rem Int)
+(define-fun B64 () Int {_U64_MOD})
+(define-fun add_sum () Int (+ a b))
+(define-fun mul_full () Int (+ (* hi B64) lo))
+(define-fun mul_reduced () Int (+ (* hi_red B64) lo))
+(define-fun q_full () Int (+ (* q_hi B64) q_lo))""",
+        hyps=[
+            ("64-bit unsigned inputs and divisor m >= 2", "(and (<= 0 a) (< a B64) (<= 0 b) (< b B64) (<= 0 hi) (< hi B64) (<= 0 lo) (< lo B64) (<= 2 m) (< m B64))"),
+            ("step 1 Euclidean division: hi = q_hi * m + hi_red with 0 <= hi_red < m", "(and (= hi (+ (* q_hi m) hi_red)) (<= 0 hi_red) (< hi_red m))"),
+            ("step 2 Euclidean division: hi_red * 2^64 + lo = q_lo * m + rem with 0 <= rem < m", "(and (= mul_reduced (+ (* q_lo m) rem)) (<= 0 rem) (< rem m))"),
+        ],
+        goal="""(and (< add_sum (* m B64))
+     (=> (< hi m) (< mul_full (* m B64)))
+     (<= 0 q_hi) (< q_hi B64)
+     (<= 0 q_lo) (< q_lo B64)
+     (= mul_full (+ (* q_full m) rem))
+     (<= 0 rem) (< rem m))""",
+        sources=src(JIT_X86_FAST, "emitNarrowAddMod", "emitNarrowMulMod"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_x86_exp_pow2_exact_and_no_oob",
+        claim="""For ALL power-of-two bases `2^k` (`1 <= k <= 255`) and 64-bit exponents `e >= 1`
+in `src/jit/x86_64_fast.zig:tryEmitExpPow2`:
+1) `max_e = floor(255 / k)`: `e <= max_e` iff `e * k <= 255` (and `e > max_e` implies `2^(e*k) mod 2^256 == 0`);
+2) whenever `e <= max_e`, the target limb index `(e * k) >> 6` lies strictly in `{0, 1, 2, 3}`
+   (so writing `[rsp + dest + limb*8]` NEVER writes out of bounds on the 32-byte stack slot),
+   and placing `1 << ((e * k) & 63)` into that limb equals `(1 << (e * k)) mod 2^256`.""",
+        logic="QF_BV",
+        decls="""(declare-const k (_ BitVec 9))
+(declare-const e (_ BitVec 64))
+(define-fun max_e9 () (_ BitVec 9) (bvudiv #b011111111 k))
+(define-fun max_e64 () (_ BitVec 64) ((_ zero_extend 55) max_e9))
+(define-fun ek73 () (_ BitVec 73) (bvmul ((_ zero_extend 64) k) ((_ zero_extend 9) e)))
+(define-fun in_range () Bool (bvule e max_e64))
+(define-fun ek256 () Word ((_ zero_extend 183) ek73))
+(define-fun limb_idx () (_ BitVec 64) (bvlshr ((_ extract 63 0) ek73) #x0000000000000006))
+(define-fun bit_off () (_ BitVec 64) (bvand ((_ extract 63 0) ek73) #x000000000000003f))
+(define-fun one_limb () (_ BitVec 64) (bvshl #x0000000000000001 bit_off))
+(define-fun z64 () (_ BitVec 64) #x0000000000000000)
+(define-fun jit_word () Word
+  (ite (not in_range) #x0000000000000000000000000000000000000000000000000000000000000000
+  (ite (= limb_idx #x0000000000000000) (concat z64 z64 z64 one_limb)
+  (ite (= limb_idx #x0000000000000001) (concat z64 z64 one_limb z64)
+  (ite (= limb_idx #x0000000000000002) (concat z64 one_limb z64 z64)
+    (concat one_limb z64 z64 z64))))))
+(define-fun spec_word () Word
+  (ite (bvuge ek73 ((_ zero_extend 64) #b100000000))
+    #x0000000000000000000000000000000000000000000000000000000000000000
+    (bvshl #x0000000000000000000000000000000000000000000000000000000000000001 ek256)))""",
+        hyps=[
+            ("1 <= k <= 255", "(and (bvuge k #b000000001) (bvule k #b011111111))"),
+            ("e >= 1", "(bvuge e #x0000000000000001)"),
+        ],
+        goal="""(and (= in_range (bvule ek73 ((_ zero_extend 64) #b011111111)))
+     (=> in_range (bvule limb_idx #x0000000000000003))
+     (= jit_word spec_word))""",
+        sources=src(JIT_X86_FAST, "tryEmitExpPow2"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="bn254_fp_reduce_small_multiple_exact",
+        claim="""For ALL `wide < 10 * FP_MOD` in `lib/voltaire/src/crypto/bn254/FpMont.zig:reduceSmallMultiple`:
+1) `top = floor(wide / 2^252)` satisfies `0 <= top <= 30 < 31` (table index strictly in bounds);
+2) `multiple = floor(top * 2^252 / FP_MOD) * FP_MOD` satisfies `0 <= wide - multiple < 2 * FP_MOD < 2^256`,
+   so `partial = (wide mod 2^256 - multiple mod 2^256) mod 2^256` equals exact `wide - multiple`;
+3) one conditional subtraction `if partial >= FP_MOD then partial - FP_MOD else partial`
+   yields exact `wide mod FP_MOD` in `[0, FP_MOD)`.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const wide Int)
+(define-fun BN_P () Int {0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47})
+(define-fun B252 () Int {1 << 252})
+(define-fun B256 () Int {_U256_MOD})
+(define-fun top () Int (div wide B252))
+(define-fun q () Int (div (* top B252) BN_P))
+(define-fun mult () Int (* q BN_P))
+(define-fun diff () Int (- wide mult))
+(define-fun partial () Int (mod (- (mod wide B256) (mod mult B256)) B256))
+(define-fun res () Int (ite (>= partial BN_P) (- partial BN_P) partial))""",
+        hyps=[
+            ("wide is a non-negative integer < 10 * FP_MOD", "(and (<= 0 wide) (< wide (* 10 BN_P)))"),
+        ],
+        goal="""(and (<= 0 top)
+     (< top 31)
+     (<= 0 diff)
+     (< diff (* 2 BN_P))
+     (< diff B256)
+     (= partial diff)
+     (<= 0 res)
+     (< res BN_P)
+     (= res (mod wide BN_P)))""",
+        sources=src(BN254_FPMONT, "reduceSmallMultiple"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="barrett_mulmod_u320_three_sub_exact",
+        claim="""For ALL 256-bit moduli `m > 0`, 512-bit products `wide`, and approximate quotients `q_hat`
+such that `0 <= wide - q_hat * m < 4 * m` (proved by `barrett_mulmod_normalized_bound`):
+the `u320` modular subtraction `r0 = @truncate(u320, wide) -% u320(q_hat) *% u320(m)` in
+`src/core/barrett_mulmod.zig:reduceProductBarrett` equals exact `wide - q_hat * m` without
+wrapping, and 3 conditional subtractions of `m` produce exact `r < m` with `r == wide mod m`
+and `@truncate(u256, r) == r`.""",
+        logic="QF_LIA",
+        solver="z3",
+        decls=f"""(declare-const m Int)
+(declare-const rem_exact Int)
+(declare-const qm_lo Int)
+(define-fun B256 () Int {_U256_MOD})
+(define-fun B320 () Int {1 << 320})
+; Since wide = q_hat*m + rem_exact, wide mod 2^320 == (qm_lo + rem_exact) mod 2^320.
+(define-fun wide_lo () Int (mod (+ qm_lo rem_exact) B320))
+; Zig u320 wrapping subtraction: wide_lo -% qm_lo == (wide_lo - qm_lo) mod 2^320.
+(define-fun r0 () Int (mod (- wide_lo qm_lo) B320))
+(define-fun s1 () Bool (>= r0 m))
+(define-fun r1 () Int (ite s1 (- r0 m) r0))
+(define-fun s2 () Bool (>= r1 m))
+(define-fun r2 () Int (ite s2 (- r1 m) r1))
+(define-fun s3 () Bool (>= r2 m))
+(define-fun r3 () Int (ite s3 (- r2 m) r2))
+(define-fun sub_total () Int (+ (ite s1 m 0) (ite s2 m 0) (ite s3 m 0)))
+(define-fun r3_u256 () Int (mod r3 B256))""",
+        hyps=[
+            ("1 <= m < 2^256", "(and (<= 1 m) (< m B256))"),
+            ("qm_lo is an arbitrary u320 limb", "(and (<= 0 qm_lo) (< qm_lo B320))"),
+            ("exact residual satisfies 0 <= rem_exact < 4 * m", "(and (<= 0 rem_exact) (< rem_exact (* 4 m)))"),
+        ],
+        goal="""(and (= r0 rem_exact)
+     (<= 0 r3)
+     (< r3 m)
+     (= r3_u256 r3)
+     (= (+ r3 sub_total) rem_exact))""",
+        sources=src(BARRETT_MULMOD, "reduceProductBarrett"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_x86_signextend_const_u7_no_overflow",
+        claim="""For ALL constant byte indices `b < 31` in `src/jit/x86_64_lower.zig:signExtendOp`:
+1) `bit_in_limb = ((b % 8) + 1) * 8` lies in `{8, 16, 24, 32, 40, 48, 56, 64}` — strictly fitting
+   in `u7` (catching `b in {7, 15, 23}` where `bit_in_limb == 64` previously overflowed `u6`!);
+2) when `bit_in_limb < 64`, `sh = 64 - bit_in_limb` lies in `[8, 56]` (fitting in `u6` without UB),
+   and `(limb << sh) >>a sh` sign-extends the low `bit_in_limb` bits identically to EVM `SIGNEXTEND`;
+3) when `bit_in_limb == 64`, the target limb is already 64-bit sign-extended (`sh = 0` no-op).""",
+        logic="QF_BV",
+        decls="""(declare-const b (_ BitVec 8))
+(declare-const limb (_ BitVec 64))
+(define-fun b_mod8 () (_ BitVec 8) (bvand b #x07))
+(define-fun bit_in_limb () (_ BitVec 8) (bvshl (bvadd b_mod8 #x01) #x03))
+(define-fun needs_shift () Bool (bvult bit_in_limb #x40))
+(define-fun sh8 () (_ BitVec 8) (bvsub #x40 bit_in_limb))
+(define-fun sh64 () (_ BitVec 64) ((_ zero_extend 56) sh8))
+(define-fun fast_limb () (_ BitVec 64)
+  (ite needs_shift (bvashr (bvshl limb sh64) sh64) limb))
+; Bit-level spec on the 64-bit target limb: sign bit sits at index `bit_in_limb - 1`.
+(define-fun sign_pos64 () (_ BitVec 64) ((_ zero_extend 56) (bvsub bit_in_limb #x01)))
+(define-fun sign_bit () (_ BitVec 64) (bvand (bvlshr limb sign_pos64) #x0000000000000001))
+(define-fun low_mask () (_ BitVec 64)
+  (ite (= bit_in_limb #x40) #xffffffffffffffff
+       (bvsub (bvshl #x0000000000000001 ((_ zero_extend 56) bit_in_limb)) #x0000000000000001)))
+(define-fun spec_limb () (_ BitVec 64)
+  (ite (= sign_bit #x0000000000000001)
+       (bvor limb (bvnot low_mask))
+       (bvand limb low_mask)))""",
+        hyps=[
+            ("b < 31", "(bvult b #x1f)"),
+        ],
+        goal="""(and (bvuge bit_in_limb #x08)
+     (bvule bit_in_limb #x40)
+     (=> needs_shift (and (bvuge sh8 #x08) (bvule sh8 #x38)))
+     (= fast_limb spec_limb))""",
+        sources=src(JIT_X86_LOWER, "signExtendOp"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")
@@ -6715,8 +7112,11 @@ def main() -> int:
 
     PROOFS.mkdir(exist_ok=True)
     (PROOFS / "vacuity").mkdir(exist_ok=True)
-    for stale in list(PROOFS.glob("*.smt2")) + list((PROOFS / "vacuity").glob("*.smt2")):
-        stale.unlink()
+    # Only purge stale proof files during a full suite run; `--only` must leave
+    # unrelated committed `.smt2` files intact so targeted inner-loop checks are safe.
+    if not args.only:
+        for stale in list(PROOFS.glob("*.smt2")) + list((PROOFS / "vacuity").glob("*.smt2")):
+            stale.unlink()
 
     jobs: List[Job] = []
     for t in selected:

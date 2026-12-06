@@ -599,3 +599,67 @@ test "randomized loop-shaped differential fuzzer matches across AArch64, x86-64,
         defer out.deinit(allocator);
     }
 }
+
+test "inline_return = true vs false parity across both ISAs on memory boundaries, wraparound, and REVERT" {
+    const allocator = testing.allocator;
+    const CaseSpec = struct {
+        store_word: bool,
+        offset: u256,
+        size: u256,
+        opcode: u8, // 0xF3 RETURN or 0xFD REVERT
+    };
+    const specs = [_]CaseSpec{
+        // Zero-size RETURN with max_u256 offset: no expansion, empty output.
+        .{ .store_word = false, .offset = std.math.maxInt(u256), .size = 0, .opcode = 0xF3 },
+        // Zero-size REVERT with max_u256 offset: preserves gas, empty output.
+        .{ .store_word = false, .offset = std.math.maxInt(u256), .size = 0, .opcode = 0xFD },
+        // Exact boundary off + sz == memory_len (32 == 32): hits inline fast path.
+        .{ .store_word = true, .offset = 0, .size = 32, .opcode = 0xF3 },
+        // Exact upper slice off + sz == memory_len (16 + 16 == 32): hits inline fast path.
+        .{ .store_word = true, .offset = 16, .size = 16, .opcode = 0xF3 },
+        // Exact REVERT on in-bounds memory: preserves remaining gas and payload.
+        .{ .store_word = true, .offset = 0, .size = 32, .opcode = 0xFD },
+        // One byte past memory_len (1 + 32 == 33 > 32): must take slow path and charge expansion gas.
+        .{ .store_word = true, .offset = 1, .size = 32, .opcode = 0xF3 },
+        // u64 wraparound trap: maxInt(u64) +% 1 == 0 <= memory_len must NEVER take inline fast path.
+        .{ .store_word = true, .offset = std.math.maxInt(u64), .size = 1, .opcode = 0xF3 },
+        // High-limb non-zero offset with non-zero size: must take slow path -> OOG.
+        .{ .store_word = true, .offset = @as(u256, 1) << 64, .size = 32, .opcode = 0xF3 },
+        // Huge size with zero offset: must take slow path -> OOG.
+        .{ .store_word = true, .offset = 0, .size = std.math.maxInt(u64), .opcode = 0xFD },
+    };
+
+    var opts_off = Options.forFork(.osaka);
+    opts_off.inline_return = false;
+    var opts_on = Options.forFork(.osaka);
+    opts_on.inline_return = true;
+
+    for (specs) |spec| {
+        // Test both constant operands (pushed) and dynamic operands (loaded from calldata).
+        for ([_]bool{ false, true }) |dynamic| {
+            var code: std.ArrayList(u8) = .empty;
+            defer code.deinit(allocator);
+            var cd: [64]u8 = undefined;
+            @memcpy(cd[0..32], &word(spec.offset));
+            @memcpy(cd[32..64], &word(spec.size));
+
+            if (spec.store_word) {
+                try support.push32(&code, allocator, 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210_CAFE_BABE_DEAD_BEEF_1122_3344);
+                try code.appendSlice(allocator, &.{ 0x5F, 0x52 }); // PUSH0 MSTORE
+            }
+            if (dynamic) {
+                try code.appendSlice(allocator, &.{ 0x60, 32, 0x35, 0x5F, 0x35, spec.opcode });
+            } else {
+                try support.push32(&code, allocator, spec.size);
+                try support.push32(&code, allocator, spec.offset);
+                try code.append(allocator, spec.opcode);
+            }
+
+            var out_off = try expectAllBackends(allocator, code.items, 100_000, &cd, opts_off);
+            defer out_off.deinit(allocator);
+            var out_on = try expectAllBackends(allocator, code.items, 100_000, &cd, opts_on);
+            defer out_on.deinit(allocator);
+            try expectEqualOutcome(out_off, out_on);
+        }
+    }
+}

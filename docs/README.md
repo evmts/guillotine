@@ -89,6 +89,7 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Add & benchmark top 20 EVM chains (`src/chains/`) | [dev/CHAINS-PATTERN.md](./dev/CHAINS-PATTERN.md) |
 | Understand gas calculation | [dev/GAS-METERING.md](./dev/GAS-METERING.md) |
 | Run or write tests (developer deep dive) | [dev/TESTING.md](./dev/TESTING.md) |
+| Verify & benchmark EVM optimizations safely and fast | [dev/OPTIMIZATION-VERIFICATION-PLAYBOOK.md](./dev/OPTIMIZATION-VERIFICATION-PLAYBOOK.md) |
 | Check hardfork/opcode support | [dev/HARDFORKS.md](./dev/HARDFORKS.md) |
 | Build a custom language SDK | [building-custom-sdks.md](./building-custom-sdks.md) |
 | Contribute code | [dev/CONTRIBUTING.md](./dev/CONTRIBUTING.md) |

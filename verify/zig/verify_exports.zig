@@ -11,6 +11,9 @@ const fused = @import("fused_limb_ops");
 const fast_lz = @import("fast_lz");
 const fork_gas = @import("fork_gas");
 const arb_chain_config = @import("arb_chain_config");
+const jit_options = @import("jit_options");
+const crypto = @import("crypto");
+const bn254_fp = crypto.bn254.FpMont;
 const voltaire = @import("voltaire");
 
 /// 256-bit ABI wrapper (passed via `ptr` in aarch64/x86_64 C ABI, loaded as two i128 halves).
@@ -522,4 +525,171 @@ export fn fast_lz_match_u32_ref(l_raw: u32, size: u32) u32 {
 export fn fast_lz_match_u32_fast(l_raw: u32, size: u32) u32 {
     const l: u32 = if (l_raw == 0) 1 else l_raw;
     return fast_lz.flzMatch(l, size);
+}
+
+// ============================================================================
+// 12. Wave 3 Perf Kernels: JIT Options/InlineReturn/SIGNEXTEND/ExpPow2 & BN254 FpMont
+// ============================================================================
+
+export fn jit_options_bits_pack_ref(flags: u16, exp_byte_gas: u8) u64 {
+    return (@as(u64, flags) << 8) | @as(u64, exp_byte_gas);
+}
+export fn jit_options_bits_pack_fast(flags: u16, exp_byte_gas: u8) u64 {
+    const opts = jit_options.Options{
+        .push0 = ((flags >> 15) & 1) != 0,
+        .mcopy = ((flags >> 14) & 1) != 0,
+        .clz = ((flags >> 13) & 1) != 0,
+        .shifts = ((flags >> 12) & 1) != 0,
+        .revert = ((flags >> 11) & 1) != 0,
+        .delegatecall = ((flags >> 10) & 1) != 0,
+        .byzantium_stateful = ((flags >> 9) & 1) != 0,
+        .constantinople_stateful = ((flags >> 8) & 1) != 0,
+        .istanbul_stateful = ((flags >> 7) & 1) != 0,
+        .london_stateful = ((flags >> 6) & 1) != 0,
+        .cancun_stateful = ((flags >> 5) & 1) != 0,
+        .keccak256 = ((flags >> 4) & 1) != 0,
+        .replay_exceptional_halts = ((flags >> 3) & 1) != 0,
+        .stateful = ((flags >> 2) & 1) != 0,
+        .instruction_budget = ((flags >> 1) & 1) != 0,
+        .inline_return = (flags & 1) != 0,
+        .exp_byte_gas = exp_byte_gas,
+    };
+    return opts.bits();
+}
+
+export fn jit_inline_return_bounds_ref(offset: U256Abi, size: U256Abi, memory_len: u64) bool {
+    const off = fromAbi(offset);
+    const sz = fromAbi(size);
+    if (sz == 0) return true;
+    const sum: u257 = @as(u257, off) + @as(u257, sz);
+    return sum <= @as(u257, memory_len);
+}
+export fn jit_inline_return_bounds_fast(offset: U256Abi, size: U256Abi, memory_len: u64) bool {
+    const sl = wordToLimbs(fromAbi(size));
+    if ((sl[1] | sl[2] | sl[3]) != 0) return false;
+    if (sl[0] == 0) return true;
+    const ol = wordToLimbs(fromAbi(offset));
+    if ((ol[1] | ol[2] | ol[3]) != 0) return false;
+    if (memory_len < sl[0]) return false;
+    return ol[0] <= memory_len - sl[0];
+}
+
+export fn jit_signextend_const_w0_lo_ref(b_raw: u8, val: U256Abi) u128 {
+    const b: u8 = b_raw & 7;
+    return @truncate(ops.signextendRef(@as(u256, b), fromAbi(val)));
+}
+export fn jit_signextend_const_w0_lo_fast(b_raw: u8, val: U256Abi) u128 {
+    const b: u8 = b_raw & 7;
+    const bit_in_limb: u7 = @intCast((@as(u16, b) + 1) * 8);
+    var lo: u64 = @truncate(fromAbi(val));
+    if (bit_in_limb < 64) {
+        const sh: u6 = @intCast(64 - bit_in_limb);
+        lo = @bitCast(@as(i64, @bitCast(lo << sh)) >> sh);
+    }
+    const sign_ext: u64 = @bitCast(@as(i64, @bitCast(lo)) >> 63);
+    return (@as(u128, sign_ext) << 64) | @as(u128, lo);
+}
+
+export fn jit_signextend_const_w0_hi_ref(b_raw: u8, val: U256Abi) u128 {
+    const b: u8 = b_raw & 7;
+    return @truncate(ops.signextendRef(@as(u256, b), fromAbi(val)) >> 128);
+}
+export fn jit_signextend_const_w0_hi_fast(b_raw: u8, val: U256Abi) u128 {
+    const b: u8 = b_raw & 7;
+    const bit_in_limb: u7 = @intCast((@as(u16, b) + 1) * 8);
+    var lo: u64 = @truncate(fromAbi(val));
+    if (bit_in_limb < 64) {
+        const sh: u6 = @intCast(64 - bit_in_limb);
+        lo = @bitCast(@as(i64, @bitCast(lo << sh)) >> sh);
+    }
+    const sign_ext: u64 = @bitCast(@as(i64, @bitCast(lo)) >> 63);
+    return (@as(u128, sign_ext) << 64) | @as(u128, sign_ext);
+}
+
+export fn jit_x86_exp_pow2_bounds_ref(k_raw: u8, e: u64) bool {
+    const k: u128 = if (k_raw == 0) 1 else k_raw;
+    return @as(u128, e) * k <= 255;
+}
+export fn jit_x86_exp_pow2_bounds_fast(k_raw: u8, e: u64) bool {
+    const k: u32 = if (k_raw == 0) 1 else k_raw;
+    const max_e: u64 = 255 / k;
+    return e <= max_e;
+}
+
+export fn bn254_fp_add_lo_ref(a: U256Abi, b: U256Abi) u128 {
+    const av = fromAbi(a);
+    const bv = fromAbi(b);
+    if (av >= bn254_fp.FP_MOD or bv >= bn254_fp.FP_MOD) return 0;
+    const sum: u257 = @as(u257, av) + @as(u257, bv);
+    const res: u256 = @intCast(if (sum >= bn254_fp.FP_MOD) sum - bn254_fp.FP_MOD else sum);
+    return @truncate(res);
+}
+export fn bn254_fp_add_lo_fast(a: U256Abi, b: U256Abi) u128 {
+    const av = fromAbi(a);
+    const bv = fromAbi(b);
+    if (av >= bn254_fp.FP_MOD or bv >= bn254_fp.FP_MOD) return 0;
+    const fa = bn254_fp.FpMont{ .value = av };
+    const fb = bn254_fp.FpMont{ .value = bv };
+    return @truncate(fa.add(&fb).value);
+}
+
+export fn bn254_fp_add_hi_ref(a: U256Abi, b: U256Abi) u128 {
+    const av = fromAbi(a);
+    const bv = fromAbi(b);
+    if (av >= bn254_fp.FP_MOD or bv >= bn254_fp.FP_MOD) return 0;
+    const sum: u257 = @as(u257, av) + @as(u257, bv);
+    const res: u256 = @intCast(if (sum >= bn254_fp.FP_MOD) sum - bn254_fp.FP_MOD else sum);
+    return @truncate(res >> 128);
+}
+export fn bn254_fp_add_hi_fast(a: U256Abi, b: U256Abi) u128 {
+    const av = fromAbi(a);
+    const bv = fromAbi(b);
+    if (av >= bn254_fp.FP_MOD or bv >= bn254_fp.FP_MOD) return 0;
+    const fa = bn254_fp.FpMont{ .value = av };
+    const fb = bn254_fp.FpMont{ .value = bv };
+    return @truncate(fa.add(&fb).value >> 128);
+}
+
+export fn bn254_fp_sub_lo_ref(a: U256Abi, b: U256Abi) u128 {
+    const av = fromAbi(a);
+    const bv = fromAbi(b);
+    if (av >= bn254_fp.FP_MOD or bv >= bn254_fp.FP_MOD) return 0;
+    const res: u256 = if (av >= bv) av - bv else (av + bn254_fp.FP_MOD) - bv;
+    return @truncate(res);
+}
+export fn bn254_fp_sub_lo_fast(a: U256Abi, b: U256Abi) u128 {
+    const av = fromAbi(a);
+    const bv = fromAbi(b);
+    if (av >= bn254_fp.FP_MOD or bv >= bn254_fp.FP_MOD) return 0;
+    const fa = bn254_fp.FpMont{ .value = av };
+    const fb = bn254_fp.FpMont{ .value = bv };
+    return @truncate(fa.sub(&fb).value);
+}
+
+export fn bn254_fp_sub_hi_ref(a: U256Abi, b: U256Abi) u128 {
+    const av = fromAbi(a);
+    const bv = fromAbi(b);
+    if (av >= bn254_fp.FP_MOD or bv >= bn254_fp.FP_MOD) return 0;
+    const res: u256 = if (av >= bv) av - bv else (av + bn254_fp.FP_MOD) - bv;
+    return @truncate(res >> 128);
+}
+export fn bn254_fp_sub_hi_fast(a: U256Abi, b: U256Abi) u128 {
+    const av = fromAbi(a);
+    const bv = fromAbi(b);
+    if (av >= bn254_fp.FP_MOD or bv >= bn254_fp.FP_MOD) return 0;
+    const fa = bn254_fp.FpMont{ .value = av };
+    const fb = bn254_fp.FpMont{ .value = bv };
+    return @truncate(fa.sub(&fb).value >> 128);
+}
+
+export fn calldata_tokens_osaka_ref(len_raw: u32, zeros_raw: u32) u64 {
+    const len: u64 = len_raw;
+    const zeros: u64 = @min(zeros_raw, len_raw);
+    const nonzeros: u64 = len - zeros;
+    return zeros + nonzeros * 4;
+}
+export fn calldata_tokens_osaka_fast(len_raw: u32, zeros_raw: u32) u64 {
+    const len: u64 = len_raw;
+    const zeros: u64 = @min(zeros_raw, len_raw);
+    return len * 4 - zeros * 3;
 }

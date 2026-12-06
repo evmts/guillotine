@@ -527,3 +527,49 @@ test "AsyncCompiler never makes the execution thread wait for the queue lock" {
     for (results.items) |*r| try std.testing.expect(r.native != null);
     try std.testing.expectEqual(@as(u32, 0), pool.priority_failures.load(.monotonic));
 }
+
+test "AsyncCompiler handles OOM on submit and deinit with undrained results without leaking" {
+    if (!compiler.native_supported or builtin.single_threaded) return;
+    const allocator = std.testing.allocator;
+    const code = [_]u8{ 0x60, 0x07, 0x60, 0x03, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+    const opts = Options{};
+    const opts_bits = opts.bits();
+
+    // 1. Deinit while completed results are still undrained must free every buffer cleanly.
+    {
+        const pool = try AsyncCompiler.init(allocator, 2, 16);
+        defer pool.deinit();
+        for (0..6) |i| {
+            var hash: [32]u8 = @splat(0);
+            hash[0] = @intCast(i + 1);
+            try std.testing.expect(pool.submit(hash, i + 1, i + 1, opts, opts_bits, 4, &code));
+        }
+        pool.waitIdle();
+        try std.testing.expect(pool.hasCompleted());
+        // Intentionally do NOT drain — pool.deinit() must reclaim all results & code copies.
+    }
+
+    // 2. OOM during submit must return false, increment submit_failures, and leak zero bytes.
+    {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = std.math.maxInt(usize) });
+        const pool = try AsyncCompiler.init(failing.allocator(), 1, 8);
+        defer pool.deinit();
+        // Force immediate OOM on the very next allocation (`dupe` or `ensureUnusedCapacity`).
+        failing.fail_index = failing.alloc_index;
+        const hash: [32]u8 = @splat(0xEE);
+        try std.testing.expect(!pool.submit(hash, 1, 1, opts, opts_bits, 1, &code));
+        try std.testing.expect(pool.submit_failures.load(.acquire) >= 1);
+        // Restore allocation and verify the pool remains healthy and drains cleanly.
+        failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expect(pool.submit(hash, 2, 2, opts, opts_bits, 1, &code));
+        pool.waitIdle();
+        var results: std.ArrayList(Result) = .empty;
+        defer {
+            for (results.items) |*r| r.deinit(failing.allocator());
+            results.deinit(allocator);
+        }
+        try pool.drain(allocator, &results);
+        try std.testing.expectEqual(@as(usize, 1), results.items.len);
+        try std.testing.expect(!results.items[0].failed);
+    }
+}

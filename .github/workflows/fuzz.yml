@@ -85,6 +85,10 @@ jobs:
           for TARGET in \
             "fuzz differential EVM execution" \
             "fuzz five-way tier differential" \
+            "fuzz dual-ISA JIT CFG" \
+            "fuzz dual-ISA JIT shifts" \
+            "fuzz Barrett MULMOD differential" \
+            "fuzz BN254 FpMont ARM64 CIOS" \
             "fuzz jit stateful trampolines" \
             "fuzz tier0 large bytecode OSR" \
             "fuzz multi-contract CALL/DELEGATECALL/STATICCALL" \

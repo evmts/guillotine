@@ -195,6 +195,9 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
         .optimize = options.optimize,
     });
     micro_mod.addImport("guillotine", evm);
+    if (evm.import_table.get("crypto")) |crypto_mod| {
+        micro_mod.addImport("crypto", crypto_mod);
+    }
     const micro_exe = b.addExecutable(.{ .name = "guillotine-micro-bench", .root_module = micro_mod, .use_llvm = true });
     micro_exe.root_module.link_libc = true;
     if (options.target.result.os.tag == .linux) micro_exe.root_module.linkSystemLibrary("unwind", .{});
@@ -213,6 +216,9 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
         .optimize = .debug,
     });
     micro_test_mod.addImport("guillotine", options.evm);
+    if (options.evm.import_table.get("crypto")) |crypto_mod| {
+        micro_test_mod.addImport("crypto", crypto_mod);
+    }
     const micro_tests = b.addTest(.{
         .root_module = micro_test_mod,
         .use_llvm = true,

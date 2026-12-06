@@ -288,3 +288,31 @@ test "computeMuLo is exact across all 64 shifts and random 4-limb moduli" {
         mulmod4Limbs(a_p, b_p, @as(u512, a_p) * b_p, pow2),
     );
 }
+
+test "4-way cache thrashing across rotating moduli and maxInt(u256) modulus" {
+    const rotating = [_]u256{
+        0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47, // BN254 p
+        0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001, // BN254 r
+        0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f, // secp256k1 p
+        0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141, // secp256k1 n
+        (@as(u256, 1) << 255) - 19, // Curve25519 p
+        (@as(u256, 1) << 192) + 1, // smallest 4-limb non-pow2
+        std.math.maxInt(u256), // 2^256 - 1 (s = 0, mu_lo = 1)
+    };
+    var prng = std.Random.DefaultPrng.init(0x7468_7261_7368_cafe);
+    const rand = prng.random();
+
+    // Rotate through all 7 moduli (> cache_ways = 4) for 32 rounds to force continuous evictions.
+    for (0..32) |round| {
+        for (rotating) |m| {
+            const a = if (round == 0) m - 1 else rand.int(u256);
+            const b = if (round == 0) m - 1 else rand.int(u256);
+            const wide = @as(u512, a) * b;
+            var prod: [8]u64 = undefined;
+            inline for (0..8) |i| prod[i] = @truncate(wide >> (64 * i));
+            const expected = wide_arith.rem512By4Limbs(prod, wide_arith.toLimbs(m));
+            const actual = mulmod4Limbs(a, b, wide, m);
+            try std.testing.expectEqual(expected, actual);
+        }
+    }
+}

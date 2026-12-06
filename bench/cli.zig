@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const Options = struct {
     json: []const u8 = "bench/results/latest.json",
+    json_set: bool = false,
     filter: []const u8 = "",
     iterations: usize = 100,
     warmup: usize = 10,
@@ -44,6 +45,7 @@ pub fn parse(args: []const []const u8) !Options {
         if (json) {
             if (value.len == 0) return error.EmptyPath;
             options.json = value;
+            options.json_set = true;
         } else if (filter) {
             options.filter = value;
         } else {

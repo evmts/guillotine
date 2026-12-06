@@ -20,7 +20,9 @@ Implements LLVM 20 LangRef value-level poison semantics (like Alive2):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
+import os
 import re
 import shutil
 import subprocess
@@ -138,6 +140,25 @@ def parse_llvm_ir(ll_text: str) -> Dict[str, IRFunction]:
 
         funcs[name] = IRFunction(name=name, ret_ty=ret_ty, params=params, blocks=blocks)
         i += 1
+
+    # Resolve LLVM MergeFunctions / ICF aliases (`@foo_ref = alias ..., ptr @target`)
+    # so pairs whose `_ref` and `_fast` folded to identical IR are still verified
+    # for UB/poison-freedom rather than being silently dropped!
+    alias_re = re.compile(r"^@([A-Za-z0-9_$.]+)\s*=\s*(?:[^@]*\s)?alias\b.*?,\s*ptr\s+@([A-Za-z0-9_$.]+)\s*$")
+    aliases: Dict[str, str] = {}
+    for raw in lines:
+        am = alias_re.match(raw.strip())
+        if am:
+            aliases[am.group(1)] = am.group(2)
+    for alias_name, target_name in aliases.items():
+        if alias_name not in funcs and target_name in funcs:
+            target_fn = funcs[target_name]
+            funcs[alias_name] = IRFunction(
+                name=alias_name,
+                ret_ty=target_fn.ret_ty,
+                params=target_fn.params,
+                blocks=target_fn.blocks,
+            )
 
     return funcs
 
@@ -895,6 +916,7 @@ def main() -> int:
     ap.add_argument("--no-ub", action="store_true", help="Skip LLVM UB/poison checks")
     ap.add_argument("--dump-smt", type=Path, default=None, help="Directory to dump generated .smt2 files")
     ap.add_argument("--filter", type=str, default="", help="Only verify pairs matching substring")
+    ap.add_argument("--jobs", type=int, default=0, help="Parallel solver workers (default: CPU count)")
     args = ap.parse_args()
 
     if args.solver == "auto":
@@ -916,27 +938,47 @@ def main() -> int:
 
     ll_text = args.ll_file.read_text()
     funcs = parse_llvm_ir(ll_text)
-    pairs = sorted(
+    all_pairs = sorted(
         name[:-4]
         for name in funcs
         if name.endswith("_ref") and f"{name[:-4]}_fast" in funcs
     )
+    # Deduplicate when both exported C alias `@foo_ref` and internal `@verify_exports.foo_ref` exist:
+    # prefer the exported C-ABI symbol name (`foo`) over the module-prefixed internal name (`verify_exports.foo`).
+    exported_set = {p for p in all_pairs if "." not in p}
+    pairs = [p for p in all_pairs if "." not in p or p.rsplit(".", 1)[-1] not in exported_set]
     if args.filter:
         pairs = [p for p in pairs if args.filter in p]
     if not pairs:
         print(f"ERROR: No <name>_ref / <name>_fast function pairs found in {args.ll_file}", file=sys.stderr)
         return 2
 
-    print(f"[llvm-ir-verify] file={args.ll_file} solver={solver_name} pairs={len(pairs)}")
+    workers = args.jobs if args.jobs > 0 else max(1, min(len(pairs), os.cpu_count() or 4))
+    t0 = time.monotonic()
+    print(f"[llvm-ir-verify] file={args.ll_file} solver={solver_name} pairs={len(pairs)} jobs={workers}")
+    results: Dict[str, Tuple[bool, str]] = {}
+    if workers == 1:
+        for base in pairs:
+            results[base] = verify_pair(funcs, base, solver_cmd, check_ub=not args.no_ub, dump_dir=args.dump_smt)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(verify_pair, funcs, base, solver_cmd, not args.no_ub, args.dump_smt): base
+                for base in pairs
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                results[futs[fut]] = fut.result()
+
     failed = 0
     for base in pairs:
-        ok, msg = verify_pair(funcs, base, solver_cmd, check_ub=not args.no_ub, dump_dir=args.dump_smt)
+        ok, msg = results[base]
         status = "PASS" if ok else "FAIL"
         print(f"  [{status}] {base}: {msg}")
         if not ok:
             failed += 1
 
-    print(f"[llvm-ir-verify] summary: {len(pairs) - failed}/{len(pairs)} proved")
+    dt = time.monotonic() - t0
+    print(f"[llvm-ir-verify] summary: {len(pairs) - failed}/{len(pairs)} proved in {dt:.2f}s")
     return 1 if failed else 0
 
 

@@ -7,8 +7,8 @@
 ;;      `stays` is false iff `hole` lies strictly on the linear probe chain `[origin, next)`
 ;;      (i.e. circular_dist(origin, hole) < circular_dist(origin, next)), so shifting `next`
 ;;      into `hole` strictly reduces probe distance and preserves reachability.
-;;   2) jit/options.zig `Options.bits()` is strictly injective over all 15 bools + u8 exp_byte_gas
-;;      (23 bits total < 64).
+;;   2) jit/options.zig `Options.bits()` is strictly injective over all 16 bools + u8 exp_byte_gas
+;;      (24 bits total < 64, including `inline_return`).
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
@@ -65,13 +65,13 @@
 (define-fun dist_hole () (_ BitVec 4) (bvsub hole origin))
 (define-fun dist_next () (_ BitVec 4) (bvsub next origin))
 
-; Options.bits(): 15 bools (1 bit each) followed by exp_byte_gas (8 bits)
-(declare-const a_flags (_ BitVec 15))
+; Options.bits(): 16 bools (1 bit each, incl. inline_return) followed by exp_byte_gas (8 bits)
+(declare-const a_flags (_ BitVec 16))
 (declare-const a_exp (_ BitVec 8))
-(declare-const b_flags (_ BitVec 15))
+(declare-const b_flags (_ BitVec 16))
 (declare-const b_exp (_ BitVec 8))
-(define-fun pack_opts ((flags (_ BitVec 15)) (exp (_ BitVec 8))) (_ BitVec 64)
-  (bvor (bvshl ((_ zero_extend 49) flags) #x0000000000000008)
+(define-fun pack_opts ((flags (_ BitVec 16)) (exp (_ BitVec 8))) (_ BitVec 64)
+  (bvor (bvshl ((_ zero_extend 48) flags) #x0000000000000008)
         ((_ zero_extend 56) exp)))
 
 ;; ---- Hypotheses

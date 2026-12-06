@@ -1259,6 +1259,44 @@ pub fn build(b: *std.Build) void {
 
     // Comprehensive Fuzz Testing Suite (Zig std.testing.fuzz + multi-threaded fuzz-campaign)
     {
+        const fuzz_a64_sim_mod = b.createModule(.{
+            .root_source_file = b.path("test/jit/a64_sim.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip_debug,
+        });
+        const fuzz_x86_sim_mod = b.createModule(.{
+            .root_source_file = b.path("test/jit/x86_64_sim.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip_debug,
+        });
+        const fuzz_a64_sim_fast_mod = b.createModule(.{
+            .root_source_file = b.path("test/jit/a64_sim.zig"),
+            .target = target,
+            .optimize = .fast,
+            .strip = strip_debug,
+        });
+        const fuzz_x86_sim_fast_mod = b.createModule(.{
+            .root_source_file = b.path("test/jit/x86_64_sim.zig"),
+            .target = target,
+            .optimize = .fast,
+            .strip = strip_debug,
+        });
+        const fuzz_campaign_opt: std.builtin.OptimizeMode = if (optimize == .debug) .safe else optimize;
+        const fuzz_a64_sim_camp_mod = b.createModule(.{
+            .root_source_file = b.path("test/jit/a64_sim.zig"),
+            .target = target,
+            .optimize = fuzz_campaign_opt,
+            .strip = strip_debug,
+        });
+        const fuzz_x86_sim_camp_mod = b.createModule(.{
+            .root_source_file = b.path("test/jit/x86_64_sim.zig"),
+            .target = target,
+            .optimize = fuzz_campaign_opt,
+            .strip = strip_debug,
+        });
+
         const fuzz_tests = b.addTest(.{
             .name = "fuzz-tests",
             .root_module = b.createModule(.{
@@ -1277,6 +1315,8 @@ pub fn build(b: *std.Build) void {
         fuzz_tests.root_module.addImport("evm_c_api", shared_lib_mod);
         fuzz_tests.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_tests.root_module.addImport("jit", jit_mod);
+        fuzz_tests.root_module.addImport("a64_sim", fuzz_a64_sim_mod);
+        fuzz_tests.root_module.addImport("x86_64_sim", fuzz_x86_sim_mod);
         fuzz_tests.root_module.addImport("layer2", modules.layer2_mod);
         fuzz_tests.root_module.addImport("provider", modules.provider_mod);
         fuzz_tests.root_module.addImport("chains", modules.chains_mod);
@@ -1309,6 +1349,8 @@ pub fn build(b: *std.Build) void {
         fuzz_fast_tests.root_module.addImport("evm_c_api", shared_lib_mod);
         fuzz_fast_tests.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_fast_tests.root_module.addImport("jit", jit_mod);
+        fuzz_fast_tests.root_module.addImport("a64_sim", fuzz_a64_sim_fast_mod);
+        fuzz_fast_tests.root_module.addImport("x86_64_sim", fuzz_x86_sim_fast_mod);
         fuzz_fast_tests.root_module.addImport("layer2", modules.layer2_mod);
         fuzz_fast_tests.root_module.addImport("provider", modules.provider_mod);
         fuzz_fast_tests.root_module.addImport("chains", modules.chains_mod);
@@ -1337,7 +1379,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path("test/fuzz/fuzz_campaign.zig"),
                 .target = target,
-                .optimize = if (optimize == .debug) .safe else optimize,
+                .optimize = fuzz_campaign_opt,
                 .strip = strip_debug,
             }),
             .use_llvm = true,
@@ -1350,6 +1392,8 @@ pub fn build(b: *std.Build) void {
         fuzz_campaign_exe.root_module.addImport("evm_c_api", shared_lib_mod);
         fuzz_campaign_exe.root_module.addImport("evmc_c_api", evmc_mod);
         fuzz_campaign_exe.root_module.addImport("jit", jit_mod);
+        fuzz_campaign_exe.root_module.addImport("a64_sim", fuzz_a64_sim_camp_mod);
+        fuzz_campaign_exe.root_module.addImport("x86_64_sim", fuzz_x86_sim_camp_mod);
         fuzz_campaign_exe.root_module.addImport("layer2", modules.layer2_mod);
         fuzz_campaign_exe.root_module.addImport("provider", modules.provider_mod);
         fuzz_campaign_exe.root_module.addImport("chains", modules.chains_mod);
@@ -1452,6 +1496,11 @@ pub fn build(b: *std.Build) void {
             .optimize = .fast,
         });
         arb_config_verify_mod.addImport("voltaire", modules.primitives_mod);
+        const jit_options_verify_mod = b.createModule(.{
+            .root_source_file = b.path("src/jit/options.zig"),
+            .target = target,
+            .optimize = .fast,
+        });
         const verify_exports_mod = b.createModule(.{
             .root_source_file = b.path("verify/zig/verify_exports.zig"),
             .target = target,
@@ -1462,6 +1511,8 @@ pub fn build(b: *std.Build) void {
         verify_exports_mod.addImport("fast_lz", fast_lz_verify_mod);
         verify_exports_mod.addImport("fork_gas", fork_gas_verify_mod);
         verify_exports_mod.addImport("arb_chain_config", arb_config_verify_mod);
+        verify_exports_mod.addImport("jit_options", jit_options_verify_mod);
+        verify_exports_mod.addImport("crypto", modules.crypto_mod);
         verify_exports_mod.addImport("voltaire", modules.primitives_mod);
         const verify_exports_obj = b.addObject(.{
             .name = "guillotine_verify_exports",
@@ -1476,6 +1527,11 @@ pub fn build(b: *std.Build) void {
         const run_verify_smt = b.addSystemCommand(&.{ "python3", "verify/smt/run_smt_suite.py", "--solver", "auto" });
         const verify_smt_step = b.step("verify-smt", "Run Bitwuzla/Z3 SMT-LIB2 formal proofs for EVM arithmetic, memory, stack, and fusions");
         verify_smt_step.dependOn(&run_verify_smt.step);
+
+        const run_opt_gate = b.addSystemCommand(&.{ "python3", "scripts/opt-gate.py" });
+        run_opt_gate.addPassthruArgs();
+        const opt_gate_step = b.step("opt-gate", "Run diff-aware fast optimization verification gate (-- --tier fast|standard|full)");
+        opt_gate_step.dependOn(&run_opt_gate.step);
 
         const run_check_memory_audit = b.addSystemCommand(&.{ "python3", "scripts/check-memory-audit.py", "--stats" });
         const check_memory_audit_step = b.step("check-memory-audit", "Verify every production allocation and free is documented and proved in MEMORY.md");

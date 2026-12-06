@@ -47,6 +47,8 @@ pub const memory_oom_audit_fuzz = @import("memory_oom_audit_fuzz.zig");
 pub const base_native_fuzz = @import("base_native_fuzz.zig");
 pub const calls_eip161_eip3860_fuzz = @import("calls_eip161_eip3860_fuzz.zig");
 pub const chains_fuzz = @import("chains/root.zig");
+pub const jit_cross_isa_fuzz = @import("jit_cross_isa_fuzz.zig");
+pub const perf_kernels_fuzz = @import("perf_kernels_fuzz.zig");
 
 test {
     _ = bytecode_fuzz;
@@ -73,4 +75,6 @@ test {
     _ = base_native_fuzz;
     _ = calls_eip161_eip3860_fuzz;
     _ = chains_fuzz;
+    _ = jit_cross_isa_fuzz;
+    _ = perf_kernels_fuzz;
 }

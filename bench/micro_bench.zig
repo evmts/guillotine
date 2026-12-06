@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const evm = @import("guillotine");
+const crypto = @import("crypto");
 const stats = @import("stats.zig");
 const cli = @import("cli.zig");
 
@@ -23,6 +24,11 @@ const Stack = evm.Stack(.{});
 const Bytecode = evm.Bytecode(.{});
 const bytecode_analyze = evm.bytecode_analyze;
 const verified_ops = evm.verified_ops;
+const barrett_mulmod = evm.barrett_mulmod;
+const jit = evm.jit;
+const Eips = evm.Eips;
+const FpMont = crypto.bn254.FpMont;
+const keccak_fast = crypto.keccak_fast;
 const mv_memory = evm.block.mv_memory;
 const MVMemory = mv_memory.MVMemory;
 
@@ -560,6 +566,159 @@ fn benchInternalCallReturnsCold(allocator: std.mem.Allocator, ops: u32) !u64 {
     return acc;
 }
 
+const BN254_P: u256 = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47;
+
+fn benchBarrettMulmodCached(allocator: std.mem.Allocator, ops: u32) !u64 {
+    _ = allocator;
+    var a: u256 = 0x123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef;
+    const b: u256 = 0x20644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd43;
+    var acc: u64 = 0;
+    for (0..ops) |_| {
+        const wide = @as(u512, a) * b;
+        a = barrett_mulmod.mulmod4Limbs(a, b, wide, BN254_P);
+        acc ^= @truncate(a);
+    }
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
+fn benchBarrettMulmodUnreduced(allocator: std.mem.Allocator, ops: u32) !u64 {
+    _ = allocator;
+    const moduli = [_]u256{
+        BN254_P,
+        0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001,
+        0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f,
+        (@as(u256, 1) << 255) - 19,
+        (@as(u256, 1) << 192) + 0x123456789abcdef,
+    };
+    var a: u256 = std.math.maxInt(u256) - 37;
+    const b: u256 = std.math.maxInt(u256) - 91;
+    var acc: u64 = 0;
+    for (0..ops) |i| {
+        const m = moduli[i % moduli.len];
+        const wide = @as(u512, a) * b;
+        const r = barrett_mulmod.mulmod4Limbs(a, b, wide, m);
+        a = r | (@as(u256, 1) << 255);
+        acc +%= @truncate(r);
+    }
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
+fn benchKeccakFastFixed(comptime len: usize, ops: u32) u64 {
+    var input: [len]u8 = undefined;
+    for (&input, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    var out: [32]u8 = undefined;
+    var acc: u64 = 0;
+    for (0..ops) |i| {
+        input[0] = @truncate(i);
+        input[len - 1] ^= @truncate(acc);
+        keccak_fast.keccak256Bytes(&input, &out);
+        acc ^= std.mem.readInt(u64, out[0..8], .little);
+    }
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
+fn benchKeccakFast32b(allocator: std.mem.Allocator, ops: u32) !u64 {
+    _ = allocator;
+    return benchKeccakFastFixed(32, ops);
+}
+
+fn benchKeccakFast64b(allocator: std.mem.Allocator, ops: u32) !u64 {
+    _ = allocator;
+    return benchKeccakFastFixed(64, ops);
+}
+
+fn benchKeccakFast128b(allocator: std.mem.Allocator, ops: u32) !u64 {
+    _ = allocator;
+    return benchKeccakFastFixed(128, ops);
+}
+
+fn benchBn254FpMontMul(allocator: std.mem.Allocator, ops: u32) !u64 {
+    _ = allocator;
+    var a = FpMont.init(0x112233445566778899aabbccddeeff00112233445566778899aabbccddeeff01);
+    const b = FpMont.init(0x20644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd41);
+    var acc: u64 = 0;
+    for (0..ops) |_| {
+        a = a.mul(&b);
+        acc ^= @truncate(a.value);
+    }
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
+fn benchBn254FpReduceSmallMultiple(allocator: std.mem.Allocator, ops: u32) !u64 {
+    _ = allocator;
+    const p_wide: u320 = FpMont.FP_MOD;
+    var acc: u64 = 0;
+    for (0..ops) |i| {
+        const mult: u320 = @intCast(i % 10);
+        const rem: u320 = (@as(u320, i *% 0x9e3779b97f4a7c15) ^ acc) % p_wide;
+        const wide: u320 = mult * p_wide + rem;
+        const reduced = FpMont.reduceSmallMultiple(wide);
+        acc +%= @truncate(reduced.value);
+    }
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
+fn benchJitAnalyze4k(allocator: std.mem.Allocator, ops: u32) !u64 {
+    const code = try buildRealisticBytecode(allocator, 4096);
+    defer allocator.free(code);
+    const opts = jit.Options.forFork(.osaka);
+    const kinds = jit.analysis.kindTable(opts);
+    var acc: u64 = 0;
+    for (0..ops) |_| {
+        var an: jit.analysis.Analysis = .{};
+        defer an.deinit(allocator);
+        if (try jit.analysis.analyze(allocator, code, &kinds, &an)) {
+            acc +%= an.blocks.items.len + an.dest_map.len;
+        }
+    }
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
+fn benchJitAssembleDualIsa4k(allocator: std.mem.Allocator, ops: u32) !u64 {
+    const code = try buildRealisticBytecode(allocator, 4096);
+    defer allocator.free(code);
+    var opts = jit.Options.forFork(.osaka);
+    opts.inline_return = true;
+    var acc: u64 = 0;
+    for (0..ops) |_| {
+        if (try jit.assemble(allocator, code, opts)) |a64_val| {
+            var a64 = a64_val;
+            defer a64.deinit(allocator);
+            acc +%= a64.words.len;
+        }
+        if (try jit.assembleX86_64(allocator, code, opts)) |x64_val| {
+            var x64 = x64_val;
+            defer x64.deinit(allocator);
+            acc +%= x64.code.len;
+        }
+    }
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
+fn benchCalldataZeroCount4k(allocator: std.mem.Allocator, ops: u32) !u64 {
+    const buf = try allocator.alloc(u8, 4096);
+    defer allocator.free(buf);
+    for (buf, 0..) |*byte, i| {
+        // Realistic ABI calldata: ~60% zero padding bytes, ~40% non-zero payload.
+        byte.* = if ((i & 31) < 20) 0 else @truncate((i *% 17) | 1);
+    }
+    const eips = Eips{ .hardfork = .OSAKA };
+    var acc: u64 = 0;
+    for (0..ops) |i| {
+        buf[i & 4095] ^= @as(u8, @truncate(i & 1));
+        acc +%= eips.tokens_in_calldata(buf);
+    }
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
 const cases = [_]Case{
     .{ .name = "slot_hash/hash_52b", .ops_per_iter = 4096, .runFn = benchSlotHash },
     .{ .name = "access_list/addr_warm_hit", .ops_per_iter = 4096, .runFn = benchAccessListWarmAddr },
@@ -580,7 +739,55 @@ const cases = [_]Case{
     .{ .name = "verified_ops/branchless_suite", .ops_per_iter = 8192, .runFn = benchVerifiedOps },
     .{ .name = "block_stm/mv_write_publish_read", .ops_per_iter = 512, .runFn = benchMvMemoryWritePublishRead },
     .{ .name = "tier1/internal_call_returns_cold", .ops_per_iter = returns_contracts, .runFn = benchInternalCallReturnsCold },
+    .{ .name = "barrett_mulmod/cached_bn254_prime", .ops_per_iter = 4096, .runFn = benchBarrettMulmodCached },
+    .{ .name = "barrett_mulmod/unreduced_knuth_precomp", .ops_per_iter = 1024, .runFn = benchBarrettMulmodUnreduced },
+    .{ .name = "keccak_fast/hash_32b_storage_slot", .ops_per_iter = 4096, .runFn = benchKeccakFast32b },
+    .{ .name = "keccak_fast/hash_64b_mapping_slot", .ops_per_iter = 4096, .runFn = benchKeccakFast64b },
+    .{ .name = "keccak_fast/hash_128b_single_block", .ops_per_iter = 4096, .runFn = benchKeccakFast128b },
+    .{ .name = "bn254/fp_mont_mul_cios", .ops_per_iter = 4096, .runFn = benchBn254FpMontMul },
+    .{ .name = "bn254/fp_reduce_small_multiple", .ops_per_iter = 8192, .runFn = benchBn254FpReduceSmallMultiple },
+    .{ .name = "jit/analyze_4kb_static_cfg", .ops_per_iter = 64, .runFn = benchJitAnalyze4k },
+    .{ .name = "jit/assemble_dual_isa_4kb", .ops_per_iter = 16, .runFn = benchJitAssembleDualIsa4k },
+    .{ .name = "calldata/count_zero_bytes_4kb", .ops_per_iter = 2048, .runFn = benchCalldataZeroCount4k },
 };
+
+const MicroRow = struct {
+    name: []const u8,
+    ops_per_iter: u32,
+    median_ns_per_op: f64,
+    mean_ns_per_op: f64,
+    p95_ns_per_op: f64,
+    p99_ns_per_op: f64,
+    mad_ns_per_op: f64,
+    cv_pct: f64,
+    ops_per_sec: f64,
+    samples_ns: []const u64,
+};
+
+const MicroReport = struct {
+    kind: []const u8 = "micro-bench",
+    schema_version: u32 = 1,
+    timestamp_unix: i64,
+    compiler: []const u8 = builtin.zig_version_string,
+    architecture: []const u8 = @tagName(builtin.cpu.arch),
+    os: []const u8 = @tagName(builtin.os.tag),
+    cpu: []const u8 = builtin.cpu.model.name,
+    optimize: []const u8 = @tagName(builtin.mode),
+    iterations: usize,
+    warmup: usize,
+    results: []const MicroRow,
+};
+
+fn writeMicroJson(io: std.Io, path: []const u8, data: MicroReport) !void {
+    var buffer: [16384]u8 = undefined;
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .make_path = true, .replace = true });
+    defer file.deinit(io);
+    var file_writer = file.file.writer(io, &buffer);
+    try std.json.Stringify.value(data, .{ .whitespace = .indent_2 }, &file_writer.interface);
+    try file_writer.interface.writeByte('\n');
+    try file_writer.interface.flush();
+    try file.replace(io);
+}
 
 pub fn main(init: std.process.Init) void {
     run(init.io, init.minimal.args) catch |err| {
@@ -608,9 +815,11 @@ fn run(io: std.Io, process_args: std.process.Args) !void {
     const writer = &stdout.interface;
     if (options.help) {
         try writer.writeAll(
-            \\Usage: guillotine-micro-bench [--filter <substring>] [--iterations <N>] [--warmup <N>] [--help]
+            \\Usage: guillotine-micro-bench [--filter <substring>] [--iterations <N>] [--warmup <N>] [--json <path>] [--help]
             \\
             \\Runs component microbenchmarks for hot Guillotine subsystems in ReleaseFast.
+            \\When --json <path> is given, writes atomic JSON with per-iteration samples_ns
+            \\for statistical A/B regression gating via scripts/bench-compare.py.
             \\
         );
         try writer.flush();
@@ -618,10 +827,11 @@ fn run(io: std.Io, process_args: std.process.Args) !void {
     }
     if (builtin.mode != .fast) return error.ReleaseFastRequired;
 
-    try writer.writeAll("| Microbenchmark | Ops/iter | Median ns/op | Mean ns/op | p95 ns/op | Mops/s |\n");
-    try writer.writeAll("|---|---:|---:|---:|---:|---:|\n");
+    try writer.writeAll("| Microbenchmark | Ops/iter | Median ns/op | Mean ns/op | p95 ns/op | MAD ns/op | CV% | Mops/s |\n");
+    try writer.writeAll("|---|---:|---:|---:|---:|---:|---:|---:|\n");
 
     const samples = try allocator.alloc(u64, options.iterations);
+    var rows: std.ArrayList(MicroRow) = .empty;
     var matched: usize = 0;
     for (cases) |c| {
         if (!cli.matches(c.name, options.filter)) continue;
@@ -636,22 +846,52 @@ fn run(io: std.Io, process_args: std.process.Args) !void {
             const dt = start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
             sample.* = @intCast(@max(dt, 0));
         }
+        const raw_samples = if (options.json_set) try allocator.dupe(u64, samples) else &.{};
         const s = try stats.summarize(samples, c.ops_per_iter, 0);
         const ops_f: f64 = @floatFromInt(c.ops_per_iter);
+        const med = s.median_ns / ops_f;
+        const mean = s.mean_ns / ops_f;
+        const p95 = @as(f64, @floatFromInt(s.p95_ns)) / ops_f;
+        const p99 = @as(f64, @floatFromInt(s.p99_ns)) / ops_f;
+        const mad = s.mad_ns / ops_f;
         try writer.print(
-            "| {s} | {d} | {d:.2} | {d:.2} | {d:.2} | {d:.2} |\n",
+            "| {s} | {d} | {d:.2} | {d:.2} | {d:.2} | {d:.2} | {d:.1} | {d:.2} |\n",
             .{
                 c.name,
                 c.ops_per_iter,
-                s.median_ns / ops_f,
-                s.mean_ns / ops_f,
-                @as(f64, @floatFromInt(s.p95_ns)) / ops_f,
+                med,
+                mean,
+                p95,
+                mad,
+                s.cv_pct,
                 s.ops_per_sec / 1e6,
             },
         );
+        if (options.json_set) {
+            try rows.append(allocator, .{
+                .name = c.name,
+                .ops_per_iter = c.ops_per_iter,
+                .median_ns_per_op = med,
+                .mean_ns_per_op = mean,
+                .p95_ns_per_op = p95,
+                .p99_ns_per_op = p99,
+                .mad_ns_per_op = mad,
+                .cv_pct = s.cv_pct,
+                .ops_per_sec = s.ops_per_sec,
+                .samples_ns = raw_samples,
+            });
+        }
     }
     if (matched == 0) return error.NoMatchingBenchmarks;
     try writer.flush();
+    if (options.json_set) {
+        try writeMicroJson(io, options.json, .{
+            .timestamp_unix = std.Io.Timestamp.now(io, .real).toSeconds(),
+            .iterations = options.iterations,
+            .warmup = options.warmup,
+            .results = rows.items,
+        });
+    }
 }
 
 test "all microbenchmark kernels run cleanly and deterministically" {
