@@ -7,6 +7,35 @@ const memory_mod = @import("../memory/memory.zig");
 const GasConstants = @import("voltaire").GasConstants;
 const Opcode = @import("../opcodes/opcode_data.zig").Opcode;
 
+/// Largest MCOPY length the `mcopy` handler copies inline.
+pub const small_copy_max = 64;
+
+/// Copy `count` bytes from the start of `src` and from its end, both `width` bytes
+/// wide. Both loads happen before either store, so the ranges may overlap. The two
+/// windows cover every byte when `width <= count <= 2 * width`.
+inline fn copyEnds(comptime width: comptime_int, dest: [*]u8, src: [*]const u8, count: usize) void {
+    const Chunk = @Vector(width, u8);
+    const tail = count - width;
+    const head_value: Chunk = src[0..width].*;
+    const tail_value: Chunk = src[tail..][0..width].*;
+    dest[0..width].* = head_value;
+    dest[tail..][0..width].* = tail_value;
+}
+
+/// `memmove` for `count <= small_copy_max` bytes with no function call and no loop.
+/// Overlapping ranges copy exactly: each size class loads all its bytes into
+/// registers before it stores any. Copies nothing when `count > small_copy_max`;
+/// callers check that bound first.
+pub inline fn copySmall(dest: [*]u8, src: [*]const u8, count: usize) void {
+    if (count > small_copy_max) return;
+    if (count >= 32) return copyEnds(32, dest, src, count);
+    if (count >= 16) return copyEnds(16, dest, src, count);
+    if (count >= 8) return copyEnds(8, dest, src, count);
+    if (count >= 4) return copyEnds(4, dest, src, count);
+    if (count >= 2) return copyEnds(2, dest, src, count);
+    if (count == 1) dest[0] = src[0];
+}
+
 /// Memory operation handlers for the EVM stack frame.
 /// These are generic structs that return static handlers for a given FrameType.
 pub fn Handlers(FrameType: type) type {
@@ -355,8 +384,10 @@ pub fn Handlers(FrameType: type) type {
         }
 
         /// MCOPY opcode (0x5e) - Memory copy operation (EIP-5656).
-        /// Native preserve_none fast path for zero-length and in-bounds copies;
-        /// tail-calls `mcopy_general_handler` when memory must expand or on errors.
+        /// Handles zero-length copies and in-bounds copies of at most `small_copy_max`
+        /// bytes inline, with no function call: a C-ABI `memmove` call here would make
+        /// LLVM spill and reload every `preserve_none` argument register on each MCOPY.
+        /// Every other case tail-calls `mcopy_large`.
         pub fn mcopy(
             self: *FrameType,
             cursor: [*]const Dispatch.Item,
@@ -378,31 +409,66 @@ pub fn Handlers(FrameType: type) type {
                 _ = s.pop_unsafe();
                 return N.next(self, .MCOPY, cursor, s, gas);
             }
-            if (comptime FrameType.Memory.is_flat) {
+            if (comptime FrameType.Memory.is_flat) small: {
                 const mem_len = self.memory.flat.len;
-                if (size_word <= mem_len) {
-                    const count: usize = @intCast(size_word);
-                    const max_off = mem_len - count;
-                    if (dest_word <= max_off and src_word <= max_off) {
-                        const dest: usize = @intCast(dest_word);
-                        const src: usize = @intCast(src_word);
-                        const copy_gas: u64 = ((@as(u64, count) + 31) >> 5) * GasConstants.CopyGas;
-                        const gas_after_opt: ?FrameType.GasType = if (comptime FrameType.gas_checks_disabled)
-                            gas
-                        else
-                            verified_ops.chargeGasChecked(FrameType.GasType, gas, copy_gas);
-                        if (gas_after_opt) |gas_after| {
-                            @branchHint(.likely);
-                            N.before(self, .MCOPY, cursor, s, gas);
-                            _ = s.pop_unsafe();
-                            _ = s.pop_unsafe();
-                            _ = s.pop_unsafe();
-                            const bytes = self.memory.flat.data;
-                            @memmove(bytes[dest..][0..count], bytes[src..][0..count]);
-                            return N.next(self, .MCOPY, cursor, s, gas_after);
-                        }
-                    }
-                }
+                if (size_word > small_copy_max or size_word > mem_len) break :small;
+                const count: usize = @intCast(size_word);
+                const max_off = mem_len - count;
+                if (dest_word > max_off or src_word > max_off) break :small;
+                const copy_gas: u64 = ((@as(u64, count) + 31) >> 5) * GasConstants.CopyGas;
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, copy_gas) orelse break :small;
+                N.before(self, .MCOPY, cursor, s, gas);
+                _ = s.pop_unsafe();
+                _ = s.pop_unsafe();
+                _ = s.pop_unsafe();
+                const bytes = self.memory.flat.data;
+                copySmall(bytes + @as(usize, @intCast(dest_word)), bytes + @as(usize, @intCast(src_word)), count);
+                return N.next(self, .MCOPY, cursor, s, gas_after);
+            }
+            return @call(handler_abi.tail_mod, N.outlined(&mcopy_large), .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// In-bounds MCOPY of more than `small_copy_max` bytes on flat memory, by
+        /// `@memmove`. Entered by tail call from `mcopy`, so the `memmove` call and its
+        /// register spills stay out of the hot handler. It rechecks every condition and
+        /// tail-calls `mcopy_general_handler` when memory must expand or on errors.
+        fn mcopy_large(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            if (comptime FrameType.Memory.is_flat) large: {
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                const dest_word = s.peek_unsafe();
+                const src_word = s.sp[1];
+                const size_word = s.sp[2];
+                const mem_len = self.memory.flat.len;
+                if (size_word == 0 or size_word > mem_len) break :large;
+                const count: usize = @intCast(size_word);
+                const max_off = mem_len - count;
+                if (dest_word > max_off or src_word > max_off) break :large;
+                const dest: usize = @intCast(dest_word);
+                const src: usize = @intCast(src_word);
+                const copy_gas: u64 = ((@as(u64, count) + 31) >> 5) * GasConstants.CopyGas;
+                const gas_after = if (comptime FrameType.gas_checks_disabled)
+                    gas
+                else
+                    verified_ops.chargeGasChecked(FrameType.GasType, gas, copy_gas) orelse break :large;
+                N.before(self, .MCOPY, cursor, s, gas);
+                _ = s.pop_unsafe();
+                _ = s.pop_unsafe();
+                _ = s.pop_unsafe();
+                const bytes = self.memory.flat.data;
+                @memmove(bytes[dest..][0..count], bytes[src..][0..count]);
+                return N.next(self, .MCOPY, cursor, s, gas_after);
             }
             return @call(handler_abi.tail_mod, mcopy_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
         }
@@ -1174,4 +1240,43 @@ test "MCOPY opcode - single byte copies" {
         try program.mcopy(100 + index, index, 1);
     }
     try program.expectMemory(100, &(bytes ++ [_]u8{0}));
+}
+
+test "copySmall matches memmove for every length and overlap" {
+    var seed: [256]u8 = undefined;
+    for (&seed, 0..) |*b, index| b.* = @truncate(index * 131 + 17);
+    for (0..small_copy_max + 1) |count| {
+        for ([_]usize{ 0, 1, 7, 31, 32, 33, 63, 64, 96 }) |src| {
+            for ([_]usize{ 0, 1, 7, 31, 32, 33, 63, 64, 96 }) |dest| {
+                var expected = seed;
+                @memmove(expected[dest..][0..count], expected[src..][0..count]);
+                var actual = seed;
+                copySmall(actual[dest..].ptr, actual[src..].ptr, count);
+                try testing.expectEqualSlices(u8, &expected, &actual);
+            }
+        }
+    }
+    var untouched = seed;
+    copySmall(untouched[0..].ptr, untouched[100..].ptr, small_copy_max + 1);
+    try testing.expectEqualSlices(u8, &seed, &untouched);
+}
+
+test "MCOPY opcode - in-bounds overlapping copies at every size class" {
+    var pattern: [320]u8 = undefined;
+    for (&pattern, 0..) |*b, index| b.* = @truncate(index * 29 + 5);
+    const shifts = [_]usize{ 1, 5, 16, 32, 100 };
+    for ([_]usize{ 0, 1, 7, 16, 31, 32, 33, 63, 64, 65, 128 }) |size| {
+        for (shifts) |shift| {
+            // Forward: dest above src. Backward: dest below src. Both lie inside memory.
+            const cases = [_][2]usize{ .{ 40 + shift, 40 }, .{ 40, 40 + shift }, .{ 40, 40 } };
+            for (cases) |case| {
+                var program = TestProgram{};
+                try program.storeBytes(0, &pattern);
+                try program.mcopy(case[0], case[1], size);
+                var expected = pattern;
+                @memmove(expected[case[0]..][0..size], expected[case[1]..][0..size]);
+                try program.expectMemory(0, &expected);
+            }
+        }
+    }
 }

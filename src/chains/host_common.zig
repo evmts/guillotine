@@ -129,12 +129,21 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
 /// - `revertAfterFrame(host, tx, validated) !bool`: runs after the top-level frame.
 ///   True reverts the frame's state changes and fails the transaction; the fee
 ///   charge, nonce increment and authorizations stay.
+/// - `beforeSettlement(host, tx, output)` / `afterSettlement(host)`: run around fee credits.
+///
+/// A chain without `revertAfterFrame`, `beforeSettlement` and `afterSettlement` executes a
+/// plain transfer to a codeless account without a frame (`plainTransferFrame`). Its other
+/// hooks must not read the warm set or the journal of `vm`.
 pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, comptime Hooks: type) type {
     const config = comptime evm_profiles.buildEvmConfig(spec, profile);
     const EvmType = evm.Evm(config);
     const HookState = if (@hasDecl(Hooks, "State")) Hooks.State else void;
     const has_frame_hook = @hasDecl(Hooks, "revertAfterFrame");
     const sender_must_fund_value = !@hasDecl(Hooks, "sender_must_fund_value") or Hooks.sender_must_fund_value;
+    // Hooks that run after the frame may read what the frame left in the EVM (journal,
+    // warm set) or call into it, so a chain that declares one always runs the full path.
+    const plain_transfer_fast_path = !has_frame_hook and
+        !@hasDecl(Hooks, "beforeSettlement") and !@hasDecl(Hooks, "afterSettlement");
 
     return struct {
         const Self = @This();
@@ -365,6 +374,77 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             }
         }
 
+        /// The message of a plain value transfer to a codeless, non-precompile account,
+        /// without the warm set and without a frame. Null when the transaction is not
+        /// one, or when its transfer cannot complete; nothing has changed then and
+        /// `runMessage` runs the transaction in full.
+        ///
+        /// A codeless target runs no code, so the warm set, the access list, calldata
+        /// and the blob context cannot change the result: gas left is the whole
+        /// execution budget and the only state changes are the value transfer and the
+        /// EIP-161 touches of sender and recipient, which `Evm.plainTransfer` makes
+        /// exactly as the frame's CALL would. `Evm.plainTransfer` itself declines
+        /// precompiles, precompile overrides, stateful dispatchers, targets with code
+        /// (EIP-7702 delegations included), forks before EIP-161, tracers and inspectors.
+        fn plainTransferFrame(self: *Self, tx: Transaction, execution_gas: u64) !?evm.CallResult {
+            if (comptime !plain_transfer_fast_path) return null;
+            const to = tx.to orelse return null;
+            if (tx.authorization_list.len != 0) return null;
+            const res = (try self.vm.plainTransfer(tx.sender, to, tx.value, execution_gas)) orelse return null;
+            // A transfer the EVM refuses (unfunded value, recipient balance overflow)
+            // wrote nothing. The full path reports it.
+            if (!res.success) return null;
+            return res;
+        }
+
+        /// The transaction's message in full: warm set, authorization list, top-level
+        /// frame and the chain's frame hook. Adds the authorization refund to `auth_refund`.
+        fn runMessage(
+            self: *Self,
+            tx: Transaction,
+            v: ValidatedTx,
+            execution_gas: u64,
+            auth_refund: *u64,
+        ) !evm.CallResult {
+            try self.warmTransactionAccess(tx);
+            if (tx.authorization_list.len != 0) {
+                auth_refund.* = try self.applyAuthorizations(tx.authorization_list);
+            }
+            try self.vm.warmDelegatedTarget(tx.to);
+            const params: evm.CallParams = if (tx.to) |to|
+                .{ .call = .{
+                    .caller = tx.sender,
+                    .to = to,
+                    .value = tx.value,
+                    .input = tx.input,
+                    .gas = execution_gas,
+                } }
+            else
+                .{ .create = .{
+                    .caller = tx.sender,
+                    .value = tx.value,
+                    .init_code = tx.input,
+                    .gas = execution_gas,
+                } };
+            if (tx.to == null) self.vm.tx_sender_nonce_incremented = true;
+
+            const frame_snap = if (comptime has_frame_hook) try self.database.create_snapshot() else {};
+            var res = try self.runFrameChecked(params, execution_gas);
+            errdefer if (res.trace) |*t| t.deinit();
+            if (comptime has_frame_hook) {
+                if (try Hooks.revertAfterFrame(self, tx, v)) {
+                    try self.database.revert_to_snapshot(frame_snap);
+                    res.success = false;
+                    res.gas_left = 0;
+                    res.output = &.{};
+                    res.created_address = null;
+                } else {
+                    try self.database.commit_snapshot(frame_snap);
+                }
+            }
+            return res;
+        }
+
         /// Execute one validated user transaction with exact fee settlement and snapshot hygiene.
         pub fn execute(self: *Self, tx: Transaction) !ExecutionReceipt {
             const v = try self.validateTx(tx);
@@ -392,49 +472,15 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             self.vm.origin = tx.sender;
             self.vm.gas_price = v.effective_price;
             self.vm.context.gas_limit = tx.gas_limit;
-            try self.warmTransactionAccess(tx);
-
-            const auth_refund: u64 = if (tx.authorization_list.len != 0)
-                try self.applyAuthorizations(tx.authorization_list)
-            else
-                0;
-            try self.vm.warmDelegatedTarget(tx.to);
 
             const execution_gas = if (comptime @hasDecl(Hooks, "gasBudget"))
                 try Hooks.gasBudget(self, tx.gas_limit, v.intrinsic_gas, v.floor_gas)
             else
                 tx.gas_limit - v.intrinsic_gas;
-            const params: evm.CallParams = if (tx.to) |to|
-                .{ .call = .{
-                    .caller = tx.sender,
-                    .to = to,
-                    .value = tx.value,
-                    .input = tx.input,
-                    .gas = execution_gas,
-                } }
-            else
-                .{ .create = .{
-                    .caller = tx.sender,
-                    .value = tx.value,
-                    .init_code = tx.input,
-                    .gas = execution_gas,
-                } };
-            if (tx.to == null) self.vm.tx_sender_nonce_incremented = true;
-
-            const frame_snap = if (comptime has_frame_hook) try self.database.create_snapshot() else {};
-            var res = try self.runFrameChecked(params, execution_gas);
+            var auth_refund: u64 = 0;
+            var res = (try self.plainTransferFrame(tx, execution_gas)) orelse
+                try self.runMessage(tx, v, execution_gas, &auth_refund);
             defer if (res.trace) |*t| t.deinit();
-            if (comptime has_frame_hook) {
-                if (try Hooks.revertAfterFrame(self, tx, v)) {
-                    try self.database.revert_to_snapshot(frame_snap);
-                    res.success = false;
-                    res.gas_left = 0;
-                    res.output = &.{};
-                    res.created_address = null;
-                } else {
-                    try self.database.commit_snapshot(frame_snap);
-                }
-            }
 
             const raw_used = tx.gas_limit - res.gas_left;
             const exec_refund: u64 = if (res.success) self.vm.gas_refund_counter else 0;
@@ -571,7 +617,6 @@ test "ChainHost rejects fee below base_fee and enforces nonce" {
         .fee = .{ .dynamic = .{ .max_fee_per_gas = 200, .max_priority_fee_per_gas = 1 } },
     }));
 }
-
 test "ChainHost warmTransactionAccess stays inline zero-spill while precompiles remain warm" {
     var db = Database.init(testing.allocator);
     defer db.deinit();
@@ -611,4 +656,208 @@ test "ChainHost warmTransactionAccess stays inline zero-spill while precompiles 
     try testing.expectEqual(warm_cost, try host.vm.access_address(to));
     // Cold non-precompile address still charges cold cost (2600 gas) on first touch.
     try testing.expectEqual(cold_cost, try host.vm.access_address(Address.fromU256(0xBEEF)));
+}
+
+test "ChainHost plain transfer fast path matches full execution bit for bit" {
+    const spec = evm.chains.registry.ETHEREUM_SPEC;
+    const Fast = ChainHost(spec, .optimized);
+    // A no-op settlement hook changes no rule and turns the fast path off.
+    const Full = ChainHostWith(spec, .optimized, struct {
+        pub fn afterSettlement(_: anytype) !void {}
+    });
+    const sender = Address.fromU256(0x1111);
+    const coinbase = Address.fromU256(0x9999);
+    const contract = Address.fromU256(0xC0DE);
+    const delegated = Address.fromU256(0xDE1E);
+    const empty = Address.fromU256(0xE0);
+    const funded = Address.fromU256(0xB0B);
+    const fresh = Address.fromU256(0xF4E5);
+    const identity = Address.fromU256(4);
+    const watched = [_]Address{ sender, coinbase, contract, delegated, empty, funded, fresh, identity };
+    const calldata: [100]u8 = @splat(0xff);
+    const keys = [_]u256{7};
+    const list = [_]AccessListEntry{.{ .address = funded, .storage_keys = &keys }};
+    const dynamic = Fee{ .dynamic = .{ .max_fee_per_gas = 200, .max_priority_fee_per_gas = 3 } };
+    const base_only = Fee{ .dynamic = .{ .max_fee_per_gas = 100, .max_priority_fee_per_gas = 0 } };
+    const Case = struct {
+        to: Address,
+        value: u256 = 0,
+        input: []const u8 = &.{},
+        kind: TxKind = .eip1559,
+        fee: Fee = dynamic,
+        access_list: []const AccessListEntry = &.{},
+        gas_limit: u64 = 60_000,
+        fast: bool = true,
+        gas_used: u64 = 21_000,
+        to_exists: bool = true,
+    };
+    const cases = [_]Case{
+        .{ .to = fresh, .value = 12_345 },
+        .{ .to = funded, .value = 1 },
+        .{ .to = sender, .value = 777 },
+        .{ .to = sender },
+        // EIP-161: a zero-value transfer creates no account and deletes a touched empty one.
+        .{ .to = fresh, .to_exists = false },
+        .{ .to = empty, .to_exists = false },
+        .{ .to = empty, .value = 1 },
+        .{ .to = coinbase, .value = 5 },
+        .{ .to = coinbase, .to_exists = true },
+        .{ .to = coinbase, .fee = base_only, .to_exists = false },
+        // EIP-7623: 400 tokens cost 22,600 intrinsic gas and have a 25,000 floor.
+        .{ .to = fresh, .value = 9, .input = &calldata, .gas_used = 25_000 },
+        .{ .to = fresh, .value = 9, .input = &calldata, .gas_limit = 25_000, .gas_used = 25_000 },
+        .{ .to = funded, .value = 2, .kind = .legacy, .fee = .{ .legacy = 150 } },
+        .{
+            .to = funded,
+            .value = 2,
+            .kind = .eip2930,
+            .fee = .{ .legacy = 150 },
+            .access_list = &list,
+            .gas_used = 25_300,
+        },
+        .{ .to = fresh, .gas_limit = 21_000, .value = 3 },
+        // Targets that run code or a precompile take the full path.
+        .{ .to = contract, .value = 4, .fast = false, .gas_used = 43_106 },
+        .{ .to = delegated, .value = 4, .fast = false, .gas_used = 43_106 },
+        .{ .to = identity, .value = 4, .fast = false, .gas_used = 21_015 },
+    };
+    for (cases) |case| {
+        var dbs: [2]Database = .{ Database.init(testing.allocator), Database.init(testing.allocator) };
+        defer for (&dbs) |*db| db.deinit();
+        for (&dbs) |*db| {
+            try db.set_account(sender.bytes, .{
+                .balance = 10_000_000_000_000_000_000,
+                .nonce = 7,
+                .code_hash = primitives.EMPTY_CODE_HASH,
+                .storage_root = @splat(0),
+            });
+            // PUSH1 1 PUSH1 0 SSTORE STOP
+            const code_hash = try db.set_code(&.{ 0x60, 0x01, 0x60, 0x00, 0x55, 0x00 });
+            try db.set_account(contract.bytes, .{
+                .balance = 0,
+                .nonce = 1,
+                .code_hash = code_hash,
+                .storage_root = @splat(0),
+            });
+            try db.set_delegation(delegated.bytes, contract.bytes);
+            try db.set_account(empty.bytes, Account.zero());
+            try db.set_account(funded.bytes, .{
+                .balance = 5,
+                .nonce = 0,
+                .code_hash = primitives.EMPTY_CODE_HASH,
+                .storage_root = @splat(0),
+            });
+        }
+        const block = Block{
+            .chain_id = 1,
+            .number = 26_500_000,
+            .timestamp = 1_765_000_000,
+            .gas_limit = 36_000_000,
+            .coinbase = coinbase,
+            .base_fee = 100,
+        };
+        const tx = Transaction{
+            .kind = case.kind,
+            .sender = sender,
+            .to = case.to,
+            .nonce = 7,
+            .gas_limit = case.gas_limit,
+            .fee = case.fee,
+            .value = case.value,
+            .input = case.input,
+            .access_list = case.access_list,
+        };
+        var fast = try Fast.init(testing.allocator, &dbs[0], block);
+        defer fast.deinit();
+        var full = try Full.init(testing.allocator, &dbs[1], block);
+        defer full.deinit();
+        var fast_receipt = try fast.execute(tx);
+        defer fast_receipt.deinit(testing.allocator);
+        var full_receipt = try full.execute(tx);
+        defer full_receipt.deinit(testing.allocator);
+
+        // Only the full path warms the sender.
+        try testing.expectEqual(!case.fast, fast.vm.access_list.is_address_warm(sender));
+        try testing.expect(full.vm.access_list.is_address_warm(sender));
+        try testing.expect(fast_receipt.success);
+        try testing.expectEqual(case.gas_used, fast_receipt.gas_used);
+        try testing.expectEqualDeep(full_receipt, fast_receipt);
+        for (watched) |address| {
+            try testing.expectEqualDeep(try dbs[1].get_account(address.bytes), try dbs[0].get_account(address.bytes));
+            try testing.expectEqual(
+                try dbs[1].get_storage(address.bytes, 0),
+                try dbs[0].get_storage(address.bytes, 0),
+            );
+        }
+        try testing.expectEqual(case.to_exists, (try dbs[0].get_account(case.to.bytes)) != null);
+        try testing.expectEqual(@as(u64, 8), try dbs[0].get_nonce(sender.bytes));
+        try testing.expectEqual(@as(usize, 0), dbs[0].snapshot_depth());
+    }
+}
+
+test "ChainHost plain transfer settles exact wei and keeps later transactions isolated" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const sender = Address.fromU256(0x1111);
+    const receiver = Address.fromU256(0x2222);
+    const coinbase = Address.fromU256(0x9999);
+    const funded: u256 = 1_000_000_000_000_000;
+    try db.set_account(sender.bytes, .{
+        .balance = funded,
+        .nonce = 0,
+        .code_hash = primitives.EMPTY_CODE_HASH,
+        .storage_root = @splat(0),
+    });
+    // PUSH0 PUSH0 LOG0 STOP
+    const code_hash = try db.set_code(&.{ 0x5f, 0x5f, 0xa0, 0x00 });
+    const logger = Address.fromU256(0x1066);
+    try db.set_account(logger.bytes, .{ .balance = 0, .nonce = 1, .code_hash = code_hash, .storage_root = @splat(0) });
+    const Host = ChainHost(evm.chains.registry.ETHEREUM_SPEC, .optimized);
+    var host = try Host.init(testing.allocator, &db, .{
+        .chain_id = 1,
+        .number = 26_500_000,
+        .timestamp = 1_765_000_000,
+        .gas_limit = 36_000_000,
+        .coinbase = coinbase,
+        .base_fee = 100,
+    });
+    defer host.deinit();
+    const fee = Fee{ .dynamic = .{ .max_fee_per_gas = 200, .max_priority_fee_per_gas = 3 } };
+
+    var logged = try host.execute(.{ .sender = sender, .to = logger, .nonce = 0, .gas_limit = 60_000, .fee = fee });
+    defer logged.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), host.vm.logs.items.len);
+
+    var receipt = try host.execute(.{
+        .sender = sender,
+        .to = receiver,
+        .nonce = 1,
+        .gas_limit = 50_000,
+        .fee = fee,
+        .value = 1_000,
+    });
+    defer receipt.deinit(testing.allocator);
+    // The transfer leaves none of the earlier transaction's logs behind.
+    try testing.expectEqual(@as(usize, 0), host.vm.logs.items.len);
+    try testing.expectEqual(@as(u64, 21_000), receipt.gas_used);
+    try testing.expectEqual(@as(u256, 103), receipt.effective_gas_price);
+    try testing.expectEqual(@as(u256, 2_100_000), receipt.base_fee_paid);
+    try testing.expectEqual(@as(u256, 63_000), receipt.priority_fee_paid);
+    try testing.expectEqual(@as(u256, 1_000), try db.get_balance(receiver.bytes));
+    const spent = @as(u256, logged.gas_used + 21_000) * 103 + 1_000;
+    try testing.expectEqual(funded - spent, try db.get_balance(sender.bytes));
+    try testing.expectEqual(@as(u256, logged.gas_used + 21_000) * 3, try db.get_balance(coinbase.bytes));
+
+    // A rejected transfer changes nothing.
+    try testing.expectError(error.InsufficientBalance, host.execute(.{
+        .sender = sender,
+        .to = receiver,
+        .nonce = 2,
+        .gas_limit = 21_000,
+        .fee = fee,
+        .value = funded,
+    }));
+    try testing.expectEqual(funded - spent, try db.get_balance(sender.bytes));
+    try testing.expectEqual(@as(u64, 2), try db.get_nonce(sender.bytes));
+    try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
 }

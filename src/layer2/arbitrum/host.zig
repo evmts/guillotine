@@ -85,6 +85,11 @@ pub const Host = struct {
     arbos: *ArbOsState,
     /// Logs of the last `execute` call (its retries included), owned by the host.
     logs: std.ArrayList(Log) = .empty,
+    /// The EVM, created by the first message call and reused by later ones.
+    vm: frames.VmSlot = .{},
+    /// Run a plain value transfer to a codeless account without an EVM frame. Both
+    /// settings give the same state and gas; tests turn it off to prove that.
+    plain_transfers: bool = true,
 
     const Job = union(enum) { tx: Transaction, redeem: ScheduledRedeem };
 
@@ -95,6 +100,7 @@ pub const Host = struct {
     pub fn deinit(self: *Host) void {
         self.clearLogs();
         self.logs.deinit(self.allocator);
+        self.vm.deinit(self.allocator);
     }
 
     fn clearLogs(self: *Host) void {
@@ -459,4 +465,171 @@ test "Arbitrum user transfer pays base fee times gas, split between network and 
     try testing.expectEqual(funded - 12_345 - price * result.gas_used, try db.get_balance(sender.bytes));
     try testing.expectEqual(@as(u64, 5), try db.get_nonce(sender.bytes));
     try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+}
+
+test "Arbitrum reused EVM and frameless transfers match a fresh EVM frame per transaction" {
+    const Vm = evm.Evm(frames.evmConfig(arb.ArbitrumConfig.ARBITRUM_ONE.arbos_version));
+    const sender = Address.fromU256(0xA11CE);
+    const fresh = Address.fromU256(0xF4E5);
+    const absent = Address.fromU256(0xAB5E);
+    const empty = Address.fromU256(0xE0);
+    const counter = Address.fromU256(0xC0DE);
+    const reverter = Address.fromU256(0xDEAD);
+    const fee_account = Address.fromU256(0xFEE);
+    const arbsys = chain_config.ARBSYS_ADDRESS;
+    const p256 = Address.fromU256(0x100);
+    const identity = Address.fromU256(4);
+    const pool = chain_config.L1_PRICER_FUNDS_POOL_ADDRESS;
+    const watched = [_]Address{ sender, fresh, absent, empty, counter, reverter, fee_account, arbsys, p256, identity, pool };
+    const envelope = [_]u8{0x02} ++ @as([100]u8, @splat(0x5a));
+    const calldata: [100]u8 = @splat(0xff);
+    const block_number = arb.precompiles_sys.SEL_ARB_BLOCK_NUMBER;
+    const Step = struct { to: ?Address, value: u256 = 0, input: []const u8 = &.{}, frameless: bool = false };
+    const steps = [_]Step{
+        .{ .to = fresh, .value = 12_345, .frameless = true },
+        .{ .to = counter },
+        .{ .to = absent, .frameless = true },
+        // A second call pays for cold storage again: no warm slot survives a transaction.
+        .{ .to = counter },
+        .{ .to = arbsys, .input = &block_number },
+        .{ .to = arbsys, .value = 5 },
+        .{ .to = reverter },
+        .{ .to = sender, .value = 9, .frameless = true },
+        .{ .to = sender, .frameless = true },
+        .{ .to = empty, .frameless = true },
+        .{ .to = fresh, .value = 1, .input = &calldata, .frameless = true },
+        .{ .to = null, .input = &.{0x00} },
+        .{ .to = counter, .value = 3 },
+        .{ .to = p256, .value = 2 },
+        .{ .to = identity, .value = 2 },
+        .{ .to = fresh, .value = 7, .frameless = true },
+    };
+
+    // World 0 reuses one EVM and takes frameless transfers. World 1 reuses one EVM and
+    // always runs a frame. World 2 builds a new host, so a new EVM, for every transaction.
+    var dbs: [3]Database = undefined;
+    for (&dbs) |*db| db.* = Database.init(testing.allocator);
+    defer for (&dbs) |*db| db.deinit();
+    var states: [3]ArbOsState = undefined;
+    for (&states) |*state| state.* = ArbOsState.init(testing.allocator, arb.ArbitrumConfig.ARBITRUM_ONE);
+    defer for (&states) |*state| state.deinit();
+    for (&dbs, &states) |*db, *state| {
+        state.network_fee_account = fee_account;
+        state.l1_base_fee_estimate = 30_000_000_000;
+        state.l2_block_number = 4_242;
+        try db.set_account(sender.bytes, .{
+            .balance = 1_000_000_000_000_000_000,
+            .code_hash = @as([32]u8, @splat(0)),
+            .storage_root = @as([32]u8, @splat(0)),
+            .nonce = 0,
+        });
+        try db.set_account(empty.bytes, Account.zero());
+        // SSTORE(0, SLOAD(0) + 1); LOG0(0, 0); STOP
+        const counter_code = [_]u8{ 0x60, 0x00, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x55, 0x5f, 0x5f, 0xa0, 0x00 };
+        try db.set_account(counter.bytes, .{
+            .balance = 0,
+            .code_hash = try db.set_code(&counter_code),
+            .storage_root = @as([32]u8, @splat(0)),
+            .nonce = 1,
+        });
+        // REVERT(0, 0)
+        try db.set_account(reverter.bytes, .{
+            .balance = 0,
+            .code_hash = try db.set_code(&.{ 0x5f, 0x5f, 0xfd }),
+            .storage_root = @as([32]u8, @splat(0)),
+            .nonce = 1,
+        });
+    }
+    var reused = Host.init(testing.allocator, &dbs[0], &states[0]);
+    defer reused.deinit();
+    var framed = Host.init(testing.allocator, &dbs[1], &states[1]);
+    defer framed.deinit();
+    framed.plain_transfers = false;
+
+    var first_vm: ?*anyopaque = null;
+    for (steps, 0..) |step, nonce| {
+        const tx = Transaction{
+            .sender = sender,
+            .to = step.to,
+            .value = step.value,
+            .input = step.input,
+            .gas_limit = 2_000_000,
+            .max_fee_per_gas = states[0].l2_base_fee * 3,
+            .nonce = nonce,
+            .envelope = &envelope,
+        };
+        var once = Host.init(testing.allocator, &dbs[2], &states[2]);
+        defer once.deinit();
+        once.plain_transfers = false;
+        const expected = try once.execute(tx);
+        const actual = try reused.execute(tx);
+        try testing.expectEqualDeep(expected, actual);
+        try testing.expectEqualDeep(expected, try framed.execute(tx));
+
+        // One EVM serves every transaction, and only a frame warms the sender.
+        if (first_vm == null) first_vm = reused.vm.ptr;
+        try testing.expect(first_vm != null);
+        try testing.expectEqual(first_vm, reused.vm.ptr);
+        const vm: *Vm = @ptrCast(@alignCast(reused.vm.ptr));
+        try testing.expectEqual(!step.frameless, vm.access_list.is_address_warm(sender));
+        try testing.expectEqual(@as(usize, 0), vm.runtime_precompile_overrides.len);
+
+        try testing.expectEqual(once.logs.items.len, reused.logs.items.len);
+        try testing.expectEqual(once.logs.items.len, framed.logs.items.len);
+        for (dbs[0..2], states[0..2]) |*db, *state| {
+            for (watched) |address| {
+                try testing.expectEqualDeep(try dbs[2].get_account(address.bytes), try db.get_account(address.bytes));
+            }
+            try testing.expectEqual(try dbs[2].get_storage(counter.bytes, 0), try db.get_storage(counter.bytes, 0));
+            try testing.expectEqual(states[2].gas_backlog, state.gas_backlog);
+            try testing.expectEqual(states[2].l2_base_fee, state.l2_base_fee);
+            try testing.expectEqualDeep(states[2].stats, state.stats);
+            try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
+        }
+    }
+    // EIP-161: zero-value transfers created no account and deleted the touched empty one.
+    try testing.expectEqual(@as(?Account, null), try dbs[0].get_account(absent.bytes));
+    try testing.expectEqual(@as(?Account, null), try dbs[0].get_account(empty.bytes));
+    try testing.expectEqual(@as(u256, 12_345 + 1 + 7), try dbs[0].get_balance(fresh.bytes));
+    try testing.expectEqual(@as(u256, 3), try dbs[0].get_storage(counter.bytes, 0));
+    try testing.expectEqual(@as(u64, steps.len), try dbs[0].get_nonce(sender.bytes));
+}
+
+test "Arbitrum host replaces its EVM when the ArbOS version changes" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    var arbos = ArbOsState.init(testing.allocator, arb.ArbitrumConfig.ARBITRUM_ONE);
+    defer arbos.deinit();
+    arbos.network_fee_account = Address.fromU256(0xFEE);
+    var host = Host.init(testing.allocator, &db, &arbos);
+    defer host.deinit();
+    const sender = Address.fromU256(0xA11CE);
+    const target = Address.fromU256(0xC0DE);
+    try db.set_account(sender.bytes, .{
+        .balance = 1_000_000_000_000_000_000,
+        .code_hash = @as([32]u8, @splat(0)),
+        .storage_root = @as([32]u8, @splat(0)),
+        .nonce = 0,
+    });
+    // PUSH0 STOP: valid from Shanghai, so every modeled ArbOS version runs it.
+    try db.set_account(target.bytes, .{
+        .balance = 0,
+        .code_hash = try db.set_code(&.{ 0x5f, 0x00 }),
+        .storage_root = @as([32]u8, @splat(0)),
+        .nonce = 1,
+    });
+    for (arb.ArbOsVersion.ALL, 0..) |version, nonce| {
+        arbos.config.arbos_version = version;
+        const result = try host.execute(.{
+            .sender = sender,
+            .to = target,
+            .gas_limit = 100_000,
+            .max_fee_per_gas = arbos.l2_base_fee,
+            .nonce = nonce,
+        });
+        try testing.expectEqual(Outcome.success, result.outcome);
+        try testing.expectEqual(@as(u64, 21_002), result.gas_used);
+        try testing.expectEqual(version, host.vm.version);
+        try testing.expect(host.vm.ptr != null);
+    }
 }

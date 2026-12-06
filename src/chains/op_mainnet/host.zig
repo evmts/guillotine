@@ -120,6 +120,9 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
         block: Block,
         vm: EvmType,
         usage: BlockUsage = .{},
+        /// Run a plain transfer or ETH deposit to a codeless account without an EVM
+        /// frame. Both settings give the same state and gas; tests turn it off to prove that.
+        plain_transfers: bool = true,
 
         /// Checkpoint handle of the `executor` host contract: the snapshot depth to return to.
         pub const Token = struct { depth: usize };
@@ -374,6 +377,37 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
             return result;
         }
 
+        /// The message of a plain value transfer or ETH deposit to a codeless account that
+        /// is no precompile, without the warm set and without a frame. Such a target runs
+        /// no code, so all of `gas` is left and the only state changes are the transfer
+        /// and its EIP-161 touches, which `Evm.plainTransfer` makes exactly as the
+        /// frame's CALL would. Null, with nothing changed, for every other transaction
+        /// and for a transfer the EVM refuses; `runMessage` then runs it in full.
+        fn plainTransferFrame(self: *Self, tx: Transaction, gas: u64) !?evm.CallResult {
+            if (!self.plain_transfers) return null;
+            const to = tx.to orelse return null;
+            if (tx.authorization_list.len != 0) return null;
+            const result = (try self.vm.plainTransfer(tx.sender, to, tx.value, gas)) orelse return null;
+            if (!result.success) return null;
+            return result;
+        }
+
+        /// The transaction's message in full: warm set, authorization list and the
+        /// top-level frame. Adds the authorization refund to `authorization_refund`.
+        fn runMessage(self: *Self, tx: Transaction, gas: u64, authorization_refund: *u64) !evm.CallResult {
+            try self.warmTransactionAccess(tx);
+            if (tx.authorization_list.len != 0) {
+                authorization_refund.* = try self.applyAuthorizations(tx.authorization_list);
+            }
+            try self.vm.warmDelegatedTarget(tx.to);
+            const params: evm.CallParams = if (tx.to) |to|
+                .{ .call = .{ .caller = tx.sender, .to = to, .value = tx.value, .input = tx.input, .gas = gas } }
+            else
+                .{ .create = .{ .caller = tx.sender, .value = tx.value, .init_code = tx.input, .gas = gas } };
+            if (!tx.is_call) self.vm.tx_sender_nonce_incremented = true;
+            return self.runFrameChecked(params, gas);
+        }
+
         /// One transaction's EVM execution in the order of execution-specs
         /// `process_transaction`: validity, sender nonce, warm set, authorization list,
         /// message call, refunds, EIP-7623 floor. Moves no gas money.
@@ -393,20 +427,10 @@ pub fn OpMainnetHost(comptime chain: OpChain, comptime fork: OpFork, comptime pr
             self.vm.origin = tx.sender;
             self.vm.gas_price = valid.price;
             self.vm.context.gas_limit = tx.gas_limit;
-            try self.warmTransactionAccess(tx);
-            const authorization_refund: u64 = if (tx.authorization_list.len != 0)
-                try self.applyAuthorizations(tx.authorization_list)
-            else
-                0;
-            try self.vm.warmDelegatedTarget(tx.to);
-
             const gas = tx.gas_limit - valid.intrinsic;
-            const params: evm.CallParams = if (tx.to) |to|
-                .{ .call = .{ .caller = tx.sender, .to = to, .value = tx.value, .input = tx.input, .gas = gas } }
-            else
-                .{ .create = .{ .caller = tx.sender, .value = tx.value, .init_code = tx.input, .gas = gas } };
-            if (!tx.is_call) self.vm.tx_sender_nonce_incremented = true;
-            var result = try self.runFrameChecked(params, gas);
+            var authorization_refund: u64 = 0;
+            var result = (try self.plainTransferFrame(tx, gas)) orelse
+                try self.runMessage(tx, gas, &authorization_refund);
             defer if (result.trace) |*trace| trace.deinit();
             effects.succeeded = result.success;
             try self.vm.touchForPruning(self.block.coinbase);
@@ -438,4 +462,111 @@ test "OpMainnetHost binds chain, fork, and profile at comptime" {
     try std.testing.expectEqual(@as(u64, 11_155_420), Sepolia.Spec.chain_id);
     try std.testing.expectEqual(@as(usize, 1), Sepolia.Config.precompile_overrides.len);
     try std.testing.expectEqual(@as(u64, 7), (BlockUsage{ .gas_used = 3, .da_footprint = 7 }).gasMetered());
+}
+
+const testing = std.testing;
+
+test "OpMainnetHost frameless transfers and deposits match full frames bit for bit" {
+    const Host = OpMainnetHost(.mainnet, .JOVIAN, .optimized);
+    const block = Block{ .number = 147_200_612, .timestamp = 1_770_000_001, .base_fee = 20_141 };
+    const ether: u256 = 1_000_000_000_000_000_000;
+    const sender = Address.fromU256(0xA11CE);
+    const depositor = Address.fromU256(0xD0);
+    const fresh = Address.fromU256(0xF4E5);
+    const absent = Address.fromU256(0xAB5E);
+    const empty = Address.fromU256(0xE0);
+    const contract = Address.fromU256(0xC0DE);
+    const p256 = Address.fromU256(0x100);
+    const identity = Address.fromU256(4);
+    const vaults = op.system_contracts.FEE_VAULTS;
+    const watched = [_]Address{ sender, depositor, fresh, absent, empty, contract, p256, identity } ++ vaults;
+    const envelope = [_]u8{0x02} ++ @as([40]u8, @splat(0x5a));
+    const calldata: [100]u8 = @splat(0xff);
+    const fee = Fee{ .dynamic = .{ .max_fee_per_gas = 60_000_000, .max_priority_fee_per_gas = 100_000 } };
+    const Step = struct {
+        to: Address,
+        value: u256 = 0,
+        input: []const u8 = &.{},
+        mint: ?u128 = null,
+        frameless: bool = true,
+        gas_used: u64 = 21_000,
+    };
+    const steps = [_]Step{
+        .{ .to = fresh, .value = 12_345 },
+        .{ .to = absent },
+        .{ .to = empty },
+        .{ .to = sender, .value = 9 },
+        .{ .to = vaults[0], .value = 3 },
+        // EIP-7623: 400 tokens cost 22,600 intrinsic gas and have a 25,000 floor.
+        .{ .to = fresh, .value = 1, .input = &calldata, .gas_used = 25_000 },
+        .{ .to = fresh, .value = ether / 2, .mint = ether },
+        .{ .to = depositor, .mint = 7 },
+        .{ .to = absent, .mint = 0 },
+        .{ .to = contract, .value = 4, .frameless = false, .gas_used = 43_106 },
+        // The slot already holds 1: the second SSTORE costs 2,200, not 22,100.
+        .{ .to = contract, .value = 4, .mint = 4, .frameless = false, .gas_used = 23_206 },
+        .{ .to = p256, .value = 2, .frameless = false, .gas_used = 24_450 },
+        .{ .to = identity, .value = 2, .frameless = false, .gas_used = 21_015 },
+    };
+    var dbs: [2]Database = .{ Database.init(testing.allocator), Database.init(testing.allocator) };
+    defer for (&dbs) |*db| db.deinit();
+    for (&dbs) |*db| {
+        try db.set_account(sender.bytes, .{
+            .balance = 10 * ether,
+            .nonce = 0,
+            .code_hash = primitives.EMPTY_CODE_HASH,
+            .storage_root = @splat(0),
+        });
+        try db.set_account(empty.bytes, Account.zero());
+        // PUSH1 1 PUSH1 0 SSTORE STOP
+        try db.set_account(contract.bytes, .{
+            .balance = 0,
+            .nonce = 1,
+            .code_hash = try db.set_code(&.{ 0x60, 0x01, 0x60, 0x00, 0x55, 0x00 }),
+            .storage_root = @splat(0),
+        });
+    }
+    var frameless = try Host.init(testing.allocator, &dbs[0], block);
+    defer frameless.deinit();
+    var framed = try Host.init(testing.allocator, &dbs[1], block);
+    defer framed.deinit();
+    framed.plain_transfers = false;
+    var info = fees.realJovianInfo();
+    info.operator_fee_scalar = 3;
+    info.operator_fee_constant = 1_000;
+
+    for (steps) |step| {
+        const from = if (step.mint == null) sender else depositor;
+        const tx = Transaction{
+            .sender = from,
+            .envelope = if (step.mint == null) &envelope else &l1_attributes.DEPOSIT_ENVELOPE,
+            .gas_limit = 60_000,
+            .fee = if (step.mint == null) fee else .{ .legacy = 0 },
+            .base_fee = block.base_fee,
+            .value = step.value,
+            .input = step.input,
+            .to = step.to,
+            .nonce = if (step.mint == null) (try dbs[0].get_account(sender.bytes)).?.nonce else 0,
+            .deposit = if (step.mint) |mint| DepositTransactionParts.deposit(@splat(0x11), mint, false) else null,
+        };
+        const actual = try frameless.execute(info, tx);
+        const expected = try framed.execute(info, tx);
+        try testing.expectEqualDeep(expected, actual);
+        try testing.expect(actual.success);
+        try testing.expectEqual(step.gas_used, actual.gas_used);
+        // Only a frame warms the sender.
+        try testing.expectEqual(!step.frameless, frameless.vm.access_list.is_address_warm(from));
+        try testing.expect(framed.vm.access_list.is_address_warm(from));
+        try testing.expectEqualDeep(framed.usage, frameless.usage);
+        for (watched) |address| {
+            try testing.expectEqualDeep(try dbs[1].get_account(address.bytes), try dbs[0].get_account(address.bytes));
+        }
+        try testing.expectEqual(try dbs[1].get_storage(contract.bytes, 0), try dbs[0].get_storage(contract.bytes, 0));
+        try testing.expectEqual(@as(usize, 0), dbs[0].snapshot_depth());
+    }
+    // EIP-161: zero-value transfers and deposits create no account and delete a touched empty one.
+    try testing.expectEqual(@as(?Account, null), try dbs[0].get_account(absent.bytes));
+    try testing.expectEqual(@as(?Account, null), try dbs[0].get_account(empty.bytes));
+    try testing.expectEqual(@as(u256, 12_345 + 1) + ether / 2, (try dbs[0].get_account(fresh.bytes)).?.balance);
+    try testing.expectEqual(ether / 2 + 7, (try dbs[0].get_account(depositor.bytes)).?.balance);
 }
