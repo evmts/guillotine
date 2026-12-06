@@ -202,6 +202,11 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "chain_bsc_fees_bep95", .weight = 5, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscFeeSettlementAndBep95 },
     .{ .name = "chain_bsc_precompiles", .weight = 8, .max_len = 512, .func = chains_fuzz.bsc_fuzz.fuzzBscPrecompiles },
     .{ .name = "chain_bsc_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscHostAndProfileDifferential },
+    .{ .name = "chain_monad_revisions", .weight = 5, .max_len = 32, .func = chains_fuzz.monad_fuzz.fuzzMonadRevisionSchedule },
+    .{ .name = "chain_monad_base_fee", .weight = 5, .max_len = 64, .func = chains_fuzz.monad_fuzz.fuzzMonadBaseFeeInvariants },
+    .{ .name = "chain_monad_fees", .weight = 5, .max_len = 96, .func = chains_fuzz.monad_fuzz.fuzzMonadFeeSettlementConservation },
+    .{ .name = "chain_monad_staking", .weight = 6, .max_len = 128, .func = chains_fuzz.monad_fuzz.fuzzMonadStakingPrecompile },
+    .{ .name = "chain_monad_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.monad_fuzz.fuzzMonadHostAndProfileDifferential },
 };
 
 const MAX_BUF_LEN: usize = 1024;

@@ -34,7 +34,7 @@ pub const Database = evm.Database;
 pub const Account = evm.Account;
 pub const Hardfork = evm.Hardfork;
 
-const ValidatedTx = struct {
+pub const ValidatedTx = struct {
     effective_price: u256,
     intrinsic_gas: u64,
     floor_gas: u64,
@@ -104,10 +104,28 @@ fn validateTxKind(comptime hardfork: Hardfork, tx: Transaction) !void {
     }
 }
 
+/// Hooks of a chain with no rules beyond `ChainSpec`.
+pub const NoHooks = struct {};
+
 /// Comptime-specialized host executing user and system transactions for `spec` + `profile`.
 pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
+    return ChainHostWith(spec, profile, NoHooks);
+}
+
+/// `ChainHost` with chain rules that `ChainSpec` cannot state. `Hooks` may declare:
+/// - `sender_must_fund_value: bool` (default true): when false, a transaction is
+///   valid if the sender can pay `gas_limit * effective_gas_price`; a value the
+///   sender cannot fund fails the top-level call instead of the transaction.
+/// - `State: type`: per-host hook state, held in the `hook_state` field.
+/// - `revertAfterFrame(host, tx, validated) !bool`: runs after the top-level frame.
+///   True reverts the frame's state changes and fails the transaction; the fee
+///   charge, nonce increment and authorizations stay.
+pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, comptime Hooks: type) type {
     const config = comptime evm_profiles.buildEvmConfig(spec, profile);
     const EvmType = evm.Evm(config);
+    const HookState = if (@hasDecl(Hooks, "State")) Hooks.State else void;
+    const has_frame_hook = @hasDecl(Hooks, "revertAfterFrame");
+    const sender_must_fund_value = !@hasDecl(Hooks, "sender_must_fund_value") or Hooks.sender_must_fund_value;
 
     return struct {
         const Self = @This();
@@ -122,6 +140,7 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
         vm: EvmType,
         /// Chains with predicate access tuples replace the EIP-2930 list charge.
         list_gas: ?u128 = null,
+        hook_state: HookState = if (HookState == void) {} else .{},
 
         pub fn init(allocator: std.mem.Allocator, database: *Database, block: Block) !Self {
             const context = evm.TransactionContext{
@@ -196,15 +215,17 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
             const blob_fee = eips.blob_gas_cost(self.block.blob_base_fee, blobs) orelse return error.FeeOverflow;
             const max_fee = std.math.add(u256, max_gas_cost, blob_limit) catch return error.FeeOverflow;
             const max_total = std.math.add(u256, max_fee, tx.value) catch return error.FeeOverflow;
-            if (sender_acc.balance < max_total) return error.InsufficientBalance;
-            const upfront_fee = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch {
+            const upfront_gas = std.math.mul(u256, @as(u256, tx.gas_limit), effective_price) catch {
                 return error.FeeOverflow;
             };
+            const upfront_fee = std.math.add(u256, upfront_gas, blob_fee) catch return error.FeeOverflow;
+            const required = if (comptime sender_must_fund_value) max_total else upfront_fee;
+            if (sender_acc.balance < required) return error.InsufficientBalance;
             return .{
                 .effective_price = effective_price,
                 .intrinsic_gas = @intCast(intrinsic_wide),
                 .floor_gas = floor,
-                .upfront_fee = upfront_fee + blob_fee,
+                .upfront_fee = upfront_fee,
                 .blob_fee = blob_fee,
                 .sender_acc = sender_acc,
             };
@@ -250,6 +271,9 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
             }
             inline for (config.precompile_overrides) |override| {
                 try self.vm.access_list.pre_warm_addresses(&[_]Address{override.address});
+            }
+            inline for (spec.warm_addresses) |warm| {
+                try self.vm.access_list.pre_warm_addresses(&[_]Address{warm});
             }
             for (tx.access_list) |entry| {
                 try self.vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
@@ -360,8 +384,20 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
                 } };
             if (tx.to == null) self.vm.tx_sender_nonce_incremented = true;
 
+            const frame_snap = if (comptime has_frame_hook) try self.database.create_snapshot() else {};
             var res = try self.runFrameChecked(params, execution_gas);
             defer if (res.trace) |*t| t.deinit();
+            if (comptime has_frame_hook) {
+                if (try Hooks.revertAfterFrame(self, tx, v)) {
+                    try self.database.revert_to_snapshot(frame_snap);
+                    res.success = false;
+                    res.gas_left = 0;
+                    res.output = &.{};
+                    res.created_address = null;
+                } else {
+                    try self.database.commit_snapshot(frame_snap);
+                }
+            }
 
             const raw_used = tx.gas_limit - res.gas_left;
             const exec_refund: u64 = if (res.success) self.vm.gas_refund_counter else 0;

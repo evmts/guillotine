@@ -50,3 +50,13 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chain
 ```
 
 The sweep covers BSC-only paths (`0x66` BLS verify, `0x67` CometBFT light block, the BEP-95 `BSCValidatorSet.deposit` system transaction). The `revm` comparator covers the workloads `revm` can execute and mirrors BSC fee routing by setting the block beneficiary to `SystemAddress` with a zero base fee.
+
+## Monad
+
+```sh
+zig build bench-chain-monad
+zig build bench-chain-monad-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/monad/compare/Cargo.toml
+```
+
+`bench_monad.zig` runs 10 workloads (gas-limit-charged transfer, compute, keccak, AMM, 32 cold `SLOAD`s at 8,100 gas, repriced `ECRECOVER`, `P256VERIFY`, staking `getEpoch()`, a 96 KiB contract deployment, a staking system transaction) on all 7 profiles. The comparator runs `revm` at Prague with Monad cold-access prices and code limits set through `GasParams` and `CfgEnv`, then applies Monad's gas-limit settlement before comparing balances.

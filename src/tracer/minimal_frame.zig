@@ -1258,7 +1258,7 @@ pub const MinimalFrame = struct {
 
                 // EIP-2929: Check if storage slot is cold and warm it
                 const access_cost = try evm.access_storage_slot(self.address, key);
-                const is_cold = fork_gas.hasAccessLists(self.hardfork) and access_cost == GasConstants.ColdSloadCost;
+                const is_cold = fork_gas.hasAccessLists(self.hardfork) and access_cost == evm.cold_sload_cost;
 
                 // Same fork-aware metering as the Frame handler.
                 const cost = fork_gas.sstoreCostFor(self.hardfork, .{
@@ -1266,6 +1266,7 @@ pub const MinimalFrame = struct {
                     .current = current_value,
                     .new = value,
                     .is_cold = is_cold,
+                    .cold_cost = evm.cold_sload_cost,
                 });
                 try self.consumeGas(cost.gas);
 
@@ -1817,7 +1818,7 @@ pub const MinimalFrame = struct {
                 var gas_cost = self.selfdestructGasCost();
                 const access_cost = try evm.access_address(beneficiary);
                 if (fork_gas.hasAccessLists(self.hardfork) and access_cost > fork_gas.warm_access_cost) {
-                    gas_cost += fork_gas.cold_account_access_cost;
+                    gas_cost += evm.cold_account_access_cost;
                 }
                 if (self.hardfork.isAtLeast(.TANGERINE_WHISTLE)) {
                     // Dead in the EIP-161 sense: no nonce, no balance, no code.

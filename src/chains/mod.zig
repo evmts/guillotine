@@ -7,6 +7,7 @@ pub const polygon = @import("polygon/mod.zig");
 pub const hyperevm = @import("hyperevm/mod.zig");
 pub const avalanche = @import("avalanche/mod.zig");
 pub const bsc = @import("bsc/mod.zig");
+pub const monad = @import("monad/mod.zig");
 
 pub const ChainId = registry.ChainId;
 pub const ChainSpec = chain_spec.ChainSpec;

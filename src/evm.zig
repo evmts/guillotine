@@ -131,8 +131,14 @@ pub fn Evm(config: EvmConfig) type {
         /// True when `access_list` can use its zero-allocation inline address fast path
         /// and static precompile warmth (nothing inspects `access_list.addresses` directly).
         pub const fast_access_list = !state_dump_enabled and !tracing_enabled;
-        pub const AccessList = access_list_mod.createAccessList(.{ .inline_fast_addresses = fast_access_list });
+        pub const AccessList = access_list_mod.createAccessList(.{
+            .cold_account_access_cost = config.cold_account_access_cost,
+            .cold_sload_cost = config.cold_sload_cost,
+            .inline_fast_addresses = fast_access_list,
+        });
         pub const max_call_depth_const = config.max_call_depth;
+        /// True when CREATE and CREATE2 halt inside an EIP-7702 delegated account.
+        pub const forbid_create_in_delegated = config.forbid_create_in_delegated;
         /// Largest `return_buffer` kept after the data it held is cleared.
         pub const max_retained_return_data: usize = 64 * 1024;
         /// Compact register-returned outcome of a nested readonly call.
@@ -2343,8 +2349,10 @@ pub fn Evm(config: EvmConfig) type {
             input: []const u8,
             gas: u64,
             is_static: bool,
+            delegated: bool,
         ) ?CallResult {
             const dispatcher = self.stateful_precompile_dispatcher orelse return null;
+            if (delegated and !dispatcher.handles_delegated) return null;
             const maybe_out = dispatcher.execute(dispatcher.context, .{
                 .kind = kind,
                 .address = address,
@@ -2352,6 +2360,7 @@ pub fn Evm(config: EvmConfig) type {
                 .origin = self.origin,
                 .value = value,
                 .is_static = is_static,
+                .delegated = delegated,
                 .gas_limit = gas,
                 .chain_id = self.block_info.chain_id,
                 .timestamp = self.block_info.timestamp,
@@ -2398,8 +2407,10 @@ pub fn Evm(config: EvmConfig) type {
             snapshot_id: Journal.SnapshotIdType,
         ) ?CallResult {
             if (comptime !config.enable_precompiles) return null;
+            if (self.executeStatefulPrecompile(kind, code_address, caller, value, input, gas, is_static, delegated)) |r| {
+                return r;
+            }
             if (delegated) return null;
-            if (self.executeStatefulPrecompile(kind, code_address, caller, value, input, gas, is_static)) |result| return result;
             if (self.executePrecompileOverride(code_address, input, gas)) |result| return result;
             if (!isBuiltinPrecompileActive(code_address)) return null;
             return self.executePrecompileInline(code_address, input, gas, is_static, snapshot_id) catch |err| {

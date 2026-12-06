@@ -95,6 +95,9 @@ pub const StatefulPrecompileCall = struct {
     origin: Address,
     value: u256,
     is_static: bool,
+    /// True when `address` was reached through an EIP-7702 delegation of the call
+    /// target. Only a dispatcher with `handles_delegated` sees such calls.
+    delegated: bool = false,
     gas_limit: u64,
     chain_id: u64,
     timestamp: u64,
@@ -107,6 +110,10 @@ pub const StatefulPrecompileCall = struct {
 /// Returns null when `call.address` is not a stateful precompile.
 pub const StatefulPrecompileDispatcher = struct {
     context: ?*anyopaque = null,
+    /// Also offer calls whose code address came from an EIP-7702 delegation
+    /// (`call.delegated`). Ethereum runs the delegating account's code for those,
+    /// so the default leaves them alone; Monad rejects a delegation to `0x1000`.
+    handles_delegated: bool = false,
     execute: *const fn (ctx: ?*anyopaque, call: StatefulPrecompileCall) anyerror!?StatefulPrecompileOutput,
 };
 
@@ -214,6 +221,17 @@ pub const EvmConfig = struct {
     /// without EIP-4844 blobs such as Polygon PoS, BSC, Avalanche, or HyperEVM).
     /// Zero overhead when empty.
     disabled_precompiles: []const Address = &.{},
+
+    /// Total gas of a cold account access (EIP-2929: 2600). A chain that reprices cold
+    /// state access sets it (Monad pricing version 1: 10_100). The warm cost stays 100.
+    cold_account_access_cost: u64 = 2600,
+
+    /// Total gas of a cold storage slot access (EIP-2929: 2100; Monad pricing version 1: 8_100).
+    cold_sload_cost: u64 = 2100,
+
+    /// Halt CREATE and CREATE2 in a frame whose executing account is an EIP-7702
+    /// delegated account (Monad). Ethereum allows it, so the default is false.
+    forbid_create_in_delegated: bool = false,
 
     /// Loop quota for safety counters to prevent infinite loops
     /// null = disabled (default for optimized builds)

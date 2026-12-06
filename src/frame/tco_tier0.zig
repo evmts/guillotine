@@ -31,6 +31,11 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         const ColdJumpState = Baseline.ColdJumpState;
         const hardfork = FrameType.config.hardfork;
         const op_table = Baseline.op_table;
+        /// Total gas of a cold storage slot access on this frame's EVM (EIP-2929: 2100).
+        const cold_sload_cost: u64 = if (@hasDecl(FrameType.Evm, "AccessList"))
+            FrameType.Evm.AccessList.COLD_SLOAD_COST
+        else
+            GasConstants.ColdSloadCost;
         const hashed_storage = @hasDecl(FrameType.Evm, "access_storage_slot_hashed") and
             @hasDecl(FrameType.config.DatabaseType, "read_storage_hashed");
         const hashed_sstore = hashed_storage and
@@ -1048,7 +1053,8 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 .original = original,
                 .current = current,
                 .new = value,
-                .is_cold = access_cost == GasConstants.ColdSloadCost,
+                .is_cold = access_cost == cold_sload_cost,
+                .cold_cost = cold_sload_cost,
             });
             const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
                 flush(ctx, new_sp, 0, new_sp[0]);

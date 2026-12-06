@@ -63,6 +63,15 @@ comptime {
     _ = @import("hyperevm/read_precompiles.zig");
     _ = @import("hyperevm/precompiles.zig");
     _ = @import("hyperevm/config.zig");
+    _ = @import("monad/mod.zig");
+    _ = @import("monad/hardforks.zig");
+    _ = @import("monad/base_fee.zig");
+    _ = @import("monad/fees.zig");
+    _ = @import("monad/precompiles.zig");
+    _ = @import("monad/system.zig");
+    _ = @import("monad/reserve.zig");
+    _ = @import("monad/config.zig");
+    _ = @import("monad/staking/test_root.zig");
 }
 
 test {

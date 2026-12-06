@@ -550,6 +550,51 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) gnosis_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const gnosis_bridge_step = b.step("bench-chain-gnosis-bridge", "Build libguillotine_gnosis_bench shared library for cross-EVM comparison");
     gnosis_bridge_step.dependOn(&b.addInstallArtifact(gnosis_bridge_lib, .{}).step);
+    const monad_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/monad/bench_monad.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    monad_bench_mod.addImport("evm", evm);
+    monad_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        monad_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const monad_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-monad",
+        .root_module = monad_bench_mod,
+        .use_llvm = true,
+    });
+    monad_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) monad_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const monad_bench_run = b.addRunArtifact(monad_bench_exe);
+    monad_bench_run.setCwd(repository);
+    monad_bench_run.has_side_effects = true;
+    monad_bench_run.addPassthruArgs();
+    const monad_bench_step = b.step("bench-chain-monad", "Run Monad multi-config benchmark (ReleaseFast)");
+    monad_bench_step.dependOn(&monad_bench_run.step);
+    chains_bench_step.dependOn(&monad_bench_run.step);
+
+    const monad_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/monad/guillotine_monad_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    monad_bridge_mod.addImport("evm", evm);
+    monad_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        monad_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const monad_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_monad_bench",
+        .linkage = .dynamic,
+        .root_module = monad_bridge_mod,
+        .use_llvm = true,
+    });
+    monad_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) monad_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const monad_bridge_step = b.step("bench-chain-monad-bridge", "Build libguillotine_monad_bench shared library for cross-EVM comparison");
+    monad_bridge_step.dependOn(&b.addInstallArtifact(monad_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

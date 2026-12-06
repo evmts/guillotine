@@ -28,6 +28,15 @@ pub fn Handlers(FrameType: type) type {
         const dispatch_next = @import("dispatch_next.zig");
         const fork_gas = @import("../frame/fork_gas.zig");
         const GasConstants = primitives.GasConstants;
+        /// True when CREATE and CREATE2 halt in a frame whose account is EIP-7702 delegated.
+        const forbid_create_in_delegated: bool = @hasDecl(FrameType.Evm, "forbid_create_in_delegated") and
+            FrameType.Evm.forbid_create_in_delegated;
+        /// Total gas of a cold account access on this frame's EVM (EIP-2929: 2600).
+        /// Test doubles without an access list use the Ethereum price.
+        const cold_account_access_cost: u64 = if (@hasDecl(FrameType.Evm, "AccessList"))
+            FrameType.Evm.AccessList.COLD_ACCOUNT_ACCESS_COST
+        else
+            fork_gas.cold_account_access_cost;
         const hardfork = FrameType.config.hardfork;
 
         const CallKind = enum { call, callcode, delegatecall, staticcall };
@@ -666,6 +675,21 @@ pub fn Handlers(FrameType: type) type {
                 return Error.WriteProtection;
             }
 
+            // Chains that forbid creation from code running as an EIP-7702 delegated
+            // account (Monad `can_create_inside_delegated` is false) halt the frame.
+            if (comptime forbid_create_in_delegated) {
+                const executing = evm.database.get_account(self.contract_address.bytes) catch {
+                    self.afterComplete(opcode);
+                    return Error.AllocationError;
+                };
+                if (executing) |account| {
+                    if (account.get_effective_code_address() != null) {
+                        self.afterComplete(opcode);
+                        return Error.WriteProtection;
+                    }
+                }
+            }
+
             var init_code: []const u8 = &.{};
             if (memory_end > 0) {
                 self.memory.ensure_capacity(evm.getCallArenaAllocator(), memory_end) catch |err| {
@@ -871,7 +895,7 @@ pub fn Handlers(FrameType: type) type {
                 return Error.AllocationError;
             };
             if (comptime fork_gas.hasAccessLists(hardfork)) {
-                if (access_cost > fork_gas.warm_access_cost) extra_gas += fork_gas.cold_account_access_cost;
+                if (access_cost > fork_gas.warm_access_cost) extra_gas += cold_account_access_cost;
             }
 
             // New-account surcharge (EIP-150), restricted by EIP-161 to a dead beneficiary

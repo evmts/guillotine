@@ -21,6 +21,12 @@ pub fn Handlers(FrameType: type) type {
         const N = handler_abi.Native(FrameType);
         const sload_general_handler = handler_abi.wrap(FrameType, sload_general);
         const sstore_general_handler = handler_abi.wrap(FrameType, sstore_general);
+        /// Total gas of a cold storage slot access on this frame's EVM (EIP-2929: 2100).
+        /// Test doubles without an access list use the Ethereum price.
+        const cold_sload_cost: u64 = if (@hasDecl(FrameType.Evm, "AccessList"))
+            FrameType.Evm.AccessList.COLD_SLOAD_COST
+        else
+            GasConstants.ColdSloadCost;
 
         /// True when the frame's EVM and database take a precomputed slot hash, so
         /// one opcode hashes `(address, slot)` once for the access list, the
@@ -360,7 +366,7 @@ pub fn Handlers(FrameType: type) type {
                 @branchHint(.cold);
                 return N.exit(self, .SSTORE, s, gas, .allocation_error);
             };
-            const is_cold = access_cost == GasConstants.ColdSloadCost;
+            const is_cold = access_cost == cold_sload_cost;
             const original_opt = evm.get_original_storage_hashed(contract_addr, slot, hash);
             const original_value: WordType = original_opt orelse current_value;
             const cost = fork_gas.sstoreCostFor(hardfork, .{
@@ -368,6 +374,7 @@ pub fn Handlers(FrameType: type) type {
                 .current = current_value,
                 .new = value,
                 .is_cold = is_cold,
+                .cold_cost = cold_sload_cost,
             });
             const gas_after = if (comptime FrameType.gas_checks_disabled)
                 gas
@@ -469,7 +476,7 @@ pub fn Handlers(FrameType: type) type {
                 if (comptime @hasDecl(FrameType.config.DatabaseType, "evmc_access_storage")) {
                     if (database.evmc_access_storage(contract_addr.bytes, slot)) |is_cold| {
                         break :blk if (is_cold)
-                            GasConstants.ColdSloadCost -| OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost
+                            cold_sload_cost -| OPCODE_INFO[@backingInt(Opcode.SLOAD)].gas_cost
                         else
                             0;
                     }
@@ -604,7 +611,7 @@ pub fn Handlers(FrameType: type) type {
                     return Error.AllocationError;
                 },
             };
-            const is_cold = access_cost == GasConstants.ColdSloadCost;
+            const is_cold = access_cost == cold_sload_cost;
 
             // Determine original value at start of transaction (for EIP-2200 logic)
             const original_opt = if (comptime hashed)
@@ -619,6 +626,7 @@ pub fn Handlers(FrameType: type) type {
                 .current = current_value,
                 .new = value,
                 .is_cold = is_cold,
+                .cold_cost = cold_sload_cost,
             });
 
             log.debug(

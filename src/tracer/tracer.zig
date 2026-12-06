@@ -355,6 +355,13 @@ pub const Tracer = struct {
         evm.setBlobVersionedHashes(evm_instance.context.blob_versioned_hashes);
         evm.setBlockHashes(block_info.block_hashes);
         evm.setHardfork(evm_instance.get_hardfork());
+        const EvmInstance = @TypeOf(evm_instance.*);
+        if (comptime @hasDecl(EvmInstance, "AccessList")) {
+            evm.setColdAccessCosts(
+                EvmInstance.AccessList.COLD_ACCOUNT_ACCESS_COST,
+                EvmInstance.AccessList.COLD_SLOAD_COST,
+            );
+        }
         if (evm_instance.frame_tx) |ftx| {
             evm.frame_tx = ftx.*;
         } else {

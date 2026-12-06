@@ -193,6 +193,10 @@ pub const MinimalEvm = struct {
     // Active hardfork configuration for gas rules
     hardfork: Hardfork,
 
+    // Total gas of a cold account / storage slot access (EIP-2929 defaults)
+    cold_account_access_cost: u64 = GasConstants.ColdAccountAccessCost,
+    cold_sload_cost: u64 = GasConstants.ColdSloadCost,
+
     // Blockchain context
     chain_id: u64,
     block_number: u64,
@@ -349,6 +353,13 @@ pub const MinimalEvm = struct {
         self.hardfork = hardfork;
     }
 
+    /// Set what a cold account and a cold storage slot access cost in total, so the
+    /// sidecar charges what the EVM it shadows charges (EIP-2929: 2600 and 2100).
+    pub fn setColdAccessCosts(self: *Self, account: u64, slot: u64) void {
+        self.cold_account_access_cost = account;
+        self.cold_sload_cost = slot;
+    }
+
     /// Set account code. The bytes are copied.
     pub fn setCode(self: *Self, address: Address, code: []const u8) !void {
         const code_copy = try self.allocator.dupe(u8, code);
@@ -425,7 +436,7 @@ pub const MinimalEvm = struct {
         return if (entry.found_existing)
             GasConstants.WarmStorageReadCost
         else
-            GasConstants.ColdAccountAccessCost;
+            self.cold_account_access_cost;
     }
 
     /// Access a storage slot and return the gas cost (EIP-2929 warm/cold)
@@ -440,7 +451,7 @@ pub const MinimalEvm = struct {
         return if (entry.found_existing)
             GasConstants.WarmStorageReadCost
         else
-            GasConstants.ColdSloadCost;
+            self.cold_sload_cost;
     }
 
     /// Current position of the state journal.

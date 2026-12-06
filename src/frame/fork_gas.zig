@@ -68,11 +68,13 @@ pub const SstoreArgs = struct {
     current: u256,
     new: u256,
     is_cold: bool,
+    /// Total gas of a cold slot access (`AccessList.COLD_SLOAD_COST` of the running EVM).
+    cold_cost: u64 = cold_sload_cost,
 };
 
 /// Gas and refund of one SSTORE with named arguments (zero overhead vs positional).
 pub inline fn sstoreCostFor(hardfork: Hardfork, args: SstoreArgs) SstoreCost {
-    return sstoreCost(hardfork, args.original, args.current, args.new, args.is_cold);
+    return sstoreCostCold(hardfork, args.original, args.current, args.new, args.is_cold, args.cold_cost);
 }
 
 /// Gas and refund of one SSTORE.
@@ -81,6 +83,20 @@ pub inline fn sstoreCostFor(hardfork: Hardfork, args: SstoreArgs) SstoreCost {
 /// before this SSTORE and `new` the value being written. `is_cold` is only consulted
 /// from Berlin on (EIP-2929).
 pub fn sstoreCost(hardfork: Hardfork, original: u256, current: u256, new: u256, is_cold: bool) SstoreCost {
+    return sstoreCostCold(hardfork, original, current, new, is_cold, cold_sload_cost);
+}
+
+/// `sstoreCost` with the cold slot access price of the running EVM. `cold_cost` is
+/// what a cold access costs in total (EIP-2929: 2100). SSTORE_RESET_GAS keeps its
+/// EIP-2929 value (5000 - 2100) whatever a chain charges for a cold access.
+pub fn sstoreCostCold(
+    hardfork: Hardfork,
+    original: u256,
+    current: u256,
+    new: u256,
+    is_cold: bool,
+    cold_cost: u64,
+) SstoreCost {
     if (sstoreScheme(hardfork) == .legacy) {
         const gas: u64 = if (current == 0 and new != 0) sstore_set_gas else sstore_reset_gas;
         const refund: i64 = if (current != 0 and new == 0) 15000 else 0;
@@ -96,7 +112,7 @@ pub fn sstoreCost(hardfork: Hardfork, original: u256, current: u256, new: u256, 
     var gas: u64 = 0;
     var refund: i64 = 0;
 
-    if (berlin and is_cold) gas += cold_sload_cost;
+    if (berlin and is_cold) gas += cold_cost;
 
     if (current == new) {
         gas += noop_gas;

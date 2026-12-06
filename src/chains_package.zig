@@ -15,6 +15,7 @@ pub const polygon = chains.polygon;
 pub const hyperevm = chains.hyperevm;
 pub const avalanche = chains.avalanche;
 pub const bsc = chains.bsc;
+pub const monad = chains.monad;
 pub const ChainId = chains.ChainId;
 pub const ChainSpec = chains.ChainSpec;
 pub const ChainFamily = chains.ChainFamily;
@@ -29,6 +30,7 @@ pub const PolygonHost = hosts.polygon.PolygonHost;
 pub const HyperEvmHost = hosts.hyperevm.HyperEvmHost;
 pub const AvalancheHost = hosts.avalanche.AvalancheHost;
 pub const BscHost = hosts.bsc.BscHost;
+pub const MonadHost = hosts.monad.MonadHost;
 
 test {
     _ = hosts;

@@ -87,6 +87,8 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         const Item = Frame.Dispatch.Item;
         const Word = Frame.WordType;
         const hardfork = Frame.config.hardfork;
+        /// Total gas of a cold storage slot access on this EVM (EIP-2929: 2100).
+        const cold_sload_cost: u64 = EvmType.AccessList.COLD_SLOAD_COST;
 
         pub const jit = root;
 
@@ -725,7 +727,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 const read_entry = db.read_storage_entry_hashed(addr.bytes, slot, hash);
                 if (read_entry.slot_ptr != null or read_entry.value == 0) {
                     const is_cold = if (comptime fork_gas.hasAccessLists(hardfork))
-                        access_cost == primitives.GasConstants.ColdSloadCost
+                        access_cost == cold_sload_cost
                     else
                         false;
                     const known_original = is_cold or !evm.journal.original_storage_dirty;
@@ -832,7 +834,8 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 .original = original,
                 .current = current,
                 .new = value,
-                .is_cold = access_cost == primitives.GasConstants.ColdSloadCost,
+                .is_cold = access_cost == cold_sload_cost,
+                .cold_cost = cold_sload_cost,
             });
             if (!hasGas(ctx.gas_remaining, cost.gas)) {
                 @branchHint(.cold);

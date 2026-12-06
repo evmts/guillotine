@@ -144,6 +144,15 @@ pub const ChainSpec = struct {
     disabled_precompiles: []const Address = &.{},
     /// Chain-specific precompile additions or replacements.
     precompile_entries: []const PrecompileEntry = &.{},
+    /// Addresses warm at the start of every transaction beyond the fork's precompiles
+    /// (e.g. stateful native precompiles such as Monad staking `0x1000`).
+    warm_addresses: []const Address = &.{},
+    /// Total gas of a cold account access (EIP-2929: 2600; Monad pricing version 1: 10_100).
+    cold_account_access_cost: u64 = 2_600,
+    /// Total gas of a cold storage slot access (EIP-2929: 2100; Monad pricing version 1: 8_100).
+    cold_sload_cost: u64 = 2_100,
+    /// Halt CREATE and CREATE2 inside an EIP-7702 delegated account (Monad).
+    forbid_create_in_delegated: bool = false,
     blob_schedule: ?BlobScheduleParams = null,
     collect_blob_fee: bool = false,
     /// Recommended dispatch cache entry count for `.optimized` / `.jit_*` profiles.
@@ -164,6 +173,8 @@ pub const ChainSpec = struct {
         }
         if (self.block_gas_limit == 0) @compileError("ChainSpec.block_gas_limit must be nonzero");
         if (self.block_time_ms == 0) @compileError("ChainSpec.block_time_ms must be nonzero");
+        if (self.cold_account_access_cost <= 100) @compileError("ChainSpec cold account access must exceed 100");
+        if (self.cold_sload_cost <= 100) @compileError("ChainSpec cold storage access must exceed 100");
     }
 
     /// True when this chain enforces a single-transaction gas cap.
