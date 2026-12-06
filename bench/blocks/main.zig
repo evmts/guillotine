@@ -1524,7 +1524,7 @@ fn writeStateMismatch(io: std.Io, expected: *const evm.Database, actual: *const 
             actual.storage.count(),            expected.storage.count(),
             actual.code_storage.count(),       expected.code_storage.count(),
             actual.delegation_targets.count(), expected.delegation_targets.count(),
-            actual.transient_storage.count(),  expected.transient_storage.count(),
+            actual.transientCount(),           expected.transientCount(),
         },
     );
     var shown: usize = 0;
@@ -1603,7 +1603,7 @@ fn verifyState(io: std.Io, expected: *const evm.Database, actual: *const evm.Dat
         actual.storage.count() != expected.storage.count() or
         actual.code_storage.count() != expected.code_storage.count() or
         actual.delegation_targets.count() != expected.delegation_targets.count() or
-        actual.transient_storage.count() != expected.transient_storage.count())
+        !actual.transientEquals(expected))
     {
         logStateMismatch(io, expected, actual);
         return error.PostStateMismatch;
@@ -1615,17 +1615,6 @@ fn verifyState(io: std.Io, expected: *const evm.Database, actual: *const evm.Dat
             return error.PostStateMismatch;
         };
         if (!std.mem.eql(u8, &target, entry.value_ptr)) {
-            logStateMismatch(io, expected, actual);
-            return error.PostStateMismatch;
-        }
-    }
-    var transient = expected.transient_storage.iterator();
-    while (transient.next()) |entry| {
-        const value = actual.transient_storage.get(entry.key_ptr.*) orelse {
-            logStateMismatch(io, expected, actual);
-            return error.PostStateMismatch;
-        };
-        if (value != entry.value_ptr.*) {
             logStateMismatch(io, expected, actual);
             return error.PostStateMismatch;
         }

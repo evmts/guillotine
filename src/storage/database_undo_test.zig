@@ -242,3 +242,52 @@ test "Database snapshot positions are stable under inner commits, reverts and di
     try testing.expectEqual(@as(usize, 0), db.snapshot_depth());
     try testing.expectEqual(@as(usize, 0), db.undo_log.len());
 }
+
+test "Database inline transient storage deduplicates undo per snapshot, spills cleanly, and isolates overlays" {
+    var db = Database.init(testing.allocator);
+    defer db.deinit();
+    const a = @as([20]u8, @splat(0xB2));
+
+    // 1) 8 inline slots stay in inline array (no HashMap spill) and deduplicate alternating writes per snapshot.
+    const snap1 = try db.create_snapshot();
+    for (0..8) |i| try db.set_transient_storage(a, i, i + 10);
+    try testing.expect(!db.transient_spilled);
+    try testing.expectEqual(@as(u8, 8), db.transient_inline_len);
+    const undo_after_insert = db.undo_log.len();
+    try testing.expectEqual(@as(usize, 8), undo_after_insert);
+
+    // Alternating overwrites across all 8 slots in the same snapshot must push ZERO extra undo records.
+    for (0..4) |round| {
+        for (0..8) |i| try db.set_transient_storage(a, i, (round + 1) * 100 + i);
+    }
+    try testing.expectEqual(undo_after_insert, db.undo_log.len());
+    for (0..8) |i| try testing.expectEqual(@as(u256, 400 + i), try db.get_transient_storage(a, i));
+
+    // 2) Ephemeral overlay reads base inline slots without mutating them, and clear hides them until discard.
+    try db.begin_ephemeral_view();
+    try testing.expectEqual(@as(u256, 403), try db.get_transient_storage(a, 3));
+    try db.set_transient_storage(a, 3, 999);
+    try testing.expectEqual(@as(u256, 999), try db.get_transient_storage(a, 3));
+    db.clear_transient_storage();
+    try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, 3));
+    try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, 7));
+    db.discard_ephemeral_view();
+    try testing.expectEqual(@as(u256, 403), try db.get_transient_storage(a, 3));
+    try testing.expectEqual(@as(u256, 407), try db.get_transient_storage(a, 7));
+
+    // 3) 9th distinct slot spills cleanly into HashMap and still reverts across the spill boundary.
+    const snap2 = try db.create_snapshot();
+    try db.set_transient_storage(a, 8, 888);
+    try testing.expect(db.transient_spilled);
+    try testing.expectEqual(@as(u256, 888), try db.get_transient_storage(a, 8));
+    try testing.expectEqual(@as(u256, 407), try db.get_transient_storage(a, 7));
+    try db.revert_to_snapshot(snap2);
+    try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, 8));
+    try testing.expectEqual(@as(u256, 407), try db.get_transient_storage(a, 7));
+
+    try db.revert_to_snapshot(snap1);
+    for (0..8) |i| try testing.expectEqual(@as(u256, 0), try db.get_transient_storage(a, i));
+    db.clear_transient_storage();
+    try testing.expect(!db.transient_spilled);
+    try testing.expectEqual(@as(u8, 0), db.transient_inline_len);
+}

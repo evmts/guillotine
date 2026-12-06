@@ -13,53 +13,31 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/storage/database.zig:1193 (clear_transient_storage)
+;; --- src/storage/database.zig:1416 (clear_transient_storage)
 ;;   |     pub inline fn clear_transient_storage(self: *Database) void {
+;;   |         const base_dirty = self.transient_dirty or self.transient_inline_len != 0 or self.transient_storage.count() != 0;
 ;;   |         const dirty = if (self.overlay_active)
 ;;   |             self.overlay_dirty.transient or self.overlay_transient.count() != 0 or
-;;   |                 (!self.overlay_dirty.transient_cleared and (self.transient_dirty or self.transient_storage.count() != 0))
+;;   |                 (!self.overlay_dirty.transient_cleared and base_dirty)
 ;;   |         else
-;;   |             self.transient_dirty or self.transient_storage.count() != 0;
+;;   |             base_dirty;
 ;;   |         if (!dirty) return;
 ;;   |         self.clearTransientStorageSlow();
 ;;   |     }
-;; --- src/storage/database.zig:1027 (get_transient_storage)
-;;   |     pub fn get_transient_storage(self: *Database, address: [20]u8, key: u256) Error!u256 {
+;; --- src/storage/database.zig:1112 (get_transient_storage)
+;;   |     pub inline fn get_transient_storage(self: *Database, address: [20]u8, key: u256) Error!u256 {
+;;   |         if (!self.overlay_active and !self.transient_dirty) return 0;
 ;;   |         const idx = transientCacheIndex(address, key);
 ;;   |         const entry = &self.transient_cache[idx];
-;;   |         if (entry.epoch == self.transient_epoch and entry.key == key and std.mem.eql(u8, &entry.address, &address)) {
+;;   |         if (entry.epoch == self.transient_epoch and entry.is_overlay == self.overlay_active and
+;;   |             entry.key == key and slot_key.bytesEqual(20, &entry.address, &address))
+;;   |         {
 ;;   |             @branchHint(.likely);
 ;;   |             return if (entry.value_ptr) |p| p.* else 0;
 ;;   |         }
-;;   |         const storage_key = StorageKey{ .address = address, .key = key };
-;;   |         if (self.overlay_active and self.overlay_dirty.transient) {
-;;   |             if (self.overlay_transient.getPtr(storage_key)) |ptr| {
-;;   |                 entry.* = .{
-;;   |                     .epoch = self.transient_epoch,
-;;   |                     .undo_snap_ver = 0,
-;;   |                     .key = key,
-;;   |                     .address = address,
-;;   |                     .is_overlay = true,
-;;   |                     .value_ptr = ptr,
-;;   |                 };
-;;   |                 return ptr.*;
-;;   |             }
-;;   |         }
-;;   |         if (self.overlay_active and self.overlay_dirty.transient_cleared) return 0;
-;;   |         if (self.transient_storage.getPtr(storage_key)) |ptr| {
-;;   |             entry.* = .{
-;;   |                 .epoch = self.transient_epoch,
-;;   |                 .undo_snap_ver = 0,
-;;   |                 .key = key,
-;;   |                 .address = address,
-;;   |                 .is_overlay = false,
-;;   |                 .value_ptr = ptr,
-;;   |             };
-;;   |             return ptr.*;
-;;   |         }
-;;   |         return 0;
+;;   |         return self.getTransientSlow(address, key, entry);
 ;;   |     }
-;; --- src/storage/database.zig:437 (discard_ephemeral_view)
+;; --- src/storage/database.zig:448 (discard_ephemeral_view)
 ;;   |     pub inline fn discard_ephemeral_view(self: *Database) void {
 ;;   |         self.bumpSnapshotEpoch();
 ;;   |         if (!self.overlay_active) return;

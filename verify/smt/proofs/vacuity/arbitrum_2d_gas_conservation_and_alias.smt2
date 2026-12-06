@@ -44,7 +44,7 @@
 ;;   |         .caller_refund = std.math.cast(u256, refund_512) orelse return error.FeeOverflow,
 ;;   |     };
 ;;   | }
-;; --- src/layer2/arbitrum/chain_config.zig:250 (applyL1ToL2Alias)
+;; --- src/layer2/arbitrum/chain_config.zig:253 (applyL1ToL2Alias)
 ;;   | pub fn applyL1ToL2Alias(l1_address: Address) Address {
 ;;   |     const raw: u160 = @intCast(l1_address.toU256());
 ;;   |     const aliased: u160 = raw +% ADDRESS_ALIAS_OFFSET;

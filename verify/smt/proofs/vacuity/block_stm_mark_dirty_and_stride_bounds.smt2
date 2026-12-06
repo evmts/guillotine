@@ -9,7 +9,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/block/scheduler.zig:254 (markDirty)
+;; --- src/block/scheduler.zig:329 (markDirty)
 ;;   |         fn markDirty(self: *Self, index: u32, mask: []const u64) void {
 ;;   |             const first = index / 64;
 ;;   |             const own = @as(u64, 1) << @intCast(index % 64);

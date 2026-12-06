@@ -178,6 +178,13 @@ pub const Database = struct {
     overlay_dirty: OverlayDirty = .{},
     /// True when base transient storage has been written since it was last cleared.
     transient_dirty: bool = false,
+    /// Active slot count and spill flag for the 8-slot inline base transient store
+    /// (packed next to `transient_dirty` so cold txs touch one cache line).
+    transient_inline_len: u8 = 0,
+    transient_spilled: bool = false,
+    /// 8-slot inline backing store for base EIP-1153 transient storage (kept at
+    /// the tail of `Database` so `storage` / `overlay_active` cache layout is unchanged).
+    transient_inline: [8]TransientInlineSlot = undefined,
 
     /// Overlay tables written since the last `clearOverlay`. A clean table holds
     /// nothing and no undo entry points into it.
@@ -609,12 +616,65 @@ pub const Database = struct {
         value_ptr: ?*u256 = null,
     };
 
+    const TransientInlineSlot = struct {
+        key: u256 = 0,
+        value: u256 = 0,
+        undo_epoch: u64 = 0,
+        address: [20]u8 = @splat(0),
+    };
+
     inline fn transientCacheIndex(address: [20]u8, key: u256) usize {
         return (@as(usize, @truncate(key)) ^ @as(usize, address[19])) & 15;
     }
 
     inline fn bumpTransientEpoch(self: *Database) void {
         self.transient_epoch = if (self.transient_epoch == std.math.maxInt(u64)) 1 else self.transient_epoch + 1;
+    }
+
+    noinline fn spillTransientInline(self: *Database) Error!void {
+        errdefer self.noteAllocationFailure();
+        try self.transient_storage.ensureUnusedCapacity(@as(u32, self.transient_inline_len) + 1);
+        for (self.transient_inline[0..self.transient_inline_len]) |slot| {
+            self.transient_storage.putAssumeCapacity(
+                .{ .address = slot.address, .key = slot.key },
+                slot.value,
+            );
+        }
+        self.transient_inline_len = 0;
+        self.transient_spilled = true;
+        self.bumpTransientEpoch();
+    }
+
+    fn restoreTransientBase(self: *Database, key: StorageKey, previous: ?u256) void {
+        if (self.transient_spilled) {
+            restoreEntry(&self.transient_storage, key, previous);
+            return;
+        }
+        const len: usize = self.transient_inline_len;
+        for (self.transient_inline[0..len], 0..) |*slot, i| {
+            if (slot.key == key.key and slot_key.bytesEqual(20, &slot.address, &key.address)) {
+                if (previous) |val| {
+                    slot.value = val;
+                    slot.undo_epoch = 0;
+                } else {
+                    const last = len - 1;
+                    if (i < last) self.transient_inline[i] = self.transient_inline[last];
+                    self.transient_inline_len = @intCast(last);
+                }
+                return;
+            }
+        }
+        if (previous) |val| {
+            if (len < self.transient_inline.len) {
+                self.transient_inline[len] = .{
+                    .key = key.key,
+                    .value = val,
+                    .undo_epoch = 0,
+                    .address = key.address,
+                };
+                self.transient_inline_len = @intCast(len + 1);
+            }
+        }
     }
 
     /// Write a transient slot and record what it replaces. Returns the stable
@@ -716,7 +776,7 @@ pub const Database = struct {
             .transient => |e| {
                 self.bumpTransientEpoch();
                 switch (e.layer) {
-                    .base => restoreEntry(&self.transient_storage, e.key, e.previous),
+                    .base => self.restoreTransientBase(e.key, e.previous),
                     .overlay => restoreEntry(&self.overlay_transient, e.key, e.previous),
                 }
             },
@@ -1047,29 +1107,70 @@ pub const Database = struct {
 
     // Transient storage operations
 
-    /// Get transient storage value for the given address and key (EIP-1153)
-    pub fn get_transient_storage(self: *Database, address: [20]u8, key: u256) Error!u256 {
+    /// Get transient storage value for the given address and key (EIP-1153).
+    /// Inline fast path avoids register spills from `preserve_none` opcode handlers.
+    pub inline fn get_transient_storage(self: *Database, address: [20]u8, key: u256) Error!u256 {
+        if (!self.overlay_active and !self.transient_dirty) return 0;
         const idx = transientCacheIndex(address, key);
         const entry = &self.transient_cache[idx];
-        if (entry.epoch == self.transient_epoch and entry.key == key and std.mem.eql(u8, &entry.address, &address)) {
+        if (entry.epoch == self.transient_epoch and entry.is_overlay == self.overlay_active and
+            entry.key == key and slot_key.bytesEqual(20, &entry.address, &address))
+        {
             @branchHint(.likely);
             return if (entry.value_ptr) |p| p.* else 0;
         }
+        return self.getTransientSlow(address, key, entry);
+    }
+
+    noinline fn getTransientSlow(self: *Database, address: [20]u8, key: u256, entry: *TransientCacheEntry) u256 {
         const storage_key = StorageKey{ .address = address, .key = key };
-        if (self.overlay_active and self.overlay_dirty.transient) {
-            if (self.overlay_transient.getPtr(storage_key)) |ptr| {
-                entry.* = .{
-                    .epoch = self.transient_epoch,
-                    .undo_snap_ver = 0,
-                    .key = key,
-                    .address = address,
-                    .is_overlay = true,
-                    .value_ptr = ptr,
-                };
-                return ptr.*;
+        if (self.overlay_active) {
+            if (self.overlay_dirty.transient) {
+                if (self.overlay_transient.getPtr(storage_key)) |ptr| {
+                    entry.* = .{
+                        .epoch = self.transient_epoch,
+                        .undo_snap_ver = 0,
+                        .key = key,
+                        .address = address,
+                        .is_overlay = true,
+                        .value_ptr = ptr,
+                    };
+                    return ptr.*;
+                }
             }
+            if (self.overlay_dirty.transient_cleared) return 0;
+            if (!self.transient_spilled) {
+                for (self.transient_inline[0..self.transient_inline_len]) |slot| {
+                    if (slot.key == key and slot_key.bytesEqual(20, &slot.address, &address)) return slot.value;
+                }
+                return 0;
+            }
+            return self.transient_storage.get(storage_key) orelse 0;
         }
-        if (self.overlay_active and self.overlay_dirty.transient_cleared) return 0;
+        if (!self.transient_spilled) {
+            for (self.transient_inline[0..self.transient_inline_len]) |*slot| {
+                if (slot.key == key and slot_key.bytesEqual(20, &slot.address, &address)) {
+                    entry.* = .{
+                        .epoch = self.transient_epoch,
+                        .undo_snap_ver = slot.undo_epoch,
+                        .key = key,
+                        .address = address,
+                        .is_overlay = false,
+                        .value_ptr = &slot.value,
+                    };
+                    return slot.value;
+                }
+            }
+            entry.* = .{
+                .epoch = self.transient_epoch,
+                .undo_snap_ver = 0,
+                .key = key,
+                .address = address,
+                .is_overlay = false,
+                .value_ptr = null,
+            };
+            return 0;
+        }
         if (self.transient_storage.getPtr(storage_key)) |ptr| {
             entry.* = .{
                 .epoch = self.transient_epoch,
@@ -1084,12 +1185,13 @@ pub const Database = struct {
         return 0;
     }
 
-    /// Set transient storage value for the given address and key (EIP-1153)
-    pub fn set_transient_storage(self: *Database, address: [20]u8, key: u256, value: u256) Error!void {
+    /// Set transient storage value for the given address and key (EIP-1153).
+    /// Inline fast path avoids register spills from `preserve_none` opcode handlers.
+    pub inline fn set_transient_storage(self: *Database, address: [20]u8, key: u256, value: u256) Error!void {
         const idx = transientCacheIndex(address, key);
         const entry = &self.transient_cache[idx];
         if (entry.epoch == self.transient_epoch and entry.is_overlay == self.overlay_active and
-            entry.key == key and std.mem.eql(u8, &entry.address, &address))
+            entry.key == key and slot_key.bytesEqual(20, &entry.address, &address))
         {
             if (entry.value_ptr) |ptr| {
                 if (ptr.* == value) return;
@@ -1100,7 +1202,21 @@ pub const Database = struct {
                 }
             }
         }
+        return self.setTransientSlow(address, key, value, entry);
+    }
+
+    noinline fn setTransientSlow(
+        self: *Database,
+        address: [20]u8,
+        key: u256,
+        value: u256,
+        entry: *TransientCacheEntry,
+    ) Error!void {
         errdefer self.noteAllocationFailure();
+        if (!self.overlay_active and !self.transient_spilled) {
+            if (try self.writeTransientInline(address, key, value, entry)) return;
+            try self.spillTransientInline();
+        }
         const storage_key = StorageKey{ .address = address, .key = key };
         const ptr = if (self.overlay_active)
             try self.writeTransientSlot(&self.overlay_transient, .overlay, storage_key, value)
@@ -1116,6 +1232,89 @@ pub const Database = struct {
                 .value_ptr = p,
             };
         }
+    }
+
+    /// Write into the 8-slot inline transient array with per-slot `undo_epoch`
+    /// deduplication. Returns false only when all 8 slots are occupied by other keys.
+    fn writeTransientInline(
+        self: *Database,
+        address: [20]u8,
+        key: u256,
+        value: u256,
+        entry: *TransientCacheEntry,
+    ) Error!bool {
+        const len: usize = self.transient_inline_len;
+        for (self.transient_inline[0..len]) |*slot| {
+            if (slot.key == key and slot_key.bytesEqual(20, &slot.address, &address)) {
+                if (slot.value != value) {
+                    if (self.recording() and slot.undo_epoch != self.snapshot_epoch) {
+                        try self.undo_log.reserve(self.allocator, .transient);
+                        self.undo_log.pushSlot(.transient, .base, .{ .address = address, .key = key }, slot.value);
+                        slot.undo_epoch = self.snapshot_epoch;
+                    }
+                    slot.value = value;
+                    self.transient_dirty = true;
+                }
+                entry.* = .{
+                    .epoch = self.transient_epoch,
+                    .undo_snap_ver = slot.undo_epoch,
+                    .key = key,
+                    .address = address,
+                    .is_overlay = false,
+                    .value_ptr = &slot.value,
+                };
+                return true;
+            }
+        }
+        if (value == 0) return true;
+        if (len >= self.transient_inline.len) return false;
+        try self.reserveUndo(.transient);
+        const slot = &self.transient_inline[len];
+        const snap = if (self.recording()) self.snapshot_epoch else 0;
+        slot.* = .{ .key = key, .value = value, .undo_epoch = snap, .address = address };
+        self.transient_inline_len = @intCast(len + 1);
+        self.transient_dirty = true;
+        self.recordSlotUndo(.transient, .base, .{ .address = address, .key = key }, null);
+        entry.* = .{
+            .epoch = self.transient_epoch,
+            .undo_snap_ver = snap,
+            .key = key,
+            .address = address,
+            .is_overlay = false,
+            .value_ptr = &slot.value,
+        };
+        return true;
+    }
+
+    /// Number of stored base transient slots (inline or spilled).
+    pub fn transientCount(self: *const Database) usize {
+        return if (self.transient_spilled) self.transient_storage.count() else self.transient_inline_len;
+    }
+
+    /// Direct lookup of a stored base transient slot (returns null if absent).
+    pub fn findBaseTransientSlot(self: *const Database, key: StorageKey) ?u256 {
+        if (self.transient_spilled) return self.transient_storage.get(key);
+        for (self.transient_inline[0..self.transient_inline_len]) |slot| {
+            if (slot.key == key.key and slot_key.bytesEqual(20, &slot.address, &key.address)) return slot.value;
+        }
+        return null;
+    }
+
+    /// True when both databases hold identical base transient slot maps.
+    pub fn transientEquals(self: *const Database, other: *const Database) bool {
+        if (self.transientCount() != other.transientCount()) return false;
+        if (self.transient_spilled) {
+            var it = self.transient_storage.iterator();
+            while (it.next()) |e| {
+                if ((other.findBaseTransientSlot(e.key_ptr.*) orelse return false) != e.value_ptr.*) return false;
+            }
+            return true;
+        }
+        for (self.transient_inline[0..self.transient_inline_len]) |slot| {
+            const k = StorageKey{ .address = slot.address, .key = slot.key };
+            if ((other.findBaseTransientSlot(k) orelse return false) != slot.value) return false;
+        }
+        return true;
     }
 
     // Code operations
@@ -1215,11 +1414,12 @@ pub const Database = struct {
     /// A layer that no TSTORE has written since its last clear is skipped in
     /// O(1): it holds nothing and no undo entry points into it.
     pub inline fn clear_transient_storage(self: *Database) void {
+        const base_dirty = self.transient_dirty or self.transient_inline_len != 0 or self.transient_storage.count() != 0;
         const dirty = if (self.overlay_active)
             self.overlay_dirty.transient or self.overlay_transient.count() != 0 or
-                (!self.overlay_dirty.transient_cleared and (self.transient_dirty or self.transient_storage.count() != 0))
+                (!self.overlay_dirty.transient_cleared and base_dirty)
         else
-            self.transient_dirty or self.transient_storage.count() != 0;
+            base_dirty;
         if (!dirty) return;
         self.clearTransientStorageSlow();
     }
@@ -1230,10 +1430,16 @@ pub const Database = struct {
         // Undo entries for cleared slots must not bring the values back. Entries
         // older than the innermost nested view belong to the enclosing view, whose
         // transient slots that view's discard restores, so they are kept.
-        self.undo_log.discardTransient(layer, self.transientClearStart(layer));
+        if (self.undo_log.tags.items.len != 0) {
+            self.undo_log.discardTransient(layer, self.transientClearStart(layer));
+        }
         switch (layer) {
             .base => {
-                self.transient_storage.clearRetainingCapacity();
+                if (self.transient_spilled) {
+                    self.transient_storage.clearRetainingCapacity();
+                    self.transient_spilled = false;
+                }
+                self.transient_inline_len = 0;
                 self.transient_dirty = false;
             },
             .overlay => {

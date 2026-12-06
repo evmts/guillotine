@@ -82,7 +82,7 @@
 ;;   |                 1;
 ;;   |             set[victim_way] = .{ .tag = htag, .hits = work_delta, .calls = init_calls, .ineligible = false };
 ;;   |         }
-;; --- src/jit/jit_cache.zig:1574 (lookupMiss)
+;; --- src/jit/jit_cache.zig:1585 (lookupMiss)
 ;;   |         fn lookupMiss(
 ;;   |             self: *Self,
 ;;   |             tag: u64,

@@ -62,11 +62,12 @@
 ;; ---- Negated claim (a model would be a counterexample)
 (assert (not (and (= will_free has_buf)
      (=> (= output_size #x0000000000000000) (and (not has_buf) (not will_free)))
+     (= post_h_undo h_undo)
      (=> committed
          (and (= (bvor post_l_acc (bvor post_l_sto (bvor post_l_tra (bvor post_d_sto post_d_tra))))
                  #x00000000)
               (= post_h_undo h_undo)))
      (=> (not committed)
-         (and (= post_l_acc l_acc) (= post_h_undo h_undo))))))
+         (= post_l_acc l_acc)))))
 (check-sat)
 (exit)

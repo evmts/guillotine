@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/block/scheduler.zig:254 (markDirty)
+;; --- src/block/scheduler.zig:329 (markDirty)
 ;;   |         fn markDirty(self: *Self, index: u32, mask: []const u64) void {
 ;;   |             const first = index / 64;
 ;;   |             const own = @as(u64, 1) << @intCast(index % 64);

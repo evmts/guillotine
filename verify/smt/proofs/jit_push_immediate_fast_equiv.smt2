@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/analysis.zig:329 (pushImmediate)
+;; --- src/jit/analysis.zig:330 (pushImmediate)
 ;;   | pub inline fn pushImmediate(code: []const u8, pc: usize, op: u8) u256 {
 ;;   |     if (op == 0x5F) return 0;
 ;;   |     const len: usize = pushLen(op);
