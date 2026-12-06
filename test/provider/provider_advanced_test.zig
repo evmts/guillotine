@@ -368,12 +368,12 @@ test "provider maintains separate call counts per method" {
 // JSON-RPC 2.0 Compliance Tests
 
 test "json rpc error codes are correct" {
-    try std.testing.expectEqual(@as(i32, -32700), @intFromEnum(json_rpc.ErrorCode.ParseError));
-    try std.testing.expectEqual(@as(i32, -32600), @intFromEnum(json_rpc.ErrorCode.InvalidRequest));
-    try std.testing.expectEqual(@as(i32, -32601), @intFromEnum(json_rpc.ErrorCode.MethodNotFound));
-    try std.testing.expectEqual(@as(i32, -32602), @intFromEnum(json_rpc.ErrorCode.InvalidParams));
-    try std.testing.expectEqual(@as(i32, -32603), @intFromEnum(json_rpc.ErrorCode.InternalError));
-    try std.testing.expectEqual(@as(i32, -32000), @intFromEnum(json_rpc.ErrorCode.ServerError));
+    try std.testing.expectEqual(@as(i32, -32700), @backingInt(json_rpc.ErrorCode.ParseError));
+    try std.testing.expectEqual(@as(i32, -32600), @backingInt(json_rpc.ErrorCode.InvalidRequest));
+    try std.testing.expectEqual(@as(i32, -32601), @backingInt(json_rpc.ErrorCode.MethodNotFound));
+    try std.testing.expectEqual(@as(i32, -32602), @backingInt(json_rpc.ErrorCode.InvalidParams));
+    try std.testing.expectEqual(@as(i32, -32603), @backingInt(json_rpc.ErrorCode.InternalError));
+    try std.testing.expectEqual(@as(i32, -32000), @backingInt(json_rpc.ErrorCode.ServerError));
 }
 
 test "json rpc error messages are correct" {

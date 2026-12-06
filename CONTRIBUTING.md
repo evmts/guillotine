@@ -89,7 +89,6 @@ We are committed to providing a welcoming and inclusive environment. All contrib
 
 ```
 src/
-├── _test_utils/         # Testing utilities and fixtures
 ├── block/               # Block/tx context & Block-STM parallel executor
 ├── bytecode/            # Bytecode parsing, validation, and analysis
 ├── chains/              # Multi-chain EVM specs, comptime profiles, ChainHost & Polygon PoS

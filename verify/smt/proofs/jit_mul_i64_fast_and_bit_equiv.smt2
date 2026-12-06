@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/ops.zig:63 (emitMulByBit)
+;; --- src/jit/ops.zig:77 (emitMulByBit)
 ;;   | fn emitMulByBit(cg: *Codegen, bit_val: VVal, other_val: VVal) Error!void {
 ;;   |     const vs = &cg.vs;
 ;;   |     const lb = try vs.toRegs(bit_val);

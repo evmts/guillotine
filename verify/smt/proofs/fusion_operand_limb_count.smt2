@@ -15,25 +15,25 @@
 ;;   |             const bits: u16 = 256 - @as(u16, @clz(value));
 ;;   |             return @intCast(@max(1, (bits + 63) / 64));
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1340 (getSyntheticOpcode)
-;;   |         fn getSyntheticOpcode(fusion_type: ValueFusionType, limbs: u8) OpcodeSynthetic {
-;;   |             const variants: [4]OpcodeSynthetic = switch (fusion_type) {
-;;   |                 .push_add => .{ .PUSH_ADD_INLINE, .PUSH_ADD_LIMBS2, .PUSH_ADD_LIMBS3, .PUSH_ADD_LIMBS4 },
-;;   |                 .push_mul => .{ .PUSH_MUL_INLINE, .PUSH_MUL_LIMBS2, .PUSH_MUL_LIMBS3, .PUSH_MUL_LIMBS4 },
-;;   |                 .push_sub => .{ .PUSH_SUB_INLINE, .PUSH_SUB_LIMBS2, .PUSH_SUB_LIMBS3, .PUSH_SUB_LIMBS4 },
-;;   |                 .push_div => .{ .PUSH_DIV_INLINE, .PUSH_DIV_LIMBS2, .PUSH_DIV_LIMBS3, .PUSH_DIV_LIMBS4 },
-;;   |                 .push_and => .{ .PUSH_AND_INLINE, .PUSH_AND_LIMBS2, .PUSH_AND_LIMBS3, .PUSH_AND_LIMBS4 },
-;;   |                 .push_or => .{ .PUSH_OR_INLINE, .PUSH_OR_LIMBS2, .PUSH_OR_LIMBS3, .PUSH_OR_LIMBS4 },
-;;   |                 .push_xor => .{ .PUSH_XOR_INLINE, .PUSH_XOR_LIMBS2, .PUSH_XOR_LIMBS3, .PUSH_XOR_LIMBS4 },
-;;   |                 .push_add_dup1 => .{
-;;   |                     .PUSH_ADD_DUP1_INLINE,
-;;   |                     .PUSH_ADD_DUP1_LIMBS2,
-;;   |                     .PUSH_ADD_DUP1_LIMBS3,
-;;   |                     .PUSH_ADD_DUP1_LIMBS4,
-;;   |                 },
-;;   |             };
-;;   |             return variants[std.math.clamp(limbs, 1, 4) - 1];
-;;   |         }
+;; --- src/opcodes/fusion_profile.zig:85 (variant)
+;;   | pub fn variant(fusion_type: Family, limbs: u8) OpcodeSynthetic {
+;;   |     const variants: [4]OpcodeSynthetic = switch (fusion_type) {
+;;   |         .push_add => .{ .PUSH_ADD_INLINE, .PUSH_ADD_LIMBS2, .PUSH_ADD_LIMBS3, .PUSH_ADD_LIMBS4 },
+;;   |         .push_mul => .{ .PUSH_MUL_INLINE, .PUSH_MUL_LIMBS2, .PUSH_MUL_LIMBS3, .PUSH_MUL_LIMBS4 },
+;;   |         .push_sub => .{ .PUSH_SUB_INLINE, .PUSH_SUB_LIMBS2, .PUSH_SUB_LIMBS3, .PUSH_SUB_LIMBS4 },
+;;   |         .push_div => .{ .PUSH_DIV_INLINE, .PUSH_DIV_LIMBS2, .PUSH_DIV_LIMBS3, .PUSH_DIV_LIMBS4 },
+;;   |         .push_and => .{ .PUSH_AND_INLINE, .PUSH_AND_LIMBS2, .PUSH_AND_LIMBS3, .PUSH_AND_LIMBS4 },
+;;   |         .push_or => .{ .PUSH_OR_INLINE, .PUSH_OR_LIMBS2, .PUSH_OR_LIMBS3, .PUSH_OR_LIMBS4 },
+;;   |         .push_xor => .{ .PUSH_XOR_INLINE, .PUSH_XOR_LIMBS2, .PUSH_XOR_LIMBS3, .PUSH_XOR_LIMBS4 },
+;;   |         .push_add_dup1 => .{
+;;   |             .PUSH_ADD_DUP1_INLINE,
+;;   |             .PUSH_ADD_DUP1_LIMBS2,
+;;   |             .PUSH_ADD_DUP1_LIMBS3,
+;;   |             .PUSH_ADD_DUP1_LIMBS4,
+;;   |         },
+;;   |     };
+;;   |     return variants[std.math.clamp(limbs, 1, 4) - 1];
+;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)
 (set-info :status unsat)

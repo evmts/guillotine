@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/block/speculative_db.zig:394 (begin_ephemeral_view)
+;; --- src/block/speculative_db.zig:416 (begin_ephemeral_view)
 ;;   |     pub fn begin_ephemeral_view(self: *Self) Error!void {
 ;;   |         errdefer self.note(error.OutOfMemory);
 ;;   |         try self.views.ensureUnusedCapacity(self.allocator, 1);
@@ -22,11 +22,11 @@
 ;;   |         _ = try self.create_snapshot();
 ;;   |         self.views.appendAssumeCapacity(depth);
 ;;   |     }
-;; --- src/block/speculative_db.zig:401 (discard_ephemeral_view)
+;; --- src/block/speculative_db.zig:423 (discard_ephemeral_view)
 ;;   |     pub fn discard_ephemeral_view(self: *Self) void {
 ;;   |         if (self.views.pop()) |depth| self.revert_to_depth(depth);
 ;;   |     }
-;; --- src/block/speculative_db.zig:344 (clear_transient_storage)
+;; --- src/block/speculative_db.zig:366 (clear_transient_storage)
 ;;   |     pub fn clear_transient_storage(self: *Self) void {
 ;;   |         const depth = if (self.views.getLastOrNull()) |view| view + 1 else 0;
 ;;   |         for (self.snapshots.items[@min(depth, self.snapshot_depth())..]) |*snap| {
@@ -35,7 +35,7 @@
 ;;   |         }
 ;;   |         self.transient_start = self.transient.items.len;
 ;;   |     }
-;; --- src/block/speculative_db.zig:335 (get_transient_storage)
+;; --- src/block/speculative_db.zig:357 (get_transient_storage)
 ;;   |     pub fn get_transient_storage(self: *Self, addr: Addr, slot: u256) Error!u256 {
 ;;   |         var i = self.transient.items.len;
 ;;   |         while (i > self.transient_start) {

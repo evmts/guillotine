@@ -11,7 +11,7 @@ test "FixtureContract enum-based get method" {
     const uniswap_v3 = FixtureContract.get(.uniswap_v3_pool_eth_usdc);
     const usdc = FixtureContract.get(.usdc_proxy);
     const aave = FixtureContract.get(.aave_v3_pool);
-    
+
     // Check all contracts have bytecode, addresses, and ABIs
     const contracts = [_]FixtureContract{ weth, compound, uniswap_v2, uniswap_v3, usdc, aave };
     for (contracts) |contract| {
@@ -26,7 +26,7 @@ test "FixtureContract address validation" {
     const weth = FixtureContract.get(.weth_mainnet);
     const expected_weth = Address.fromHex("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2") catch unreachable;
     try std.testing.expect(weth.address.equals(expected_weth));
-    
+
     const usdc = FixtureContract.get(.usdc_proxy);
     const expected_usdc = Address.fromHex("0xA0b86991c6218b36c1d19d4a2e9eb0ce3606eb48") catch unreachable;
     try std.testing.expect(usdc.address.equals(expected_usdc));
@@ -36,24 +36,24 @@ test "FixtureContract bytecode content validation" {
     // Test that bytecode files are loaded correctly
     const weth = FixtureContract.get(.weth_mainnet);
     const compound = FixtureContract.get(.compound_cusdc);
-    
+
     // WETH bytecode should be substantial
     try std.testing.expect(weth.bytecode.len > 1000);
-    
+
     // Compound cUSDC should have bytecode
     try std.testing.expect(compound.bytecode.len > 100);
-    
+
     // All contracts should have different bytecode
     try std.testing.expect(!std.mem.eql(u8, weth.bytecode, compound.bytecode));
 }
 
 test "FixtureContract ABI format validation" {
     const weth = FixtureContract.get(.weth_mainnet);
-    
+
     // ABI should have proper structure
     try std.testing.expect(std.mem.eql(u8, weth.abi.name, "WETH"));
     try std.testing.expect(weth.abi.functions.len > 0);
-    
+
     // Should have at least basic ERC-20 functions
     var found_transfer = false;
     for (weth.abi.functions) |func| {
@@ -69,7 +69,7 @@ test "FixtureContract string-based lookup" {
     // Test the getByName method for backward compatibility
     const weth = FixtureContract.getByName("weth_mainnet");
     const enum_weth = FixtureContract.get(.weth_mainnet);
-    
+
     // Both methods should return the same contract
     try std.testing.expect(weth.address.equals(enum_weth.address));
     try std.testing.expect(std.mem.eql(u8, weth.bytecode, enum_weth.bytecode));
@@ -80,7 +80,7 @@ test "ContractName enum completeness" {
     // Test that we can iterate over all enum values
     const all_contracts = std.meta.tags(ContractName);
     try std.testing.expect(all_contracts.len == 6); // We have 6 contracts
-    
+
     // Test that each enum value maps to a valid contract
     inline for (all_contracts) |contract_name| {
         const contract = FixtureContract.get(contract_name);

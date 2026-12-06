@@ -13,11 +13,11 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/frame/frame_config.zig:212 (memoryLimitGasFits)
+;; --- src/frame/frame_config.zig:213 (memoryLimitGasFits)
 ;;   |     pub fn memoryLimitGasFits(comptime Gas: type, memory_limit: u64) bool {
 ;;   |         return memoryExpansionGas(memory_limit) <= std.math.maxInt(Gas);
 ;;   |     }
-;; --- src/frame/frame_config.zig:219 (memoryLimitGasIsRefused)
+;; --- src/frame/frame_config.zig:220 (memoryLimitGasIsRefused)
 ;;   |     pub fn memoryLimitGasIsRefused(comptime Gas: type, memory_limit: u64) bool {
 ;;   |         const cost = memoryExpansionGas(memory_limit);
 ;;   |         return verified_ops.chargeGasChecked(Gas, std.math.maxInt(Gas), cost) == null;

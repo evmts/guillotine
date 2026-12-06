@@ -53,7 +53,7 @@ test "differential: ERC20 fixtures comprehensive" {
 
     const erc20_fixture_dirs = [_][]const u8{
         "src/evm/fixtures/erc20-approval-transfer",
-        "src/evm/fixtures/erc20-mint", 
+        "src/evm/fixtures/erc20-mint",
         "src/evm/fixtures/erc20-transfer",
     };
 
@@ -289,7 +289,7 @@ test "differential: precompile fixtures comprehensive" {
     const precompile_fixture_dirs = [_][]const u8{
         "src/evm/fixtures/precompile-blake2f",
         "src/evm/fixtures/precompile-bn256add",
-        "src/evm/fixtures/precompile-bn256mul", 
+        "src/evm/fixtures/precompile-bn256mul",
         "src/evm/fixtures/precompile-bn256pairing",
         "src/evm/fixtures/precompile-ecrecover",
         "src/evm/fixtures/precompile-identity",

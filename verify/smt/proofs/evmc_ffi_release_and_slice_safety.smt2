@@ -5,9 +5,9 @@
 ;;   For ALL EVMC output sizes, snapshot depths, and undo log lengths:
 ;;   1) evmc_c_api.releaseOutput frees the copied buffer if and only if output_data != null and output_size > 0;
 ;;      empty outputs (output_size == 0) never attach a non-null heap buffer or trigger a free;
-;;   2) EvmcHostDb.clearLogsIfCommitted clears ALL SIX undo logs (including host_storage_undo)
-;;      whenever snap_marks.len == 0, preventing unbounded undo growth across top-level commits,
-;;      and preserves all six logs intact while nested snapshots (snap_marks.len > 0) remain open.
+;;   2) EvmcHostDb.clearLogsIfCommitted clears the 5 snapshot undo logs (loaded/dirty account,
+;;      storage, and transient logs) whenever snap_marks.len == 0 while preserving host_storage_undo
+;;      intact for top-level rollbackAllHostWrites(), and preserves all 6 logs while snap_marks.len > 0.
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
@@ -25,7 +25,9 @@
 ;;   |             self.loaded_transient_log.clearRetainingCapacity();
 ;;   |             self.dirty_storage_log.clearRetainingCapacity();
 ;;   |             self.dirty_transient_log.clearRetainingCapacity();
-;;   |             self.host_storage_undo.clearRetainingCapacity();
+;;   |             // Do NOT clear `host_storage_undo` here: `rollbackAllHostWrites()` still
+;;   |             // needs the full top-level undo trail if the outer EVMC message reverts or
+;;   |             // halts after a committed child snapshot.
 ;;   |         }
 ;;   |     }
 ;; ==========================================================================
@@ -43,25 +45,27 @@
 (declare-const d_sto (_ BitVec 32))
 (declare-const d_tra (_ BitVec 32))
 (declare-const h_undo (_ BitVec 32))
+
 ; Output packing in evmc_c_api: buffer allocated only when output_size > 0 and alloc_ok
 (define-fun has_buf () Bool (and alloc_ok (bvugt output_size #x0000000000000000)))
 (define-fun result_size () (_ BitVec 64) (ite has_buf output_size #x0000000000000000))
 (define-fun will_free () Bool (and has_buf (bvugt result_size #x0000000000000000)))
-; clearLogsIfCommitted post-state on all 6 undo logs
+; clearLogsIfCommitted post-state: 5 snapshot logs clear on commit, host_storage_undo preserved
 (define-fun committed () Bool (= snap_depth #x00000000))
 (define-fun post_l_acc () (_ BitVec 32) (ite committed #x00000000 l_acc))
 (define-fun post_l_sto () (_ BitVec 32) (ite committed #x00000000 l_sto))
 (define-fun post_l_tra () (_ BitVec 32) (ite committed #x00000000 l_tra))
 (define-fun post_d_sto () (_ BitVec 32) (ite committed #x00000000 d_sto))
 (define-fun post_d_tra () (_ BitVec 32) (ite committed #x00000000 d_tra))
-(define-fun post_h_undo () (_ BitVec 32) (ite committed #x00000000 h_undo))
+(define-fun post_h_undo () (_ BitVec 32) h_undo)
 
 ;; ---- Negated claim (a model would be a counterexample)
 (assert (not (and (= will_free has_buf)
      (=> (= output_size #x0000000000000000) (and (not has_buf) (not will_free)))
      (=> committed
-         (= (bvor post_l_acc (bvor post_l_sto (bvor post_l_tra (bvor post_d_sto (bvor post_d_tra post_h_undo)))))
-            #x00000000))
+         (and (= (bvor post_l_acc (bvor post_l_sto (bvor post_l_tra (bvor post_d_sto post_d_tra))))
+                 #x00000000)
+              (= post_h_undo h_undo)))
      (=> (not committed)
          (and (= post_l_acc l_acc) (= post_h_undo h_undo))))))
 (check-sat)

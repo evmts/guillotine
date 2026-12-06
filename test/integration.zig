@@ -13,16 +13,16 @@ test {
     _ = @import("blob_gas_test.zig");
     _ = @import("embedding_and_inspectors_test.zig");
     // Integration tests - testing EVM behavior with fixtures and differential testing
-    
+
     // Test snailtracer first
     // _ = @import("evm/snailtracer_test.zig"); // File not present
-    
+
     // Fixtures tests
     _ = @import("fixtures.zig");
-    
+
     // High gas limit crash reproduction test
     _ = @import("high_gas_limit_test.zig");
-    
+
     // Minimal EVM differential test
     _ = @import("minimal_evm_revm_differential_test.zig");
     // Zean-verified EVM differential test against MinimalEvm & DefaultEvm
@@ -47,10 +47,10 @@ test {
     _ = @import("differential/stack_edge_cases_test.zig");
     _ = @import("differential/memory_edge_cases_test.zig");
     // _ = @import("differential/gas_edge_cases_test.zig"); // CAUSES INFINITE LOOP/HANG
-    
+
     // Comprehensive contract differential tests
     // (removed temporarily due to API changes)
-    
+
     // Re-enabling most tests except the problematic ones
     _ = @import("differential/comparison_opcodes_test.zig");
     _ = @import("differential/call_stack_edge_cases_test.zig");
@@ -62,10 +62,10 @@ test {
     _ = @import("differential/system_extended_test.zig");
     _ = @import("differential/system_handlers_test.zig");
     _ = @import("differential/system_operations_test.zig");
-    
+
     // Precompiles tests
     _ = @import("differential/precompiles_test.zig");
-    
+
     // These tests are known to be problematic or very slow:
     // _ = @import("differential/all_tests.zig");
     // _ = @import("differential/comprehensive_contract_tests.zig");
@@ -78,7 +78,7 @@ test {
     // _ = @import("differential/precompile_comprehensive_test.zig");
     // _ = @import("differential/specific_fixtures_test.zig");
     // _ = @import("differential/usdc_proxy_test.zig");
-    
+
     // EVM tests - commented out tests with broken imports
     // Many of these tests rely on outdated APIs and need to be rewritten
     // _ = @import("evm/test_traced_handlers.zig"); // File not present after rebase
@@ -94,10 +94,10 @@ test {
     // _ = @import("evm/frame_integration_test.zig");
     _ = @import("evm/transfer_test.zig");
     _ = @import("evm/access_list_test.zig");
-    
+
     // ERC20 deployment differential test
     _ = @import("evm/erc20_deployment_issue.zig");
-    
+
     // Ten thousand hashes differential test
     _ = @import("differential/ten_thousand_hashes_test.zig");
     // _ = @import("evm/frame_interpreter_create_edge_tests.zig");
@@ -124,7 +124,7 @@ test {
 
     // Issue #852: Frame coupled to DefaultEvm type breaks custom configs
     _ = @import("evm/custom_evm_config_test.zig");
-    
+
     // Trace validation tests
     _ = @import("trace_validation_test.zig");
 

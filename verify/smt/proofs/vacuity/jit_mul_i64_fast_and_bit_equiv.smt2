@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/ops.zig:63 (emitMulByBit)
+;; --- src/jit/ops.zig:77 (emitMulByBit)
 ;;   | fn emitMulByBit(cg: *Codegen, bit_val: VVal, other_val: VVal) Error!void {
 ;;   |     const vs = &cg.vs;
 ;;   |     const lb = try vs.toRegs(bit_val);

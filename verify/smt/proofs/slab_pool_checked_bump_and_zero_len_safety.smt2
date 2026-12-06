@@ -32,7 +32,7 @@
 ;;   |         slab.live += 1;
 ;;   |         return @ptrFromInt(start);
 ;;   |     }
-;; --- src/internal/slab_pool.zig:120 (alloc)
+;; --- src/internal/slab_pool.zig:130 (alloc)
 ;;   |     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
 ;;   |         _ = ra;
 ;;   |         const self: *Self = @ptrCast(@alignCast(ctx));
@@ -43,7 +43,7 @@
 ;;   |         }
 ;;   |         return self.allocSlow(len, eff_align);
 ;;   |     }
-;; --- src/internal/slab_pool.zig:131 (resize)
+;; --- src/internal/slab_pool.zig:141 (resize)
 ;;   |     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
 ;;   |         _ = ctx;
 ;;   |         _ = alignment;
@@ -62,7 +62,7 @@
 ;;   |         }
 ;;   |         return new_len <= memory.len;
 ;;   |     }
-;; --- src/internal/slab_pool.zig:155 (free)
+;; --- src/internal/slab_pool.zig:165 (free)
 ;;   |     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
 ;;   |         _ = alignment;
 ;;   |         _ = ra;

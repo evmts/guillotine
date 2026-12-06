@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:468 (recordWork)
+;; --- src/jit/jit_cache.zig:593 (recordWork)
 ;;   |         pub fn recordWork(
 ;;   |             self: *Self,
 ;;   |             hash: *const [32]u8,
@@ -25,6 +25,7 @@
 ;;   |             if (self.config.admission == .call_count) return;
 ;;   |             if (self.config.min_code_bytes > 0 and code_len < self.config.min_code_bytes) return;
 ;;   |             if (code_len == 0 or code_len > compiler.max_code_size) return;
+;;   |             if (self.aboveCompileLimit(code_len)) return;
 ;;   | 
 ;;   |             var work_u64: u64 = switch (self.config.admission) {
 ;;   |                 .call_count => return,
@@ -42,6 +43,14 @@
 ;;   | 
 ;;   |             const options_bits = options.bits();
 ;;   |             const htag = makeHotTag(hash, options_bits);
+;;   |             if (self.templates) |*tpl| {
+;;   |                 tpl.recordWorkByHtag(
+;;   |                     htag,
+;;   |                     work_delta,
+;;   |                     self_gas,
+;;   |                     self.config.admission == .ski_rental_ticks and self.ticks_per_byte_q8 == 0,
+;;   |                 );
+;;   |             }
 ;;   |             const set = self.hotSet(htag);
 ;;   |             var victim_way: usize = 0;
 ;;   |             var victim_score: u32 = std.math.maxInt(u32);
@@ -73,7 +82,7 @@
 ;;   |                 1;
 ;;   |             set[victim_way] = .{ .tag = htag, .hits = work_delta, .calls = init_calls, .ineligible = false };
 ;;   |         }
-;; --- src/jit/jit_cache.zig:1003 (lookupMiss)
+;; --- src/jit/jit_cache.zig:1574 (lookupMiss)
 ;;   |         fn lookupMiss(
 ;;   |             self: *Self,
 ;;   |             tag: u64,
@@ -82,14 +91,45 @@
 ;;   |             options: Options,
 ;;   |             options_bits: u64,
 ;;   |         ) Backend.Error!?*const Backend.Program {
+;;   |             if (self.async_pool) |pool| {
+;;   |                 if (pool.hasCompleted()) {
+;;   |                     self.drainCompleted(pool);
+;;   |                     if (self.findCompiled(tag, hash, options_bits)) |number| {
+;;   |                         self.promote(number, tag);
+;;   |                         const entry = &self.entries[number];
+;;   |                         entry.hits +|= entry.work_per_hit;
+;;   |                         return if (self.sameCode(entry, code)) &entry.program else null;
+;;   |                     }
+;;   |                     if (self.findCompiledAlias(tag, hash, options_bits, code.len)) |hit| {
+;;   |                         self.promoteRecencyOnly(hit.entry_idx);
+;;   |                         self.recent[hash[0] & 63] = .{ .tag = tag, .idx = hit.alias_idx, .is_alias = true };
+;;   |                         const entry = &self.entries[hit.entry_idx];
+;;   |                         entry.hits +|= entry.work_per_hit;
+;;   |                         return &entry.program;
+;;   |                     }
+;;   |                 }
+;;   |             }
 ;;   |             if (self.config.min_code_bytes > 0 and code.len < self.config.min_code_bytes) {
 ;;   |                 return null;
 ;;   |             }
+;;   |             if (self.aboveCompileLimit(code.len)) return null;
 ;;   |             const htag = makeHotTag(hash, options_bits);
+;;   |             const tier3_standalone = if (comptime tiered)
+;;   |                 (if (self.tier3) |service| service.config.standalone else false)
+;;   |             else
+;;   |                 false;
+;;   |             if (comptime Backend == NativeBackend) {
+;;   |                 if (!tier3_standalone and self.templates != null) {
+;;   |                     if (try self.tryTemplateMiss(tag, htag, hash, code, options, options_bits)) |prog| {
+;;   |                         return prog;
+;;   |                     }
+;;   |                 }
+;;   |             }
+;;   |             const is_async = !tier3_standalone and self.async_pool != null;
 ;;   |             const hot_slot: *HotSlot = switch (self.config.admission) {
 ;;   |                 .call_count => blk: {
 ;;   |                     const slot = self.touchHot(htag);
-;;   |                     if (slot.ineligible) return null;
+;;   |                     if (slot.ineligible or slot.queued) return null;
 ;;   |                     const size_penalty: u32 = if (self.config.bytes_per_hit > 0)
 ;;   |                         @intCast(code.len / self.config.bytes_per_hit)
 ;;   |                     else
@@ -100,28 +140,31 @@
 ;;   |                 },
 ;;   |                 .self_gas => blk: {
 ;;   |                     const slot = self.findHot(htag) orelse return null;
-;;   |                     if (slot.ineligible) return null;
+;;   |                     if (slot.ineligible or slot.queued) return null;
 ;;   |                     const min_prior_calls: u32 = self.config.hot_threshold -| 1;
 ;;   |                     if (slot.calls < min_prior_calls) return null;
 ;;   |                     const eff_len: u64 = @max(code.len, self.config.compile_floor_bytes);
-;;   |                     const req_work_u64: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
+;;   |                     const full_req: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
+;;   |                     const req_work_u64: u64 = if (is_async) full_req >> 2 else full_req;
 ;;   |                     const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
 ;;   |                     if (slot.hits < req_work) return null;
 ;;   |                     break :blk slot;
 ;;   |                 },
 ;;   |                 .ski_rental_ticks => blk: {
 ;;   |                     const slot = self.findHot(htag) orelse return null;
-;;   |                     if (slot.ineligible) return null;
+;;   |                     if (slot.ineligible or slot.queued) return null;
 ;;   |                     const min_prior_calls: u32 = self.config.hot_threshold -| 1;
 ;;   |                     if (slot.calls < min_prior_calls) return null;
 ;;   |                     if (self.ticks_per_byte_q8 == 0) {
 ;;   |                         // Cold bootstrap before first calibration compile: admit first
-;;   |                         // genuinely hot contract (64+ calls or >= 500k single-call gas).
-;;   |                         if (slot.calls < 64) return null;
+;;   |                         // genuinely hot contract (64+ calls sync, 8+ calls async, or >= 500k single-call gas).
+;;   |                         const boot_calls: u16 = if (is_async) 8 else 64;
+;;   |                         if (slot.calls < boot_calls) return null;
 ;;   |                     } else {
 ;;   |                         const eff_len: u64 = @max(code.len, self.config.compile_floor_bytes);
 ;;   |                         const est_comp_units: u64 = (@as(u64, self.ticks_per_byte_q8) * eff_len) >> 8;
-;;   |                         const req_work_u64: u64 = (est_comp_units * self.config.ski_mult_x10) / 10;
+;;   |                         const mult_x10: u32 = if (is_async) self.config.async_ski_mult_x10 else self.config.ski_mult_x10;
+;;   |                         const req_work_u64: u64 = (est_comp_units * mult_x10) / 10;
 ;;   |                         const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
 ;;   |                         if (slot.hits < req_work) return null;
 ;;   |                     }
@@ -129,6 +172,10 @@
 ;;   |                 },
 ;;   |             };
 ;;   |             const candidate_hits = hot_slot.hits;
+;;   |             const work_per_hit: u32 = if (self.config.admission == .call_count)
+;;   |                 1
+;;   |             else
+;;   |                 @max(candidate_hits / @max(@as(u32, hot_slot.calls), 1), 1);
 ;;   |             if (self.compiled_count == self.entries.len and self.selectVictim(candidate_hits) == null) {
 ;;   |                 self.admission_rejects += 1;
 ;;   |                 return null;
@@ -138,21 +185,38 @@
 ;;   |                 self.admission_rejects += 1;
 ;;   |                 return null;
 ;;   |             }
-;;   |             if (self.async_pool) |pool| {
-;;   |                 if (!hot_slot.queued) {
-;;   |                     if (pool.submit(hash.*, tag, htag, options, options_bits, candidate_hits, code)) {
-;;   |                         hot_slot.queued = true;
-;;   |                         self.async_submissions += 1;
+;;   |             if (is_async) {
+;;   |                 if (self.async_pool) |pool| {
+;;   |                     if (!hot_slot.queued) {
+;;   |                         if (pool.submitEx(.{
+;;   |                             .hash = hash.*,
+;;   |                             .tag = tag,
+;;   |                             .hot_tag = htag,
+;;   |                             .options = options,
+;;   |                             .options_bits = options_bits,
+;;   |                             .hits = candidate_hits,
+;;   |                             .work_per_hit = work_per_hit,
+;;   |                             .priority = (@as(u64, candidate_hits) << 12) / @max(code.len, 256),
+;;   |                             .record_ticks = self.config.admission == .ski_rental_ticks,
+;;   |                             .record_compile_timing = self.config.record_compile_timing,
+;;   |                         }, code)) {
+;;   |                             hot_slot.queued = true;
+;;   |                             self.async_submissions += 1;
+;;   |                         }
 ;;   |                     }
+;;   |                     return null;
 ;;   |                 }
-;;   |                 return null;
 ;;   |             }
 ;;   |             self.compile_attempts += 1;
 ;;   |             const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
 ;;   |             const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
-;;   |             var program = (try self.compile(code, options, options_bits)) orelse {
+;;   |             var llvm_code: ?llvm.Handle = null;
+;;   |             var program = (try self.compileFirst(code, options, options_bits, &llvm_code)) orelse {
 ;;   |                 hot_slot.ineligible = true;
 ;;   |                 return null;
+;;   |             };
+;;   |             errdefer if (comptime tiered) {
+;;   |                 if (llvm_code) |handle| self.tier3.?.release(handle);
 ;;   |             };
 ;;   |             if (self.config.admission == .ski_rental_ticks) {
 ;;   |                 self.updateCompileCalibration(code.len, readTicks() -| compile_tick0);
@@ -169,6 +233,7 @@
 ;;   |             const prog_bytes = Backend.byteSize(&program);
 ;;   |             if (!self.makeByteRoom(prog_bytes, candidate_hits)) {
 ;;   |                 Backend.destroy(&program, self.allocator);
+;;   |                 self.dropTier3(&llvm_code);
 ;;   |                 if (self.config.max_code_bytes > 0 and prog_bytes > self.config.max_code_bytes) {
 ;;   |                     hot_slot.ineligible = true;
 ;;   |                 } else {
@@ -182,17 +247,22 @@
 ;;   |             const idx = self.acquireEntrySlot(candidate_hits) orelse {
 ;;   |                 if (owned_code.len != 0) self.allocator.free(owned_code);
 ;;   |                 Backend.destroy(&program, self.allocator);
+;;   |                 self.dropTier3(&llvm_code);
 ;;   |                 hot_slot.hits >>= 1;
 ;;   |                 self.admission_rejects += 1;
 ;;   |                 return null;
 ;;   |             };
-;;   |             const work_per_hit: u32 = if (self.config.admission == .call_count)
-;;   |                 1
-;;   |             else
-;;   |                 @max(candidate_hits / @max(@as(u32, hot_slot.calls), 1), 1);
 ;;   |             hot_slot.hits = 0;
 ;;   |             hot_slot.calls = 0;
-;;   |             self.commitEntry(idx, tag, hash.*, options_bits, htag, candidate_hits, work_per_hit, program, owned_code, code.len);
+;;   |             hot_slot.queued = false;
+;;   |             self.commitEntry(idx, tag, hash.*, options_bits, htag, candidate_hits, work_per_hit, program, owned_code, code.len, false);
+;;   |             if (comptime tiered) {
+;;   |                 if (llvm_code) |handle| {
+;;   |                     self.entries[idx].llvm_code = handle;
+;;   |                     self.entries[idx].tier3 = .done;
+;;   |                     self.tier3_stats.installed += 1;
+;;   |                 }
+;;   |             }
 ;;   |             return &self.entries[idx].program;
 ;;   |         }
 ;; ==========================================================================

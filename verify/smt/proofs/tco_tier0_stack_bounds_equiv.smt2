@@ -8,13 +8,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/frame/tco_tier0.zig:149 (underflows)
+;; --- src/frame/tco_tier0.zig:154 (underflows)
 ;;   |         inline fn underflows(comptime op: u8, ctx: *Context, sp: [*]Word) bool {
 ;;   |             const need_bytes = comptime @as(usize, op_table[op].need) * @sizeOf(Word);
 ;;   |             if (comptime need_bytes == 0) return false;
 ;;   |             return @intFromPtr(ctx.stack_base) - @intFromPtr(sp) < need_bytes;
 ;;   |         }
-;; --- src/frame/tco_tier0.zig:155 (overflows)
+;; --- src/frame/tco_tier0.zig:160 (overflows)
 ;;   |         inline fn overflows(comptime op: u8, ctx: *Context, sp: [*]Word) bool {
 ;;   |             if (comptime op_table[op].grow == 0) return false;
 ;;   |             return @intFromPtr(sp) <= @intFromPtr(ctx.stack_limit);

@@ -10,7 +10,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_storage.zig:252 (sstore_miss)
+;; --- src/instructions/handlers_storage.zig:264 (sstore_miss)
 ;;   |         fn sstore_miss(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -115,6 +115,14 @@
 ;;   |             }
 ;;   |             const read_entry = if (comptime has_fast_slot_update)
 ;;   |                 database.read_storage_entry_hashed(contract_addr.bytes, slot, hash)
+;;   |             else if (comptime read_can_fail)
+;;   |                 .{
+;;   |                     .value = database.read_storage_hashed(contract_addr.bytes, slot, hash) catch {
+;;   |                         @branchHint(.cold);
+;;   |                         return N.exit(self, .SSTORE, s, gas, .allocation_error);
+;;   |                     },
+;;   |                     .slot_ptr = @as(?*u256, null),
+;;   |                 }
 ;;   |             else
 ;;   |                 .{ .value = database.read_storage_hashed(contract_addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
 ;;   |             const current_value = read_entry.value;
@@ -122,7 +130,7 @@
 ;;   |                 @branchHint(.cold);
 ;;   |                 return N.exit(self, .SSTORE, s, gas, .allocation_error);
 ;;   |             };
-;;   |             const is_cold = access_cost == GasConstants.ColdSloadCost;
+;;   |             const is_cold = access_cost == cold_sload_cost;
 ;;   |             const original_opt = evm.get_original_storage_hashed(contract_addr, slot, hash);
 ;;   |             const original_value: WordType = original_opt orelse current_value;
 ;;   |             const cost = fork_gas.sstoreCostFor(hardfork, .{
@@ -130,6 +138,7 @@
 ;;   |                 .current = current_value,
 ;;   |                 .new = value,
 ;;   |                 .is_cold = is_cold,
+;;   |                 .cold_cost = cold_sload_cost,
 ;;   |             });
 ;;   |             const gas_after = if (comptime FrameType.gas_checks_disabled)
 ;;   |                 gas
@@ -205,7 +214,7 @@
 ;;   |             }
 ;;   |             return N.next(self, .SSTORE, cursor, s, gas_after);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:781 (sstoreMiss)
+;; --- src/jit/evm_bridge.zig:783 (sstoreMiss)
 ;;   |         noinline fn sstoreMiss(
 ;;   |             ctx: *JitContext,
 ;;   |             state: *State,
@@ -219,6 +228,15 @@
 ;;   |             const db = frame.getDatabase();
 ;;   |             const read_entry = if (comptime has_fast_slot_update)
 ;;   |                 db.read_storage_entry_hashed(addr.bytes, slot, hash)
+;;   |             else if (comptime read_can_fail)
+;;   |                 .{
+;;   |                     .value = db.read_storage_hashed(addr.bytes, slot, hash) catch {
+;;   |                         @branchHint(.cold);
+;;   |                         state.exit = .allocation_error;
+;;   |                         return haltCode(.allocation_error);
+;;   |                     },
+;;   |                     .slot_ptr = @as(?*u256, null),
+;;   |                 }
 ;;   |             else
 ;;   |                 .{ .value = db.read_storage_hashed(addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
 ;;   |             const current = read_entry.value;
@@ -233,7 +251,8 @@
 ;;   |                 .original = original,
 ;;   |                 .current = current,
 ;;   |                 .new = value,
-;;   |                 .is_cold = access_cost == primitives.GasConstants.ColdSloadCost,
+;;   |                 .is_cold = access_cost == cold_sload_cost,
+;;   |                 .cold_cost = cold_sload_cost,
 ;;   |             });
 ;;   |             if (!hasGas(ctx.gas_remaining, cost.gas)) {
 ;;   |                 @branchHint(.cold);

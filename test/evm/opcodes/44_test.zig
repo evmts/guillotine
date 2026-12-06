@@ -5,28 +5,28 @@ const common = @import("common.zig");
 
 test "opcode 0x44 differential test" {
     const allocator = std.testing.allocator;
-    
+
     // Build bytecode for this opcode
     const bytecode = try common.build_bytecode(allocator, 0x44);
     defer allocator.free(bytecode);
-    
+
     // Setup Guillotine EVM
     var database = evm.Database.init(allocator);
     defer database.deinit();
-    
+
     const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
     const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
+
     // Set the bytecode on the contract account
     const code_hash = try database.set_code(bytecode);
-    
+
     try database.set_account(contract_address.bytes, .{
         .balance = 0,
         .nonce = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     // Set up caller as EOA with balance
     try database.set_account(caller_address.bytes, .{
         .balance = std.math.maxInt(u256),
@@ -34,7 +34,7 @@ test "opcode 0x44 differential test" {
         .code_hash = @as([32]u8, @splat(0)), // Empty code hash for EOA
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     const block_info = evm.BlockInfo{
         .chain_id = 1,
         .number = 20_000_000,
@@ -54,19 +54,10 @@ test "opcode 0x44 differential test" {
         .chain_id = 1,
         .allow_gas_price_below_base_fee = true,
     };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
 
-    );
+    var guillotine_evm = try evm.Evm(.{}).init(allocator, &database, block_info, tx_context, 0, caller_address);
     defer guillotine_evm.deinit();
-    
+
     // Execute with Guillotine using call
     const call_params = evm.CallParams{
         .call = .{
@@ -77,7 +68,7 @@ test "opcode 0x44 differential test" {
             .gas = 1_000_000,
         },
     };
-    
+
     var guillotine_result = guillotine_evm.call(call_params);
     defer guillotine_result.deinit(allocator);
 }

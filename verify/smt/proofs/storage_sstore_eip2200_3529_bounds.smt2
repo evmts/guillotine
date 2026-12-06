@@ -10,59 +10,11 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/frame/fork_gas.zig:83 (sstoreCost)
+;; --- src/frame/fork_gas.zig:85 (sstoreCost)
 ;;   | pub fn sstoreCost(hardfork: Hardfork, original: u256, current: u256, new: u256, is_cold: bool) SstoreCost {
-;;   |     if (sstoreScheme(hardfork) == .legacy) {
-;;   |         const gas: u64 = if (current == 0 and new != 0) sstore_set_gas else sstore_reset_gas;
-;;   |         const refund: i64 = if (current != 0 and new == 0) 15000 else 0;
-;;   |         return .{ .gas = gas, .refund = refund };
-;;   |     }
-;;   | 
-;;   |     const berlin = hardfork.isAtLeast(.BERLIN);
-;;   |     const noop_gas = sstoreNoopGas(hardfork);
-;;   |     // EIP-2929 moved the cold-read part of a reset out of SSTORE_RESET_GAS.
-;;   |     const reset_gas: u64 = if (berlin) sstore_reset_gas - cold_sload_cost else sstore_reset_gas;
-;;   |     const clear_refund: i64 = @intCast(sstoreClearRefund(hardfork));
-;;   | 
-;;   |     var gas: u64 = 0;
-;;   |     var refund: i64 = 0;
-;;   | 
-;;   |     if (berlin and is_cold) gas += cold_sload_cost;
-;;   | 
-;;   |     if (current == new) {
-;;   |         gas += noop_gas;
-;;   |         return .{ .gas = gas, .refund = 0 };
-;;   |     }
-;;   | 
-;;   |     if (original == current) {
-;;   |         if (original == 0) {
-;;   |             gas += sstore_set_gas;
-;;   |         } else {
-;;   |             gas += reset_gas;
-;;   |             if (new == 0) refund += clear_refund;
-;;   |         }
-;;   |         return .{ .gas = gas, .refund = refund };
-;;   |     }
-;;   | 
-;;   |     // Dirty slot: already changed earlier in this transaction.
-;;   |     gas += noop_gas;
-;;   |     if (original != 0) {
-;;   |         if (current == 0) {
-;;   |             refund -= clear_refund;
-;;   |         } else if (new == 0) {
-;;   |             refund += clear_refund;
-;;   |         }
-;;   |     }
-;;   |     if (original == new) {
-;;   |         if (original == 0) {
-;;   |             refund += @intCast(sstore_set_gas - noop_gas);
-;;   |         } else {
-;;   |             refund += @intCast(reset_gas - noop_gas);
-;;   |         }
-;;   |     }
-;;   |     return .{ .gas = gas, .refund = refund };
+;;   |     return sstoreCostCold(hardfork, original, current, new, is_cold, cold_sload_cost);
 ;;   | }
-;; --- src/frame/fork_gas.zig:137 (sstoreCostForEvmcStatus)
+;; --- src/frame/fork_gas.zig:153 (sstoreCostForEvmcStatus)
 ;;   | pub fn sstoreCostForEvmcStatus(hardfork: Hardfork, status_code: c_int, is_cold: bool) ?SstoreCost {
 ;;   |     const triple: struct { original: u256, current: u256, new: u256 } = switch (status_code) {
 ;;   |         0 => .{ .original = 1, .current = 2, .new = 3 }, // EVMC_STORAGE_ASSIGNED

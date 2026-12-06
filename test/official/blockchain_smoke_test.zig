@@ -247,8 +247,7 @@ fn runBlockchainCase(allocator: std.mem.Allocator, json_path: []const u8) !void 
             var res = vm.call(if (is_create)
                 DefaultEvm.CallParams{ .create = .{ .caller = sender, .value = value, .init_code = input, .gas = gas_lim_tx } }
             else
-                DefaultEvm.CallParams{ .call = .{ .caller = sender, .to = to_addr, .value = value, .input = input, .gas = gas_lim_tx } }
-            );
+                DefaultEvm.CallParams{ .call = .{ .caller = sender, .to = to_addr, .value = value, .input = input, .gas = gas_lim_tx } });
 
             const gas_used: u64 = gas_lim_tx - res.gas_left;
             try applyGasAccounting(&db, sender, b_coinbase, gas_used, gas_price, b_base_fee);

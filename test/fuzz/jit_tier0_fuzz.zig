@@ -336,9 +336,9 @@ pub fn fuzzFiveWayTierDifferential(_: void, input: []const u8) anyerror!void {
         0x60, 0x00, 0x54, // SLOAD(0)
         0x60, 0x01, 0x01, // + 1
         0x80, 0x60, 0x00, 0x55, // SSTORE(0, v)
-        0x60, 0x00, 0x52, // MSTORE(0, v)
-        0x60, 0x20, 0x60, 0x00,
-        if ((seed_byte & 0x08) != 0) @as(u8, 0xFD) else @as(u8, 0xF3),
+        0x60, 0x00,                                                          0x52, // MSTORE(0, v)
+        0x60, 0x20,                                                          0x60,
+        0x00, if ((seed_byte & 0x08) != 0) @as(u8, 0xFD) else @as(u8, 0xF3),
     });
 
     switch (mode) {
@@ -377,8 +377,14 @@ pub fn fuzzFiveWayTierDifferential(_: void, input: []const u8) anyerror!void {
                 0x60, 0x04, 0x56, // JUMP 4
                 0x5B, // pc=26: JUMPDEST
                 0x50, // pop n
-                0x60, 0x00, 0x52,
-                0x60, 0x20, 0x60, 0x00, 0xF3,
+                0x60,
+                0x00,
+                0x52,
+                0x60,
+                0x20,
+                0x60,
+                0x00,
+                0xF3,
             });
         },
         2 => { // Memory, MCOPY, CALLDATACOPY, CODECOPY, MSTORE8
@@ -424,11 +430,12 @@ pub fn fuzzFiveWayTierDifferential(_: void, input: []const u8) anyerror!void {
             if (call_op == 0xF1) try code_a.appendSlice(allocator, &.{ 0x60, seed_byte & 0x0F });
             try code_a.appendSlice(allocator, &.{
                 0x60, CONTRACT_B.bytes[19],
-                0x61, 0xC3, 0x50, // gas = 50000
+                0x61,    0xC3, 0x50, // gas = 50000
                 call_op,
                 0x60, 0x20, 0x52, // mem[32] = status
                 0x3D, 0x60, 0x40, 0x52, // mem[64] = RETURNDATASIZE
-                0x60, 0x60, 0x60, 0x00, 0xF3,
+                0x60, 0x60, 0x60, 0x00,
+                0xF3,
             });
         },
     }
@@ -474,9 +481,8 @@ pub fn fuzzJitStatefulTrampolines(_: void, input: []const u8) anyerror!void {
         0x80, 0x60, 0x00, 0x55, // SSTORE(0, x)
         0x80, 0x60, 0x00, 0x5D, // TSTORE(0, x)
         0x60, 0x00, 0x52, // MSTORE(0, x)
-        0x60, 0xAA, 0x60, 0x20, 0x60, 0x00, 0xA1, // LOG1
-        0x60, 0x20, 0x60, 0x00,
-        if (callee_reverts) @as(u8, 0xFD) else @as(u8, 0xF3),
+        0x60, 0xAA, 0x60, 0x20, 0x60,                                                 0x00, 0xA1, // LOG1
+        0x60, 0x20, 0x60, 0x00, if (callee_reverts) @as(u8, 0xFD) else @as(u8, 0xF3),
     });
 
     var code_a = std.ArrayList(u8).empty;
@@ -501,7 +507,8 @@ pub fn fuzzJitStatefulTrampolines(_: void, input: []const u8) anyerror!void {
                     0x60, addr_b, 0x3F, 0x18, // ^ EXTCODEHASH
                     0x60, addr_b, 0x31, 0x18, // ^ BALANCE
                     0x47, 0x18, // ^ SELFBALANCE
-                    0x60, 0x40, 0x52,
+                    0x60, 0x40,
+                    0x52,
                 });
             },
             6 => { // KECCAK256 (0, 32, 64, unaligned)
@@ -525,22 +532,19 @@ pub fn fuzzJitStatefulTrampolines(_: void, input: []const u8) anyerror!void {
             10 => try code_a.appendSlice(allocator, &.{ 0x60, b, 0x60, a, 0x60, 0x20, 0x60, 0x00, 0xA2 }), // LOG2
             11 => { // Nested CALL to CONTRACT_B (with optional revert)
                 try code_a.appendSlice(allocator, &.{
-                    0x60, 0x20, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00,
-                    0x60, b & 0x07,
-                    0x60, CONTRACT_B.bytes[19],
+                    0x60, 0x20,     0x60, 0x00,                 0x60, 0x20, 0x60, 0x00,
+                    0x60, b & 0x07, 0x60, CONTRACT_B.bytes[19],
                     0x61, 0x9C, 0x40, // gas = 40000
-                    0xF1,
-                    0x60, 0x60, 0x52,
+                    0xF1, 0x60, 0x60,
+                    0x52,
                 });
             },
             else => { // STATICCALL or DELEGATECALL to CONTRACT_B
                 const call_op: u8 = if ((a & 1) == 0) 0xFA else 0xF4;
                 try code_a.appendSlice(allocator, &.{
-                    0x60, 0x20, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00,
-                    0x60, CONTRACT_B.bytes[19],
-                    0x61, 0x9C, 0x40,
-                    call_op,
-                    0x60, 0x60, 0x52,
+                    0x60, 0x20,                 0x60, 0x00, 0x60, 0x20,    0x60, 0x00,
+                    0x60, CONTRACT_B.bytes[19], 0x61, 0x9C, 0x40, call_op, 0x60, 0x60,
+                    0x52,
                 });
             },
         }
@@ -702,9 +706,9 @@ pub fn fuzzJitExecPoolSlabs(_: void, input: []const u8) anyerror!void {
     try std.testing.expectError(error.EmptyCode, pool.create(&.{}));
 
     const sizes = [_]usize{
-        1,          4,           63,          64,           65,
-        4095,       4096,        4097,        16 * 1024,    64 * 1024,
-        128 * 1024, 256 * 1024,  256 * 1024 + 1, 300 * 1024,
+        1,          4,          63,             64,         65,
+        4095,       4096,       4097,           16 * 1024,  64 * 1024,
+        128 * 1024, 256 * 1024, 256 * 1024 + 1, 300 * 1024,
     };
 
     var i: usize = 0;
@@ -946,7 +950,7 @@ pub fn fuzzTcoTier0FastPaths(_: void, input: []const u8) anyerror!void {
         2 => { // mcopyInline / calldatacopyInline / returndatacopyInline
             // Call CONTRACT_B first to populate returndata (32 bytes).
             try code.appendSlice(allocator, &.{
-                0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+                0x60, 0x20,                 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
                 0x60, CONTRACT_B.bytes[19], 0x61, 0x75, 0x30, 0xFA, 0x50,
             });
             var i: usize = 0;
@@ -1019,9 +1023,9 @@ pub fn fuzzJitFastPathsAndProjectedShift(_: void, input: []const u8) anyerror!vo
                 const shift_op: u8 = if ((payload[i + 1] & 2) != 0) 0x1D else 0x1C; // SAR or SHR
                 const off: u8 = (payload[i + 1] >> 2) & 0x1F;
                 try code.appendSlice(allocator, &.{
-                    0x60, off, if (use_mload) @as(u8, 0x51) else @as(u8, 0x35),
+                    0x60, off,   if (use_mload) @as(u8, 0x51) else @as(u8, 0x35),
                     0x60, shift, shift_op,
-                    0x60, 0x20, 0x52,
+                    0x60, 0x20,  0x52,
                 });
             }
             try code.appendSlice(allocator, &.{ 0x60, 0x40, 0x60, 0x00, 0xF3 });
@@ -1061,7 +1065,8 @@ pub fn fuzzJitFastPathsAndProjectedShift(_: void, input: []const u8) anyerror!vo
                 0x60, @intCast(loop_pc), 0x56, // JUMP loop
                 0x5B, // done
                 0x59, 0x60, 0x00, 0x52, // MSTORE(0, MSIZE)
-                0x60, 0x20, 0x60, 0x00, 0xF3,
+                0x60, 0x20, 0x60, 0x00,
+                0xF3,
             });
         },
         else => { // GAS mid-block interleaved with MLOAD/MSTORE/ISZERO/JUMPI at tight budgets
@@ -1075,10 +1080,18 @@ pub fn fuzzJitFastPathsAndProjectedShift(_: void, input: []const u8) anyerror!vo
                 0x80, 0x15, // ISZERO
                 0x60, 0x1F, 0x57, // JUMPI 31
                 0x5A, 0x60, 0x40, 0x52, // MSTORE(64, GAS)
-                0x60, 0x60, 0x60, 0x00, 0xF3,
+                0x60, 0x60, 0x60, 0x00,
+                0xF3,
                 0x5B, // pc=31
-                0x5A, 0x60, 0x00, 0x52,
-                0x60, 0x20, 0x60, 0x00, 0xF3,
+                0x5A,
+                0x60,
+                0x00,
+                0x52,
+                0x60,
+                0x20,
+                0x60,
+                0x00,
+                0xF3,
             });
         },
     }
@@ -1117,8 +1130,8 @@ pub fn fuzzJitKeccakAndCopyDirect(_: void, input: []const u8) anyerror!void {
         else => 65,
     };
     const code_b = [_]u8{
-        0x60, 0xAB, 0x60, 0x00, 0x52,
-        0x60, 0xCD, 0x60, 0x20, 0x52,
+        0x60, 0xAB,   0x60, 0x00, 0x52,
+        0x60, 0xCD,   0x60, 0x20, 0x52,
         0x60, ret_sz, 0x60, 0x00, 0xF3,
     };
 
@@ -1128,8 +1141,9 @@ pub fn fuzzJitKeccakAndCopyDirect(_: void, input: []const u8) anyerror!void {
     // Populate memory & returndata first.
     try code_a.appendSlice(allocator, &.{
         0x60, 0x55, 0x60, 0x00, 0x52,
-        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
-        0x60, CONTRACT_B.bytes[19], 0x61, 0x75, 0x30, 0xFA, 0x50,
+        0x60, 0x00, 0x60, 0x00, 0x60,
+        0x00, 0x60, 0x00, 0x60, CONTRACT_B.bytes[19],
+        0x61, 0x75, 0x30, 0xFA, 0x50,
     });
 
     var i: usize = 0;
@@ -1560,12 +1574,34 @@ pub fn fuzzJitAuditRecorderAndStaticProfile(_: void, input: []const u8) anyerror
             try code.appendSlice(allocator, &.{
                 0x60, 0x01, 0x60, iters,
                 0x5B, // pc=4
-                0x80, 0x15, 0x60, 0x17, 0x57,
-                0x80, 0x82, 0x01, 0x80, 0x60, 0x00, 0x52,
-                0x91, 0x50, 0x60, 0x01, 0x90, 0x03,
-                0x60, 0x04, 0x56,
+                0x80,
+                0x15,
+                0x60,
+                0x17,
+                0x57,
+                0x80,
+                0x82,
+                0x01,
+                0x80,
+                0x60,
+                0x00,
+                0x52,
+                0x91,
+                0x50,
+                0x60,
+                0x01,
+                0x90,
+                0x03,
+                0x60,
+                0x04,
+                0x56,
                 0x5B, // pc=26 (intentionally reachable or target)
-                0x50, 0x60, 0x20, 0x60, 0x00, 0xF3,
+                0x50,
+                0x60,
+                0x20,
+                0x60,
+                0x00,
+                0xF3,
             });
             // Append fuzzer tail to exercise dead/reachable blocks.
             const tail_len = @min(payload.len, 64);
@@ -1583,7 +1619,14 @@ pub fn fuzzJitAuditRecorderAndStaticProfile(_: void, input: []const u8) anyerror
                 0x60, 0x20, 0x60, 0x00, 0xA0, // LOG0
                 0x60, 0x00, 0x35, 0x56, // CALLDATALOAD(0) -> dynamic JUMP
                 0x5B, // JUMPDEST
-                0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+                0x60,
+                0x00,
+                0x60,
+                0x00,
+                0x60,
+                0x00,
+                0x60,
+                0x00,
                 0x60, CONTRACT_B.bytes[19], 0x61, 0x75, 0x30, 0xFA, 0x50, // STATICCALL
                 0x00,
             });
@@ -1730,10 +1773,13 @@ pub fn fuzzJitAuditRecorderAndStaticProfile(_: void, input: []const u8) anyerror
             0x60, 0x00, 0x54, // SLOAD(0)
             0x60, seed_byte | 1, 0x01, // + (seed_byte | 1)
             0x80, 0x60, 0x00, 0x55, // SSTORE(0, v)
-            0x60, 0x00, 0x52, // MSTORE(0, v)
+            0x60,                 0x00, 0x52, // MSTORE(0, v)
             // STATICCALL CONTRACT_B (ret 32 bytes at mem[32])
-            0x60, 0x20, 0x60, 0x20, 0x60, 0x20, 0x60, 0x00,
-            0x60, CONTRACT_B.bytes[19], 0x61, 0xC3, 0x50, 0xFA, 0x50,
+            0x60,                 0x20, 0x60,
+            0x20,                 0x60, 0x20,
+            0x60,                 0x00, 0x60,
+            CONTRACT_B.bytes[19], 0x61, 0xC3,
+            0x50,                 0xFA, 0x50,
         });
         if ((seed_byte & 2) != 0) {
             // STATICCALL IDENTITY precompile (0x04)

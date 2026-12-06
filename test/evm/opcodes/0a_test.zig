@@ -11,7 +11,7 @@ fn run_exp_test(allocator: std.mem.Allocator, base: u256, exponent: u256, expect
     // Build custom bytecode for EXP test
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    
+
     // Push exponent first (will be second from top)
     if (exponent == 0) {
         try buf.append(allocator, 0x5f); // PUSH0
@@ -26,7 +26,7 @@ fn run_exp_test(allocator: std.mem.Allocator, base: u256, exponent: u256, expect
             try buf.appendSlice(allocator, slice);
         }
     }
-    
+
     // Push base second (will be on top)
     if (base == 0) {
         try buf.append(allocator, 0x5f); // PUSH0
@@ -41,10 +41,10 @@ fn run_exp_test(allocator: std.mem.Allocator, base: u256, exponent: u256, expect
             try buf.appendSlice(allocator, slice);
         }
     }
-    
+
     // EXP opcode
     try buf.append(allocator, 0x0a);
-    
+
     // Store result and return
     try buf.append(allocator, 0x60); // PUSH1
     try buf.append(allocator, 0x00); // 0 (memory offset)
@@ -54,33 +54,33 @@ fn run_exp_test(allocator: std.mem.Allocator, base: u256, exponent: u256, expect
     try buf.append(allocator, 0x60); // PUSH1
     try buf.append(allocator, 0x00); // 0 (offset)
     try buf.append(allocator, 0xf3); // RETURN
-    
+
     const bytecode = try buf.toOwnedSlice(allocator);
     defer allocator.free(bytecode);
-    
+
     // Setup Guillotine EVM
     var database = evm.Database.init(allocator);
     defer database.deinit();
-    
+
     const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
     const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
+
     const code_hash = try database.set_code(bytecode);
-    
+
     try database.set_account(contract_address.bytes, .{
         .balance = 0,
         .nonce = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     try database.set_account(caller_address.bytes, .{
         .balance = std.math.maxInt(u256),
         .nonce = 0,
         .code_hash = @as([32]u8, @splat(0)),
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     const block_info = evm.BlockInfo{
         .chain_id = 1,
         .number = 20_000_000,
@@ -100,19 +100,10 @@ fn run_exp_test(allocator: std.mem.Allocator, base: u256, exponent: u256, expect
         .chain_id = 1,
         .allow_gas_price_below_base_fee = true,
     };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
 
-    );
+    var guillotine_evm = try evm.Evm(.{}).init(allocator, &database, block_info, tx_context, 0, caller_address);
     defer guillotine_evm.deinit();
-    
+
     const call_params = evm.CallParams{
         .call = .{
             .caller = caller_address,
@@ -122,23 +113,23 @@ fn run_exp_test(allocator: std.mem.Allocator, base: u256, exponent: u256, expect
             .gas = 10_000_000, // Higher gas for EXP
         },
     };
-    
+
     var guillotine_result = guillotine_evm.call(call_params);
     defer guillotine_result.deinit(allocator);
-    
+
     // Verify the result
     // The bytecode pushes exponent, then base, so stack is [base, exponent] with base on top
     // EXP pops base (first), then exponent (second), and computes base ^ exponent
-    
+
     // The result should be 32 bytes with the value at the end
     try std.testing.expect(guillotine_result.output.len == 32);
-    
+
     // Convert output bytes to u256 (big-endian)
     var result_value: u256 = 0;
     for (guillotine_result.output) |byte| {
         result_value = (result_value << 8) | byte;
     }
-    
+
     try std.testing.expectEqual(expected, result_value);
 }
 
@@ -220,7 +211,7 @@ test "EXP: 10 to the 18 (wei to ether)" {
 
 test "EXP: overflow with large base and exp" {
     // 999^999 overflows, resulting in wrapped value
-    // The exact result depends on overflow behavior, use computed value 
+    // The exact result depends on overflow behavior, use computed value
     const expected = comptime blk: {
         var result: u256 = 1;
         var b: u256 = 999;
@@ -284,7 +275,7 @@ fn run_exp_test_with_jump(allocator: std.mem.Allocator, base: u256, exponent: u2
     // Build custom bytecode for EXP test with jump to prevent fusion
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
-    
+
     // Push exponent first (will be second from top)
     if (exponent == 0) {
         try buf.append(allocator, 0x5f); // PUSH0
@@ -299,7 +290,7 @@ fn run_exp_test_with_jump(allocator: std.mem.Allocator, base: u256, exponent: u2
             try buf.appendSlice(allocator, slice);
         }
     }
-    
+
     // Push base second (will be on top)
     if (base == 0) {
         try buf.append(allocator, 0x5f); // PUSH0
@@ -314,19 +305,19 @@ fn run_exp_test_with_jump(allocator: std.mem.Allocator, base: u256, exponent: u2
             try buf.appendSlice(allocator, slice);
         }
     }
-    
+
     // Calculate jump destination (current position + 3 for PUSH1 + 1 byte + JUMP)
     const jump_dest = buf.items.len + 3;
-    
+
     // Jump to EXP (prevents fusion)
     try buf.append(allocator, 0x60); // PUSH1
     try buf.append(allocator, @intCast(jump_dest)); // destination
     try buf.append(allocator, 0x56); // JUMP
-    
+
     // JUMPDEST + EXP
     try buf.append(allocator, 0x5b); // JUMPDEST
     try buf.append(allocator, 0x0a); // EXP opcode
-    
+
     // Store result and return
     try buf.append(allocator, 0x60); // PUSH1
     try buf.append(allocator, 0x00); // 0 (memory offset)
@@ -336,33 +327,33 @@ fn run_exp_test_with_jump(allocator: std.mem.Allocator, base: u256, exponent: u2
     try buf.append(allocator, 0x60); // PUSH1
     try buf.append(allocator, 0x00); // 0 (offset)
     try buf.append(allocator, 0xf3); // RETURN
-    
+
     const bytecode = try buf.toOwnedSlice(allocator);
     defer allocator.free(bytecode);
-    
+
     // Setup Guillotine EVM
     var database = evm.Database.init(allocator);
     defer database.deinit();
-    
+
     const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
     const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
+
     const code_hash = try database.set_code(bytecode);
-    
+
     try database.set_account(contract_address.bytes, .{
         .balance = 0,
         .nonce = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     try database.set_account(caller_address.bytes, .{
         .balance = std.math.maxInt(u256),
         .nonce = 0,
         .code_hash = @as([32]u8, @splat(0)),
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     const block_info = evm.BlockInfo{
         .chain_id = 1,
         .number = 20_000_000,
@@ -382,19 +373,10 @@ fn run_exp_test_with_jump(allocator: std.mem.Allocator, base: u256, exponent: u2
         .chain_id = 1,
         .allow_gas_price_below_base_fee = true,
     };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
 
-    );
+    var guillotine_evm = try evm.Evm(.{}).init(allocator, &database, block_info, tx_context, 0, caller_address);
     defer guillotine_evm.deinit();
-    
+
     const call_params = evm.CallParams{
         .call = .{
             .caller = caller_address,
@@ -404,19 +386,19 @@ fn run_exp_test_with_jump(allocator: std.mem.Allocator, base: u256, exponent: u2
             .gas = 10_000_000,
         },
     };
-    
+
     var guillotine_result = guillotine_evm.call(call_params);
     defer guillotine_result.deinit(allocator);
-    
+
     // The result should be 32 bytes with the value at the end
     try std.testing.expect(guillotine_result.output.len == 32);
-    
+
     // Convert output bytes to u256 (big-endian)
     var result_value: u256 = 0;
     for (guillotine_result.output) |byte| {
         result_value = (result_value << 8) | byte;
     }
-    
+
     try std.testing.expectEqual(expected, result_value);
 }
 

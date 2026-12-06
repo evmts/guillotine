@@ -558,7 +558,7 @@ pub fn build_bytecode(allocator: std.mem.Allocator, opcode: u8) ![]u8 {
             try helpers.push_u8(allocator, &buf, 0x00); // offset = 0
             try helpers.push_u8(allocator, &buf, 0x00); // destOffset = 0
             try buf.append(allocator, 0x39); // CODECOPY
-            
+
             // Return the copied data from memory
             try helpers.push_u8(allocator, &buf, 0x20); // size = 32 bytes
             try helpers.push_u8(allocator, &buf, 0x00); // offset = 0
@@ -588,15 +588,15 @@ pub fn build_bytecode(allocator: std.mem.Allocator, opcode: u8) ![]u8 {
             // Just stop - no return data
             try buf.append(allocator, 0x00); // STOP
         },
-        0x3e => { // RETURNDATACOPY  
+        0x3e => { // RETURNDATACOPY
             // RETURNDATACOPY requires return data from a previous call
             // Since there's no return data initially, trying to copy anything should fail
             // Let's test by trying to copy 1 byte, which should cause OutOfBounds error
             try helpers.push_u8(allocator, &buf, 0x01); // length = 1 byte
-            try helpers.push_u8(allocator, &buf, 0x00); // offset in return data = 0  
+            try helpers.push_u8(allocator, &buf, 0x00); // offset in return data = 0
             try helpers.push_u8(allocator, &buf, 0x00); // destOffset in memory = 0
             try buf.append(allocator, 0x3e); // RETURNDATACOPY
-            
+
             // If we get here somehow, return 0 (should not reach this)
             try helpers.ret_const(allocator, &buf, 0);
         },
@@ -866,7 +866,7 @@ pub fn build_bytecode(allocator: std.mem.Allocator, opcode: u8) ![]u8 {
             // Deploy minimal contract
             // Stack order for CREATE: [value, offset, size]
             try helpers.push_u8(allocator, &buf, 0x00); // size
-            try helpers.push_u8(allocator, &buf, 0x00); // offset  
+            try helpers.push_u8(allocator, &buf, 0x00); // offset
             try helpers.push_u8(allocator, &buf, 0x00); // value
             try buf.append(allocator, 0xf0);
             try helpers.ret_top32(allocator, &buf);
@@ -926,7 +926,7 @@ pub fn build_bytecode(allocator: std.mem.Allocator, opcode: u8) ![]u8 {
             // AUTH requires 5 stack items: [authority, commitment, sig_v, sig_r, sig_s]
             // Push valid signature components (but will fail verification)
             try helpers.push_u256(allocator, &buf, 0); // sig_s
-            try helpers.push_u256(allocator, &buf, 0); // sig_r  
+            try helpers.push_u256(allocator, &buf, 0); // sig_r
             try helpers.push_u8(allocator, &buf, 27); // sig_v
             try helpers.push_u256(allocator, &buf, 0); // commitment
             try helpers.push_u256(allocator, &buf, 0x1234567890123456789012345678901234567890); // authority address

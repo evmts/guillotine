@@ -33,7 +33,6 @@ Core implementation of the Guillotine EVM (Ethereum Virtual Machine) in Zig `0.1
 - **`provider/`** - External JSON-RPC provider interfaces, connection pool, and bounded HTTP transport
 - **`solidity/`** - Solidity compiler integration for tests/fixtures
 - **`tracer/`** - Lockstep differential tracer, inspectors (`CallTracer`), and `MinimalEvm` reference interpreter
-- **`_test_utils/`** - Testing utilities and fixtures
 
 Ethereum primitives, cryptography (`secp256k1`, `blst`, `c-kzg`, `aws-lc-rs`, `ark-bn254`), and precompiles (`0x01`–`0x11`, `0x100`) live in the vendored `lib/voltaire/` package.
 

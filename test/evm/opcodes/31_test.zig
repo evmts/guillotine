@@ -10,7 +10,8 @@ test "opcode 0x31 BALANCE differential test" {
     // Cold empty address balance must charge cold access gas and return 0.
     const code = [_]u8{
         0x60, 0x77, 0x31, // PUSH1 0x77; BALANCE
-        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        0x5f, 0x52, 0x60,
+        0x20, 0x5f, 0xf3,
     };
     _ = try common.expectDifferential(std.testing.allocator, &code, .{
         .expected_success = true,

@@ -48,7 +48,7 @@
 ;;   |             const s = N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]);
 ;;   |             return N.next(self, .PUSH_SHL_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1222 (handleShiftFusion)
+;; --- src/preprocessor/dispatch.zig:1244 (handleShiftFusion)
 ;;   |         fn handleShiftFusion(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,
@@ -59,16 +59,23 @@
 ;;   |             try appendSynthetic(schedule_items, schedule_allocator, synthetic);
 ;;   |             try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = @intCast(shift) } });
 ;;   |         }
-;; --- src/bytecode/bytecode.zig:485 (fusesAfterPush)
+;; --- src/bytecode/bytecode.zig:487 (fusesAfterPush)
 ;;   |         pub fn fusesAfterPush(push_size: u8, opcode: u8) bool {
 ;;   |             return switch (opcode) {
-;;   |                 0x01, 0x02, 0x03, 0x04 => true, // ADD, MUL, SUB, DIV
-;;   |                 0x16, 0x17, 0x18 => true, // AND, OR, XOR
-;;   |                 0x51, 0x52, 0x53 => true, // MLOAD, MSTORE, MSTORE8
-;;   |                 0x56, 0x57 => true, // JUMP, JUMPI
-;;   |                 // A one-byte immediate keeps the shift below 256, so the fused
-;;   |                 // handler never needs the `shift >= 256` case.
-;;   |                 0x1B, 0x1C => shift_fusable and push_size <= 1, // SHL, SHR
+;;   |                 0x01 => comptime profile.widths(.push_add) != 0 or profile.widths(.push_add_dup1) != 0,
+;;   |                 0x02 => comptime profile.widths(.push_mul) != 0,
+;;   |                 0x03 => comptime profile.widths(.push_sub) != 0,
+;;   |                 0x04 => comptime profile.widths(.push_div) != 0,
+;;   |                 0x16 => comptime profile.widths(.push_and) != 0 or profile.has(.AND_MASK160),
+;;   |                 0x17 => comptime profile.widths(.push_or) != 0,
+;;   |                 0x18 => comptime profile.widths(.push_xor) != 0,
+;;   |                 0x51 => comptime profile.has(.PUSH_MLOAD_INLINE) or profile.has(.PUSH_MEMORY_OUT_OF_BOUNDS),
+;;   |                 0x52 => comptime profile.has(.PUSH_MSTORE_INLINE) or profile.has(.PUSH_MEMORY_OUT_OF_BOUNDS),
+;;   |                 0x53 => comptime profile.has(.PUSH_MSTORE8_INLINE) or profile.has(.PUSH_MEMORY_OUT_OF_BOUNDS),
+;;   |                 0x56 => comptime profile.has(.JUMP_TO_STATIC_LOCATION),
+;;   |                 0x57 => comptime profile.has(.JUMPI_TO_STATIC_LOCATION),
+;;   |                 0x1B => profile.has(.PUSH_SHL_INLINE) and shift_fusable and push_size <= 1,
+;;   |                 0x1C => profile.has(.PUSH_SHR_INLINE) and shift_fusable and push_size <= 1,
 ;;   |                 else => false,
 ;;   |             };
 ;;   |         }

@@ -1,6 +1,5 @@
 /// Integration tests for EVM precompiles with known test vectors
 /// These tests verify that precompiles produce correct outputs
-
 const std = @import("std");
 const testing = std.testing;
 const evm = @import("evm");
@@ -158,12 +157,12 @@ test "Point Evaluation precompile - invalid input length fails" {
 
 test "SHA256 precompile with test vectors" {
     const allocator = testing.allocator;
-    
+
     const TestVector = struct {
         input: []const u8,
         expected: [32]u8,
     };
-    
+
     const test_vectors = [_]TestVector{
         .{
             .input = "",
@@ -187,18 +186,18 @@ test "SHA256 precompile with test vectors" {
             },
         },
     };
-    
+
     for (test_vectors) |tv| {
         const result = try precompiles.sha256.execute(allocator, tv.input, 1_000_000);
         defer result.deinit(allocator);
-        
+
         try testing.expectEqualSlices(u8, &tv.expected, result.output);
     }
 }
 
 test "Identity precompile copies data correctly" {
     const allocator = testing.allocator;
-    
+
     const test_cases = [_][]const u8{
         "",
         "a",
@@ -207,15 +206,15 @@ test "Identity precompile copies data correctly" {
         &@as([64]u8, @splat(0xFF)),
         "The quick brown fox jumps over the lazy dog",
     };
-    
+
     for (test_cases) |input| {
         const result = try precompiles.identity.execute(allocator, input, 1_000_000);
         defer result.deinit(allocator);
-        
+
         try testing.expectEqualSlices(u8, input, result.output);
-        
+
         // Verify gas calculation
-        const expected_gas = precompiles.identity.BASE_GAS + 
+        const expected_gas = precompiles.identity.BASE_GAS +
             ((input.len + 31) / 32) * precompiles.identity.PER_WORD_GAS;
         try testing.expectEqual(expected_gas, result.gas_used);
     }
@@ -223,12 +222,12 @@ test "Identity precompile copies data correctly" {
 
 test "RIPEMD160 precompile with test vectors" {
     const allocator = testing.allocator;
-    
+
     const TestVector = struct {
         input: []const u8,
         expected: [20]u8, // RIPEMD160 produces 20 bytes
     };
-    
+
     // Test vectors from https://homes.esat.kuleuven.be/~bosselae/ripemd160.html
     const test_vectors = [_]TestVector{
         .{
@@ -253,16 +252,16 @@ test "RIPEMD160 precompile with test vectors" {
             },
         },
     };
-    
+
     for (test_vectors) |tv| {
         const result = try precompiles.ripemd160.execute(allocator, tv.input, 1_000_000);
         defer result.deinit(allocator);
-        
+
         try testing.expectEqual(@as(usize, 32), result.output.len);
-        
+
         // First 12 bytes should be zero padding
         try testing.expectEqualSlices(u8, &@as([12]u8, @splat(0)), result.output[0..12]);
-        
+
         // Last 20 bytes should be the hash
         try testing.expectEqualSlices(u8, &tv.expected, result.output[12..32]);
     }
@@ -270,14 +269,14 @@ test "RIPEMD160 precompile with test vectors" {
 
 test "modexp precompile with test vectors" {
     const allocator = testing.allocator;
-    
+
     const TestCase = struct {
         base: []const u8,
         exp: []const u8,
         mod: []const u8,
         expected: []const u8,
     };
-    
+
     // Test cases from Ethereum tests
     const test_cases = [_]TestCase{
         // 3^4 mod 5 = 81 mod 5 = 1
@@ -302,49 +301,49 @@ test "modexp precompile with test vectors" {
             .expected = &[_]u8{1},
         },
     };
-    
+
     for (test_cases) |tc| {
         // Build input: base_len(32) + exp_len(32) + mod_len(32) + base + exp + mod
         var input = std.ArrayList(u8).empty;
         defer input.deinit(allocator);
-        
+
         // Write lengths as 32-byte big-endian
         var base_len_bytes = @as([32]u8, @splat(0));
         base_len_bytes[31] = @intCast(tc.base.len);
         try input.appendSlice(allocator, &base_len_bytes);
-        
+
         var exp_len_bytes = @as([32]u8, @splat(0));
         exp_len_bytes[31] = @intCast(tc.exp.len);
         try input.appendSlice(allocator, &exp_len_bytes);
-        
+
         var mod_len_bytes = @as([32]u8, @splat(0));
         mod_len_bytes[31] = @intCast(tc.mod.len);
         try input.appendSlice(allocator, &mod_len_bytes);
-        
+
         // Append the actual values
         try input.appendSlice(allocator, tc.base);
         try input.appendSlice(allocator, tc.exp);
         try input.appendSlice(allocator, tc.mod);
-        
+
         const result = try precompiles.modexp.execute(allocator, input.items, 1_000_000, .OSAKA);
         defer result.deinit(allocator);
-        
+
         try testing.expectEqualSlices(u8, tc.expected, result.output);
     }
 }
 
 test "Blake2F compression with test vector" {
     const allocator = testing.allocator;
-    
+
     // Test vector from EIP-152
     var input: [213]u8 = undefined;
-    
+
     // rounds = 12 (big-endian)
     input[0] = 0x00;
     input[1] = 0x00;
     input[2] = 0x00;
     input[3] = 0x0c;
-    
+
     // h (state vector, 8 x u64 little-endian)
     const h_values = [_]u64{
         0x6a09e667f2bdc948, 0xbb67ae8584caa73b,
@@ -352,50 +351,50 @@ test "Blake2F compression with test vector" {
         0x510e527fade682d1, 0x9b05688c2b3e6c1f,
         0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
     };
-    
+
     var offset: usize = 4;
     for (h_values) |h| {
         std.mem.writeInt(u64, input[offset..][0..8], h, .little);
         offset += 8;
     }
-    
+
     // m (message block, 16 x u64 little-endian) - all zeros for this test
     @memset(input[68..196], 0);
-    
+
     // t (offset counters, 2 x u64 little-endian) - all zeros
     @memset(input[196..212], 0);
-    
+
     // f (final block flag)
     input[212] = 0; // not final block
-    
+
     const result = try precompiles.blake2f.execute(allocator, &input, 1_000_000);
     defer result.deinit(allocator);
-    
+
     try testing.expectEqual(@as(usize, 64), result.output.len);
-    
+
     // The output should be different from input (compression happened)
     try testing.expect(!std.mem.eql(u8, input[4..68], result.output));
 }
 
 test "ecAdd precompile with identity element" {
     const allocator = testing.allocator;
-    
+
     // Test: point + identity = point
     // Using the generator point G
     var input = @as([128]u8, @splat(0));
-    
+
     // First point: generator G (x=1, y=2 in simplified form)
-    input[31] = 1;  // x = 1
-    input[63] = 2;  // y = 2
-    
+    input[31] = 1; // x = 1
+    input[63] = 2; // y = 2
+
     // Second point: identity (all zeros)
     // Already zeroed
-    
+
     const result = try precompiles.bn254_add.execute(allocator, &input, 1_000_000);
     defer result.deinit(allocator);
-    
+
     try testing.expectEqual(@as(usize, 64), result.output.len);
-    
+
     // Result should be the first point (G)
     try testing.expectEqual(@as(u8, 1), result.output[31]);
     try testing.expectEqual(@as(u8, 2), result.output[63]);
@@ -403,21 +402,21 @@ test "ecAdd precompile with identity element" {
 
 test "ecMul precompile with scalar 0" {
     const allocator = testing.allocator;
-    
+
     // Test: point * 0 = identity
     var input = @as([96]u8, @splat(0));
-    
+
     // Point: generator G
-    input[31] = 1;  // x = 1
-    input[63] = 2;  // y = 2
-    
+    input[31] = 1; // x = 1
+    input[63] = 2; // y = 2
+
     // Scalar: 0 (already zeroed)
-    
+
     const result = try precompiles.bn254_mul.execute(allocator, &input, 1_000_000);
     defer result.deinit(allocator);
-    
+
     try testing.expectEqual(@as(usize, 64), result.output.len);
-    
+
     // Result should be identity (all zeros)
     for (result.output) |byte| {
         try testing.expectEqual(@as(u8, 0), byte);
@@ -426,13 +425,13 @@ test "ecMul precompile with scalar 0" {
 
 test "ecPairing with empty input" {
     const allocator = testing.allocator;
-    
+
     // Empty input should return 1 (true)
     const result = try precompiles.bn254_pairing.execute(allocator, "", 1_000_000);
     defer result.deinit(allocator);
-    
+
     try testing.expectEqual(@as(usize, 32), result.output.len);
-    
+
     // Check that result is 1
     for (result.output[0..31]) |byte| {
         try testing.expectEqual(@as(u8, 0), byte);
@@ -442,37 +441,37 @@ test "ecPairing with empty input" {
 
 test "Gas consumption for all precompiles" {
     const allocator = testing.allocator;
-    
+
     // Test that gas is properly consumed for each precompile
-    
+
     // SHA256
     {
         const input = "test input";
         const result = try precompiles.sha256.execute(allocator, input, 1_000_000);
         defer result.deinit(allocator);
-        
-        const expected_gas = precompiles.sha256.BASE_GAS + 
+
+        const expected_gas = precompiles.sha256.BASE_GAS +
             precompiles.sha256.PER_WORD_GAS;
         try testing.expectEqual(expected_gas, result.gas_used);
     }
-    
+
     // Identity
     {
-        const input = [_]u8{1, 2, 3, 4, 5};
+        const input = [_]u8{ 1, 2, 3, 4, 5 };
         const result = try precompiles.identity.execute(allocator, &input, 1_000_000);
         defer result.deinit(allocator);
-        
-        const expected_gas = precompiles.identity.BASE_GAS + 
+
+        const expected_gas = precompiles.identity.BASE_GAS +
             precompiles.identity.PER_WORD_GAS;
         try testing.expectEqual(expected_gas, result.gas_used);
     }
-    
+
     // ecRecover
     {
         const input = @as([128]u8, @splat(0));
         const result = try precompiles.ecrecover.execute(allocator, &input, 10_000);
         defer result.deinit(allocator);
-        
+
         try testing.expectEqual(precompiles.ecrecover.GAS, result.gas_used);
     }
 }

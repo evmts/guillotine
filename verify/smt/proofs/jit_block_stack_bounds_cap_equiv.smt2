@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/analysis.zig:504 (close)
+;; --- src/jit/analysis.zig:512 (close)
 ;;   |     fn close(self: Open, end_pc: usize, falls_through: bool) Block {
 ;;   |         const cap = root.stack_capacity + 1;
 ;;   |         const min_stack: u16 = @intCast(@min(-self.lowest, cap));
@@ -29,7 +29,7 @@
 ;;   |             .carry = if (self.loop) carryOf(min_stack) else 0,
 ;;   |         };
 ;;   |     }
-;; --- src/jit/analysis.zig:496 (add)
+;; --- src/jit/analysis.zig:504 (add)
 ;;   |     fn add(self: *Open, shape: Shape) void {
 ;;   |         self.count += 1;
 ;;   |         self.height -= shape.pops;
@@ -37,10 +37,13 @@
 ;;   |         self.height += shape.pushes;
 ;;   |         self.highest = @max(self.highest, self.height);
 ;;   |     }
-;; --- src/jit/codegen.zig:629 (emitBlock)
+;; --- src/jit/codegen.zig:677 (emitBlock)
 ;;   |     fn emitBlock(self: *Codegen, index: usize) Error!void {
 ;;   |         const blocks = self.an.blocks.items;
 ;;   |         const block = blocks[index];
+;;   |         self.cur_block_idx = index;
+;;   |         self.inverted_cold_skip = false;
+;;   |         self.extra_seg_cursor = block.extra_seg_start;
 ;;   |         try self.enterBlock(index);
 ;;   |         var pc: u32 = block.start_pc;
 ;;   |         var segment_ended = false;
@@ -64,9 +67,16 @@
 ;;   |             pc = next_pc;
 ;;   |         }
 ;;   |         if (!block.falls_through) return;
+;;   |         if (self.inverted_cold_skip) return;
 ;;   |         if (index + 1 == blocks.len) {
 ;;   |             try self.vs.flush();
 ;;   |             return self.exitWith(.stop);
+;;   |         }
+;;   |         if (blocks[index + 1].is_cold) {
+;;   |             try self.vs.flush();
+;;   |             self.checked_growth = 0;
+;;   |             self.checked_items = 0;
+;;   |             return self.b(blockLabel(index + 1));
 ;;   |         }
 ;;   |         // A block that is not a JUMPDEST continues with this virtual stack.
 ;;   |         if (blocks[index + 1].is_dest) try self.leaveTo(index + 1, true);

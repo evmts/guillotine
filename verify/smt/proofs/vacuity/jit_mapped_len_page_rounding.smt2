@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/jit_mem.zig:44 (mappedLen)
+;; --- src/jit/jit_mem.zig:47 (mappedLen)
 ;;   | fn mappedLen(code_len: usize, page: usize) error{OutOfMemory}
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

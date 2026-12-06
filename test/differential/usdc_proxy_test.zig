@@ -4,30 +4,30 @@ const ContractName = @import("evm").ContractName;
 
 test "USDC proxy contract has comprehensive ABI" {
     const usdc = FixtureContract.get(.usdc_proxy);
-    
+
     // Verify contract name and basic info
     try std.testing.expect(std.mem.eql(u8, usdc.abi.name, "USDC"));
     try std.testing.expect(usdc.abi.functions.len > 7); // Should have many more than basic ERC-20
-    
+
     // Verify we have key minting functions
     var found_mint = false;
     var found_configure_minter = false;
     var found_remove_minter = false;
     var found_is_minter = false;
-    
+
     // Verify we have key burning functions
     var found_burn = false;
-    
+
     // Verify we have key pause functions
     var found_pause = false;
     var found_unpause = false;
     var found_paused = false;
-    
+
     // Verify we have key blacklist functions
     var found_blacklist = false;
     var found_unblacklist = false;
     var found_is_blacklisted = false;
-    
+
     // Check all functions
     for (usdc.abi.functions) |func| {
         if (std.mem.eql(u8, func.name, "mint")) found_mint = true;
@@ -42,7 +42,7 @@ test "USDC proxy contract has comprehensive ABI" {
         if (std.mem.eql(u8, func.name, "unBlacklist")) found_unblacklist = true;
         if (std.mem.eql(u8, func.name, "isBlacklisted")) found_is_blacklisted = true;
     }
-    
+
     // Assert all key functions are present
     try std.testing.expect(found_mint);
     try std.testing.expect(found_configure_minter);
@@ -59,18 +59,18 @@ test "USDC proxy contract has comprehensive ABI" {
 
 test "USDC proxy contract has comprehensive events" {
     const usdc = FixtureContract.get(.usdc_proxy);
-    
+
     // Note: Our current system doesn't convert events yet, but we can ensure
     // the structure compiles and has the basic name
     try std.testing.expect(std.mem.eql(u8, usdc.abi.name, "USDC"));
-    
+
     // The .zon file should have been loaded successfully with all events
     // (even though we don't have event conversion implemented yet)
 }
 
 test "USDC proxy functions have correct signatures" {
     const usdc = FixtureContract.get(.usdc_proxy);
-    
+
     // Find the mint function and verify its signature
     var mint_func_found = false;
     for (usdc.abi.functions) |func| {
@@ -84,7 +84,7 @@ test "USDC proxy functions have correct signatures" {
         }
     }
     try std.testing.expect(mint_func_found);
-    
+
     // Find the blacklist function and verify its signature
     var blacklist_func_found = false;
     for (usdc.abi.functions) |func| {
@@ -98,7 +98,7 @@ test "USDC proxy functions have correct signatures" {
         }
     }
     try std.testing.expect(blacklist_func_found);
-    
+
     // Find the paused function and verify it's a view function
     var paused_func_found = false;
     for (usdc.abi.functions) |func| {

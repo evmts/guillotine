@@ -195,7 +195,12 @@ test "error precedence: EIP-3860 49152-byte initcode cap on CREATE and CREATE2" 
         0x5f, // offset = 0
         0x5f, // value = 0
         0xf0, // CREATE
-        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        0x5f,
+        0x52,
+        0x60,
+        0x20,
+        0x5f,
+        0xf3,
     };
     const res_ok = try common.expectDifferential(allocator, &create_ok, .{
         .gas = 500_000,
@@ -251,7 +256,12 @@ test "error precedence: RETURNDATACOPY out-of-bounds and u256 wraparound vs memo
     const zero_copy = [_]u8{
         0x5f, 0x5f, 0x61, 0x10, 0x00, 0x3e, // size=0, offset=0, destOffset=4096, RETURNDATACOPY
         0x59, // MSIZE (must still be 0)
-        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        0x5f,
+        0x52,
+        0x60,
+        0x20,
+        0x5f,
+        0xf3,
     };
     _ = try common.expectDifferential(allocator, &zero_copy, .{
         .expected_success = true,
@@ -287,7 +297,12 @@ test "Osaka hardfork boundaries: EIP-7823 ModExp 1024B cap, EIP-7883 500 gas flo
         0x60, 0x05, // precompile 0x05 (MODEXP)
         0x61, 0x01, 0x2c, // gas = 300
         0xfa, // STATICCALL
-        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        0x5f,
+        0x52,
+        0x60,
+        0x20,
+        0x5f,
+        0xf3,
     };
     const prague_300 = try runTwoContractDifferential(.PRAGUE, allocator, &modexp_300gas, &.{}, 200_000);
     try std.testing.expect(prague_300.success);
@@ -309,7 +324,12 @@ test "Osaka hardfork boundaries: EIP-7823 ModExp 1024B cap, EIP-7883 500 gas flo
         0x60, 0x05, // precompile 0x05 (MODEXP)
         0x62, 0x05, 0x00, 0x00, // gas = 327_680
         0xfa, // STATICCALL
-        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        0x5f,
+        0x52,
+        0x60,
+        0x20,
+        0x5f,
+        0xf3,
     };
     const prague_1025 = try runTwoContractDifferential(.PRAGUE, allocator, &modexp_1025, &.{}, 500_000);
     try std.testing.expect(prague_1025.success);
@@ -328,7 +348,12 @@ test "Osaka hardfork boundaries: EIP-7823 ModExp 1024B cap, EIP-7883 500 gas flo
         0x61, 0x01, 0x00, // address 0x0100 (P256VERIFY)
         0x61, 0x4e, 0x20, // gas = 20_000
         0xfa, // STATICCALL
-        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        0x5f,
+        0x52,
+        0x60,
+        0x20,
+        0x5f,
+        0xf3,
     };
     const prague_p256 = try runTwoContractDifferential(.PRAGUE, allocator, &p256_call, &.{}, 200_000);
     const osaka_p256 = try runTwoContractDifferential(.OSAKA, allocator, &p256_call, &.{}, 200_000);

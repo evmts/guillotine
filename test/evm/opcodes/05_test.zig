@@ -200,7 +200,7 @@ test "SDIV: small dividend large divisor (-5 / 1000000 = 0)" {
 
 test "SDIV: very large numbers within signed range" {
     // Use largest positive signed value
-    const large_pos = (SIGN_BIT - 1) / 2;  // Half of max positive
+    const large_pos = (SIGN_BIT - 1) / 2; // Half of max positive
     try run_sdiv_test(std.testing.allocator, large_pos, 2);
 }
 

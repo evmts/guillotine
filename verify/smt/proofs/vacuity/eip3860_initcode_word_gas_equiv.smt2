@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/bytecode/bytecode.zig:434 (calculateInitcodeGas)
+;; --- src/bytecode/bytecode.zig:436 (calculateInitcodeGas)
 ;;   |         pub fn calculateInitcodeGas(initcode_len: usize) u64 {
 ;;   |             // Gas cost is 2 per 32-byte word, rounding up (saturating to prevent overflow).
 ;;   |             const words: u64 = (@as(u64, initcode_len) +| (BYTES_PER_WORD - 1)) / BYTES_PER_WORD;

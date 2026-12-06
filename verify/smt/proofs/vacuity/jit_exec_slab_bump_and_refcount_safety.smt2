@@ -10,12 +10,12 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/jit_mem.zig:77 (release)
+;; --- src/jit/jit_mem.zig:80 (release)
 ;;   |     fn release(self: *ExecSlab) void {
 ;;   |         self.live -= 1;
 ;;   |         if (self.live == 0 and self.retired) self.destroy();
 ;;   |     }
-;; --- src/jit/jit_mem.zig:82 (retire)
+;; --- src/jit/jit_mem.zig:85 (retire)
 ;;   |     fn retire(self: *ExecSlab) void {
 ;;   |         if (self.write_bytes) |rw| {
 ;;   |             std.posix.munmap(rw);

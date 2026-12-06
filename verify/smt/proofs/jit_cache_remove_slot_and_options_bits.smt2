@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:412 (removeSlot)
+;; --- src/jit/jit_cache.zig:533 (removeSlot)
 ;;   |         fn removeSlot(self: *Self, slot: usize) void {
 ;;   |             const mask = self.slots.len - 1;
 ;;   |             var hole = slot;

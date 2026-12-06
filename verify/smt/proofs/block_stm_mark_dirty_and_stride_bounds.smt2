@@ -23,7 +23,7 @@
 ;;   |             _ = self.decreases.fetchAdd(1, .seq_cst);
 ;;   |             self.notify();
 ;;   |         }
-;; --- src/block/mv_memory.zig:248 (reset)
+;; --- src/block/mv_memory.zig:271 (reset)
 ;;   |     pub fn reset(self: *MVMemory, rows: usize) !void {
 ;;   |         const padded = std.math.add(usize, rows, 63) catch return error.OutOfMemory;
 ;;   |         const stride = padded / 64;

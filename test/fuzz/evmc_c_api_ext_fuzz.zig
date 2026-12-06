@@ -261,7 +261,7 @@ pub fn fuzzEvmcExecuteAndRevisions(_: void, input: []const u8) anyerror!void {
         16 => 15,
         else => 99,
     };
-    const rev: evmc.EvmcRevision = @enumFromInt(rev_raw);
+    const rev: evmc.EvmcRevision = @fromBackingInt(@intCast(rev_raw));
 
     // Select call kind across all 5 EVM1 kinds + eofcreate + out-of-range.
     const kind: evmc.EvmcCallKind = switch (input[1] % 7) {
@@ -271,7 +271,7 @@ pub fn fuzzEvmcExecuteAndRevisions(_: void, input: []const u8) anyerror!void {
         3 => .create,
         4 => .create2,
         5 => .eofcreate,
-        else => @enumFromInt(99),
+        else => @fromBackingInt(@intCast(99)),
     };
 
     const flags: u32 = if ((input[2] & 1) != 0) evmc.EVMC_STATIC else 0;

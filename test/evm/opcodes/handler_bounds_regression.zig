@@ -446,7 +446,7 @@ test "EXTCODEHASH of an account with only a balance is the empty code hash" {
     });
 
     // PUSH20 funded_address, EXTCODEHASH, PUSH1 0, SSTORE, STOP
-    const bytecode = [_]u8{ 0x73 } ++ @as([20]u8, @splat(0xee)) ++ [_]u8{ 0x3f, 0x60, 0x00, 0x55, 0x00 };
+    const bytecode = [_]u8{0x73} ++ @as([20]u8, @splat(0xee)) ++ [_]u8{ 0x3f, 0x60, 0x00, 0x55, 0x00 };
     const code_hash = try database.set_code(&bytecode);
     try database.set_account(contract_address.bytes, .{
         .balance = 0,

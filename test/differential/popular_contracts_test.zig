@@ -46,7 +46,7 @@ pub const PopularContractsTest = struct {
         const bytecode_len = hex_str.len / 2;
         const bytecode = try allocator.alloc(u8, bytecode_len);
         for (0..bytecode_len) |i| {
-            const hex_byte = hex_str[i * 2..i * 2 + 2];
+            const hex_byte = hex_str[i * 2 .. i * 2 + 2];
             bytecode[i] = try std.fmt.parseInt(u8, hex_byte, 16);
         }
 

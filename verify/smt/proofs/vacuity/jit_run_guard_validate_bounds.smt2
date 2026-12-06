@@ -10,7 +10,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/compiler.zig:67 (validate)
+;; --- src/jit/compiler.zig:68 (validate)
 ;;   |     fn validate(ctx: *const JitContext) RunError!void {
 ;;   |         const limit = @intFromPtr(ctx.stack_limit);
 ;;   |         const base = @intFromPtr(ctx.stack_base);

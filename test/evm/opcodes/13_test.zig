@@ -7,22 +7,22 @@ fn run_sgt_test(allocator: std.mem.Allocator, a: u256, b: u256, expected: u256) 
     // Build bytecode: PUSH b, PUSH a, SGT
     var bytecode = try std.ArrayList(u8).initCapacity(allocator, 0);
     defer bytecode.deinit(allocator);
-    
+
     // PUSH b first (will be second from top)
     try bytecode.append(allocator, 0x7f); // PUSH32
     var b_bytes: [32]u8 = undefined;
     std.mem.writeInt(u256, &b_bytes, b, .big);
     try bytecode.appendSlice(allocator, &b_bytes);
-    
+
     // PUSH a second (will be on top)
     try bytecode.append(allocator, 0x7f); // PUSH32
     var a_bytes: [32]u8 = undefined;
     std.mem.writeInt(u256, &a_bytes, a, .big);
     try bytecode.appendSlice(allocator, &a_bytes);
-    
+
     // SGT
     try bytecode.append(allocator, 0x13);
-    
+
     // Store result and return
     try bytecode.append(allocator, 0x60); // PUSH1
     try bytecode.append(allocator, 0x00); // 0 (memory offset)
@@ -32,30 +32,30 @@ fn run_sgt_test(allocator: std.mem.Allocator, a: u256, b: u256, expected: u256) 
     try bytecode.append(allocator, 0x60); // PUSH1
     try bytecode.append(allocator, 0x00); // 0 (offset)
     try bytecode.append(allocator, 0xf3); // RETURN
-    
+
     // Setup Guillotine EVM
     var database = evm.Database.init(allocator);
     defer database.deinit();
-    
+
     const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
     const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
+
     const code_hash = try database.set_code(bytecode.items);
-    
+
     try database.set_account(contract_address.bytes, .{
         .balance = 0,
         .nonce = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     try database.set_account(caller_address.bytes, .{
         .balance = std.math.maxInt(u256),
         .nonce = 0,
         .code_hash = @as([32]u8, @splat(0)),
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     const block_info = evm.BlockInfo{
         .chain_id = 1,
         .number = 20_000_000,
@@ -75,19 +75,10 @@ fn run_sgt_test(allocator: std.mem.Allocator, a: u256, b: u256, expected: u256) 
         .chain_id = 1,
         .allow_gas_price_below_base_fee = true,
     };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
 
-    );
+    var guillotine_evm = try evm.Evm(.{}).init(allocator, &database, block_info, tx_context, 0, caller_address);
     defer guillotine_evm.deinit();
-    
+
     const call_params = evm.CallParams{
         .call = .{
             .caller = caller_address,
@@ -97,23 +88,23 @@ fn run_sgt_test(allocator: std.mem.Allocator, a: u256, b: u256, expected: u256) 
             .gas = 1_000_000,
         },
     };
-    
+
     var guillotine_result = guillotine_evm.call(call_params);
     defer guillotine_result.deinit(allocator);
-    
+
     // Verify the result
     // The bytecode pushes b, then a, so stack is [a, b] with a on top
     // SGT pops a (first), then b (second), and computes a > b (signed comparison)
-    
+
     // The result should be 32 bytes with the value at the end
     try std.testing.expect(guillotine_result.output.len == 32);
-    
+
     // Convert output bytes to u256 (big-endian)
     var result_value: u256 = 0;
     for (guillotine_result.output) |byte| {
         result_value = (result_value << 8) | byte;
     }
-    
+
     try std.testing.expectEqual(expected, result_value);
 }
 
@@ -121,32 +112,32 @@ fn run_sgt_test_with_jump(allocator: std.mem.Allocator, a: u256, b: u256, expect
     // Build bytecode with JUMP to prevent opcode fusion: PUSH b, PUSH a, PUSH dest, JUMP, JUMPDEST, SGT
     var bytecode = try std.ArrayList(u8).initCapacity(allocator, 0);
     defer bytecode.deinit(allocator);
-    
+
     // PUSH b first (will be second from top)
     try bytecode.append(allocator, 0x7f); // PUSH32
     var b_bytes: [32]u8 = undefined;
     std.mem.writeInt(u256, &b_bytes, b, .big);
     try bytecode.appendSlice(allocator, &b_bytes);
-    
+
     // PUSH a second (will be on top)
     try bytecode.append(allocator, 0x7f); // PUSH32
     var a_bytes: [32]u8 = undefined;
     std.mem.writeInt(u256, &a_bytes, a, .big);
     try bytecode.appendSlice(allocator, &a_bytes);
-    
+
     // PUSH destination (position after JUMP: 32 + 1 + 32 + 1 + 1 + 1 + 1 = 69)
     try bytecode.append(allocator, 0x60); // PUSH1
     try bytecode.append(allocator, 69);
-    
+
     // JUMP
     try bytecode.append(allocator, 0x56);
-    
+
     // JUMPDEST
     try bytecode.append(allocator, 0x5b);
-    
+
     // SGT
     try bytecode.append(allocator, 0x13);
-    
+
     // Store result and return
     try bytecode.append(allocator, 0x60); // PUSH1
     try bytecode.append(allocator, 0x00); // 0 (memory offset)
@@ -156,30 +147,30 @@ fn run_sgt_test_with_jump(allocator: std.mem.Allocator, a: u256, b: u256, expect
     try bytecode.append(allocator, 0x60); // PUSH1
     try bytecode.append(allocator, 0x00); // 0 (offset)
     try bytecode.append(allocator, 0xf3); // RETURN
-    
+
     // Setup and execute (same as regular test)
     var database = evm.Database.init(allocator);
     defer database.deinit();
-    
+
     const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
     const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
+
     const code_hash = try database.set_code(bytecode.items);
-    
+
     try database.set_account(contract_address.bytes, .{
         .balance = 0,
         .nonce = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     try database.set_account(caller_address.bytes, .{
         .balance = std.math.maxInt(u256),
         .nonce = 0,
         .code_hash = @as([32]u8, @splat(0)),
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     const block_info = evm.BlockInfo{
         .chain_id = 1,
         .number = 20_000_000,
@@ -199,19 +190,10 @@ fn run_sgt_test_with_jump(allocator: std.mem.Allocator, a: u256, b: u256, expect
         .chain_id = 1,
         .allow_gas_price_below_base_fee = true,
     };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
 
-    );
+    var guillotine_evm = try evm.Evm(.{}).init(allocator, &database, block_info, tx_context, 0, caller_address);
     defer guillotine_evm.deinit();
-    
+
     const call_params = evm.CallParams{
         .call = .{
             .caller = caller_address,
@@ -221,23 +203,23 @@ fn run_sgt_test_with_jump(allocator: std.mem.Allocator, a: u256, b: u256, expect
             .gas = 1_000_000,
         },
     };
-    
+
     var guillotine_result = guillotine_evm.call(call_params);
     defer guillotine_result.deinit(allocator);
-    
+
     // Verify the result
     // The bytecode pushes b, then a, so stack is [a, b] with a on top
     // SGT pops a (first), then b (second), and computes a > b (signed comparison)
-    
+
     // The result should be 32 bytes with the value at the end
     try std.testing.expect(guillotine_result.output.len == 32);
-    
+
     // Convert output bytes to u256 (big-endian)
     var result_value: u256 = 0;
     for (guillotine_result.output) |byte| {
         result_value = (result_value << 8) | byte;
     }
-    
+
     try std.testing.expectEqual(expected, result_value);
 }
 
@@ -355,28 +337,28 @@ test "SGT: powers of two near sign boundary" {
 
 test "opcode 0x13 differential test" {
     const allocator = std.testing.allocator;
-    
+
     // Build bytecode for this opcode
     const bytecode = try common.build_bytecode(allocator, 0x13);
     defer allocator.free(bytecode);
-    
+
     // Setup Guillotine EVM
     var database = evm.Database.init(allocator);
     defer database.deinit();
-    
+
     const caller_address = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x01} };
     const contract_address = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([18]u8, @splat(0)) ++ [_]u8{0x02} };
-    
+
     // Set the bytecode on the contract account
     const code_hash = try database.set_code(bytecode);
-    
+
     try database.set_account(contract_address.bytes, .{
         .balance = 0,
         .nonce = 0,
         .code_hash = code_hash,
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     // Set up caller as EOA with balance
     try database.set_account(caller_address.bytes, .{
         .balance = std.math.maxInt(u256),
@@ -384,7 +366,7 @@ test "opcode 0x13 differential test" {
         .code_hash = @as([32]u8, @splat(0)), // Empty code hash for EOA
         .storage_root = @as([32]u8, @splat(0)),
     });
-    
+
     const block_info = evm.BlockInfo{
         .chain_id = 1,
         .number = 20_000_000,
@@ -404,19 +386,10 @@ test "opcode 0x13 differential test" {
         .chain_id = 1,
         .allow_gas_price_below_base_fee = true,
     };
-    
-    var guillotine_evm = try evm.Evm(.{
-    }).init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0,
-        caller_address
 
-    );
+    var guillotine_evm = try evm.Evm(.{}).init(allocator, &database, block_info, tx_context, 0, caller_address);
     defer guillotine_evm.deinit();
-    
+
     // Execute with Guillotine using call
     const call_params = evm.CallParams{
         .call = .{
@@ -427,7 +400,7 @@ test "opcode 0x13 differential test" {
             .gas = 1_000_000,
         },
     };
-    
+
     var guillotine_result = guillotine_evm.call(call_params);
     defer guillotine_result.deinit(allocator);
 }

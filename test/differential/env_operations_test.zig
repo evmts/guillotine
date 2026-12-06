@@ -13,7 +13,12 @@ test "differential: environmental opcodes coverage" {
     defer bc.deinit(allocator);
 
     // small helper
-    const push1 = struct { fn f(list: *std.ArrayList(u8), alloc: std.mem.Allocator, v: u8) !void { try list.append(alloc, 0x60); try list.append(alloc, v); } }.f;
+    const push1 = struct {
+        fn f(list: *std.ArrayList(u8), alloc: std.mem.Allocator, v: u8) !void {
+            try list.append(alloc, 0x60);
+            try list.append(alloc, v);
+        }
+    }.f;
 
     // ADDRESS -> mstore 0x00
     try bc.append(allocator, 0x30);

@@ -12,71 +12,19 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:303 (mul)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:325 (mul)
 ;;   | pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
-;;   |     if (!@inComptime()) {
-;;   |         if (comptime use_arm64_asm) {
-;;   |             const a = toLimbs(self.value);
-;;   |             const b = toLimbs(other.value);
-;;   |             var out: Limbs = undefined;
-;;   |             fpMontMulArm64(&out, &a, &b);
-;;   |             return FpMont{ .value = fromLimbs(out) };
-;;   |         }
+;;   |     if (!@inComptime() and builtin.mode == .small) {
+;;   |         return mulSmall(self, other);
 ;;   |     }
-;;   |     const a = toLimbs(self.value);
-;;   |     const b = toLimbs(other.value);
-;;   |     var t: Limbs = @splat(0);
-;;   |     inline for (0..4) |i| {
-;;   |         var product: u128 = @as(u128, a[0]) * b[i] + t[0];
-;;   |         var high: u64 = @truncate(product >> 64);
-;;   |         const factor: u64 = @as(u64, @truncate(product)) *% MINUS_P_INV_MOD_LIMB;
-;;   |         var reduced: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + @as(u64, @truncate(product));
-;;   |         var carry: u64 = @truncate(reduced >> 64);
-;;   |         inline for (1..4) |j| {
-;;   |             product = @as(u128, a[j]) * b[i] + t[j] + high;
-;;   |             high = @truncate(product >> 64);
-;;   |             reduced = @as(u128, factor) * FP_MOD_LIMBS[j] + @as(u64, @truncate(product)) + carry;
-;;   |             carry = @truncate(reduced >> 64);
-;;   |             t[j - 1] = @truncate(reduced);
-;;   |         }
-;;   |         t[3] = high + carry;
-;;   |     }
-;;   |     const c = fromLimbs(t);
-;;   |     const reduced = @subWithOverflow(c, FP_MOD);
-;;   |     return FpMont{
-;;   |         .value = if (reduced[1] == 0) reduced[0] else c,
-;;   |     };
+;;   |     return mulBody(self, other);
 ;;   | }
-;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:360 (redcWide)
+;; --- lib/voltaire/src/crypto/bn254/FpMont.zig:418 (redcWide)
 ;;   | pub inline fn redcWide(wide: u512) u256 {
-;;   |     if (!@inComptime()) {
-;;   |         if (comptime use_arm64_asm) {
-;;   |             var limbs8: [8]u64 = undefined;
-;;   |             inline for (0..8) |i| limbs8[i] = @truncate(wide >> (64 * i));
-;;   |             var out: Limbs = undefined;
-;;   |             fpMontRedcWideArm64(&out, &limbs8);
-;;   |             return fromLimbs(out);
-;;   |         }
+;;   |     if (!@inComptime() and builtin.mode == .small) {
+;;   |         return redcWideSmall(wide);
 ;;   |     }
-;;   |     var t: [8]u64 = undefined;
-;;   |     inline for (0..8) |i| t[i] = @truncate(wide >> (64 * i));
-;;   |     var carry_top: u64 = 0;
-;;   |     inline for (0..4) |i| {
-;;   |         const factor = t[i] *% MINUS_P_INV_MOD_LIMB;
-;;   |         const p0: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + t[i];
-;;   |         var carry: u64 = @truncate(p0 >> 64);
-;;   |         inline for (1..4) |j| {
-;;   |             const prod: u128 = @as(u128, factor) * FP_MOD_LIMBS[j] + t[i + j] + carry;
-;;   |             t[i + j] = @truncate(prod);
-;;   |             carry = @truncate(prod >> 64);
-;;   |         }
-;;   |         const hi: u128 = @as(u128, t[i + 4]) + carry + carry_top;
-;;   |         t[i + 4] = @truncate(hi);
-;;   |         carry_top = @truncate(hi >> 64);
-;;   |     }
-;;   |     const quotient = fromLimbs(.{ t[4], t[5], t[6], t[7] });
-;;   |     const reduced = @subWithOverflow(quotient, FP_MOD);
-;;   |     return if (reduced[1] == 0) reduced[0] else quotient;
+;;   |     return redcWideBody(wide);
 ;;   | }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

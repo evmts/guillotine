@@ -62,9 +62,9 @@ const max_u256: u256 = std.math.maxInt(u256);
 // ---------------------------------------------------------------------------------------
 
 const FORKS = [_]Hardfork{
-    .FRONTIER, .HOMESTEAD,      .TANGERINE_WHISTLE, .SPURIOUS_DRAGON, .BYZANTIUM,
-    .CONSTANTINOPLE, .PETERSBURG, .ISTANBUL,        .BERLIN,          .LONDON,
-    .MERGE,    .SHANGHAI,       .CANCUN,            .PRAGUE,          .OSAKA,
+    .FRONTIER,       .HOMESTEAD,  .TANGERINE_WHISTLE, .SPURIOUS_DRAGON, .BYZANTIUM,
+    .CONSTANTINOPLE, .PETERSBURG, .ISTANBUL,          .BERLIN,          .LONDON,
+    .MERGE,          .SHANGHAI,   .CANCUN,            .PRAGUE,          .OSAKA,
 };
 const FORK_CANCUN: usize = 12;
 const FORK_OSAKA: usize = 14;
@@ -394,7 +394,7 @@ const Suite = struct {
     iters: u64,
 
     fn count(self: *Suite, subsystem: Subsystem, n: u64) void {
-        self.vectors[@intFromEnum(subsystem)] += n;
+        self.vectors[@backingInt(subsystem)] += n;
     }
 
     /// Record a mismatch. `class` groups mismatches with the same cause so that only the
@@ -405,7 +405,7 @@ const Suite = struct {
 
     /// As `mismatch`, also recording the hardfork the vector ran on.
     fn mismatchOn(self: *Suite, subsystem: Subsystem, class: []const u8, fork_index: ?usize, request: []const u8, lean: []const u8, zig: []const u8) !void {
-        self.mismatches[@intFromEnum(subsystem)] += 1;
+        self.mismatches[@backingInt(subsystem)] += 1;
         const gop = try self.classes.getOrPut(self.gpa, class);
         if (!gop.found_existing) {
             gop.key_ptr.* = try self.gpa.dupe(u8, class);
@@ -449,15 +449,15 @@ const Suite = struct {
 // ---------------------------------------------------------------------------------------
 
 const EDGE_WORDS = [_]u256{
-    0,                1,                  2,                    3,                  7,
-    8,                15,                 16,                   31,                 32,
-    33,               0x7f,               0x80,                 0xff,               0x100,
-    255,              256,                257,                  0xffff,             1 << 32,
-    (1 << 64) - 1,    1 << 64,            (1 << 127) - 1,       1 << 127,           (1 << 128) - 1,
-    1 << 128,         (1 << 128) + 1,     (1 << 160) - 1,       1 << 160,           (1 << 255) - 1,
-    1 << 255,         (1 << 255) + 1,     max_u256 - 1,         max_u256,           max_u256 - 0xff,
-    0x8000,           0x7fff,             0x800000,             0x7fffff,           (1 << 248) - 1,
-    1 << 248,         0xff << 248,        0x80 << 248,          0x7f << 248,        (1 << 256 - 8) + 1,
+    0,             1,              2,              3,           7,
+    8,             15,             16,             31,          32,
+    33,            0x7f,           0x80,           0xff,        0x100,
+    255,           256,            257,            0xffff,      1 << 32,
+    (1 << 64) - 1, 1 << 64,        (1 << 127) - 1, 1 << 127,    (1 << 128) - 1,
+    1 << 128,      (1 << 128) + 1, (1 << 160) - 1, 1 << 160,    (1 << 255) - 1,
+    1 << 255,      (1 << 255) + 1, max_u256 - 1,   max_u256,    max_u256 - 0xff,
+    0x8000,        0x7fff,         0x800000,       0x7fffff,    (1 << 248) - 1,
+    1 << 248,      0xff << 248,    0x80 << 248,    0x7f << 248, (1 << 256 - 8) + 1,
 };
 
 fn randomWord(r: std.Random) u256 {
@@ -2755,8 +2755,8 @@ fn fuzzLayer2(suite: *Suite, r: std.Random, arena: *std.heap.ArenaAllocator) any
             const chain: basel2.BaseChain = if (r.boolean()) .mainnet else .sepolia;
             const schedule = chain.schedule();
             const anchors = [_]u64{
-                schedule.genesis_time, schedule.regolith, schedule.canyon,  schedule.delta,   schedule.ecotone, schedule.fjord,
-                schedule.granite,      schedule.holocene, schedule.isthmus, schedule.jovian,  schedule.azul.?,  0,
+                schedule.genesis_time, schedule.regolith, schedule.canyon,  schedule.delta,  schedule.ecotone, schedule.fjord,
+                schedule.granite,      schedule.holocene, schedule.isthmus, schedule.jovian, schedule.azul.?,  0,
             };
             const anchor = anchors[r.uintLessThan(usize, anchors.len)];
             const timestamp: u64 = switch (r.uintLessThan(u8, 5)) {
@@ -3139,8 +3139,8 @@ pub fn main(init: std.process.Init) !void {
     , .{});
     var below_minimum = false;
     for (SUBSYSTEMS) |subsystem| {
-        const vectors = suite.vectors[@intFromEnum(subsystem)];
-        std.debug.print("| {s: <25} | {d: >9} | {d: >9} | {d: >10} |\n", .{ subsystem.title(), vectors, subsystem.minimum(), suite.mismatches[@intFromEnum(subsystem)] });
+        const vectors = suite.vectors[@backingInt(subsystem)];
+        std.debug.print("| {s: <25} | {d: >9} | {d: >9} | {d: >10} |\n", .{ subsystem.title(), vectors, subsystem.minimum(), suite.mismatches[@backingInt(subsystem)] });
         if (iters >= 2000 and vectors < subsystem.minimum()) below_minimum = true;
     }
     const total_vectors = Suite.total(suite.vectors);

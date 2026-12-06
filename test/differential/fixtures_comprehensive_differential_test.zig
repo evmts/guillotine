@@ -58,7 +58,7 @@ fn parse_hex_alloc(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
 
 fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void {
     var cwd = std.fs.cwd();
-    
+
     const bc_path = try std.fmt.allocPrint(allocator, "{s}/bytecode.txt", .{fixture_dir});
     defer allocator.free(bc_path);
     const cd_path = try std.fmt.allocPrint(allocator, "{s}/calldata.txt", .{fixture_dir});
@@ -71,9 +71,9 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
 
     const init_bytecode = try parse_hex_alloc(allocator, bc_text);
     defer allocator.free(init_bytecode);
-    
+
     const cd_trimmed = std.mem.trim(u8, cd_text, &std.ascii.whitespace);
-    
+
     // Parse calldata - handle empty case "0x" or just whitespace
     const calldata = if (std.mem.eql(u8, cd_trimmed, "0x") or cd_trimmed.len == 0)
         try allocator.alloc(u8, 0)
@@ -87,7 +87,7 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
     // Setup database
     var database = evm.Database.init(allocator);
     defer database.deinit();
-    
+
     // Set up caller with large balance
     try database.set_account(caller.bytes, .{
         .balance = std.math.maxInt(u256),
@@ -99,8 +99,8 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
     // Setup block info and transaction context
     const block_info = evm.BlockInfo{
         .chain_id = 1,
-        .number = 20_000_000,  // Ensure after all fork blocks
-        .timestamp = 1_800_000_000,  // Ensure after Shanghai
+        .number = 20_000_000, // Ensure after all fork blocks
+        .timestamp = 1_800_000_000, // Ensure after Shanghai
         .difficulty = 0,
         .gas_limit = 1_000_000_000,
         .coinbase = primitives.ZERO_ADDRESS,
@@ -118,48 +118,40 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
     };
 
     // Create EVM instance
-    var evm_instance = try DefaultEvm.init(
-        allocator,
-        &database,
-        block_info,
-        tx_context,
-        0, // gas_price
+    var evm_instance = try DefaultEvm.init(allocator, &database, block_info, tx_context, 0, // gas_price
         caller // origin
     );
     defer evm_instance.deinit();
-    
+
     // Check if this is deployment bytecode or runtime bytecode
     // Deployment bytecode typically starts with 0x6080604052 (PUSH1 0x80 PUSH1 0x40 MSTORE)
-    const is_deployment_code = init_bytecode.len > 4 and 
-        init_bytecode[0] == 0x60 and init_bytecode[1] == 0x80 and 
+    const is_deployment_code = init_bytecode.len > 4 and
+        init_bytecode[0] == 0x60 and init_bytecode[1] == 0x80 and
         init_bytecode[2] == 0x60 and init_bytecode[3] == 0x40;
-    
+
     log.info("Testing fixture: {s}", .{fixture_dir});
-    log.info("  Bytecode type: {s} ({} bytes)", .{ 
-        if (is_deployment_code) "deployment" else "runtime", 
-        init_bytecode.len 
-    });
-    
+    log.info("  Bytecode type: {s} ({} bytes)", .{ if (is_deployment_code) "deployment" else "runtime", init_bytecode.len });
+
     var contract_address: primitives.Address = undefined;
     var runtime_code: []const u8 = undefined;
     var runtime_code_owned: ?[]u8 = null;
     defer if (runtime_code_owned) |code| allocator.free(code);
-    
+
     if (is_deployment_code) {
         log.info("  Deploying contract via CREATE...", .{});
-        
+
         // Deploy the contract using CREATE
         const deploy_params = evm.CallParams{
             .create = .{
                 .caller = caller,
                 .value = 0,
                 .init_code = init_bytecode,
-                .gas = 500_000_000,  // High gas for deployment
+                .gas = 500_000_000, // High gas for deployment
             },
         };
-        
+
         std.debug.print("Deploying contract with {} bytes of init code\n", .{init_bytecode.len});
-        
+
         // Deploy with regular EVM execution
         var deploy_result = evm_instance.call(deploy_params);
         defer deploy_result.deinit(allocator);
@@ -175,18 +167,18 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
             }
             return error.DeploymentFailed;
         }
-        
+
         // Get the deployed contract address (deterministic based on caller + nonce)
         contract_address = primitives.Address.get_contract_address(caller, 0);
-        
+
         // The output of deployment is the runtime code
         runtime_code_owned = try allocator.alloc(u8, deploy_result.output.len);
         @memcpy(runtime_code_owned.?, deploy_result.output);
         runtime_code = runtime_code_owned.?;
-        
+
         log.info("  ✅ Contract deployed to: {x}", .{contract_address.bytes});
         log.info("  Runtime code size: {} bytes", .{runtime_code.len});
-        
+
         // Update database with the deployed contract
         const code_hash = try database.set_code(runtime_code);
         try database.set_account(contract_address.bytes, .{
@@ -201,9 +193,9 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
         // Not deployment bytecode, use directly as runtime code
         contract_address = try primitives.Address.fromHex("0xc0de000000000000000000000000000000000000");
         runtime_code = init_bytecode;
-        
+
         log.info("  Using bytecode as runtime code directly", .{});
-        
+
         // Deploy runtime code to database
         const code_hash = try database.set_code(runtime_code);
         try database.set_account(contract_address.bytes, .{
@@ -215,24 +207,24 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
 
         // Contract code is already set in database
     }
-    
+
     // Now execute with calldata if provided
     if (calldata.len > 0) {
         log.info("  Executing with calldata ({} bytes)...", .{calldata.len});
         if (calldata.len >= 4) {
             log.info("  Function selector: 0x{x:0>8}", .{std.mem.readInt(u32, calldata[0..4], .big)});
         }
-        
+
         const call_params = evm.CallParams{
             .call = .{
                 .caller = caller,
                 .to = contract_address,
                 .value = 0,
                 .input = calldata,
-                .gas = 100_000_000,  // High gas for execution
+                .gas = 100_000_000, // High gas for execution
             },
         };
-        
+
         // Execute with regular EVM execution
         var result = evm_instance.call(call_params);
         defer result.deinit(allocator);
@@ -244,7 +236,7 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
             }
             return error.ExecutionFailed;
         }
-        
+
         log.info("  ✅ Execution successful, gas used: {}", .{100_000_000 - result.gas_left});
         if (result.output.len > 0) {
             log.info("  Output length: {} bytes", .{result.output.len});
@@ -255,7 +247,7 @@ fn run_fixture_test(allocator: std.mem.Allocator, fixture_dir: []const u8) !void
     } else {
         log.info("  No calldata provided, skipping execution phase", .{});
     }
-    
+
     log.info("✅ Fixture {s} passed differential testing", .{fixture_dir});
 }
 

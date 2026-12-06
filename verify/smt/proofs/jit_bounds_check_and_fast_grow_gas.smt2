@@ -106,7 +106,7 @@
 ;;   |     try cg.b(rejoin);
 ;;   |     cg.bind(fallback);
 ;;   | }
-;; --- src/jit/x86_64_codegen.zig:1117 (emitMemFastGrow)
+;; --- src/jit/x86_64_codegen.zig:1214 (emitMemFastGrow)
 ;;   |     fn emitMemFastGrow(self: *Codegen) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         const max_inline_off: u64 = 0x10_0000;

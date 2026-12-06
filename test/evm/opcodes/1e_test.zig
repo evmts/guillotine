@@ -84,7 +84,7 @@ test "CLZ opcode Osaka values, gas and Prague rejection" {
 }
 
 test "CLZ metadata and fork registry" {
-    try std.testing.expectEqual(@as(u8, 0x1e), @intFromEnum(evm.Opcode.CLZ));
+    try std.testing.expectEqual(@as(u8, 0x1e), @backingInt(evm.Opcode.CLZ));
     try std.testing.expect(evm.Opcode.CLZ.isBitwise());
     const info = evm.OpcodeData.OPCODE_INFO[0x1e];
     try std.testing.expectEqual(@as(u16, 5), info.gas_cost);

@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/eips_and_hardforks/eips.zig:846 (countZeroBytesNeon)
+;; --- src/eips_and_hardforks/eips.zig:813 (countZeroBytesNeon)
 ;;   |     fn countZeroBytesNeon(input: []const u8) usize {
 ;;   |         const Vec = @Vector(16, u8);
 ;;   |         const zeroes: Vec = @splat(0);

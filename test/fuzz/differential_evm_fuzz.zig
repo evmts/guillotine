@@ -269,21 +269,21 @@ fn buildStructuredProgram(allocator: std.mem.Allocator, mode: u8, bytes: []const
                     },
                     1 => { // STATICCALL CONTRACT_B (must reject SSTORE/LOG/CREATE!)
                         try out.appendSlice(allocator, &.{
-                            0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00,
+                            0x60, 0x20,                 0x60, 0x00, 0x60, 0x04, 0x60, 0x00,
                             0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xfa, 0x60, 0x00,
                             0x52,
                         });
                     },
                     2 => { // DELEGATECALL CONTRACT_B
                         try out.appendSlice(allocator, &.{
-                            0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00,
+                            0x60, 0x20,                 0x60, 0x00, 0x60, 0x04, 0x60, 0x00,
                             0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf4, 0x60, 0x00,
                             0x52,
                         });
                     },
                     3 => { // CALLCODE CONTRACT_B
                         try out.appendSlice(allocator, &.{
-                            0x60, 0x20, 0x60, 0x00, 0x60, 0x04, 0x60, 0x00,
+                            0x60, 0x20, 0x60, 0x00,                 0x60, 0x04, 0x60, 0x00,
                             0x60, 0x00, 0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf2,
                             0x60, 0x00, 0x52,
                         });
@@ -834,26 +834,29 @@ pub fn fuzzTransientStorageMultiContract(_: void, input: []const u8) !void {
             },
             3 => { // DELEGATECALL CONTRACT_B (shares CONTRACT_A's transient storage!)
                 try code_a.appendSlice(allocator, &.{
-                    0x60, arg, 0x60, 0x00, 0x53,
-                    0x60, 0x20, 0x60, 0x20, 0x60, 0x01, 0x60, 0x00,
+                    0x60, arg,  0x60, 0x00, 0x53,
+                    0x60, 0x20, 0x60, 0x20, 0x60,
+                    0x01, 0x60, 0x00,
                     0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf4, // DELEGATECALL
-                    0x60, 0x40, 0x52,
+                    0x60, 0x40,                 0x52,
                 });
             },
             4 => { // CALLCODE CONTRACT_B (shares CONTRACT_A's transient storage!)
                 try code_a.appendSlice(allocator, &.{
-                    0x60, arg, 0x60, 0x00, 0x53,
-                    0x60, 0x20, 0x60, 0x20, 0x60, 0x01, 0x60, 0x00,
+                    0x60, arg,  0x60, 0x00, 0x53,
+                    0x60, 0x20, 0x60, 0x20, 0x60,
+                    0x01, 0x60, 0x00,
                     0x60, 0x00, 0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf2, // CALLCODE
                     0x60, 0x40, 0x52,
                 });
             },
             5 => { // STATICCALL CONTRACT_B (TSTORE inside must fail; TLOAD must succeed!)
                 try code_a.appendSlice(allocator, &.{
-                    0x60, arg, 0x60, 0x00, 0x53,
-                    0x60, 0x20, 0x60, 0x20, 0x60, 0x01, 0x60, 0x00,
+                    0x60, arg,  0x60, 0x00, 0x53,
+                    0x60, 0x20, 0x60, 0x20, 0x60,
+                    0x01, 0x60, 0x00,
                     0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xfa, // STATICCALL
-                    0x60, 0x40, 0x52,
+                    0x60, 0x40,                 0x52,
                 });
             },
             else => { // Read slots 0..3 into mem[0..128]
@@ -924,7 +927,7 @@ pub fn fuzzCreate2SelfDestructMultiFork(_: void, input: []const u8) !void {
     if ((flags & 1) != 0) {
         try code_a.appendSlice(allocator, &.{
             0x60, salt_byte, 0x60, 0x0c, 0x60, 0x14, 0x60, 0x00, 0xf5, // CREATE2 collision -> must return 0!
-            0x60, 0x60, 0x52,
+            0x60, 0x60,      0x52,
         });
     }
 
@@ -941,9 +944,8 @@ pub fn fuzzCreate2SelfDestructMultiFork(_: void, input: []const u8) !void {
     // 4. Call pre-existing CONTRACT_B (which executes SELFDESTRUCT: destroyed in SHANGHAI, kept in CANCUN/OSAKA!)
     if ((flags & 4) != 0) {
         try code_a.appendSlice(allocator, &.{
-            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
-            0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf1,
-            0x50,
+            0x60, 0x00,                 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
+            0x60, CONTRACT_B.bytes[19], 0x61, 0xc3, 0x50, 0xf1, 0x50,
         });
     }
 
@@ -951,7 +953,7 @@ pub fn fuzzCreate2SelfDestructMultiFork(_: void, input: []const u8) !void {
     if ((flags & 8) != 0) {
         try code_a.appendSlice(allocator, &.{
             0x60, salt_byte, 0x60, 0x0c, 0x60, 0x14, 0x60, 0x00, 0xf5,
-            0x60, 0x80, 0x52,
+            0x60, 0x80,      0x52,
         });
     }
 
