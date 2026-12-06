@@ -11,7 +11,7 @@ Reproducible, in-process cross-EVM benchmark harness comparing **Guillotine** ag
    - **Warm steady-state:** Bytecode is pre-loaded/analyzed where supported; every measured transaction starts from an identical clean pre-state snapshot (zero state accumulation).
    - **Cold first-run:** Every sample starts from a fresh EVM instance with raw unanalyzed bytecode (empty dispatch/jumpdest caches), fairly capturing upfront analysis cost on short-lived contracts such as Seaport.
 5. **Strict tier separation for JIT compilers:** Native compilers (`guillotine-jit`, `evm2-jit`, `revmc`) are reported in their own Tier 2 table showing **both** one-time compile time and warm execution time, and explicitly flagging when a JIT falls back to its interpreter.
-6. **Comparable native compiler optimization:** Zig (`-OReleaseFast`, native CPU), Rust (`opt-level=3`, `lto=thin`, `codegen-units=1`, `panic=abort`, `-C target-cpu=native`), C++ `evmone` (`-O3 -mcpu=native` + libsecp256k1), Go (`go build`).
+6. **Comparable native compiler optimization:** Zig (`-OReleaseFast`, native CPU, ReleaseFast C/Rust crypto deps by default), Rust (`opt-level=3`, `lto=fat`, `codegen-units=1`, `panic=abort`, `-C target-cpu=native`), C++ `evmone` (`-O3 -mcpu=native` + libsecp256k1), Go (`go build`).
 7. **Geometric means, not arithmetic averages:** Category and overall speedups use the geometric mean of per-workload ratios so one long-running workload (`snailtracer`) cannot dominate the aggregate score.
 
 ## Quick Start

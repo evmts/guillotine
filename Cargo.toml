@@ -14,16 +14,16 @@ ark-bls12-381 = "0.6.0"
 [profile.release]
 # Match the crypto and benchmark crates for native performance
 opt-level = 3
-lto = false  # Disabled for faster compilation
-# codegen-units = 1  # Allow multiple units for parallel compilation
+lto = "fat"
+codegen-units = 1
 panic = "unwind"
 
 [profile.release-fast]
 # Optimize for speed when fastest flag is used
 inherits = "release"
 opt-level = 3
-lto = false  # Disabled for faster compilation
-# codegen-units = 1  # Allow multiple units for parallel compilation
+lto = "fat"
+codegen-units = 1
 panic = "unwind"
 
 [profile.dev]

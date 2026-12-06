@@ -35,6 +35,6 @@ pub fn createBn254Library(
         lib.use_lld = false;
         lib.root_module.linkSystemLibrary("unwind", .{});
     }
-    lib.step.dependOn(workspace_build_step orelse foundry.createRustBuildStep(b, triple, optimize));
+    lib.step.dependOn(workspace_build_step orelse foundry.createCargoBuildStep(b, triple, optimize, "bn254_wrapper"));
     return lib;
 }

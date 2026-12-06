@@ -151,8 +151,8 @@ def main():
                 for index, mask in enumerate(candidates):
                     prefix = Path(directory) / str(index)
                     names = build_option(mask)
-                    subprocess.run([args.zig, "build", "bench-blocks-build", "--prefix", prefix,
-                                    "-Devm-fusion-mask=" + names], check=True)
+                    subprocess.run([args.zig, "build", "bench-blocks-build", "-Doptimize=ReleaseFast",
+                                    "--prefix", prefix, "-Devm-fusion-mask=" + names], check=True)
                     binaries[mask] = prefix / "bin" / "guillotine-bench-blocks"
             for i in range(args.repeats):
                 for mask in candidates[i % len(candidates):] + candidates[:i % len(candidates)]:

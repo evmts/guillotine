@@ -6,6 +6,9 @@ pub fn createCKzgLibrary(
     optimize: std.builtin.OptimizeMode,
     blst_lib: *std.Build.Step.Compile,
 ) *std.Build.Step.Compile {
+    // Always optimize C crypto (c-kzg-4844) even when the root Zig graph defaults to Debug.
+    const c_optimize: std.builtin.OptimizeMode = if (optimize == .debug) .fast else optimize;
+
     // Build c-kzg-4844 from source
     const lib = b.addLibrary(.{
         .name = "c-kzg-4844",
@@ -13,7 +16,7 @@ pub fn createCKzgLibrary(
         .use_llvm = true, // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
         .root_module = b.createModule(.{
             .target = target,
-            .optimize = optimize,
+            .optimize = c_optimize,
         }),
     });
 

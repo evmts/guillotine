@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "blocks-evm2-jit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30", default-features = false, features = ["std", "map-foldhash", "parse", "asm-keccak", "gmp", "secp256k1", "blst", "portable", "bn254-mcl", "p256-aws-lc-rs", "nightly"] }
+alloy-consensus = { version = "2", default-features = false }
+alloy-eips = { version = "2", default-features = false }
+alloy-primitives = { version = "1.6", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+evm2-jit-runtime = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30", features = ["llvm", "asm-keccak"] }
+mimalloc = { version = "0.1", default-features = false, optional = true }
+tikv-jemallocator = { version = "0.7", optional = true }
+
+[build-dependencies]
+evm2-jit-build = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30" }
+
+[features]
+default = ["mimalloc", "emptydb", "kc"]
+mimalloc = ["dep:mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+emptydb = []
+kc = ["alloy-primitives/keccak-cache-global"]
+kc21 = ["kc"]
+profgen = []
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = "fat"
+codegen-units = 1

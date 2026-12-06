@@ -200,6 +200,32 @@ fn createLibAndExeModules(
     return .{ .lib_mod = lib_mod, .exe_mod = exe_mod };
 }
 
+pub fn createBenchEvmModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    build_options_mod: *std.Build.Module,
+    primitives_dep: *std.Build.Dependency,
+    bn254_lib: ?*std.Build.Step.Compile,
+) *std.Build.Module {
+    const omit_frame_pointer: ?bool = if (optimize == .fast or optimize == .small) true else null;
+    const evm_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .omit_frame_pointer = omit_frame_pointer,
+    });
+    evm_mod.addImport("voltaire", primitives_dep.module("voltaire"));
+    evm_mod.addImport("crypto", primitives_dep.module("crypto"));
+    evm_mod.addImport("precompiles", primitives_dep.module("precompiles"));
+    evm_mod.addImport("build_options", build_options_mod);
+    if (bn254_lib) |bn254| {
+        evm_mod.linkLibrary(bn254);
+        evm_mod.addIncludePath(b.path("lib/ark"));
+    }
+    return evm_mod;
+}
+
 test "createModules builder function is exported" {
     try std.testing.expect(@typeInfo(@TypeOf(createModules)) == .@"fn");
 }

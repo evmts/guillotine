@@ -116,10 +116,22 @@ name=guillotine-bench-blocks
 step() { printf '\n== %s\n' "$*"; }
 
 # zig_build <prefix> <args...>: one `zig build bench-blocks-build` into its own prefix.
+# Default to -Doptimize=ReleaseFast so every C/Rust dependency (blst, c-kzg-4844,
+# bn254_wrapper) builds optimized unless the caller explicitly overrides -Doptimize=.
 zig_build() {
     local prefix="$1"
     shift
-    "$zig" build bench-blocks-build --prefix "$prefix" "$@" ${zig_args[@]+"${zig_args[@]}"}
+    local has_opt=0 arg
+    for arg in "$@" ${zig_args[@]+"${zig_args[@]}"}; do
+        case "$arg" in
+            -Doptimize=*) has_opt=1 ;;
+        esac
+    done
+    if [ "$has_opt" = 0 ]; then
+        "$zig" build bench-blocks-build -Doptimize=ReleaseFast --prefix "$prefix" "$@" ${zig_args[@]+"${zig_args[@]}"}
+    else
+        "$zig" build bench-blocks-build --prefix "$prefix" "$@" ${zig_args[@]+"${zig_args[@]}"}
+    fi
 }
 
 # replay <binary> <label> <runner args...>: run the training bundle and require

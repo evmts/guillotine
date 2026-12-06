@@ -497,17 +497,30 @@ pub fn build(b: *std.Build) void {
 
     // JIT compile-side benchmark (emitted size, compile time, peak temporary
     // allocation, cache lookup). Portable: it never executes the emitted code.
+    // Default to ReleaseFast when the caller omits -Doptimize (one-off debug
+    // runs can still pass -Doptimize=ReleaseSafe or inspect test-jit).
+    const jit_bench_opt: std.builtin.OptimizeMode = if (optimize == .debug) .fast else optimize;
+    const jit_bench_mod = if (jit_bench_opt == optimize) jit_mod else blk: {
+        const mod = b.createModule(.{
+            .root_source_file = b.path("src/jit/root.zig"),
+            .target = target,
+            .optimize = jit_bench_opt,
+        });
+        mod.addImport("build_options", options_mod);
+        if (llvm_link) |link| link.apply(mod);
+        break :blk mod;
+    };
     const jit_bench = b.addExecutable(.{
         .name = "guillotine-jit-bench",
         .root_module = b.createModule(.{
             .root_source_file = b.path("test/jit/bench.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = jit_bench_opt,
         }),
         .use_llvm = true,
     });
-    jit_bench.root_module.addImport("jit", jit_mod);
-    const jit_bench_step = b.step("bench-jit", "Run the JIT compile-side benchmark (use -Doptimize=ReleaseFast)");
+    jit_bench.root_module.addImport("jit", jit_bench_mod);
+    const jit_bench_step = b.step("bench-jit", "Run the JIT compile-side benchmark (ReleaseFast by default)");
     jit_bench_step.dependOn(&b.addRunArtifact(jit_bench).step);
     const jit_bench_tests = b.addTest(.{
         .name = "jit-bench-tests",
@@ -1148,9 +1161,21 @@ pub fn build(b: *std.Build) void {
     // The benchmark links a host-built Rust crypto archive, so they exist only for
     // native builds; `-Dtarget=` cross builds (release prebuilds) skip them.
     if (target.query.isNative()) {
+        // Benchmarks always link ReleaseFast native C/Rust dependencies (voltaire blst,
+        // c-kzg-4844, bn254_wrapper) even when the root `zig build` omits -Doptimize=ReleaseFast.
+        const bench_evm_fast = if (optimize == .fast) modules.evm_mod else blk: {
+            const fast_primitives = b.dependency("voltaire", .{ .target = target, .optimize = .fast });
+            const fast_rust_step = lib_build.FoundryLib.createCargoBuildStep(b, rust_target, .fast, "bn254_wrapper");
+            const fast_bn254 = lib_build.Bn254Lib.createBn254Library(b, target, .fast, .{ .enable_tracy = false }, fast_rust_step, rust_target);
+            const fast_evm = Modules.createBenchEvmModule(b, target, .fast, options_mod, fast_primitives, fast_bn254);
+            fast_evm.addImport("nitro_brotli", encoder);
+            if (llvm_link) |link| link.apply(fast_evm);
+            break :blk fast_evm;
+        };
         _ = bench_step.addBenchSteps(b, .{
             .target = target,
             .evm = modules.evm_mod,
+            .evm_fast = bench_evm_fast,
             .optimize = .fast,
             .blocks = .{
                 .emit_relocs = b.option(bool, "bench-emit-relocs", "Link guillotine-bench-blocks with --emit-relocs (llvm-bolt input)") orelse false,

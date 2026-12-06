@@ -97,6 +97,9 @@ $ ./zig-out/bin/guillotine-bench-tier3 --iterations 15
 
 A default `node bench/blocks/run-all.mjs` reports a missing evm2 variant as unavailable, like any other engine. `node bench/blocks/run-all.mjs --engines evm2,evm2-nightly` runs the evm2 pair only and exits 1 unless both variants pass. It verifies the bundle SHA-256 and both runners verify each receipt's transaction status and gas. Each variant uses a separately built executable in `bench/blocks/bin/` with its own compiler and dispatch receipt. The command writes the leaderboard and adjacent evm2 time columns to Markdown, HTML and JSON under `bench/blocks/results/`. Use `--output-dir` to save a separate run.
 
-## PGO and BOLT build
+## PGO and BOLT builds
 
-`scripts/build-pgo-bolt.sh --train <bundle.json> --llvm <LLVM bin dir>` rebuilds `guillotine-bench-blocks` with LLVM profile-guided optimization and BOLT on Linux. Train on blocks you do not time, for example `--start 26497900 --count 100`. [docs/performance/PGO-BOLT.md](../../docs/performance/PGO-BOLT.md) has the pipeline, the measured gain and the build options (`-Dbench-emit-relocs`, `-Dbench-blocks-object`, `-Dbench-profile-runtime`, `-Dbench-keccak-cache`).
+Both Guillotine and `evm2` compile optimized by default (`ReleaseFast` + Fat-LTO + native CPU crypto for Guillotine benchmark steps; Fat-LTO + nightly TCO + `mimalloc` + tuned `RuntimeTuning` for `evm2`).
+
+- **Guillotine:** `scripts/build-pgo-bolt.sh --train <bundle.json> --llvm <LLVM bin dir>` rebuilds `guillotine-bench-blocks` (`-Doptimize=ReleaseFast` by default) with LLVM profile-guided optimization and BOLT on Linux. Train on blocks you do not time, for example `--start 26497900 --count 100`. [docs/performance/PGO-BOLT.md](../../docs/performance/PGO-BOLT.md) has the pipeline, the measured gain and the build options (`-Dbench-emit-relocs`, `-Dbench-blocks-object`, `-Dbench-profile-runtime`, `-Dbench-keccak-cache`).
+- **`evm2` LLVM 23 JIT:** `scripts/build-evm2-pgo-bolt.sh --train <bundle.json> --llvm <LLVM 23 prefix>` builds unmodified upstream `alloy-rs/evm2` (`bench/blocks/runners/evm2-jit/`) with nightly TCO, Fat-LTO, `mimalloc`, `emptydb`, cold-started `KC 2^17`, tuned `RuntimeTuning` (`event_drain_interval=1ms`, `channel_capacity=131072`, `jit_hot_threshold=64`, `OptimizationLevel::Default`), execution-focused OOS PGO, and balanced OOS BOLT.

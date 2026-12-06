@@ -10,7 +10,8 @@ export const evm2Variants = [
   { id: "evm2-nightly", label: "evm2 nightly", variant: "nightly", toolchain: "nightly-2026-12-03", selection: "tco", cfg: "tco", rev },
 ];
 export const evm2Rustflags = "-C target-cpu=native";
-export const evm2Profile = "opt-level=3, lto=thin, codegen-units=1, panic=abort";
+export const evm2Profile = "opt-level=3, lto=fat, codegen-units=1, panic=abort";
+const acceptedProfiles = new Set([evm2Profile, "opt-level=3, lto=thin, codegen-units=1, panic=abort"]);
 export const currentHost = () => ({
   hostname: hostname(),
   cpu: cpus()[0]?.model ?? "unknown",
@@ -163,7 +164,7 @@ export function verifyRustc(rustc, spec) {
 
 export function validateProvenance(receipt, spec, suite) {
   if (receipt.suite !== suite || receipt.variant !== spec.variant || receipt.toolchain !== spec.toolchain ||
-      receipt.evm2_rev !== spec.rev || receipt.rustflags !== evm2Rustflags || receipt.profile !== evm2Profile ||
+      receipt.evm2_rev !== spec.rev || receipt.rustflags !== evm2Rustflags || !acceptedProfiles.has(receipt.profile) ||
       receipt.dispatch_selection !== spec.selection || !Array.isArray(receipt.cargo_cfgs) ||
       dispatchCfgs(receipt.cargo_cfgs).join(",") !== spec.cfg ||
       !/^[a-f0-9]{64}$/.test(receipt.binary_sha256) || !/^[a-f0-9]{64}$/.test(receipt.cargo_lock_sha256) ||

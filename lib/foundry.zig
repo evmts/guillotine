@@ -69,26 +69,45 @@ pub fn createFoundryLibrary(
     if (rust_build_step) |step| {
         foundry_lib.step.dependOn(step);
     } else {
-        foundry_lib.step.dependOn(createRustBuildStep(b, rust_target, optimize));
+        foundry_lib.step.dependOn(createCargoBuildStep(b, rust_target, optimize, null));
     }
 
     return foundry_lib;
 }
 
-pub fn createRustBuildStep(b: *std.Build, requested: ?[]const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step {
+pub fn createCargoBuildStep(b: *std.Build, requested: ?[]const u8, optimize: std.builtin.OptimizeMode, package: ?[]const u8) *std.Build.Step {
     _ = requested;
     const rust_target = rustTarget(b, selectedTarget(b));
-    const rust_build = b.step("build-rust-workspace", "Build Rust workspace libraries");
 
     const cargo_build = b.addSystemCommand(&.{
         "cargo",
         "build",
-        "--workspace",
-        "--locked",
     });
+    if (package) |pkg| {
+        cargo_build.addArgs(&.{ "-p", pkg });
+    } else {
+        cargo_build.addArg("--workspace");
+    }
+    cargo_build.addArg("--locked");
     // The workspace and its `target/` outputs (read back through `b.path`) live in
     // this package's root, which is not the process cwd when Guillotine is a dependency.
     cargo_build.setCwd(b.path("."));
+
+    // Native optimized builds target the host CPU by default; set GUILLOTINE_PORTABLE_RUST=1
+    // or pass `-C target-cpu=...` in RUSTFLAGS for portable one-off builds.
+    if (rust_target == null and optimize != .debug) {
+        const portable = b.graph.environ_map.get("GUILLOTINE_PORTABLE_RUST");
+        if (portable == null or !std.mem.eql(u8, portable.?, "1")) {
+            const existing = b.graph.environ_map.get("RUSTFLAGS");
+            if (existing == null or std.mem.indexOf(u8, existing.?, "target-cpu=") == null) {
+                const flags = if (existing) |prev|
+                    b.fmt("{s} -C target-cpu=native", .{prev})
+                else
+                    "-C target-cpu=native";
+                cargo_build.setEnvironmentVariable("RUSTFLAGS", flags);
+            }
+        }
+    }
 
     // Map Zig optimize modes to Rust build profiles
     switch (optimize) {
@@ -114,7 +133,12 @@ pub fn createRustBuildStep(b: *std.Build, requested: ?[]const u8, optimize: std.
         cargo_build.addArg(target_triple);
     }
 
-    rust_build.dependOn(&cargo_build.step);
+    return &cargo_build.step;
+}
+
+pub fn createRustBuildStep(b: *std.Build, requested: ?[]const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step {
+    const rust_build = b.step("build-rust-workspace", "Build Rust workspace libraries");
+    rust_build.dependOn(createCargoBuildStep(b, requested, optimize, null));
     return rust_build;
 }
 

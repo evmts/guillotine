@@ -23,5 +23,5 @@ hex = "0.4"
 [profile.release]
 opt-level = 3
 panic = "abort"
-lto = "thin"
+lto = "fat"
 codegen-units = 1

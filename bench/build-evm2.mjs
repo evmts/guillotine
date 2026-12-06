@@ -45,7 +45,7 @@ function build(suite, runner, spec) {
   const messages = run([
     "cargo", "build", "--locked", "--release", "--no-default-features", "--manifest-path", manifest,
     "--target", hostTarget, "--target-dir", target, "--message-format=json-render-diagnostics",
-    "--config", "profile.release.opt-level=3", "--config", 'profile.release.lto="thin"',
+    "--config", "profile.release.opt-level=3", "--config", 'profile.release.lto="fat"',
     "--config", "profile.release.codegen-units=1", "--config", 'profile.release.panic="abort"',
   ]).trim().split("\n").map((line) => JSON.parse(line));
   const cfgs = verifyCargoDispatch(metadata, messages, spec);

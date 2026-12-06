@@ -23,5 +23,5 @@ jit = ["dep:evm2-jit-context", "dep:evm2-jit-llvm", "dep:evm2-jit-runtime"]
 [profile.release]
 opt-level = 3
 panic = "abort"
-lto = "thin"
+lto = "fat"
 codegen-units = 1

@@ -7,6 +7,10 @@ pub fn createBlstLibrary(
 ) *std.Build.Step.Compile {
     const is_wasm = target.result.cpu.arch == .wasm32 or target.result.cpu.arch == .wasm64;
 
+    // Always optimize C crypto (blst) unless an explicit non-debug mode was requested;
+    // unoptimized -O0 server.c destroys BLS12-381 and KZG performance in both benches and tests.
+    const c_optimize: std.builtin.OptimizeMode = if (optimize == .debug) .fast else optimize;
+
     // Build blst library
     const lib = b.addLibrary(.{
         .name = "blst",
@@ -14,7 +18,7 @@ pub fn createBlstLibrary(
         .use_llvm = true, // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
         .root_module = b.createModule(.{
             .target = target,
-            .optimize = optimize,
+            .optimize = c_optimize,
         }),
     });
 

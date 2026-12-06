@@ -4,6 +4,10 @@ const microarch_step = @import("microarch_step.zig");
 pub const Options = struct {
     target: std.Build.ResolvedTarget,
     evm: *std.Build.Module,
+    /// Pre-optimized EVM module graph whose C/Rust static dependencies (blst,
+    /// c-kzg-4844, bn254_wrapper) were also built in ReleaseFast. Falls back to
+    /// `evm` when omitted.
+    evm_fast: ?*std.Build.Module = null,
     loop_evm: ?*std.Build.Module = null,
     native_archive: ?std.Build.LazyPath = null,
     optimize: std.builtin.OptimizeMode = .fast,
@@ -63,7 +67,8 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     });
     var copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
     defer copies.deinit();
-    const evm = optimized(b, options.evm, options.optimize, archive, &copies);
+    const fast_source = options.evm_fast orelse options.evm;
+    const evm = optimized(b, fast_source, options.optimize, archive, &copies);
     module.addImport("guillotine", evm);
     module.addImport("guillotine_loop", if (options.loop_evm) |loop| optimized(b, loop, options.optimize, archive, &copies) else evm);
     module.addImport("bench_options", config.createModule());
@@ -229,7 +234,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     // In-process Rust benchmark suite bridges (ReleaseFast + ReleaseSafe)
     var safe_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
     defer safe_copies.deinit();
-    const evm_safe = optimized(b, options.evm, .safe, archive, &safe_copies);
+    const evm_safe = optimized(b, fast_source, .safe, archive, &safe_copies);
 
     const rust_bridge_fast_mod = b.createModule(.{
         .root_source_file = directory.path(b, "rust-suite/guillotine_bridge.zig"),
@@ -1317,6 +1322,17 @@ fn objectModule(b: *std.Build, source: *std.Build.Module, object: std.Build.Lazy
 fn nativeArchive(b: *std.Build, directory: std.Build.LazyPath, repository: std.Build.LazyPath, target: std.Build.ResolvedTarget) std.Build.LazyPath {
     if (!target.query.isNativeOs() or !target.query.isNativeAbi()) @panic("supply a target-specific native_archive for cross-compiled benchmarks");
     const cargo = b.addSystemCommand(&.{ "cargo", "build", "--release", "--locked", "--manifest-path" });
+    const portable = b.graph.environ_map.get("GUILLOTINE_PORTABLE_RUST");
+    if (portable == null or !std.mem.eql(u8, portable.?, "1")) {
+        const existing = b.graph.environ_map.get("RUSTFLAGS");
+        if (existing == null or std.mem.indexOf(u8, existing.?, "target-cpu=") == null) {
+            const flags = if (existing) |prev|
+                b.fmt("{s} -C target-cpu=native", .{prev})
+            else
+                "-C target-cpu=native";
+            cargo.setEnvironmentVariable("RUSTFLAGS", flags);
+        }
+    }
     cargo.addFileArg(directory.path(b, "native/Cargo.toml"));
     cargo.addFileInput(directory.path(b, "native/Cargo.lock"));
     for ([_][]const u8{ "lib.rs", "bn254_wrapper.rs", "keccak_wrapper.rs", "p256_wrapper.rs" }) |file|
