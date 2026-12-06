@@ -98,9 +98,10 @@ pub const DiffResult = union(enum) {
 
 /// Returns the executable prefix length of `code`, stripping a trailing
 /// Solidity CBOR metadata suffix only when it is mathematically unreachable:
-/// 1. Preceded immediately by an unconditional control-flow terminator
-///    (`STOP`, `JUMP`, `RETURN`, `REVERT`, `INVALID`), so execution cannot
-///    fall through into the tail.
+/// 1. `meta_start - 1` is proven by linear instruction decoding from `pc = 0`
+///    to be a genuine opcode boundary (never a `PUSH` immediate byte) AND an
+///    unconditional control-flow terminator (`STOP`, `JUMP`, `RETURN`,
+///    `REVERT`, `INVALID`), so execution cannot fall through into the tail.
 /// 2. Contains zero `0x5b` (`JUMPDEST`) bytes anywhere in the tail, so no
 ///    static or dynamic `JUMP`/`JUMPI` can ever legally target it.
 pub fn safeExecutableLen(code: []const u8) usize {
@@ -118,6 +119,20 @@ pub fn safeExecutableLen(code: []const u8) usize {
     };
     if (!is_terminator) return code.len;
     if (std.mem.indexOfScalar(u8, code[meta_start..], 0x5B) != null) return code.len;
+    // Verify via forward decoding from pc = 0 that `meta_start - 1` is a real
+    // opcode boundary and not an immediate byte inside a preceding PUSH1..PUSH32.
+    var pc: usize = 0;
+    var last_op_pc: usize = 0;
+    while (pc < meta_start) {
+        last_op_pc = pc;
+        const op = code[pc];
+        if (op >= 0x60 and op <= 0x7F) {
+            pc += 1 + @as(usize, op - 0x5F);
+        } else {
+            pc += 1;
+        }
+    }
+    if (pc != meta_start or last_op_pc != meta_start - 1) return code.len;
     return meta_start;
 }
 
@@ -815,6 +830,19 @@ test "safeExecutableLen strips unreachable Solidity CBOR metadata but rejects me
     var non_term = clean;
     non_term[9] = 0x01;
     try testing.expectEqual(@as(usize, 44), safeExecutableLen(&non_term));
+
+    // If `code[meta_start - 1]` is an immediate byte inside a PUSH instruction
+    // (e.g., PUSH2 0x01 0xFE at pc=7..9), execution falls through into pc=10!
+    // Must NOT strip reachable code.
+    var push_imm = clean;
+    @memcpy(push_imm[0..10], &[_]u8{ 0x60, 0x01, 0x60, 0x00, 0x52, 0x50, 0x50, 0x61, 0x01, 0xFE });
+    try testing.expectEqual(@as(usize, 44), safeExecutableLen(&push_imm));
+
+    // Also reject when a PUSH instruction straddles across `meta_start` itself
+    // (e.g., PUSH3 at pc=8..11 whose 2nd immediate byte at pc=9 is 0x00).
+    var push_straddle = clean;
+    @memcpy(push_straddle[0..10], &[_]u8{ 0x60, 0x01, 0x60, 0x00, 0x52, 0x50, 0x50, 0x50, 0x62, 0x00 });
+    try testing.expectEqual(@as(usize, 44), safeExecutableLen(&push_straddle));
 }
 
 test "ParamMask widens monotonically and stays sorted" {

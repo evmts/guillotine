@@ -19,8 +19,9 @@ pub fn execute(
         return error.InvalidInput;
     }
 
-    const k = input.len / 384;
-    const gas_cost = BASE_GAS + PER_PAIR_GAS * k;
+    const k: u64 = input.len / 384;
+    const pair_gas = std.math.mul(u64, PER_PAIR_GAS, k) catch return error.OutOfGas;
+    const gas_cost = std.math.add(u64, BASE_GAS, pair_gas) catch return error.OutOfGas;
 
     if (gas_limit < gas_cost) {
         return error.OutOfGas;
@@ -56,19 +57,14 @@ test "bls12_pairing - empty input is an error" {
 }
 
 test "bls12_pairing - single pair exact gas" {
-    // Single pair: G1 point (128 bytes) + G2 point (256 bytes) = 384 bytes
+    // Single pair of points at infinity: e(O, O) = 1 -> returns 32-byte 1.
     const input = @as([384]u8, @splat(0));
     const expected_gas = BASE_GAS + PER_PAIR_GAS;
-    const result = execute(std.testing.allocator, &input, expected_gas);
-
-    // Currently returns error.InvalidPairing due to stub implementation
-    if (result) |res| {
-        defer std.testing.allocator.free(res.output);
-        try std.testing.expectEqual(expected_gas, res.gas_used);
-        try std.testing.expectEqual(@as(usize, 32), res.output.len);
-    } else |err| {
-        try std.testing.expectEqual(error.InvalidPairing, err);
-    }
+    const res = try execute(std.testing.allocator, &input, expected_gas);
+    defer std.testing.allocator.free(res.output);
+    try std.testing.expectEqual(expected_gas, res.gas_used);
+    try std.testing.expectEqual(@as(usize, 32), res.output.len);
+    try std.testing.expectEqual(@as(u8, 1), res.output[31]);
 }
 
 test "bls12_pairing - single pair insufficient gas" {
@@ -79,35 +75,23 @@ test "bls12_pairing - single pair insufficient gas" {
 }
 
 test "bls12_pairing - two pairs exact gas" {
-    // Two pairs: 2 * 384 = 768 bytes
     const input = @as([768]u8, @splat(0));
     const expected_gas = BASE_GAS + 2 * PER_PAIR_GAS;
-    const result = execute(std.testing.allocator, &input, expected_gas);
-
-    // Currently returns error.InvalidPairing due to stub implementation
-    if (result) |res| {
-        defer std.testing.allocator.free(res.output);
-        try std.testing.expectEqual(expected_gas, res.gas_used);
-        try std.testing.expectEqual(@as(usize, 32), res.output.len);
-    } else |err| {
-        try std.testing.expectEqual(error.InvalidPairing, err);
-    }
+    const res = try execute(std.testing.allocator, &input, expected_gas);
+    defer std.testing.allocator.free(res.output);
+    try std.testing.expectEqual(expected_gas, res.gas_used);
+    try std.testing.expectEqual(@as(usize, 32), res.output.len);
+    try std.testing.expectEqual(@as(u8, 1), res.output[31]);
 }
 
 test "bls12_pairing - three pairs" {
-    // Three pairs: 3 * 384 = 1152 bytes
     const input = @as([1152]u8, @splat(0));
     const expected_gas = BASE_GAS + 3 * PER_PAIR_GAS;
-    const result = execute(std.testing.allocator, &input, expected_gas);
-
-    // Currently returns error.InvalidPairing due to stub implementation
-    if (result) |res| {
-        defer std.testing.allocator.free(res.output);
-        try std.testing.expectEqual(expected_gas, res.gas_used);
-        try std.testing.expectEqual(@as(usize, 32), res.output.len);
-    } else |err| {
-        try std.testing.expectEqual(error.InvalidPairing, err);
-    }
+    const res = try execute(std.testing.allocator, &input, expected_gas);
+    defer std.testing.allocator.free(res.output);
+    try std.testing.expectEqual(expected_gas, res.gas_used);
+    try std.testing.expectEqual(@as(usize, 32), res.output.len);
+    try std.testing.expectEqual(@as(u8, 1), res.output[31]);
 }
 
 test "bls12_pairing - invalid input length not multiple of 384" {
@@ -156,44 +140,85 @@ test "bls12_pairing - output format" {
 }
 
 test "bls12_pairing - large number of pairs gas calculation" {
-    // Test with 10 pairs
     const k: u64 = 10;
     const input = @as([(384 * k)]u8, @splat(0));
     const expected_gas = BASE_GAS + k * PER_PAIR_GAS;
 
-    const result = execute(std.testing.allocator, &input, expected_gas);
-
-    if (result) |res| {
-        defer std.testing.allocator.free(res.output);
-        try std.testing.expectEqual(expected_gas, res.gas_used);
-        try std.testing.expectEqual(@as(usize, 32), res.output.len);
-    } else |err| {
-        try std.testing.expectEqual(error.InvalidPairing, err);
-    }
+    const res = try execute(std.testing.allocator, &input, expected_gas);
+    defer std.testing.allocator.free(res.output);
+    try std.testing.expectEqual(expected_gas, res.gas_used);
+    try std.testing.expectEqual(@as(usize, 32), res.output.len);
+    try std.testing.expectEqual(@as(u8, 1), res.output[31]);
 }
 
-test "bls12_pairing - bilinearity property structure" {
-    // Test that we can create inputs for bilinearity testing
-    // e(aP, Q) should equal e(P, aQ)
-    // This test verifies input structure, actual bilinearity tested when implemented
+test "bls12_pairing - non-trivial bilinearity e(G1, G2) != 1 and e(a*G1, G2) * e(-G1, a*G2) == 1" {
+    const g1_msm = @import("bls12_g1_msm.zig");
+    const g2_msm = @import("bls12_g2_msm.zig");
+    const allocator = std.testing.allocator;
 
-    // Single pair for e(P, Q)
-    var pair1: [384]u8 = undefined;
-    @memset(&pair1, 0);
-    // G1 point P at pair1[0..128]
-    // G2 point Q at pair1[128..384]
+    const p_mod: u512 = 0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab;
+    const g1_x: u512 = 0x17f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb;
+    const g1_y: u512 = 0x08b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1;
+    const neg_g1_y: u512 = p_mod - g1_y;
 
-    const result1 = execute(std.testing.allocator, &pair1, BASE_GAS + PER_PAIR_GAS);
-    if (result1) |res| {
-        defer std.testing.allocator.free(res.output);
-        try std.testing.expectEqual(@as(usize, 32), res.output.len);
-    } else |err| {
-        try std.testing.expectEqual(error.InvalidPairing, err);
-    }
+    const g2_x0: u512 = 0x024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8;
+    const g2_x1: u512 = 0x13e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e;
+    const g2_y0: u512 = 0x0ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801;
+    const g2_y1: u512 = 0x0606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be;
+
+    var g1: [128]u8 = @splat(0);
+    std.mem.writeInt(u512, g1[0..64], g1_x, .big);
+    std.mem.writeInt(u512, g1[64..128], g1_y, .big);
+
+    var neg_g1: [128]u8 = @splat(0);
+    std.mem.writeInt(u512, neg_g1[0..64], g1_x, .big);
+    std.mem.writeInt(u512, neg_g1[64..128], neg_g1_y, .big);
+
+    var g2: [256]u8 = @splat(0);
+    std.mem.writeInt(u512, g2[0..64], g2_x0, .big);
+    std.mem.writeInt(u512, g2[64..128], g2_x1, .big);
+    std.mem.writeInt(u512, g2[128..192], g2_y0, .big);
+    std.mem.writeInt(u512, g2[192..256], g2_y1, .big);
+
+    // 1. Non-degeneracy: e(G1, G2) != 1 -> returns 0x00..00.
+    var single_pair: [384]u8 = undefined;
+    @memcpy(single_pair[0..128], &g1);
+    @memcpy(single_pair[128..384], &g2);
+    const single_res = try execute(allocator, &single_pair, BASE_GAS + PER_PAIR_GAS);
+    defer allocator.free(single_res.output);
+    try std.testing.expectEqual(@as(usize, 32), single_res.output.len);
+    for (single_res.output) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+
+    // 2. Compute a*G1 and a*G2 for scalar a = 7 using EIP-2537 MSM precompiles.
+    var scalar: [32]u8 = @splat(0);
+    scalar[31] = 7;
+
+    var g1_mul_in: [160]u8 = undefined;
+    @memcpy(g1_mul_in[0..128], &g1);
+    @memcpy(g1_mul_in[128..160], &scalar);
+    const a_g1 = try g1_msm.execute(allocator, &g1_mul_in, 100_000);
+    defer allocator.free(a_g1.output);
+
+    var g2_mul_in: [288]u8 = undefined;
+    @memcpy(g2_mul_in[0..256], &g2);
+    @memcpy(g2_mul_in[256..288], &scalar);
+    const a_g2 = try g2_msm.execute(allocator, &g2_mul_in, 100_000);
+    defer allocator.free(a_g2.output);
+
+    // 3. Bilinearity: e(7*G1, G2) * e(-G1, 7*G2) == 1 -> returns 0x00..01.
+    var bilinear_in: [768]u8 = undefined;
+    @memcpy(bilinear_in[0..128], a_g1.output[0..128]);
+    @memcpy(bilinear_in[128..384], &g2);
+    @memcpy(bilinear_in[384..512], &neg_g1);
+    @memcpy(bilinear_in[512..768], a_g2.output[0..256]);
+    const bi_res = try execute(allocator, &bilinear_in, BASE_GAS + 2 * PER_PAIR_GAS);
+    defer allocator.free(bi_res.output);
+    try std.testing.expectEqual(@as(usize, 32), bi_res.output.len);
+    for (bi_res.output[0..31]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+    try std.testing.expectEqual(@as(u8, 1), bi_res.output[31]);
 }
 
 test "bls12_pairing - output size consistency" {
-    // Verify output is always 32 bytes regardless of input size
     const test_sizes = [_]usize{ 384, 768, 1152 };
 
     for (test_sizes) |size| {
@@ -204,13 +229,11 @@ test "bls12_pairing - output size consistency" {
         const k = size / 384;
         const gas = BASE_GAS + k * PER_PAIR_GAS;
 
-        const result = execute(std.testing.allocator, input, gas);
-        if (result) |res| {
-            defer std.testing.allocator.free(res.output);
-            try std.testing.expectEqual(@as(usize, 32), res.output.len);
-        } else |_| {
-            // Stub implementation
-        }
+        const res = try execute(std.testing.allocator, input, gas);
+        defer std.testing.allocator.free(res.output);
+        try std.testing.expectEqual(gas, res.gas_used);
+        try std.testing.expectEqual(@as(usize, 32), res.output.len);
+        try std.testing.expectEqual(@as(u8, 1), res.output[31]);
     }
 }
 

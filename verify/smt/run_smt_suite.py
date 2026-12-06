@@ -6757,6 +6757,95 @@ For ANY key `k`, written key `k_w`, and 256-bit values `(base_val, overlay_val_p
 
 theorem(
     Theorem(
+        name="database_overlay_transient_zero_shadow",
+        claim="""In `src/storage/database.zig`:
+For ANY 256-bit base transient value `base_val` (inline or spilled), writing `0` into an active overlay
+via `writeTransientSlot(..., .overlay, k, 0)` materializes `0` in `overlay_transient` (never returning early
+on `value == 0` when `layer == .overlay`), so:
+1. `get_transient_storage(k)` reads `0` even when `base_present && base_val != 0`.
+2. Reverting the overlay snapshot removes `k` from `overlay_transient` and restores visibility of `base_val`.
+3. `discard_ephemeral_view()` leaves `base_val` intact.""",
+        logic="QF_BV",
+        decls=f"""(declare-const base_present Bool)
+(declare-const base_val Word)
+(declare-const write_val Word)
+(declare-const is_overlay Bool)
+; Model of writeTransientSlot miss branch: skips insert ONLY when (not is_overlay) and write_val == 0.
+(define-fun ov_inserted () Bool (or is_overlay (not (= write_val {w(0)}))))
+(define-fun db_get ((ov_act Bool) (ov_dirty Bool) (ov_pres Bool) (ov_v Word)) Word
+  (ite (and ov_act ov_dirty ov_pres) ov_v
+       (ite base_present base_val {w(0)})))
+(define-fun read_in_overlay () Word
+  (db_get true ov_inserted ov_inserted write_val))
+(define-fun read_after_revert () Word
+  (db_get true false false {w(0)}))
+(define-fun read_after_discard () Word
+  (db_get false false false {w(0)}))""",
+        hyps=[
+            ("active overlay layer", "is_overlay"),
+            ("writing zero to shadow base", f"(= write_val {w(0)})"),
+        ],
+        goal=f"""(and
+  (= read_in_overlay {w(0)})
+  (= read_after_revert (ite base_present base_val {w(0)}))
+  (= read_after_discard (ite base_present base_val {w(0)})))""",
+        sources=src(DATABASE, "writeTransientSlot", "getTransientSlow", "setTransientSlow"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="database_transient_undo_snap_ver_sound",
+        claim="""In `src/storage/database.zig`:
+For ANY pre-snapshot spilled transient slot value `v0`, same-or-different first write `v1`,
+second write `v2`, and cache hit/miss state inside an active snapshot (`recording = true`, `snap_epoch != 0`):
+1. If the first write `TSTORE(k, v1)` is a cache-missed same-value write (`v1 == v0`), `writeTransientSlot`
+   pushes no undo record and returns `undo_snap_ver = 0` (NEVER stamping `snap_epoch`).
+2. Therefore the subsequent differing write `TSTORE(k, v2)` (`v2 != v0`) cannot skip undo recording via the
+   `entry.undo_snap_ver == snapshot_epoch` fast path; it falls through to `setTransientSlow`, records `v0`
+   in the undo log, and mutates the slot to `v2`.
+3. Reverting the snapshot restores the exact pre-snapshot value `v0` across all `(v0, v1, v2)`.""",
+        logic="QF_BV",
+        decls=f"""(declare-const v0 Word)
+(declare-const v1 Word)
+(declare-const v2 Word)
+(declare-const snap_epoch (_ BitVec 64))
+(declare-const cache_hit_1 Bool)
+(declare-const prev_undo_ver (_ BitVec 64))
+; Before write 1 in the new snapshot, no undo record exists for this snapshot (prev_undo_ver != snap_epoch).
+; Step 1: set_transient_storage(k, v1)
+(define-fun fast_same_1 () Bool (and cache_hit_1 (= v1 v0)))
+(define-fun slow_same_1 () Bool (and (not cache_hit_1) (= v1 v0)))
+(define-fun write_1_mutates () Bool (not (= v1 v0)))
+(define-fun val_1 () Word (ite write_1_mutates v1 v0))
+(define-fun has_undo_1 () Bool write_1_mutates)
+(define-fun undo_val_1 () Word v0)
+; Fixed undo_snap_ver returned by writeTransientSlot and cached in setTransientSlow:
+; 0 on same-value slow path, snap_epoch only when an undo record actually exists for this snapshot.
+(define-fun cache_ver_1 () (_ BitVec 64)
+  (ite fast_same_1 prev_undo_ver
+       (ite slow_same_1 (_ bv0 64) snap_epoch)))
+; Step 2: set_transient_storage(k, v2) hits the cache entry populated/kept by Step 1.
+(define-fun fast_overwrite_2 () Bool
+  (and (not (= v2 val_1)) (= cache_ver_1 snap_epoch)))
+(define-fun slow_overwrite_2 () Bool
+  (and (not (= v2 val_1)) (not (= cache_ver_1 snap_epoch))))
+(define-fun val_2 () Word (ite (not (= v2 val_1)) v2 val_1))
+(define-fun has_undo_2 () Bool (or has_undo_1 slow_overwrite_2))
+(define-fun undo_val_2 () Word (ite has_undo_1 undo_val_1 val_1))
+; Revert restores undo_val_2 if an undo record was written, else leaves val_2.
+(define-fun val_after_revert () Word (ite has_undo_2 undo_val_2 val_2))""",
+        hyps=[
+            ("snapshot epoch is non-zero", "(not (= snap_epoch (_ bv0 64)))"),
+            ("no undo record existed before write 1", "(not (= prev_undo_ver snap_epoch))"),
+        ],
+        goal="(= val_after_revert v0)",
+        sources=src(DATABASE, "writeTransientSlot", "set_transient_storage", "setTransientSlow"),
+    )
+)
+
+theorem(
+    Theorem(
         name="speculative_db_ephemeral_transient_parity",
         claim="""In `src/block/speculative_db.zig` vs `src/storage/database.zig`:
 For ANY key `k`, pre-view transient slot `(k_base, v_base)`, and in-view written slot `(k_w, v_w)`:

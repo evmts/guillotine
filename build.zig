@@ -195,6 +195,8 @@ pub fn build(b: *std.Build) void {
         .strip = strip_debug,
     });
     evmc_test_mod.addImport("evmc_c_api", evmc_mod);
+    evmc_test_mod.addImport("evm", modules.evm_mod);
+    evmc_test_mod.addImport("voltaire", modules.primitives_mod);
     evmc_test_mod.link_libc = true;
     if (bn254_lib) |bn254| evmc_test_mod.linkLibrary(bn254);
     if (target.result.os.tag == .linux) evmc_test_mod.linkSystemLibrary("unwind", .{});
@@ -494,6 +496,24 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .linux) jit_differential_tests.root_module.linkSystemLibrary("unwind", .{});
     if (test_filters.len > 0) jit_differential_tests.filters = test_filters;
     jit_test_step.dependOn(&b.addRunArtifact(jit_differential_tests).step);
+
+    const jit_bogota_tests = b.addTest(.{
+        .name = "jit-bogota-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/jit/bogota_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip_debug,
+        }),
+        .use_llvm = true,
+    });
+    jit_bogota_tests.root_module.addImport("evm", modules.evm_mod);
+    jit_bogota_tests.root_module.addImport("voltaire", modules.primitives_mod);
+    if (bn254_lib) |bn254| jit_bogota_tests.root_module.linkLibrary(bn254);
+    jit_bogota_tests.root_module.link_libc = true;
+    if (target.result.os.tag == .linux) jit_bogota_tests.root_module.linkSystemLibrary("unwind", .{});
+    if (test_filters.len > 0) jit_bogota_tests.filters = test_filters;
+    jit_test_step.dependOn(&b.addRunArtifact(jit_bogota_tests).step);
 
     // JIT compile-side benchmark (emitted size, compile time, peak temporary
     // allocation, cache lookup). Portable: it never executes the emitted code.

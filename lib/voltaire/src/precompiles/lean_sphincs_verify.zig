@@ -22,7 +22,7 @@ pub fn execute(
     input: []const u8,
     gas_limit: u64,
 ) PrecompileError!PrecompileResult {
-    const words: u64 = (@as(u64, input.len) + 31) / 32;
+    const words: u64 = (@as(u64, input.len) +| 31) / 32;
     const gas_cost = LEAN_SPHINCS_BASE_GAS +| (words *| LEAN_SPHINCS_PER_WORD_GAS);
     if (gas_limit < gas_cost) return PrecompileError.OutOfGas;
 

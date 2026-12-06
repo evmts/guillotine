@@ -12,8 +12,9 @@ pub fn execute(
     input: []const u8,
     gas_limit: u64,
 ) PrecompileError!PrecompileResult {
-    const num_words = (input.len + 31) / 32;
-    const gas_cost = BASE_GAS + PER_WORD_GAS * num_words;
+    const num_words: u64 = (@as(u64, input.len) +| 31) / 32;
+    const word_gas = std.math.mul(u64, PER_WORD_GAS, num_words) catch return error.OutOfGas;
+    const gas_cost = std.math.add(u64, BASE_GAS, word_gas) catch return error.OutOfGas;
 
     if (gas_limit < gas_cost) {
         return error.OutOfGas;

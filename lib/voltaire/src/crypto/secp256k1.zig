@@ -6,21 +6,13 @@ const secp_scalar = @import("secp256k1_scalar.zig");
 const secp_x64 = @import("secp256k1_x64.zig");
 // Direct use: primitives.Address.Address
 
-/// ⚠️ UNAUDITED CUSTOM CRYPTO IMPLEMENTATION - NOT SECURITY AUDITED ⚠️
+/// Public-input secp256k1 arithmetic and ECDSA recovery for EVM consensus
+/// execution (`ECRECOVER` precompile `0x01`, transaction sender recovery, and
+/// EIP-7702 authorization recovery).
 ///
-/// This module contains CUSTOM elliptic curve cryptography implementations
-/// that have NOT been security audited or verified against known attacks.
-/// These implementations are provided for educational/testing purposes only.
-/// DO NOT USE IN PRODUCTION without proper security audit and testing.
-///
-/// Known risks:
-/// - Potential timing attacks in modular arithmetic
-/// - Unvalidated against known ECC vulnerabilities
-/// - Custom point arithmetic may have edge case bugs
-/// - Memory safety not guaranteed under all conditions
-///
-/// This module provides a wrapper around the existing precompile implementation
-/// to make it accessible from the primitives package.
+/// Variable-time by design — operates exclusively on public blockchain inputs
+/// (message hashes, signatures, public keys). Do NOT use for secret-key signing
+/// or operations on private key material.
 
 // secp256k1 curve parameters
 pub const SECP256K1_P: u256 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F;
@@ -65,12 +57,15 @@ pub const AffinePoint = struct {
 
     pub fn isOnCurve(self: Self) bool {
         if (self.infinity) return true;
+        if (self.x >= SECP256K1_P or self.y >= SECP256K1_P) return false;
         return feSqr(self.y) == curveY2(self.x);
     }
 
     pub fn negate(self: Self) Self {
-        if (self.infinity) return self;
-        return Self{ .x = self.x, .y = SECP256K1_P - self.y, .infinity = false };
+        if (self.infinity or self.y == 0) return self;
+        const y = if (self.y >= SECP256K1_P) self.y % SECP256K1_P else self.y;
+        if (y == 0) return Self{ .x = self.x, .y = 0, .infinity = false };
+        return Self{ .x = self.x, .y = SECP256K1_P - y, .infinity = false };
     }
 
     pub fn double(self: Self) Self {
@@ -424,22 +419,24 @@ fn mulGeneratorAndPoint(scalar_g: u256, scalar_p: u256, point: AffinePoint) Jaco
         prefetchGeneratorEntries(&digits_g[1], len);
     }
     if (comptime secp_x64.enabled) {
-        const px_limbs = secp_x64.u256ToLimbs(point.x);
-        const py_limbs = secp_x64.u256ToLimbs(point.y);
-        var ptable: [point_table_len][2][4]u64 = undefined;
-        var endo_x: [point_table_len][4]u64 = undefined;
-        var gz: [4]u64 = undefined;
-        if (!secp_x64.buildOddMultiples(&px_limbs, &py_limbs, &ptable, &endo_x, &gz, &beta_limbs)) {
-            return mulDoubleBase(scalar_g, generator, scalar_p, point);
+        if (secp_x64.isAvailable()) {
+            const px_limbs = secp_x64.u256ToLimbs(point.x);
+            const py_limbs = secp_x64.u256ToLimbs(point.y);
+            var ptable: [point_table_len][2][4]u64 = undefined;
+            var endo_x: [point_table_len][4]u64 = undefined;
+            var gz: [4]u64 = undefined;
+            if (!secp_x64.buildOddMultiples(&px_limbs, &py_limbs, &ptable, &endo_x, &gz, &beta_limbs)) {
+                return mulDoubleBase(scalar_g, generator, scalar_p, point);
+            }
+            var pt: [3][4]u64 = .{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } };
+            secp_x64.ecGlvLoop(&pt, &gz, &ptable, &endo_x, &generator_table, &digits_g[0], &digits_g[1], &digits_p[0], &digits_p[1], len);
+            if ((pt[2][0] | pt[2][1] | pt[2][2] | pt[2][3]) == 0) return JacobianPoint.infinity;
+            return .{
+                .x = secp_x64.limbsToU256(pt[0]),
+                .y = secp_x64.limbsToU256(pt[1]),
+                .z = secp_x64.limbsToU256(secp_x64.feMulLimbs(&pt[2], &gz)),
+            };
         }
-        var pt: [3][4]u64 = .{ .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 } };
-        secp_x64.ecGlvLoop(&pt, &gz, &ptable, &endo_x, &generator_table, &digits_g[0], &digits_g[1], &digits_p[0], &digits_p[1], len);
-        if ((pt[2][0] | pt[2][1] | pt[2][2] | pt[2][3]) == 0) return JacobianPoint.infinity;
-        return .{
-            .x = secp_x64.limbsToU256(pt[0]),
-            .y = secp_x64.limbsToU256(pt[1]),
-            .z = secp_x64.limbsToU256(secp_x64.feMulLimbs(&pt[2], &gz)),
-        };
     }
     var table: [point_table_len]TablePoint = undefined;
     var endo_x: [point_table_len]u256 = undefined;
@@ -3244,4 +3241,28 @@ test "Cross-validation - modular arithmetic correctness" {
         const result = unauditedPowmod(a, SECP256K1_P - 1, SECP256K1_P);
         try std.testing.expectEqual(@as(u256, 1), result);
     }
+}
+
+test "AffinePoint isOnCurve rejects non-canonical coords and negate handles y == 0 and y >= P" {
+    const gen = AffinePoint.generator();
+    try std.testing.expect(gen.isOnCurve());
+    // Find a small canonical x < 2^256 - P whose curveY2(x) has a square root,
+    // so `x + P` fits in u256 and would satisfy `y^2 == x^3 + 7 (mod P)` if not bounds-checked.
+    var small_x: u256 = 1;
+    const small_y = while (small_x < 64) : (small_x += 1) {
+        if (feSqrt(curveY2(small_x))) |y| break y;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expect((AffinePoint{ .x = small_x, .y = small_y, .infinity = false }).isOnCurve());
+    try std.testing.expect(!(AffinePoint{ .x = small_x + SECP256K1_P, .y = small_y, .infinity = false }).isOnCurve());
+    try std.testing.expect(!(AffinePoint{ .x = gen.x, .y = SECP256K1_P, .infinity = false }).isOnCurve());
+    try std.testing.expect(!(AffinePoint{ .x = SECP256K1_P, .y = SECP256K1_P, .infinity = false }).isOnCurve());
+
+    const y_zero = AffinePoint{ .x = 1, .y = 0, .infinity = false };
+    try std.testing.expectEqual(@as(u256, 0), y_zero.negate().y);
+
+    const y_over = AffinePoint{ .x = gen.x, .y = SECP256K1_P, .infinity = false };
+    try std.testing.expectEqual(@as(u256, 0), y_over.negate().y);
+
+    const y_over1 = AffinePoint{ .x = gen.x, .y = SECP256K1_P + 5, .infinity = false };
+    try std.testing.expectEqual(SECP256K1_P - 5, y_over1.negate().y);
 }

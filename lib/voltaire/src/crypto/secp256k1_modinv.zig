@@ -203,9 +203,31 @@ inline fn combine62(x: i64, y: i64, d: Signed62, e: Signed62, comptime modulus: 
     return out;
 }
 
+/// Total fallback modular inverse via Fermat's Little Theorem: `a^(modulus - 2) mod modulus`.
+/// Used if the bounded division-step loop ever exhausts its batch budget or fails
+/// the exact product verification, guaranteeing consensus-safe inversion for all
+/// `a in [1, modulus)` when `modulus` is prime.
+fn fermatInverse(a: u256, comptime modulus: u256) u256 {
+    var result: u256 = 1;
+    var base: u256 = a;
+    var exp: u256 = modulus - 2;
+    while (exp != 0) : (exp >>= 1) {
+        if ((exp & 1) != 0) {
+            result = @intCast((@as(u512, result) * base) % modulus);
+        }
+        base = @intCast((@as(u512, base) * base) % modulus);
+    }
+    return result;
+}
+
+inline fn verifyInverse(a: u256, candidate: u256, comptime modulus: u256) bool {
+    return candidate != 0 and candidate < modulus and ((@as(u512, a) * candidate) % modulus) == 1;
+}
+
 /// Inverts `a` modulo the odd prime `modulus` (above 2^253) with variable-time
-/// Pornin/Bernstein-Yang division steps in batches of 62. Returns null unless
-/// `a` is in [1, modulus).
+/// Pornin/Bernstein-Yang division steps in batches of 62, verified against
+/// `a * inv == 1 (mod modulus)` with an exact Fermat fallback. Returns null
+/// unless `a` is in `[1, modulus)`.
 pub noinline fn inverse(a: u256, comptime modulus: u256) ?u256 {
     comptime {
         if (modulus & 1 == 0 or modulus >> 253 == 0) @compileError("modulus must be odd and above 2^253");
@@ -219,9 +241,13 @@ pub noinline fn inverse(a: u256, comptime modulus: u256) ?u256 {
     var e: Signed62 = .{ 1, 0, 0, 0, 0 };
     var eta: i64 = -1;
     // 256-bit inputs converge in <= 10 batches experimentally; 16 gives generous headroom.
+    // If the budget ever expires, fall back to exact Fermat inversion below.
     var budget: usize = 16;
     while (!isZero62(g)) {
-        if (budget == 0) return null;
+        if (budget == 0) {
+            const fallback = fermatInverse(a, modulus);
+            return if (verifyInverse(a, fallback, modulus)) fallback else null;
+        }
         budget -= 1;
 
         const t = divsteps62(&eta, @bitCast(f[0]), @bitCast(g[0]));
@@ -246,18 +272,23 @@ pub noinline fn inverse(a: u256, comptime modulus: u256) ?u256 {
     }
 
     // g is 0 and f is ±gcd(a, modulus); normalize d into [0, modulus).
+    var candidate: ?u256 = null;
     if (f[0] == 1 and (f[1] | f[2] | f[3] | f[4]) == 0) {
         if (d[4] < 0) d = addMod62(d, m);
-        return toU256(d);
-    }
-    if (f[0] == M62_I64 and f[1] == M62_I64 and f[2] == M62_I64 and f[3] == M62_I64 and f[4] == -1) {
+        candidate = toU256(d);
+    } else if (f[0] == M62_I64 and f[1] == M62_I64 and f[2] == M62_I64 and f[3] == M62_I64 and f[4] == -1) {
         if (d[4] < 0) {
-            return toU256(negMod62(d));
+            candidate = toU256(negMod62(d));
+        } else {
+            const res = toU256(d);
+            candidate = if (res == 0) 0 else modulus - res;
         }
-        const res = toU256(d);
-        return if (res == 0) 0 else modulus - res;
     }
-    return null;
+    if (candidate) |res| {
+        if (verifyInverse(a, res, modulus)) return res;
+    }
+    const fallback = fermatInverse(a, modulus);
+    return if (verifyInverse(a, fallback, modulus)) fallback else null;
 }
 
 test "inverse times the operand is one for the secp256k1 moduli" {
@@ -297,6 +328,10 @@ test "inverse times the operand is one for the secp256k1 moduli" {
             const inv = inverse(a, m) orelse return error.TestUnexpectedResult;
             try std.testing.expect(inv < m);
             try std.testing.expectEqual(@as(u512, 1), @as(u512, a) * inv % m);
+        }
+        // Fermat fallback matches primary inverse across edge and random inputs.
+        for ([_]u256{ 1, 2, 3, m - 1, m - 2, (m >> 1) + 1 }) |a| {
+            try std.testing.expectEqual(inverse(a, m).?, fermatInverse(a, m));
         }
     }
 }

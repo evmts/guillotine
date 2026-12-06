@@ -848,3 +848,68 @@ test "EVMC v12 E2E: BLOCKHASH and tx context propagation" {
     try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), out[384..416]);
     try testing.expectEqual(@as(usize, 1), host.block_hash_queries);
 }
+
+test "borrowed DispatchCache releases nested mutable code entries on activeDispatch without underflow" {
+    const evm = @import("evm");
+    const primitives = @import("voltaire");
+    const allocator = testing.allocator;
+    const BorrowedEvm = evm.Evm(.{
+        .eips = .{ .hardfork = .OSAKA },
+        .borrow_dispatch_cache = true,
+        .enable_cold_tier0 = true,
+    });
+
+    const tx_sender = primitives.Address.fromU256(0x10);
+    const caller_addr = primitives.Address.fromU256(0x20);
+    const callee_addr = primitives.Address.fromU256(0x30);
+
+    // Callee: PUSH1 0x42 PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
+    const callee_code = [_]u8{ 0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+    // Caller: CALL(gas=50000, addr=0x30, value=0, in=0, insize=0, out=0, outsize=32) + RETURN(0, 32)
+    const caller_code = [_]u8{
+        0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x30, 0x61, 0xC3, 0x50, 0xF1,
+        0x50, 0x60, 0x20, 0x60, 0x00, 0xF3,
+    };
+
+    var db = evm.Database.init(allocator);
+    defer db.deinit();
+    const h_caller = try db.set_code(&caller_code);
+    const h_callee = try db.set_code(&callee_code);
+    try db.set_account(tx_sender.bytes, .{ .balance = 1 << 60, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(caller_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h_caller, .storage_root = @as([32]u8, @splat(0)) });
+    try db.set_account(callee_addr.bytes, .{ .balance = 0, .nonce = 1, .code_hash = h_callee, .storage_root = @as([32]u8, @splat(0)) });
+
+    const block_info = evm.BlockInfo{
+        .chain_id = 1,
+        .number = 1000,
+        .timestamp = 1_700_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @as([32]u8, @splat(0x22)),
+    };
+    const context = evm.TransactionContext{
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var shared_cache = BorrowedEvm.DispatchCache.init(allocator);
+    defer shared_cache.deinit();
+
+    var vm = try BorrowedEvm.init(allocator, &db, block_info, context, 0, tx_sender);
+    defer vm.deinit();
+    vm.borrowed_dispatch = &shared_cache;
+
+    for (0..8) |_| {
+        var res = vm.call(.{ .call = .{ .caller = tx_sender, .to = caller_addr, .value = 0, .input = &.{}, .gas = 200_000 } });
+        defer res.deinit(allocator);
+        try testing.expect(res.success);
+        try testing.expectEqual(@as(usize, 32), res.output.len);
+        try testing.expectEqual(@as(u8, 0x42), res.output[31]);
+    }
+    try testing.expect(shared_cache.bytes > 0);
+    try testing.expectEqual(@as(usize, 0), vm.dispatch_cache.bytes);
+}

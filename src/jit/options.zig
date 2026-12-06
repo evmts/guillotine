@@ -27,6 +27,10 @@ pub const Fork = enum {
     prague,
     /// EIP-7939: CLZ.
     osaka,
+    /// Amsterdam / Glamsterdam.
+    amsterdam,
+    /// EIP-8141: APPROVE, TXPARAM*, FRAMEDATA*, FRAMEPARAM.
+    bogota,
 
     pub fn isAtLeast(self: Fork, other: Fork) bool {
         return @backingInt(self) >= @backingInt(other);
@@ -68,6 +72,9 @@ pub const Options = struct {
     london_stateful: bool = true,
     /// BLOBHASH, BLOBBASEFEE, TLOAD, TSTORE (Cancun).
     cancun_stateful: bool = true,
+    /// APPROVE, TXPARAMLOAD, TXPARAMSIZE, TXPARAMCOPY, FRAMEDATALOAD,
+    /// FRAMEDATACOPY, FRAMEPARAM (Bogotá / EIP-8141).
+    bogota_frame: bool = false,
     /// Set false when the host has no KECCAK256 helper; KECCAK256 then makes
     /// the code ineligible.
     keccak256: bool = true,
@@ -106,6 +113,7 @@ pub const Options = struct {
             .istanbul_stateful = fork.isAtLeast(.istanbul),
             .london_stateful = fork.isAtLeast(.london),
             .cancun_stateful = fork.isAtLeast(.cancun),
+            .bogota_frame = fork.isAtLeast(.bogota),
             .exp_byte_gas = if (fork.isAtLeast(.spurious_dragon)) exp_byte_gas_eip160 else exp_byte_gas_frontier,
         };
     }
@@ -155,11 +163,14 @@ test "forFork enables each opcode from its fork" {
         .{ .before = .shanghai, .from = .cancun, .field = "mcopy" },
         .{ .before = .shanghai, .from = .cancun, .field = "cancun_stateful" },
         .{ .before = .prague, .from = .osaka, .field = "clz" },
+        .{ .before = .amsterdam, .from = .bogota, .field = "bogota_frame" },
     }) |case| {
         try std.testing.expect(!@field(Options.forFork(case.before), case.field));
         try std.testing.expect(@field(Options.forFork(case.from), case.field));
     }
     try std.testing.expectEqual(Options{ .clz = true }, Options.forFork(.osaka));
+    try std.testing.expectEqual(Options{ .clz = true, .bogota_frame = true }, Options.forFork(.bogota));
+    try std.testing.expect(Options.forFork(.osaka).bits() != Options.forFork(.bogota).bits());
 }
 
 test "bits distinguishes every single-field change" {

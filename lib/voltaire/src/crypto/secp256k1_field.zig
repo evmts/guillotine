@@ -163,7 +163,9 @@ pub inline fn feSqr(a: u256) u256 {
 pub fn feSqrN(a: u256, n: usize) u256 {
     if (n == 0) return a;
     if (comptime x64.enabled) {
-        return x64.feSqrN(a, n);
+        if (!@inComptime() and x64.isAvailable()) {
+            return x64.feSqrN(a, n);
+        }
     }
     var result = a;
     for (0..n) |_| result = feSqr(result);
@@ -207,7 +209,9 @@ fn feInvFermat(a: u256) u256 {
 /// not a quadratic residue.
 pub fn feSqrt(a: u256) ?u256 {
     if (comptime x64.enabled) {
-        return x64.feSqrt(a);
+        if (!@inComptime() and x64.isAvailable()) {
+            return x64.feSqrt(a);
+        }
     }
     // p ≡ 3 mod 4. Append 00001100 for a^((p+1)/4).
     const x2 = feMul(feSqr(a), a);

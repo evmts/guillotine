@@ -11,6 +11,13 @@ use ark_ff::{BigInteger, One, PrimeField, Zero};
 /// Based on arkworks algebra library for production-grade BN254 operations.
 use std::os::raw::{c_int, c_uchar, c_uint};
 
+// Ensure FFI lengths never exceed `isize::MAX` (required by `slice::from_raw_parts`,
+// especially on 32-bit targets where `c_uint` can exceed `isize::MAX`).
+#[inline]
+fn valid_ffi_len(len: c_uint) -> bool {
+    (len as usize) <= (isize::MAX as usize)
+}
+
 // The caller owns the returned Vec; a failed second allocation drops the first.
 fn reserved<T>(count: usize) -> Result<Vec<T>, std::collections::TryReserveError> {
     let mut values = Vec::new();
@@ -136,7 +143,7 @@ pub unsafe extern "C" fn bn254_ecmul(
             return Bn254Result::InvalidInput as c_int;
         }
 
-        if input_len < 96 || output_len < 64 {
+        if input_len < 96 || output_len < 64 || !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
             return Bn254Result::InvalidInput as c_int;
         }
 
@@ -251,7 +258,7 @@ pub unsafe extern "C" fn bn254_ecpairing(
             return Bn254Result::InvalidInput as c_int;
         }
 
-        if output_len < 32 {
+        if output_len < 32 || !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
             return Bn254Result::InvalidInput as c_int;
         }
 
@@ -514,6 +521,10 @@ pub unsafe extern "C" fn bls12_381_g1_add(
             return Bls12381Result::InvalidInput as c_int;
         }
 
+        if !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
+            return Bls12381Result::InvalidInput as c_int;
+        }
+
         let input_slice = std::slice::from_raw_parts(input, input_len as usize);
         let output_slice = std::slice::from_raw_parts_mut(output, output_len as usize);
 
@@ -613,6 +624,10 @@ pub unsafe extern "C" fn bls12_381_g1_mul(
             return Bls12381Result::InvalidInput as c_int;
         }
 
+        if !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
+            return Bls12381Result::InvalidInput as c_int;
+        }
+
         let input_slice = std::slice::from_raw_parts(input, input_len as usize);
         let output_slice = std::slice::from_raw_parts_mut(output, output_len as usize);
 
@@ -698,6 +713,10 @@ pub unsafe extern "C" fn bls12_381_g1_multiexp(
         }
 
         if input_len == 0 || input_len % 160 != 0 || output_len < 128 {
+            return Bls12381Result::InvalidInput as c_int;
+        }
+
+        if !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
             return Bls12381Result::InvalidInput as c_int;
         }
 
@@ -807,6 +826,10 @@ pub unsafe extern "C" fn bls12_381_pairing(
         }
 
         if input_len == 0 || input_len % 384 != 0 || output_len < 32 {
+            return Bls12381Result::InvalidInput as c_int;
+        }
+
+        if !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
             return Bls12381Result::InvalidInput as c_int;
         }
 
@@ -972,6 +995,10 @@ pub unsafe extern "C" fn bls12_381_g2_add(
             return Bls12381Result::InvalidInput as c_int;
         }
 
+        if !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
+            return Bls12381Result::InvalidInput as c_int;
+        }
+
         let input_slice = std::slice::from_raw_parts(input, input_len as usize);
         let output_slice = std::slice::from_raw_parts_mut(output, output_len as usize);
 
@@ -1088,6 +1115,10 @@ pub unsafe extern "C" fn bls12_381_g2_mul(
             return Bls12381Result::InvalidInput as c_int;
         }
 
+        if !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
+            return Bls12381Result::InvalidInput as c_int;
+        }
+
         let input_slice = std::slice::from_raw_parts(input, input_len as usize);
         let output_slice = std::slice::from_raw_parts_mut(output, output_len as usize);
 
@@ -1183,6 +1214,10 @@ pub unsafe extern "C" fn bls12_381_g2_multiexp(
         }
 
         if input_len == 0 || input_len % 288 != 0 || output_len < 256 {
+            return Bls12381Result::InvalidInput as c_int;
+        }
+
+        if !valid_ffi_len(input_len) || !valid_ffi_len(output_len) {
             return Bls12381Result::InvalidInput as c_int;
         }
 

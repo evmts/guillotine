@@ -67,11 +67,23 @@ pub const has_asm_backend = builtin.target.cpu.arch != .wasm32 and
     builtin.target.cpu.arch != .wasm64 and
     builtin.mode != .small;
 
-/// Default verifier for the current target: variable-time ADX+BMI2 on x86_64,
-/// assembly-backed AWS-LC on other native targets, fast-Zig on non-small WASM,
-/// and pure-Zig stdlib on ReleaseSmall.
+fn verifyX64Default(
+    hash: *const [32]u8,
+    r: *const [32]u8,
+    s: *const [32]u8,
+    x: *const [32]u8,
+    y: *const [32]u8,
+) bool {
+    if (p256_fast.isX64AdxAvailable()) return verifyFast(hash, r, s, x, y);
+    if (comptime has_asm_backend) return verifyAsm(hash, r, s, x, y);
+    return verifyFast(hash, r, s, x, y);
+}
+
+/// Default verifier for the current target: runtime-dispatched ADX+BMI2 on x86_64
+/// (falling back to AWS-LC asm on pre-ADX x86_64 CPUs), assembly-backed AWS-LC
+/// on other native targets, fast-Zig on non-small WASM, and pure-Zig stdlib on ReleaseSmall.
 pub const default_verifier: VerifierFn = if (p256_fast.has_x64_adx)
-    verifyFast
+    verifyX64Default
 else if (has_asm_backend)
     verifyAsm
 else if (builtin.mode != .small)

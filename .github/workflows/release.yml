@@ -186,14 +186,14 @@ jobs:
           cargo --version
           uname -sm
           test "$(uname -m)" = "${{ matrix.machine }}"
-      - name: Build the C shared library and Node addon (ReleaseFast, stripped)
+      - name: Build the C shared library and Node addon (ReleaseSafe, stripped)
         shell: bash
         run: |
           set -euo pipefail
           if [ -n "$ZIG_TARGET" ]; then
-            zig build shared napi -j1 -Doptimize=ReleaseFast -Dstrip=true -Dtarget="$ZIG_TARGET"
+            zig build shared napi -j1 -Doptimize=ReleaseSafe -Dstrip=true -Dtarget="$ZIG_TARGET"
           else
-            zig build shared napi -j1 -Doptimize=ReleaseFast -Dstrip=true
+            zig build shared napi -j1 -Doptimize=ReleaseSafe -Dstrip=true
           fi
       - name: glibc symbol versions stay at or below 2.28
         if: runner.os == 'Linux'
@@ -234,9 +234,64 @@ jobs:
           path: sdks/typescript/prebuilds/${{ matrix.platform }}/
           if-no-files-found: error
 
+  verify-release:
+    name: Release verification gate (check + core + JIT + EEST)
+    needs: plan
+    if: ${{ needs.plan.outputs.should_release == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      EEST_EXPECTED_CASES: 66652
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Static checks, memory audit, C ABI parity, and workflow hygiene
+        run: zig build check
+      - name: Core unit, opcode, JIT, precompile, chain, layer2, and integration suites (ReleaseSafe)
+        run: |
+          set -euo pipefail
+          zig build test-unit -j1 -Doptimize=ReleaseSafe
+          zig build test-opcodes -j1 -Doptimize=ReleaseSafe
+          zig build test-jit -j1 -Doptimize=ReleaseSafe
+          zig build test-precompiles -j1 -Doptimize=ReleaseSafe
+          zig build test-chains -j1 -Doptimize=ReleaseSafe
+          zig build test-layer2 -j1 -Doptimize=ReleaseSafe
+          zig build test-integration -j1 -Doptimize=ReleaseSafe
+      - name: Cache EEST fixtures
+        uses: actions/cache@v6
+        with:
+          path: .cache/eest-fixtures
+          key: eest-fixtures-${{ hashFiles('scripts/fetch-eest-fixtures.sh') }}
+      - name: Fetch official EEST state fixtures
+        run: scripts/fetch-eest-fixtures.sh
+      - name: Official EEST state tests (ReleaseSafe)
+        run: zig build state-tests -j1 -Doptimize=ReleaseSafe -- --report=eest-release-report.json
+      - name: Assert every pinned EEST case passed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - eest-release-report.json "$EEST_EXPECTED_CASES" <<'PY'
+          import json, sys
+          totals = json.load(open(sys.argv[1]))["totals"]
+          expected = int(sys.argv[2])
+          print(f"Release EEST: {totals['passed']} / {totals['cases']} passed, {totals['failed']} failed")
+          if totals["cases"] != expected or totals["passed"] != expected or totals["failed"] != 0:
+              sys.exit(f"expected {expected} / {expected} passing cases")
+          PY
+
   pack:
     name: Pack @tevm/guillotine
-    needs: [plan, build]
+    needs: [plan, build, verify-release]
     if: ${{ needs.plan.outputs.should_release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -480,8 +535,8 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
         run: |
-          npx --yes vercel@latest pull --yes --environment=production --token="$VERCEL_TOKEN"
-          npx --yes vercel@latest deploy --prod --yes --token="$VERCEL_TOKEN"
+          npx --yes vercel@48.2.9 pull --yes --environment=production --token="$VERCEL_TOKEN"
+          npx --yes vercel@48.2.9 deploy --prod --yes --token="$VERCEL_TOKEN"
       - name: VERCEL_TOKEN notice
         if: ${{ env.HAS_VERCEL_TOKEN != 'true' }}
         run: echo "::notice::VERCEL_TOKEN/VERCEL_ORG_ID/VERCEL_PROJECT_ID not set; Vercel Git integration handles guillotine.tevm.sh deploys automatically on push to main."

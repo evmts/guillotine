@@ -1,8 +1,8 @@
 //! Fast variable-time NIST P-256 (`secp256r1`) ECDSA signature verification
 //! for EIP-7951 / RIP-7212 (`P256VERIFY`, precompile `0x100`).
 //!
-//! WARNING: UNAUDITED and variable time. Use ONLY on public data such as
-//! blockchain signature verification inputs (`h`, `r`, `s`, `qx`, `qy`).
+//! Variable-time public-input verifier for consensus signature verification
+//! (`h`, `r`, `s`, `qx`, `qy`). Do NOT use for secret-key signing.
 //!
 //! Design:
 //! - Specialized P-256 Montgomery arithmetic (`-p^-1 mod 2^64 == 1`, zero-multiply
@@ -22,8 +22,14 @@ const builtin = @import("builtin");
 const modinv = @import("secp256k1_modinv.zig");
 const p256_x64 = @import("p256_x64.zig");
 
-/// True when building with LLVM natively for SysV x86_64 with hardware ADX and BMI2.
+/// True when building with LLVM for SysV x86_64 where ADX+BMI2 kernels can be
+/// runtime-dispatched via CPUID (`isX64AdxAvailable()`).
 pub const has_x64_adx: bool = p256_x64.enabled;
+
+/// Runtime CPUID check for x86_64 ADX+BMI2 acceleration.
+pub inline fn isX64AdxAvailable() bool {
+    return p256_x64.isAvailable();
+}
 
 /// True when inline x86_64 add/sub/double assembly is available.
 const has_x64_asm: bool = builtin.zig_backend == .stage2_llvm and
@@ -213,13 +219,13 @@ inline fn feSub(a: Limbs, b: Limbs) Limbs {
             \\adcq %[t1], %[a1]
             \\adcq $0, %[a2]
             \\adcq %[t3], %[a3]
-            : [a0] "+r" (a0),
-              [a1] "+r" (a1),
-              [a2] "+r" (a2),
-              [a3] "+r" (a3),
-              [mask] "=r" (mask),
-              [t1] "=r" (t1),
-              [t3] "=r" (t3),
+            : [a0] "+&r" (a0),
+              [a1] "+&r" (a1),
+              [a2] "+&r" (a2),
+              [a3] "+&r" (a3),
+              [mask] "=&r" (mask),
+              [t1] "=&r" (t1),
+              [t3] "=&r" (t3),
             : [b0] "r" (b[0]),
               [b1] "r" (b[1]),
               [b2] "r" (b[2]),
@@ -293,7 +299,7 @@ inline fn feTriple(a: Limbs) Limbs {
 /// Fused in-register x86_64 ADX+BMI2 CIOS P-256 Montgomery multiplication
 /// (`a * b * 2^-256 mod p`). Interleaves each `a * b[i]` row with zero-multiply
 /// P-256 Montgomery reduction across 5 rotating accumulator registers.
-inline fn feMulAdx(a: *const Limbs, b: *const Limbs) Limbs {
+noinline fn feMulAdx(a: *const Limbs, b: *const Limbs) Limbs {
     var o0: u64 = undefined;
     var o1: u64 = undefined;
     var o2: u64 = undefined;
@@ -442,7 +448,7 @@ inline fn feMulAdx(a: *const Limbs, b: *const Limbs) Limbs {
 }
 
 /// Fused in-register x86_64 ADX+BMI2 P-256 Montgomery squaring (`a^2 * 2^-256 mod p`).
-inline fn feSqrAdx(a: *const Limbs) Limbs {
+noinline fn feSqrAdx(a: *const Limbs) Limbs {
     var o0: u64 = undefined;
     var o1: u64 = undefined;
     var o2: u64 = undefined;
@@ -629,14 +635,18 @@ fn feMulPortable(a: Limbs, b: Limbs) Limbs {
 
 inline fn feMul(a: Limbs, b: Limbs) Limbs {
     if (comptime has_x64_adx) {
-        return feMulAdx(&a, &b);
+        if (!@inComptime() and p256_x64.isAvailable()) {
+            return feMulAdx(&a, &b);
+        }
     }
     return feMulPortable(a, b);
 }
 
 inline fn feSqr(a: Limbs) Limbs {
     if (comptime has_x64_adx) {
-        return feSqrAdx(&a);
+        if (!@inComptime() and p256_x64.isAvailable()) {
+            return feSqrAdx(&a);
+        }
     }
     return feMul(a, a);
 }
@@ -782,11 +792,13 @@ noinline fn normalizeAffStep(pt: *Aff, z_inv: Limbs) void {
 noinline fn buildOddAffineTable(comptime len: usize, p: Aff, table: *[len]Aff) bool {
     var z_ratios: [len]Limbs = undefined;
     if (comptime p256_x64.enabled) {
-        var global_z: Limbs = undefined;
-        if (!p256_x64.buildCoZ(&p, table, &z_ratios, &global_z, len)) return false;
-        const z_inv = feInvMont(global_z) orelse return false;
-        p256_x64.normCoZ(table, &z_ratios, &z_inv, len);
-        return true;
+        if (p256_x64.isAvailable()) {
+            var global_z: Limbs = undefined;
+            if (!p256_x64.buildCoZ(&p, table, &z_ratios, &global_z, len)) return false;
+            const z_inv = feInvMont(global_z) orelse return false;
+            p256_x64.normCoZ(table, &z_ratios, &z_inv, len);
+            return true;
+        }
     }
 
     var p2 = Jac.fromAff(p);
@@ -992,17 +1004,47 @@ pub fn verify(
     var acc_x: Limbs = undefined;
     var acc_z: Limbs = undefined;
     if (comptime p256_x64.enabled) {
-        for (lg..max_len) |j| wg_digits[j] = 0;
-        for (lq..max_len) |j| wq_digits[j] = 0;
-        var acc_asm: p256_x64.Jac = .{
-            .x = .{ 0, 0, 0, 0 },
-            .y = .{ 0, 0, 0, 0 },
-            .z = .{ 0, 0, 0, 0 },
-        };
-        p256_x64.shamirLoop(&acc_asm, &G_TABLE, &q_table, &wg_digits, &wq_digits, max_len);
-        if (isZero(acc_asm.z)) return false;
-        acc_x = acc_asm.x;
-        acc_z = acc_asm.z;
+        if (p256_x64.isAvailable()) {
+            for (lg..max_len) |j| wg_digits[j] = 0;
+            for (lq..max_len) |j| wq_digits[j] = 0;
+            var acc_asm: p256_x64.Jac = .{
+                .x = .{ 0, 0, 0, 0 },
+                .y = .{ 0, 0, 0, 0 },
+                .z = .{ 0, 0, 0, 0 },
+            };
+            p256_x64.shamirLoop(&acc_asm, &G_TABLE, &q_table, &wg_digits, &wq_digits, max_len);
+            if (isZero(acc_asm.z)) return false;
+            acc_x = acc_asm.x;
+            acc_z = acc_asm.z;
+        } else {
+            var acc = Jac.INF;
+            var i: usize = max_len;
+            while (i > 0) {
+                i -= 1;
+                if (!acc.inf) jacDoubleInPlace(&acc);
+                if (i < lg) {
+                    const dg = wg_digits[i];
+                    if (dg != 0) {
+                        const idx: usize = @intCast((@abs(dg) - 1) >> 1);
+                        var pt = G_TABLE[idx];
+                        if (dg < 0) pt.y = feNeg(pt.y);
+                        jacAddMixedInPlace(&acc, &pt);
+                    }
+                }
+                if (i < lq) {
+                    const dq = wq_digits[i];
+                    if (dq != 0) {
+                        const idx: usize = @intCast((@abs(dq) - 1) >> 1);
+                        var pt = q_table[idx];
+                        if (dq < 0) pt.y = feNeg(pt.y);
+                        jacAddMixedInPlace(&acc, &pt);
+                    }
+                }
+            }
+            if (acc.inf or isZero(acc.z)) return false;
+            acc_x = acc.x;
+            acc_z = acc.z;
+        }
     } else {
         var acc = Jac.INF;
         var i: usize = max_len;
@@ -1228,7 +1270,6 @@ test "p256_fast accepts r + n < p wrap-around x-coordinate" {
     std.mem.writeInt(u256, &bad_r, r_val + 1, .big);
     try testing.expect(!verify(&h, &bad_r, &r_bytes, &qx_bytes, &qy_bytes));
 }
-
 fn wnaf256Ref(comptime w: u5, scalar: u256, out: *[257]i16) usize {
     const mask: u64 = (@as(u64, 1) << w) - 1;
     const half: i32 = @as(i32, 1) << (w - 1);
@@ -1294,6 +1335,21 @@ test "p256_fast ctz-skip wnaf256 matches bit-by-bit reference identically for W_
             const lr = wnaf256Ref(w, s, &ref);
             try testing.expectEqual(lr, lg);
             try testing.expectEqualSlices(i16, ref[0..lr], got[0..lg]);
+        }
+    }
+}
+
+test "p256_fast feSub handles aliased, zero, and constant limbs without register clobber" {
+    const zero: Limbs = .{ 0, 0, 0, 0 };
+    const one: Limbs = .{ 1, 0, 0, 0 };
+    const p_minus_1: Limbs = toLimbs(P_U256 - 1);
+    const same_limbs: Limbs = .{ 0x1111111111111111, 0x1111111111111111, 0x1111111111111111, 0x1111111111111111 };
+    const cases = [_]Limbs{ zero, one, p_minus_1, same_limbs, .{ 0, 1, 0, 1 }, .{ 1, 0, 1, 0 }, R_P, R2_P };
+    for (cases) |a| {
+        for (cases) |b| {
+            const got = fromLimbs(feSub(a, b));
+            const want = ctSubP(fromLimbs(a), fromLimbs(b));
+            try testing.expectEqual(want, got);
         }
     }
 }

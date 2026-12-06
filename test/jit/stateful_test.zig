@@ -1405,11 +1405,12 @@ test "work-budget ski-rental and self_gas admission skip tiny stubs and promote 
     const heavy_code = try a.finish();
 
     const PlainEvm = evm.Evm(.{ .eips = .{ .hardfork = .OSAKA } });
-    // Exercises the default production EvmConfig (.ski_rental_ticks, min_code_bytes=256, cap=256)
-    // and reuses the exact same comptime type with a runtime .self_gas JitCache on vm_g.
+    // Exercises explicit .ski_rental_ticks work-budget admission on vm_s and
+    // reuses the exact same comptime type with a runtime .self_gas JitCache on vm_g.
     const DefaultJitEvm = evm.Evm(.{
         .eips = .{ .hardfork = .OSAKA },
         .enable_jit = true,
+        .tier_policy = .{ .admission = .ski_rental_ticks },
     });
 
     const block_info = evm.BlockInfo{

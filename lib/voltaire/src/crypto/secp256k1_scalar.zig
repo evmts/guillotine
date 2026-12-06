@@ -3,8 +3,8 @@
 //!
 //! Scalars are canonical `u256` values in [0, n).
 //!
-//! WARNING: UNAUDITED and variable time. Use only on public data such as
-//! signature recovery inputs.
+//! Variable-time public-input EVM consensus scalar arithmetic (ECRECOVER).
+//! Do NOT use for secret-key signing or operations on private key material.
 
 const std = @import("std");
 const modinv = @import("secp256k1_modinv.zig");
@@ -126,21 +126,17 @@ inline fn signed(value: u256) Half {
 /// Since a1*b2 - a2*b1 == n and |k1|, |k2| < 2^128 over Z for all k in [0, n),
 /// both halves are exact in two's complement mod 2^256 without modulo-n folds.
 pub fn splitLambda(k: u256) Split {
-    const c1 = mulShift384(k, round_g1);
-    const c2 = mulShift384(k, round_g2);
-    if (k < N) {
-        const raw_k1: u256 = k -% (c1 *% basis_a1 +% c2 *% basis_a2);
-        const raw_k2: u256 = (c1 *% basis_minus_b1) -% (c2 *% basis_b2);
-        const k1_neg = (raw_k1 >> 255) != 0;
-        const k2_neg = (raw_k2 >> 255) != 0;
-        return .{
-            .k1 = .{ .magnitude = if (k1_neg) 0 -% raw_k1 else raw_k1, .negative = k1_neg },
-            .k2 = .{ .magnitude = if (k2_neg) 0 -% raw_k2 else raw_k2, .negative = k2_neg },
-        };
-    }
-    const k2 = sub(mul(c1, basis_minus_b1), mul(c2, basis_b2));
-    const k1 = sub(k, mul(k2, lambda));
-    return .{ .k1 = signed(k1), .k2 = signed(k2) };
+    const kr = if (k >= N) k % N else k;
+    const c1 = mulShift384(kr, round_g1);
+    const c2 = mulShift384(kr, round_g2);
+    const raw_k1: u256 = kr -% (c1 *% basis_a1 +% c2 *% basis_a2);
+    const raw_k2: u256 = (c1 *% basis_minus_b1) -% (c2 *% basis_b2);
+    const k1_neg = (raw_k1 >> 255) != 0;
+    const k2_neg = (raw_k2 >> 255) != 0;
+    return .{
+        .k1 = .{ .magnitude = if (k1_neg) 0 -% raw_k1 else raw_k1, .negative = k1_neg },
+        .k2 = .{ .magnitude = if (k2_neg) 0 -% raw_k2 else raw_k2, .negative = k2_neg },
+    };
 }
 
 /// Digit capacity for wNAF recodings of scalars below `half_bound`.
@@ -348,5 +344,25 @@ test "wNAF recoding reconstructs the scalar" {
         const scalar = random.int(u256) >> @intCast(127 + random.uintLessThan(u16, 129));
         try expectWnaf(scalar, i % 2 == 0, 5);
         try expectWnaf(scalar, i % 2 == 1, 8);
+    }
+}
+
+test "splitLambda handles non-canonical scalars k >= N by reducing mod N" {
+    const cases = [_]u256{
+        N,
+        N + 1,
+        N + 2,
+        N + 0x123456789ABCDEF,
+        std.math.maxInt(u256),
+        std.math.maxInt(u256) - 1,
+    };
+    for (cases) |k| {
+        const sp = splitLambda(k);
+        try std.testing.expect(sp.k1.magnitude < half_bound);
+        try std.testing.expect(sp.k2.magnitude < half_bound);
+        const k1_mod = if (sp.k1.negative) sub(0, sp.k1.magnitude) else sp.k1.magnitude % N;
+        const k2_mod = if (sp.k2.negative) sub(0, sp.k2.magnitude) else sp.k2.magnitude % N;
+        const reconstructed = reduceWide(@as(u512, k1_mod) + mul(k2_mod, lambda));
+        try std.testing.expectEqual(k % N, reconstructed);
     }
 }

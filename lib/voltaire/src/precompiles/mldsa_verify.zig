@@ -26,8 +26,8 @@ fn gasFor(level: Level, input_len: usize) u64 {
         .mldsa65 => GAS_BASE_MLDSA65,
         .mldsa87 => GAS_BASE_MLDSA87,
     };
-    const words: u64 = (@as(u64, input_len) + 31) / 32;
-    return base + words * GAS_PER_WORD;
+    const words: u64 = (@as(u64, input_len) +| 31) / 32;
+    return base +| (words *| GAS_PER_WORD);
 }
 
 fn verifyWithScheme(comptime Scheme: type, input: []const u8) bool {

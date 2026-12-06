@@ -24,14 +24,7 @@ pub const KZGError = ckzg.KZGError;
 
 /// Load trusted setup from file
 pub fn loadTrustedSetupFile(trusted_setup_path: []const u8, precompute: u64) KZGError!void {
-    if (std.mem.indexOfScalar(u8, trusted_setup_path, 0) != null) return KZGError.FileNotFound;
-    const file = std.fs.cwd().openFile(trusted_setup_path, .{}) catch return KZGError.FileNotFound;
-    defer file.close();
-
-    const file_data = file.readToEndAlloc(std.heap.page_allocator, 1024 * 1024 * 10) catch return KZGError.MallocError;
-    defer std.heap.page_allocator.free(file_data);
-
-    try ckzg.loadTrustedSetupFromText(file_data, precompute);
+    try ckzg.loadTrustedSetupFile(trusted_setup_path, precompute);
 }
 
 /// Free the trusted setup

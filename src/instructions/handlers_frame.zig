@@ -124,7 +124,7 @@ pub fn Handlers(FrameType: type) type {
             };
 
             self.afterComplete(.APPROVE);
-            return Error.Stop;
+            return Error.Return;
         }
 
         /// TXPARAMLOAD (0xB0): stack [param_id] -> [value]

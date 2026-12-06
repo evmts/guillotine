@@ -122,7 +122,7 @@ pub fn buildEvmConfig(comptime spec: ChainSpec, comptime profile: EvmProfile) ev
         .tier_policy = .{
             .call_threshold = jit_threshold,
             .cache_capacity = spec.recommended_jit_capacity,
-            .admission = if (is_aggressive) .call_count else .ski_rental_ticks,
+            .admission = if (is_aggressive) .call_count else .self_gas,
             .min_code_bytes = if (is_aggressive) 0 else 256,
         },
     };

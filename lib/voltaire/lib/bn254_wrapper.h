@@ -238,6 +238,57 @@ unsigned int bls12_381_g1_output_size(void);
  */
 unsigned int bls12_381_pairing_output_size(void);
 
+/**
+ * Perform BLS12-381 G2 addition (EIP-2537)
+ * @param input Input data pointer (512 bytes: two 256-byte G2 points)
+ * @param input_len Length of input data (must be >= 512)
+ * @param output Output buffer pointer (256 bytes)
+ * @param output_len Length of output buffer (must be >= 256)
+ * @return BLS12_381_SUCCESS on success, error code otherwise
+ */
+int bls12_381_g2_add(
+    const unsigned char* input,
+    unsigned int input_len,
+    unsigned char* output,
+    unsigned int output_len
+);
+
+/**
+ * Perform BLS12-381 G2 scalar multiplication (EIP-2537)
+ * @param input Input data pointer (288 bytes: 256-byte G2 point + 32-byte scalar)
+ * @param input_len Length of input data (must be >= 288)
+ * @param output Output buffer pointer (256 bytes)
+ * @param output_len Length of output buffer (must be >= 256)
+ * @return BLS12_381_SUCCESS on success, error code otherwise
+ */
+int bls12_381_g2_mul(
+    const unsigned char* input,
+    unsigned int input_len,
+    unsigned char* output,
+    unsigned int output_len
+);
+
+/**
+ * Perform BLS12-381 G2 multi-scalar multiplication (EIP-2537)
+ * @param input Input data pointer (288 * k bytes)
+ * @param input_len Length of input data (must be a multiple of 288)
+ * @param output Output buffer pointer (256 bytes)
+ * @param output_len Length of output buffer (must be >= 256)
+ * @return BLS12_381_SUCCESS on success, error code otherwise
+ */
+int bls12_381_g2_multiexp(
+    const unsigned char* input,
+    unsigned int input_len,
+    unsigned char* output,
+    unsigned int output_len
+);
+
+/**
+ * Get the expected output size for BLS12-381 G2 operations
+ * @return 256 bytes
+ */
+unsigned int bls12_381_g2_output_size(void);
+
 #ifdef __cplusplus
 }
 #endif

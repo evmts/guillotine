@@ -1,3 +1,5 @@
+import { keccak_256 } from '@noble/hashes/sha3';
+
 /**
  * Represents a 32-byte hash value
  */
@@ -52,24 +54,12 @@ export class Hash {
   }
 
   /**
-   * Creates a hash from a string (UTF-8 encoded, then hashed)
-   * Note: This is a simple implementation - in practice you'd use a proper hash function
+   * Creates a Keccak-256 hash from a UTF-8 string
    */
   static fromString(str: string): Hash {
     const encoder = new TextEncoder();
     const bytes = encoder.encode(str);
-    
-    // Simple hash - in practice you'd use keccak256 or similar
-    const hash = new Uint8Array(32);
-    for (let i = 0; i < bytes.length; i++) {
-      const index = i % 32;
-      const byteValue = bytes[i];
-      if (byteValue !== undefined) {
-        hash[index] = (hash[index] ?? 0) ^ byteValue;
-      }
-    }
-    
-    return new Hash(hash);
+    return new Hash(keccak_256(bytes));
   }
 
   /**

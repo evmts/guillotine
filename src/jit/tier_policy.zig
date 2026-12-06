@@ -57,8 +57,11 @@ pub const CompileMode = union(enum) {
 pub const max_background_workers = 8;
 
 pub const TierPolicy = struct {
-    /// What a contract must accumulate before it compiles.
-    admission: AdmissionPolicy = .ski_rental_ticks,
+    /// What a contract must accumulate before it compiles. Defaults to
+    /// deterministic `.self_gas` so consensus nodes promote identical contracts
+    /// without depending on host tick counters; `.ski_rental_ticks` remains
+    /// available as an explicit opt-in for single-host profiling/benchmarks.
+    admission: AdmissionPolicy = .self_gas,
 
     /// Calls of one code hash before it may compile. 0 or 1 compiles every
     /// eligible contract on first use, whatever `admission` says. In the work
@@ -225,11 +228,12 @@ pub const TierPolicy = struct {
 
 const testing = std.testing;
 
-test "TierPolicy default is work-based, synchronous, template-free and valid" {
+test "TierPolicy default is work-based, deterministic, synchronous, template-free and valid" {
     const policy: TierPolicy = .{};
     try policy.validate();
+    try testing.expectEqual(AdmissionPolicy.self_gas, policy.effectiveAdmission());
     try testing.expect(policy.tracksWork());
-    try testing.expect(policy.tracksTicks());
+    try testing.expect(!policy.tracksTicks());
     try testing.expect(!policy.isEager());
     try testing.expectEqual(@as(u8, 0), policy.effectiveWorkers());
     try testing.expect(!policy.enable_templates);
@@ -239,7 +243,7 @@ test "TierPolicy default is work-based, synchronous, template-free and valid" {
 test "TierPolicy background preset adds one worker and clone templates to the default" {
     const policy = TierPolicy.background;
     try policy.validate();
-    try testing.expectEqual(AdmissionPolicy.ski_rental_ticks, policy.effectiveAdmission());
+    try testing.expectEqual(AdmissionPolicy.self_gas, policy.effectiveAdmission());
     try testing.expectEqual(@as(u8, 1), policy.compile.workers());
     try testing.expectEqual(@as(u8, if (builtin.single_threaded) 0 else 1), policy.effectiveWorkers());
     try testing.expect(policy.enable_templates);
@@ -278,7 +282,10 @@ test "TierPolicy validate rejects policies that cannot run" {
     try testing.expectError(error.TooManyBackgroundWorkers, (TierPolicy{ .compile = .{ .background = 9 } }).validate());
     const inverted: TierPolicy = .{ .min_code_bytes = 512, .max_code_bytes = 256 };
     try testing.expectError(error.MinCodeAboveMaxCode, inverted.validate());
-    try testing.expectError(error.ZeroSkiMultiplier, (TierPolicy{ .ski_mult_x10 = 0 }).validate());
+    try testing.expectError(
+        error.ZeroSkiMultiplier,
+        (TierPolicy{ .admission = .ski_rental_ticks, .ski_mult_x10 = 0 }).validate(),
+    );
     // An eager policy ignores the floor and the multiplier, so neither can invalidate it.
     try (TierPolicy{ .call_threshold = 1, .min_code_bytes = 512, .max_code_bytes = 256, .ski_mult_x10 = 0 }).validate();
     try (TierPolicy{ .compile = .{ .background = 8 } }).validate();

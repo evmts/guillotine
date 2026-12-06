@@ -33,11 +33,12 @@ pub fn executeAtFork(
         return error.InvalidInput;
     }
 
-    const num_pairs = input.len / 192;
+    const num_pairs: u64 = input.len / 192;
     const istanbul = hardfork.isAtLeast(.ISTANBUL);
     const base: u64 = if (istanbul) BASE_GAS else BASE_GAS_BYZANTIUM;
     const per_pair: u64 = if (istanbul) PER_POINT_GAS else PER_POINT_GAS_BYZANTIUM;
-    const gas_cost = base + per_pair * num_pairs;
+    const pair_gas = std.math.mul(u64, per_pair, num_pairs) catch return error.OutOfGas;
+    const gas_cost = std.math.add(u64, base, pair_gas) catch return error.OutOfGas;
 
     if (gas_limit < gas_cost) {
         return error.OutOfGas;

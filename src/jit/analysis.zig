@@ -300,6 +300,8 @@ pub fn kindTable(options: Options) KindTable {
         .{ .first = 0x5C, .last = 0x5D, .enabled = options.cancun_stateful },
         .{ .first = 0x5E, .last = 0x5E, .enabled = options.mcopy },
         .{ .first = 0x5F, .last = 0x5F, .enabled = options.push0 },
+        .{ .first = 0xAA, .last = 0xAA, .enabled = options.bogota_frame },
+        .{ .first = 0xB0, .last = 0xB5, .enabled = options.bogota_frame },
         .{ .first = 0xF4, .last = 0xF4, .enabled = options.delegatecall },
         .{ .first = 0xF5, .last = 0xF5, .enabled = options.constantinople_stateful },
         .{ .first = 0xFA, .last = 0xFA, .enabled = options.byzantium_stateful },

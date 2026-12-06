@@ -13,20 +13,66 @@
 //! - `jac_add_mixed_pt`: Mixed Jacobian + affine addition (`7M + 4S`, madd-2007-bl).
 //! - `voltaire_p256_shamir_loop`: Single-entry Shamir loop (saves callee-saved regs once).
 //!
-//! WARNING: UNAUDITED and variable time. Use ONLY on public data such as
-//! blockchain signature verification inputs.
+//! Variable-time public-input EVM precompile verifier (P256VERIFY). Do NOT use
+//! for secret-key signing or operations on private key material.
 
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// True when building with LLVM natively for SysV x86_64 with hardware ADX and BMI2.
+/// True when building with LLVM for SysV x86_64 where the ADX+BMI2 assembly
+/// kernels can be emitted and runtime-dispatched via CPUID.
 pub const enabled: bool = builtin.zig_backend == .stage2_llvm and
     builtin.mode != .small and
     builtin.cpu.arch == .x86_64 and
     builtin.cpu.arch.endian() == .little and
-    (builtin.os.tag == .linux or builtin.os.tag == .macos) and
-    std.Target.x86.featureSetHas(builtin.cpu.features, .adx) and
-    std.Target.x86.featureSetHas(builtin.cpu.features, .bmi2);
+    (builtin.os.tag == .linux or builtin.os.tag == .macos);
+
+/// Cached runtime CPUID state for ADX + BMI2 (`0` = uninitialized, `1` = unavailable, `2` = available).
+var cpuid_adx_bmi2: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+
+/// Returns true iff the host CPU supports both hardware ADX and BMI2 instructions
+/// at runtime (safe even when a binary compiled on an ADX host runs on an older x86_64 CPU).
+pub inline fn isAvailable() bool {
+    if (comptime !enabled) return false;
+    const cached = cpuid_adx_bmi2.load(.acquire);
+    if (cached != 0) return cached == 2;
+    return detectAdxBmi2Slow();
+}
+
+noinline fn detectAdxBmi2Slow() bool {
+    if (comptime !enabled) return false;
+    var max_leaf: u32 = undefined;
+    var ebx0: u32 = undefined;
+    var ecx0: u32 = undefined;
+    var edx0: u32 = undefined;
+    asm volatile ("cpuid"
+        : [eax] "={eax}" (max_leaf),
+          [ebx] "={ebx}" (ebx0),
+          [ecx] "={ecx}" (ecx0),
+          [edx] "={edx}" (edx0),
+        : [in_eax] "{eax}" (@as(u32, 0)),
+        : .{ .cc = true });
+    var ok = false;
+    if (max_leaf >= 7) {
+        var eax7: u32 = undefined;
+        var ebx7: u32 = undefined;
+        var ecx7: u32 = undefined;
+        var edx7: u32 = undefined;
+        asm volatile ("cpuid"
+            : [eax] "={eax}" (eax7),
+              [ebx] "={ebx}" (ebx7),
+              [ecx] "={ecx}" (ecx7),
+              [edx] "={edx}" (edx7),
+            : [in_eax] "{eax}" (@as(u32, 7)),
+              [in_ecx] "{ecx}" (@as(u32, 0)),
+            : .{ .cc = true });
+        // CPUID.(EAX=7, ECX=0):EBX bit 8 = BMI2, bit 19 = ADX.
+        const required: u32 = (1 << 8) | (1 << 19);
+        ok = (ebx7 & required) == required;
+    }
+    cpuid_adx_bmi2.store(if (ok) 2 else 1, .release);
+    return ok;
+}
 
 pub const Limbs = [4]u64;
 

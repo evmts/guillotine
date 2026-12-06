@@ -1,9 +1,36 @@
+// Require at least one Keccak backend so `--no-default-features` cannot silently
+// succeed with uninitialized output, and prefer `asm` over `portable` if both
+// features are enabled (`--all-features`).
+#[cfg(not(any(feature = "asm", feature = "portable")))]
+compile_error!("keccak_wrapper requires either feature \"asm\" or feature \"portable\"");
+
 // Use assembly-optimized version for native targets, portable for WASM
 #[cfg(feature = "asm")]
 use keccak_asm::{Digest, Keccak256};
 
-#[cfg(feature = "portable")]
+#[cfg(all(feature = "portable", not(feature = "asm")))]
 use tiny_keccak::{Hasher, Keccak};
+
+fn hash_keccak256(input: &[u8]) -> [u8; 32] {
+    #[cfg(feature = "asm")]
+    {
+        let mut hasher = Keccak256::new();
+        hasher.update(input);
+        let result = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&result);
+        out
+    }
+
+    #[cfg(all(feature = "portable", not(feature = "asm")))]
+    {
+        let mut hasher = Keccak::v256();
+        hasher.update(input);
+        let mut out = [0u8; 32];
+        hasher.finalize(&mut out);
+        out
+    }
+}
 
 /// Result codes for Keccak operations
 #[repr(C)]
@@ -49,23 +76,13 @@ pub unsafe extern "C" fn keccak256(
             return KeccakResult::InvalidOutputSize;
         }
 
-        let input_slice = std::slice::from_raw_parts(input, input_len);
-        let output_slice = std::slice::from_raw_parts_mut(output, 32);
-
-        #[cfg(feature = "asm")]
-        {
-            let mut hasher = Keccak256::new();
-            hasher.update(input_slice);
-            let result = hasher.finalize();
-            output_slice.copy_from_slice(&result);
-        }
-
-        #[cfg(feature = "portable")]
-        {
-            let mut hasher = Keccak::v256();
-            hasher.update(input_slice);
-            hasher.finalize(output_slice);
-        }
+        // Hash into a stack digest before writing `output` so overlapping or
+        // in-place `input`/`output` buffers never create aliasing `&`/`&mut` slices.
+        let digest = {
+            let input_slice = std::slice::from_raw_parts(input, input_len);
+            hash_keccak256(input_slice)
+        };
+        std::ptr::copy_nonoverlapping(digest.as_ptr(), output, 32);
 
         KeccakResult::Success
     })) {
@@ -124,23 +141,11 @@ pub unsafe extern "C" fn keccak256_batch(
                 return KeccakResult::InvalidInput;
             }
 
-            let input = std::slice::from_raw_parts(inputs_slice[i], lens_slice[i]);
-            let output = std::slice::from_raw_parts_mut(outputs_slice[i], 32);
-
-            #[cfg(feature = "asm")]
-            {
-                let mut hasher = Keccak256::new();
-                hasher.update(input);
-                let result = hasher.finalize();
-                output.copy_from_slice(&result);
-            }
-
-            #[cfg(feature = "portable")]
-            {
-                let mut hasher = Keccak::v256();
-                hasher.update(input);
-                hasher.finalize(output);
-            }
+            let digest = {
+                let input = std::slice::from_raw_parts(inputs_slice[i], lens_slice[i]);
+                hash_keccak256(input)
+            };
+            std::ptr::copy_nonoverlapping(digest.as_ptr(), outputs_slice[i], 32);
         }
 
         KeccakResult::Success
@@ -197,4 +202,17 @@ fn every_export_contains_panics() {
     );
     INJECT_PANIC.with(|flag| flag.set(true));
     assert_eq!(keccak256_output_size() as usize, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn keccak256_handles_overlapping_in_place_buffer() {
+    let mut buf = [0u8; 64];
+    buf[..5].copy_from_slice(b"hello");
+    let mut separate = [0u8; 32];
+    let rc_sep = unsafe { keccak256(buf.as_ptr(), 5, separate.as_mut_ptr(), 32) };
+    assert_eq!(rc_sep as usize, KeccakResult::Success as usize);
+    let rc_inplace = unsafe { keccak256(buf.as_ptr(), 5, buf.as_mut_ptr(), 32) };
+    assert_eq!(rc_inplace as usize, KeccakResult::Success as usize);
+    assert_eq!(&buf[..32], &separate);
 }

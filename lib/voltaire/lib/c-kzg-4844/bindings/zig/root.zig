@@ -39,7 +39,12 @@ pub const KZGError = error{
 pub const embedded_trusted_setup = @embedFile("trusted_setup.txt");
 
 var settings: KZGSettings = undefined;
-var loaded: bool = false;
+var loaded: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+var settings_lock: std.Io.RwLock = .init;
+
+fn lockIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
 
 fn makeErrorFromRet(ret: c.C_KZG_RET) KZGError {
     return switch (ret) {
@@ -57,7 +62,9 @@ pub fn loadTrustedSetup(
     g2_monomial_bytes: []const u8,
     precompute: u64,
 ) KZGError!void {
-    if (loaded) {
+    settings_lock.lockUncancelable(lockIo());
+    defer settings_lock.unlock(lockIo());
+    if (loaded.load(.acquire)) {
         return KZGError.TrustedSetupAlreadyLoaded;
     }
 
@@ -73,7 +80,7 @@ pub fn loadTrustedSetup(
     );
 
     if (ret == c.C_KZG_OK) {
-        loaded = true;
+        loaded.store(true, .release);
         return;
     }
 
@@ -87,7 +94,9 @@ pub fn loadTrustedSetupFromText(trusted_setup_text: []const u8, precompute: u64)
     std.crypto.hash.sha2.Sha256.hash(trusted_setup_text, &digest, .{});
     if (!std.mem.eql(u8, &digest, &expected)) return KZGError.IntegrityCheckFailed;
 
-    if (loaded) {
+    settings_lock.lockUncancelable(lockIo());
+    defer settings_lock.unlock(lockIo());
+    if (loaded.load(.acquire)) {
         return KZGError.TrustedSetupAlreadyLoaded;
     }
 
@@ -138,7 +147,7 @@ pub fn loadTrustedSetupFromText(trusted_setup_text: []const u8, precompute: u64)
     );
 
     if (ret == c.C_KZG_OK) {
-        loaded = true;
+        loaded.store(true, .release);
         return;
     }
 
@@ -159,16 +168,20 @@ pub fn loadTrustedSetupFile(file_path: []const u8, precompute: u64) KZGError!voi
 
 /// Frees the loaded trusted setup.
 pub fn freeTrustedSetup() error{TrustedSetupNotLoaded}!void {
-    if (!loaded) {
+    settings_lock.lockUncancelable(lockIo());
+    defer settings_lock.unlock(lockIo());
+    if (!loaded.load(.acquire)) {
         return error.TrustedSetupNotLoaded;
     }
     c.free_trusted_setup(&settings);
-    loaded = false;
+    loaded.store(false, .release);
 }
 
 /// Converts a blob to a KZG commitment.
 pub fn blobToKZGCommitment(blob: *const Blob) KZGError!KZGCommitment {
-    if (!loaded) {
+    settings_lock.lockSharedUncancelable(lockIo());
+    defer settings_lock.unlockShared(lockIo());
+    if (!loaded.load(.acquire)) {
         return KZGError.TrustedSetupNotLoaded;
     }
 
@@ -188,7 +201,9 @@ pub fn blobToKZGCommitment(blob: *const Blob) KZGError!KZGCommitment {
 
 /// Computes a KZG proof for a blob at the given evaluation point.
 pub fn computeKZGProof(blob: *const Blob, z_bytes: *const Bytes32) KZGError!struct { proof: KZGProof, y: Bytes32 } {
-    if (!loaded) {
+    settings_lock.lockSharedUncancelable(lockIo());
+    defer settings_lock.unlockShared(lockIo());
+    if (!loaded.load(.acquire)) {
         return KZGError.TrustedSetupNotLoaded;
     }
 
@@ -216,7 +231,9 @@ pub fn verifyKZGProof(
     y_bytes: *const Bytes32,
     proof_bytes: *const Bytes48,
 ) KZGError!bool {
-    if (!loaded) {
+    settings_lock.lockSharedUncancelable(lockIo());
+    defer settings_lock.unlockShared(lockIo());
+    if (!loaded.load(.acquire)) {
         return error.TrustedSetupNotLoaded;
     }
 
@@ -239,7 +256,9 @@ pub fn verifyKZGProof(
 
 /// Computes a KZG proof for a blob given its commitment.
 pub fn computeBlobKZGProof(blob: *const Blob, commitment_bytes: *const Bytes48) KZGError!KZGProof {
-    if (!loaded) {
+    settings_lock.lockSharedUncancelable(lockIo());
+    defer settings_lock.unlockShared(lockIo());
+    if (!loaded.load(.acquire)) {
         return error.TrustedSetupNotLoaded;
     }
 
@@ -264,7 +283,9 @@ pub fn verifyBlobKZGProof(
     commitment_bytes: *const Bytes48,
     proof_bytes: *const Bytes48,
 ) KZGError!bool {
-    if (!loaded) {
+    settings_lock.lockSharedUncancelable(lockIo());
+    defer settings_lock.unlockShared(lockIo());
+    if (!loaded.load(.acquire)) {
         return error.TrustedSetupNotLoaded;
     }
 

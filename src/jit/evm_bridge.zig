@@ -8,13 +8,15 @@
 //! gas left and the output, exactly as after `interpret`. Otherwise it
 //! returns null and the EVM interprets.
 //!
-//! Stateful opcodes: every host trampoline runs the interpreter's own opcode
-//! handler on the frame (`runOp`). Storage, environment, logs, calls, creates
-//! and all memory-expanding operations therefore share one implementation,
-//! one gas schedule and one set of fork rules with Tier 1. The handler's
-//! static gas, which the interpreter charges per basic block, is charged by
-//! the trampoline (`static_gas`); native code reaches each trampoline with
-//! the exact gas left, as the interpreter does for the opcodes that observe
+//! Stateful opcodes: host trampolines default to running the interpreter's own
+//! opcode handler on the frame (`runOp`), while ~25 hot opcodes (memory
+//! load/store/copy, keccak256, sload/sstore, tload/tstore, logs, call/staticcall/
+//! delegatecall, extcode*, balance/selfbalance, blockhash/blobhash, returndata*)
+//! use specialized direct fast-path trampolines that match Tier 1 gas, access-
+//! list, and fork rules and fall back to `runOp` on cold or exceptional edges.
+//! The handler's static gas, which the interpreter charges per basic block, is
+//! charged by the trampoline (`static_gas`); native code reaches each trampoline
+//! with the exact gas left, as the interpreter does for the opcodes that observe
 //! it (SSTORE, the CALL family, CREATE, GAS).
 //!
 //! No fallback: once a frame runs natively it finishes natively. A trampoline
@@ -114,6 +116,8 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
 
         fn jitFork() root.Fork {
             const steps = [_]struct { from: @TypeOf(hardfork), fork: root.Fork }{
+                .{ .from = .BOGOTA, .fork = .bogota },
+                .{ .from = .AMSTERDAM, .fork = .amsterdam },
                 .{ .from = .OSAKA, .fork = .osaka },
                 .{ .from = .PRAGUE, .fork = .prague },
                 .{ .from = .CANCUN, .fork = .cancun },
