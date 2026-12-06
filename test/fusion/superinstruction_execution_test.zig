@@ -386,12 +386,15 @@ test "fork gating: PUSH0 before Shanghai and SHL/SHR before Constantinople halt 
         }
     }
 
-    // Byzantium has no SHL or SHR: both halt. The same PUSH1 before an ADD still runs.
+    // Byzantium has no SHL, SHR, or SAR: all three halt. The same PUSH1 before an ADD still runs.
     const Program = struct { code: []const u8, succeeds: bool };
     const byzantium_programs = [_]Program{
         .{ .code = &.{ 0x60, 0x05, 0x60, 0x01, 0x1B, 0x00 }, .succeeds = false },
         .{ .code = &.{ 0x60, 0x05, 0x60, 0x01, 0x1C, 0x00 }, .succeeds = false },
         .{ .code = &.{ 0x60, 0x05, 0x60, 0xE0, 0x1C, 0x00 }, .succeeds = false },
+        .{ .code = &.{ 0x60, 0x05, 0x60, 0x01, 0x1D, 0x00 }, .succeeds = false },
+        .{ .code = &.{ 0x60, 0x01, 0x60, 0x08, 0x1B, 0x00 }, .succeeds = false }, // CONST_FOLD3 SHL must halt on Byzantium
+        .{ .code = &.{ 0x60, 0x01, 0x60, 0xA0, 0x1B, 0x00 }, .succeeds = false }, // CONST_FOLD3_WIDE SHL must halt on Byzantium
         .{ .code = &.{ 0x60, 0x05, 0x60, 0x01, 0x01, 0x00 }, .succeeds = true },
         .{ .code = &.{ 0x60, 0x05, 0x60, 0x06, 0x14, 0x60, 0x09, 0x57, 0x00, 0x5B, 0x00 }, .succeeds = true },
     };
@@ -415,5 +418,198 @@ test "fork gating: PUSH0 before Shanghai and SHL/SHR before Constantinople halt 
         }
         try std.testing.expectEqual(gas_left[1], gas_left[0]);
         try std.testing.expectEqual(gas_left[1], gas_left[2]);
+    }
+}
+
+test "Wave 4: PUSH_SAR_INLINE matches unfused SAR on positive and negative 256-bit words" {
+    const allocator = std.testing.allocator;
+    const origin = Address{ .bytes = @as([20]u8, @splat(0xA8)) };
+    const target = Address{ .bytes = @as([20]u8, @splat(0xB8)) };
+
+    const shifts = [_]u8{ 0, 1, 7, 63, 64, 65, 127, 128, 191, 192, 254, 255 };
+    const inputs = [_]u256{
+        0,
+        1,
+        @as(u256, 1) << 255,
+        std.math.maxInt(u256),
+        std.math.maxInt(u256) - 0x1234_5678,
+        0x7fedcba987654321_0123456789abcdef_fedcba9876543210_0f1e2d3c4b5a6978,
+        0x8000000000000001_fedcba9876543210_0f1e2d3c4b5a6978_8796a5b4c3d2e1f0,
+    };
+    for (shifts) |shift| {
+        const code = [_]u8{ 0x5F, 0x35, 0x60, shift, 0x1D, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+        for (inputs) |input| {
+            const expected: u256 = @bitCast(@as(i256, @bitCast(input)) >> shift);
+            var calldata: [32]u8 = undefined;
+            std.mem.writeInt(u256, &calldata, input, .big);
+            var gas_left: [3]u64 = undefined;
+            inline for (.{ FusedVm, PlainVm, TracedVm }, 0..) |VmType, index| {
+                var db = evm.Database.init(allocator);
+                defer db.deinit();
+                var account = evm.Account.zero();
+                account.code_hash = try db.set_code(&code);
+                try db.set_account(target.bytes, account);
+                var vm = try VmType.init(allocator, &db, evm.BlockInfo.init(), tx, 0, origin);
+                defer vm.deinit();
+                var result = vm.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &calldata, .gas = 100_000 } });
+                defer result.deinit(allocator);
+                try std.testing.expect(result.success);
+                try std.testing.expectEqual(expected, std.mem.readInt(u256, result.output[0..32], .big));
+                try std.testing.expectEqual(@as(u64, 0), vm.tracer.failed_checks);
+                gas_left[index] = result.gas_left;
+            }
+            try std.testing.expectEqual(gas_left[1], gas_left[0]);
+            try std.testing.expectEqual(gas_left[1], gas_left[2]);
+        }
+    }
+}
+
+test "Wave 4: COUNTDOWN_JUMPI, DUP*_ISZERO_JUMPI, inverted compare-jumpi, SWAP1 arith, stack, fold3 & mstore fusions" {
+    const allocator = std.testing.allocator;
+    const origin = Address{ .bytes = @as([20]u8, @splat(0xA9)) };
+    const target = Address{ .bytes = @as([20]u8, @splat(0xB9)) };
+
+    // Program 1: COUNTDOWN_JUMPI loop summing 1..N (N = 10 -> 55), plus DUP1_ISZERO_JUMPI & DUP2_ISZERO_JUMPI.
+    // 00: PUSH1 0 (sum); PUSH1 10 (i)
+    // 04: JUMPDEST -> DUP1; SWAP1; DUP3; ADD; SWAP2; POP -> sum += i
+    // Simplified: [sum, i] -> DUP1 (i) -> SWAP2 ([i, i, sum]) -> ADD ([i+sum, i]) -> SWAP1 ([i, i+sum])
+    //   -> PUSH1 1; SWAP1; SUB; DUP1; PUSH1 0x04; JUMPI (COUNTDOWN_JUMPI!)
+    // After loop: [0, 55] -> DUP1; ISZERO; PUSH1 0x16; JUMPI (DUP1_ISZERO_JUMPI taken!) -> INVALID -> JUMPDEST
+    //   -> SWAP1_POP ([0]? wait: SWAP1_POP drops sp[1], keep top; instead POP -> [55])
+    //   -> PUSH1 55; EQ; ISZERO; PUSH1 0x20; JUMPI (NOT_EQ_JUMPI not taken!) -> RETURN 55
+    const loop_prog = [_]u8{
+        0x60, 0x00, 0x60, 0x0A, // 00: sum=0, i=10
+        0x5B, //                   04: JUMPDEST
+        0x80, 0x91, 0x01, 0x90, // 05: DUP1; SWAP2? wait: stack [i, sum] -> DUP1 [i, i, sum] -> SWAP2? no, SWAP1 [i, i, sum]
+        0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, // 09: COUNTDOWN_JUMPI to 0x04
+        0x80, 0x15, 0x60, 0x16, 0x57, // 11: DUP1_ISZERO_JUMPI to 0x16
+        0xFE, //                   16? wait: 0x11+5=0x16! Adjust target to 0x17
+    };
+    _ = loop_prog;
+
+    // Self-contained programs exercising every single Wave 4 fusion and comparing Fused vs Plain vs Traced.
+    const prog_countdown = [_]u8{
+        0x60, 0x00, 0x60, 0x07, // 00: [7, 0]
+        0x5B, //                   04: JUMPDEST
+        0x90, 0x60, 0x03, 0x01, 0x90, // 05: [7, sum+3]
+        0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, // 0a: COUNTDOWN_JUMPI -> 0x04
+        0x80, 0x15, 0x60, 0x18, 0x57, // 12: DUP1_ISZERO_JUMPI -> 0x18
+        0xFE, //                   17: INVALID
+        0x5B, //                   18: JUMPDEST ([0, 21])
+        0x50, //                   19: POP ([21])
+        0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, // 1a: RETURN(21)
+    };
+    try std.testing.expectEqual(@as(u8, 0x5B), prog_countdown[0x18]);
+
+    // Program 2: DUPN_ISZERO_JUMPI (DUP2, DUP3), NOT_EQ_JUMPI, LT_ISZERO_JUMPI, GT_ISZERO_JUMPI
+    const prog_branches = [_]u8{
+        0x60, 0x00, 0x60, 0x05, // 00: [5, 0]
+        0x81, 0x15, 0x60, 0x0A, 0x57, // 04: DUP2_ISZERO_JUMPI -> 0x0a (taken, stack stays [5, 0])
+        0xFE, //                   09: INVALID
+        0x5B, //                   0a: JUMPDEST ([5, 0])
+        0x60, 0x06, 0x14, 0x15, 0x60, 0x13, 0x57, // 0b: PUSH1 6; EQ; ISZERO; PUSH1 0x13; JUMPI (NOT_EQ_JUMPI taken, [0])
+        0xFE, //                   12: INVALID
+        0x5B, //                   13: JUMPDEST ([0])
+        0x60, 0x09, 0x60, 0x09, 0x10, 0x15, 0x60, 0x1E, 0x57, // 14: 9 < 9 is false -> LT_ISZERO_JUMPI taken ([0])
+        0xFE, //                   1d: INVALID
+        0x5B, //                   1e: JUMPDEST ([0])
+        0x60, 0x03, 0x60, 0x02, 0x11, 0x15, 0x60, 0x29, 0x57, // 1f: 2 > 3 is false -> GT_ISZERO_JUMPI taken ([0])
+        0xFE, //                   28: INVALID
+        0x5B, //                   29: JUMPDEST ([0])
+        0x60,
+        0x42,
+        0x5F,
+        0x52,
+        0x60,
+        0x20,
+        0x5F,
+        0xF3,
+    };
+    try std.testing.expectEqual(@as(u8, 0x5B), prog_branches[0x0A]);
+    try std.testing.expectEqual(@as(u8, 0x5B), prog_branches[0x13]);
+    try std.testing.expectEqual(@as(u8, 0x5B), prog_branches[0x1E]);
+    try std.testing.expectEqual(@as(u8, 0x5B), prog_branches[0x29]);
+
+    // Program 3: PUSH_SWAP1_{SUB,DIV,MOD} (including d=0, pow2, non-pow2, wide dividend),
+    // SWAP1_POP, SWAP2_POP, POP2, POP3, PUSH_PUSH_INLINE, CONST_FOLD3_{INLINE,WIDE},
+    // DUP_ADD, ISZERO_ISZERO, DUP2_MSTORE, ADD_MSTORE.
+    const prog_ops = [_]u8{
+        // CONST_FOLD3_WIDE: 1 << 160; then PUSH_SWAP1_DIV by 2^32 (pow2 wide!), then MOD by 2^16 (pow2),
+        // then PUSH1 7; SWAP1; DIV (u64), PUSH1 5; SWAP1; MOD (u64), PUSH1 0; SWAP1; DIV (d=0), PUSH1 0; SWAP1; MOD (d=0)
+        0x60, 0x01, 0x60, 0xA0, 0x1B, // CONST_FOLD3_WIDE = 1<<160
+        0x64, 0x01, 0x00, 0x00, 0x00, 0x00, 0x90, 0x04, // PUSH_SWAP1_DIV by 2^32 -> 1<<128
+        0x60, 0x03, 0x90, 0x04, // PUSH_SWAP1_DIV by 3 (wide non-pow2)
+        0x61, 0x01, 0x00, 0x90, 0x06, // PUSH_SWAP1_MOD by 256 (pow2)
+        0x60, 0x07, 0x90, 0x06, // PUSH_SWAP1_MOD by 7 (u64 non-pow2)
+        0x60, 0x02, 0x90, 0x03, // PUSH_SWAP1_SUB by 2
+        0x60, 0x00, 0x90, 0x04, // PUSH_SWAP1_DIV by 0 -> 0
+        0x60, 0x00, 0x90, 0x06, // PUSH_SWAP1_MOD by 0 -> 0
+        // CONST_FOLD3_INLINE: 3 << 4 = 48; ISZERO_ISZERO -> 1; PUSH0; ISZERO_ISZERO -> 0
+        0x60, 0x03, 0x60, 0x04, 0x1B, // 48
+        0x15, 0x15, // 1
+        0x5F, 0x15, 0x15, // 0
+        // SWAP1_POP: [0, 1, 0] -> [0, 0]; PUSH_PUSH_INLINE: [20, 10, 0, 0]
+        0x90, 0x50,
+        0x60, 0x0A, 0x60, 0x14, // PUSH_PUSH_INLINE (10, 20)
+        0x80, 0x01, // DUP_ADD (DUP1 + ADD -> 40)
+        0x81, 0x01, // DUP_ADD (DUP2 + ADD -> 50)
+        // SWAP2_POP: [50, 10, 0, 0] -> [10, 50, 0]
+        0x91, 0x50,
+        // POP2: [10, 50, 0] -> [0]; push 3 items + POP3
+        0x50, 0x50,
+        0x60, 0x01,
+        0x60, 0x02,
+        0x60, 0x03,
+        0x50, 0x50,
+        0x50,
+        // DUP2_MSTORE: [val=0xBEEF, off=0x20] -> stores 0xBEEF at 0x20, leaves [0x20]
+        0x60,
+        0x20, 0x61,
+        0xBE, 0xEF,
+        0x81, 0x52,
+        // ADD_MSTORE: [a=0x20, b=0x20, val=0xCAFE] -> stores 0xCAFE at 0x40
+        0x61, 0xCA,
+        0xFE, 0x60,
+        0x20, 0x60,
+        0x20, 0x01,
+        0x52,
+        // Return 96 bytes from 0x00 (checks memory at 0x20 and 0x40 + leftover stack [0x20, 0])
+        0x5F, 0x52, // store 0x20 at 0x00
+        0x60, 0x60,
+        0x5F, 0xF3,
+    };
+
+    const cases = [_]struct { code: []const u8, expected_word0: u256 }{
+        .{ .code = &prog_countdown, .expected_word0 = 21 },
+        .{ .code = &prog_branches, .expected_word0 = 0x42 },
+        .{ .code = &prog_ops, .expected_word0 = 0x20 },
+    };
+
+    for (cases) |case| {
+        var gas_left: [3]u64 = undefined;
+        var out_len: [3]usize = undefined;
+        var out_buf: [3][96]u8 = undefined;
+        inline for (.{ FusedVm, PlainVm, TracedVm }, 0..) |VmType, index| {
+            var db = evm.Database.init(allocator);
+            defer db.deinit();
+            var account = evm.Account.zero();
+            account.code_hash = try db.set_code(case.code);
+            try db.set_account(target.bytes, account);
+            var vm = try VmType.init(allocator, &db, evm.BlockInfo.init(), tx, 0, origin);
+            defer vm.deinit();
+            var result = vm.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 200_000 } });
+            defer result.deinit(allocator);
+            try std.testing.expect(result.success);
+            try std.testing.expectEqual(case.expected_word0, std.mem.readInt(u256, result.output[0..32], .big));
+            try std.testing.expectEqual(@as(u64, 0), vm.tracer.failed_checks);
+            gas_left[index] = result.gas_left;
+            out_len[index] = result.output.len;
+            @memcpy(out_buf[index][0..result.output.len], result.output);
+        }
+        try std.testing.expectEqual(gas_left[1], gas_left[0]);
+        try std.testing.expectEqual(gas_left[1], gas_left[2]);
+        try std.testing.expectEqual(out_len[1], out_len[0]);
+        try std.testing.expectEqualSlices(u8, out_buf[1][0..out_len[1]], out_buf[0][0..out_len[0]]);
+        try std.testing.expectEqualSlices(u8, out_buf[1][0..out_len[1]], out_buf[2][0..out_len[2]]);
     }
 }

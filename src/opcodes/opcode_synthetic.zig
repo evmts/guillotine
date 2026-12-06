@@ -17,18 +17,26 @@ const Opcode = @import("opcode.zig").Opcode;
 pub const OpcodeSynthetic = enum(u8) {
     // PUSH + op with an operand that fits 64 bits, stored as one inline limb.
     PUSH_ADD_INLINE = 0xA5,
+    COUNTDOWN_JUMPI = 0xA6, // PUSH k + SWAP1 + SUB + DUP1 + PUSH target + JUMPI
     PUSH_MUL_INLINE = 0xA7,
+    DUP1_ISZERO_JUMPI = 0xA8, // DUP1 + ISZERO + PUSH target + JUMPI
     PUSH_DIV_INLINE = 0xA9,
+    DUPN_ISZERO_JUMPI = 0xAB, // DUP2..DUP16 + ISZERO + PUSH target + JUMPI
+    PUSH_SWAP1_SUB_INLINE = 0xAC, // PUSH k + SWAP1 + SUB (top - k)
+    PUSH_SWAP1_DIV_INLINE = 0xAD, // PUSH d + SWAP1 + DIV (top / d)
+    PUSH_SWAP1_MOD_INLINE = 0xAE, // PUSH d + SWAP1 + MOD (top % d)
     PUSH_SUB_INLINE = 0xAF,
-    PUSH_MLOAD_INLINE = 0xE8,
-    PUSH_MSTORE_INLINE = 0xE9,
-    PUSH_AND_INLINE = 0xEA,
+    SWAP1_POP = 0xB6, // SWAP1 + POP (sp += 1, tos unchanged)
     PUSH_OR_INLINE = 0xB7,
+    SWAP2_POP = 0xB8, // SWAP2 + POP
     PUSH_XOR_INLINE = 0xB9,
+    POP2 = 0xBA, // POP + POP
     PUSH_MSTORE8_INLINE = 0xBB,
+    POP3 = 0xBC, // POP + POP + POP
     // Static jump optimizations - jump directly to known dispatch locations
     JUMP_TO_STATIC_LOCATION = 0xBD, // Direct jump without binary search
     JUMPI_TO_STATIC_LOCATION = 0xBE, // Conditional jump without binary search
+    PUSH_PUSH_INLINE = 0xBF, // PUSH(<=8B) v1 + PUSH(<=8B) v2
     AND_MASK160 = 0xC0, // PUSH (2^160 - 1) + AND: address mask, no metadata
     PUSH_SHL_INLINE = 0xC1, // PUSH0/PUSH1 shift + SHL, shift stored inline
     PUSH_SHR_INLINE = 0xC2, // PUSH0/PUSH1 shift + SHR, shift stored inline
@@ -39,7 +47,12 @@ pub const OpcodeSynthetic = enum(u8) {
     GT_JUMPI = 0xC6, // GT + PUSH + JUMPI pattern
     // PUSH + MLOAD/MSTORE/MSTORE8 whose offset exceeds 64 bits: always out of bounds
     PUSH_MEMORY_OUT_OF_BOUNDS = 0xC7,
+    CONST_FOLD3_INLINE = 0xC8, // PUSH a + PUSH b + pure op -> <=64-bit constant
+    CONST_FOLD3_WIDE = 0xC9, // PUSH a + PUSH b + pure op -> 256-bit constant (4 inline limbs)
+    DUP2_MSTORE = 0xCA, // DUP2 + MSTORE
     PUSH_ADD_DUP1_INLINE = 0xCB, // PUSH + ADD + DUP1, push value fits in 64 bits
+    ADD_MSTORE = 0xCC, // ADD + MSTORE
+    DUP_ADD = 0xCD, // DUP1..DUP16 + ADD
     BLOCK_BEGIN = 0xCE, // Basic block entered by falling through a non-taken JUMPI (charges block gas)
     INVALID_JUMP_TARGET = 0xCF, // Target of a static jump whose destination is not a JUMPDEST
     // PUSH + op with an operand wider than 64 bits, stored as 2, 3 or 4 inline limbs
@@ -68,6 +81,14 @@ pub const OpcodeSynthetic = enum(u8) {
     PUSH_ADD_DUP1_LIMBS2 = 0xE5,
     PUSH_ADD_DUP1_LIMBS3 = 0xE6,
     PUSH_ADD_DUP1_LIMBS4 = 0xE7,
+    PUSH_MLOAD_INLINE = 0xE8,
+    PUSH_MSTORE_INLINE = 0xE9,
+    PUSH_AND_INLINE = 0xEA,
+    PUSH_SAR_INLINE = 0xEB, // PUSH0/PUSH1 shift + SAR, shift stored inline
+    ISZERO_ISZERO = 0xEC, // ISZERO + ISZERO (boolean cast)
+    NOT_EQ_JUMPI = 0xED, // EQ + ISZERO + PUSH + JUMPI
+    LT_ISZERO_JUMPI = 0xEE, // LT + ISZERO + PUSH + JUMPI
+    GT_ISZERO_JUMPI = 0xEF, // GT + ISZERO + PUSH + JUMPI
 
     /// Number of inline 64-bit operand limbs that follow the handler of a wide
     /// PUSH + op fusion (2, 3 or 4), or null for every other synthetic opcode.
@@ -96,6 +117,7 @@ pub const OpcodeSynthetic = enum(u8) {
             .AND_MASK160 => "PUSH (2^160 - 1)+AND address mask",
             .PUSH_SHL_INLINE => "PUSH+SHL fusion",
             .PUSH_SHR_INLINE => "PUSH+SHR fusion",
+            .PUSH_SAR_INLINE => "PUSH+SAR fusion",
             .PUSH_MSTORE_INLINE => "PUSH+MSTORE fusion",
             .PUSH_MSTORE8_INLINE => "PUSH+MSTORE8 fusion",
             .PUSH_MLOAD_INLINE => "PUSH+MLOAD fusion",
@@ -106,6 +128,25 @@ pub const OpcodeSynthetic = enum(u8) {
             .EQ_JUMPI => "EQ+JUMPI pattern",
             .LT_JUMPI => "LT+JUMPI pattern",
             .GT_JUMPI => "GT+JUMPI pattern",
+            .COUNTDOWN_JUMPI => "PUSH+SWAP1+SUB+DUP1+PUSH+JUMPI loop countdown pattern",
+            .DUP1_ISZERO_JUMPI => "DUP1+ISZERO+PUSH+JUMPI pattern",
+            .DUPN_ISZERO_JUMPI => "DUPn+ISZERO+PUSH+JUMPI pattern",
+            .NOT_EQ_JUMPI => "EQ+ISZERO+PUSH+JUMPI pattern",
+            .LT_ISZERO_JUMPI => "LT+ISZERO+PUSH+JUMPI pattern",
+            .GT_ISZERO_JUMPI => "GT+ISZERO+PUSH+JUMPI pattern",
+            .PUSH_SWAP1_SUB_INLINE => "PUSH+SWAP1+SUB fusion",
+            .PUSH_SWAP1_DIV_INLINE => "PUSH+SWAP1+DIV fusion",
+            .PUSH_SWAP1_MOD_INLINE => "PUSH+SWAP1+MOD fusion",
+            .SWAP1_POP => "SWAP1+POP fusion",
+            .SWAP2_POP => "SWAP2+POP fusion",
+            .POP2 => "POP+POP fusion",
+            .POP3 => "POP+POP+POP fusion",
+            .PUSH_PUSH_INLINE => "PUSH+PUSH inline fusion",
+            .CONST_FOLD3_INLINE, .CONST_FOLD3_WIDE => "PUSH+PUSH+op constant fold",
+            .DUP2_MSTORE => "DUP2+MSTORE fusion",
+            .ADD_MSTORE => "ADD+MSTORE fusion",
+            .DUP_ADD => "DUPn+ADD fusion",
+            .ISZERO_ISZERO => "ISZERO+ISZERO boolean cast fusion",
             .PUSH_ADD_DUP1_INLINE,
             .PUSH_ADD_DUP1_LIMBS2,
             .PUSH_ADD_DUP1_LIMBS3,
@@ -119,7 +160,7 @@ pub const OpcodeSynthetic = enum(u8) {
 
 // Compile-time check to ensure synthetic opcodes don't overlap with normal opcodes
 comptime {
-    @setEvalBranchQuota(20000);
+    @setEvalBranchQuota(100000);
     for (std.meta.tags(OpcodeSynthetic)) |synthetic| {
         // Try to convert the synthetic opcode value to a regular Opcode
         if (std.enums.fromInt(Opcode, @backingInt(synthetic))) |conflicting_opcode| {

@@ -1105,8 +1105,27 @@ pub fn getDebugInfo(
             // PC occupies a handler and one metadata item.
             .pc => schedule_idx += 2,
 
-            // ISZERO_JUMPI and EQ/LT/GT_JUMPI: handler, target cursor and two blocks' metadata.
-            .iszero_jumpi, .compare_jumpi => {
+            // ISZERO_JUMPI, EQ/LT/GT(_ISZERO)_JUMPI, COUNTDOWN_JUMPI, DUP*_ISZERO_JUMPI,
+            // and Wave 4 fused operations.
+            .iszero_jumpi,
+            .compare_jumpi,
+            .countdown_jumpi,
+            .dup_iszero_jumpi,
+            .push_sar_fusion,
+            .push_swap1_sub,
+            .push_swap1_div,
+            .push_swap1_mod,
+            .dup_add,
+            .push_push_inline,
+            .const_fold3,
+            .swap1_pop,
+            .swap2_pop,
+            .pop2,
+            .pop3,
+            .dup2_mstore,
+            .add_mstore,
+            .iszero_iszero,
+            => {
                 if (schedule_idx < schedule_items.len and
                     kindOf(Item, schedule_items[schedule_idx], .opcode_handler) == .opcode_handler)
                 {
@@ -1123,7 +1142,16 @@ pub fn getDebugInfo(
                         .validation_status = .valid,
                     });
                 }
-                schedule_idx += 4;
+                schedule_idx += switch (op_data) {
+                    .iszero_jumpi, .compare_jumpi => 4,
+                    .countdown_jumpi => 5,
+                    .dup_iszero_jumpi => |dj| if (dj.dup_n == 1) @as(usize, 4) else 5,
+                    .push_sar_fusion, .push_swap1_sub, .push_swap1_div, .push_swap1_mod, .dup_add => 2,
+                    .push_push_inline => 3,
+                    .const_fold3 => |cf| if (cf.value <= std.math.maxInt(u64)) @as(usize, 2) else 5,
+                    .swap1_pop, .swap2_pop, .pop2, .pop3, .dup2_mstore, .add_mstore, .iszero_iszero => 1,
+                    else => 0,
+                };
             },
 
             // Dynamic JUMP and JUMPI are a bare handler.
@@ -1134,7 +1162,7 @@ pub fn getDebugInfo(
         // instruction that ends a basic block by falling through.
         // A static conditional jump enters its fall-through block itself.
         const enters_own_successor = op_data == .push_jumpi_fusion or op_data == .iszero_jumpi or
-            op_data == .compare_jumpi;
+            op_data == .compare_jumpi or op_data == .countdown_jumpi or op_data == .dup_iszero_jumpi;
         if (!enters_own_successor and try FrameType.Dispatch.blockBeginFollows(
             bytecode_iter.bytecode,
             bytecode_pc,

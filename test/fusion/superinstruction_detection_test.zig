@@ -49,9 +49,9 @@ test "PUSH0 fuses from Shanghai on and stays a plain invalid opcode before it" {
         .{ .code = &.{ 0x5F, 0x57, 0x00 }, .tag = "push_jumpi_fusion" },
         .{ .code = &.{ 0x15, 0x5F, 0x57, 0x00 }, .tag = "iszero_jumpi" },
         .{ .code = &.{ 0x14, 0x5F, 0x57, 0x00 }, .tag = "compare_jumpi" },
-        // PUSH0 followed by something that does not fuse stays a regular opcode.
+        // PUSH0 followed by PUSH0 fuses to push_push_inline; followed by non-fusing op stays regular.
+        .{ .code = &.{ 0x5F, 0x5F, 0x00 }, .tag = "push_push_inline" },
         .{ .code = &.{ 0x5F, 0x35, 0x00 }, .tag = "regular" },
-        .{ .code = &.{ 0x5F, 0x5F, 0x00 }, .tag = "regular" },
         .{ .code = &.{0x5F}, .tag = "regular" },
     };
     for (cases) |case| {
@@ -74,11 +74,12 @@ test "PUSH0 fuses from Shanghai on and stays a plain invalid opcode before it" {
             try testing.expect(!std.mem.eql(u8, tag, "iszero_jumpi"));
             try testing.expect(!std.mem.eql(u8, tag, "compare_jumpi"));
             try testing.expect(!std.mem.eql(u8, tag, "push_add_dup1"));
+            try testing.expect(!std.mem.eql(u8, tag, "push_push_inline"));
         }
     }
 }
 
-test "PUSH1 SHL and SHR fuse from Constantinople on, and only with a one-byte immediate" {
+test "PUSH1 SHL, SHR and SAR fuse from Constantinople on, and only with a one-byte immediate" {
     const allocator = testing.allocator;
     const Constantinople = evm.Bytecode(.{ .max_bytecode_size = size_limit, .hardfork = .CONSTANTINOPLE });
     const Byzantium = evm.Bytecode(.{ .max_bytecode_size = size_limit, .hardfork = .BYZANTIUM });
@@ -86,15 +87,22 @@ test "PUSH1 SHL and SHR fuse from Constantinople on, and only with a one-byte im
     try testing.expect(!Byzantium.shift_fusable);
     try testing.expect(Constantinople.fusesAfterPush(1, 0x1B));
     try testing.expect(Constantinople.fusesAfterPush(1, 0x1C));
+    try testing.expect(Constantinople.fusesAfterPush(1, 0x1D));
     try testing.expect(!Constantinople.fusesAfterPush(2, 0x1B));
     try testing.expect(!Constantinople.fusesAfterPush(32, 0x1C));
-    try testing.expect(!Constantinople.fusesAfterPush(1, 0x1D)); // SAR is not fused
+    try testing.expect(!Constantinople.fusesAfterPush(2, 0x1D));
     try testing.expect(!Byzantium.fusesAfterPush(1, 0x1B));
     try testing.expect(!Byzantium.fusesAfterPush(1, 0x1C));
+    try testing.expect(!Byzantium.fusesAfterPush(1, 0x1D));
     try testing.expect(std.mem.indexOfScalar(u8, &Byzantium.fusion_constituents, 0x1B) == null);
+    try testing.expect(std.mem.indexOfScalar(u8, &Byzantium.fusion_constituents, 0x1D) == null);
 
-    for ([_]u8{ 0x1B, 0x1C }) |shift_opcode| {
-        const expected_tag = if (shift_opcode == 0x1B) "push_shl_fusion" else "push_shr_fusion";
+    for ([_]u8{ 0x1B, 0x1C, 0x1D }) |shift_opcode| {
+        const expected_tag = switch (shift_opcode) {
+            0x1B => "push_shl_fusion",
+            0x1C => "push_shr_fusion",
+            else => "push_sar_fusion",
+        };
         for ([_]u8{ 0x00, 0x01, 0xE0, 0xFF }) |shift| {
             const code = [_]u8{ 0x60, shift, shift_opcode, 0x00 };
             var fused = try Constantinople.init(allocator, &code);
@@ -102,7 +110,11 @@ test "PUSH1 SHL and SHR fuse from Constantinople on, and only with a one-byte im
             var fused_iter = fused.createIterator();
             const first = (try fused_iter.next()).?;
             try testing.expectEqualStrings(expected_tag, @tagName(first));
-            const value = if (shift_opcode == 0x1B) first.push_shl_fusion.value else first.push_shr_fusion.value;
+            const value = switch (shift_opcode) {
+                0x1B => first.push_shl_fusion.value,
+                0x1C => first.push_shr_fusion.value,
+                else => first.push_sar_fusion.value,
+            };
             try testing.expectEqual(@as(u256, shift), value);
             try testing.expectEqualStrings("stop", @tagName((try fused_iter.next()).?));
             try testing.expect((try fused_iter.next()) == null);
@@ -398,4 +410,66 @@ test "schedule: a fused memory offset wider than 64 bits becomes one handler wit
         try testing.expectEqual(opcode_handlers[0x00], items[6].opcode_handler);
         try testing.expectEqual(@as(usize, 11), items.len);
     }
+}
+
+test "schedule: Wave 4 superinstructions fuse, validate, and pretty-print cleanly" {
+    const allocator = testing.allocator;
+    const opcode_handlers = frame_handlers.getOpcodeHandlers(TestFrame, &.{});
+
+    const Case = struct { code: []const u8, expected: OpcodeSynthetic };
+    const cases = [_]Case{
+        // COUNTDOWN_JUMPI: PUSH1 1; SWAP1; SUB; DUP1; PUSH1 8; JUMPI; STOP; JUMPDEST; STOP
+        .{ .code = &.{ 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x08, 0x57, 0x00, 0x5B, 0x00 }, .expected = .COUNTDOWN_JUMPI },
+        // DUP1_ISZERO_JUMPI
+        .{ .code = &.{ 0x80, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5B, 0x00 }, .expected = .DUP1_ISZERO_JUMPI },
+        // DUPN_ISZERO_JUMPI (DUP3)
+        .{ .code = &.{ 0x82, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5B, 0x00 }, .expected = .DUPN_ISZERO_JUMPI },
+        // NOT_EQ_JUMPI, LT_ISZERO_JUMPI, GT_ISZERO_JUMPI
+        .{ .code = &.{ 0x14, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5B, 0x00 }, .expected = .NOT_EQ_JUMPI },
+        .{ .code = &.{ 0x10, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5B, 0x00 }, .expected = .LT_ISZERO_JUMPI },
+        .{ .code = &.{ 0x11, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5B, 0x00 }, .expected = .GT_ISZERO_JUMPI },
+        // PUSH_SWAP1_{SUB,DIV,MOD}_INLINE
+        .{ .code = &.{ 0x60, 0x05, 0x90, 0x03, 0x00 }, .expected = .PUSH_SWAP1_SUB_INLINE },
+        .{ .code = &.{ 0x60, 0x05, 0x90, 0x04, 0x00 }, .expected = .PUSH_SWAP1_DIV_INLINE },
+        .{ .code = &.{ 0x60, 0x05, 0x90, 0x06, 0x00 }, .expected = .PUSH_SWAP1_MOD_INLINE },
+        // SWAP{1,2}_POP, POP{2,3}
+        .{ .code = &.{ 0x90, 0x50, 0x00 }, .expected = .SWAP1_POP },
+        .{ .code = &.{ 0x91, 0x50, 0x00 }, .expected = .SWAP2_POP },
+        .{ .code = &.{ 0x50, 0x50, 0x00 }, .expected = .POP2 },
+        .{ .code = &.{ 0x50, 0x50, 0x50, 0x00 }, .expected = .POP3 },
+        // PUSH_PUSH_INLINE (second PUSH does not start a higher fusion)
+        .{ .code = &.{ 0x60, 0x01, 0x60, 0x02, 0x35, 0x00 }, .expected = .PUSH_PUSH_INLINE },
+        // CONST_FOLD3_INLINE (1 << 8) and CONST_FOLD3_WIDE (1 << 160)
+        .{ .code = &.{ 0x60, 0x01, 0x60, 0x08, 0x1B, 0x00 }, .expected = .CONST_FOLD3_INLINE },
+        .{ .code = &.{ 0x60, 0x01, 0x60, 0xA0, 0x1B, 0x00 }, .expected = .CONST_FOLD3_WIDE },
+        // DUP2_MSTORE, ADD_MSTORE, DUP_ADD, PUSH_SAR_INLINE, ISZERO_ISZERO
+        .{ .code = &.{ 0x81, 0x52, 0x00 }, .expected = .DUP2_MSTORE },
+        .{ .code = &.{ 0x01, 0x52, 0x00 }, .expected = .ADD_MSTORE },
+        .{ .code = &.{ 0x82, 0x01, 0x00 }, .expected = .DUP_ADD },
+        .{ .code = &.{ 0x60, 0x08, 0x1D, 0x00 }, .expected = .PUSH_SAR_INLINE },
+        .{ .code = &.{ 0x15, 0x15, 0x00 }, .expected = .ISZERO_ISZERO },
+    };
+
+    for (cases) |case| {
+        var bytecode = try DefaultBytecode.init(allocator, case.code);
+        defer bytecode.deinit();
+        var schedule = try TestDispatch.DispatchSchedule.init(allocator, &bytecode, &opcode_handlers, null);
+        defer schedule.deinit();
+        try testing.expect(schedule.validate());
+        try testing.expectEqual(
+            frame_handlers.getSyntheticHandler(TestFrame, case.expected),
+            schedule.items[1].opcode_handler,
+        );
+        const printed = try TestDispatch.pretty_print(allocator, schedule.items, &bytecode);
+        defer allocator.free(printed);
+        try testing.expect(std.mem.indexOf(u8, printed, @tagName(case.expected)) != null);
+    }
+
+    // PUSH_PUSH_INLINE must not steal a second PUSH that starts a higher-priority fusion.
+    const no_steal = [_]u8{ 0x60, 0x01, 0x60, 0x05, 0x56, 0x5B, 0x00 };
+    var ns_bc = try DefaultBytecode.init(allocator, &no_steal);
+    defer ns_bc.deinit();
+    var ns_iter = ns_bc.createIterator();
+    try testing.expectEqualStrings("push", @tagName((try ns_iter.next()).?));
+    try testing.expectEqualStrings("push_jump_fusion", @tagName((try ns_iter.next()).?));
 }

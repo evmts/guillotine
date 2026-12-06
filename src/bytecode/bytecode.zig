@@ -128,6 +128,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                         .push_xor_fusion,
                         .push_shl_fusion,
                         .push_shr_fusion,
+                        .push_sar_fusion,
                         .push_jump_fusion,
                         .push_jumpi_fusion,
                         .push_mload_fusion,
@@ -137,15 +138,42 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                             const push_size = opcode - 0x5F;
                             iterator.pc += 1 + push_size + 1;
                         },
-                        // Three-opcode fusion patterns
+                        .swap1_pop, .swap2_pop, .pop2, .dup_add, .dup2_mstore, .add_mstore, .iszero_iszero => {
+                            iterator.pc += 2;
+                        },
+                        .pop3 => {
+                            iterator.pc += 3;
+                        },
+                        // Multi-opcode fusion patterns with variable PUSH lengths
                         .iszero_jumpi => |ij| {
                             iterator.pc += ij.original_length;
                         },
                         .compare_jumpi => |cj| {
                             iterator.pc += cj.original_length;
                         },
+                        .countdown_jumpi => |cd| {
+                            iterator.pc += cd.original_length;
+                        },
+                        .dup_iszero_jumpi => |dj| {
+                            iterator.pc += dj.original_length;
+                        },
                         .push_add_dup1 => |pad| {
                             iterator.pc += pad.original_length;
+                        },
+                        .push_swap1_sub => |ps| {
+                            iterator.pc += ps.original_length;
+                        },
+                        .push_swap1_div => |ps| {
+                            iterator.pc += ps.original_length;
+                        },
+                        .push_swap1_mod => |ps| {
+                            iterator.pc += ps.original_length;
+                        },
+                        .push_push_inline => |pp| {
+                            iterator.pc += pp.original_length;
+                        },
+                        .const_fold3 => |cf| {
+                            iterator.pc += cf.original_length;
                         },
                         .push => |push_data| {
                             iterator.pc += 1 + push_data.size;
@@ -365,16 +393,35 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             push_shl_fusion: struct { value: u256 },
             /// PUSH0/PUSH1 shift; SHR. `value` is the shift amount, at most 255.
             push_shr_fusion: struct { value: u256 },
+            /// PUSH0/PUSH1 shift; SAR. `value` is the shift amount, at most 255.
+            push_sar_fusion: struct { value: u256 },
             push_jump_fusion: struct { value: u256 },
             push_jumpi_fusion: struct { value: u256 },
             push_mload_fusion: struct { value: u256 },
             push_mstore_fusion: struct { value: u256 },
             push_mstore8_fusion: struct { value: u256 },
-            // Three-opcode fusion patterns
+            // Multi-opcode fusion patterns
             iszero_jumpi: struct { target: u256, original_length: u8 },
-            /// EQ, LT or GT (`compare` is its opcode byte); PUSH target; JUMPI.
-            compare_jumpi: struct { compare: u8, target: u256, original_length: u8 },
+            /// EQ, LT or GT (`compare`), optionally followed by ISZERO (`invert`); PUSH target; JUMPI.
+            compare_jumpi: struct { compare: u8, invert: bool, target: u256, original_length: u8 },
+            /// PUSH(<=8B) k; SWAP1; SUB; DUP1; PUSH target; JUMPI.
+            countdown_jumpi: struct { decrement: u64, target: u256, original_length: u8 },
+            /// DUPn (1..16); ISZERO; PUSH target; JUMPI.
+            dup_iszero_jumpi: struct { dup_n: u8, target: u256, original_length: u8 },
             push_add_dup1: struct { value: u256, original_length: u8 },
+            push_swap1_sub: struct { value: u64, original_length: u8 },
+            push_swap1_div: struct { value: u64, original_length: u8 },
+            push_swap1_mod: struct { value: u64, original_length: u8 },
+            swap1_pop: void,
+            swap2_pop: void,
+            pop2: void,
+            pop3: void,
+            push_push_inline: struct { first: u64, second: u64, original_length: u8 },
+            const_fold3: struct { value: u256, original_length: u8 },
+            dup_add: struct { dup_n: u8 },
+            dup2_mstore: void,
+            add_mstore: void,
+            iszero_iszero: void,
             stop: void,
             invalid: void,
         };
@@ -511,6 +558,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 0x57 => comptime profile.has(.JUMPI_TO_STATIC_LOCATION),
                 0x1B => profile.has(.PUSH_SHL_INLINE) and shift_fusable and push_size <= 1,
                 0x1C => profile.has(.PUSH_SHR_INLINE) and shift_fusable and push_size <= 1,
+                0x1D => profile.has(.PUSH_SAR_INLINE) and shift_fusable and push_size <= 1,
                 else => false,
             };
         }
@@ -542,17 +590,29 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         fn checkCompareJumpiPattern(code: []const u8, pc: usize) ?OpcodeData {
             const compare = code[pc];
             if (!isBranchCompare(compare)) return null;
+            if (compareInvertEnabled(compare) and pc + 1 < code.len and code[pc + 1] == 0x15) {
+                if (staticJumpiAfter(code, pc + 1)) |jumpi| {
+                    return OpcodeData{ .compare_jumpi = .{
+                        .compare = compare,
+                        .invert = true,
+                        .target = jumpi.target,
+                        .original_length = @intCast(jumpi.end_pc - pc),
+                    } };
+                }
+            }
+            if (!branchEnabled(compare)) return null;
             const jumpi = staticJumpiAfter(code, pc) orelse return null;
             return OpcodeData{ .compare_jumpi = .{
                 .compare = compare,
+                .invert = false,
                 .target = jumpi.target,
                 .original_length = @intCast(jumpi.end_pc - pc),
             } };
         }
 
         /// Every opcode a fused instruction can contain: the first opcode of a
-        /// fusion candidate (ISZERO, EQ, LT, GT or a PUSH, see the validation pass)
-        /// and the opcodes `getFusionData` accepts after it. PUSH0, SHL and SHR are
+        /// fusion candidate (ISZERO, EQ, LT, GT, ADD, POP, DUPn, SWAP1/2 or a PUSH)
+        /// and the opcodes `getFusionData` accepts after it. PUSH0, SHL, SHR and SAR are
         /// listed only on forks that define them, which is also the only place
         /// `fusablePushSize` and `fusesAfterPush` accept them.
         pub const fusion_constituents = blk: {
@@ -565,21 +625,26 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 0x02, // MUL
                 0x03, // SUB
                 0x04, // DIV
+                0x06, // MOD
                 0x16, // AND
                 0x17, // OR
                 0x18, // XOR
+                0x50, // POP
                 0x51, // MLOAD
                 0x52, // MSTORE
                 0x53, // MSTORE8
                 0x56, // JUMP
                 0x57, // JUMPI
-                0x80, // DUP1
+                0x90, // SWAP1
+                0x91, // SWAP2
             };
+            var dups: [16]u8 = undefined;
+            for (0..16) |index| dups[index] = 0x80 + index;
             const push0 = if (push0_fusable) [_]u8{0x5F} else [_]u8{};
-            const shifts = if (shift_fusable) [_]u8{ 0x1B, 0x1C } else [_]u8{};
+            const shifts = if (shift_fusable) [_]u8{ 0x1B, 0x1C, 0x1D } else [_]u8{};
             var pushes: [32]u8 = undefined;
             for (0..32) |index| pushes[index] = 0x60 + index;
-            break :blk pushes ++ always ++ push0 ++ shifts;
+            break :blk pushes ++ dups ++ always ++ push0 ++ shifts;
         };
 
         comptime {
@@ -614,6 +679,58 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             };
         }
 
+        pub fn compareInvertEnabled(op: u8) bool {
+            return switch (op) {
+                0x14 => profile.has(.NOT_EQ_JUMPI),
+                0x10 => profile.has(.LT_ISZERO_JUMPI),
+                0x11 => profile.has(.GT_ISZERO_JUMPI),
+                else => false,
+            };
+        }
+
+        /// True when a one-byte non-PUSH opcode `op` can start a fusion under the active
+        /// `FusionProfile` (used by `Dispatch.plainOpcodes` to keep the fast-loop filter exact).
+        pub fn canStartFusionOp(op: u8) bool {
+            if (comptime !fusions_enabled) return false;
+            return switch (op) {
+                0x15 => profile.has(.ISZERO_JUMPI) or profile.has(.ISZERO_ISZERO),
+                0x10, 0x11, 0x14 => branchEnabled(op) or compareInvertEnabled(op),
+                0x01 => profile.has(.ADD_MSTORE),
+                0x50 => profile.has(.POP2) or profile.has(.POP3),
+                0x80 => profile.has(.DUP1_ISZERO_JUMPI) or profile.has(.DUP_ADD),
+                0x81 => profile.has(.DUPN_ISZERO_JUMPI) or profile.has(.DUP_ADD) or profile.has(.DUP2_MSTORE),
+                0x82...0x8F => profile.has(.DUPN_ISZERO_JUMPI) or profile.has(.DUP_ADD),
+                0x90 => profile.has(.SWAP1_POP),
+                0x91 => profile.has(.SWAP2_POP),
+                else => false,
+            };
+        }
+
+        inline fn secondPushStartsHigherFusion(code: []const u8, push2_pc: usize, push2_size: u8) bool {
+            const after2 = push2_pc + 1 + @as(usize, push2_size);
+            if (after2 >= code.len) return false;
+            const op3 = code[after2];
+            if (fusesAfterPush(push2_size, op3)) return true;
+            if (op3 == 0x90 and after2 + 1 < code.len) {
+                const op4 = code[after2 + 1];
+                if ((op4 == 0x03 and (profile.has(.PUSH_SWAP1_SUB_INLINE) or profile.has(.COUNTDOWN_JUMPI))) or
+                    (op4 == 0x04 and profile.has(.PUSH_SWAP1_DIV_INLINE)) or
+                    (op4 == 0x06 and profile.has(.PUSH_SWAP1_MOD_INLINE)))
+                {
+                    return true;
+                }
+            }
+            if (comptime shift_fusable) {
+                if (profile.has(.CONST_FOLD3_INLINE) or profile.has(.CONST_FOLD3_WIDE)) {
+                    if (fusablePushSize(op3)) |p3| {
+                        const after3 = after2 + 1 + @as(usize, p3);
+                        if (after3 < code.len and (code[after3] == 0x1B or code[after3] == 0x1C)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         inline fn memoryEnabled(
             comptime tag: @import("../opcodes/opcode_synthetic.zig").OpcodeSynthetic,
             value: u256,
@@ -628,12 +745,157 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         pub inline fn fusionAt(code: []const u8, pc: usize) ?OpcodeData {
             if (comptime !fusions_enabled) return null;
             const first_op = code[pc];
-            if (profile.has(.ISZERO_JUMPI) and first_op == 0x15) return checkIszeroJumpiPattern(code, pc);
-            if (branchEnabled(first_op)) return checkCompareJumpiPattern(code, pc);
+            if (first_op == 0x15) {
+                if (profile.has(.ISZERO_JUMPI)) {
+                    if (checkIszeroJumpiPattern(code, pc)) |ij| return ij;
+                }
+                if (profile.has(.ISZERO_ISZERO) and pc + 1 < code.len and code[pc + 1] == 0x15) {
+                    return .iszero_iszero;
+                }
+                return null;
+            }
+            if (branchEnabled(first_op) or compareInvertEnabled(first_op)) return checkCompareJumpiPattern(code, pc);
+            if (first_op >= 0x80 and first_op <= 0x8F) {
+                if (pc + 1 >= code.len) return null;
+                const dup_n: u8 = first_op - 0x7F;
+                const next_op = code[pc + 1];
+                if (next_op == 0x15) {
+                    const enabled = if (dup_n == 1) profile.has(.DUP1_ISZERO_JUMPI) else profile.has(.DUPN_ISZERO_JUMPI);
+                    if (enabled) {
+                        if (staticJumpiAfter(code, pc + 1)) |jumpi| {
+                            return .{ .dup_iszero_jumpi = .{
+                                .dup_n = dup_n,
+                                .target = jumpi.target,
+                                .original_length = @intCast(jumpi.end_pc - pc),
+                            } };
+                        }
+                    }
+                    return null;
+                }
+                if (next_op == 0x01 and profile.has(.DUP_ADD)) {
+                    return .{ .dup_add = .{ .dup_n = dup_n } };
+                }
+                if (dup_n == 2 and next_op == 0x52 and profile.has(.DUP2_MSTORE)) {
+                    return .dup2_mstore;
+                }
+                return null;
+            }
+            if (first_op == 0x01) {
+                if (profile.has(.ADD_MSTORE) and pc + 1 < code.len and code[pc + 1] == 0x52) {
+                    return .add_mstore;
+                }
+                return null;
+            }
+            if (first_op == 0x90) {
+                if (profile.has(.SWAP1_POP) and pc + 1 < code.len and code[pc + 1] == 0x50) {
+                    return .swap1_pop;
+                }
+                return null;
+            }
+            if (first_op == 0x91) {
+                if (profile.has(.SWAP2_POP) and pc + 1 < code.len and code[pc + 1] == 0x50) {
+                    return .swap2_pop;
+                }
+                return null;
+            }
+            if (first_op == 0x50) {
+                if (profile.has(.POP3) and pc + 2 < code.len and code[pc + 1] == 0x50 and code[pc + 2] == 0x50) {
+                    return .pop3;
+                }
+                if (profile.has(.POP2) and pc + 1 < code.len and code[pc + 1] == 0x50) {
+                    return .pop2;
+                }
+                return null;
+            }
             const push_size = fusablePushSize(first_op) orelse return null;
             const second_op_pc = pc + 1 + @as(usize, push_size);
             if (second_op_pc >= code.len) return null;
             const second_op = code[second_op_pc];
+
+            switch (second_op) {
+                0x90 => { // PUSH(<=8B) k; SWAP1; {SUB [+ DUP1 + PUSH + JUMPI], DIV, MOD}
+                    if (push_size > 8) return null;
+                    const third_pc = second_op_pc + 1;
+                    if (third_pc >= code.len) return null;
+                    const third_op = code[third_pc];
+                    if (third_op != 0x03 and third_op != 0x04 and third_op != 0x06) return null;
+                    const value64: u64 = @intCast(pushValueIn(code, pc, push_size));
+                    if (third_op == 0x03) {
+                        if (profile.has(.COUNTDOWN_JUMPI) and third_pc + 1 < code.len and code[third_pc + 1] == 0x80) {
+                            if (staticJumpiAfter(code, third_pc + 1)) |jumpi| {
+                                return .{ .countdown_jumpi = .{
+                                    .decrement = value64,
+                                    .target = jumpi.target,
+                                    .original_length = @intCast(jumpi.end_pc - pc),
+                                } };
+                            }
+                        }
+                        if (profile.has(.PUSH_SWAP1_SUB_INLINE)) {
+                            return .{ .push_swap1_sub = .{
+                                .value = value64,
+                                .original_length = @intCast(third_pc + 1 - pc),
+                            } };
+                        }
+                    } else if (third_op == 0x04 and profile.has(.PUSH_SWAP1_DIV_INLINE)) {
+                        return .{ .push_swap1_div = .{
+                            .value = value64,
+                            .original_length = @intCast(third_pc + 1 - pc),
+                        } };
+                    } else if (third_op == 0x06 and profile.has(.PUSH_SWAP1_MOD_INLINE)) {
+                        return .{ .push_swap1_mod = .{
+                            .value = value64,
+                            .original_length = @intCast(third_pc + 1 - pc),
+                        } };
+                    }
+                    return null;
+                },
+                0x5F...0x7F => { // PUSH a; PUSH b [; SHL/SHR]
+                    const push2_size = fusablePushSize(second_op) orelse return null;
+                    const push2_end = second_op_pc + 1 + @as(usize, push2_size);
+                    if (comptime shift_fusable) {
+                        if ((profile.has(.CONST_FOLD3_INLINE) or profile.has(.CONST_FOLD3_WIDE)) and push2_end < code.len) {
+                            const third_op = code[push2_end];
+                            if (third_op == 0x1B or third_op == 0x1C) {
+                                const val_a = pushValueIn(code, pc, push_size);
+                                const shift_b = pushValueIn(code, second_op_pc, push2_size);
+                                const folded: u256 = if (shift_b >= 256)
+                                    0
+                                else if (third_op == 0x1B)
+                                    val_a << @intCast(shift_b)
+                                else
+                                    val_a >> @intCast(shift_b);
+                                const ok = if (folded <= std.math.maxInt(u64))
+                                    profile.has(.CONST_FOLD3_INLINE)
+                                else
+                                    profile.has(.CONST_FOLD3_WIDE);
+                                if (ok) {
+                                    return .{ .const_fold3 = .{
+                                        .value = folded,
+                                        .original_length = @intCast(push2_end + 1 - pc),
+                                    } };
+                                }
+                            }
+                        }
+                    }
+                    if (profile.has(.PUSH_PUSH_INLINE) and push_size <= 8 and push2_size <= 8 and
+                        push2_end <= code.len and !secondPushStartsHigherFusion(code, second_op_pc, push2_size))
+                    {
+                        const v1: u64 = @intCast(pushValueIn(code, pc, push_size));
+                        // Preserve BlockSchedule's `prefetchTarget` on internal-call return addresses.
+                        if (push_size >= 1 and push_size <= 4 and v1 < code.len and code[@intCast(v1)] == 0x5B) {
+                            return null;
+                        }
+                        return .{ .push_push_inline = .{
+                            .first = v1,
+                            .second = @intCast(pushValueIn(code, second_op_pc, push2_size)),
+                            .original_length = @intCast(push2_end - pc),
+                        } };
+                    }
+                    return null;
+                },
+                else => {},
+            }
+
             if (!fusesAfterPush(push_size, second_op)) return null;
             const value = pushValueIn(code, pc, push_size);
             const can_fuse_add_dup1 = profile.accepts(.push_add_dup1, value) and
@@ -662,6 +924,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
                 0x18 => if (profile.accepts(.push_xor, value)) .{ .push_xor_fusion = .{ .value = value } } else null, // XOR
                 0x1B => if (profile.has(.PUSH_SHL_INLINE)) .{ .push_shl_fusion = .{ .value = value } } else null, // SHL
                 0x1C => if (profile.has(.PUSH_SHR_INLINE)) .{ .push_shr_fusion = .{ .value = value } } else null, // SHR
+                0x1D => if (profile.has(.PUSH_SAR_INLINE)) .{ .push_sar_fusion = .{ .value = value } } else null, // SAR
                 // MLOAD / MSTORE / MSTORE8
                 0x51 => if (memoryEnabled(.PUSH_MLOAD_INLINE, value))
                     .{ .push_mload_fusion = .{ .value = value } }

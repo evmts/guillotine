@@ -39,7 +39,7 @@ const CALLER = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xaa} };
 const CONTRACT = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xc7} };
 
 /// Number of gadget kinds `appendGadget` knows.
-const gadget_count = 16;
+const gadget_count = 30;
 
 /// Emit `PUSH2 target`.
 fn appendPush2(out: *std.ArrayList(u8), allocator: std.mem.Allocator, target: usize) !void {
@@ -111,7 +111,7 @@ fn appendGadget(out: *std.ArrayList(u8), allocator: std.mem.Allocator, sel: u8, 
             try appendPush2(out, allocator, start + 11);
             try out.appendSlice(allocator, &.{ 0x57, 0x5b });
         },
-        else => { // fused memory access with a wide immediate
+        15 => { // fused memory access with a wide immediate
             // imm 0xff: an offset of 2^64 or more, which halts. Otherwise a wide PUSH
             // of a small offset, which stays an ordinary bounds-checked access.
             const opcode: u8 = switch (imm % 3) {
@@ -126,6 +126,64 @@ fn appendGadget(out: *std.ArrayList(u8), allocator: std.mem.Allocator, sel: u8, 
             try out.append(allocator, imm & 0x7f);
             try out.append(allocator, opcode);
             if (opcode == 0x51) try out.append(allocator, 0x18);
+        },
+        16 => try out.appendSlice(allocator, &.{ 0x60, imm, 0x1d }), // PUSH1 SAR
+        17 => { // COUNTDOWN_JUMPI loop (1..4 iterations) leaving accumulator untouched
+            try out.appendSlice(allocator, &.{ 0x60, (imm % 4) + 1, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80 });
+            try appendPush2(out, allocator, start + 2);
+            try out.appendSlice(allocator, &.{ 0x57, 0x50 });
+        },
+        18 => { // DUP1_ISZERO_JUMPI (with valid or invalid target)
+            try out.appendSlice(allocator, &.{ 0x80, 0x15 });
+            try appendPush2(out, allocator, if ((imm & 15) == 15) start + 1 else start + 9);
+            try out.appendSlice(allocator, &.{ 0x57, 0x60, imm, 0x18, 0x5b });
+        },
+        19 => { // DUPN_ISZERO_JUMPI (DUP2..DUP4)
+            try out.appendSlice(allocator, &.{ 0x60, imm & 1, 0x80, 0x81 + (imm % 2), 0x15 });
+            try appendPush2(out, allocator, start + 12);
+            try out.appendSlice(allocator, &.{ 0x57, 0x60, 0x01, 0x18, 0x5b, 0x50, 0x50 });
+        },
+        20 => { // NOT_EQ_JUMPI / LT_ISZERO_JUMPI / GT_ISZERO_JUMPI
+            try out.appendSlice(allocator, &.{ 0x80, 0x60, imm, compares[imm % 3], 0x15 });
+            try appendPush2(out, allocator, start + 12);
+            try out.appendSlice(allocator, &.{ 0x57, 0x60, imm, 0x01, 0x5b });
+        },
+        21 => try out.appendSlice(allocator, &.{ 0x60, imm, 0x90, 0x03 }), // PUSH_SWAP1_SUB_INLINE
+        22 => { // PUSH_SWAP1_DIV_INLINE (0, 1, pow2, non-pow2)
+            const div_imm: u8 = switch (imm % 4) {
+                0 => 0,
+                1 => 1,
+                2 => @as(u8, 1) << @intCast(imm % 7),
+                else => imm | 3,
+            };
+            try out.appendSlice(allocator, &.{ 0x60, div_imm, 0x90, 0x04 });
+        },
+        23 => { // PUSH_SWAP1_MOD_INLINE (0, 1, pow2, non-pow2)
+            const mod_imm: u8 = switch (imm % 4) {
+                0 => 0,
+                1 => 1,
+                2 => @as(u8, 1) << @intCast(imm % 7),
+                else => imm | 3,
+            };
+            try out.appendSlice(allocator, &.{ 0x60, mod_imm, 0x90, 0x06 });
+        },
+        24 => try out.appendSlice(allocator, &.{ 0x80, 0x60, imm, 0x90, 0x50, 0x18 }), // DUP1; PUSH imm; SWAP1_POP; XOR -> [acc ^ imm]
+        25 => try out.appendSlice(allocator, &.{ 0x80, 0x60, imm, 0x91, 0x50, 0x18 }), // SWAP2_POP: [acc] -> [imm, acc, acc] -> SWAP2_POP [acc, imm] -> XOR
+        26 => try out.appendSlice(allocator, &.{ 0x60, imm, 0x60, imm ^ 0x55, 0x50, 0x50, 0x60, 0x01, 0x60, 0x02, 0x60, 0x03, 0x50, 0x50, 0x50 }), // PUSH_PUSH_INLINE + POP2 + POP3
+        27 => { // CONST_FOLD3_INLINE & CONST_FOLD3_WIDE (SHL / SHR)
+            const op: u8 = if ((imm & 1) == 0) 0x1b else 0x1c;
+            const sh: u8 = if ((imm & 2) == 0) imm & 0x3f else 0xa0;
+            try out.appendSlice(allocator, &.{ 0x60, (imm | 1), 0x60, sh, op, 0x18 });
+        },
+        28 => try out.appendSlice(allocator, &.{ 0x80, 0x80 + (imm % 2), 0x01, 0x18, 0x15, 0x15 }), // DUP_ADD + ISZERO_ISZERO
+        else => { // DUP2_MSTORE and ADD_MSTORE (in-bounds, expanding, and OOB when imm == 0xff)
+            if (imm == 0xff) {
+                try out.appendSlice(allocator, &.{ 0x80, 0x68, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x60, 0x01, 0x01, 0x52 });
+            } else {
+                const off: u8 = imm & 0x60;
+                try out.appendSlice(allocator, &.{ 0x60, off, 0x81, 0x81, 0x52, 0x50 }); // DUP2_MSTORE
+                try out.appendSlice(allocator, &.{ 0x80, 0x60, off, 0x60, 0x20, 0x01, 0x52 }); // ADD_MSTORE
+            }
         },
     }
 }

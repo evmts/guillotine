@@ -198,6 +198,34 @@ pub fn Handlers(FrameType: type) type {
             const s = N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]);
             return N.next(self, .PUSH_SHR_INLINE, cursor, s, gas);
         }
+
+        /// PUSH_SAR_INLINE - Fused `PUSH shift; SAR` with the shift stored inline (`shift < 256`).
+        pub fn push_sar_inline(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .PUSH_SAR_INLINE, cursor, s, gas);
+            const shift: u8 = @truncate(cursor[1].push_inline.value);
+            if (comptime WordType == u256) {
+                const shifted = fused_limb_ops.sarLimbs(.{ t0, t1, t2, t3 }, shift);
+                return N.next(self, .PUSH_SAR_INLINE, cursor, N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]), gas);
+            }
+            const Signed = @Int(.signed, @bitSizeOf(WordType));
+            const signed_val: Signed = @bitCast(s.tos);
+            const result: WordType = if (shift >= @bitSizeOf(WordType))
+                @bitCast(signed_val >> (@bitSizeOf(WordType) - 1))
+            else
+                @bitCast(signed_val >> @intCast(shift));
+            s.set_top_unsafe(result);
+            return N.next(self, .PUSH_SAR_INLINE, cursor, s, gas);
+        }
     };
 }
 

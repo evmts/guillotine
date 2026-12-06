@@ -22,6 +22,8 @@ pub fn Handlers(FrameType: type) type {
         const push_mload_inline_general_handler = handler_abi.wrap(FrameType, push_mload_inline_general);
         const push_mstore_inline_general_handler = handler_abi.wrap(FrameType, push_mstore_inline_general);
         const push_mstore8_inline_general_handler = handler_abi.wrap(FrameType, push_mstore8_inline_general);
+        const dup2_mstore_general_handler = handler_abi.wrap(FrameType, dup2_mstore_general);
+        const add_mstore_general_handler = handler_abi.wrap(FrameType, add_mstore_general);
 
         /// PUSH_MLOAD_INLINE - Fused PUSH+MLOAD with inline offset (fits in 8 bytes).
         pub fn push_mload_inline(
@@ -141,6 +143,139 @@ pub fn Handlers(FrameType: type) type {
             const s = N.StackView.init(sp, t0, t1, t2, t3);
             N.before(self, .PUSH_MEMORY_OUT_OF_BOUNDS, cursor, s, gas);
             return N.exit(self, .PUSH_MEMORY_OUT_OF_BOUNDS, s, gas, .out_of_bounds);
+        }
+
+        /// DUP2_MSTORE - Fused `DUP2; MSTORE`: stores `top` at `mem[sp[1]]`, leaving `sp[1]` on top.
+        pub fn dup2_mstore(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            const off = sp[1];
+            if (off <= std.math.maxInt(u64) and self.memory.word_in_bounds(@truncate(off))) {
+                @branchHint(.likely);
+                const word = self.memory.word_ptr_unchecked(@truncate(off));
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                N.before(self, .DUP2_MSTORE, cursor, s, gas);
+                memory_mod.storeWordBigEndian(word, s.tos);
+                s.sp += 1;
+                s.tos = off;
+                return N.next(self, .DUP2_MSTORE, cursor, s, gas);
+            }
+            return @call(handler_abi.tail_mod, dup2_mstore_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// ADD_MSTORE - Fused `ADD; MSTORE`: stores `sp[2]` at `mem[top +% sp[1]]`, dropping 3 items.
+        pub fn add_mstore(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            const off = handler_abi.fromLimbs(WordType, t0, t1, t2, t3) +% sp[1];
+            if (off <= std.math.maxInt(u64) and self.memory.word_in_bounds(@truncate(off))) {
+                @branchHint(.likely);
+                const word = self.memory.word_ptr_unchecked(@truncate(off));
+                var s = N.StackView.init(sp, t0, t1, t2, t3);
+                N.before(self, .ADD_MSTORE, cursor, s, gas);
+                memory_mod.storeWordBigEndian(word, s.sp[2]);
+                s.drop_unsafe(3);
+                return N.next(self, .ADD_MSTORE, cursor, s, gas);
+            }
+            return @call(handler_abi.tail_mod, add_mstore_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        fn dup2_mstore_general(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+        ) Error![*]const FrameType.Dispatch.Item {
+            self.beforeInstruction(.DUP2_MSTORE, cursor);
+            const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
+            const op_data = dispatch_opcode_data.getOpData(.DUP2_MSTORE, Dispatch, Dispatch.Item, cursor);
+            {
+                (&self.getEvm().tracer).assert(self.stack.size() >= 2, "DUP2_MSTORE requires 2 stack items");
+            }
+            const value = self.stack.pop_unsafe();
+            const offset = self.stack.peek_unsafe();
+            if (offset > std.math.maxInt(usize)) {
+                @branchHint(.unlikely);
+                self.afterComplete(.DUP2_MSTORE);
+                return Error.OutOfBounds;
+            }
+            const offset_usize: usize = @intCast(offset);
+            try charge_memory_expansion(self, .DUP2_MSTORE, offset_usize, 32);
+            const offset_u32 = std.math.cast(u32, offset_usize) orelse {
+                self.afterComplete(.DUP2_MSTORE);
+                return Error.OutOfBounds;
+            };
+            self.memory.set_u256_evm(
+                self.getEvm().getCallArenaAllocator(),
+                offset_u32,
+                @as(u256, value),
+            ) catch |err| switch (err) {
+                memory_mod.MemoryError.OutOfBounds, memory_mod.MemoryError.MemoryOverflow => {
+                    self.afterComplete(.DUP2_MSTORE);
+                    return Error.OutOfBounds;
+                },
+                else => {
+                    self.afterComplete(.DUP2_MSTORE);
+                    return Error.AllocationError;
+                },
+            };
+            self.afterInstruction(.DUP2_MSTORE, op_data.next_handler, op_data.next_cursor.cursor);
+            return op_data.next_cursor.cursor;
+        }
+
+        fn add_mstore_general(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+        ) Error![*]const FrameType.Dispatch.Item {
+            self.beforeInstruction(.ADD_MSTORE, cursor);
+            const dispatch_opcode_data = @import("../preprocessor/dispatch_opcode_data.zig");
+            const op_data = dispatch_opcode_data.getOpData(.ADD_MSTORE, Dispatch, Dispatch.Item, cursor);
+            {
+                (&self.getEvm().tracer).assert(self.stack.size() >= 3, "ADD_MSTORE requires 3 stack items");
+            }
+            const a = self.stack.pop_unsafe();
+            const b = self.stack.pop_unsafe();
+            const value = self.stack.pop_unsafe();
+            const offset = a +% b;
+            if (offset > std.math.maxInt(usize)) {
+                @branchHint(.unlikely);
+                self.afterComplete(.ADD_MSTORE);
+                return Error.OutOfBounds;
+            }
+            const offset_usize: usize = @intCast(offset);
+            try charge_memory_expansion(self, .ADD_MSTORE, offset_usize, 32);
+            const offset_u32 = std.math.cast(u32, offset_usize) orelse {
+                self.afterComplete(.ADD_MSTORE);
+                return Error.OutOfBounds;
+            };
+            self.memory.set_u256_evm(
+                self.getEvm().getCallArenaAllocator(),
+                offset_u32,
+                @as(u256, value),
+            ) catch |err| switch (err) {
+                memory_mod.MemoryError.OutOfBounds, memory_mod.MemoryError.MemoryOverflow => {
+                    self.afterComplete(.ADD_MSTORE);
+                    return Error.OutOfBounds;
+                },
+                else => {
+                    self.afterComplete(.ADD_MSTORE);
+                    return Error.AllocationError;
+                },
+            };
+            self.afterInstruction(.ADD_MSTORE, op_data.next_handler, op_data.next_cursor.cursor);
+            return op_data.next_cursor.cursor;
         }
 
         /// Memory never grows past this many bytes: the frame's configured memory limit,

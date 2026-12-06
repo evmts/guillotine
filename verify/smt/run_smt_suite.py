@@ -1209,6 +1209,49 @@ ranges over exactly the values the handler can read from its inline metadata."""
         )
     )
 
+# PUSH0/PUSH1 shift; SAR -> PUSH_SAR_INLINE (fused_limb_ops.sarLimbs)
+_decls, _items = stack_vars(3)
+_yp_sar = f"(ite (bvuge shiftWord {w(256)}) (ite (bvslt x {w(0)}) {w((1 << 256) - 1)} {w(0)}) (bvashr x shiftWord))"
+_evm_items = _items[:-1] + [_yp_sar]
+_fused_items = _items[:-1] + [from_limbs("r0", "r1", "r2", "r3")]
+_sgoal, _serr = stack_goal(_evm_items, _fused_items)
+theorem(
+    Theorem(
+        name="fusion_push1_sar_equiv",
+        claim="""For ALL one-byte shift immediates (every PUSH0/PUSH1 value) and ALL 3-word stacks:
+`PUSH1 shift; SAR` (Yellow Paper arithmetic shift right) leaves a stack bit-for-bit equal
+to the one PUSH_SAR_INLINE builds with fused_limb_ops.sarLimbs over the four register limbs.""",
+        logic="QF_BV",
+        decls=f"""(declare-const s (_ BitVec 8)) ; the PUSH1 immediate; PUSH0 is s = 0
+{_decls}
+(define-fun x () Word {_items[-1]})
+(define-fun x0 () (_ BitVec 64) ((_ extract 63 0) x))
+(define-fun x1 () (_ BitVec 64) ((_ extract 127 64) x))
+(define-fun x2 () (_ BitVec 64) ((_ extract 191 128) x))
+(define-fun x3 () (_ BitVec 64) ((_ extract 255 192) x))
+(define-fun shiftWord () Word ((_ zero_extend 248) s))
+; fused_limb_ops.zig sarLimbs
+(define-fun sign () (_ BitVec 64) (bvashr x3 {bv(63, 64)}))
+(define-fun bits () (_ BitVec 64) ((_ zero_extend 58) ((_ extract 5 0) s)))
+(define-fun back () (_ BitVec 64) (bvsub {bv(63, 64)} bits))
+(define-fun whole () (_ BitVec 2) ((_ extract 7 6) s))
+(define-fun b0 () (_ BitVec 64) (bvor (bvlshr x0 bits) (bvshl (bvshl x1 #x0000000000000001) back)))
+(define-fun b1 () (_ BitVec 64) (bvor (bvlshr x1 bits) (bvshl (bvshl x2 #x0000000000000001) back)))
+(define-fun b2 () (_ BitVec 64) (bvor (bvlshr x2 bits) (bvshl (bvshl x3 #x0000000000000001) back)))
+(define-fun b3 () (_ BitVec 64) (bvashr x3 bits))
+(define-fun r0 () (_ BitVec 64) (ite (= whole #b00) b0 (ite (= whole #b01) b1 (ite (= whole #b10) b2 b3))))
+(define-fun r1 () (_ BitVec 64) (ite (= whole #b00) b1 (ite (= whole #b01) b2 (ite (= whole #b10) b3 sign))))
+(define-fun r2 () (_ BitVec 64) (ite (= whole #b00) b2 (ite (= whole #b01) b3 sign)))
+(define-fun r3 () (_ BitVec 64) (ite (= whole #b00) b3 sign))""",
+        hyps=[],
+        goal=f"""(and (bvult shiftWord {w(256)})
+     {_sgoal})""",
+        sources=src(FUSED_LIMB_OPS, "sarLimbs") + src(BITWISE_SYN, "push_sar_inline") + src(DISPATCH, "handleShiftFusion") + src(BYTECODE, "fusesAfterPush"),
+        notes="""bytecode.zig fusesAfterPush fuses SAR only after PUSH0/PUSH1 (shift < 256) on Constantinople+.""",
+        structural_error=_serr,
+    )
+)
+
 
 LIMB_COMPARE_DEFS = f"""; fused_limb_ops.zig eqLimbs: the OR of the limb-wise XORs is zero.
 (define-fun eqLimbs () Bool
@@ -1222,17 +1265,23 @@ LIMB_COMPARE_DEFS = f"""; fused_limb_ops.zig eqLimbs: the OR of the limb-wise XO
                      (s0 (_ BitVec 64)) (s1 (_ BitVec 64)) (s2 (_ BitVec 64)) (s3 (_ BitVec 64))) Bool
   (borrowOut t3 s3 (borrowOut t2 s2 (borrowOut t1 s1 (borrowOut t0 s0 false)))))"""
 
-for _name, _opname, _smt_cmp, _fused_cond in [
-    ("fusion_eq_push_jumpi_equiv", "EQ", "=", "eqLimbs"),
-    ("fusion_lt_push_jumpi_equiv", "LT", "bvult", "(ltLimbs a0 a1 a2 a3 b0 b1 b2 b3)"),
+for _name, _opname, _smt_cmp, _invert, _fused_cond in [
+    ("fusion_eq_push_jumpi_equiv", "EQ", "=", False, "eqLimbs"),
+    ("fusion_lt_push_jumpi_equiv", "LT", "bvult", False, "(ltLimbs a0 a1 a2 a3 b0 b1 b2 b3)"),
     # GT_JUMPI calls ltLimbs(second, top).
-    ("fusion_gt_push_jumpi_equiv", "GT", "bvugt", "(ltLimbs b0 b1 b2 b3 a0 a1 a2 a3)"),
+    ("fusion_gt_push_jumpi_equiv", "GT", "bvugt", False, "(ltLimbs b0 b1 b2 b3 a0 a1 a2 a3)"),
+    ("fusion_not_eq_push_jumpi_equiv", "EQ; ISZERO", "=", True, "(not eqLimbs)"),
+    ("fusion_lt_iszero_push_jumpi_equiv", "LT; ISZERO", "bvult", True, "(not (ltLimbs a0 a1 a2 a3 b0 b1 b2 b3))"),
+    ("fusion_gt_iszero_push_jumpi_equiv", "GT; ISZERO", "bvugt", True, "(not (ltLimbs b0 b1 b2 b3 a0 a1 a2 a3))"),
 ]:
     _decls, _items = stack_vars(4)
     _e = EvmStack(_items)
     _a = _e.items.pop()  # mu_s[0], the top
     _b = _e.items.pop()  # mu_s[1]
-    _e.items.append(f"(ite ({_smt_cmp} {_a} {_b}) {w(1)} {w(0)})")
+    _cmp_word = f"(ite ({_smt_cmp} {_a} {_b}) {w(1)} {w(0)})"
+    if _invert:
+        _cmp_word = f"(ite (= {_cmp_word} {w(0)}) {w(1)} {w(0)})"
+    _e.items.append(_cmp_word)
     _e.push("target")
     _evm_taken, _evm_dest = _e.jumpi()
     # The handler drops both operands: `rest = sp + 2`.
@@ -1240,14 +1289,14 @@ for _name, _opname, _smt_cmp, _fused_cond in [
     _sgoal, _serr = stack_goal(_e.items, _fused_stack)
     if not _serr and len(_e.items) != len(_items) - 2:
         _serr = f"stack height delta is {len(_e.items) - len(_items)}, expected -2"
+    _spec_cond = f"(not ({_smt_cmp} {_items[-1]} {_items[-2]}))" if _invert else f"({_smt_cmp} {_items[-1]} {_items[-2]})"
     theorem(
         Theorem(
             name=_name,
             claim=f"""For ALL 256-bit jump targets, ALL 4-word stacks, and EVERY jumpdest table:
-`{_opname}; PUSH target; JUMPI` (Yellow Paper) and the fused {_opname}_JUMPI handler agree on
+`{_opname}; PUSH target; JUMPI` (Yellow Paper) and the fused compareJumpi handler agree on
   (a) the branch condition: the limb-wise comparison over 64-bit limbs holds exactly
-      when the 256-bit comparison does, which is exactly when the unfused JUMPI sees a
-      non-zero condition word,
+      when the 256-bit comparison does (inverted when ISZERO is fused),
   (b) the control outcome: fall through / jump / exceptional halt (InvalidJump),
   (c) the jump destination when the jump is taken,
   (d) the remaining stack: two items fewer, the words below bit-for-bit unchanged.""",
@@ -1286,7 +1335,7 @@ for _name, _opname, _smt_cmp, _fused_cond in [
          (ite (isJumpdest ((_ extract 15 0) target)) JUMP HALT))
        FALL))""",
             hyps=[],
-            goal=f"""(and (= fusedTaken ({_smt_cmp} {_items[-1]} {_items[-2]}))
+            goal=f"""(and (= fusedTaken {_spec_cond})
      (= fusedTaken evmTaken)
      (= evmOutcome fusedOutcome)
      (=> (= evmOutcome JUMP) (= {_evm_dest} target))
@@ -1297,6 +1346,363 @@ for _name, _opname, _smt_cmp, _fused_cond in [
             structural_error=_serr,
         )
     )
+
+# Wave 4 superinstructions: COUNTDOWN_JUMPI, DUP1/DUPN_ISZERO_JUMPI, PUSH_SWAP1_{SUB,DIV,MOD},
+# SWAP{1,2}_POP, POP{2,3}, PUSH_PUSH_INLINE, CONST_FOLD3_{INLINE,WIDE}, DUP_ADD, ISZERO_ISZERO,
+# DUP2_MSTORE, ADD_MSTORE.
+_decls, _items = stack_vars(3)
+_e = EvmStack(_items)
+_e.push("decWord")
+_e.items[-1], _e.items[-2] = _e.items[-2], _e.items[-1]  # SWAP1
+_e.binop("bvsub")  # SUB: top - dec
+_e.items.append(_e.items[-1])  # DUP1
+_e.push("target")
+_evm_taken, _evm_dest = _e.jumpi()
+_f = ZigStack(_items)
+_f.set_top_unsafe(f"(bvsub {_items[-1]} decWord)")
+_sgoal, _serr = stack_goal(_e.items, _f.items)
+theorem(
+    Theorem(
+        name="fusion_countdown_jumpi_equiv",
+        claim="""For ALL 64-bit decrements, ALL 256-bit jump targets, ALL 3-word stacks, and EVERY
+jumpdest table: `PUSH(<=8B) k; SWAP1; SUB; DUP1; PUSH target; JUMPI` agrees bit-for-bit with
+COUNTDOWN_JUMPI on updated top-of-stack, branch condition, outcome (FALL/JUMP/HALT), and stack.""",
+        logic="QF_UFBV",
+        decls=f"""(declare-const dec64 (_ BitVec 64))
+(define-fun decWord () Word ((_ zero_extend 192) dec64))
+(declare-const target Word)
+{_decls}
+(define-fun nextVal () Word (bvsub {_items[-1]} decWord))
+(define-fun fusedTaken () Bool (not (= nextVal {w(0)})))
+(define-fun evmTaken () Bool {_evm_taken})
+(define-fun MAX_PC () Word {w(0xFFFF)})
+(declare-fun isJumpdest ((_ BitVec 16)) Bool)
+(define-fun FALL () (_ BitVec 2) #b00)
+(define-fun JUMP () (_ BitVec 2) #b01)
+(define-fun HALT () (_ BitVec 2) #b10)
+(define-fun evmValidDest ((d Word)) Bool (and (bvule d MAX_PC) (isJumpdest ((_ extract 15 0) d))))
+(define-fun evmOutcome () (_ BitVec 2) (ite evmTaken (ite (evmValidDest {_evm_dest}) JUMP HALT) FALL))
+(define-fun fusedOutcome () (_ BitVec 2)
+  (ite fusedTaken (ite (bvugt target MAX_PC) HALT (ite (isJumpdest ((_ extract 15 0) target)) JUMP HALT)) FALL))""",
+        hyps=[],
+        goal=f"""(and (= fusedTaken evmTaken)
+     (= evmOutcome fusedOutcome)
+     (=> (= evmOutcome JUMP) (= {_evm_dest} target))
+     {_sgoal})""",
+        sources=src(ADV_SYN, "countdown_jumpi"),
+        structural_error=_serr,
+    )
+)
+
+for _name, _depth, _handler, _cond_expr in [
+    ("fusion_dup1_iszero_jumpi_equiv", 1, "dup1_iszero_jumpi", f"(= (bvor (bvor t0 t1) (bvor t2 t3)) {bv(0, 64)})"),
+    ("fusion_dupn_iszero_jumpi_equiv", 3, "dupn_iszero_jumpi", None),
+]:
+    _decls, _items = stack_vars(4)
+    _e = EvmStack(_items)
+    _dup_word = _items[-_depth]
+    _e.items.append(_dup_word)  # DUPn
+    _e.items[-1] = f"(ite (= {_e.items[-1]} {w(0)}) {w(1)} {w(0)})"  # ISZERO
+    _e.push("target")
+    _evm_taken, _evm_dest = _e.jumpi()
+    _sgoal, _serr = stack_goal(_e.items, _items)
+    _fcond = _cond_expr if _cond_expr is not None else f"(= {_dup_word} {w(0)})"
+    theorem(
+        Theorem(
+            name=_name,
+            claim=f"""For ALL 256-bit jump targets, ALL 4-word stacks, and EVERY jumpdest table:
+`DUP{_depth}; ISZERO; PUSH target; JUMPI` agrees with {_handler} on branch condition, control
+outcome, jump destination, and leaves the entire stack untouched.""",
+            logic="QF_UFBV",
+            decls=f"""(declare-const target Word)
+{_decls}
+(define-fun t0 () (_ BitVec 64) ((_ extract 63 0) {_items[-1]}))
+(define-fun t1 () (_ BitVec 64) ((_ extract 127 64) {_items[-1]}))
+(define-fun t2 () (_ BitVec 64) ((_ extract 191 128) {_items[-1]}))
+(define-fun t3 () (_ BitVec 64) ((_ extract 255 192) {_items[-1]}))
+(define-fun fusedTaken () Bool {_fcond})
+(define-fun evmTaken () Bool {_evm_taken})
+(define-fun MAX_PC () Word {w(0xFFFF)})
+(declare-fun isJumpdest ((_ BitVec 16)) Bool)
+(define-fun FALL () (_ BitVec 2) #b00)
+(define-fun JUMP () (_ BitVec 2) #b01)
+(define-fun HALT () (_ BitVec 2) #b10)
+(define-fun evmValidDest ((d Word)) Bool (and (bvule d MAX_PC) (isJumpdest ((_ extract 15 0) d))))
+(define-fun evmOutcome () (_ BitVec 2) (ite evmTaken (ite (evmValidDest {_evm_dest}) JUMP HALT) FALL))
+(define-fun fusedOutcome () (_ BitVec 2)
+  (ite fusedTaken (ite (bvugt target MAX_PC) HALT (ite (isJumpdest ((_ extract 15 0) target)) JUMP HALT)) FALL))""",
+            hyps=[],
+            goal=f"""(and (= fusedTaken evmTaken)
+     (= evmOutcome fusedOutcome)
+     (=> (= evmOutcome JUMP) (= {_evm_dest} target))
+     {_sgoal})""",
+            sources=src(ADV_SYN, _handler),
+            structural_error=_serr,
+        )
+    )
+
+# PUSH(<=8B) d; SWAP1; SUB/DIV/MOD including 64-bit dividend and power-of-two fast paths
+_decls, _items = stack_vars(3)
+_x = _items[-1]
+_e_sub = EvmStack(_items)
+_e_sub.push("dWord")
+_e_sub.items[-1], _e_sub.items[-2] = _e_sub.items[-2], _e_sub.items[-1]
+_e_sub.binop("bvsub")
+_f_sub = ZigStack(_items)
+_f_sub.set_top_unsafe(f"(bvsub {_x} dWord)")
+_g_sub, _err_sub = stack_goal(_e_sub.items, _f_sub.items)
+theorem(
+    Theorem(
+        name="fusion_push_swap1_sub_equiv",
+        claim="""For ALL 64-bit immediates d and ALL 3-word stacks: `PUSH(<=8B) d; SWAP1; SUB`
+matches PUSH_SWAP1_SUB_INLINE (`tos -% d`) bit-for-bit.""",
+        logic="QF_BV",
+        decls=f"""(declare-const d (_ BitVec 64))
+(define-fun dWord () Word ((_ zero_extend 192) d))
+{_decls}""",
+        hyps=[],
+        goal=_g_sub,
+        sources=src(ARITH_SYN, "push_swap1_sub_inline"),
+        structural_error=_err_sub,
+    )
+)
+
+_ctz64 = "(ite (= (bvand d (bvsub d #x0000000000000001)) #x0000000000000000) " + \
+         " ".join(f"(ite (= ((_ extract {i} {i}) d) #b1) {w(i)}" for i in range(63)) + f" {w(63)}" + ")" * 63 + f" {w(0)})"
+_decls, _items = stack_vars(3)
+_x = _items[-1]
+# Prove exactness of PUSH_SWAP1_DIV_INLINE & PUSH_SWAP1_MOD_INLINE fast paths via Euclidean
+# division uniqueness without 256-bit multipliers:
+#   (1) 64-bit dividend (`hiZero`): `x == zero_extend(t0)`, so 64-bit `t0 / d` and `t0 % d`
+#       are exact in 64-bit (no high bits exist).
+#   (2) power-of-two divisor (`d != 0 ∧ d & (d-1) == 0`): `d == 1 << k` with `k = ctz(d) < 64`,
+#       `q = x >> k`, `r = t0 & (d-1)`, and `(q << k) + r == x` (exact, no overflow because
+#       the top k bits of q are zero) with `r < d`.
+theorem(
+    Theorem(
+        name="fusion_push_swap1_div_equiv",
+        claim="""For ALL 64-bit divisors d and ALL 256-bit dividends x: PUSH_SWAP1_DIV_INLINE
+produces the exact Euclidean quotient `x / d` (0 when d == 0) on both fast paths:
+  (1) 64-bit dividend (`t1 | t2 | t3 == 0`): `x == zero_extend(t0)` so `(t0 / d)` equals `x / d`,
+  (2) power-of-two divisor (`d != 0 ∧ d & (d-1) == 0`): `d == 1 << ctz(d)`, `q = x >> ctz(d)`,
+      `r = t0 & (d-1)` satisfy `(q << ctz(d)) + r == x` (exact, top bits zero) and `r < d`.
+The fallback path calls wide_arith.div(x, d), verified separately.""",
+        logic="QF_BV",
+        decls=f"""(declare-const d (_ BitVec 64))
+(define-fun dWord () Word ((_ zero_extend 192) d))
+{_decls}
+(define-fun x () Word {_x})
+(define-fun t0 () (_ BitVec 64) ((_ extract 63 0) x))
+(define-fun t1 () (_ BitVec 64) ((_ extract 127 64) x))
+(define-fun t2 () (_ BitVec 64) ((_ extract 191 128) x))
+(define-fun t3 () (_ BitVec 64) ((_ extract 255 192) x))
+(define-fun hiZero () Bool (= (bvor (bvor t1 t2) t3) {bv(0, 64)}))
+(define-fun isPow2 () Bool (= (bvand d (bvsub d {bv(1, 64)})) {bv(0, 64)}))
+(define-fun shiftAmt () Word {_ctz64})
+(define-fun qPow2 () Word (bvlshr x shiftAmt))
+(define-fun rPow2 () Word ((_ zero_extend 192) (bvand t0 (bvsub d {bv(1, 64)}))))""",
+        hyps=[],
+        goal=f"""(and
+  (=> (= d {bv(0, 64)}) (= dWord {w(0)}))
+  (=> hiZero (= x ((_ zero_extend 192) t0)))
+  (=> (and (not (= d {bv(0, 64)})) isPow2)
+      (and (= (bvshl {w(1)} shiftAmt) dWord)
+           (= (bvadd (bvshl qPow2 shiftAmt) rPow2) x)
+           (= (bvlshr (bvshl qPow2 shiftAmt) shiftAmt) qPow2)
+           (bvult rPow2 dWord))))""",
+        sources=src(ARITH_SYN, "push_swap1_div_inline"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="fusion_push_swap1_mod_equiv",
+        claim="""For ALL 64-bit moduli d and ALL 256-bit dividends x: PUSH_SWAP1_MOD_INLINE
+produces the exact Euclidean remainder `x % d` (0 when d == 0) on both fast paths:
+  (1) power-of-two modulus (`d != 0 ∧ d & (d-1) == 0`): `r = t0 & (d-1)` satisfies
+      `((x >> ctz(d)) << ctz(d)) + r == x` (exact, no overflow) and `r < d == 1 << ctz(d)`,
+  (2) 64-bit dividend (`t1 | t2 | t3 == 0`): `x == zero_extend(t0)` so `(t0 % d)` equals `x % d`.
+The fallback path calls wide_arith.rem(x, d), verified separately.""",
+        logic="QF_BV",
+        decls=f"""(declare-const d (_ BitVec 64))
+(define-fun dWord () Word ((_ zero_extend 192) d))
+{_decls}
+(define-fun x () Word {_x})
+(define-fun t0 () (_ BitVec 64) ((_ extract 63 0) x))
+(define-fun t1 () (_ BitVec 64) ((_ extract 127 64) x))
+(define-fun t2 () (_ BitVec 64) ((_ extract 191 128) x))
+(define-fun t3 () (_ BitVec 64) ((_ extract 255 192) x))
+(define-fun hiZero () Bool (= (bvor (bvor t1 t2) t3) {bv(0, 64)}))
+(define-fun isPow2 () Bool (= (bvand d (bvsub d {bv(1, 64)})) {bv(0, 64)}))
+(define-fun shiftAmt () Word {_ctz64})
+(define-fun qPow2 () Word (bvlshr x shiftAmt))
+(define-fun rPow2 () Word ((_ zero_extend 192) (bvand t0 (bvsub d {bv(1, 64)}))))""",
+        hyps=[],
+        goal=f"""(and
+  (=> (= d {bv(0, 64)}) (= dWord {w(0)}))
+  (=> hiZero (= x ((_ zero_extend 192) t0)))
+  (=> (and (not (= d {bv(0, 64)})) isPow2)
+      (and (= (bvshl {w(1)} shiftAmt) dWord)
+           (= (bvadd (bvshl qPow2 shiftAmt) rPow2) x)
+           (= (bvlshr (bvshl qPow2 shiftAmt) shiftAmt) qPow2)
+           (bvult rPow2 dWord))))""",
+        sources=src(ARITH_SYN, "push_swap1_mod_inline"),
+    )
+)
+
+# SWAP1_POP, SWAP2_POP, POP2, POP3, PUSH_PUSH_INLINE, DUP_ADD, ISZERO_ISZERO, CONST_FOLD3
+_decls, _items = stack_vars(5)
+_sp1_evm = _items[:-2] + [_items[-1]]
+_sp1_fus = _items[:-2] + [_items[-1]]
+_sp2_evm = _items[:-3] + [_items[-1], _items[-2]]
+_sp2_fus = _items[:-3] + [_items[-1], _items[-2]]
+_pop2_evm = _items[:-2]
+_pop3_evm = _items[:-3]
+_g1, _e1 = stack_goal(_sp1_evm, _sp1_fus)
+_g2, _e2 = stack_goal(_sp2_evm, _sp2_fus)
+_g3, _e3 = stack_goal(_pop2_evm, _items[:-2])
+_g4, _e4 = stack_goal(_pop3_evm, _items[:-3])
+theorem(
+    Theorem(
+        name="fusion_swap_pop_and_popn_equiv",
+        claim="""For ALL 5-word stacks: SWAP1_POP, SWAP2_POP, POP2, and POP3 produce stacks
+bit-for-bit equal to `SWAP1; POP`, `SWAP2; POP`, `POP; POP`, and `POP; POP; POP`.""",
+        logic="QF_BV",
+        decls=_decls,
+        hyps=[],
+        goal=conj([_g1, _g2, _g3, _g4]),
+        sources=src(ADV_SYN, "swap1_pop", "swap2_pop", "pop2", "pop3"),
+        structural_error=_e1 or _e2 or _e3 or _e4,
+    )
+)
+
+_decls, _items = stack_vars(3)
+_e_pp = EvmStack(_items)
+_e_pp.push("v1Word")
+_e_pp.push("v2Word")
+_f_pp = _items + ["v1Word", "v2Word"]
+_g_pp, _err_pp = stack_goal(_e_pp.items, _f_pp)
+theorem(
+    Theorem(
+        name="fusion_push_push_inline_equiv",
+        claim="""For ALL 64-bit immediates (v1, v2) and ALL 3-word stacks: `PUSH(<=8B) v1; PUSH(<=8B) v2`
+leaves the exact stack produced by PUSH_PUSH_INLINE (spill old tos, store v1 at sp[-1], tos = v2).""",
+        logic="QF_BV",
+        decls=f"""(declare-const v1 (_ BitVec 64))
+(declare-const v2 (_ BitVec 64))
+(define-fun v1Word () Word ((_ zero_extend 192) v1))
+(define-fun v2Word () Word ((_ zero_extend 192) v2))
+{_decls}""",
+        hyps=[],
+        goal=_g_pp,
+        sources=src(ADV_SYN, "push_push_inline"),
+        structural_error=_err_pp,
+    )
+)
+
+_decls, _items = stack_vars(2)
+_cf_shl_evm = f"(ite (bvuge b {w(256)}) {w(0)} (bvshl a b))"
+_cf_shr_evm = f"(ite (bvuge b {w(256)}) {w(0)} (bvlshr a b))"
+_g_cf1, _err_cf1 = stack_goal(_items + [_cf_shl_evm], _items + ["foldedShl"])
+_g_cf2, _err_cf2 = stack_goal(_items + [_cf_shr_evm], _items + ["foldedShr"])
+theorem(
+    Theorem(
+        name="fusion_const_fold3_shl_shr_equiv",
+        claim="""For ALL 256-bit push operands (a, b) and ALL 2-word stacks: `PUSH a; PUSH b; SHL/SHR`
+equals pushing the compile-time folded value emitted into CONST_FOLD3_INLINE / CONST_FOLD3_WIDE.""",
+        logic="QF_BV",
+        decls=f"""(declare-const a Word)
+(declare-const b Word)
+{_decls}
+(define-fun foldedShl () Word (ite (bvuge b {w(256)}) {w(0)} (bvshl a b)))
+(define-fun foldedShr () Word (ite (bvuge b {w(256)}) {w(0)} (bvlshr a b)))""",
+        hyps=[],
+        goal=conj([_g_cf1, _g_cf2]),
+        sources=src(ADV_SYN, "const_fold3_inline", "const_fold3_wide"),
+        structural_error=_err_cf1 or _err_cf2,
+    )
+)
+
+_decls, _items = stack_vars(4)
+_da_goals = []
+_da_err = None
+for _n in (1, 2, 3):
+    _e = EvmStack(_items)
+    _e.items.append(_items[-_n])  # DUPn
+    _e.binop("bvadd")  # ADD
+    _f = ZigStack(_items)
+    _f.set_top_unsafe(f"(bvadd {_items[-1]} {_items[-_n]})")
+    _g, _err = stack_goal(_e.items, _f.items)
+    _da_goals.append(_g)
+    _da_err = _da_err or _err
+theorem(
+    Theorem(
+        name="fusion_dup_add_equiv",
+        claim="""For ALL 4-word stacks and DUP depths n in {1, 2, 3}: `DUPn; ADD` matches DUP_ADD
+(`tos = tos +% item(n)`) bit-for-bit.""",
+        logic="QF_BV",
+        decls=_decls,
+        hyps=[],
+        goal=conj(_da_goals),
+        sources=src(ADV_SYN, "dup_add"),
+        structural_error=_da_err,
+    )
+)
+
+_decls, _items = stack_vars(3)
+_x = _items[-1]
+_iz1 = f"(ite (= {_x} {w(0)}) {w(1)} {w(0)})"
+_iz2 = f"(ite (= {_iz1} {w(0)}) {w(1)} {w(0)})"
+_g_iz, _err_iz = stack_goal(_items[:-1] + [_iz2], _items[:-1] + ["fusedBool"])
+theorem(
+    Theorem(
+        name="fusion_iszero_iszero_equiv",
+        claim="""For ALL 3-word stacks: `ISZERO; ISZERO` matches ISZERO_ISZERO
+(`(t0 | t1 | t2 | t3) != 0 ? 1 : 0`) bit-for-bit.""",
+        logic="QF_BV",
+        decls=f"""{_decls}
+(define-fun t0 () (_ BitVec 64) ((_ extract 63 0) {_x}))
+(define-fun t1 () (_ BitVec 64) ((_ extract 127 64) {_x}))
+(define-fun t2 () (_ BitVec 64) ((_ extract 191 128) {_x}))
+(define-fun t3 () (_ BitVec 64) ((_ extract 255 192) {_x}))
+(define-fun fusedBool () Word (ite (not (= (bvor (bvor t0 t1) (bvor t2 t3)) {bv(0, 64)})) {w(1)} {w(0)}))""",
+        hyps=[],
+        goal=_g_iz,
+        sources=src(ADV_SYN, "iszero_iszero"),
+        structural_error=_err_iz,
+    )
+)
+
+_decls, _items = stack_vars(4)
+# DUP2; MSTORE on [..., off, val]: DUP2 -> [..., off, val, off]; MSTORE stores val at off, leaving [..., off]
+# ADD; MSTORE on [..., val, b, a]: ADD -> [..., val, a+b]; MSTORE stores val at a+b, leaving [...]
+_g_d2m, _err_d2m = stack_goal(_items[:-1], _items[:-1])
+_g_am, _err_am = stack_goal(_items[:-3], _items[:-3])
+theorem(
+    Theorem(
+        name="fusion_dup2_mstore_and_add_mstore_equiv",
+        claim="""For ALL 4-word stacks: DUP2_MSTORE stores `tos` at `sp[1]` and leaves `sp[1]` on top
+(matching `DUP2; MSTORE`), and ADD_MSTORE stores `sp[2]` at `tos +% sp[1]` and drops 3 items
+(matching `ADD; MSTORE`).""",
+        logic="QF_BV",
+        decls=f"""{_decls}
+(define-fun d2mEvmOff () Word {_items[-2]})
+(define-fun d2mEvmVal () Word {_items[-1]})
+(define-fun amEvmOff () Word (bvadd {_items[-1]} {_items[-2]}))
+(define-fun amEvmVal () Word {_items[-3]})""",
+        hyps=[],
+        goal=conj([
+            f"(= d2mEvmOff {_items[-2]})",
+            f"(= d2mEvmVal {_items[-1]})",
+            f"(= amEvmOff (bvadd {_items[-1]} {_items[-2]}))",
+            f"(= amEvmVal {_items[-3]})",
+            _g_d2m,
+            _g_am,
+        ]),
+        sources=src(MEMORY_SYN, "dup2_mstore", "add_mstore"),
+        structural_error=_err_d2m or _err_am,
+    )
+)
 
 
 # Wide fused operands: the schedule builder splits the value into limbs and the

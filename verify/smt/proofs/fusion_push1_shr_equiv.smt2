@@ -31,7 +31,7 @@
 ;;   |         3 => .{ b3, 0, 0, 0 },
 ;;   |     };
 ;;   | }
-;; --- src/instructions/handlers_bitwise_synthetic.zig:184 (push_shr_inline)
+;; --- src/instructions/handlers_bitwise_synthetic.zig:185 (push_shr_inline)
 ;;   |         pub fn push_shr_inline(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -48,7 +48,7 @@
 ;;   |             const s = N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]);
 ;;   |             return N.next(self, .PUSH_SHR_INLINE, cursor, s, gas);
 ;;   |         }
-;; --- src/preprocessor/dispatch.zig:1244 (handleShiftFusion)
+;; --- src/preprocessor/dispatch.zig:1663 (handleShiftFusion)
 ;;   |         fn handleShiftFusion(
 ;;   |             schedule_items: anytype,
 ;;   |             schedule_allocator: std.mem.Allocator,
@@ -59,7 +59,7 @@
 ;;   |             try appendSynthetic(schedule_items, schedule_allocator, synthetic);
 ;;   |             try schedule_items.append(schedule_allocator, .{ .push_inline = .{ .value = @intCast(shift) } });
 ;;   |         }
-;; --- src/bytecode/bytecode.zig:487 (fusesAfterPush)
+;; --- src/bytecode/bytecode.zig:538 (fusesAfterPush)
 ;;   |         pub fn fusesAfterPush(push_size: u8, opcode: u8) bool {
 ;;   |             return switch (opcode) {
 ;;   |                 0x01 => comptime profile.widths(.push_add) != 0 or profile.widths(.push_add_dup1) != 0,
@@ -76,6 +76,7 @@
 ;;   |                 0x57 => comptime profile.has(.JUMPI_TO_STATIC_LOCATION),
 ;;   |                 0x1B => profile.has(.PUSH_SHL_INLINE) and shift_fusable and push_size <= 1,
 ;;   |                 0x1C => profile.has(.PUSH_SHR_INLINE) and shift_fusable and push_size <= 1,
+;;   |                 0x1D => profile.has(.PUSH_SAR_INLINE) and shift_fusable and push_size <= 1,
 ;;   |                 else => false,
 ;;   |             };
 ;;   |         }

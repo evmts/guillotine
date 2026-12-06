@@ -3,10 +3,9 @@
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
 ;;   For ALL 256-bit jump targets, ALL 4-word stacks, and EVERY jumpdest table:
-;;   `GT; PUSH target; JUMPI` (Yellow Paper) and the fused GT_JUMPI handler agree on
+;;   `GT; PUSH target; JUMPI` (Yellow Paper) and the fused compareJumpi handler agree on
 ;;     (a) the branch condition: the limb-wise comparison over 64-bit limbs holds exactly
-;;         when the 256-bit comparison does, which is exactly when the unfused JUMPI sees a
-;;         non-zero condition word,
+;;         when the 256-bit comparison does (inverted when ISZERO is fused),
 ;;     (b) the control outcome: fall through / jump / exceptional halt (InvalidJump),
 ;;     (c) the jump destination when the jump is taken,
 ;;     (d) the remaining stack: two items fewer, the words below bit-for-bit unchanged.
@@ -37,6 +36,9 @@
 ;;   |                         .EQ_JUMPI => fused_limb_ops.eqLimbs(top, second),
 ;;   |                         .LT_JUMPI => fused_limb_ops.ltLimbs(top, second),
 ;;   |                         .GT_JUMPI => fused_limb_ops.ltLimbs(second, top),
+;;   |                         .NOT_EQ_JUMPI => !fused_limb_ops.eqLimbs(top, second),
+;;   |                         .LT_ISZERO_JUMPI => !fused_limb_ops.ltLimbs(top, second),
+;;   |                         .GT_ISZERO_JUMPI => !fused_limb_ops.ltLimbs(second, top),
 ;;   |                         else => @compileError(@tagName(synthetic) ++ " is not a compare-and-branch fusion"),
 ;;   |                     };
 ;;   |                     // Both operands are consumed: the third item becomes the top.
@@ -48,13 +50,13 @@
 ;;   |                 }
 ;;   |             }.compareJumpiHandler;
 ;;   |         }
-;; --- src/instructions/fused_limb_ops.zig:61 (eqLimbs)
+;; --- src/instructions/fused_limb_ops.zig:80 (eqLimbs)
 ;;   | pub fn eqLimbs(top: Limbs, second: Limbs) bool {
 ;;   |     const difference = (top[0] ^ second[0]) | (top[1] ^ second[1]) |
 ;;   |         (top[2] ^ second[2]) | (top[3] ^ second[3]);
 ;;   |     return difference == 0;
 ;;   | }
-;; --- src/instructions/fused_limb_ops.zig:70 (ltLimbs)
+;; --- src/instructions/fused_limb_ops.zig:89 (ltLimbs)
 ;;   | pub fn ltLimbs(top: Limbs, second: Limbs) bool {
 ;;   |     var borrow: u1 = 0;
 ;;   |     inline for (0..4) |index| {

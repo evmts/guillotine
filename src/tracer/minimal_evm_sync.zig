@@ -19,12 +19,18 @@ pub fn instructionsCovered(comptime opcode: UnifiedOpcode) u8 {
     return switch (opcode) {
         .PUSH_ADD_INLINE, .PUSH_SUB_INLINE, .PUSH_MUL_INLINE, .PUSH_DIV_INLINE => 2,
         .PUSH_AND_INLINE, .PUSH_OR_INLINE, .PUSH_XOR_INLINE, .AND_MASK160 => 2,
-        .PUSH_SHL_INLINE, .PUSH_SHR_INLINE => 2,
+        .PUSH_SHL_INLINE, .PUSH_SHR_INLINE, .PUSH_SAR_INLINE => 2,
         .PUSH_MLOAD_INLINE, .PUSH_MSTORE_INLINE, .PUSH_MSTORE8_INLINE => 2,
+        .DUP2_MSTORE, .ADD_MSTORE, .DUP_ADD => 2,
+        .SWAP1_POP, .SWAP2_POP, .POP2, .PUSH_PUSH_INLINE, .ISZERO_ISZERO => 2,
         // PUSH offset, then the MLOAD, MSTORE or MSTORE8 that halts on it.
         .PUSH_MEMORY_OUT_OF_BOUNDS => 2,
         .JUMP_TO_STATIC_LOCATION, .JUMPI_TO_STATIC_LOCATION => 2,
         .ISZERO_JUMPI, .EQ_JUMPI, .LT_JUMPI, .GT_JUMPI, .PUSH_ADD_DUP1_INLINE => 3,
+        .PUSH_SWAP1_SUB_INLINE, .PUSH_SWAP1_DIV_INLINE, .PUSH_SWAP1_MOD_INLINE => 3,
+        .POP3, .CONST_FOLD3_INLINE, .CONST_FOLD3_WIDE => 3,
+        .DUP1_ISZERO_JUMPI, .DUPN_ISZERO_JUMPI, .NOT_EQ_JUMPI, .LT_ISZERO_JUMPI, .GT_ISZERO_JUMPI => 4,
+        .COUNTDOWN_JUMPI => 6,
         // Block entry and the invalid-jump trap are not bytecode instructions.
         .BLOCK_BEGIN, .INVALID_JUMP_TARGET => 0,
         else => if (@backingInt(opcode) <= 0xFF)

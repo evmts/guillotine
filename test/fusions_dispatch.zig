@@ -237,7 +237,7 @@ test "fusion dispatch: the schedule keeps one compact jump table and BLOCK_BEGIN
             else => try testing.expect(schedule.jump_table.findJumpTarget(pc) == null),
         }
         const enters_own_successor = op_data == .push_jumpi_fusion or op_data == .iszero_jumpi or
-            op_data == .compare_jumpi;
+            op_data == .compare_jumpi or op_data == .countdown_jumpi or op_data == .dup_iszero_jumpi;
         if (!enters_own_successor and try TestDispatch.blockBeginFollows(iter.bytecode, pc, iter.pc)) {
             expected_block_begins += 1;
         }

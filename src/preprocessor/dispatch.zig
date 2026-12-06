@@ -510,6 +510,10 @@ pub fn Preprocessor(FrameType: type) type {
                 .PUSH_XOR_INLINE,
                 .PUSH_SHL_INLINE,
                 .PUSH_SHR_INLINE,
+                .PUSH_SAR_INLINE,
+                .PUSH_SWAP1_SUB_INLINE,
+                .PUSH_SWAP1_DIV_INLINE,
+                .PUSH_SWAP1_MOD_INLINE,
                 => {
                     tracerAssert(
                         frame,
@@ -523,8 +527,61 @@ pub fn Preprocessor(FrameType: type) type {
                     );
                 },
                 // PUSH (2^160 - 1) + AND: no metadata, masks the top item in place.
-                .AND_MASK160 => {
-                    tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for AND_MASK160: requires 1 item");
+                .AND_MASK160, .ISZERO_ISZERO => {
+                    tracerAssert(frame, frame.stack.size() >= 1, "Stack underflow for unary synthetic opcode: requires 1 item");
+                },
+                .SWAP1_POP, .POP2, .DUP2_MSTORE => {
+                    tracerAssert(frame, frame.stack.size() >= 2, "Stack underflow for synthetic opcode: requires 2 items");
+                },
+                .SWAP2_POP, .POP3, .ADD_MSTORE => {
+                    tracerAssert(frame, frame.stack.size() >= 3, "Stack underflow for synthetic opcode: requires 3 items");
+                },
+                .DUP_ADD => {
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline,
+                        "DUP_ADD: expected .push_inline metadata",
+                    );
+                    const dup_n: usize = @intCast(self.cursor[1].push_inline.value);
+                    tracerAssert(frame, frame.stack.size() >= dup_n, "DUP_ADD: stack underflow");
+                },
+                .PUSH_PUSH_INLINE => {
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline and self.cursor[2] == .push_inline,
+                        "PUSH_PUSH_INLINE: expected two .push_inline metadata items",
+                    );
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() + 2 <= @TypeOf(frame.stack).stack_capacity,
+                        "PUSH_PUSH_INLINE: stack overflow",
+                    );
+                },
+                .CONST_FOLD3_INLINE => {
+                    tracerAssert(
+                        frame,
+                        self.cursor[1] == .push_inline,
+                        "CONST_FOLD3_INLINE: expected .push_inline metadata",
+                    );
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "CONST_FOLD3_INLINE: stack overflow",
+                    );
+                },
+                .CONST_FOLD3_WIDE => {
+                    inline for (1..5) |limb| {
+                        tracerAssert(
+                            frame,
+                            self.cursor[limb] == .push_inline,
+                            "CONST_FOLD3_WIDE: expected .push_inline limb metadata",
+                        );
+                    }
+                    tracerAssert(
+                        frame,
+                        frame.stack.size() < @TypeOf(frame.stack).stack_capacity,
+                        "CONST_FOLD3_WIDE: stack overflow",
+                    );
                 },
 
                 // Synthetic memory load with inline metadata (no stack requirement)
@@ -591,8 +648,16 @@ pub fn Preprocessor(FrameType: type) type {
                     tracerAssert(frame, frame.stack.size() >= 1, "Wide fusion: stack underflow, requires 1 item");
                 },
 
-                // Three-opcode fusions
-                .ISZERO_JUMPI, .EQ_JUMPI, .LT_JUMPI, .GT_JUMPI => {
+                // Three- and four-opcode jump fusions
+                .ISZERO_JUMPI,
+                .DUP1_ISZERO_JUMPI,
+                .EQ_JUMPI,
+                .LT_JUMPI,
+                .GT_JUMPI,
+                .NOT_EQ_JUMPI,
+                .LT_ISZERO_JUMPI,
+                .GT_ISZERO_JUMPI,
+                => {
                     tracerAssert(frame, self.cursor[1] == .jump_static, "Fused JUMPI: expected .jump_static metadata");
                     tracerAssert(
                         frame,
@@ -604,8 +669,16 @@ pub fn Preprocessor(FrameType: type) type {
                         self.cursor[3] == .jump_dest,
                         "Fused JUMPI: expected the fall-through block's metadata",
                     );
-                    const needed: usize = if (opcode == .ISZERO_JUMPI) 1 else 2;
+                    const needed: usize = if (opcode == .ISZERO_JUMPI or opcode == .DUP1_ISZERO_JUMPI) 1 else 2;
                     tracerAssert(frame, frame.stack.size() >= needed, "Fused JUMPI: stack underflow");
+                },
+                .COUNTDOWN_JUMPI, .DUPN_ISZERO_JUMPI => {
+                    tracerAssert(frame, self.cursor[1] == .push_inline, "Parameterized fused JUMPI: expected .push_inline");
+                    tracerAssert(frame, self.cursor[2] == .jump_static, "Parameterized fused JUMPI: expected .jump_static");
+                    tracerAssert(frame, self.cursor[3] == .jump_dest, "Parameterized fused JUMPI: expected target .jump_dest");
+                    tracerAssert(frame, self.cursor[4] == .jump_dest, "Parameterized fused JUMPI: expected fallthrough .jump_dest");
+                    const needed: usize = if (opcode == .COUNTDOWN_JUMPI) 1 else @intCast(self.cursor[1].push_inline.value);
+                    tracerAssert(frame, frame.stack.size() >= needed, "Parameterized fused JUMPI: stack underflow");
                 },
                 .PUSH_ADD_DUP1_INLINE => {
                     tracerAssert(
@@ -725,7 +798,7 @@ pub fn Preprocessor(FrameType: type) type {
             return switch (op_data) {
                 .regular => |data| if (Iterator.endsBlockWithFallthrough(data.opcode)) .fallthrough else .none,
                 .jumpi => .fallthrough,
-                .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi => .folded,
+                .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi, .countdown_jumpi, .dup_iszero_jumpi => .folded,
                 else => .none,
             };
         }
@@ -936,6 +1009,9 @@ pub fn Preprocessor(FrameType: type) type {
                 .push_shr_fusion => |data| {
                     try Self.handleShiftFusion(schedule_items, allocator, data.value, .PUSH_SHR_INLINE);
                 },
+                .push_sar_fusion => |data| {
+                    try Self.handleShiftFusion(schedule_items, allocator, data.value, .PUSH_SAR_INLINE);
+                },
                 .push_jump_fusion => |data| {
                     if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_jump", 2);
                     try Self.handleStaticJumpFusion(
@@ -984,11 +1060,11 @@ pub fn Preprocessor(FrameType: type) type {
                 },
                 .compare_jumpi => |cj| {
                     // Same build-time target resolution as ISZERO_JUMPI.
-                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "compare_jumpi", 3);
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "compare_jumpi", if (cj.invert) 4 else 3);
                     const static_opcode: OpcodeSynthetic = switch (cj.compare) {
-                        0x10 => .LT_JUMPI,
-                        0x11 => .GT_JUMPI,
-                        0x14 => .EQ_JUMPI,
+                        0x10 => if (cj.invert) .LT_ISZERO_JUMPI else .LT_JUMPI,
+                        0x11 => if (cj.invert) .GT_ISZERO_JUMPI else .GT_JUMPI,
+                        0x14 => if (cj.invert) .NOT_EQ_JUMPI else .EQ_JUMPI,
                         else => return error.UnknownCompareFusion,
                     };
                     try Self.handleStaticJumpFusion(
@@ -1001,10 +1077,85 @@ pub fn Preprocessor(FrameType: type) type {
                         @intCast(instr_pc),
                     );
                 },
+                .countdown_jumpi => |cd| {
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "countdown_jumpi", 6);
+                    try Self.handleParamStaticJumpFusion(
+                        schedule_items,
+                        unresolved_jumps,
+                        allocator,
+                        cd.decrement,
+                        cd.target,
+                        .COUNTDOWN_JUMPI,
+                        tracer,
+                        @intCast(instr_pc),
+                    );
+                },
+                .dup_iszero_jumpi => |dj| {
+                    if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "dup_iszero_jumpi", 4);
+                    if (dj.dup_n == 1) {
+                        try Self.handleStaticJumpFusion(
+                            schedule_items,
+                            unresolved_jumps,
+                            allocator,
+                            dj.target,
+                            .DUP1_ISZERO_JUMPI,
+                            tracer,
+                            @intCast(instr_pc),
+                        );
+                    } else {
+                        try Self.handleParamStaticJumpFusion(
+                            schedule_items,
+                            unresolved_jumps,
+                            allocator,
+                            dj.dup_n,
+                            dj.target,
+                            .DUPN_ISZERO_JUMPI,
+                            tracer,
+                            @intCast(instr_pc),
+                        );
+                    }
+                },
                 .push_add_dup1 => |pad| {
                     if (tracer) |t| t.onFusionDetected(@intCast(instr_pc), "push_add_dup1", 3);
                     try Self.handleFusionOperation(schedule_items, allocator, pad.value, .push_add_dup1);
                 },
+                .push_swap1_sub => |ps| {
+                    try Self.appendSynthetic(schedule_items, allocator, .PUSH_SWAP1_SUB_INLINE);
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = ps.value } });
+                },
+                .push_swap1_div => |ps| {
+                    try Self.appendSynthetic(schedule_items, allocator, .PUSH_SWAP1_DIV_INLINE);
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = ps.value } });
+                },
+                .push_swap1_mod => |ps| {
+                    try Self.appendSynthetic(schedule_items, allocator, .PUSH_SWAP1_MOD_INLINE);
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = ps.value } });
+                },
+                .swap1_pop => try Self.appendSynthetic(schedule_items, allocator, .SWAP1_POP),
+                .swap2_pop => try Self.appendSynthetic(schedule_items, allocator, .SWAP2_POP),
+                .pop2 => try Self.appendSynthetic(schedule_items, allocator, .POP2),
+                .pop3 => try Self.appendSynthetic(schedule_items, allocator, .POP3),
+                .push_push_inline => |pp| {
+                    try Self.appendSynthetic(schedule_items, allocator, .PUSH_PUSH_INLINE);
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = pp.first } });
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = pp.second } });
+                },
+                .const_fold3 => |cf| {
+                    if (cf.value <= std.math.maxInt(u64)) {
+                        try Self.appendSynthetic(schedule_items, allocator, .CONST_FOLD3_INLINE);
+                        try schedule_items.append(allocator, .{ .push_inline = .{ .value = @intCast(cf.value) } });
+                    } else {
+                        try Self.appendSynthetic(schedule_items, allocator, .CONST_FOLD3_WIDE);
+                        try appendLimbs(schedule_items, allocator, cf.value, 4);
+                    }
+                },
+                .dup_add => |da| {
+                    try Self.appendSynthetic(schedule_items, allocator, .DUP_ADD);
+                    try schedule_items.append(allocator, .{ .push_inline = .{ .value = da.dup_n } });
+                },
+                .dup2_mstore => try Self.appendSynthetic(schedule_items, allocator, .DUP2_MSTORE),
+                .add_mstore => try Self.appendSynthetic(schedule_items, allocator, .ADD_MSTORE),
+                .iszero_iszero => try Self.appendSynthetic(schedule_items, allocator, .ISZERO_ISZERO),
                 else => return error.NotAFusion,
             }
         }
@@ -1014,25 +1165,69 @@ pub fn Preprocessor(FrameType: type) type {
         /// jump item and the two closing STOPs.
         const schedule_trailer_items = 8;
 
-        /// Opcodes whose schedule is one handler item and whose only effect on a
-        /// schedule builder is their block accounting: one byte long, never the
-        /// start of a fusion, never the end of a block, defined on the fork, and
-        /// neither JUMPDEST nor PC. Most instructions of compiled code are one.
-        fn plainOpcodes(comptime BytecodeType: type) [256]bool {
+        /// Comptime 2-byte quick-reject lookup tables separating plain opcodes from
+        /// special / fusion-starting opcodes in `initFromCode` and `emitBlock`.
+        const QuickPlainTables = struct {
+            /// Per-opcode quick-reject mask:
+            /// - `0x00`: unconditionally plain (never fuses, never special/block-ending).
+            /// - `0xFF`: always needs slow path (`PUSH`, `JUMPDEST`, `PC`, `JUMP`, `JUMPI`, block-ending/invalid).
+            /// - `0x01..0x1F`: non-special fusion starter; takes the plain fast path whenever
+            ///   `pc + 1 >= code.len` or `(first_need[op] & second_mask[code[pc + 1]]) == 0`.
+            first_need: [256]u8,
+            second_mask: [256]u8,
+        };
+
+        /// Comptime 2-byte quick-reject tables for `initFromCode` and `emitBlock`.
+        /// Keeps ~92%+ of `DUP1..16`, `SWAP1/2`, `ADD`, `POP`, `EQ`, `LT`, `GT`, `ISZERO`
+        /// inside the 4-instruction plain loop without calling `BytecodeType.fusionAt`.
+        fn quickPlainTables(comptime BytecodeType: type) QuickPlainTables {
             const Iterator = BytecodeType.Iterator;
-            var entries: [256]bool = undefined;
-            @setEvalBranchQuota(20_000);
-            for (&entries, 0..) |*entry, byte| {
+            var first_need: [256]u8 = @splat(0);
+            var second_mask: [256]u8 = @splat(0);
+            @setEvalBranchQuota(30_000);
+
+            const bit_mstore: u8 = 0x01;
+            const bit_pop: u8 = 0x02;
+            const bit_add: u8 = 0x04;
+            const bit_iszero: u8 = 0x08;
+            const bit_push: u8 = 0x10;
+
+            second_mask[0x52] |= bit_mstore;
+            second_mask[0x50] |= bit_pop;
+            second_mask[0x01] |= bit_add;
+            second_mask[0x15] |= bit_iszero;
+            for (0..256) |b| {
+                if (BytecodeType.fusablePushSize(@intCast(b)) != null) {
+                    second_mask[b] |= bit_push;
+                }
+            }
+
+            for (0..256) |byte| {
                 const op: u8 = @intCast(byte);
-                entry.* = !(Iterator.halts_as_invalid[op] or
+                const always_slow = Iterator.halts_as_invalid[op] or
                     Iterator.endsBlockWithFallthrough(op) or
                     Iterator.endsBlockWithoutFallthrough(op) or
                     Iterator.instructionLen(op) != 1 or
                     BytecodeType.fusablePushSize(op) != null or
-                    (BytecodeType.fusions_enabled and BytecodeType.branchEnabled(op)) or
-                    (BytecodeType.fusions_enabled and BytecodeType.profile.has(.ISZERO_JUMPI) and op == 0x15) or op == 0x5B or op == 0x58);
+                    op == 0x5B or op == 0x58;
+                if (always_slow) {
+                    first_need[op] = 0xFF;
+                    continue;
+                }
+                if (!BytecodeType.canStartFusionOp(op)) {
+                    first_need[op] = 0;
+                    continue;
+                }
+                first_need[op] = switch (op) {
+                    0x01 => bit_mstore, // ADD_MSTORE
+                    0x50, 0x90, 0x91 => bit_pop, // POP2, POP3, SWAP1_POP, SWAP2_POP
+                    0x80, 0x82...0x8F => bit_add | bit_iszero, // DUP_ADD, DUP*_ISZERO_JUMPI
+                    0x81 => bit_mstore | bit_add | bit_iszero, // DUP2_MSTORE, DUP_ADD, DUPN_ISZERO_JUMPI
+                    0x10, 0x11, 0x14, 0x15 => bit_iszero | bit_push, // ISZERO/compare(_ISZERO)_JUMPI, ISZERO_ISZERO
+                    else => 0xFF,
+                };
             }
-            return entries;
+            return .{ .first_need = first_need, .second_mask = second_mask };
         }
 
         /// Upper bound on the schedule items one instruction appends in the
@@ -1040,6 +1235,25 @@ pub fn Preprocessor(FrameType: type) type {
         /// static jump with its fall-through metadata is four, and a PUSH of a
         /// jump target with the prefetch item before it (`emitBlock`) is three.
         const max_instruction_items = 8;
+
+        inline fn fusedOriginalLength(fused: anytype, opcode: u8) usize {
+            return switch (fused) {
+                .iszero_jumpi => |data| data.original_length,
+                .compare_jumpi => |data| data.original_length,
+                .countdown_jumpi => |data| data.original_length,
+                .dup_iszero_jumpi => |data| data.original_length,
+                .push_add_dup1 => |data| data.original_length,
+                .push_swap1_sub => |data| data.original_length,
+                .push_swap1_div => |data| data.original_length,
+                .push_swap1_mod => |data| data.original_length,
+                .push_push_inline => |data| data.original_length,
+                .const_fold3 => |data| data.original_length,
+                .swap1_pop, .swap2_pop, .pop2, .dup_add, .dup2_mstore, .add_mstore, .iszero_iszero => 2,
+                .pop3 => 3,
+                // PUSH + op. PUSH0 has no immediate: `opcode - 0x5F` is then 0.
+                else => @as(usize, opcode - 0x5F) + 2,
+            };
+        }
 
         /// Build the schedule of raw `code` in one forward pass.
         ///
@@ -1093,7 +1307,7 @@ pub fn Preprocessor(FrameType: type) type {
                 } });
             }
 
-            const plain = comptime plainOpcodes(BytecodeType);
+            const quick = comptime quickPlainTables(BytecodeType);
 
             // The first block is open from PC 0 and its metadata is already final.
             var block = BlockBuilder(Iterator){ .open = true, .header = null };
@@ -1107,7 +1321,8 @@ pub fn Preprocessor(FrameType: type) type {
                 try schedule_items.ensureUnusedCapacity(allocator, max_instruction_items);
                 const instr_pc = pc;
                 const opcode = code[pc];
-                if (plain[opcode]) {
+                const need = quick.first_need[opcode];
+                if (need == 0 or (need != 0xFF and (pc + 1 >= code.len or (need & quick.second_mask[code[pc + 1]]) == 0))) {
                     schedule_items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
                     if (block.open) Iterator.accumulate(&block.acc, opcode);
                     pc += 1;
@@ -1117,13 +1332,7 @@ pub fn Preprocessor(FrameType: type) type {
 
                 if (BytecodeType.fusionAt(code, pc)) |fused| {
                     try Self.emitFused(&schedule_items, &unresolved_jumps, allocator, fused, instr_pc, null);
-                    pc += switch (fused) {
-                        .iszero_jumpi => |data| data.original_length,
-                        .compare_jumpi => |data| data.original_length,
-                        .push_add_dup1 => |data| data.original_length,
-                        // PUSH + op. PUSH0 has no immediate: `opcode - 0x5F` is then 0.
-                        else => @as(usize, opcode - 0x5F) + 2,
-                    };
+                    pc += fusedOriginalLength(fused, opcode);
                     block_end = blockEndOf(Iterator, fused);
                     // A fusion holds neither a JUMPDEST nor an undefined opcode, and
                     // only its last instruction can end the block.
@@ -1285,7 +1494,7 @@ pub fn Preprocessor(FrameType: type) type {
             items.appendAssumeCapacity(.{ .jump_dest = zero_block });
 
             // Every iteration consumes at least one byte of code or ends the block.
-            const plain = comptime plainOpcodes(BytecodeType);
+            const quick = comptime quickPlainTables(BytecodeType);
             const exit: BlockExit = exit: while (true) {
                 if (items.capacity - items.items.len < max_instruction_items) {
                     @branchHint(.cold);
@@ -1297,7 +1506,8 @@ pub fn Preprocessor(FrameType: type) type {
                     break :exit .{ .closed = pc };
                 }
                 const opcode = code[pc];
-                if (plain[opcode]) {
+                const need = quick.first_need[opcode];
+                if (need == 0 or (need != 0xFF and (pc + 1 >= code.len or (need & quick.second_mask[code[pc + 1]]) == 0))) {
                     items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
                     Iterator.accumulate(&acc, opcode);
                     pc += 1;
@@ -1307,18 +1517,12 @@ pub fn Preprocessor(FrameType: type) type {
 
                 if (BytecodeType.fusionAt(code, pc)) |fused| {
                     try Self.emitFused(items, jumps, allocator, fused, pc, null);
-                    const end = pc + switch (fused) {
-                        .iszero_jumpi => |data| data.original_length,
-                        .compare_jumpi => |data| data.original_length,
-                        .push_add_dup1 => |data| data.original_length,
-                        // PUSH + op. PUSH0 has no immediate: `opcode - 0x5F` is then 0.
-                        else => @as(usize, opcode - 0x5F) + 2,
-                    };
+                    const end = pc + fusedOriginalLength(fused, opcode);
                     // A fusion holds neither a JUMPDEST nor an undefined opcode.
                     while (pc < end) : (pc += Iterator.instructionLen(code[pc])) Iterator.accumulate(&acc, code[pc]);
                     switch (fused) {
                         .push_jump_fusion => break :exit .{ .closed = pc },
-                        .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi => {
+                        .push_jumpi_fusion, .iszero_jumpi, .compare_jumpi, .countdown_jumpi, .dup_iszero_jumpi => {
                             try items.append(allocator, .{ .jump_dest = zero_block });
                             break :exit .{ .fallthrough = .{ .pc = pc, .folded = true } };
                         },
@@ -1577,6 +1781,35 @@ pub fn Preprocessor(FrameType: type) type {
             try unresolved_jumps.append(allocator, .{ .schedule_index = meta_index, .target_pc = dest_pc });
         }
 
+        /// Append a parameterized static conditional jump (`COUNTDOWN_JUMPI`, `DUPN_ISZERO_JUMPI`):
+        /// `[handler, push_inline(param), jump_static, target_meta]` (+ fallthrough `jump_dest`).
+        fn handleParamStaticJumpFusion(
+            schedule_items: anytype,
+            unresolved_jumps: *ArrayList(UnresolvedJump, null),
+            allocator: std.mem.Allocator,
+            param: u64,
+            value: FrameType.WordType,
+            static_opcode: OpcodeSynthetic,
+            tracer: anytype,
+            jump_pc: u32,
+        ) !void {
+            const dest_pc: ?FrameType.PcType = if (value > std.math.maxInt(FrameType.PcType)) blk: {
+                if (tracer) |t| t.onInvalidStaticJump(jump_pc, @intCast(value & 0xFFFFFFFF));
+                break :blk null;
+            } else @intCast(value);
+
+            const frame_handlers = @import("../frame/frame_handlers.zig");
+            const static_handler = frame_handlers.getSyntheticHandler(FrameType, static_opcode);
+            try schedule_items.append(allocator, .{ .opcode_handler = static_handler });
+            try schedule_items.append(allocator, .{ .push_inline = .{ .value = param } });
+
+            const meta_index = schedule_items.items.len;
+            const placeholder: *const anyopaque = @as(*const anyopaque, @ptrFromInt(1));
+            try schedule_items.append(allocator, .{ .jump_static = .{ .dispatch = placeholder } });
+            try schedule_items.append(allocator, .{ .jump_dest = zero_block });
+            try unresolved_jumps.append(allocator, .{ .schedule_index = meta_index, .target_pc = dest_pc });
+        }
+
         /// Number of schedule items between a JUMPDEST's handler and the first
         /// instruction of its block: the handler and its `jump_dest` metadata.
         pub const jumpdest_items = 2;
@@ -1711,6 +1944,16 @@ pub fn Preprocessor(FrameType: type) type {
                                     var limbs: usize = 0;
                                     while (idx < end and limbs < 4 and self.items[idx] == .push_inline) : (limbs += 1) {
                                         idx += 1;
+                                    }
+                                    // Parameterized static conditional jumps (`COUNTDOWN_JUMPI`,
+                                    // `DUPN_ISZERO_JUMPI`): 1 inline param + jump_static + 2 jump_dest.
+                                    if (limbs == 1 and idx < end and self.items[idx] == .jump_static) {
+                                        idx += 1;
+                                        var blocks: usize = 0;
+                                        while (idx < end and blocks < 2 and self.items[idx] == .jump_dest) : (blocks += 1) {
+                                            idx += 1;
+                                        }
+                                        if (blocks == 0) return false;
                                     }
                                 },
                                 .opcode_handler, .first_block_gas => {},

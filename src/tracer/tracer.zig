@@ -835,8 +835,8 @@ pub const Tracer = struct {
         return dst;
     }
 
-    /// Stack (top first) after a non-final instruction of a fused handler. Fusions only
-    /// place PUSH, ISZERO, EQ, LT, GT and ADD before their last instruction (see
+    /// Stack (top first) after a non-final instruction of a fused handler. Covers every
+    /// prefix instruction a fusion can place before its last instruction (see
     /// `minimal_evm_sync.instructionsCovered`).
     fn stackAfterFusedPrefix(self: *Tracer, op: u8, immediate: u256, before: []const u256) ![]u256 {
         switch (op) {
@@ -852,11 +852,32 @@ pub const Tracer = struct {
                 after[0] = @intFromBool(before[0] == 0);
                 return after;
             },
-            0x01, 0x10, 0x11, 0x14 => { // ADD, LT, GT, EQ: top (op) second
+            0x50 => { // POP
+                if (before.len < 1) return error.FusedStackUnderflow;
+                return try self.dupeStack(before[1..]);
+            },
+            0x80...0x8f => { // DUP1..DUP16
+                const n: usize = @as(usize, op - 0x80) + 1;
+                if (before.len < n) return error.FusedStackUnderflow;
+                const after = try self.allocStepStack(before.len + 1);
+                after[0] = before[n - 1];
+                @memcpy(after[1..], before);
+                return after;
+            },
+            0x90...0x9f => { // SWAP1..SWAP16
+                const n: usize = @as(usize, op - 0x90) + 1;
+                if (before.len <= n) return error.FusedStackUnderflow;
+                const after = try self.dupeStack(before);
+                after[0] = before[n];
+                after[n] = before[0];
+                return after;
+            },
+            0x01, 0x03, 0x10, 0x11, 0x14 => { // ADD, SUB, LT, GT, EQ: top (op) second
                 if (before.len < 2) return error.FusedStackUnderflow;
                 const after = try self.allocStepStack(before.len - 1);
                 after[0] = switch (op) {
                     0x01 => before[0] +% before[1],
+                    0x03 => before[0] -% before[1],
                     0x10 => @intFromBool(before[0] < before[1]),
                     0x11 => @intFromBool(before[0] > before[1]),
                     else => @intFromBool(before[0] == before[1]),

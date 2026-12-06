@@ -57,6 +57,25 @@ pub fn shrLimbs(word: Limbs, shift: u8) Limbs {
     };
 }
 
+/// `word >> shift` (arithmetic): the result of `PUSH shift; SAR` for a shift below 256,
+/// which is every value a `u8` holds.
+pub fn sarLimbs(word: Limbs, shift: u8) Limbs {
+    const sign: u64 = @bitCast(@as(i64, @bitCast(word[3])) >> 63);
+    const bits: u6 = @truncate(shift);
+    const back: u6 = 63 - bits;
+    const b0 = (word[0] >> bits) | ((word[1] << 1) << back);
+    const b1 = (word[1] >> bits) | ((word[2] << 1) << back);
+    const b2 = (word[2] >> bits) | ((word[3] << 1) << back);
+    const b3: u64 = @bitCast(@as(i64, @bitCast(word[3])) >> bits);
+    const whole_limbs: u2 = @truncate(shift >> 6);
+    return switch (whole_limbs) {
+        0 => .{ b0, b1, b2, b3 },
+        1 => .{ b1, b2, b3, sign },
+        2 => .{ b2, b3, sign, sign },
+        3 => .{ b3, sign, sign, sign },
+    };
+}
+
 /// `top == second` as 256-bit words: the JUMPI condition `EQ` leaves on the stack.
 pub fn eqLimbs(top: Limbs, second: Limbs) bool {
     const difference = (top[0] ^ second[0]) | (top[1] ^ second[1]) |
@@ -109,13 +128,15 @@ test "maskAddressLimbs keeps exactly the low 160 bits" {
     }
 }
 
-test "shlLimbs and shrLimbs equal the 256-bit shifts for every shift below 256" {
+test "shlLimbs, shrLimbs, and sarLimbs equal the 256-bit shifts for every shift below 256" {
     for (sample_words) |word| {
         var shift: u16 = 0;
         while (shift < 256) : (shift += 1) {
             const amount: u8 = @intCast(shift);
             try std.testing.expectEqual(word << amount, fromLimbs(shlLimbs(toLimbs(word), amount)));
             try std.testing.expectEqual(word >> amount, fromLimbs(shrLimbs(toLimbs(word), amount)));
+            const signed_expected: u256 = @bitCast(@as(i256, @bitCast(word)) >> amount);
+            try std.testing.expectEqual(signed_expected, fromLimbs(sarLimbs(toLimbs(word), amount)));
         }
     }
 }

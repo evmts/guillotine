@@ -120,6 +120,9 @@ pub fn Handlers(FrameType: type) type {
                         .EQ_JUMPI => fused_limb_ops.eqLimbs(top, second),
                         .LT_JUMPI => fused_limb_ops.ltLimbs(top, second),
                         .GT_JUMPI => fused_limb_ops.ltLimbs(second, top),
+                        .NOT_EQ_JUMPI => !fused_limb_ops.eqLimbs(top, second),
+                        .LT_ISZERO_JUMPI => !fused_limb_ops.ltLimbs(top, second),
+                        .GT_ISZERO_JUMPI => !fused_limb_ops.ltLimbs(second, top),
                         else => @compileError(@tagName(synthetic) ++ " is not a compare-and-branch fusion"),
                     };
                     // Both operands are consumed: the third item becomes the top.
@@ -130,6 +133,234 @@ pub fn Handlers(FrameType: type) type {
                     return Jump.takeStaticJump(self, opcode, target, cursor[2].jump_dest, s, gas);
                 }
             }.compareJumpiHandler;
+        }
+
+        /// COUNTDOWN_JUMPI - Fused `PUSH(<=8B) k; SWAP1; SUB; DUP1; PUSH target; JUMPI`.
+        /// Subtracts `k` from `tos` in place (stack pointer unchanged) and branches to `target`
+        /// when the decremented value is non-zero.
+        /// Schedule layout: `[handler, push_inline(k), jump_static, target_meta, fallthrough_meta]`.
+        pub fn countdown_jumpi(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .COUNTDOWN_JUMPI, cursor, s, gas);
+            const dec: WordType = @truncate(cursor[1].push_inline.value);
+            const next_val = s.tos -% dec;
+            s.tos = next_val;
+            if (next_val == 0) return Jump.fallThroughStaticJump(self, .COUNTDOWN_JUMPI, cursor, cursor[4].jump_dest, s, gas);
+            const target: [*]const Dispatch.Item = @ptrCast(@alignCast(cursor[2].jump_static.dispatch));
+            return Jump.takeStaticJump(self, .COUNTDOWN_JUMPI, target, cursor[3].jump_dest, s, gas);
+        }
+
+        /// DUP1_ISZERO_JUMPI - Fused `DUP1; ISZERO; PUSH target; JUMPI`.
+        /// Branches when `tos == 0` without modifying the stack.
+        pub fn dup1_iszero_jumpi(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            const s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .DUP1_ISZERO_JUMPI, cursor, s, gas);
+            if ((t0 | t1 | t2 | t3) != 0) return Jump.fallThroughStaticJump(self, .DUP1_ISZERO_JUMPI, cursor, cursor[3].jump_dest, s, gas);
+            const target: [*]const Dispatch.Item = @ptrCast(@alignCast(cursor[1].jump_static.dispatch));
+            return Jump.takeStaticJump(self, .DUP1_ISZERO_JUMPI, target, cursor[2].jump_dest, s, gas);
+        }
+
+        /// DUPN_ISZERO_JUMPI - Fused `DUPn (2..16); ISZERO; PUSH target; JUMPI`.
+        /// Branches when `sp[n - 1] == 0` without modifying the stack.
+        /// Schedule layout: `[handler, push_inline(n), jump_static, target_meta, fallthrough_meta]`.
+        pub fn dupn_iszero_jumpi(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            const s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .DUPN_ISZERO_JUMPI, cursor, s, gas);
+            const n: usize = @intCast(cursor[1].push_inline.value);
+            if (sp[n - 1] != 0) return Jump.fallThroughStaticJump(self, .DUPN_ISZERO_JUMPI, cursor, cursor[4].jump_dest, s, gas);
+            const target: [*]const Dispatch.Item = @ptrCast(@alignCast(cursor[2].jump_static.dispatch));
+            return Jump.takeStaticJump(self, .DUPN_ISZERO_JUMPI, target, cursor[3].jump_dest, s, gas);
+        }
+
+        /// SWAP1_POP - Fused `SWAP1; POP`: drops `sp[1]` while keeping `tos` in registers.
+        pub fn swap1_pop(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .SWAP1_POP, cursor, s, gas);
+            s.sp += 1;
+            return N.next(self, .SWAP1_POP, cursor, s, gas);
+        }
+
+        /// SWAP2_POP - Fused `SWAP2; POP`: `[A, B, C, ...]` -> `[B, A, ...]`.
+        pub fn swap2_pop(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .SWAP2_POP, cursor, s, gas);
+            const next_top = s.sp[1];
+            handler_abi.spill(WordType, &s.sp[2], s.tos);
+            s.sp += 1;
+            s.tos = next_top;
+            return N.next(self, .SWAP2_POP, cursor, s, gas);
+        }
+
+        /// POP2 - Fused `POP; POP`.
+        pub fn pop2(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .POP2, cursor, s, gas);
+            s.drop_unsafe(2);
+            return N.next(self, .POP2, cursor, s, gas);
+        }
+
+        /// POP3 - Fused `POP; POP; POP`.
+        pub fn pop3(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .POP3, cursor, s, gas);
+            s.drop_unsafe(3);
+            return N.next(self, .POP3, cursor, s, gas);
+        }
+
+        /// PUSH_PUSH_INLINE - Fused `PUSH(<=8B) v1; PUSH(<=8B) v2`.
+        /// Spills old `tos`, writes `v1` directly to `sp[-1]`, and puts `v2` in `tos`.
+        pub fn push_push_inline(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .PUSH_PUSH_INLINE, cursor, s, gas);
+            const v1: WordType = @truncate(cursor[1].push_inline.value);
+            const v2: WordType = @truncate(cursor[2].push_inline.value);
+            handler_abi.spill(WordType, &s.sp[0], s.tos);
+            s.sp -= 1;
+            handler_abi.spill(WordType, &s.sp[0], v1);
+            s.sp -= 1;
+            s.tos = v2;
+            return N.next(self, .PUSH_PUSH_INLINE, cursor, s, gas);
+        }
+
+        /// CONST_FOLD3_INLINE - Fused `PUSH a; PUSH b; OP` folded to a <=64-bit constant.
+        pub fn const_fold3_inline(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .CONST_FOLD3_INLINE, cursor, s, gas);
+            s.push_unsafe(@truncate(cursor[1].push_inline.value));
+            return N.next(self, .CONST_FOLD3_INLINE, cursor, s, gas);
+        }
+
+        /// CONST_FOLD3_WIDE - Fused `PUSH a; PUSH b; OP` folded to a 256-bit constant (4 inline limbs).
+        pub fn const_fold3_wide(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .CONST_FOLD3_WIDE, cursor, s, gas);
+            s.push_unsafe(N.inlineOperand(4, cursor));
+            return N.next(self, .CONST_FOLD3_WIDE, cursor, s, gas);
+        }
+
+        /// DUP_ADD - Fused `DUPn (1..16); ADD`: replaces `tos` with `tos +% item(n)`.
+        pub fn dup_add(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .DUP_ADD, cursor, s, gas);
+            const n: usize = @intCast(cursor[1].push_inline.value);
+            const operand = if (n == 1) s.tos else s.sp[n - 1];
+            s.tos = s.tos +% operand;
+            return N.next(self, .DUP_ADD, cursor, s, gas);
+        }
+
+        /// ISZERO_ISZERO - Fused `ISZERO; ISZERO`: branchless boolean cast (`tos != 0 ? 1 : 0`).
+        pub fn iszero_iszero(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            N.before(self, .ISZERO_ISZERO, cursor, N.StackView.init(sp, t0, t1, t2, t3), gas);
+            const nonzero: u64 = @intFromBool((t0 | t1 | t2 | t3) != 0);
+            return N.next(self, .ISZERO_ISZERO, cursor, N.StackView.init(sp, nonzero, 0, 0, 0), gas);
         }
 
         /// The stack effect of `PUSH v; ADD; DUP1`: replace the top item with `top + v`

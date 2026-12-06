@@ -114,6 +114,100 @@ pub fn Handlers(FrameType: type) type {
             return N.next(self, .PUSH_SUB_INLINE, cursor, s, gas);
         }
 
+        /// PUSH_SWAP1_SUB_INLINE - Fused `PUSH(<=8B) k; SWAP1; SUB` (`top -% k`).
+        pub fn push_swap1_sub_inline(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .PUSH_SWAP1_SUB_INLINE, cursor, s, gas);
+            const subtrahend: WordType = @truncate(cursor[1].push_inline.value);
+            s.set_top_unsafe(s.tos -% subtrahend);
+            return N.next(self, .PUSH_SWAP1_SUB_INLINE, cursor, s, gas);
+        }
+
+        /// PUSH_SWAP1_DIV_INLINE - Fused `PUSH(<=8B) d; SWAP1; DIV` (`top / d`, 0 if `d == 0`).
+        /// Fast-paths 64-bit dividends, power-of-two divisors (right shift), and 1-limb wide div.
+        pub fn push_swap1_div_inline(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            const fused_limb_ops = @import("fused_limb_ops.zig");
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .PUSH_SWAP1_DIV_INLINE, cursor, s, gas);
+            if (comptime WordType != u256) {
+                const d: WordType = @truncate(cursor[1].push_inline.value);
+                s.set_top_unsafe(if (d == 0) 0 else s.tos / d);
+                return N.next(self, .PUSH_SWAP1_DIV_INLINE, cursor, s, gas);
+            }
+            const divisor: u64 = cursor[1].push_inline.value;
+            if (divisor == 0) {
+                s.set_top_unsafe(0);
+                return N.next(self, .PUSH_SWAP1_DIV_INLINE, cursor, s, gas);
+            }
+            if ((t1 | t2 | t3) == 0) {
+                @branchHint(.likely);
+                s.set_top_unsafe(t0 / divisor);
+                return N.next(self, .PUSH_SWAP1_DIV_INLINE, cursor, s, gas);
+            }
+            if ((divisor & (divisor - 1)) == 0) {
+                const shift: u8 = @ctz(divisor);
+                const shifted = fused_limb_ops.shrLimbs(.{ t0, t1, t2, t3 }, shift);
+                return N.next(self, .PUSH_SWAP1_DIV_INLINE, cursor, N.StackView.init(sp, shifted[0], shifted[1], shifted[2], shifted[3]), gas);
+            }
+            s.set_top_unsafe(wide_arith.div(s.tos, divisor));
+            return N.next(self, .PUSH_SWAP1_DIV_INLINE, cursor, s, gas);
+        }
+
+        /// PUSH_SWAP1_MOD_INLINE - Fused `PUSH(<=8B) d; SWAP1; MOD` (`top % d`, 0 if `d == 0`).
+        /// Fast-paths power-of-two moduli (single mask), 64-bit dividends, and 1-limb wide mod.
+        pub fn push_swap1_mod_inline(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            N.before(self, .PUSH_SWAP1_MOD_INLINE, cursor, s, gas);
+            if (comptime WordType != u256) {
+                const d: WordType = @truncate(cursor[1].push_inline.value);
+                s.set_top_unsafe(if (d == 0) 0 else s.tos % d);
+                return N.next(self, .PUSH_SWAP1_MOD_INLINE, cursor, s, gas);
+            }
+            const divisor: u64 = cursor[1].push_inline.value;
+            if (divisor == 0) {
+                s.set_top_unsafe(0);
+                return N.next(self, .PUSH_SWAP1_MOD_INLINE, cursor, s, gas);
+            }
+            if ((divisor & (divisor - 1)) == 0) {
+                s.set_top_unsafe(t0 & (divisor - 1));
+                return N.next(self, .PUSH_SWAP1_MOD_INLINE, cursor, s, gas);
+            }
+            if ((t1 | t2 | t3) == 0) {
+                @branchHint(.likely);
+                s.set_top_unsafe(t0 % divisor);
+                return N.next(self, .PUSH_SWAP1_MOD_INLINE, cursor, s, gas);
+            }
+            s.set_top_unsafe(wide_arith.rem(s.tos, divisor));
+            return N.next(self, .PUSH_SWAP1_MOD_INLINE, cursor, s, gas);
+        }
+
         /// `PUSH pushed; ADD` on a wide operand: `pushed + top`, wrapping.
         fn pushAddWide(pushed: WordType, top: WordType) WordType {
             return pushed +% top;
