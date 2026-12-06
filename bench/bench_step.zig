@@ -376,6 +376,55 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     const chains_bench_step = b.step("bench-chains", "Run all multi-chain EVM benchmarks (ReleaseFast)");
     chains_bench_step.dependOn(&poly_bench_run.step);
 
+    const builtins_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/builtins/bench_builtins.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    builtins_bench_mod.addImport("evm", evm);
+    builtins_bench_mod.addImport("chains", chains_pkg_mod);
+    builtins_bench_mod.addImport("layer2_host", layer2_host_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| builtins_bench_mod.addImport("voltaire", voltaire_mod);
+
+    for ([_][]const u8{ "ethereum", "base", "arbitrum" }) |slug| {
+        const bench_mod = b.createModule(.{
+            .root_source_file = directory.path(b, b.fmt("chains/{s}/bench_{s}.zig", .{ slug, slug })),
+            .target = options.target,
+            .optimize = options.optimize,
+            .link_libc = true,
+        });
+        bench_mod.addImport("bench_builtins", builtins_bench_mod);
+        if (options.target.result.os.tag == .linux) bench_mod.linkSystemLibrary("unwind", .{});
+        const chain_exe = b.addExecutable(.{
+            .name = b.fmt("guillotine-bench-{s}", .{slug}),
+            .root_module = bench_mod,
+            .use_llvm = true,
+        });
+        const chain_run = b.addRunArtifact(chain_exe);
+        chain_run.setCwd(repository);
+        chain_run.has_side_effects = true;
+        b.step(b.fmt("bench-chain-{s}", .{slug}), b.fmt("Run {s} seven-profile benchmark", .{slug})).dependOn(&chain_run.step);
+        chains_bench_step.dependOn(&chain_run.step);
+
+        const bridge_mod = b.createModule(.{
+            .root_source_file = directory.path(b, b.fmt("chains/{s}/guillotine_{s}_bridge.zig", .{ slug, slug })),
+            .target = options.target,
+            .optimize = options.optimize,
+            .link_libc = true,
+        });
+        bridge_mod.addImport("bench_builtins", builtins_bench_mod);
+        if (options.target.result.os.tag == .linux) bridge_mod.linkSystemLibrary("unwind", .{});
+        const bridge_lib = b.addLibrary(.{
+            .name = b.fmt("guillotine_{s}_bench", .{slug}),
+            .root_module = bridge_mod,
+            .linkage = .dynamic,
+            .use_llvm = true,
+        });
+        const bridge_step = b.step(b.fmt("bench-chain-{s}-bridge", .{slug}), b.fmt("Build {s} cross-EVM bridge", .{slug}));
+        bridge_step.dependOn(&b.addInstallArtifact(bridge_lib, .{}).step);
+        chains_bench_step.dependOn(bridge_step);
+    }
+
     const poly_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/polygon/guillotine_polygon_bridge.zig"),
         .target = options.target,

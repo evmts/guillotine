@@ -343,6 +343,14 @@ const chain_targets = blk: {
             .{ .name = "chain_op_mainnet_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.op_mainnet_fuzz.fuzzOpMainnetHostAndProfileDifferential },
         });
     }
+    if (chainEnabled("builtins")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_builtins_ethereum_profiles", .weight = 8, .max_len = 32, .func = chains_fuzz.builtins_fuzz.ethereumProfiles },
+            .{ .name = "chain_builtins_base_fees", .weight = 5, .max_len = 128, .func = chains_fuzz.builtins_fuzz.baseFees },
+            .{ .name = "chain_builtins_arbitrum_fees", .weight = 5, .max_len = 256, .func = chains_fuzz.builtins_fuzz.arbitrumFees },
+            .{ .name = "chain_builtins_arbitrum_views", .weight = 5, .max_len = 32, .func = chains_fuzz.builtins_fuzz.arbitrumViews },
+        });
+    }
     break :blk buf[0..n].*;
 };
 
