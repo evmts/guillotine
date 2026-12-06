@@ -901,6 +901,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     const plasma_bridge_step = b.step("bench-chain-plasma-bridge", "Build libguillotine_plasma_bench shared library for cross-EVM comparison");
     plasma_bridge_step.dependOn(&b.addInstallArtifact(plasma_bridge_lib, .{}).step);
 
+    const xlayer_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/xlayer/bench_xlayer.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    xlayer_bench_mod.addImport("evm", evm);
+    xlayer_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        xlayer_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const xlayer_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-xlayer",
+        .root_module = xlayer_bench_mod,
+        .use_llvm = true,
+    });
+    xlayer_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) xlayer_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const xlayer_bench_run = b.addRunArtifact(xlayer_bench_exe);
+    xlayer_bench_run.setCwd(repository);
+    xlayer_bench_run.has_side_effects = true;
+    xlayer_bench_run.addPassthruArgs();
+    const xlayer_bench_step = b.step("bench-chain-xlayer", "Run X Layer multi-config benchmark (ReleaseFast)");
+    xlayer_bench_step.dependOn(&xlayer_bench_run.step);
+    chains_bench_step.dependOn(&xlayer_bench_run.step);
+
+    const xlayer_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/xlayer/guillotine_xlayer_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    xlayer_bridge_mod.addImport("evm", evm);
+    xlayer_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        xlayer_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const xlayer_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_xlayer_bench",
+        .linkage = .dynamic,
+        .root_module = xlayer_bridge_mod,
+        .use_llvm = true,
+    });
+    xlayer_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) xlayer_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const xlayer_bridge_step = b.step("bench-chain-xlayer-bridge", "Build libguillotine_xlayer_bench shared library for cross-EVM comparison");
+    xlayer_bridge_step.dependOn(&b.addInstallArtifact(xlayer_bridge_lib, .{}).step);
+
     const cronos_bench_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/cronos/bench_cronos.zig"),
         .target = options.target,

@@ -361,6 +361,14 @@ const chain_targets = blk: {
             .{ .name = "chain_worldchain_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.worldchain_fuzz.fuzzWorldChainHostAndProfileDifferential },
         });
     }
+    if (chainEnabled("xlayer")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_xlayer_schedule", .weight = 5, .max_len = 32, .func = chains_fuzz.xlayer_fuzz.fuzzXLayerScheduleAndPredeploys },
+            .{ .name = "chain_xlayer_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.xlayer_fuzz.fuzzXLayerEip1559Invariants },
+            .{ .name = "chain_xlayer_fees", .weight = 5, .max_len = 192, .func = chains_fuzz.xlayer_fuzz.fuzzXLayerFeeSettlementConservation },
+            .{ .name = "chain_xlayer_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.xlayer_fuzz.fuzzXLayerHostAndProfileDifferential },
+        });
+    }
     break :blk buf[0..n].*;
 };
 

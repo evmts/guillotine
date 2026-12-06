@@ -18,6 +18,7 @@ pub const tempo = @import("tempo/mod.zig");
 pub const ink = @import("ink/mod.zig");
 pub const op_mainnet = @import("op_mainnet/mod.zig");
 pub const worldchain = @import("worldchain/mod.zig");
+pub const xlayer = @import("xlayer/mod.zig");
 
 pub const ChainId = registry.ChainId;
 pub const ChainSpec = chain_spec.ChainSpec;
@@ -64,6 +65,7 @@ test "chains mod exports registry and tempo" {
     try std.testing.expectEqual(ChainId.tempo, ChainId.fromNumericId(4_217).?);
     try std.testing.expectEqual(ChainId.tempo_moderato, ChainId.fromNumericId(42_431).?);
 }
+
 test "chains mod exports registry and ink" {
     const std = @import("std");
     try std.testing.expectEqual(@as(u64, 57_073), ink.MAINNET_SPEC.chain_id);
@@ -83,4 +85,11 @@ test "chains mod exports registry and worldchain" {
     try std.testing.expectEqual(@as(u64, 480), worldchain.MAINNET_SPEC.chain_id);
     try std.testing.expectEqual(ChainId.worldchain, ChainId.fromNumericId(480).?);
     try std.testing.expectEqual(ChainId.worldchain_sepolia, ChainId.fromNumericId(4_801).?);
+}
+
+test "chains mod exports registry and xlayer" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u64, 196), xlayer.MAINNET_SPEC.chain_id);
+    try std.testing.expectEqual(ChainId.xlayer, ChainId.fromNumericId(196).?);
+    try std.testing.expectEqual(ChainId.xlayer_testnet, ChainId.fromNumericId(1_952).?);
 }

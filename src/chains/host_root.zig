@@ -25,6 +25,8 @@ pub const op_mainnet = @import("op_mainnet/host.zig");
 pub const worldchain = @import("worldchain/host.zig");
 const worldchain_support = @import("worldchain/host_support.zig");
 const worldchain_e2e = @import("worldchain/host_e2e.zig");
+pub const xlayer = @import("xlayer/host.zig");
+const xlayer_e2e = @import("xlayer/host_e2e.zig");
 
 test {
     _ = evm_profiles;
@@ -52,4 +54,6 @@ test {
     _ = worldchain;
     _ = worldchain_support;
     _ = worldchain_e2e;
+    _ = xlayer;
+    _ = xlayer_e2e;
 }

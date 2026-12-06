@@ -166,6 +166,13 @@ comptime {
     _ = @import("worldchain/pbh_encode.zig");
     _ = @import("worldchain/pbh.zig");
     _ = @import("worldchain/pbh_builder.zig");
+    _ = @import("xlayer/mod.zig");
+    _ = @import("xlayer/hardforks.zig");
+    _ = @import("xlayer/system_contracts.zig");
+    _ = @import("xlayer/eip1559.zig");
+    _ = @import("xlayer/fees.zig");
+    _ = @import("xlayer/precompiles.zig");
+    _ = @import("xlayer/config.zig");
 }
 
 test {

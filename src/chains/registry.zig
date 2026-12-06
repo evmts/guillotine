@@ -22,6 +22,7 @@ const tempo = @import("tempo/mod.zig");
 const ink = @import("ink/mod.zig");
 const op_mainnet = @import("op_mainnet/mod.zig");
 const worldchain = @import("worldchain/mod.zig");
+const xlayer = @import("xlayer/mod.zig");
 
 pub const ChainSpec = chain_spec.ChainSpec;
 
@@ -60,6 +61,8 @@ pub const ChainId = enum {
     op_sepolia,
     worldchain,
     worldchain_sepolia,
+    xlayer,
+    xlayer_testnet,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -95,6 +98,8 @@ pub const ChainId = enum {
         .op_sepolia,
         .worldchain,
         .worldchain_sepolia,
+        .xlayer,
+        .xlayer_testnet,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -132,6 +137,8 @@ pub const ChainId = enum {
             .op_sepolia => 11_155_420,
             .worldchain => 480,
             .worldchain_sepolia => 4_801,
+            .xlayer => 196,
+            .xlayer_testnet => 1_952,
         };
     }
 
@@ -170,6 +177,8 @@ pub const ChainId = enum {
             11_155_420 => .op_sepolia,
             480 => .worldchain,
             4_801 => .worldchain_sepolia,
+            196 => .xlayer,
+            1_952 => .xlayer_testnet,
             else => null,
         };
     }
@@ -209,6 +218,8 @@ pub const ChainId = enum {
             .op_sepolia => "op-sepolia",
             .worldchain => "worldchain",
             .worldchain_sepolia => "worldchain-sepolia",
+            .xlayer => "xlayer",
+            .xlayer_testnet => "xlayer-testnet",
         };
     }
 };
@@ -331,6 +342,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .op_sepolia => op_mainnet.SEPOLIA_SPEC,
         .worldchain => worldchain.MAINNET_SPEC,
         .worldchain_sepolia => worldchain.SEPOLIA_SPEC,
+        .xlayer => xlayer.MAINNET_SPEC,
+        .xlayer_testnet => xlayer.TESTNET_SPEC,
     };
 }
 

@@ -125,3 +125,17 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chain
 ```
 
 `bench_worldchain.zig` runs 8 workloads at Jovian with World Chain Mainnet's block parameters (280M gas limit, 500,000 wei base fee, `L1Block` fee scalars of block 38,610,628): fee-vault transfer, compute, keccak, AMM, `P256VERIFY`, a two-UserOp PBH bundle carrying real depth-30 Semaphore proofs, the builder's `spendNullifierHashes` call, and a minting deposit. PBH validation (strict decode, quota, root, two Groth16 verifications) is reported as microbenchmarks. The comparator runs `op-revm` v20.0.0 at `OpSpecId::JOVIAN` in two configs (`op-revm-fresh`, `op-revm-tuned`) that read the L1 attributes from the same `L1Block` storage slots, and compares success, gas, the sender balance, the four fee vaults and storage against all 7 Guillotine profiles.
+
+## X Layer (OKX OP Stack, `196`)
+
+```sh
+# 1. Run Guillotine multi-config sweep on X Layer (ReleaseFast, 8 workloads x 7 profiles)
+zig build bench-chain-xlayer
+zig build bench-chain-xlayer -- --json
+
+# 2. Build C-ABI bridge and run head-to-head Guillotine vs op-revm 20.0.0 (2 configs)
+zig build bench-chain-xlayer-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/xlayer/compare/Cargo.toml
+```
+
+The comparator runs `op-revm` 20.0.0, the release `okx/xlayer-reth` executes, at Mainnet block `77,787,731` (Jovian, 210M gas, 20,000,000 wei base fee) and at the first Isthmus block. `observed` workloads use that block's `L1Block` storage, where every fee scalar is zero; `da_priced` workloads set non-zero scalars so the FastLZ L1 data fee and the operator fee are charged. Parity covers `success`, `gas_used`, the sender balance, all four fee vaults and storage slot 0 as full 256-bit words.
