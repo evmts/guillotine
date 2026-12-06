@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Dynamic `JUMP` return-address prefetch (Tier 1 and x86-64 Tier 2)
+
+Measured on the 1,000-block mainnet replay (`26,498,000`–`26,498,999`, `298,346 / 298,346` receipts exact in every run), `AMD EPYC 7443P`, base `6b2d6502`, base and candidate run concurrently on two idle cores swapped every round, best-pass process CPU time:
+- **No JIT: `-3.15%`** (se `0.47`, 4 of 4 rounds with an idle SMT sibling; 7 of 8 rounds overall). **`--jit --jit-threshold 256`: `-5.08%`** (se `0.54`, 6 of 6 clean rounds; 8 of 8 overall), of which the Tier 1 part alone is `-2.28%` and the x86-64 JIT part `-2.24%`.
+- **Mechanism:** a dynamic `JUMP` that returns from an internal call waited about 100 cycles for the jump-table entry of its target, which is rarely in the cache. Tier 1 (`src/frame/block_schedule.zig`) now puts a prefetch item before every unfused `PUSH1`–`PUSH4` whose value is the PC of a `JUMPDEST` byte, and the x86-64 JIT (`src/jit/x86_64_codegen.zig`) emits `PREFETCHT0` of the table entry at the same pushes. Gas, stack and tracer behaviour are unchanged. AArch64 JIT code is unchanged (not measured there).
+- **Microbenchmark:** `tier1/internal_call_returns_cold` in `zig build bench-micro` (2,048 contracts called in turn, 160 internal calls each) runs 15% to 24% faster.
+- **Tried and dropped:** a per-site last-target inline cache on the dynamic `JUMP` hit 56% of the time and made the replay 1.2% slower.
+
 ### PGO and BOLT build pipeline
 
 - **`scripts/build-pgo-bolt.sh` (Linux):** rebuilds `guillotine-bench-blocks` with LLVM `-O3 -fprofile-use` and `llvm-bolt`, trained out of sample. Zig 0.17.1 has no `-fprofile-use`, so the script compiles Zig's unoptimized LLVM bitcode with an external `clang` and Zig links the object. It fails unless every binary reproduces every training-bundle receipt with and without `--jit`.

@@ -797,7 +797,10 @@ test "lazy and whole builders agree on each profile's PUSH ADD DUP1 schedule" {
         var jumps: std.ArrayList(D.UnresolvedJump) = .empty;
         defer jumps.deinit(allocator);
         const exit = try D.emitBlock(Vm.Bytecode, allocator, &items, &jumps, &code, 0, &Frame.opcode_handlers, .{
-            .jump = Frame.opcode_handlers[0x56], .jumpi = Frame.opcode_handlers[0x57],
+            .jump = Frame.opcode_handlers[0x56],
+            .jumpi = Frame.opcode_handlers[0x57],
+            // Never emitted here: no PUSH of this code holds the PC of a JUMPDEST.
+            .prefetch_target = @splat(Frame.opcode_handlers[0x5B]),
         });
         try testing.expectEqual(code.len, exit.closed);
         try testing.expectEqual(slots + 2, items.items.len);

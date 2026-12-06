@@ -435,6 +435,8 @@ pub const Analysis = struct {
     /// When no reachable dynamic jump exists, maps a JUMP/JUMPI instruction's `pc`
     /// to its statically resolved constant destination (`invalid_jump_pc` if always invalid).
     resolved_jumps: std.AutoHashMapUnmanaged(u16, u16) = .empty,
+    /// The code holds a JUMP or JUMPI whose destination is not a constant.
+    has_dynamic_jump: bool = false,
     uses_keccak: bool = false,
     /// True when live code executes ADDRESS, CALLER, or CALLVALUE.
     uses_frame_env: bool = false,
@@ -803,6 +805,7 @@ pub fn analyzeWithParams(
     // per-JUMPDEST gas checks/stack flushes.
     var static_targets: [(max_code_size + 7) / 8]u8 = @splat(0);
     const has_dynamic_jump = try scanJumpTargets(allocator, code, kinds, &static_targets, &out.resolved_jumps, param_pushes);
+    out.has_dynamic_jump = has_dynamic_jump;
 
     var live = true;
     var open: ?Open = null;

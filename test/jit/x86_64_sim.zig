@@ -449,6 +449,12 @@ const Machine = struct {
             return;
         }
         switch (op) {
+            0x18 => {
+                // PREFETCHT0 m8 (/1) fetches a cache line: no register, flag or
+                // memory changes, and no fault whatever the address.
+                const m = try self.modrm(rex);
+                if (m.rm != .mem or m.reg != 1) return error.UnsupportedInstruction;
+            },
             0x40...0x4F => {
                 const m = try self.operands(rex, true);
                 if (try self.holds(op & 0xF)) self.r[m.reg] = self.read(m.rm);

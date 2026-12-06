@@ -49,6 +49,8 @@ const unbound = std.math.maxInt(u32);
 
 /// A rel32 field at byte `at` that must reach `label`.
 const Fixup = struct { at: u32, label: Label };
+/// A PREFETCHT0 of the jump table entry of `pc`; `at` is its rel32 field.
+const DestPrefetch = struct { at: u32, pc: u32 };
 
 pub const MemSlowKind = enum { mload, calldataload, mstore, mstore8 };
 
@@ -163,6 +165,7 @@ pub const Codegen = struct {
     /// `fixed_labels + i`; labels after the blocks are local.
     labels: std.ArrayList(u32) = .empty,
     fixups: std.ArrayList(Fixup) = .empty,
+    dest_prefetches: std.ArrayList(DestPrefetch) = .empty,
     mem_stubs: std.ArrayList(MemSlowStub) = .empty,
     binary_stubs: std.ArrayList(BinarySlowStub) = .empty,
     mul_stubs: std.ArrayList(MulSlowStub) = .empty,
@@ -245,6 +248,7 @@ pub const Codegen = struct {
         self.e.deinit();
         self.labels.deinit(self.allocator);
         self.fixups.deinit(self.allocator);
+        self.dest_prefetches.deinit(self.allocator);
         self.mem_stubs.deinit(self.allocator);
         self.binary_stubs.deinit(self.allocator);
         self.mul_stubs.deinit(self.allocator);
@@ -447,6 +451,22 @@ pub const Codegen = struct {
         try self.jcc(.e, exit_invalid_jump);
         try e.aluRR(.add, .rcx, .rdx);
         try e.jmpReg(.rcx);
+    }
+
+    /// A pushed constant that is the PC of a jump destination and that the next
+    /// instruction does not jump to is almost always the return address of an
+    /// internal call. The dynamic JUMP that returns there reads the jump table
+    /// entry of that PC long after, and the table (four bytes per code byte) is
+    /// rarely in the cache by then: fetch the entry's line at the push.
+    fn prefetchPushedDest(self: *Codegen, value: u256, next_pc: u32) Error!void {
+        if (!self.an.has_dynamic_jump) return;
+        if (self.an.destBlock(value) == null) return;
+        if (next_pc < self.code.len) {
+            const next = self.code[next_pc];
+            if (next == 0x56 or next == 0x57) return;
+        }
+        const at = try self.e.prefetchRipPlaceholder();
+        try self.dest_prefetches.append(self.allocator, .{ .at = at, .pc = @intCast(value) });
     }
 
     fn staticTarget(self: *Codegen, target: u256) Label {
@@ -724,7 +744,10 @@ pub const Codegen = struct {
             .push => if (self.isParamPush(instr.pc)) {
                 try self.pushTemplatePush32(instr.pc);
             } else {
-                try st.pushConst(instr.immediate(self.code));
+                const value = instr.immediate(self.code);
+                // PUSH0 has no immediate; PUSHn has n bytes of it.
+                try self.prefetchPushedDest(value, @as(u32, instr.pc) + 1 + (instr.op - 0x5F));
+                try st.pushConst(value);
             },
             .pc => try st.pushConst(instr.pc),
             .pop => try st.drop(1),
@@ -1533,6 +1556,12 @@ pub const Codegen = struct {
         try self.exits();
         const native_len = self.e.offset();
         if (self.uses_jump_table) try self.emitJumpTable();
+        for (self.dest_prefetches.items) |p| {
+            // Without a table (every dynamic jump was dead code) the prefetch
+            // keeps its zero displacement and fetches the code after it.
+            if (!self.uses_jump_table) break;
+            try self.e.patchRel32(p.at, self.labels.items[jump_table] + p.pc * 4);
+        }
         for (self.fixups.items) |f| {
             const target = self.labels.items[f.label];
             if (target == unbound) return error.UnboundLabel;
@@ -1611,6 +1640,48 @@ test "a jump table follows the code only when a jump is dynamic" {
     try testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, table[0..4], .little));
     try testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, table[4..8], .little));
     try testing.expect(std.mem.readInt(i32, table[8..12], .little) < 0);
+}
+
+test "a pushed jump destination prefetches its jump table entry" {
+    var with: std.ArrayList(u8) = .empty;
+    defer with.deinit(testing.allocator);
+    // PUSH1 7 CALLDATASIZE POP CALLDATASIZE JUMP STOP JUMPDEST STOP: pc 7 is a
+    // destination and the JUMP is dynamic.
+    const with_len = try generateFor(&.{ 0x60, 0x07, 0x36, 0x50, 0x36, 0x56, 0x00, 0x5B, 0x00 }, .{}, &with);
+    try testing.expectEqual(with_len + 8 * 4, with.items.len);
+
+    var without: std.ArrayList(u8) = .empty;
+    defer without.deinit(testing.allocator);
+    // The same code pushing 6, the PC of the STOP: no prefetch.
+    const without_len = try generateFor(&.{ 0x60, 0x06, 0x36, 0x50, 0x36, 0x56, 0x00, 0x5B, 0x00 }, .{}, &without);
+    try testing.expectEqual(without_len + 7, with_len);
+
+    // PREFETCHT0 [rip + rel32] is 0F 18 0D rel32; one of them addresses entry 7.
+    var found: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, with.items[0..with_len], at, &.{ 0x0F, 0x18, 0x0D })) |match| : (at = match + 1) {
+        if (match + 7 > with_len) break;
+        const rel = std.mem.readInt(i32, with.items[match + 3 ..][0..4], .little);
+        const address = @as(i64, @intCast(match + 7)) + rel;
+        if (address == @as(i64, @intCast(with_len + 7 * 4))) found += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), found);
+}
+
+test "a pushed constant jump target and code without a dynamic jump prefetch nothing" {
+    var jumped: std.ArrayList(u8) = .empty;
+    defer jumped.deinit(testing.allocator);
+    // PUSH1 3 JUMP JUMPDEST STOP
+    _ = try generateFor(&.{ 0x60, 0x03, 0x56, 0x5B, 0x00 }, .{}, &jumped);
+    try testing.expect(std.mem.indexOf(u8, jumped.items, &.{ 0x0F, 0x18, 0x0D }) == null);
+
+    var kept: std.ArrayList(u8) = .empty;
+    defer kept.deinit(testing.allocator);
+    // PUSH1 6 POP PUSH1 6 JUMP JUMPDEST STOP: pc 6 is a destination, pushed once
+    // without a jump behind it, but no jump is dynamic and no table exists.
+    const kept_len = try generateFor(&.{ 0x60, 0x06, 0x50, 0x60, 0x06, 0x56, 0x5B, 0x00 }, .{}, &kept);
+    try testing.expectEqual(kept.items.len, kept_len);
+    try testing.expect(std.mem.indexOf(u8, kept.items, &.{ 0x0F, 0x18, 0x0D }) == null);
 }
 
 test "constant operands fold away: the code is as long as one PUSH" {

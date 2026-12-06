@@ -388,6 +388,178 @@ fn benchMvMemoryWritePublishRead(allocator: std.mem.Allocator, ops: u32) !u64 {
     return acc;
 }
 
+/// The EVM of `tier1/internal_call_returns_cold`: room for every contract's
+/// Tier 1 schedule, so none is evicted and rebuilt inside the measurement.
+const ReturnsEvm = evm.Evm(.{
+    .dispatch_cache_entries = 2 * returns_contracts,
+    .dispatch_cache_bytes = 1024 * 1024 * 1024,
+    .tracer_config = .disabled,
+});
+/// Debug builds (the kernel test below) keep the setup short.
+const returns_contracts = if (builtin.mode == .debug) 16 else 2048;
+/// Calls of one contract in a row that get all of its blocks published: a
+/// replay-sized dispatch cache admits a code on its second call and emits its
+/// Tier 1 blocks 64 calls later, and a block is published on its second visit.
+const returns_setup_calls = 72;
+const returns_calls = 160;
+const returns_functions = 4;
+const returns_body_steps = 12;
+const returns_gas = 1_000_000;
+
+/// Code that makes `returns_calls` internal calls of `returns_functions` shared
+/// functions, the way Solidity does: push the return address, jump to the
+/// function, and the function returns with a dynamic JUMP to the address on the
+/// stack. Few functions and many call sites keep the instructions few and in
+/// order, and leave the return targets spread over the whole jump table.
+///
+///   PUSH4 salt POP PUSH0                               distinct code per contract, [acc]
+///   per call:      PUSH2 ret SWAP1 PUSH2 fn JUMP ret: JUMPDEST
+///   after them:    POP STOP
+///   per function:  JUMPDEST (PUSH1 k ADD DUP1 MUL) x returns_body_steps SWAP1 JUMP
+fn buildInternalCallCode(allocator: std.mem.Allocator, salt: u32) ![]u8 {
+    const prologue = 7;
+    const call_len = 9;
+    const function_len = 1 + 5 * returns_body_steps + 2;
+    const functions_at = prologue + call_len * returns_calls + 2;
+    const code = try allocator.alloc(u8, functions_at + function_len * returns_functions);
+    errdefer allocator.free(code);
+    code[0] = 0x63;
+    std.mem.writeInt(u32, code[1..5], salt, .big);
+    code[5] = 0x50;
+    code[6] = 0x5F;
+    for (0..returns_calls) |index| {
+        const at = prologue + call_len * index;
+        const ret: u16 = @intCast(at + call_len - 1);
+        const function: u16 = @intCast(functions_at + function_len * (index % returns_functions));
+        code[at] = 0x61;
+        std.mem.writeInt(u16, code[at + 1 ..][0..2], ret, .big);
+        code[at + 3] = 0x90;
+        code[at + 4] = 0x61;
+        std.mem.writeInt(u16, code[at + 5 ..][0..2], function, .big);
+        code[at + 7] = 0x56;
+        code[at + 8] = 0x5B;
+    }
+    code[functions_at - 2] = 0x50;
+    code[functions_at - 1] = 0x00;
+    for (0..returns_functions) |index| {
+        var cursor: usize = functions_at + function_len * index;
+        code[cursor] = 0x5B;
+        cursor += 1;
+        for (0..returns_body_steps) |step| {
+            const constant: u8 = @truncate(1 + index + step);
+            @memcpy(code[cursor..][0..5], &[_]u8{ 0x60, constant, 0x01, 0x80, 0x02 });
+            cursor += 5;
+        }
+        code[cursor] = 0x90;
+        code[cursor + 1] = 0x56;
+    }
+    return code;
+}
+
+/// `returns_contracts` contracts with the code above and one EVM that runs
+/// each of them in Tier 1. Built by the first sample and kept for the
+/// following ones: the benchmark measures schedules that exist but have left
+/// the cache.
+const ReturnsBench = struct {
+    allocator: std.mem.Allocator,
+    database: evm.Database,
+    machine: ReturnsEvm,
+    next: u32 = 0,
+
+    const caller_seed = 0x1000;
+
+    fn contract(index: u32) Address {
+        return makeAddress(0x10_0000 + index);
+    }
+
+    fn create(allocator: std.mem.Allocator) !*ReturnsBench {
+        const self = try allocator.create(ReturnsBench);
+        errdefer allocator.destroy(self);
+        self.allocator = allocator;
+        self.next = 0;
+        self.database = evm.Database.init(allocator);
+        errdefer self.database.deinit();
+        for (0..returns_contracts) |index| {
+            const code = try buildInternalCallCode(allocator, @intCast(index));
+            defer allocator.free(code);
+            var account = evm.Account.zero();
+            account.nonce = 1;
+            account.code_hash = try self.database.set_code(code);
+            try self.database.set_account(contract(@intCast(index)).bytes, account);
+        }
+        var block = evm.BlockInfo.init();
+        block.gas_limit = 30_000_000;
+        self.machine = try ReturnsEvm.init(allocator, &self.database, block, .{
+            .gas_limit = block.gas_limit,
+            .coinbase = block.coinbase,
+            .chain_id = 1,
+        }, 0, makeAddress(caller_seed));
+        errdefer self.machine.deinit();
+        // One contract at a time: calls of other codes in between would evict
+        // it from the cache's small filter of codes seen once.
+        for (0..returns_contracts) |_| {
+            for (0..returns_setup_calls) |_| _ = try self.callOne(self.next);
+            self.next += 1;
+        }
+        self.next = 0;
+        const cached = self.machine.dispatch_cache.blockStats();
+        const published = returns_contracts * (1 + returns_calls + returns_functions);
+        if (cached.codes != returns_contracts or cached.ready_blocks < published) return error.Tier1NotReached;
+        return self;
+    }
+
+    fn destroy(self: *ReturnsBench) void {
+        const allocator = self.allocator;
+        self.machine.deinit();
+        self.database.deinit();
+        allocator.destroy(self);
+    }
+
+    /// Call the next contract in turn; returns the gas it left.
+    fn callNext(self: *ReturnsBench) !u64 {
+        const index = self.next;
+        self.next = (self.next + 1) % returns_contracts;
+        return self.callOne(index);
+    }
+
+    fn callOne(self: *ReturnsBench, index: u32) !u64 {
+        var result = self.machine.simulate(.{ .call = .{
+            .caller = makeAddress(caller_seed),
+            .to = contract(index),
+            .value = 0,
+            .input = &.{},
+            .gas = returns_gas,
+        } });
+        defer result.deinit(self.allocator);
+        if (!result.success) return error.ExecutionFailed;
+        return result.gas_left;
+    }
+};
+
+var returns_bench: ?*ReturnsBench = null;
+
+/// Frees what `benchInternalCallReturnsCold` keeps between samples.
+fn releaseReturnsBench() void {
+    if (returns_bench) |bench| bench.destroy();
+    returns_bench = null;
+}
+
+/// One op is one call of a contract that makes `returns_calls` internal
+/// calls. The contracts take turns, so between two calls of the same contract
+/// all the others run and its Tier 1 jump table leaves the cache: the cost of
+/// an internal-call return on real blocks, which a loop in one contract hides.
+fn benchInternalCallReturnsCold(allocator: std.mem.Allocator, ops: u32) !u64 {
+    const bench = returns_bench orelse blk: {
+        const created = try ReturnsBench.create(allocator);
+        returns_bench = created;
+        break :blk created;
+    };
+    var acc: u64 = 0;
+    for (0..ops) |_| acc +%= try bench.callNext();
+    std.mem.doNotOptimizeAway(&acc);
+    return acc;
+}
+
 const cases = [_]Case{
     .{ .name = "slot_hash/hash_52b", .ops_per_iter = 4096, .runFn = benchSlotHash },
     .{ .name = "access_list/addr_warm_hit", .ops_per_iter = 4096, .runFn = benchAccessListWarmAddr },
@@ -407,6 +579,7 @@ const cases = [_]Case{
     .{ .name = "stack/push_dup_swap_add_pop", .ops_per_iter = 8192, .runFn = benchStackOps },
     .{ .name = "verified_ops/branchless_suite", .ops_per_iter = 8192, .runFn = benchVerifiedOps },
     .{ .name = "block_stm/mv_write_publish_read", .ops_per_iter = 512, .runFn = benchMvMemoryWritePublishRead },
+    .{ .name = "tier1/internal_call_returns_cold", .ops_per_iter = returns_contracts, .runFn = benchInternalCallReturnsCold },
 };
 
 pub fn main(init: std.process.Init) void {
@@ -423,6 +596,7 @@ fn run(io: std.Io, process_args: std.process.Args) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
+    defer releaseReturnsBench();
     const args = try process_args.toSlice(allocator);
     var options = try cli.parse(args[1..]);
     if (args.len == 1) {
@@ -481,6 +655,7 @@ fn run(io: std.Io, process_args: std.process.Args) !void {
 
 test "all microbenchmark kernels run cleanly and deterministically" {
     const allocator = std.testing.allocator;
+    defer releaseReturnsBench();
     for (cases) |c| {
         const small_ops: u32 = @min(c.ops_per_iter, 32);
         const a = try c.runFn(allocator, small_ops);

@@ -796,8 +796,9 @@ pub fn Preprocessor(FrameType: type) type {
         }
 
         /// Upper bound on the schedule items one instruction appends in the
-        /// single pass: a PUSH32 or a fused PUSH + op with four limbs is five, and
-        /// a static jump with its fall-through metadata is four.
+        /// single pass: a PUSH32 or a fused PUSH + op with four limbs is five, a
+        /// static jump with its fall-through metadata is four, and a PUSH of a
+        /// jump target with the prefetch item before it (`emitBlock`) is three.
         const max_instruction_items = 8;
 
         /// Build the schedule of raw `code` in one forward pass.
@@ -944,7 +945,20 @@ pub fn Preprocessor(FrameType: type) type {
         /// The handlers `emitBlock` gives a dynamic JUMP and JUMPI. A whole schedule
         /// resolves them through its jump table; a schedule built block by block
         /// supplies handlers that look the target block up instead.
-        pub const JumpHandlers = struct { jump: OpcodeHandler, jumpi: OpcodeHandler };
+        ///
+        /// `prefetch_target[n - 1]` goes in an item of its own before a `PUSHn`
+        /// (n <= 4) whose value is the PC of a JUMPDEST byte of the code and
+        /// which no fusion consumed: most likely the return address of an
+        /// internal call, which a dynamic JUMP looks up later. The handler has no
+        /// effect on the frame and continues with the `PUSHn` in the next item,
+        /// whose inline value it may read.
+        pub const JumpHandlers = struct {
+            jump: OpcodeHandler,
+            jumpi: OpcodeHandler,
+            prefetch_target: [push_target_sizes]OpcodeHandler,
+        };
+        /// PUSH1 to PUSH4 can hold the PC of a jump target.
+        pub const push_target_sizes = 4;
 
         /// How the block `emitBlock` appended ends.
         pub const BlockExit = union(enum) {
@@ -1058,8 +1072,15 @@ pub fn Preprocessor(FrameType: type) type {
                 switch (opcode) {
                     0x60...0x7F => { // PUSH1-PUSH32
                         const push_size = opcode - 0x5F;
+                        const value = BytecodeType.pushValueIn(code, pc, push_size);
+                        const pushes_target = push_size <= push_target_sizes and value < code.len and
+                            code[@intCast(value)] == @backingInt(Opcode.JUMPDEST);
+                        if (pushes_target) {
+                            const prefetch = jump_handlers.prefetch_target[push_size - 1];
+                            items.appendAssumeCapacity(.{ .opcode_handler = prefetch });
+                        }
                         items.appendAssumeCapacity(.{ .opcode_handler = opcode_handlers.*[opcode] });
-                        try appendLimbs(items, allocator, BytecodeType.pushValueIn(code, pc, push_size), pushLimbCount(push_size));
+                        try appendLimbs(items, allocator, value, pushLimbCount(push_size));
                         pc = @min(pc + 1 + push_size, code.len);
                     },
                     0x58 => { // PC

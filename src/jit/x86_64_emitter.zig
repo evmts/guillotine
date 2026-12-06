@@ -489,6 +489,18 @@ pub const Emitter = struct {
         return at;
     }
 
+    /// PREFETCHT0 [rip + rel32] placeholder; returns the offset of the rel32
+    /// field, which `patchRel32` points at a byte offset. Changes no register
+    /// and no flag, and never faults.
+    pub fn prefetchRipPlaceholder(self: *Emitter) Error!u32 {
+        try self.byte(0x0F);
+        try self.byte(0x18);
+        try self.byte(0x0D);
+        const at = self.offset();
+        try self.imm32(0);
+        return at;
+    }
+
     /// MOVSXD dst, dword [base + index * 4]. `base` must not be rbp or r13
     /// and `index` must not be rsp: those encodings mean something else.
     pub fn movsxdIndexed(self: *Emitter, dst: Reg, base: Reg, index: Reg) Error!void {

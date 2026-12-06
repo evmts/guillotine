@@ -36,7 +36,12 @@
 //!   of its own. The first exit that finds the target ready writes the target's
 //!   cursor and block metadata into the jump item, as `resolveStaticJumps` does.
 //! - A dynamic JUMP or JUMPI looks its target up in the table of ready blocks, as the
-//!   whole schedule looks it up in its jump table. A miss leaves to Tier 0.
+//!   whole schedule looks it up in its jump table. A miss leaves to Tier 0. The
+//!   table entry of a target is rarely in the cache when the jump needs it, so a
+//!   PUSH of a JUMPDEST's PC (the return address of an internal call) has an
+//!   item before it that prefetches the entry (`prefetchTarget`): on the
+//!   1,000-block mainnet replay each dynamic JUMP otherwise waited about 100
+//!   cycles for that one load.
 //!
 //! A linked path therefore counts nothing: the seen bit and the table are read only
 //! on an exit that is not linked yet. Leaving is always sound, because Tier 0 can
@@ -385,7 +390,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                 code,
                 pc,
                 &FrameType.opcode_handlers,
-                .{ .jump = &jump, .jumpi = &jumpi },
+                .{ .jump = &jump, .jumpi = &jumpi, .prefetch_target = prefetch_target_handlers },
             ) catch |err| return switch (err) {
                 error.OutOfMemory => error.AllocationError,
                 else => error.AnalysisInvariant,
@@ -674,8 +679,45 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             return @call(handler_abi.tail_mod, N.outlined(&jumpiToMiss), .{ frame, cursor, sp, gas, t0, t1, t2, t3 });
         }
 
+        /// The item before a `PUSHn` of a value that is the PC of a JUMPDEST byte:
+        /// almost always the return address of an internal call. The dynamic JUMP
+        /// that returns there reads the bucket of that PC long after this push,
+        /// and no frame has touched that bucket since the code last ran. Fetch the
+        /// bucket's cache line now, then run the PUSH in the next item. No
+        /// instruction is executed here: the tracer hooks stay with the PUSH.
+        fn prefetchTarget(comptime opcode: u8) FrameType.OpcodeHandler {
+            return &struct {
+                fn handler(
+                    frame: *FrameType,
+                    cursor: [*]const Item,
+                    sp: [*]Word,
+                    gas: Gas,
+                    t0: u64,
+                    t1: u64,
+                    t2: u64,
+                    t3: u64,
+                ) callconv(handler_abi.handler_cc) ExitCode {
+                    // `emitBlock` emits this item for a value below the code
+                    // length only, and a published block has buckets.
+                    const self = of(frame);
+                    const push = cursor + 1;
+                    const key: u32 = @truncate(push[1].push_inline.value);
+                    @prefetch(&self.buckets.ptr[(key *% hash_mult) >> self.shift], .{});
+                    const next = FrameType.opcode_handlers[opcode];
+                    return @call(handler_abi.tail_mod, next, .{ frame, push, sp, gas, t0, t1, t2, t3 });
+                }
+            }.handler;
+        }
+
+        const prefetch_target_handlers: [Dispatch.push_target_sizes]FrameType.OpcodeHandler = blk: {
+            var handlers: [Dispatch.push_target_sizes]FrameType.OpcodeHandler = undefined;
+            const push1 = @backingInt(opcode_data.Opcode.PUSH1);
+            for (&handlers, 0..) |*handler, index| handler.* = prefetchTarget(push1 + index);
+            break :blk handlers;
+        };
+
         /// What an item of a published block is, for tests that walk blocks.
-        pub const ItemKind = enum { leave_fall, leave_static, goto, jump, jumpi, other };
+        pub const ItemKind = enum { leave_fall, leave_static, goto, jump, jumpi, prefetch_target, other };
 
         pub fn kindOf(handler: FrameType.OpcodeHandler) ItemKind {
             if (handler == &leaveFall) return .leave_fall;
@@ -683,6 +725,9 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             if (handler == &goto) return .goto;
             if (handler == &jump) return .jump;
             if (handler == &jumpi) return .jumpi;
+            for (prefetch_target_handlers) |prefetch_target| {
+                if (handler == prefetch_target) return .prefetch_target;
+            }
             return .other;
         }
     };
@@ -784,4 +829,33 @@ test "BlockSchedule bucket rehash across 40+ JUMPDESTs, chunk growth, kindOf, an
     // FailingAllocator on init returns AllocationError cleanly with zero leaks.
     var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.AllocationError, Schedule.init(failing.allocator(), code_list.items.len));
+}
+
+test "BlockSchedule prefetches the bucket of a pushed JUMPDEST PC and of nothing else" {
+    const allocator = std.testing.allocator;
+    const EvmType = @import("../evm.zig").Evm(.{});
+    const Schedule = EvmType.Baseline.Blocks;
+
+    const code = [_]u8{
+        0x60, 0x08, //                   00 PUSH1 8: the PC of the JUMPDEST
+        0x60, 0x09, //                   02 PUSH1 9: the PC of the STOP
+        0x50, 0x50, //                   04 POP POP
+        0x5F, 0x50, //                   06 PUSH0 POP
+        0x5B, //                         08 JUMPDEST
+        0x00, //                         09 STOP
+    };
+    var sched = try Schedule.init(allocator, code.len);
+    defer sched.deinit();
+    var scratch = Schedule.Scratch.init(allocator);
+    defer scratch.deinit();
+
+    // Head (2 items), the prefetch item, then each PUSH1 as a handler and one inline limb.
+    const head = (try sched.visitEager(&scratch, &code, 0)).?;
+    try std.testing.expectEqual(Schedule.ItemKind.prefetch_target, Schedule.kindOf(head[2].opcode_handler));
+    try std.testing.expectEqual(Schedule.ItemKind.other, Schedule.kindOf(head[3].opcode_handler));
+    try std.testing.expectEqual(@as(u64, 8), head[4].push_inline.value);
+    try std.testing.expectEqual(Schedule.ItemKind.other, Schedule.kindOf(head[5].opcode_handler));
+    try std.testing.expectEqual(@as(u64, 9), head[6].push_inline.value);
+    // POP POP, PUSH0, POP and the fall-through stub (2 items) follow: no other prefetch.
+    try std.testing.expectEqual(@as(usize, 7 + 4 + 2), sched.published_items);
 }

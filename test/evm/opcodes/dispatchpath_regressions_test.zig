@@ -251,6 +251,61 @@ test "dynamic jumps: dense and sparse JUMPDEST tables resolve exactly the JUMPDE
     try std.testing.expectEqualSlices(u64, &gas_by_case[0], &gas_by_case[2]);
 }
 
+test "pushed jump targets: PUSH1 to PUSH4 of a JUMPDEST PC push the same word on every build" {
+    const allocator = std.testing.allocator;
+    const origin = Address{ .bytes = @as([20]u8, @splat(0xA7)) };
+    const target = Address{ .bytes = @as([20]u8, @splat(0xB7)) };
+
+    // Tier 1 puts an item that prefetches the jump table before a PUSH whose value
+    // is the PC of a JUMPDEST byte. The five pushes of 0x18 are such pushes; the
+    // PUSH1 0x26 is one of a JUMPDEST byte inside PUSH data. The result is the sum
+    // of four of the 0x18 and the 0x26, returned after a dynamic JUMP to the fifth.
+    const code = [_]u8{
+        0x60, 0x18, //                   00 PUSH1 0x18
+        0x61, 0x00, 0x18, //             02 PUSH2 0x18
+        0x62, 0x00, 0x00, 0x18, //       05 PUSH3 0x18
+        0x63, 0x00, 0x00, 0x00, 0x18, // 09 PUSH4 0x18
+        0x80, 0x50, //                   0e DUP1 POP            keeps the PUSH4 unfused
+        0x01, 0x01, 0x01, //             10 ADD ADD ADD         [0x60]
+        0x60, 0x18, //                   13 PUSH1 0x18
+        0x80, 0x50, //                   15 DUP1 POP            keeps the JUMP dynamic
+        0x56, //                         17 JUMP
+        0x5B, //                         18 JUMPDEST
+        0x60, 0x26, //                   19 PUSH1 0x26
+        0x80, 0x50, //                   1b DUP1 POP            keeps the PUSH1 unfused
+        0x01, //                         1d ADD                 [0x86]
+        0x5F, 0x52, //                   1e MSTORE(0, sum)
+        0x60, 0x20, 0x5F, 0xF3, //       20 RETURN(0, 32)
+        0x00, //                         24 STOP
+        0x60, 0x5B, //                   25 PUSH1 0x5B          pc 0x26 holds a JUMPDEST byte
+        0x5B, //                         27 JUMPDEST
+        0x00, //                         28 STOP
+    };
+
+    var gas: [3]u64 = undefined;
+    inline for (.{ FusedVm, PlainVm, TracedVm }, 0..) |VmType, vm_index| {
+        var db = evm.Database.init(allocator);
+        defer db.deinit();
+        var account = evm.Account.zero();
+        account.code_hash = try db.set_code(&code);
+        try db.set_account(target.bytes, account);
+        var vm = try VmType.init(allocator, &db, evm.BlockInfo.init(), .{ .gas_limit = 16_000_000, .coinbase = primitives.ZERO_ADDRESS, .chain_id = 1 }, 0, origin);
+        defer vm.deinit();
+
+        // The blocks are published on their second visit: the later calls run them in Tier 1.
+        for (0..5) |_| {
+            var result = vm.call(.{ .call = .{ .caller = origin, .to = target, .value = 0, .input = &.{}, .gas = 100_000 } });
+            defer result.deinit(allocator);
+            try std.testing.expect(result.success);
+            try std.testing.expectEqual(@as(usize, 32), result.output.len);
+            try std.testing.expectEqual(@as(u256, 0x86), std.mem.readInt(u256, result.output[0..32], .big));
+            gas[vm_index] = result.gas_left;
+        }
+    }
+    try std.testing.expectEqual(gas[0], gas[1]);
+    try std.testing.expectEqual(gas[0], gas[2]);
+}
+
 test "memory: pooled, arena-backed and unfused frames agree on MLOAD, MSTORE and MSTORE8" {
     const allocator = std.testing.allocator;
     const origin = Address{ .bytes = @as([20]u8, @splat(0xA4)) };
