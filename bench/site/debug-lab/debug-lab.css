@@ -203,3 +203,53 @@
 .dl-drawer-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 4px; }
 .dl-loading { padding: 24px; text-align: center; color: var(--text-muted); font-size: 13px; }
 .dl-error { padding: 16px; border-radius: var(--radius-sm); background: var(--danger-soft); color: #fda4af; font-size: 13px; }
+
+/* DEBUG_LAB_MOBILE_START — mobile/tablet layer for #debug-lab (mirror into
+   Guillotine/bench/site/debug-lab/debug-lab.css with the rest of this block) */
+@media (max-width: 760px) {
+  .debug-lab-chapter .dl-toolbar { flex-direction: column; align-items: stretch; gap: 10px; }
+  .debug-lab-chapter #dl-main-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    gap: 4px;
+  }
+  .debug-lab-chapter #dl-main-tabs .seg-btn {
+    white-space: normal;
+    text-align: center;
+    line-height: 1.25;
+    min-height: 44px;
+    padding: 6px 8px;
+  }
+  .debug-lab-chapter .dl-btn-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .debug-lab-chapter .dl-btn-row > * { justify-content: center; text-align: center; }
+  .dl-controls-bar { flex-direction: column; align-items: stretch; padding: 12px; gap: 10px; }
+  .dl-ctrl-group { min-width: 0; width: 100%; }
+  .dl-select { width: 100%; max-width: 100%; min-height: 42px; font-size: 16px; }
+  .dl-pair-row { flex-wrap: wrap; }
+  .dl-pair-row .dl-select { flex: 1 1 140px; width: auto; }
+  .dl-swap-btn { min-width: 44px; min-height: 42px; }
+  .dl-rivalry-row {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    margin-inline: -14px;
+    padding: 2px 14px 6px;
+    scroll-padding-inline: 14px;
+  }
+  .dl-rivalry-row::-webkit-scrollbar { display: none; }
+  .dl-rivalry-row > * { flex: 0 0 auto; white-space: nowrap; }
+  .dl-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .dl-ai-grid, .dl-diff-inputs, .dl-curl-grid { grid-template-columns: minmax(0, 1fr); }
+  .dl-disasm-head { flex-direction: column; align-items: stretch; }
+  .dl-disasm-controls { width: 100%; }
+  .dl-disasm-controls .search-input, .dl-disasm-controls input[type="search"] { flex: 1 1 100%; width: 100%; min-height: 42px; font-size: 16px; }
+  .dl-disasm-wrap { max-height: 60vh; -webkit-overflow-scrolling: touch; }
+  .dl-disasm-table, .dl-diff-table { min-width: 560px; font-size: 11.5px; }
+  .dl-curl-row { flex-wrap: wrap; overflow: visible; }
+  .dl-curl-row code { flex: 1 1 100%; min-width: 0; white-space: nowrap; overflow-x: auto; text-overflow: clip; display: block; padding-bottom: 2px; }
+  .dl-curl-row button, .dl-curl-row .btn-subtle { margin-left: auto; }
+  .debug-lab-chapter pre { max-width: 100%; overflow-x: auto; }
+  .debug-lab-chapter .panel-head { flex-direction: column; align-items: stretch; }
+}
+/* DEBUG_LAB_MOBILE_END */
