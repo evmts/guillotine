@@ -279,6 +279,7 @@ test {
     _ = @import("evm_arena_allocator.zig");
     _ = @import("stack/stack.zig");
     _ = @import("core/wide_arith.zig");
+    _ = @import("core/barrett_mulmod.zig");
     _ = @import("block/block_info.zig");
     _ = @import("block/transaction_context.zig");
     _ = @import("frame/call_result.zig");

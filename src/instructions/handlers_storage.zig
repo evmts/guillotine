@@ -387,23 +387,25 @@ pub fn Handlers(FrameType: type) type {
                 };
             }
             var final_slot_ptr: ?*u256 = read_entry.slot_ptr;
-            const updated_fast = if (comptime has_fast_slot_update) blk: {
-                if (read_entry.slot_ptr) |slot_ptr| {
-                    break :blk database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
-                }
-                break :blk false;
-            } else false;
-            if (!updated_fast) {
-                if (comptime has_fast_slot_update and @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed_ptr")) {
-                    final_slot_ptr = database.set_storage_hashed_ptr(contract_addr.bytes, slot, hash, value) catch |err| {
-                        @branchHint(.cold);
-                        return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
-                    };
-                } else {
-                    database.set_storage_hashed(contract_addr.bytes, slot, hash, value) catch |err| {
-                        @branchHint(.cold);
-                        return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
-                    };
+            if (value != current_value) {
+                const updated_fast = if (comptime has_fast_slot_update) blk: {
+                    if (read_entry.slot_ptr) |slot_ptr| {
+                        break :blk database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
+                    }
+                    break :blk false;
+                } else false;
+                if (!updated_fast) {
+                    if (comptime has_fast_slot_update and @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed_ptr")) {
+                        final_slot_ptr = database.set_storage_hashed_ptr(contract_addr.bytes, slot, hash, value) catch |err| {
+                            @branchHint(.cold);
+                            return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
+                        };
+                    } else {
+                        database.set_storage_hashed(contract_addr.bytes, slot, hash, value) catch |err| {
+                            @branchHint(.cold);
+                            return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
+                        };
+                    }
                 }
             }
             if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
@@ -422,7 +424,7 @@ pub fn Handlers(FrameType: type) type {
                         .address = contract_addr.bytes,
                         .has_original = true,
                         .original_recorded = true,
-                        .undo_snapshot_ver = database.snapshot_epoch,
+                        .undo_snapshot_ver = if (value != current_value) database.snapshot_epoch else 0,
                         .slot = slot,
                         .original_value = original_value,
                         .slot_ptr = final_slot_ptr,
@@ -650,21 +652,26 @@ pub fn Handlers(FrameType: type) type {
                 };
             }
 
-            // Store the value through direct database pointer (better cache locality)
-            const stored = if (comptime hashed)
-                database.set_storage_hashed(contract_addr.bytes, slot, hash, value)
-            else
-                database.set_storage(contract_addr.bytes, slot, value);
-            stored catch |err| switch (err) {
-                error.WriteProtection => {
-                    self.afterComplete(.SSTORE);
-                    return Error.WriteProtection;
-                },
-                else => {
-                    self.afterComplete(.SSTORE);
-                    return Error.AllocationError;
-                },
-            };
+            // Store the value through direct database pointer (better cache locality).
+            // Skip no-op writes on Database/SpeculativeDb to stay consistent with warm_slots
+            // and avoid inserting spurious zero entries into SlotStore.
+            const skip_noop = comptime hashed or @hasDecl(FrameType.config.DatabaseType, "baseStorage");
+            if (!skip_noop or value != current_value) {
+                const stored = if (comptime hashed)
+                    database.set_storage_hashed(contract_addr.bytes, slot, hash, value)
+                else
+                    database.set_storage(contract_addr.bytes, slot, value);
+                stored catch |err| switch (err) {
+                    error.WriteProtection => {
+                        self.afterComplete(.SSTORE);
+                        return Error.WriteProtection;
+                    },
+                    else => {
+                        self.afterComplete(.SSTORE);
+                        return Error.AllocationError;
+                    },
+                };
+            }
 
             // Refund counter update. A negative value takes back a refund granted earlier
             // in this transaction for the same slot, so the counter already holds it.

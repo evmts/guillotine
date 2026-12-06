@@ -4344,6 +4344,10 @@ pub fn Evm(config: EvmConfig) type {
                 break :uncached runSchedule(&frame, &frame_analysis.?.schedule, code.bytes);
             };
             const code_bytes: []const u8 = code.bytes;
+            if (comptime config.enable_jit) {
+                const burned: u64 = gas -| @as(u64, @intCast(@max(frame.gas_remaining, 0)));
+                self.jit_bridge.recordGas(code_bytes, code.hash, burned);
+            }
 
             if (comptime config.enable_jit) {
                 const halted = if (status) |st| !(st == error.Stop or st == error.Return or st == error.SelfDestruct or st == error.REVERT) else false;
@@ -4579,7 +4583,9 @@ pub fn Evm(config: EvmConfig) type {
             if (comptime config.enable_jit) {
                 const halted = !(exit_code == .@"return" or exit_code == .stop or exit_code == .self_destruct or exit_code == .revert);
                 const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
-                self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, gas -| gleft);
+                const burned = gas -| gleft;
+                self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
+                if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
             }
             if (comptime config.enable_jit_audit) {
                 if (self.jit_audit) |rec| {
@@ -4831,7 +4837,9 @@ pub fn Evm(config: EvmConfig) type {
                 if (comptime config.enable_jit) {
                     const halted = !(exit_code == .@"return" or exit_code == .stop or exit_code == .self_destruct or exit_code == .revert);
                     const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
-                    self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, gas -| gleft);
+                    const burned = gas -| gleft;
+                    self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
+                    if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
                 }
                 if (comptime config.enable_jit_audit) {
                     if (self.jit_audit) |rec| {
@@ -4926,7 +4934,9 @@ pub fn Evm(config: EvmConfig) type {
             if (comptime config.enable_jit) {
                 const halted = !(exit_code == .@"return" or exit_code == .stop or exit_code == .self_destruct or exit_code == .revert);
                 const gleft: u64 = if (halted) 0 else @intCast(@max(frame.gas_remaining, 0));
-                self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, gas -| gleft);
+                const burned = gas -| gleft;
+                self.finishJitWork(&jit_work, if (jit_prog == null) code_hash else null, code_bytes.len, burned);
+                if (jit_prog == null) self.jit_bridge.recordGas(code_bytes, code_hash, burned);
             }
             if (comptime config.enable_jit_audit) {
                 if (self.jit_audit) |rec| {

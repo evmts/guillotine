@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/fast_paths.zig:761 (checkSigned64)
+;; --- src/jit/fast_paths.zig:770 (checkSigned64)
 ;;   | fn checkSigned64(cg: *Codegen, val: VVal, limbs: Limbs, slow: Label) Error!bool {
 ;;   |     if (val == .const_u256) return checkConst(val.const_u256);
 ;;   |     const e = &cg.e;

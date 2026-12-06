@@ -22,7 +22,7 @@
 ;;   |             }
 ;;   |             self.flat = .{ .data = items.ptr + checkpoint_usize, .len = items.len - checkpoint_usize };
 ;;   |         }
-;; --- src/memory/memory.zig:534 (word_in_bounds)
+;; --- src/memory/memory.zig:556 (word_in_bounds)
 ;;   |         pub inline fn word_in_bounds(self: *const Self, offset: u256) bool {
 ;;   |             if (comptime is_flat) return offset < self.flat.len -| (WORD_SIZE - 1);
 ;;   |             const items = self.buffer_ptr.*.items;
@@ -30,7 +30,7 @@
 ;;   |             if (items.len < checkpoint_usize + WORD_SIZE) return false;
 ;;   |             return offset <= items.len - checkpoint_usize - WORD_SIZE;
 ;;   |         }
-;; --- src/memory/memory.zig:553 (byte_in_bounds)
+;; --- src/memory/memory.zig:575 (byte_in_bounds)
 ;;   |         pub inline fn byte_in_bounds(self: *const Self, offset: u256) bool {
 ;;   |             if (comptime is_flat) return offset < self.flat.len;
 ;;   |             const items = self.buffer_ptr.*.items;

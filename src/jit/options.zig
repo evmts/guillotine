@@ -74,6 +74,10 @@ pub const Options = struct {
     /// bounded by gas alone (every block that can repeat starts with a
     /// JUMPDEST, which costs gas) turns this off.
     instruction_budget: bool = true,
+    /// Inline RETURN/REVERT when size is zero or `offset + size <= memory_len`,
+    /// bypassing `RuntimeHelpers.ret`. Opt-in so embedders with custom `ret`
+    /// callbacks observe every exit unless enabled.
+    inline_return: bool = false,
     /// EXP gas per exponent byte: 10 before Spurious Dragon, 50 from it
     /// (EIP-160). The native code passes this constant to the EXP helper.
     exp_byte_gas: u8 = exp_byte_gas_eip160,

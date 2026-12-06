@@ -1,6 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const curve_parameters = @import("curve_parameters.zig");
 const modinv = @import("../secp256k1_modinv.zig");
+
+const use_arm64_asm = builtin.cpu.arch == .aarch64 and
+    (builtin.os.tag == .linux or builtin.os.tag == .macos);
 
 //
 // Base field: F_p where p is the BN254 prime modulus
@@ -127,11 +131,185 @@ const FP_MOD_LIMBS: Limbs = toLimbs(FP_MOD);
 /// `-p^-1 mod 2^64`, the per-limb Montgomery factor.
 const MINUS_P_INV_MOD_LIMB: u64 = @truncate(curve_parameters.MONTGOMERY_MINUS_P_INV_MOD_R);
 
+const MONT_CONSTS: [5]u64 = .{
+    FP_MOD_LIMBS[0],
+    FP_MOD_LIMBS[1],
+    FP_MOD_LIMBS[2],
+    FP_MOD_LIMBS[3],
+    MINUS_P_INV_MOD_LIMB,
+};
+
+fn ciosReduceArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "ldr x14, [x3, #32]\n" ++
+        "mul x14, " ++ t0 ++ ", x14\n" ++
+        "ldr x13, [x3]\n" ++
+        "mul x16, x14, x13\n" ++
+        "umulh x17, x14, x13\n" ++
+        "adds xzr, " ++ t0 ++ ", x16\n" ++
+        "ldr x13, [x3, #8]\n" ++
+        "mul x16, x14, x13\n" ++
+        "umulh x1, x14, x13\n" ++
+        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x16\n" ++
+        "ldr x13, [x3, #16]\n" ++
+        "mul x16, x14, x13\n" ++
+        "umulh x15, x14, x13\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x16\n" ++
+        "ldr x13, [x3, #24]\n" ++
+        "mul x16, x14, x13\n" ++
+        "umulh x13, x14, x13\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x16\n" ++
+        "adc " ++ t4 ++ ", " ++ t4 ++ ", xzr\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adc " ++ t4 ++ ", " ++ t4 ++ ", x13\n";
+}
+
+fn ciosStepArm64(comptime b_off: []const u8, comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "ldr x14, [x2, #" ++ b_off ++ "]\n" ++
+        "mul x16, x4, x14\n" ++
+        "umulh x17, x4, x14\n" ++
+        "adds " ++ t0 ++ ", " ++ t0 ++ ", x16\n" ++
+        "mul x16, x5, x14\n" ++
+        "umulh x1, x5, x14\n" ++
+        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x16\n" ++
+        "mul x16, x6, x14\n" ++
+        "umulh x15, x6, x14\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x16\n" ++
+        "mul x16, x7, x14\n" ++
+        "umulh x13, x7, x14\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x16\n" ++
+        "adc " ++ t4 ++ ", xzr, xzr\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adc " ++ t4 ++ ", " ++ t4 ++ ", x13\n" ++
+        ciosReduceArm64(t0, t1, t2, t3, t4);
+}
+
+const fp_mont_mul_arm64_asm =
+    \\hint #34
+    \\ldp x4, x5, [x1]
+    \\ldp x6, x7, [x1, #16]
+    \\ldr x14, [x2]
+    \\mul x8, x4, x14
+    \\umulh x9, x4, x14
+    \\mul x16, x5, x14
+    \\umulh x10, x5, x14
+    \\adds x9, x9, x16
+    \\mul x16, x6, x14
+    \\umulh x11, x6, x14
+    \\adcs x10, x10, x16
+    \\mul x16, x7, x14
+    \\umulh x12, x7, x14
+    \\adcs x11, x11, x16
+    \\adc x12, x12, xzr
+++ "\n" ++ ciosReduceArm64("x8", "x9", "x10", "x11", "x12") ++
+    ciosStepArm64("8", "x9", "x10", "x11", "x12", "x8") ++
+    ciosStepArm64("16", "x10", "x11", "x12", "x8", "x9") ++
+    ciosStepArm64("24", "x11", "x12", "x8", "x9", "x10") ++
+    \\ldp x4, x5, [x3]
+    \\ldp x6, x7, [x3, #16]
+    \\subs x13, x12, x4
+    \\sbcs x14, x8, x5
+    \\sbcs x15, x9, x6
+    \\sbcs x16, x10, x7
+    \\csel x12, x13, x12, cs
+    \\csel x8, x14, x8, cs
+    \\csel x9, x15, x9, cs
+    \\csel x10, x16, x10, cs
+    \\stp x12, x8, [x0]
+    \\stp x9, x10, [x0, #16]
+    \\ret
+;
+
+fn redcStepArm64(comptime t0: []const u8, comptime t1: []const u8, comptime t2: []const u8, comptime t3: []const u8, comptime t4: []const u8) []const u8 {
+    return "ldr x12, [x2, #32]\n" ++
+        "mul x12, " ++ t0 ++ ", x12\n" ++
+        "ldr x13, [x2]\n" ++
+        "mul x14, x12, x13\n" ++
+        "umulh x17, x12, x13\n" ++
+        "adds xzr, " ++ t0 ++ ", x14\n" ++
+        "ldr x13, [x2, #8]\n" ++
+        "mul x14, x12, x13\n" ++
+        "umulh x1, x12, x13\n" ++
+        "adcs " ++ t1 ++ ", " ++ t1 ++ ", x14\n" ++
+        "ldr x13, [x2, #16]\n" ++
+        "mul x14, x12, x13\n" ++
+        "umulh x15, x12, x13\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x14\n" ++
+        "ldr x13, [x2, #24]\n" ++
+        "mul x14, x12, x13\n" ++
+        "umulh x16, x12, x13\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x14\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x3\n" ++
+        "adc x3, xzr, xzr\n" ++
+        "adds " ++ t1 ++ ", " ++ t1 ++ ", x17\n" ++
+        "adcs " ++ t2 ++ ", " ++ t2 ++ ", x1\n" ++
+        "adcs " ++ t3 ++ ", " ++ t3 ++ ", x15\n" ++
+        "adcs " ++ t4 ++ ", " ++ t4 ++ ", x16\n" ++
+        "adc x3, x3, xzr\n";
+}
+
+const fp_mont_redc_wide_arm64_asm =
+    \\hint #34
+    \\ldp x4, x5, [x1]
+    \\ldp x6, x7, [x1, #16]
+    \\ldp x8, x9, [x1, #32]
+    \\ldp x10, x11, [x1, #48]
+    \\mov x3, xzr
+++ "\n" ++ redcStepArm64("x4", "x5", "x6", "x7", "x8") ++
+    redcStepArm64("x5", "x6", "x7", "x8", "x9") ++
+    redcStepArm64("x6", "x7", "x8", "x9", "x10") ++
+    redcStepArm64("x7", "x8", "x9", "x10", "x11") ++
+    \\ldp x4, x5, [x2]
+    \\ldp x6, x7, [x2, #16]
+    \\subs x12, x8, x4
+    \\sbcs x13, x9, x5
+    \\sbcs x14, x10, x6
+    \\sbcs x15, x11, x7
+    \\csel x8, x12, x8, cs
+    \\csel x9, x13, x9, cs
+    \\csel x10, x14, x10, cs
+    \\csel x11, x15, x11, cs
+    \\stp x8, x9, [x0]
+    \\stp x10, x11, [x0, #16]
+    \\ret
+;
+
+fn fpMontMulArm64Impl() callconv(.naked) void {
+    asm volatile (fp_mont_mul_arm64_asm);
+}
+
+fn fpMontRedcWideArm64Impl() callconv(.naked) void {
+    asm volatile (fp_mont_redc_wide_arm64_asm);
+}
+
+const MontMulFn = *const fn (*[4]u64, *const [4]u64, *const [4]u64, *const [5]u64) callconv(.c) void;
+const MontRedcWideFn = *const fn (*[4]u64, *const [8]u64, *const [5]u64) callconv(.c) void;
+
+inline fn fpMontMulArm64(out: *[4]u64, a: *const [4]u64, b: *const [4]u64) void {
+    @as(MontMulFn, @ptrCast(&fpMontMulArm64Impl))(out, a, b, &MONT_CONSTS);
+}
+
+inline fn fpMontRedcWideArm64(out: *[4]u64, wide: *const [8]u64) void {
+    @as(MontRedcWideFn, @ptrCast(&fpMontRedcWideArm64Impl))(out, wide, &MONT_CONSTS);
+}
+
 /// Montgomery multiplication: (a*R) * (b*R) * R^-1 mod p = (a*b*R) mod p.
 ///
 /// Both operands must be below p. 4-limb CIOS (p < 2^254 avoids a fifth limb).
 /// Reference: https://eprint.iacr.org/2022/1400 (section 2.3.2).
 pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
+    if (!@inComptime()) {
+        if (comptime use_arm64_asm) {
+            const a = toLimbs(self.value);
+            const b = toLimbs(other.value);
+            var out: Limbs = undefined;
+            fpMontMulArm64(&out, &a, &b);
+            return FpMont{ .value = fromLimbs(out) };
+        }
+    }
     const a = toLimbs(self.value);
     const b = toLimbs(other.value);
     var t: Limbs = @splat(0);
@@ -180,6 +358,15 @@ pub fn subWide(lhs: u512, rhs: u512) u512 {
 ///
 /// `wide` must be below `p * 2^256`. Uses 4-limb CIOS reduction without `u576`.
 pub inline fn redcWide(wide: u512) u256 {
+    if (!@inComptime()) {
+        if (comptime use_arm64_asm) {
+            var limbs8: [8]u64 = undefined;
+            inline for (0..8) |i| limbs8[i] = @truncate(wide >> (64 * i));
+            var out: Limbs = undefined;
+            fpMontRedcWideArm64(&out, &limbs8);
+            return fromLimbs(out);
+        }
+    }
     var t: [8]u64 = undefined;
     inline for (0..8) |i| t[i] = @truncate(wide >> (64 * i));
     var carry_top: u64 = 0;
@@ -819,5 +1006,51 @@ test "FpMont.reduceSmallMultiple reduces every value class below 10p" {
     for (0..4096) |_| {
         const wide = random.int(u320) % limit;
         try std.testing.expectEqual(@as(u256, @truncate(wide % FP_MOD)), reduceSmallMultiple(wide).value);
+    }
+}
+
+test "FpMont.mul and reduceWide match scalar reference on edge limbs and random inputs" {
+    const edge_vals = [_]u256{
+        0,
+        1,
+        2,
+        FP_MOD - 1,
+        FP_MOD - 2,
+        curve_parameters.MONTGOMERY_R_MOD_P,
+        curve_parameters.MONTGOMERY_R_MOD_P - 1,
+        0x0000_0000_0000_0000_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
+        0x3064_4e72_e131_a029_0000_0000_0000_0000_ffff_ffff_ffff_ffff_0000_0000_0000_0000,
+        0x2fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
+    };
+    const r_inv: u512 = comptime blk: {
+        // R * R^-1 = 1 mod p; use Fermat inverse (2^256)^(p-2) mod p.
+        var base: u512 = (@as(u512, 1) << 256) % FP_MOD;
+        var exp: u256 = FP_MOD - 2;
+        var acc: u512 = 1;
+        while (exp != 0) : (exp >>= 1) {
+            if ((exp & 1) != 0) acc = (acc * base) % FP_MOD;
+            base = (base * base) % FP_MOD;
+        }
+        break :blk acc;
+    };
+    for (edge_vals) |a_val| {
+        const a = FpMont{ .value = a_val % FP_MOD };
+        for (edge_vals) |b_val| {
+            const b = FpMont{ .value = b_val % FP_MOD };
+            const wide: u512 = @as(u512, a.value) * b.value;
+            const expected: u256 = @truncate(((wide % FP_MOD) * r_inv) % FP_MOD);
+            try std.testing.expectEqual(expected, a.mul(&b).value);
+            try std.testing.expectEqual(expected, redcWide(wide));
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed_0005);
+    const random = prng.random();
+    for (0..512) |_| {
+        const a = FpMont{ .value = random.int(u256) % FP_MOD };
+        const b = FpMont{ .value = random.int(u256) % FP_MOD };
+        const wide: u512 = @as(u512, a.value) * b.value;
+        const expected: u256 = @truncate(((wide % FP_MOD) * r_inv) % FP_MOD);
+        try std.testing.expectEqual(expected, a.mul(&b).value);
+        try std.testing.expectEqual(expected, redcWide(wide));
     }
 }

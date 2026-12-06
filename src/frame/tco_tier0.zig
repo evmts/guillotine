@@ -1064,10 +1064,12 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     return .allocation_error;
                 };
             }
-            db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
-                flush(ctx, new_sp, gas_after, new_sp[0]);
-                return if (err == error.WriteProtection) .write_protection else .allocation_error;
-            };
+            if (value != current) {
+                db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
+                    flush(ctx, new_sp, gas_after, new_sp[0]);
+                    return if (err == error.WriteProtection) .write_protection else .allocation_error;
+                };
+            }
             if (cost.refund > 0) {
                 ctx.evm.add_gas_refund(@intCast(cost.refund));
             } else if (cost.refund < 0) {

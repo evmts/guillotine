@@ -1,6 +1,6 @@
 //! Zero-FFI Keccak-256 with single-block fast paths (32B, 64B, <=135B),
 //! ARMv8.2-A SHA3 hardware instructions (`EOR3`/`RAX1`/`XAR`/`BCAX`) on Apple Silicon,
-//! and 2-round-unrolled BMI1/BMI2 Keccak-f[1600] on x86_64.
+//! and Round-0 specialized 2-round-unrolled scalar Keccak-f[1600] for x86_64/portable.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -285,6 +285,7 @@ const arm64_word32_asm = buildArm64DirectWordAsm(4);
 const arm64_word64_asm = buildArm64DirectWordAsm(8);
 
 pub const has_arm64_direct_word = has_arm64_sha3;
+pub const has_direct_word = true;
 
 inline fn runArm64DirectWord(comptime words: usize, input: *const [words * 8]u8, out: *u256) u32 {
     const code = comptime if (words == 4) arm64_word32_asm else arm64_word64_asm;
@@ -501,12 +502,82 @@ fn permuteScalar(state: *[25]u64) void {
     }
 }
 
+/// Round-0 specialized scalar Keccak-256 for fixed 32B (`words=4`) and 64B (`words=8`)
+/// inputs: skips zeroing the 200-byte state buffer and keeps parity `c[0..4]` live in
+/// registers across all 24 rounds (LLVM emits optimal BMI1/BMI2 `andn`/`rorx` inline).
+noinline fn scalarFixedHash(comptime words: usize, input: *const [words * 8]u8) [4]u64 {
+    var in_w: [words]u64 = undefined;
+    inline for (0..words) |i| in_w[i] = loadLe64(input[i * 8 ..][0..8]);
+    var c: [5]u64 = undefined;
+    if (words == 4) {
+        c[0] = in_w[0];
+        c[1] = in_w[1] ^ 0x8000_0000_0000_0000;
+        c[2] = in_w[2];
+        c[3] = in_w[3];
+        c[4] = 0x01;
+    } else {
+        c[0] = in_w[0] ^ in_w[5];
+        c[1] = in_w[1] ^ in_w[6] ^ 0x8000_0000_0000_0000;
+        c[2] = in_w[2] ^ in_w[7];
+        c[3] = in_w[3] ^ 0x01;
+        c[4] = in_w[4];
+    }
+    var d: [5]u64 = undefined;
+    inline for (0..5) |x| {
+        d[x] = c[(x + 4) % 5] ^ std.math.rotl(u64, c[(x + 1) % 5], 1);
+    }
+    var a: [25]u64 = undefined;
+    var tmp: [25]u64 = undefined;
+    var c_next: [5]u64 = @splat(0);
+    inline for (0..5) |y| {
+        const row = 5 * y;
+        var b: [5]u64 = undefined;
+        inline for (0..5) |x| {
+            const src = PI_SRC[row + x];
+            const lane: u64 = if (src < words)
+                in_w[src]
+            else if (src == words)
+                0x01
+            else if (src == RATE_WORDS - 1)
+                0x8000_0000_0000_0000
+            else
+                0;
+            b[x] = std.math.rotl(u64, lane ^ d[PI_SRC_X[row + x]], RHO[src]);
+        }
+        inline for (0..5) |x| {
+            var v = b[x] ^ (~b[(x + 1) % 5] & b[(x + 2) % 5]);
+            if (comptime y == 0 and x == 0) v ^= RC[0];
+            tmp[row + x] = v;
+            c_next[x] ^= v;
+        }
+    }
+    c = scalarRoundRowByRow(&tmp, &a, c_next, RC[1]);
+    var r: usize = 2;
+    while (r < 24) : (r += 2) {
+        c = scalarRoundRowByRow(&a, &tmp, c, RC[r]);
+        c = scalarRoundRowByRow(&tmp, &a, c, RC[r + 1]);
+    }
+    return .{ a[0], a[1], a[2], a[3] };
+}
+
 pub fn permute(state: *[25]u64) void {
     if (comptime has_arm64_sha3) {
         permuteArm64Sha3(state);
     } else {
         permuteScalar(state);
     }
+}
+
+pub noinline fn keccak256DirectWord32(input: *const [32]u8, out: *u256) callconv(.c) u32 {
+    if (comptime has_arm64_sha3) return keccak256Arm64Word32(input, out);
+    out.* = words4ToWord(scalarFixedHash(4, input));
+    return 0;
+}
+
+pub noinline fn keccak256DirectWord64(input: *const [64]u8, out: *u256) callconv(.c) u32 {
+    if (comptime has_arm64_sha3) return keccak256Arm64Word64(input, out);
+    out.* = words4ToWord(scalarFixedHash(8, input));
+    return 0;
 }
 
 inline fn loadLe64(bytes: *const [8]u8) u64 {
@@ -600,6 +671,15 @@ pub inline fn keccak256Word(data: []const u8) u256 {
             @branchHint(.likely);
             return words4ToWord(keccak256Arm64Fixed(8, data[0..64]));
         }
+    } else {
+        if (data.len == 32) {
+            @branchHint(.likely);
+            return words4ToWord(scalarFixedHash(4, data[0..32]));
+        }
+        if (data.len == 64) {
+            @branchHint(.likely);
+            return words4ToWord(scalarFixedHash(8, data[0..64]));
+        }
     }
     const state = absorbAndSqueeze(data);
     return stateToWord(&state);
@@ -622,6 +702,17 @@ pub fn keccak256Bytes(data: []const u8, out: *[32]u8) void {
             words4ToBytes(keccak256Arm64Fixed(8, data[0..64]), out);
             return;
         }
+    } else {
+        if (data.len == 32) {
+            @branchHint(.likely);
+            words4ToBytes(scalarFixedHash(4, data[0..32]), out);
+            return;
+        }
+        if (data.len == 64) {
+            @branchHint(.likely);
+            words4ToBytes(scalarFixedHash(8, data[0..64]), out);
+            return;
+        }
     }
     const state = absorbAndSqueeze(data);
     stateToBytes(&state, out);
@@ -641,5 +732,47 @@ test "keccak_fast matches std Keccak256 across 0..420 byte lengths" {
 
         const expected_word = std.mem.readInt(u256, &expected, .big);
         try std.testing.expectEqual(expected_word, keccak256Word(slice));
+    }
+}
+
+test "scalarFixedHash matches std Keccak256 on all architectures (32B and 64B)" {
+    var prng = std.Random.DefaultPrng.init(0x1ecca_0001);
+    const rand = prng.random();
+
+    const patterns = [_]u8{ 0x00, 0xFF, 0x01, 0x80, 0xAA, 0x55 };
+    for (patterns) |pat| {
+        const in32: [32]u8 = @splat(pat);
+        var exp32: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(&in32, &exp32, .{});
+        var act32: [32]u8 = undefined;
+        words4ToBytes(scalarFixedHash(4, &in32), &act32);
+        try std.testing.expectEqualSlices(u8, &exp32, &act32);
+
+        const in64: [64]u8 = @splat(pat);
+        var exp64: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(&in64, &exp64, .{});
+        var act64: [32]u8 = undefined;
+        words4ToBytes(scalarFixedHash(8, &in64), &act64);
+        try std.testing.expectEqualSlices(u8, &exp64, &act64);
+    }
+
+    for (0..128) |_| {
+        var in32: [32]u8 = undefined;
+        rand.bytes(&in32);
+        var exp32: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(&in32, &exp32, .{});
+        var act32: [32]u8 = undefined;
+        words4ToBytes(scalarFixedHash(4, &in32), &act32);
+        try std.testing.expectEqualSlices(u8, &exp32, &act32);
+        try std.testing.expectEqual(std.mem.readInt(u256, &exp32, .big), words4ToWord(scalarFixedHash(4, &in32)));
+
+        var in64: [64]u8 = undefined;
+        rand.bytes(&in64);
+        var exp64: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(&in64, &exp64, .{});
+        var act64: [32]u8 = undefined;
+        words4ToBytes(scalarFixedHash(8, &in64), &act64);
+        try std.testing.expectEqualSlices(u8, &exp64, &act64);
+        try std.testing.expectEqual(std.mem.readInt(u256, &exp64, .big), words4ToWord(scalarFixedHash(8, &in64)));
     }
 }

@@ -113,6 +113,8 @@ pub const Codegen = struct {
     exp_byte_gas: u8,
     /// Charge every block against the instruction budget.
     count_budget: bool = true,
+    /// Inline RETURN/REVERT when size is 0 or in-bounds, bypassing `helpers.ret`.
+    inline_return: bool = false,
     /// Byte offset of each label, or `unbound`. Block `i` owns the labels
     /// `fixed_labels + i` and `fixed_labels + blocks + i`; later ones are
     /// local.
@@ -735,7 +737,7 @@ pub const Codegen = struct {
             },
             .mcopy => try fast_paths.copy(self, instr),
             .host, .host_exit => try self.emitHost(instr),
-            .stop, .invalid, .jumpdest, .ret, .revert, .jump, .jumpi => try self.emitControl(instr.kind),
+            .stop, .invalid, .jumpdest, .ret, .revert, .jump, .jumpi => try self.emitControl(instr),
             .unsupported => return error.UnsupportedOpcode,
         }
         return instr.next();
@@ -787,52 +789,150 @@ pub const Codegen = struct {
         return .{ .mask = @intCast(mask_val), .next_pc = and_instr.next() };
     }
 
-    fn emitControl(self: *Codegen, kind: Kind) Error!void {
+    fn emitControl(self: *Codegen, instr: Instr) Error!void {
         const vs = &self.vs;
-        switch (kind) {
+        switch (instr.kind) {
             .stop => {
                 try vs.flush();
                 try self.exitWith(.stop);
             },
             .invalid => try self.b(exit_invalid_opcode),
             .jumpdest => {},
-            .ret, .revert => {
-                const revert = kind == .revert;
-                try self.ctxCall(helperOffset("ret"), @intFromBool(revert), 2, 0);
-                try self.exitWith(if (revert) .revert else .return_ok);
-            },
-            .jump => try self.emitJump(try self.popVal()),
+            .ret, .revert => try self.emitReturn(instr.kind == .revert),
+            .jump => try self.emitJumpResolved(try self.popVal(), self.an.resolvedTarget(instr.pc)),
             .jumpi => {
                 const dest = try self.popVal();
                 const condition = try self.popVal();
+                const static_dest: ?u256 = if (dest == .const_u256)
+                    dest.const_u256
+                else
+                    self.an.resolvedTarget(instr.pc);
                 if (condition == .const_u256) {
-                    if (condition.const_u256 != 0) return self.emitJump(dest);
+                    if (condition.const_u256 != 0) return self.emitJumpResolved(dest, static_dest);
                     vs.releaseVal(dest);
                     return;
                 }
-                const target: ?Limbs = if (dest == .const_u256) null else try vs.toRegs(dest);
+                if (static_dest) |target_pc| {
+                    vs.releaseVal(dest);
+                    const flag = try vs.toRegs(condition);
+                    try lower.testZero(vs, flag);
+                    vs.release(flag);
+                    return self.branchTo(.ne, target_pc);
+                }
+                const target = try vs.toRegs(dest);
                 const flag = try vs.toRegs(condition);
                 try lower.testZero(vs, flag);
                 vs.release(flag);
-                const limbs = target orelse return self.branchTo(.ne, dest.const_u256);
                 // The flush changes no flag and no register `target` owns.
                 try vs.flush();
                 self.checked_growth = 0;
                 self.checked_items = 0;
                 const skip = try self.newLabel();
                 try self.bcond(.eq, skip);
-                try self.dynamicJump(limbs);
+                try self.dynamicJump(target);
                 self.bind(skip);
-                vs.release(limbs);
+                vs.release(target);
             },
             else => return error.UnsupportedOpcode,
         }
     }
 
-    pub fn emitJump(self: *Codegen, dest: VVal) Error!void {
+    fn emitReturn(self: *Codegen, revert: bool) Error!void {
+        comptime {
+            if (ctxOffset("output_len") != ctxOffset("output_offset") + 8) {
+                @compileError("output_offset/output_len must be adjacent");
+            }
+        }
         const vs = &self.vs;
-        if (dest == .const_u256) {
-            const index = self.an.destBlock(dest.const_u256) orelse return self.b(exit_invalid_jump);
+        const e = &self.e;
+        const exit_code: ExitCode = if (revert) .revert else .return_ok;
+        if (!self.inline_return) {
+            try vs.flush();
+            self.checked_growth = 0;
+            return self.emitReturnSlow(revert, exit_code);
+        }
+        if (vs.peek(1)) |sz_val| {
+            if (sz_val == .const_u256 and sz_val.const_u256 == 0) {
+                vs.releaseVal(try self.popVal());
+                vs.releaseVal(try self.popVal());
+                try vs.flush();
+                try e.stp(zr, zr, R.ctx, @intCast(ctxOffset("output_offset")), .offset);
+                return self.exitWith(exit_code);
+            }
+            if (vs.peek(0)) |off_val| {
+                if (off_val == .const_u256 and sz_val == .const_u256 and
+                    off_val.const_u256 <= std.math.maxInt(u32) and
+                    sz_val.const_u256 <= std.math.maxInt(u32) and
+                    @as(u64, @intCast(off_val.const_u256)) + @as(u64, @intCast(sz_val.const_u256)) <= self.known_mem_bound)
+                {
+                    const off_u: u64 = @intCast(off_val.const_u256);
+                    const sz_u: u64 = @intCast(sz_val.const_u256);
+                    vs.releaseVal(try self.popVal());
+                    vs.releaseVal(try self.popVal());
+                    try vs.flush();
+                    if (off_u == 0) try e.mov(T.a, zr) else try e.movImm64(T.a, off_u);
+                    try e.movImm64(T.b, sz_u);
+                    try e.stp(T.a, T.b, R.ctx, @intCast(ctxOffset("output_offset")), .offset);
+                    return self.exitWith(exit_code);
+                }
+            }
+        }
+        try vs.flush();
+        self.checked_growth = 0;
+        const slow = try self.newLabel();
+        const zero_out = try self.newLabel();
+        try e.ldp(T.a, T.b, R.sp, 40, .offset);
+        try e.ldr(T.c, R.sp, 56);
+        try e.orr(T.a, T.a, T.b);
+        try e.orr(T.a, T.a, T.c);
+        try self.cbnz(T.a, slow);
+        try e.ldr(T.b, R.sp, 32);
+        try self.cbz(T.b, zero_out);
+        try e.ldp(T.a, T.c, R.sp, 8, .offset);
+        try e.ldr(T.d, R.sp, 24);
+        try e.orr(T.a, T.a, T.c);
+        try e.orr(T.a, T.a, T.d);
+        try self.cbnz(T.a, slow);
+        try e.ldr(T.a, R.sp, 0);
+        try e.ldr(T.c, R.ctx, ctxOffset("memory_len"));
+        try e.subs(T.c, T.c, T.b);
+        try self.bcond(.lo, slow);
+        try e.cmp(T.a, T.c);
+        try self.bcond(.hi, slow);
+        try e.stp(T.a, T.b, R.ctx, @intCast(ctxOffset("output_offset")), .offset);
+        try e.addImm(R.sp, R.sp, 64);
+        try self.exitWith(exit_code);
+        self.bind(zero_out);
+        try e.stp(zr, zr, R.ctx, @intCast(ctxOffset("output_offset")), .offset);
+        try e.addImm(R.sp, R.sp, 64);
+        try self.exitWith(exit_code);
+        self.bind(slow);
+        return self.emitReturnSlow(revert, exit_code);
+    }
+
+    fn emitReturnSlow(self: *Codegen, revert: bool, exit_code: ExitCode) Error!void {
+        const e = &self.e;
+        try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        try e.str(R.gas, R.ctx, ctxOffset("gas_remaining"));
+        try e.mov(0, R.ctx);
+        try e.movzW(1, @intFromBool(revert));
+        try self.callHelper(helperOffset("ret"));
+        try e.ldr(R.sp, R.ctx, ctxOffset("stack_ptr"));
+        try e.ldr(R.gas, R.ctx, ctxOffset("gas_remaining"));
+        try self.cbnzW(0, exit_helper_err);
+        return self.exitWith(exit_code);
+    }
+
+    pub fn emitJump(self: *Codegen, dest: VVal) Error!void {
+        return self.emitJumpResolved(dest, null);
+    }
+
+    fn emitJumpResolved(self: *Codegen, dest: VVal, resolved: ?u256) Error!void {
+        const vs = &self.vs;
+        const static_dest: ?u256 = if (dest == .const_u256) dest.const_u256 else resolved;
+        if (static_dest) |target_pc| {
+            vs.releaseVal(dest);
+            const index = self.an.destBlock(target_pc) orelse return self.b(exit_invalid_jump);
             return self.leaveTo(index, false);
         }
         const limbs = try vs.toRegs(dest);

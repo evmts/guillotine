@@ -443,4 +443,68 @@ theorem bswap256_involution (w : Word) :
       bswap64_involution, bswap64_involution, bswap64_involution, bswap64_involution,
       packLimbs_roundtrip]
 
+-- ============================================================================
+-- 7. Inline `emitMemFastGrow` Word-Rounding & Quadratic Overflow Bound
+-- ============================================================================
+
+/-- Word-rounding arithmetic property used by ARM64 (`fast_paths.zig:emitMemFastGrow`)
+and x86-64 (`x86_64_codegen.zig:emitMemFastGrow`): given `old_len % 32 = 0` and any
+`off ≤ 0x10_0000` with `old_len < off + 32`, `nw = (off + 63) / 32` and `new_len = nw * 32`
+yield the smallest 32-byte-aligned length strictly above `old_len` covering `[off, off + 32)`,
+with `nw * nw < 2^64` (gas delta and capacity/limit checks are proved in
+`verify/smt/proofs/jit_bounds_check_and_fast_grow_gas.smt2`). -/
+theorem emitMemFastGrow_word_round (off old_len : Nat)
+    (hoff : off ≤ 0x100000) (halign : old_len % 32 = 0) (hexp : old_len < off + 32) :
+    let nw := (off + 63) / 32
+    let new_len := nw * 32
+    old_len < new_len ∧ off + 32 ≤ new_len ∧ new_len < off + 64 ∧
+      new_len % 32 = 0 ∧ nw * nw < 2^64 := by
+  intro nw new_len
+  have hnw_le : nw ≤ 32769 := by dsimp [nw]; omega
+  have hsq : nw * nw ≤ 32769 * 32769 := Nat.mul_le_mul hnw_le hnw_le
+  refine ⟨by dsimp [new_len, nw]; omega,
+          by dsimp [new_len, nw]; omega,
+          by dsimp [new_len, nw]; omega,
+          by dsimp [new_len]; exact Nat.mul_mod_left nw 32,
+          by omega⟩
+
+-- ============================================================================
+-- 8. Single-Slot Abstract Constant Meet Semilattice Laws (`analysis.zig:AbsStack`)
+-- ============================================================================
+
+/-- Pairwise lattice meet of `analysis.zig:AbsStack.joinInto` on one abstract slot. -/
+def absMeet (a b : Option (BitVec 16)) : Option (BitVec 16) :=
+  match a, b with
+  | some x, some y => if x = y then some x else none
+  | _, _ => none
+
+theorem absMeet_sound (a b : Option (BitVec 16)) (v : BitVec 16) :
+    absMeet a b = some v → a = some v ∧ b = some v := by
+  cases a <;> cases b <;> simp [absMeet]
+  rintro rfl rfl
+  exact ⟨rfl, rfl⟩
+
+theorem absMeet_comm (a b : Option (BitVec 16)) :
+    absMeet a b = absMeet b a := by
+  cases a <;> cases b <;> simp [absMeet]
+  rename_i x y
+  by_cases h : x = y
+  · subst h; simp
+  · have h' : y ≠ x := fun hyx => h hyx.symm
+    simp [h, h']
+
+theorem absMeet_idem (a : Option (BitVec 16)) :
+    absMeet a a = a := by
+  cases a <;> simp [absMeet]
+
+theorem absMeet_assoc (a b c : Option (BitVec 16)) :
+    absMeet (absMeet a b) c = absMeet a (absMeet b c) := by
+  cases a <;> cases b <;> cases c <;> simp [absMeet]
+  rename_i x y z
+  by_cases hxy : x = y <;> by_cases hyz : y = z
+  · subst hxy; subst hyz; simp
+  · subst hxy; simp [hyz]
+  · subst hyz; simp [hxy]
+  · simp [hxy, hyz]
+
 end GuillotineVerify.JitLower

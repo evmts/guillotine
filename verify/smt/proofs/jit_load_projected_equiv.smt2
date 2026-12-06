@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/fast_paths.zig:280 (loadProjected)
+;; --- src/jit/fast_paths.zig:289 (loadProjected)
 ;;   | pub fn loadProjected(cg: *Codegen, kind: SlowKind, signed: bool, amount: u6) Error!void {
 ;;   |     const vs = &cg.vs;
 ;;   |     const e = &cg.e;

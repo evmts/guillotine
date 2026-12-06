@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:399 (recordWork)
+;; --- src/jit/jit_cache.zig:468 (recordWork)
 ;;   |         pub fn recordWork(
 ;;   |             self: *Self,
 ;;   |             hash: *const [32]u8,
@@ -73,7 +73,7 @@
 ;;   |                 1;
 ;;   |             set[victim_way] = .{ .tag = htag, .hits = work_delta, .calls = init_calls, .ineligible = false };
 ;;   |         }
-;; --- src/jit/jit_cache.zig:657 (lookupMiss)
+;; --- src/jit/jit_cache.zig:1003 (lookupMiss)
 ;;   |         fn lookupMiss(
 ;;   |             self: *Self,
 ;;   |             tag: u64,
@@ -129,13 +129,25 @@
 ;;   |                 },
 ;;   |             };
 ;;   |             const candidate_hits = hot_slot.hits;
-;;   | 
-;;   |             const is_full = self.count == self.entries.len;
-;;   |             const victim_idx: u32 = if (is_full) self.selectVictim(candidate_hits) orelse {
+;;   |             if (self.compiled_count == self.entries.len and self.selectVictim(candidate_hits) == null) {
 ;;   |                 self.admission_rejects += 1;
 ;;   |                 return null;
-;;   |             } else self.count;
-;;   | 
+;;   |             }
+;;   |             const est_bytes = estimateCodeBytes(code.len);
+;;   |             if (self.config.max_code_bytes > 0 and !self.canAdmitBytes(@min(est_bytes, self.config.max_code_bytes), candidate_hits)) {
+;;   |                 self.admission_rejects += 1;
+;;   |                 return null;
+;;   |             }
+;;   |             if (self.async_pool) |pool| {
+;;   |                 if (!hot_slot.queued) {
+;;   |                     if (pool.submit(hash.*, tag, htag, options, options_bits, candidate_hits, code)) {
+;;   |                         hot_slot.queued = true;
+;;   |                         self.async_submissions += 1;
+;;   |                     }
+;;   |                 }
+;;   |                 return null;
+;;   |             }
+;;   |             self.compile_attempts += 1;
 ;;   |             const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
 ;;   |             const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
 ;;   |             var program = (try self.compile(code, options, options_bits)) orelse {
@@ -154,35 +166,34 @@
 ;;   |                     @intCast(@min(program.words.len * 4, std.math.maxInt(u32)));
 ;;   |             }
 ;;   |             errdefer Backend.destroy(&program, self.allocator);
+;;   |             const prog_bytes = Backend.byteSize(&program);
+;;   |             if (!self.makeByteRoom(prog_bytes, candidate_hits)) {
+;;   |                 Backend.destroy(&program, self.allocator);
+;;   |                 if (self.config.max_code_bytes > 0 and prog_bytes > self.config.max_code_bytes) {
+;;   |                     hot_slot.ineligible = true;
+;;   |                 } else {
+;;   |                     hot_slot.hits >>= 1;
+;;   |                 }
+;;   |                 self.admission_rejects += 1;
+;;   |                 return null;
+;;   |             }
 ;;   |             const owned_code = if (self.config.content_addressed) &.{} else try self.allocator.dupe(u8, code);
-;;   | 
+;;   |             errdefer if (owned_code.len != 0) self.allocator.free(owned_code);
+;;   |             const idx = self.acquireEntrySlot(candidate_hits) orelse {
+;;   |                 if (owned_code.len != 0) self.allocator.free(owned_code);
+;;   |                 Backend.destroy(&program, self.allocator);
+;;   |                 hot_slot.hits >>= 1;
+;;   |                 self.admission_rejects += 1;
+;;   |                 return null;
+;;   |             };
 ;;   |             const work_per_hit: u32 = if (self.config.admission == .call_count)
 ;;   |                 1
 ;;   |             else
 ;;   |                 @max(candidate_hits / @max(@as(u32, hot_slot.calls), 1), 1);
 ;;   |             hot_slot.hits = 0;
 ;;   |             hot_slot.calls = 0;
-;;   |             if (is_full) {
-;;   |                 self.evictEntry(victim_idx);
-;;   |             } else {
-;;   |                 self.count += 1;
-;;   |             }
-;;   |             self.entries[victim_idx] = .{
-;;   |                 .hash = hash.*,
-;;   |                 .options_bits = options_bits,
-;;   |                 .hot_tag = htag,
-;;   |                 .hits = candidate_hits,
-;;   |                 .work_per_hit = work_per_hit,
-;;   |                 .program = program,
-;;   |                 .code = owned_code,
-;;   |                 .code_len = code.len,
-;;   |             };
-;;   |             self.insertSlot(tag, victim_idx);
-;;   |             self.linkNewest(victim_idx);
-;;   |             self.recent[hash[0] & 63] = .{ .tag = tag, .idx = victim_idx };
-;;   |             self.compiled_count += 1;
-;;   |             self.compiles += 1;
-;;   |             return &self.entries[victim_idx].program;
+;;   |             self.commitEntry(idx, tag, hash.*, options_bits, htag, candidate_hits, work_per_hit, program, owned_code, code.len);
+;;   |             return &self.entries[idx].program;
 ;;   |         }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

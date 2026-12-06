@@ -310,6 +310,28 @@ pub fn Memory(config: MemoryConfig) type {
             return true;
         }
 
+        /// Fast-path growth inside already-available capacity (the 4 KiB inline
+        /// backing or a committed reservation) for reads or partial writes up to
+        /// `end`. Zeroes the entire newly exposed range `[old_len, new_len)`.
+        /// Returns false when more capacity is needed, `end` overflows, or the
+        /// frame uses a nonzero checkpoint.
+        pub inline fn growWithinCapacityZeroed(self: *Self, end: usize) bool {
+            if (comptime !is_flat) return false;
+            if (self.checkpoint != 0) return false;
+            if (end > MEMORY_LIMIT) return false;
+            const rounded, const round_ov = @addWithOverflow(end, WORD_MASK);
+            if (round_ov != 0) return false;
+            const new_len = rounded & ~@as(usize, WORD_MASK);
+            if (new_len > MEMORY_LIMIT or new_len > self.buffer_ptr.capacity) return false;
+            const old_len = self.flat.len;
+            if (new_len > old_len) {
+                @memset(self.flat.data[old_len..new_len], 0);
+                self.buffer_ptr.items.len = new_len;
+                self.flat.len = new_len;
+            }
+            return true;
+        }
+
         /// `ensure_capacity` on the buffer itself.
         inline fn growBuffer(self: *Self, allocator: std.mem.Allocator, new_size: usize) !void {
             const checkpoint_usize = @as(usize, self.checkpoint);
@@ -1571,4 +1593,29 @@ test "inline frame memory stays inline up to 4 KiB and upgrades past 4 KiB" {
     try std.testing.expectEqual(@as(u256, 0x1234), try memory.get_u256(0));
     try std.testing.expectEqual(@as(u256, 0x5678), try memory.get_u256(Mem.inline_buffer_bytes - 32));
     try std.testing.expectEqual(@as(u256, 0x9ABC), try memory.get_u256(Mem.inline_buffer_bytes));
+}
+
+test "growWithinCapacityZeroed zeroes stale inline bytes across word and unaligned reads" {
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    var backing: Mem.InlineBacking = undefined;
+    // Poison the entire inline buffer as a reused frame buffer would have.
+    @memset(&backing.buf, 0xA5);
+    var memory = Mem.init_inline(&backing);
+
+    // Expanding read at offset 0 must zero [0..32) completely.
+    try std.testing.expect(memory.growWithinCapacityZeroed(32));
+    try std.testing.expectEqual(@as(usize, 32), memory.size());
+    try std.testing.expectEqual(@as(u256, 0), try memory.get_u256(0));
+
+    // Write a known non-zero word at [0..32), then expand with an overlapping unaligned read at offset 16.
+    try memory.set_u256_evm(std.testing.failing_allocator, 0, 0x112233445566778899AABBCCDDEEFF00);
+    try std.testing.expect(memory.growWithinCapacityZeroed(48));
+    try std.testing.expectEqual(@as(usize, 64), memory.size());
+    // Bytes [32..64) must be zero, while [0..32) stay intact.
+    try std.testing.expectEqual(@as(u256, 0x112233445566778899AABBCCDDEEFF00), try memory.get_u256(0));
+    try std.testing.expectEqual(@as(u256, 0), try memory.get_u256(32));
+    try std.testing.expectEqual(
+        @as(u256, 0x112233445566778899AABBCCDDEEFF00) << 128,
+        try memory.get_u256(16),
+    );
 }

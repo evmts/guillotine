@@ -85,7 +85,7 @@ def read_source(rel: str) -> str:
 def extract_fn(ref: SourceRef) -> Tuple[int, str]:
     """Return (1-based line, full text) of `fn <name>(` in `ref.path` by brace matching."""
     text = read_source(ref.path)
-    m = re.search(r"^[ \t]*(?:pub )?(?:inline )?fn " + re.escape(ref.fn) + r"\(", text, re.M)
+    m = re.search(r"^[ \t]*(?:pub )?(?:inline |noinline )?fn " + re.escape(ref.fn) + r"\(", text, re.M)
     if not m:
         raise LookupError(f"{ref.path}: function `{ref.fn}` not found (model is stale)")
     start = m.start()
@@ -3590,7 +3590,13 @@ exact original `non_zero` count.""",
 # ---------------------------------------------------------------------------
 
 JIT_X86_LOWER = "src/jit/x86_64_lower.zig"
+JIT_X86_CODEGEN = "src/jit/x86_64_codegen.zig"
 JIT_FAST_PATHS = "src/jit/fast_paths.zig"
+JIT_EVM_BRIDGE = "src/jit/evm_bridge.zig"
+HANDLERS_STORAGE = "src/instructions/handlers_storage.zig"
+BARRETT_MULMOD = "src/core/barrett_mulmod.zig"
+SECP256K1_FIELD = "lib/voltaire/src/crypto/secp256k1_field.zig"
+BN254_FPMONT = "lib/voltaire/src/crypto/bn254/FpMont.zig"
 JIT_OPTIONS = "src/jit/options.zig"
 SLOT_HASH = "src/storage/slot_hash.zig"
 LRU_CACHE = "src/storage/lru_cache.zig"
@@ -3898,10 +3904,12 @@ theorem(
         name="jit_bounds_check_and_fast_grow_gas",
         claim="""1) For ALL 256-bit offset, u32 width >= 1, and u64 len64:
    fast_paths.boundsCheck passes iff offset < 2^64 and offset + width <= len64 (no wrap).
-2) For ALL word-aligned memory_len <= memory_limit <= 64 GiB and offset in {memory_len, memory_len+32}:
-   fast_paths.emitMstoreFastGrow's 64-bit quadratic memory cost formula
-   `(nw * nw >> 9) + nw + (nw << 1)` never overflows u64, is >= old memory_cost,
-   and its delta equals exact `memoryCost((off+32)/32) - memoryCost(memory_len/32)`.""",
+2) For ALL word-aligned memory_len <= memory_limit <= 64 GiB and ANY offset in [0, 0x10_0000]
+   with offset + 32 > memory_len (aligned or unaligned):
+   both ARM64 `fast_paths.emitMemFastGrow` and x86-64 `x86_64_codegen.emitMemFastGrow` compute
+   `nw = (offset + 63) >> 5`, `new_len = nw << 5`, and quadratic cost `(nw * nw >> 9) + 3 * nw`
+   without 64-bit overflow, yielding exact ceil((offset + 32) / 32) * 32 > memory_len and
+   exact `memoryCost(nw) - memoryCost(ow) >= 0`.""",
         logic="QF_NIA",
         solver="z3",
         decls=f"""(declare-const offset Int)
@@ -3919,12 +3927,12 @@ theorem(
   (and (< offset {_U64_MOD})
        (<= (+ off64 width) len64)))
 
-; emitMstoreFastGrow gas delta
+; emitMemFastGrow (ARM64 + x86-64) generalized offset rounding & gas delta
 (declare-const mem_len Int)
 (declare-const mem_limit Int)
 (declare-const grow_off Int)
-(define-fun new_len () Int (+ grow_off 32))
-(define-fun nw () Int (div new_len 32))
+(define-fun nw () Int (div (+ grow_off 63) 32))
+(define-fun new_len () Int (* nw 32))
 (define-fun ow () Int (div mem_len 32))
 (define-fun nw_sq () Int (* nw nw))
 (define-fun jit_cost ((w Int)) Int (+ (+ (div (* w w) 512) w) (* 2 w)))
@@ -3934,16 +3942,20 @@ theorem(
         hyps=[
             ("u256 offset, u32 width >= 1, u64 len64", f"(and (<= 0 offset) (<= offset {_U256_MAX}) (<= 1 width) (<= width {_U32_MAX}) (<= 0 len64) (<= len64 {_U64_MAX}))"),
             ("mem_len is 32-byte word aligned and <= mem_limit <= 64 GiB", f"(and (<= 0 mem_len) (= (mod mem_len 32) 0) (<= mem_len mem_limit) (<= mem_limit {1 << 36}))"),
-            ("grow_off is mem_len or mem_len + 32, and new_len <= mem_limit", "(and (or (= grow_off mem_len) (= grow_off (+ mem_len 32))) (<= new_len mem_limit))"),
+            ("grow_off in [0, 0x10_0000] triggers expansion and new_len <= mem_limit", f"(and (<= 0 grow_off) (<= grow_off {0x10_0000}) (> (+ grow_off 32) mem_len) (<= new_len mem_limit))"),
         ],
         goal=f"""(and (= jit_bounds_ok spec_bounds_ok)
+     (> new_len mem_len)
+     (>= new_len (+ grow_off 32))
+     (< new_len (+ grow_off 64))
+     (= (mod new_len 32) 0)
      (<= nw_sq {_U64_MAX})
      (<= new_cost {_U64_MAX})
      (= new_cost (spec_cost nw))
      (= old_cost (spec_cost ow))
      (>= new_cost old_cost)
      (= (- new_cost old_cost) (- (spec_cost nw) (spec_cost ow))))""",
-        sources=src(JIT_FAST_PATHS, "boundsCheck", "emitMstoreFastGrow"),
+        sources=src(JIT_FAST_PATHS, "boundsCheck", "emitMemFastGrow") + src(JIT_X86_CODEGEN, "emitMemFastGrow"),
     )
 )
 
@@ -5247,6 +5259,298 @@ theorem(
      (bvule eff_refund gas_used)
      (bvule (bvsub gas_used eff_refund) gas_used))""",
         sources=src(FORK_GAS, "sstoreCost", "sstoreCostForEvmcStatus"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="barrett_mulmod_normalized_bound",
+        claim="""For ALL normalized non-power-of-two moduli M_n = M * 2^s in (2^255, 2^256),
+precomputed mu = floor(2^512 / M_n) = 2^256 + mu_lo, and product X = a * b with 0 <= a, b < M:
+1) X_n = X * 2^s < 2^512 so q_hi = floor(X_n / 2^256) < 2^256;
+2) q_hat = q_hi + floor((q_hi * mu_lo) / 2^256) satisfies q - 3 <= q_hat <= q
+   where q = floor(X / M);
+3) r = X - q_hat * M satisfies 0 <= r < 4 * M < 2^258 < 2^320, so at most 3
+   conditional subtractions of M yield exact X mod M.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const M Int)
+(declare-const pow2s Int)
+(declare-const X Int)
+(declare-const mu_lo Int)
+(define-fun B256 () Int {_U256_MOD})
+(define-fun B512 () Int (* B256 B256))
+(define-fun M_n () Int (* M pow2s))
+(define-fun mu () Int (+ B256 mu_lo))
+(define-fun X_n () Int (* X pow2s))
+(define-fun q_hi () Int (div X_n B256))
+(define-fun q_hat () Int (+ q_hi (div (* q_hi mu_lo) B256)))
+(define-fun q () Int (div X M))
+(define-fun r () Int (- X (* q_hat M)))""",
+        hyps=[
+            ("pow2s in [1, 2^63] and M_n = M * pow2s in (2^255, 2^256)", f"(and (>= pow2s 1) (<= pow2s {1 << 63}) (> M 0) (> M_n {1 << 255}) (< M_n B256))"),
+            ("mu = floor(2^512 / M_n) = 2^256 + mu_lo", "(and (>= mu_lo 1) (< mu_lo B256) (<= (* mu M_n) B512) (> (* (+ mu 1) M_n) B512))"),
+            ("X = a * b < M^2", "(and (<= 0 X) (< X (* M M)))"),
+        ],
+        goal=f"""(and (< X_n B512)
+     (< q_hi B256)
+     (<= (- q 3) q_hat)
+     (<= q_hat q)
+     (<= 0 r)
+     (< r (* 4 M))
+     (< r {1 << 320}))""",
+        sources=src(BARRETT_MULMOD, "reduceProductBarrett", "prepareModulus"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="secp256k1_solinas_2fold_canonical",
+        claim="""For ALL 512-bit products P = lo + hi * 2^256 modulo secp256k1 prime p = 2^256 - C
+(C = 0x1000003D1):
+1) Fold 1: T = lo + hi * C has carry t_hi = floor(T / 2^256) <= C;
+2) Fold 2: U = t_lo + t_hi * C has carry c2 = floor(U / 2^256) in {0, 1};
+3) Carry fold: V = u_lo + c2 * C satisfies V < 2^256 (never wraps again);
+4) Branchless canonicalization: res = if V + C >= 2^256 then (V + C) - 2^256 else V
+   satisfies 0 <= res < p and res == P mod p.""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const lo Int)
+(declare-const hi Int)
+(define-fun B256 () Int {_U256_MOD})
+(define-fun C () Int {0x1000003D1})
+(define-fun P_MOD () Int (- B256 C))
+(define-fun P () Int (+ lo (* hi B256)))
+(define-fun T () Int (+ lo (* hi C)))
+(define-fun t_lo () Int (mod T B256))
+(define-fun t_hi () Int (div T B256))
+(define-fun U () Int (+ t_lo (* t_hi C)))
+(define-fun u_lo () Int (mod U B256))
+(define-fun c2 () Int (div U B256))
+(define-fun V () Int (+ u_lo (* c2 C)))
+(define-fun res () Int (ite (>= (+ V C) B256) (- (+ V C) B256) V))""",
+        hyps=[
+            ("lo, hi are arbitrary 256-bit limbs", "(and (<= 0 lo) (< lo B256) (<= 0 hi) (< hi B256))"),
+        ],
+        goal="""(and (<= 0 t_hi)
+     (<= t_hi C)
+     (or (= c2 0) (= c2 1))
+     (< V B256)
+     (<= 0 res)
+     (< res P_MOD)
+     (= res (mod P P_MOD)))""",
+        sources=src(SECP256K1_FIELD, "feMul", "reduce512"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="bn254_cios_carry_free",
+        claim="""For BN254 prime p = 0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47 < 2^254:
+1) In every 4-limb CIOS step with accumulator t < 2p, multiplier limb a_i < 2^64,
+   multiplicand b < p, and Montgomery factor m = ((t + a_i*b) * (-p^-1)) mod 2^64 < 2^64:
+   t_next = (t + a_i * b + m * p) / 2^64 is exact (divisible by 2^64) and satisfies
+   t_next < 2p < 2^255 (strictly zero 5th-limb carry overflow in t4!);
+2) After the final conditional subtraction `if t >= p then t - p else t`, the result
+   lies in [0, p).""",
+        logic="QF_NIA",
+        solver="z3",
+        decls=f"""(declare-const t Int)
+(declare-const a_i Int)
+(declare-const b Int)
+(declare-const m Int)
+(define-fun B64 () Int {1 << 64})
+(define-fun B255 () Int {1 << 255})
+(define-fun BN_P () Int {0x30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47})
+(define-fun step_sum () Int (+ (+ t (* a_i b)) (* m BN_P)))
+(define-fun t_next () Int (div step_sum B64))
+(define-fun final_red () Int (ite (>= t_next BN_P) (- t_next BN_P) t_next))""",
+        hyps=[
+            ("input accumulator t < 2p, limb a_i < 2^64, b < p, m < 2^64", "(and (<= 0 t) (< t (* 2 BN_P)) (<= 0 a_i) (< a_i B64) (<= 0 b) (< b BN_P) (<= 0 m) (< m B64))"),
+            ("Montgomery reduction cancels low 64 bits", "(= (mod step_sum B64) 0)"),
+        ],
+        goal="""(and (< t_next (* 2 BN_P))
+     (< t_next B255)
+     (<= 0 final_red)
+     (< final_red BN_P))""",
+        sources=src(BN254_FPMONT, "mul", "redcWide"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="neon_count_zero_bytes_no_overflow",
+        claim="""For ARM64 NEON `countZeroBytesNeon`:
+processing chunks of at most 255 16-byte vectors into 16 independent `u8` lane accumulators
+(incrementing each lane by 0 or 1 per vector) never overflows `u8` (max 255 per lane),
+and the horizontal sum across all 16 lanes in `u16` (max 4080) never overflows `u16` or `u64`.""",
+        logic="QF_BV",
+        decls="""(declare-const chunks (_ BitVec 16))
+(declare-const l0 (_ BitVec 8))
+(declare-const l1 (_ BitVec 8))
+(declare-const l2 (_ BitVec 8))
+(declare-const l3 (_ BitVec 8))
+(declare-const l4 (_ BitVec 8))
+(declare-const l5 (_ BitVec 8))
+(declare-const l6 (_ BitVec 8))
+(declare-const l7 (_ BitVec 8))
+(declare-const l8 (_ BitVec 8))
+(declare-const l9 (_ BitVec 8))
+(declare-const l10 (_ BitVec 8))
+(declare-const l11 (_ BitVec 8))
+(declare-const l12 (_ BitVec 8))
+(declare-const l13 (_ BitVec 8))
+(declare-const l14 (_ BitVec 8))
+(declare-const l15 (_ BitVec 8))
+(define-fun z16 ((x (_ BitVec 8))) (_ BitVec 16) ((_ zero_extend 8) x))
+(define-fun hsum () (_ BitVec 16)
+  (bvadd (z16 l0) (z16 l1) (z16 l2) (z16 l3)
+         (z16 l4) (z16 l5) (z16 l6) (z16 l7)
+         (z16 l8) (z16 l9) (z16 l10) (z16 l11)
+         (z16 l12) (z16 l13) (z16 l14) (z16 l15)))""",
+        hyps=[
+            ("chunk cap <= 255 vectors", "(bvule chunks #x00ff)"),
+            ("each u8 lane count <= chunks", """(and (bvule (z16 l0) chunks) (bvule (z16 l1) chunks)
+     (bvule (z16 l2) chunks) (bvule (z16 l3) chunks)
+     (bvule (z16 l4) chunks) (bvule (z16 l5) chunks)
+     (bvule (z16 l6) chunks) (bvule (z16 l7) chunks)
+     (bvule (z16 l8) chunks) (bvule (z16 l9) chunks)
+     (bvule (z16 l10) chunks) (bvule (z16 l11) chunks)
+     (bvule (z16 l12) chunks) (bvule (z16 l13) chunks)
+     (bvule (z16 l14) chunks) (bvule (z16 l15) chunks))"""),
+        ],
+        goal="(and (bvule hsum (bvmul chunks #x0010)) (bvule hsum #x0ff0))",
+        sources=src(EIPS, "countZeroBytesNeon"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="sstore_noop_undo_snapshot_invariant",
+        claim="""For a 2-write SSTORE sequence inside a child snapshot epoch > 0:
+`SSTORE(slot, v1); SSTORE(slot, v2); REVERT` starting from initial value `orig`:
+when a no-op write (`v1 == orig`) sets `warm_slots.undo_snapshot_ver = 0` (instead of `epoch`),
+any subsequent mutating write (`v2 != orig`) sees `undo_snapshot_ver != epoch`, logs `orig`
+into the undo log, and guarantees `REVERT` restores `slot == orig` for ALL 256-bit (orig, v1, v2).""",
+        logic="QF_BV",
+        decls="""(declare-const orig Word)
+(declare-const v1 Word)
+(declare-const v2 Word)
+(declare-const epoch (_ BitVec 32))
+; Step 1: SSTORE(slot, v1) with snapshot_epoch = epoch
+(define-fun mut1 () Bool (not (= v1 orig)))
+(define-fun undo_logged1 () Bool mut1)
+(define-fun undo_val1 () Word orig)
+(define-fun undo_ver1 () (_ BitVec 32) (ite mut1 epoch #x00000000))
+(define-fun cur1 () Word (ite mut1 v1 orig))
+; Step 2: SSTORE(slot, v2) checking warm_slots.undo_snapshot_ver == epoch
+(define-fun mut2 () Bool (not (= v2 cur1)))
+(define-fun need_log2 () Bool (and mut2 (not (= undo_ver1 epoch))))
+(define-fun undo_logged2 () Bool (or undo_logged1 need_log2))
+(define-fun undo_val2 () Word (ite undo_logged1 undo_val1 cur1))
+(define-fun cur2 () Word (ite mut2 v2 cur1))
+; Step 3: REVERT restores undo_val2 iff undo_logged2, else keeps cur2
+(define-fun after_revert () Word (ite undo_logged2 undo_val2 cur2))""",
+        hyps=[
+            ("active child snapshot epoch > 0", "(bvugt epoch #x00000000)"),
+        ],
+        goal="(= after_revert orig)",
+        sources=src(HANDLERS_STORAGE, "sstore_miss") + src(JIT_EVM_BRIDGE, "sstoreMiss"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_x86_dynamic_shift_and_signextend_equiv",
+        claim="""For ALL 256-bit values `val` and 256-bit shift/byte-index `amt`:
+1) x86-64 JIT `emitDynamicShift` (4-limb word-bucket dispatch + 64-bit `SHLD`/`SHRD`/`SHL`/`SHR`/`SAR`
+   with hardware `cl & 63` count masking) equals exact 256-bit EVM `SHL`, `SHR`, and `SAR`;
+2) x86-64 JIT `signExtendOp` (4-limb dispatch with `shift = 56 - ((b & 7) << 3)` and
+   `(limb << shift) >>a shift` + sign-fill upper limbs) equals exact 256-bit EVM `SIGNEXTEND`.""",
+        logic="QF_BV",
+        decls="""(declare-const val Word)
+(declare-const amt Word)
+(define-fun l0 ((x Word)) (_ BitVec 64) ((_ extract 63 0) x))
+(define-fun l1 ((x Word)) (_ BitVec 64) ((_ extract 127 64) x))
+(define-fun l2 ((x Word)) (_ BitVec 64) ((_ extract 191 128) x))
+(define-fun l3 ((x Word)) (_ BitVec 64) ((_ extract 255 192) x))
+(define-fun shld64 ((hi (_ BitVec 64)) (lo (_ BitVec 64)) (c (_ BitVec 64))) (_ BitVec 64)
+  (let ((k (bvand c #x000000000000003f)))
+    (ite (= k #x0000000000000000) hi
+      (bvor (bvshl hi k) (bvlshr lo (bvsub #x0000000000000040 k))))))
+(define-fun shrd64 ((lo (_ BitVec 64)) (hi (_ BitVec 64)) (c (_ BitVec 64))) (_ BitVec 64)
+  (let ((k (bvand c #x000000000000003f)))
+    (ite (= k #x0000000000000000) lo
+      (bvor (bvlshr lo k) (bvshl hi (bvsub #x0000000000000040 k))))))
+(define-fun hi_nz () Bool (not (= (bvor (l1 amt) (l2 amt) (l3 amt)) #x0000000000000000)))
+(define-fun c () (_ BitVec 64) (l0 amt))
+(define-fun sign64 () (_ BitVec 64) (bvashr (l3 val) #x000000000000003f))
+
+; Dynamic SHL
+(define-fun shl_jit () Word
+  (ite (or hi_nz (bvuge c #x0000000000000100)) #x0000000000000000000000000000000000000000000000000000000000000000
+  (ite (bvult c #x0000000000000040)
+    (concat (shld64 (l3 val) (l2 val) c) (shld64 (l2 val) (l1 val) c) (shld64 (l1 val) (l0 val) c) (bvshl (l0 val) (bvand c #x000000000000003f)))
+  (ite (bvult c #x0000000000000080)
+    (concat (shld64 (l2 val) (l1 val) c) (shld64 (l1 val) (l0 val) c) (bvshl (l0 val) (bvand c #x000000000000003f)) #x0000000000000000)
+  (ite (bvult c #x00000000000000c0)
+    (concat (shld64 (l1 val) (l0 val) c) (bvshl (l0 val) (bvand c #x000000000000003f)) #x0000000000000000 #x0000000000000000)
+    (concat (bvshl (l0 val) (bvand c #x000000000000003f)) #x0000000000000000 #x0000000000000000 #x0000000000000000))))))
+(define-fun shl_spec () Word
+  (ite (bvuge amt #x0000000000000000000000000000000000000000000000000000000000000100)
+    #x0000000000000000000000000000000000000000000000000000000000000000
+    (bvshl val amt)))
+
+; Dynamic SHR
+(define-fun shr_jit () Word
+  (ite (or hi_nz (bvuge c #x0000000000000100)) #x0000000000000000000000000000000000000000000000000000000000000000
+  (ite (bvult c #x0000000000000040)
+    (concat (bvlshr (l3 val) (bvand c #x000000000000003f)) (shrd64 (l2 val) (l3 val) c) (shrd64 (l1 val) (l2 val) c) (shrd64 (l0 val) (l1 val) c))
+  (ite (bvult c #x0000000000000080)
+    (concat #x0000000000000000 (bvlshr (l3 val) (bvand c #x000000000000003f)) (shrd64 (l2 val) (l3 val) c) (shrd64 (l1 val) (l2 val) c))
+  (ite (bvult c #x00000000000000c0)
+    (concat #x0000000000000000 #x0000000000000000 (bvlshr (l3 val) (bvand c #x000000000000003f)) (shrd64 (l2 val) (l3 val) c))
+    (concat #x0000000000000000 #x0000000000000000 #x0000000000000000 (bvlshr (l3 val) (bvand c #x000000000000003f))))))))
+(define-fun shr_spec () Word
+  (ite (bvuge amt #x0000000000000000000000000000000000000000000000000000000000000100)
+    #x0000000000000000000000000000000000000000000000000000000000000000
+    (bvlshr val amt)))
+
+; Dynamic SAR
+(define-fun sar_jit () Word
+  (ite (or hi_nz (bvuge c #x0000000000000100)) (concat sign64 sign64 sign64 sign64)
+  (ite (bvult c #x0000000000000040)
+    (concat (bvashr (l3 val) (bvand c #x000000000000003f)) (shrd64 (l2 val) (l3 val) c) (shrd64 (l1 val) (l2 val) c) (shrd64 (l0 val) (l1 val) c))
+  (ite (bvult c #x0000000000000080)
+    (concat sign64 (bvashr (l3 val) (bvand c #x000000000000003f)) (shrd64 (l2 val) (l3 val) c) (shrd64 (l1 val) (l2 val) c))
+  (ite (bvult c #x00000000000000c0)
+    (concat sign64 sign64 (bvashr (l3 val) (bvand c #x000000000000003f)) (shrd64 (l2 val) (l3 val) c))
+    (concat sign64 sign64 sign64 (bvashr (l3 val) (bvand c #x000000000000003f))))))))
+(define-fun sar_spec () Word
+  (ite (bvuge amt #x0000000000000000000000000000000000000000000000000000000000000100)
+    (bvashr val #x00000000000000000000000000000000000000000000000000000000000000ff)
+    (bvashr val amt)))
+
+; Dynamic SIGNEXTEND
+(define-fun sext_limb ((x (_ BitVec 64)) (b_in_w (_ BitVec 64))) (_ BitVec 64)
+  (let ((sh (bvsub #x0000000000000038 (bvshl b_in_w #x0000000000000003))))
+    (bvashr (bvshl x sh) sh)))
+(define-fun sext_jit () Word
+  (ite (or hi_nz (bvuge c #x000000000000001f)) val
+  (ite (bvult c #x0000000000000008)
+    (let ((r0 (sext_limb (l0 val) c))) (let ((s (bvashr r0 #x000000000000003f))) (concat s s s r0)))
+  (ite (bvult c #x0000000000000010)
+    (let ((r1 (sext_limb (l1 val) (bvsub c #x0000000000000008)))) (let ((s (bvashr r1 #x000000000000003f))) (concat s s r1 (l0 val))))
+  (ite (bvult c #x0000000000000018)
+    (let ((r2 (sext_limb (l2 val) (bvsub c #x0000000000000010)))) (let ((s (bvashr r2 #x000000000000003f))) (concat s r2 (l1 val) (l0 val))))
+    (let ((r3 (sext_limb (l3 val) (bvsub c #x0000000000000018)))) (concat r3 (l2 val) (l1 val) (l0 val))))))))
+(define-fun sext_spec () Word
+  (ite (bvuge amt #x000000000000000000000000000000000000000000000000000000000000001f) val
+    (let ((sh (bvsub #x00000000000000000000000000000000000000000000000000000000000000f8 (bvshl amt #x0000000000000000000000000000000000000000000000000000000000000003))))
+      (bvashr (bvshl val sh) sh))))""",
+        hyps=[],
+        goal="(and (= shl_jit shl_spec) (= shr_jit shr_spec) (= sar_jit sar_spec) (= sext_jit sext_spec))",
+        sources=src(JIT_X86_LOWER, "emitDynamicShiftCase", "emitDynamicShift", "signExtendOp"),
     )
 )
 

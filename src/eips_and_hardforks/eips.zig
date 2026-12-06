@@ -819,8 +819,12 @@ pub const Eips = struct {
         return std.math.cast(u64, parent_total - target_blob_gas_value) orelse std.math.maxInt(u64);
     }
 
-    /// Count zero bytes in 32-byte SIMD chunks, then the scalar tail.
+    /// Count zero bytes using arch-optimal SIMD (NEON byte accumulation on ARM64,
+    /// `pmovmskb` bitmask popcount on x86_64) followed by a scalar tail.
     fn countZeroBytes(input: []const u8) usize {
+        if (comptime @import("builtin").cpu.arch == .aarch64) {
+            return countZeroBytesNeon(input);
+        }
         const Vec = @Vector(32, u8);
         const zeroes: Vec = @splat(0);
         var count: usize = 0;
@@ -829,6 +833,33 @@ pub const Eips = struct {
             const chunk: Vec = input[i..][0..32].*;
             const mask: u32 = @bitCast(chunk == zeroes);
             count += @popCount(mask);
+        }
+        while (i < input.len) : (i += 1) {
+            count += @intFromBool(input[i] == 0);
+        }
+        return count;
+    }
+
+    /// ARM64 NEON zero-byte counter: accumulates 16-byte `cmeq` results (-1/0)
+    /// into a `u8` vector up to 255 chunks at a time before horizontal reduction,
+    /// avoiding `pmovmskb` emulation on `@bitCast(u32, @Vector(32, bool))`.
+    fn countZeroBytesNeon(input: []const u8) usize {
+        const Vec = @Vector(16, u8);
+        const zeroes: Vec = @splat(0);
+        const ones: Vec = @splat(1);
+        var count: usize = 0;
+        var i: usize = 0;
+        while (i + 16 <= input.len) {
+            var acc: Vec = @splat(0);
+            var batch: usize = 0;
+            while (batch < 255 and i + 16 <= input.len) : ({
+                batch += 1;
+                i += 16;
+            }) {
+                const chunk: Vec = input[i..][0..16].*;
+                acc += @select(u8, chunk == zeroes, ones, zeroes);
+            }
+            count += @reduce(.Add, @as(@Vector(16, u16), acc));
         }
         while (i < input.len) : (i += 1) {
             count += @intFromBool(input[i] == 0);
@@ -2153,5 +2184,27 @@ test "Prague request predeploy and deposit contract addresses" {
     for (cases) |case| {
         const expected = try primitives.Address.fromHex(case.hex);
         try std.testing.expectEqualSlices(u8, &expected.bytes, &case.actual.bytes);
+    }
+}
+
+test "countZeroBytes matches scalar across 0..4200 bytes including 255-chunk NEON flush" {
+    const eips = Eips{ .hardfork = .OSAKA };
+    var buf: [4200]u8 = @splat(0);
+    // All-zero buffer crossing 255 * 16 = 4080 byte accumulator boundary
+    for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 64, 4079, 4080, 4081, 4096, 4200 }) |n| {
+        const expected: u64 = @intCast(n);
+        try std.testing.expectEqual(expected, eips.tokens_in_calldata(buf[0..n]));
+        try std.testing.expectEqual(n, Eips.countZeroBytesNeon(buf[0..n]));
+    }
+    // Mixed zero and non-zero bytes
+    for (&buf, 0..) |*b, idx| {
+        b.* = if ((idx *% 37 +% 13) % 5 == 0) 0 else @truncate(idx +% 1);
+    }
+    for ([_]usize{ 0, 1, 7, 16, 31, 32, 63, 64, 129, 4080, 4095, 4200 }) |n| {
+        var zeros: usize = 0;
+        for (buf[0..n]) |byte| zeros += @intFromBool(byte == 0);
+        const expected_tokens: u64 = @intCast(zeros + (n - zeros) * 4);
+        try std.testing.expectEqual(expected_tokens, eips.tokens_in_calldata(buf[0..n]));
+        try std.testing.expectEqual(zeros, Eips.countZeroBytesNeon(buf[0..n]));
     }
 }

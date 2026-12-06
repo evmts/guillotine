@@ -1169,3 +1169,148 @@ test "x86_64: random straight-line programs match the reference and the AArch64 
         try testing.expectEqual(height, out.stack.len);
     }
 }
+
+test "x86_64: inline emitMemFastGrow expands MSTORE and MLOAD within capacity without C helpers" {
+    const allocator = testing.allocator;
+    // MSTORE(0, 0xCAFE), MSTORE(0x40, 0xBEEF), unaligned MSTORE(0x55, 0x1234), MLOAD(0xA0), MSIZE, STOP.
+    const code = [_]u8{
+        0x61, 0xCA, 0xFE, 0x5F, 0x52, // PUSH2 0xCAFE; PUSH0; MSTORE
+        0x61, 0xBE, 0xEF, 0x60, 0x40, 0x52, // PUSH2 0xBEEF; PUSH1 0x40; MSTORE
+        0x61, 0x12, 0x34, 0x60, 0x55, 0x52, // PUSH2 0x1234; PUSH1 0x55; MSTORE
+        0x60, 0xA0, 0x51, // PUSH1 0xA0; MLOAD (expands to 0xC0)
+        0x59, 0x00, // MSIZE; STOP
+    };
+    var out = try expectSame(allocator, &code, 100_000, &.{}, .{});
+    defer out.deinit(allocator);
+    try testing.expectEqual(ExitCode.stop, out.code);
+    try testing.expectEqualSlices(u256, &.{ 0xC0, 0 }, out.stack);
+
+    // Run directly with poisoned backing memory and trap helpers to prove zero C-helper calls and exact zero-fill.
+    const Trap = struct {
+        fn boom(_: *JitContext) callconv(.c) u32 {
+            return @backingInt(ExitCode.invalid_opcode);
+        }
+        fn noop(_: *JitContext) callconv(.c) void {}
+    };
+    var loaded = (try Loaded.init(allocator, &code, .{})).?;
+    defer loaded.deinit();
+    var helpers = support.default_helpers;
+    helpers.mload = &Trap.boom;
+    helpers.mstore = &Trap.boom;
+    helpers.memory_resize = null;
+    helpers.memory_free = &Trap.noop;
+    var mem_buf: [512]u8 align(32) = @splat(0xCC);
+    const frame = try allocator.create(Frame);
+    defer allocator.destroy(frame);
+    frame.init(100_000, &.{}, &helpers);
+    defer frame.deinit();
+    frame.ctx.memory_ptr = &mem_buf;
+    frame.ctx.memory_cap = mem_buf.len;
+    const exit = try loaded.run(&frame.ctx);
+    try testing.expectEqual(ExitCode.stop, exit);
+    try testing.expectEqual(@as(usize, 0xC0), frame.ctx.memory_len);
+    try testing.expectEqual(out.gas, frame.ctx.gas_remaining);
+    try testing.expectEqualSlices(u8, out.memory, mem_buf[0..frame.ctx.memory_len]);
+}
+
+test "x86_64: inline dynamic SHL/SHR/SAR and SIGNEXTEND across all limb boundaries" {
+    const allocator = testing.allocator;
+    const vals = [_]u256{
+        0x8000_0000_0000_0000_FEDC_BA98_7654_3210_0123_4567_89AB_CDEF_8080_7F7F_00FF_AA55,
+        0x7FFF_FFFF_FFFF_FFFF_1122_3344_5566_7788_99AA_BBCC_DDEE_FF00_0001_0002_0003_0004,
+        std.math.maxInt(u256),
+        0,
+    };
+    const shifts = [_]u256{ 0, 1, 7, 31, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 512, std.math.maxInt(u256) };
+    for ([_]u8{ 0x1B, 0x1C, 0x1D }) |op| {
+        for (vals) |v| {
+            for (shifts) |sh| {
+                // Force both shift and value dynamic via CALLDATALOAD.
+                var calldata: [64]u8 = undefined;
+                std.mem.writeInt(u256, calldata[0..32], sh, .big);
+                std.mem.writeInt(u256, calldata[32..64], v, .big);
+                const code = [_]u8{ 0x60, 32, 0x35, 0x5F, 0x35, op, 0x00 };
+                var out = try expectSame(allocator, &code, 100_000, &calldata, .{});
+                defer out.deinit(allocator);
+                try testing.expectEqual(ExitCode.stop, out.code);
+            }
+        }
+    }
+    const sext_bs = [_]u256{ 0, 1, 7, 8, 15, 16, 23, 24, 30, 31, 32, std.math.maxInt(u256) };
+    for (vals) |v| {
+        for (sext_bs) |b| {
+            var calldata: [64]u8 = undefined;
+            std.mem.writeInt(u256, calldata[0..32], b, .big);
+            std.mem.writeInt(u256, calldata[32..64], v, .big);
+            const code = [_]u8{ 0x60, 32, 0x35, 0x5F, 0x35, 0x0B, 0x00 };
+            var out = try expectSame(allocator, &code, 100_000, &calldata, .{});
+            defer out.deinit(allocator);
+            try testing.expectEqual(ExitCode.stop, out.code);
+        }
+    }
+    // Constant SIGNEXTEND at limb boundaries (b = 7, 15, 23 -> bit_in_limb = 64) on runtime values.
+    const limb_vals = [_]u256{
+        @as(u256, 1) << 63,
+        @as(u256, 1) << 127,
+        @as(u256, 1) << 191,
+        0x8000_0000_0000_0000_8000_0000_0000_0000_8000_0000_0000_0000_8000_0000_0000_0000,
+        0x7FFF_FFFF_FFFF_FFFF_7FFF_FFFF_FFFF_FFFF_7FFF_FFFF_FFFF_FFFF_7FFF_FFFF_FFFF_FFFF,
+    };
+    for ([_]u8{ 7, 15, 23 }) |b_const| {
+        const code = [_]u8{ 0x5F, 0x35, 0x60, b_const, 0x0B, 0x00 };
+        for (limb_vals) |v| {
+            var calldata: [32]u8 = undefined;
+            std.mem.writeInt(u256, &calldata, v, .big);
+            var out = try expectSame(allocator, &code, 100_000, &calldata, .{});
+            defer out.deinit(allocator);
+            try testing.expectEqual(ExitCode.stop, out.code);
+        }
+    }
+}
+
+test "x86_64: inline RETURN and REVERT fast paths match reference" {
+    const allocator = testing.allocator;
+    const cases = [_][]const u8{
+        // size == 0 constant (keeps stack item below)
+        &.{ 0x60, 0x77, 0x5F, 0x60, 0x40, 0xF3 },
+        &.{ 0x60, 0x77, 0x5F, 0x60, 0x40, 0xFD },
+        // known_mem_bound in-bounds constant RETURN / REVERT
+        &.{ 0x60, 0xAA, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 },
+        &.{ 0x60, 0xBB, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xFD },
+        // dynamic in-bounds RETURN / REVERT
+        &.{ 0x60, 0xCC, 0x5F, 0x52, 0x60, 0x20, 0x35, 0x5F, 0x35, 0xF3 },
+        &.{ 0x60, 0xDD, 0x5F, 0x52, 0x60, 0x20, 0x35, 0x5F, 0x35, 0xFD },
+        // expanding RETURN (falls back to ret helper and charges expansion gas)
+        &.{ 0x60, 0x40, 0x60, 0x20, 0xF3 },
+    };
+    var calldata: [64]u8 = @splat(0);
+    calldata[31] = 0x04; // off = 4
+    calldata[63] = 0x10; // size = 16
+    for ([_]bool{ false, true }) |inline_ret| {
+        for (cases) |code| {
+            var out = try expectSame(allocator, code, 100_000, &calldata, .{ .inline_return = inline_ret });
+            defer out.deinit(allocator);
+        }
+    }
+    // Custom ret callback must still be invoked when `inline_return == false`.
+    const Counter = struct {
+        var calls: u32 = 0;
+        fn customRet(ctx: *jit.JitContext, is_revert: u32) callconv(.c) u32 {
+            calls += 1;
+            return jit.helpers.ret(ctx, is_revert);
+        }
+    };
+    Counter.calls = 0;
+    var custom_helpers = jit.default_helpers;
+    custom_helpers.ret = &Counter.customRet;
+    const ret_code = [_]u8{ 0x60, 0xAA, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+    var loaded = (try Loaded.init(allocator, &ret_code, .{ .inline_return = false })) orelse return error.NotCompiled;
+    defer loaded.deinit();
+    const frame = try allocator.create(Frame);
+    defer allocator.destroy(frame);
+    frame.init(100_000, &.{}, &custom_helpers);
+    defer frame.deinit();
+    const exit = try loaded.run(&frame.ctx);
+    try testing.expectEqual(ExitCode.return_ok, exit);
+    try testing.expectEqual(@as(u32, 1), Counter.calls);
+}

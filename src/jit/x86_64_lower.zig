@@ -7,7 +7,7 @@
 //! - `.mem(i32)`: 256-bit value at `[R.sp + disp]`
 //!
 //! Scratch registers `rax`, `rcx`, `rdx` are never allocated to stack items.
-//! Allocatable GPRs: `r8..r11`, `rsi`, `rdi`, `rbx` (plus `rbp` when `!count_budget`).
+//! Allocatable GPRs: `r8..r11`, `rsi`, `rdi`, `rbx`, `r15` (plus `rbp` when `!count_budget`).
 //! Loop headers carry up to 2 top stack items in fixed GPRs across backedges.
 //! All flush, spill, sync, and carry-transfer sequences use only flag-preserving
 //! instructions (MOV, LEA, MOVDQU).
@@ -37,7 +37,6 @@ pub const R = struct {
     pub const ctx: Reg = .r12;
     pub const sp: Reg = .r13;
     pub const gas: Reg = .r14;
-    pub const helpers: Reg = .r15;
     pub const budget: Reg = .rbp;
     /// Scratch register for wide immediates (never in allocatable pool).
     pub const tmp: Reg = .rdx;
@@ -82,9 +81,16 @@ pub const alloc_mask_budget: u16 =
     (@as(u16, 1) << @backingInt(Reg.r11)) |
     (@as(u16, 1) << @backingInt(Reg.rsi)) |
     (@as(u16, 1) << @backingInt(Reg.rdi)) |
-    (@as(u16, 1) << @backingInt(Reg.rbx));
+    (@as(u16, 1) << @backingInt(Reg.rbx)) |
+    (@as(u16, 1) << @backingInt(Reg.r15));
 
 pub const alloc_mask_full: u16 = alloc_mask_budget | (@as(u16, 1) << @backingInt(Reg.rbp));
+
+/// Callee-saved allocatable GPRs (survive C helper calls with zero spill/reload).
+const callee_saved_alloc_mask: u16 =
+    (@as(u16, 1) << @backingInt(Reg.rbx)) |
+    (@as(u16, 1) << @backingInt(Reg.r15)) |
+    (@as(u16, 1) << @backingInt(Reg.rbp));
 
 /// Caller-saved allocatable GPRs (saved/restored by cold stubs around C calls).
 pub const caller_saved_alloc = [_]Reg{ .r8, .r9, .r10, .r11, .rsi, .rdi };
@@ -391,7 +397,9 @@ pub const Stack = struct {
         while (self.free_mask == 0) {
             if (!try self.spillOneAvoiding(avoid0, avoid1)) return error.UnsupportedOpcode;
         }
-        const bit: u4 = @intCast(@ctz(self.free_mask));
+        const preferred = self.free_mask & callee_saved_alloc_mask;
+        const pick = if (preferred != 0) preferred else self.free_mask;
+        const bit: u4 = @intCast(@ctz(pick));
         const r: Reg = @fromBackingInt(@intCast(bit));
         self.retainReg(r);
         return r;
@@ -403,7 +411,9 @@ pub const Stack = struct {
 
     pub fn tryAllocFreeReg(self: *Stack) ?Reg {
         if (self.free_mask == 0) return null;
-        const bit: u4 = @intCast(@ctz(self.free_mask));
+        const preferred = self.free_mask & callee_saved_alloc_mask;
+        const pick = if (preferred != 0) preferred else self.free_mask;
+        const bit: u4 = @intCast(@ctz(pick));
         const r: Reg = @fromBackingInt(@intCast(bit));
         self.retainReg(r);
         return r;
@@ -752,6 +762,27 @@ pub fn foldTop(st: *Stack, op: u8) Error!bool {
     return true;
 }
 
+fn canMutatePartialReg256(st: *const Stack, limbs: RegLimbs, other: Operand) bool {
+    var other_mask: u16 = 0;
+    switch (other) {
+        .reg64 => |r| other_mask |= regBit(r),
+        .reg256 => |ls| for (ls) |mr| if (mr) |r| {
+            other_mask |= regBit(r);
+        },
+        .constant, .mem => {},
+    }
+    var seen_mask: u16 = 0;
+    for (limbs) |mr| {
+        const r = mr orelse continue;
+        const bit = regBit(r);
+        if ((other_mask & bit) != 0) return false;
+        if ((seen_mask & bit) != 0) return false;
+        if (st.refs[@backingInt(r)] != 1) return false;
+        seen_mask |= bit;
+    }
+    return seen_mask != 0;
+}
+
 fn canMutateReg256(st: *const Stack, limbs: RegLimbs, other: Operand) bool {
     var other_mask: u16 = 0;
     switch (other) {
@@ -951,6 +982,20 @@ pub fn binaryCg(cg: *Codegen, op: u8) Error!void {
         const d = top.reg256;
         for (0..4) |limb| {
             try aluLimb(e, chain[@intFromBool(limb > 0)], d[limb].?, second, limb);
+        }
+        st.releaseSlot(second);
+        return st.pushSlotOwned(top);
+    }
+    if (op == 0x16 and second == .reg256 and canMutatePartialReg256(st, second.reg256, top)) {
+        for (second.reg256, 0..) |mr, limb| {
+            if (mr) |r| try aluLimb(e, .@"and", r, top, limb);
+        }
+        st.releaseSlot(top);
+        return st.pushSlotOwned(second);
+    }
+    if (op == 0x16 and top == .reg256 and canMutatePartialReg256(st, top.reg256, second)) {
+        for (top.reg256, 0..) |mr, limb| {
+            if (mr) |r| try aluLimb(e, .@"and", r, second, limb);
         }
         st.releaseSlot(second);
         return st.pushSlotOwned(top);
@@ -1415,7 +1460,7 @@ fn emitMulByBit(st: *Stack, bit_slot: Slot, other_slot: Slot, both_bits: bool) E
         if (both_bits) st.markTopBit();
         return;
     }
-    if (other_slot == .reg256 and canMutateReg256(st, other_slot.reg256, bit_slot)) {
+    if (other_slot == .reg256 and canMutatePartialReg256(st, other_slot.reg256, bit_slot)) {
         for (other_slot.reg256) |mr| {
             if (mr) |r| try e.aluRR(.@"and", r, .rcx);
         }
@@ -1957,7 +2002,8 @@ pub fn pureHelper(cg: *Codegen, instr: Instr) Error!void {
     } else {
         try e.lea(.rdx, R.sp, out_d);
     }
-    try e.callMem(R.helpers, shape.helper);
+    try e.load(.rax, R.ctx, ctxOffset("helpers"));
+    try e.callMem(.rax, shape.helper);
     try st.drop(count);
     try st.pushMemAt(out_d);
 }
@@ -2460,53 +2506,102 @@ pub fn shiftOp(cg: *Codegen, instr: Instr) Error!void {
     }
 
     if (try x86_64_fast.tryNarrowDynShr(cg, instr.op)) return;
-    try st.spillAllRegs();
-    const top = try st.materializeToMem(0);
-    const second = try st.materializeToMem(1);
-    const keep_len = st.slots.items.len - 2;
-    const dest = if (!st.isUsedBelow(keep_len, second)) second else try st.allocDisp(keep_len, st.disp(1), null, null);
-    const slow = try cg.newLabel();
-    const done = try cg.newLabel();
-    try e.load(.rax, R.sp, limbDisp(top, 1));
-    try e.aluRM(.@"or", .rax, R.sp, limbDisp(top, 2));
-    try e.aluRM(.@"or", .rax, R.sp, limbDisp(top, 3));
-    try cg.jcc(.ne, slow);
-    try e.load(.rcx, R.sp, top);
-    try e.aluRI(.cmp, .rcx, 64);
-    try cg.jcc(.ae, slow);
-    const regs = [4]Reg{ .r8, .r9, .r10, .r11 };
-    for (0..4) |i| try e.load(regs[i], R.sp, limbDisp(second, i));
-    switch (instr.op) {
-        0x1B => {
-            try e.shldCl(regs[3], regs[2]);
-            try e.shldCl(regs[2], regs[1]);
-            try e.shldCl(regs[1], regs[0]);
-            try e.shlCl(regs[0]);
-        },
-        0x1C => {
-            try e.shrdCl(regs[0], regs[1]);
-            try e.shrdCl(regs[1], regs[2]);
-            try e.shrdCl(regs[2], regs[3]);
-            try e.shrCl(regs[3]);
-        },
-        0x1D => {
-            try e.shrdCl(regs[0], regs[1]);
-            try e.shrdCl(regs[1], regs[2]);
-            try e.shrdCl(regs[2], regs[3]);
-            try e.sarCl(regs[3]);
-        },
-        else => return error.UnsupportedOpcode,
+    return emitDynamicShift(cg, instr.op);
+}
+
+fn emitDynamicShiftCase(e: *Emitter, op: u8, dest: i32, src: i32, comptime w: usize) Error!void {
+    if (op == 0x1B) {
+        var d: usize = 3;
+        while (true) {
+            if (d > w) {
+                try e.load(.rax, R.sp, limbDisp(src, d - w));
+                try e.load(.rdx, R.sp, limbDisp(src, d - w - 1));
+                try e.shldCl(.rax, .rdx);
+                try e.store(R.sp, limbDisp(dest, d), .rax);
+            } else if (d == w) {
+                try e.load(.rax, R.sp, limbDisp(src, 0));
+                try e.shlCl(.rax);
+                try e.store(R.sp, limbDisp(dest, d), .rax);
+            } else {
+                try e.storeImm32(R.sp, limbDisp(dest, d), 0);
+            }
+            if (d == 0) break;
+            d -= 1;
+        }
+        return;
     }
-    for (0..4) |i| try e.store(R.sp, limbDisp(dest, i), regs[i]);
+    for (0..4) |d| {
+        const s_lo = d + w;
+        if (s_lo < 3) {
+            try e.load(.rax, R.sp, limbDisp(src, s_lo));
+            try e.load(.rdx, R.sp, limbDisp(src, s_lo + 1));
+            try e.shrdCl(.rax, .rdx);
+            try e.store(R.sp, limbDisp(dest, d), .rax);
+        } else if (s_lo == 3) {
+            try e.load(.rax, R.sp, limbDisp(src, 3));
+            if (op == 0x1D) try e.sarCl(.rax) else try e.shrCl(.rax);
+            try e.store(R.sp, limbDisp(dest, d), .rax);
+            if (op == 0x1D and w > 0) try e.sarImm(.rax, 63);
+        } else if (op == 0x1D) {
+            try e.store(R.sp, limbDisp(dest, d), .rax);
+        } else {
+            try e.storeImm32(R.sp, limbDisp(dest, d), 0);
+        }
+    }
+}
+
+/// Full zero-spill inline dynamic SHL/SHR/SAR over all 256-bit shift amounts.
+fn emitDynamicShift(cg: *Codegen, op: u8) Error!void {
+    const st = &cg.st;
+    const e = &cg.e;
+    const src = try st.materializeToMem(1);
+    const top = try st.popRaw();
+    const val = try st.popRaw();
+    const keep_len = st.slots.items.len;
+    const dest = if (!st.isUsedBelow(keep_len, src)) src else try st.allocDisp(keep_len, st.disp(-1), src, null);
+    const overflow = try cg.newLabel();
+    const done = try cg.newLabel();
+    const w1 = try cg.newLabel();
+    const w2 = try cg.newLabel();
+    const w3 = try cg.newLabel();
+    if (!top.isNarrow()) {
+        try loadLimb(e, .rax, top, 1);
+        try aluLimb(e, .@"or", .rax, top, 2);
+        try aluLimb(e, .@"or", .rax, top, 3);
+        try cg.jcc(.ne, overflow);
+    }
+    try loadLimb(e, .rcx, top, 0);
+    try e.aluRI(.cmp, .rcx, 256);
+    try cg.jcc(.ae, overflow);
+    try e.aluRI(.cmp, .rcx, 64);
+    try cg.jcc(.ae, w1);
+    try emitDynamicShiftCase(e, op, dest, src, 0);
     try cg.jmp(done);
-    cg.bind(slow);
-    try e.lea(.rdi, R.sp, top);
-    try e.lea(.rsi, R.sp, second);
-    try e.lea(.rdx, R.sp, dest);
-    try e.callMem(R.helpers, instr.shape().helper);
+    inline for (.{
+        .{ w1, @as(?codegen.Label, w2), 1 },
+        .{ w2, @as(?codegen.Label, w3), 2 },
+        .{ w3, @as(?codegen.Label, null), 3 },
+    }) |cfg| {
+        cg.bind(cfg[0]);
+        if (cfg[1]) |next_lbl| {
+            try e.aluRI(.cmp, .rcx, @intCast((cfg[2] + 1) * 64));
+            try cg.jcc(.ae, next_lbl);
+        }
+        try emitDynamicShiftCase(e, op, dest, src, cfg[2]);
+        try cg.jmp(done);
+    }
+    cg.bind(overflow);
+    if (op == 0x1D) {
+        try e.load(.rax, R.sp, limbDisp(src, 3));
+        try e.sarImm(.rax, 63);
+        for (0..4) |limb| try e.store(R.sp, limbDisp(dest, limb), .rax);
+    } else {
+        for (0..4) |limb| try e.storeImm32(R.sp, limbDisp(dest, limb), 0);
+    }
     cg.bind(done);
-    try st.drop(2);
-    try st.pushMemAt(dest);
+    st.releaseSlot(top);
+    st.releaseSlot(val);
+    return st.pushMemAt(dest);
 }
 
 pub fn byteOp(cg: *Codegen, instr: Instr) Error!void {
@@ -2650,52 +2745,86 @@ pub fn signExtendOp(cg: *Codegen, instr: Instr) Error!void {
         try st.drop(2);
         return st.pushMemAt(dest);
     }
-    // Inline dynamic SIGNEXTEND fast path for b < 8 (int8..int64) and b >= 31 (no-op);
-    // falls back to C helper only for 8 <= b <= 30.
-    try st.spillAllRegs();
-    const top = try st.materializeToMem(0);
-    const second = try st.materializeToMem(1);
-    const keep_len = st.slots.items.len - 2;
-    const dest = if (!st.isUsedBelow(keep_len, second)) second else try st.allocDisp(keep_len, st.disp(1), null, null);
-    const slow = try cg.newLabel();
+    // Full inline dynamic SIGNEXTEND for all 0 <= b <= 30 (and no-op for b >= 31):
+    // zero spillAllRegs(), zero C helper calls.
+    _ = instr;
+    const src = try st.materializeToMem(1);
+    const top = try st.popRaw();
+    const val = try st.popRaw();
+    const keep_len = st.slots.items.len;
+    const dest = if (!st.isUsedBelow(keep_len, src)) src else try st.allocDisp(keep_len, st.disp(-1), src, null);
     const unchanged = try cg.newLabel();
     const done = try cg.newLabel();
-    try e.load(.rax, R.sp, limbDisp(top, 1));
-    try e.aluRM(.@"or", .rax, R.sp, limbDisp(top, 2));
-    try e.aluRM(.@"or", .rax, R.sp, limbDisp(top, 3));
-    try cg.jcc(.ne, unchanged);
-    try e.load(.rcx, R.sp, top);
+    const limb1 = try cg.newLabel();
+    const limb2 = try cg.newLabel();
+    const limb3 = try cg.newLabel();
+    if (!top.isNarrow()) {
+        try loadLimb(e, .rax, top, 1);
+        try aluLimb(e, .@"or", .rax, top, 2);
+        try aluLimb(e, .@"or", .rax, top, 3);
+        try cg.jcc(.ne, unchanged);
+    }
+    try loadLimb(e, .rcx, top, 0);
     try e.aluRI(.cmp, .rcx, 31);
     try cg.jcc(.ae, unchanged);
     try e.aluRI(.cmp, .rcx, 8);
-    try cg.jcc(.ae, slow);
-    // 0 <= b <= 7: shift = 56 - b * 8
+    try cg.jcc(.ae, limb1);
+    // Limb 0 (0 <= b <= 7)
     try e.shlImm(.rcx, 3);
     try e.movImm(.rdx, 56);
     try e.aluRR(.sub, .rdx, .rcx);
     try e.movRR(.rcx, .rdx);
-    try e.load(.rax, R.sp, second);
+    try e.load(.rax, R.sp, src);
     try e.shlCl(.rax);
     try e.sarCl(.rax);
     try e.store(R.sp, dest, .rax);
     try e.sarImm(.rax, 63);
     for (1..4) |limb| try e.store(R.sp, limbDisp(dest, limb), .rax);
     try cg.jmp(done);
+
+    inline for (.{
+        .{ limb1, @as(?codegen.Label, limb2), 1 },
+        .{ limb2, @as(?codegen.Label, limb3), 2 },
+        .{ limb3, @as(?codegen.Label, null), 3 },
+    }) |cfg| {
+        cg.bind(cfg[0]);
+        const w: usize = cfg[2];
+        if (cfg[1]) |next_lbl| {
+            try e.aluRI(.cmp, .rcx, @intCast((w + 1) * 8));
+            try cg.jcc(.ae, next_lbl);
+        }
+        try e.aluRI(.sub, .rcx, @intCast(w * 8));
+        try e.shlImm(.rcx, 3);
+        try e.movImm(.rdx, 56);
+        try e.aluRR(.sub, .rdx, .rcx);
+        try e.movRR(.rcx, .rdx);
+        if (dest != src) {
+            for (0..w) |limb| {
+                try e.load(.rax, R.sp, limbDisp(src, limb));
+                try e.store(R.sp, limbDisp(dest, limb), .rax);
+            }
+        }
+        try e.load(.rax, R.sp, limbDisp(src, w));
+        try e.shlCl(.rax);
+        try e.sarCl(.rax);
+        try e.store(R.sp, limbDisp(dest, w), .rax);
+        if (w < 3) {
+            try e.sarImm(.rax, 63);
+            for (w + 1..4) |limb| try e.store(R.sp, limbDisp(dest, limb), .rax);
+        }
+        try cg.jmp(done);
+    }
+
     cg.bind(unchanged);
-    if (dest != second) {
+    if (dest != src) {
         for (0..4) |limb| {
-            try e.load(.rax, R.sp, limbDisp(second, limb));
+            try e.load(.rax, R.sp, limbDisp(src, limb));
             try e.store(R.sp, limbDisp(dest, limb), .rax);
         }
     }
-    try cg.jmp(done);
-    cg.bind(slow);
-    try e.lea(.rdi, R.sp, top);
-    try e.lea(.rsi, R.sp, second);
-    try e.lea(.rdx, R.sp, dest);
-    try e.callMem(R.helpers, instr.shape().helper);
     cg.bind(done);
-    try st.drop(2);
+    st.releaseSlot(top);
+    st.releaseSlot(val);
     return st.pushMemAt(dest);
 }
 
@@ -2835,7 +2964,7 @@ pub fn clz(cg: *Codegen) Error!void {
     try st.pushSlotOwned(.{ .reg64 = r });
 }
 
-fn offsetOpToRax(cg: *Codegen, op: Operand, slow: codegen.Label) Error!void {
+pub fn offsetOpToRax(cg: *Codegen, op: Operand, slow: codegen.Label) Error!void {
     const e = &cg.e;
     switch (op) {
         .constant => |value| {
@@ -2946,15 +3075,17 @@ pub fn loadWord(cg: *Codegen, which: WordLoad, helper: u16) Error!void {
         @as(u64, @intCast(off_op.constant)) + 32 <= cg.known_mem_bound;
     const slow: ?codegen.Label = if (checked) null else try cg.newLabel();
     const done: ?codegen.Label = if (checked) null else try cg.newLabel();
+    const do_load: ?codegen.Label = if (!checked and memory) try cg.newLabel() else null;
     if (slow) |s| {
         try boundRange(cg, off_op, 32, s, if (memory) ctxOffset("memory_len") else ctxOffset("calldata_len"));
     }
+    if (do_load) |lbl| cg.bind(lbl);
     const disp = try addressForMem(
         cg,
         off_op,
         32,
         if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr"),
-        slow != null and off_op != .constant,
+        slow != null and do_load == null and off_op != .constant,
     );
     if (dest_regs) |regs| {
         for (0..4) |index| {
@@ -2981,6 +3112,7 @@ pub fn loadWord(cg: *Codegen, which: WordLoad, helper: u16) Error!void {
             .dest = dest,
             .dest_regs = dest_regs,
             .rem_gas = if (memory) cg.seg_remaining_gas else 0,
+            .rejoin_op = do_load,
         });
         if (memory and off_op == .constant and off_op.constant <= std.math.maxInt(u32)) {
             const end32 = (@as(u64, @intCast(off_op.constant)) + 32 + 31) & ~@as(u64, 31);
@@ -3116,12 +3248,18 @@ pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {
         @as(u64, @intCast(off_op.constant)) + width <= cg.known_mem_bound;
     const slow: ?codegen.Label = if (checked) null else try cg.newLabel();
     const done: ?codegen.Label = if (checked) null else try cg.newLabel();
-    const do_store: ?codegen.Label = if (!checked and word and off_op != .constant) try cg.newLabel() else null;
+    const do_store: ?codegen.Label = if (!checked and word) try cg.newLabel() else null;
     if (slow) |s| {
         try boundRange(cg, off_op, width, s, ctxOffset("memory_len"));
     }
     if (do_store) |lbl| cg.bind(lbl);
-    const disp = try addressForMem(cg, off_op, width, ctxOffset("memory_ptr"), slow != null and off_op != .constant);
+    const disp = try addressForMem(
+        cg,
+        off_op,
+        width,
+        ctxOffset("memory_ptr"),
+        slow != null and do_store == null and off_op != .constant,
+    );
     if (word) {
         for (0..4) |index| {
             const limb = 3 - index;
@@ -3178,8 +3316,8 @@ pub fn storeWord(cg: *Codegen, which: WordStore, helper: u16) Error!void {
             .off_op = off_op,
             .val_op = val_op,
             .dest = 0,
-            .rejoin_store = do_store,
             .rem_gas = cg.seg_remaining_gas,
+            .rejoin_op = do_store,
         });
         if (off_op == .constant and off_op.constant <= std.math.maxInt(u32)) {
             const end32 = (@as(u64, @intCast(off_op.constant)) + width + 31) & ~@as(u64, 31);

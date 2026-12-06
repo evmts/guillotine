@@ -8,13 +8,13 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/evm_bridge.zig:379 (failMemory)
+;; --- src/jit/evm_bridge.zig:380 (failMemory)
 ;;   |         inline fn failMemory(state: *State, err: anytype) u32 {
 ;;   |             const exit = handler_abi.exitFromError(Frame.Error, Frame.memoryHalt(err));
 ;;   |             state.exit = exit;
 ;;   |             return haltCode(exit);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:1033 (mcopyDirect)
+;; --- src/jit/evm_bridge.zig:1058 (mcopyDirect)
 ;;   |         fn mcopyDirect(ctx: *JitContext) callconv(.c) u32 {
 ;;   |             if (comptime Frame.Memory.is_flat) {
 ;;   |                 const sp = ctx.stack_ptr;

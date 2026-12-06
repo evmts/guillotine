@@ -22,10 +22,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const analysis = @import("analysis.zig");
 const compiler = @import("compiler.zig");
+const async_compiler = @import("async_compiler.zig");
 const jit_mem = @import("jit_mem.zig");
 const options_mod = @import("options.zig");
 const audit = @import("audit.zig");
 
+const log = std.log.scoped(.jit_cache);
 const Options = options_mod.Options;
 
 pub const Program = compiler.Program;
@@ -91,6 +93,24 @@ pub const Config = struct {
     /// Effective bytecode length floor used for compile-cost estimation so tiny
     /// contracts/system contracts cannot compile on trivial accumulated work.
     compile_floor_bytes: u32 = 512,
+    /// Budget on total live logical compiled machine-code bytes (0 = unbounded).
+    /// When exceeded, coldest unpinned entries are evicted before admitting new
+    /// compiled code. Note: on slab-backed platforms `ExecPool` maps executable
+    /// memory in fixed slab chunks (256 KiB–2 MiB) that unmap once all programs
+    /// in a slab are released.
+    max_code_bytes: usize = 0,
+    /// Background compilation threads (0 = synchronous 1T; 1..8 = async off-thread compile).
+    /// Non-zero values require `bg_allocator` (or `allocator` when null) to be thread-safe
+    /// (e.g. `smp_allocator`, `c_allocator`, or `std.testing.allocator`).
+    bg_workers: usize = 0,
+    /// Optional thread-safe allocator dedicated to background worker threads.
+    /// Defaults to the cache's `allocator` when null.
+    bg_allocator: ?std.mem.Allocator = null,
+    /// Bounded pending job queue capacity when `bg_workers > 0` (0 uses default 256).
+    bg_queue_capacity: usize = 0,
+    /// Optional compute-gas weighting shift for `recordGas`: adds `min(gas >> shift, 1024)`
+    /// credits to the contract's hotness counter (0 = disabled, pure call-count admission).
+    gas_weight_shift: u6 = 0,
     options: Options = .{},
     /// The caller guarantees that the hash it presents is a collision-resistant
     /// digest of the code (the EVM stores code under its keccak256). A compiled
@@ -117,6 +137,10 @@ pub const NativeBackend = struct {
         _ = allocator;
         program.deinit();
     }
+
+    pub fn byteSize(program: *const compiler.Program) usize {
+        return program.mem.bytes.len;
+    }
 };
 
 /// Compiles to unmapped machine code. Available on every host.
@@ -130,6 +154,10 @@ pub const AssemblyBackend = struct {
 
     pub fn destroy(program: *compiler.Assembly, allocator: std.mem.Allocator) void {
         program.deinit(allocator);
+    }
+
+    pub fn byteSize(program: *const compiler.Assembly) usize {
+        return program.bytes().len;
     }
 };
 
@@ -153,7 +181,7 @@ const HotSlot = struct {
     /// Completed call count (clamped at maxInt(u16)), used in work-budget modes.
     calls: u16 = 0,
     ineligible: bool = false,
-    _pad: u8 = 0,
+    queued: bool = false,
 };
 comptime {
     if (@sizeOf(HotSlot) != 16) @compileError("HotSlot must remain 16 bytes (4 ways per 64B cache line)");
@@ -170,9 +198,9 @@ pub fn Cache(comptime Backend: type) type {
         tags: []u64,
         /// Per slot: entry number + 1, or 0 when the slot is empty.
         slots: []u32,
-        /// Entries `[0..count)` are live compiled programs.
+        /// Entries `[0..count)` hold allocated slots; live compiled programs have `live == true`.
         entries: []Entry,
-        /// Recency list threaded through the compiled entries, and each entry's slot.
+        /// Recency list threaded through live compiled entries, and each entry's slot.
         links: []Link,
         /// Separate 4-way set-associative directory for cold/ineligible hit tracking.
         hot_sets: []HotSet,
@@ -194,11 +222,18 @@ pub fn Cache(comptime Backend: type) type {
         scratch: std.heap.ArenaAllocator,
         /// Shared executable slab pool for native code allocations.
         exec_pool: jit_mem.ExecPool,
+        /// Optional off-thread compiler pool (NativeBackend only, when `bg_workers > 0`).
+        async_pool: ?*async_compiler.AsyncCompiler = null,
+        drain_buf: std.ArrayList(async_compiler.Result) = .empty,
         count: u32 = 0,
+        /// Intrusive freelist of evicted entry slots (threaded via `links[idx].older`).
+        free_head: u32 = none,
         newest: u32 = none,
         oldest: u32 = none,
         compiled_count: usize = 0,
+        total_code_bytes: usize = 0,
         compiles: u64 = 0,
+        compile_attempts: u64 = 0,
         evictions: u64 = 0,
         admission_rejects: u64 = 0,
         last_compile_ns: u64 = 0,
@@ -208,6 +243,10 @@ pub fn Cache(comptime Backend: type) type {
         /// for `.ski_rental_ticks` mode (0 until the first native compile completes).
         ticks_per_byte_q8: u64 = 0,
         cal_samples: u32 = 0,
+        async_submissions: u64 = 0,
+        async_completions: u64 = 0,
+        async_compile_failures: u64 = 0,
+        active_bg_workers: usize = 0,
 
         const Self = @This();
 
@@ -227,11 +266,13 @@ pub fn Cache(comptime Backend: type) type {
             /// Runs of `program` in progress (`pin`). A pinned entry is never
             /// evicted, so its code stays mapped while it executes.
             pins: u32 = 0,
+            live: bool = false,
         };
 
         pub fn init(allocator: std.mem.Allocator, config: Config) error{ InvalidConfig, OutOfMemory }!Self {
             if (config.capacity == 0 or config.capacity > max_capacity) return error.InvalidConfig;
             if (config.hot_threshold == 0) return error.InvalidConfig;
+            if (config.bg_workers > async_compiler.max_workers) return error.InvalidConfig;
             const slot_count = @max(4, std.math.ceilPowerOfTwo(usize, config.capacity * 2) catch
                 return error.InvalidConfig);
             const hot_set_count = computeHotSetCount(config.capacity);
@@ -245,8 +286,22 @@ pub fn Cache(comptime Backend: type) type {
             const links = try allocator.alloc(Link, config.capacity);
             errdefer allocator.free(links);
             const hot_sets = try allocator.alloc(HotSet, hot_set_count);
+            errdefer allocator.free(hot_sets);
             @memset(hot_sets, @as(HotSet, @splat(.{})));
             const decay_interval: u32 = @intCast(@max(hot_set_count * 64, 131_072));
+            var async_init_failures: u64 = 0;
+            const pool: ?*async_compiler.AsyncCompiler = if (comptime Backend == NativeBackend and Backend.available and !builtin.single_threaded and builtin.target.os.tag != .freestanding) blk: {
+                if (config.bg_workers == 0) break :blk null;
+                const bg_alloc = config.bg_allocator orelse allocator;
+                break :blk async_compiler.AsyncCompiler.init(bg_alloc, config.bg_workers, config.bg_queue_capacity) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        log.warn("async JIT pool init failed ({s}); falling back to synchronous compilation", .{@errorName(err)});
+                        async_init_failures = 1;
+                        break :blk null;
+                    },
+                };
+            } else null;
             return .{
                 .allocator = allocator,
                 .config = config,
@@ -257,6 +312,9 @@ pub fn Cache(comptime Backend: type) type {
                 .hot_sets = hot_sets,
                 .scratch = std.heap.ArenaAllocator.init(allocator),
                 .exec_pool = jit_mem.ExecPool.init(allocator),
+                .async_pool = pool,
+                .async_compile_failures = async_init_failures,
+                .active_bg_workers = if (pool != null) config.bg_workers else 0,
                 .home_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, slot_count))),
                 .hot_mask = hot_set_count - 1,
                 .decay_interval = decay_interval,
@@ -273,7 +331,15 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         pub fn deinit(self: *Self) void {
-            for (self.entries[0..self.count]) |*entry| self.release(entry);
+            if (self.async_pool) |pool| {
+                pool.deinit();
+                self.async_pool = null;
+            }
+            for (self.drain_buf.items) |*res| res.deinit(self.allocator);
+            self.drain_buf.deinit(self.allocator);
+            for (self.entries[0..self.count]) |*entry| {
+                if (entry.live) self.release(entry);
+            }
             self.exec_pool.deinit();
             self.scratch.deinit();
             self.allocator.free(self.tags);
@@ -282,14 +348,17 @@ pub fn Cache(comptime Backend: type) type {
             self.allocator.free(self.links);
             self.allocator.free(self.hot_sets);
             self.count = 0;
+            self.free_head = none;
             self.recent = @splat(.{});
         }
 
         fn release(self: *Self, entry: *Entry) void {
+            self.total_code_bytes -|= Backend.byteSize(&entry.program);
             Backend.destroy(&entry.program, self.allocator);
             if (entry.code.len != 0) self.allocator.free(entry.code);
             entry.code = &.{};
             entry.code_len = 0;
+            entry.live = false;
             self.compiled_count -= 1;
         }
 
@@ -490,8 +559,10 @@ pub fn Cache(comptime Backend: type) type {
                     victim_way = way;
                     have_empty = true;
                 } else if (!have_empty) {
-                    // Prefer evicting non-ineligible cold entries over ineligible markers.
-                    const score = slot.hits +| (if (slot.ineligible) @as(u32, 8) else 0);
+                    // Prefer evicting non-ineligible, non-queued cold entries.
+                    const score = slot.hits +|
+                        (if (slot.ineligible) @as(u32, 8) else 0) +|
+                        (if (slot.queued) @as(u32, 16) else 0);
                     if (score < victim_hits) {
                         victim_hits = score;
                         victim_way = way;
@@ -530,6 +601,14 @@ pub fn Cache(comptime Backend: type) type {
             set[victim_way] = .{ .tag = htag, .hits = decayed_hits, .calls = 1, .ineligible = false };
         }
 
+        fn findHotSlot(self: *Self, htag: u64) ?*HotSlot {
+            const set = self.hotSet(htag);
+            for (set) |*slot| {
+                if (slot.tag == htag) return slot;
+            }
+            return null;
+        }
+
         /// Periodically halves all frequency counters (TinyLFU aging) so workloads
         /// that shift across blocks can displace formerly hot contracts.
         fn maybeDecay(self: *Self) void {
@@ -537,7 +616,9 @@ pub fn Cache(comptime Backend: type) type {
             if (self.lookups_since_decay >= self.decay_interval) {
                 @branchHint(.cold);
                 self.lookups_since_decay = 0;
-                for (self.entries[0..self.count]) |*entry| entry.hits >>= 1;
+                for (self.entries[0..self.count]) |*entry| {
+                    if (entry.live) entry.hits >>= 1;
+                }
                 for (self.hot_sets) |*set| {
                     for (set) |*slot| {
                         if (slot.tag != 0) slot.hits >>= 1;
@@ -587,6 +668,78 @@ pub fn Cache(comptime Backend: type) type {
             self.seedEvictedHot(htag, decayed);
         }
 
+        fn evictToFreeList(self: *Self, number: u32) void {
+            self.evictEntry(number);
+            self.links[number] = .{ .newer = none, .older = self.free_head, .slot = 0 };
+            self.free_head = number;
+        }
+
+        /// Checks whether `est_bytes` can fit within `max_code_bytes` (either directly or
+        /// by evicting colder unpinned tail entries) without mutating the cache.
+        fn canAdmitBytes(self: *const Self, est_bytes: usize, candidate_hits: u32) bool {
+            const budget = self.config.max_code_bytes;
+            if (budget == 0) return true;
+            if (est_bytes > budget) return false;
+            if (self.total_code_bytes + est_bytes <= budget) return true;
+            const deficit = (self.total_code_bytes + est_bytes) - budget;
+            var freed: usize = 0;
+            var cur = self.oldest;
+            var sampled: usize = 0;
+            while (cur != none and sampled < evict_sample_len) : (cur = self.links[cur].newer) {
+                const entry = &self.entries[cur];
+                if (entry.pins != 0) continue;
+                sampled += 1;
+                if (self.config.hot_threshold > 1 and candidate_hits <= entry.hits) continue;
+                freed += Backend.byteSize(&entry.program);
+                if (freed >= deficit) return true;
+            }
+            return false;
+        }
+
+        /// Atomically evicts coldest unpinned entries until `total_code_bytes + needed <= max_code_bytes`.
+        /// Never partially evicts if the sampled victims cannot cover the deficit.
+        fn makeByteRoom(self: *Self, needed: usize, candidate_hits: u32) bool {
+            const budget = self.config.max_code_bytes;
+            if (budget == 0) return true;
+            if (needed > budget) return false;
+            if (self.total_code_bytes + needed <= budget) return true;
+            const deficit = (self.total_code_bytes + needed) - budget;
+            var victims: [evict_sample_len]u32 = undefined;
+            var victim_count: usize = 0;
+            var freed: usize = 0;
+            var cur = self.oldest;
+            var sampled: usize = 0;
+            while (cur != none and sampled < evict_sample_len) : (cur = self.links[cur].newer) {
+                const entry = &self.entries[cur];
+                if (entry.pins != 0) continue;
+                sampled += 1;
+                if (self.config.hot_threshold > 1 and candidate_hits <= entry.hits) continue;
+                victims[victim_count] = cur;
+                victim_count += 1;
+                freed += Backend.byteSize(&entry.program);
+                if (freed >= deficit) break;
+            }
+            if (freed < deficit) return false;
+            for (victims[0..victim_count]) |v| self.evictToFreeList(v);
+            return true;
+        }
+
+        fn acquireEntrySlot(self: *Self, candidate_hits: u32) ?u32 {
+            if (self.free_head != none) {
+                const idx = self.free_head;
+                self.free_head = self.links[idx].older;
+                return idx;
+            }
+            if (self.count < self.entries.len) {
+                const idx = self.count;
+                self.count += 1;
+                return idx;
+            }
+            const victim = self.selectVictim(candidate_hits) orelse return null;
+            self.evictEntry(victim);
+            return victim;
+        }
+
         /// Keeps `program`, a result of `lookup`, alive across later lookups
         /// until the matching `unpin`. A host pins a program for as long as it
         /// runs: a nested call looks up other code, which may evict.
@@ -606,7 +759,7 @@ pub fn Cache(comptime Backend: type) type {
             const rec = self.recent[hash[0] & 63];
             if (rec.idx != none and rec.tag == tag) {
                 const entry = &self.entries[rec.idx];
-                if (entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) {
+                if (entry.live and entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) {
                     @branchHint(.likely);
                     return rec.idx;
                 }
@@ -615,7 +768,7 @@ pub fn Cache(comptime Backend: type) type {
             return self.slots[slot] - 1;
         }
 
-        /// `lookupWith` under the cache's configured options.
+        /// `lookupWith` under the cache's configured options using precomputed `default_options_bits`.
         pub fn lookup(self: *Self, hash: *const [32]u8, code: []const u8) Backend.Error!?*const Backend.Program {
             return self.lookupKeyed(hash, code, self.config.options, self.default_options_bits);
         }
@@ -642,6 +795,9 @@ pub fn Cache(comptime Backend: type) type {
             options_bits: u64,
         ) Backend.Error!?*const Backend.Program {
             if (comptime !Backend.available) return null;
+            if (self.async_pool) |pool| {
+                if (pool.hasCompleted()) self.drainCompleted(pool);
+            }
             self.maybeDecay();
             const tag = makeTag(hash, options_bits);
             if (self.findCompiled(tag, hash, options_bits)) |number| {
@@ -652,6 +808,196 @@ pub fn Cache(comptime Backend: type) type {
                 return if (self.sameCode(entry, code)) &entry.program else null;
             }
             return self.lookupMiss(tag, hash, code, options, options_bits);
+        }
+
+        /// Records compute gas burned during an interpreted frame for `(hash, code)`
+        /// when `gas_weight_shift > 0`. High-gas contracts accumulate admission credits
+        /// rapidly and (when `bg_workers > 0`) start background compilation immediately.
+        pub fn recordGas(self: *Self, hash: *const [32]u8, code: []const u8, gas_used: u64) void {
+            if (comptime !Backend.available) return;
+            if (self.config.gas_weight_shift == 0 or gas_used == 0) return;
+            const credits: u32 = @intCast(@min(gas_used >> self.config.gas_weight_shift, 1024));
+            if (credits == 0) return;
+            const htag = makeHotTag(hash, self.default_options_bits);
+            const slot = self.findHotSlot(htag) orelse return;
+            if (slot.ineligible) return;
+            slot.hits +|= credits;
+            if (self.async_pool) |pool| {
+                if (!slot.queued and slot.hits >= self.effectiveThreshold(code.len)) {
+                    const est = estimateCodeBytes(code.len);
+                    if (self.config.max_code_bytes == 0 or self.canAdmitBytes(@min(est, self.config.max_code_bytes), slot.hits)) {
+                        const tag = makeTag(hash, self.default_options_bits);
+                        if (self.findCompiled(tag, hash, self.default_options_bits) == null) {
+                            if (pool.submit(hash.*, tag, htag, self.config.options, self.default_options_bits, slot.hits, code)) {
+                                slot.queued = true;
+                                self.async_submissions += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Blocks until all in-flight background compilations finish and installs them.
+        pub fn waitIdle(self: *Self) void {
+            if (self.async_pool) |pool| {
+                pool.waitIdle();
+                if (pool.hasCompleted()) self.drainCompleted(pool);
+            }
+        }
+
+        fn estimateCodeBytes(code_len: usize) usize {
+            return if (comptime Backend == NativeBackend) @max(code_len * 16, 4096) else code_len * 4;
+        }
+
+        fn effectiveThreshold(self: *const Self, code_len: usize) u32 {
+            const size_penalty: u32 = if (self.config.bytes_per_hit > 0)
+                @intCast(code_len / self.config.bytes_per_hit)
+            else
+                0;
+            return self.config.hot_threshold +| size_penalty;
+        }
+
+        fn bgAllocator(self: *const Self) std.mem.Allocator {
+            return self.config.bg_allocator orelse self.allocator;
+        }
+
+        fn drainCompleted(self: *Self, pool: *async_compiler.AsyncCompiler) void {
+            if (comptime Backend != NativeBackend) return;
+            self.drain_buf.clearRetainingCapacity();
+            pool.drain(self.allocator, &self.drain_buf) catch |err| {
+                self.async_compile_failures += 1;
+                log.warn("async JIT drain failed: {s}", .{@errorName(err)});
+                return;
+            };
+            for (self.drain_buf.items) |*res| {
+                self.installAsyncResult(res);
+            }
+            self.drain_buf.clearRetainingCapacity();
+        }
+
+        fn installAsyncResult(self: *Self, res: *async_compiler.Result) void {
+            if (comptime Backend != NativeBackend) return;
+            const bg_alloc = self.bgAllocator();
+            self.compile_attempts += 1;
+            if (self.findHotSlot(res.hot_tag)) |slot| {
+                slot.queued = false;
+                if (res.native == null) slot.ineligible = true;
+            }
+            if (res.failed) {
+                self.async_compile_failures += 1;
+                log.warn("async JIT compilation failed; marking bytecode ineligible", .{});
+                res.deinit(bg_alloc);
+                return;
+            }
+            const native = res.native orelse {
+                res.deinit(bg_alloc);
+                return;
+            };
+            if (self.findCompiled(res.tag, &res.hash, res.options_bits) != null) {
+                res.deinit(bg_alloc);
+                return;
+            }
+            // Reject oversized compiled programs BEFORE mapping executable memory.
+            if (self.config.max_code_bytes > 0 and native.code.len > self.config.max_code_bytes) {
+                res.deinit(bg_alloc);
+                if (self.findHotSlot(res.hot_tag)) |slot| slot.ineligible = true;
+                self.admission_rejects += 1;
+                return;
+            }
+            if (self.config.max_code_bytes > 0 and !self.canAdmitBytes(native.code.len, res.hits)) {
+                res.deinit(bg_alloc);
+                if (self.findHotSlot(res.hot_tag)) |slot| slot.hits >>= 1;
+                self.admission_rejects += 1;
+                return;
+            }
+            var program = compiler.mapProgram(native.code, native.built, res.options, &self.exec_pool) catch |err| {
+                self.async_compile_failures += 1;
+                log.warn("async JIT mapProgram failed: {s}", .{@errorName(err)});
+                res.deinit(bg_alloc);
+                if (self.findHotSlot(res.hot_tag)) |slot| slot.hits >>= 1;
+                return;
+            };
+            const prog_bytes = Backend.byteSize(&program);
+            if (!self.makeByteRoom(prog_bytes, res.hits)) {
+                Backend.destroy(&program, self.allocator);
+                res.deinit(bg_alloc);
+                if (self.findHotSlot(res.hot_tag)) |slot| {
+                    if (self.config.max_code_bytes > 0 and prog_bytes > self.config.max_code_bytes) {
+                        slot.ineligible = true;
+                    } else {
+                        slot.hits >>= 1;
+                    }
+                }
+                self.admission_rejects += 1;
+                return;
+            }
+            const idx = self.acquireEntrySlot(res.hits) orelse {
+                Backend.destroy(&program, self.allocator);
+                res.deinit(bg_alloc);
+                if (self.findHotSlot(res.hot_tag)) |slot| slot.hits >>= 1;
+                self.admission_rejects += 1;
+                return;
+            };
+            const code_len = res.code_copy.len;
+            const owned_code: []const u8 = if (self.config.content_addressed) blk: {
+                bg_alloc.free(res.code_copy);
+                break :blk &.{};
+            } else if (self.config.bg_allocator == null) res.code_copy else blk: {
+                const duped = self.allocator.dupe(u8, res.code_copy) catch |err| {
+                    self.async_compile_failures += 1;
+                    log.warn("async JIT code dupe failed: {s}", .{@errorName(err)});
+                    Backend.destroy(&program, self.allocator);
+                    res.deinit(bg_alloc);
+                    self.entries[idx].live = false;
+                    self.links[idx].older = self.free_head;
+                    self.free_head = idx;
+                    return;
+                };
+                bg_alloc.free(res.code_copy);
+                break :blk duped;
+            };
+            res.code_copy = &.{};
+            if (res.native) |*n| n.deinit(bg_alloc);
+            res.native = null;
+            if (self.findHotSlot(res.hot_tag)) |slot| {
+                slot.hits = 0;
+                slot.calls = 0;
+            }
+            self.commitEntry(idx, res.tag, res.hash, res.options_bits, res.hot_tag, res.hits, 1, program, owned_code, code_len);
+            self.async_completions += 1;
+        }
+
+        fn commitEntry(
+            self: *Self,
+            idx: u32,
+            tag: u64,
+            hash: [32]u8,
+            options_bits: u64,
+            htag: u64,
+            hits: u32,
+            work_per_hit: u32,
+            program: Backend.Program,
+            owned_code: []const u8,
+            code_len: usize,
+        ) void {
+            self.total_code_bytes += Backend.byteSize(&program);
+            self.entries[idx] = .{
+                .hash = hash,
+                .options_bits = options_bits,
+                .hot_tag = htag,
+                .hits = hits,
+                .work_per_hit = work_per_hit,
+                .program = program,
+                .code = owned_code,
+                .code_len = code_len,
+                .live = true,
+            };
+            self.insertSlot(tag, idx);
+            self.linkNewest(idx);
+            self.recent[hash[0] & 63] = .{ .tag = tag, .idx = idx };
+            self.compiled_count += 1;
+            self.compiles += 1;
         }
 
         fn lookupMiss(
@@ -709,13 +1055,25 @@ pub fn Cache(comptime Backend: type) type {
                 },
             };
             const candidate_hits = hot_slot.hits;
-
-            const is_full = self.count == self.entries.len;
-            const victim_idx: u32 = if (is_full) self.selectVictim(candidate_hits) orelse {
+            if (self.compiled_count == self.entries.len and self.selectVictim(candidate_hits) == null) {
                 self.admission_rejects += 1;
                 return null;
-            } else self.count;
-
+            }
+            const est_bytes = estimateCodeBytes(code.len);
+            if (self.config.max_code_bytes > 0 and !self.canAdmitBytes(@min(est_bytes, self.config.max_code_bytes), candidate_hits)) {
+                self.admission_rejects += 1;
+                return null;
+            }
+            if (self.async_pool) |pool| {
+                if (!hot_slot.queued) {
+                    if (pool.submit(hash.*, tag, htag, options, options_bits, candidate_hits, code)) {
+                        hot_slot.queued = true;
+                        self.async_submissions += 1;
+                    }
+                }
+                return null;
+            }
+            self.compile_attempts += 1;
             const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
             const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
             var program = (try self.compile(code, options, options_bits)) orelse {
@@ -734,35 +1092,34 @@ pub fn Cache(comptime Backend: type) type {
                     @intCast(@min(program.words.len * 4, std.math.maxInt(u32)));
             }
             errdefer Backend.destroy(&program, self.allocator);
+            const prog_bytes = Backend.byteSize(&program);
+            if (!self.makeByteRoom(prog_bytes, candidate_hits)) {
+                Backend.destroy(&program, self.allocator);
+                if (self.config.max_code_bytes > 0 and prog_bytes > self.config.max_code_bytes) {
+                    hot_slot.ineligible = true;
+                } else {
+                    hot_slot.hits >>= 1;
+                }
+                self.admission_rejects += 1;
+                return null;
+            }
             const owned_code = if (self.config.content_addressed) &.{} else try self.allocator.dupe(u8, code);
-
+            errdefer if (owned_code.len != 0) self.allocator.free(owned_code);
+            const idx = self.acquireEntrySlot(candidate_hits) orelse {
+                if (owned_code.len != 0) self.allocator.free(owned_code);
+                Backend.destroy(&program, self.allocator);
+                hot_slot.hits >>= 1;
+                self.admission_rejects += 1;
+                return null;
+            };
             const work_per_hit: u32 = if (self.config.admission == .call_count)
                 1
             else
                 @max(candidate_hits / @max(@as(u32, hot_slot.calls), 1), 1);
             hot_slot.hits = 0;
             hot_slot.calls = 0;
-            if (is_full) {
-                self.evictEntry(victim_idx);
-            } else {
-                self.count += 1;
-            }
-            self.entries[victim_idx] = .{
-                .hash = hash.*,
-                .options_bits = options_bits,
-                .hot_tag = htag,
-                .hits = candidate_hits,
-                .work_per_hit = work_per_hit,
-                .program = program,
-                .code = owned_code,
-                .code_len = code.len,
-            };
-            self.insertSlot(tag, victim_idx);
-            self.linkNewest(victim_idx);
-            self.recent[hash[0] & 63] = .{ .tag = tag, .idx = victim_idx };
-            self.compiled_count += 1;
-            self.compiles += 1;
-            return &self.entries[victim_idx].program;
+            self.commitEntry(idx, tag, hash.*, options_bits, htag, candidate_hits, work_per_hit, program, owned_code, code.len);
+            return &self.entries[idx].program;
         }
 
         fn compile(self: *Self, code: []const u8, options: Options, options_bits: u64) Backend.Error!?Backend.Program {
@@ -795,7 +1152,7 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         pub fn len(self: *const Self) usize {
-            return self.count;
+            return self.compiled_count;
         }
 
         /// True when the index and the recency list describe exactly the live
@@ -803,24 +1160,30 @@ pub fn Cache(comptime Backend: type) type {
         pub fn isConsistent(self: *const Self) bool {
             var occupied: usize = 0;
             for (self.slots) |slot| occupied += @intFromBool(slot != 0);
-            if (occupied != self.count or self.count != self.compiled_count) return false;
+            if (occupied != self.compiled_count) return false;
             for (self.recent) |rec| {
-                if (rec.idx != none and rec.idx >= self.count) return false;
+                if (rec.idx != none and (rec.idx >= self.count or !self.entries[rec.idx].live)) return false;
             }
+            var live_seen: usize = 0;
+            var byte_sum: usize = 0;
             for (self.entries[0..self.count], 0..) |*entry, number| {
+                if (!entry.live) continue;
+                live_seen += 1;
+                byte_sum += Backend.byteSize(&entry.program);
                 const tag = makeTag(&entry.hash, entry.options_bits);
                 const slot = self.findSlot(tag, &entry.hash, entry.options_bits) orelse return false;
                 if (self.slots[slot] - 1 != number or self.links[number].slot != slot) return false;
             }
+            if (live_seen != self.compiled_count or byte_sum != self.total_code_bytes) return false;
             var listed: usize = 0;
             var newer: u32 = none;
             var number = self.newest;
             while (number != none) : (number = self.links[number].older) {
-                if (listed == self.count or self.links[number].newer != newer) return false;
+                if (listed == self.compiled_count or self.links[number].newer != newer) return false;
                 newer = number;
                 listed += 1;
             }
-            return listed == self.count and newer == self.oldest;
+            return listed == self.compiled_count and newer == self.oldest;
         }
     };
 }
@@ -1082,7 +1445,6 @@ test "the native cache reports no program where native code cannot run" {
     try testing.expect((try cache.lookup(&hash, &.{0x00})) == null);
     try testing.expectEqual(@as(usize, 0), cache.len());
 }
-
 test "self_gas ski-rental policy skips tiny stubs and promotes by gas proportional to code size" {
     const allocator = testing.allocator;
     var cache = try AssemblyCache.init(allocator, .{
@@ -1157,5 +1519,148 @@ test "ski_rental_ticks policy calibrates from compiles and promotes heavy work" 
     cache.recordWork(&h2, code.len, cache.config.options, 100_000, 1_000_000_000);
     try testing.expect((try cache.lookup(&h2, &code)) != null);
     try testing.expectEqual(@as(u64, 2), cache.compiles);
+    try testing.expect(cache.isConsistent());
+}
+
+test "max_code_bytes evicts coldest unpinned entries while keeping pinned pointers stable" {
+    const allocator = testing.allocator;
+    const stop = [_]u8{0x00};
+    const add = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 };
+    var probe = try AssemblyCache.init(allocator, .{ .capacity = 4, .hot_threshold = 1 });
+    defer probe.deinit();
+    const h0 = key(10, 1);
+    const sample = (try probe.lookup(&h0, &add)).?;
+    const one_bytes = AssemblyBackend.byteSize(sample);
+
+    // Budget fits at most 2 programs even though capacity is 8.
+    var cache = try AssemblyCache.init(allocator, .{
+        .capacity = 8,
+        .hot_threshold = 1,
+        .max_code_bytes = one_bytes * 2,
+    });
+    defer cache.deinit();
+
+    const h1 = key(1, 1);
+    const h2 = key(2, 2);
+    const h3 = key(3, 3);
+    const p1 = (try cache.lookup(&h1, &add)).?;
+    cache.pin(p1);
+    defer cache.unpin(p1);
+    const p2 = (try cache.lookup(&h2, &add)).?;
+    _ = p2;
+    try testing.expect(cache.total_code_bytes <= one_bytes * 2);
+    try testing.expect(cache.isConsistent());
+
+    // Inserting h3 must evict unpinned h2 (not pinned h1) and keep p1 valid.
+    const p3 = (try cache.lookup(&h3, &stop)).?;
+    try testing.expect(p3 != p1);
+    try testing.expect(cache.total_code_bytes <= one_bytes * 2);
+    try testing.expect(cache.isConsistent());
+    try testing.expectEqual(p1, (try cache.lookup(&h1, &add)).?);
+}
+
+test "max_code_bytes rejects colder candidates in O(1) without redundant compiles" {
+    const allocator = testing.allocator;
+    const add = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 };
+    var probe = try AssemblyCache.init(allocator, .{ .capacity = 4, .hot_threshold = 1 });
+    defer probe.deinit();
+    const sample = (try probe.lookup(&key(1, 0), &add)).?;
+    const one_bytes = AssemblyBackend.byteSize(sample);
+
+    // Budget holds exactly 1 compiled program; hot_threshold=2 enables frequency gating.
+    var cache = try AssemblyCache.init(allocator, .{
+        .capacity = 8,
+        .hot_threshold = 2,
+        .max_code_bytes = one_bytes,
+    });
+    defer cache.deinit();
+
+    const hot = key(10, 1);
+    const cold = key(20, 2);
+    // Warm up `hot` so its hit count is high (20).
+    for (0..20) |_| _ = try cache.lookup(&hot, &add);
+    try testing.expectEqual(@as(u64, 1), cache.compiles);
+
+    // Calling `cold` 10 times exceeds hot_threshold (2) but stays below hot's hits (20):
+    // must reject in O(1) without compiling or evicting `hot`.
+    for (0..10) |_| try testing.expect((try cache.lookup(&cold, &add)) == null);
+    try testing.expectEqual(@as(u64, 1), cache.compiles);
+    try testing.expect(cache.admission_rejects >= 8);
+    try testing.expect(cache.isConsistent());
+}
+
+test "recordGas promotes compute-heavy contracts ahead of call-count threshold" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{
+        .capacity = 4,
+        .hot_threshold = 256,
+        .gas_weight_shift = 12,
+    });
+    defer cache.deinit();
+
+    const code = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 };
+    const heavy = key(42, 1);
+    const light = key(43, 2);
+
+    // First call registers both in hot_sets.
+    try testing.expect((try cache.lookup(&heavy, &code)) == null);
+    try testing.expect((try cache.lookup(&light, &code)) == null);
+
+    // Heavy contract burns 2M gas (~488 credits); light contract burns 2k gas (0 credits).
+    cache.recordGas(&heavy, &code, 2_000_000);
+    cache.recordGas(&light, &code, 2_000);
+
+    try testing.expect((try cache.lookup(&heavy, &code)) != null);
+    try testing.expect((try cache.lookup(&light, &code)) == null);
+    try testing.expect(cache.isConsistent());
+}
+
+test "async background workers compile native programs off-thread without blocking" {
+    if (comptime !compiler.native_supported or @import("builtin").single_threaded) return;
+    const allocator = testing.allocator;
+    var cache = try JitCache.init(allocator, .{
+        .capacity = 16,
+        .hot_threshold = 2,
+        .bg_workers = 2,
+        .content_addressed = true,
+    });
+    defer cache.deinit();
+
+    const code = [_]u8{ 0x60, 0x07, 0x60, 0x05, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+    const h = key(77, 7);
+    // Hit 1: cold; Hit 2: submits async job and returns null immediately without stalling.
+    try testing.expect((try cache.lookup(&h, &code)) == null);
+    try testing.expect((try cache.lookup(&h, &code)) == null);
+    try testing.expectEqual(@as(u64, 1), cache.async_submissions);
+
+    cache.waitIdle();
+    const prog = (try cache.lookup(&h, &code)).?;
+    try testing.expectEqual(@as(u64, 1), cache.async_completions);
+    try testing.expect(cache.isConsistent());
+
+    var frame: @import("root.zig").Frame = undefined;
+    frame.init(100_000, &.{}, &@import("root.zig").default_helpers);
+    defer frame.deinit();
+    try testing.expectEqual(@import("root.zig").ExitCode.return_ok, prog.run(&frame.ctx));
+    try testing.expectEqual(@as(u256, 12), std.mem.readInt(u256, frame.output()[0..32], .big));
+}
+
+test "oversized program larger than max_code_bytes is marked ineligible after one attempt" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{
+        .capacity = 4,
+        .hot_threshold = 1,
+        .max_code_bytes = 1,
+    });
+    defer cache.deinit();
+
+    const add = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 };
+    const k = key(99, 1);
+    for (0..6) |_| {
+        try testing.expect((try cache.lookup(&k, &add)) == null);
+    }
+    try testing.expectEqual(@as(u64, 1), cache.compile_attempts);
+    try testing.expectEqual(@as(u64, 0), cache.compiles);
+    try testing.expectEqual(@as(u64, 1), cache.admission_rejects);
     try testing.expect(cache.isConsistent());
 }

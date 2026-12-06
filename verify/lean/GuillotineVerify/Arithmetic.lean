@@ -317,4 +317,102 @@ theorem sdivFast_min_neg_one : sdivFast (BitVec.intMin 256) (-1) = BitVec.intMin
 theorem smodFast_min_neg_one : smodFast (BitVec.intMin 256) (-1) = 0 := by
   decide
 
+/-- Mathematical normalized Barrett quotient bound underlying `src/core/barrett_mulmod.zig`:
+for any modulus `M > 0`, normalization factor `pow2s ≥ 1` with `2^255 < M * pow2s < 2^256`,
+exact mathematical reciprocal `mu = 2^512 / (M * pow2s)`, and product `X < M * M`,
+the estimated quotient `q_hat = ((X * pow2s / 2^256) * mu) / 2^256` satisfies
+`X / M - 3 ≤ q_hat ≤ X / M` and `0 ≤ X - q_hat * M < 4 * M` (at most 3 subtractions).
+(Equivalence of `computeMuLo`, the `q_hi + hi(q_hi * mu_lo)` split, and `u320` truncation
+with the Zig implementation is tested across all 64 shifts and random moduli in
+`barrett_mulmod.zig`.) -/
+theorem barrett_normalized_quotient_bound (M pow2s X : Nat)
+    (hM : 0 < M) (hpow : 1 ≤ pow2s)
+    (hMn_lo : 2^255 < M * pow2s) (hMn_hi : M * pow2s < 2^256)
+    (hX : X < M * M) :
+    let B := 2^256
+    let Mn := M * pow2s
+    let mu := (B * B) / Mn
+    let q_hi := (X * pow2s) / B
+    let q_hat := (q_hi * mu) / B
+    X / M - 3 ≤ q_hat ∧ q_hat ≤ X / M ∧ X - q_hat * M < 4 * M := by
+  intro B Mn mu q_hi q_hat
+  have hB : 0 < B := by decide
+  have hMn_pos : 0 < Mn := Nat.mul_pos hM (by omega)
+  have hXn_div : (X * pow2s) / Mn = X / M := Nat.mul_div_mul_right X M (by omega)
+  -- Upper bound: q_hi * B ≤ X * pow2s and mu * Mn ≤ B * B ⇒ q_hat * B * Mn ≤ (X * pow2s) * B ⇒ q_hat ≤ X / M.
+  have hqhi_le : q_hi * B ≤ X * pow2s := Nat.div_mul_le_self (X * pow2s) B
+  have hmu_le : mu * Mn ≤ B * B := Nat.div_mul_le_self (B * B) Mn
+  have hqhat_le_mul : q_hat * B ≤ q_hi * mu := Nat.div_mul_le_self (q_hi * mu) B
+  have hqhat_Mn_le : q_hat * Mn ≤ X * pow2s := by
+    have h1 : (q_hat * Mn) * B ≤ (X * pow2s) * B := by
+      calc (q_hat * Mn) * B
+          = (q_hat * B) * Mn := by ac_rfl
+        _ ≤ (q_hi * mu) * Mn := Nat.mul_le_mul_right Mn hqhat_le_mul
+        _ = q_hi * (mu * Mn) := by ac_rfl
+        _ ≤ q_hi * (B * B) := Nat.mul_le_mul_left q_hi hmu_le
+        _ = (q_hi * B) * B := by ac_rfl
+        _ ≤ (X * pow2s) * B := Nat.mul_le_mul_right B hqhi_le
+    exact Nat.le_of_mul_le_mul_right h1 hB
+  have hqhat_le : q_hat ≤ X / M := by
+    rw [← hXn_div]
+    exact (Nat.le_div_iff_mul_le hMn_pos).mpr hqhat_Mn_le
+  -- Lower bound: (q_hat + 3) * Mn ≥ X * pow2s (in fact > X * pow2s - Mn), so X / M ≤ q_hat + 3.
+  have hqhi_hi : X * pow2s < (q_hi + 1) * B := by
+    have hmod := Nat.div_add_mod (X * pow2s) B
+    have hlt := Nat.mod_lt (X * pow2s) hB
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm B q_hi] at *; omega
+  have hmu_hi : B * B < (mu + 1) * Mn := by
+    have hmod := Nat.div_add_mod (B * B) Mn
+    have hlt := Nat.mod_lt (B * B) hMn_pos
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm Mn mu] at *; omega
+  have hqhat_hi : q_hi * mu < (q_hat + 1) * B := by
+    have hmod := Nat.div_add_mod (q_hi * mu) B
+    have hlt := Nat.mod_lt (q_hi * mu) hB
+    rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm B q_hat] at *; omega
+  have hqhi_lt_B : q_hi < B := by
+    rw [Nat.div_lt_iff_lt_mul hB]
+    have hM_lt : M < B := by
+      have : M * 1 ≤ M * pow2s := Nat.mul_le_mul_left M hpow
+      omega
+    calc X * pow2s < (M * M) * pow2s := Nat.mul_lt_mul_of_pos_right hX (by omega)
+      _ = M * Mn := by ac_rfl
+      _ < B * B := Nat.mul_lt_mul_of_lt_of_lt hM_lt hMn_hi
+  have hmu_le_2B : mu < 2 * B := by
+    rw [Nat.div_lt_iff_lt_mul hMn_pos]
+    have h1 : B * B < (2 * B) * Mn := by
+      have : B < 2 * Mn := by dsimp [B]; omega
+      calc B * B = B * B := rfl
+        _ < B * (2 * Mn) := Nat.mul_lt_mul_of_pos_left this hB
+        _ = (2 * B) * Mn := by ac_rfl
+    exact h1
+  have hstrict : X * pow2s < (q_hat + 4) * Mn := by
+    have hprod : (X * pow2s) * (B * B) < ((q_hat + 4) * Mn) * (B * B) := by
+      have step1 : (X * pow2s) * (B * B) < ((q_hi + 1) * B) * ((mu + 1) * Mn) :=
+        Nat.mul_lt_mul_of_lt_of_lt hqhi_hi hmu_hi
+      have step2 : (q_hi + 1) * (mu + 1) < (q_hat + 4) * B := by
+        have expand : (q_hi + 1) * (mu + 1) = q_hi * mu + q_hi + mu + 1 := by
+          rw [Nat.mul_add, Nat.add_mul, Nat.add_mul]; omega
+        omega
+      have step3 : ((q_hi + 1) * B) * ((mu + 1) * Mn) < ((q_hat + 4) * Mn) * (B * B) := by
+        have hpos : 0 < B * Mn := Nat.mul_pos hB hMn_pos
+        calc ((q_hi + 1) * B) * ((mu + 1) * Mn)
+            = ((q_hi + 1) * (mu + 1)) * (B * Mn) := by ac_rfl
+          _ < ((q_hat + 4) * B) * (B * Mn) := Nat.mul_lt_mul_of_pos_right step2 hpos
+          _ = ((q_hat + 4) * Mn) * (B * B) := by ac_rfl
+      exact Nat.lt_trans step1 step3
+    exact Nat.lt_of_mul_lt_mul_right hprod
+  have hX_lt : X < (q_hat + 4) * M := by
+    have : X * pow2s < ((q_hat + 4) * M) * pow2s := by
+      simpa [Mn, Nat.mul_assoc] using hstrict
+    exact Nat.lt_of_mul_lt_mul_right this
+  have hq_le : X / M ≤ q_hat + 3 := by
+    have hlt : X / M < q_hat + 4 := (Nat.div_lt_iff_lt_mul hM).mpr hX_lt
+    omega
+  have hqhat_M_le : q_hat * M ≤ X := by
+    have : q_hat * M * pow2s ≤ X * pow2s := by simpa [Mn, Nat.mul_assoc] using hqhat_Mn_le
+    exact Nat.le_of_mul_le_mul_right this (by omega)
+  refine ⟨by omega, hqhat_le, ?_⟩
+  rw [Nat.add_mul] at hX_lt
+  omega
+
 end GuillotineVerify.Arithmetic

@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/analysis.zig:491 (close)
+;; --- src/jit/analysis.zig:504 (close)
 ;;   |     fn close(self: Open, end_pc: usize, falls_through: bool) Block {
 ;;   |         const cap = root.stack_capacity + 1;
 ;;   |         const min_stack: u16 = @intCast(@min(-self.lowest, cap));
@@ -29,7 +29,7 @@
 ;;   |             .carry = if (self.loop) carryOf(min_stack) else 0,
 ;;   |         };
 ;;   |     }
-;; --- src/jit/analysis.zig:483 (add)
+;; --- src/jit/analysis.zig:496 (add)
 ;;   |     fn add(self: *Open, shape: Shape) void {
 ;;   |         self.count += 1;
 ;;   |         self.height -= shape.pops;
@@ -37,7 +37,7 @@
 ;;   |         self.height += shape.pushes;
 ;;   |         self.highest = @max(self.highest, self.height);
 ;;   |     }
-;; --- src/jit/codegen.zig:627 (emitBlock)
+;; --- src/jit/codegen.zig:629 (emitBlock)
 ;;   |     fn emitBlock(self: *Codegen, index: usize) Error!void {
 ;;   |         const blocks = self.an.blocks.items;
 ;;   |         const block = blocks[index];

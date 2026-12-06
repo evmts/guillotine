@@ -245,7 +245,15 @@ pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
     const checked = memory and offset == .constant and @as(u64, @intCast(offset.constant)) + 32 <= cg.known_mem_bound;
     const slow: ?Label = if (checked) null else try cg.newLabel();
     const done: ?Label = if (checked) null else try cg.newLabel();
-    const ptr_loaded = if (slow) |s| try boundsCheckWithPtr(cg, offset, 32, ptr_field, s) else false;
+    const do_load: ?Label = if (!checked and memory) try cg.newLabel() else null;
+    const ptr_loaded = if (slow) |s| blk: {
+        if (do_load == null) {
+            break :blk try boundsCheckWithPtr(cg, offset, 32, ptr_field, s);
+        }
+        try boundsCheck(cg, offset, 32, ctxOffset("memory_len"), s);
+        break :blk false;
+    } else false;
+    if (do_load) |lbl| cg.bind(lbl);
     const disp = try addressForPair(cg, offset, ptr_field, ptr_loaded);
     // Big-endian word: the first eight bytes are the most significant limb.
     try e.ldp(dest[3], dest[2], T.b, disp, .offset);
@@ -258,6 +266,7 @@ pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
             .helper = if (memory) helperOffset("mload") else helperOffset("calldataload"),
             .entry = s,
             .done = done.?,
+            .rejoin_store = do_load,
             .count = 1,
             .operands = .{ offset, .{ .constant = 0 }, .{ .constant = 0 } },
             .dest = dest,
@@ -409,7 +418,7 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
     const checked = offset == .constant and @as(u64, @intCast(offset.constant)) + width <= cg.known_mem_bound;
     const slow: ?Label = if (checked) null else try cg.newLabel();
     const done: ?Label = if (checked) null else try cg.newLabel();
-    const do_store: ?Label = if (!checked and word and offset == .limbs) try cg.newLabel() else null;
+    const do_store: ?Label = if (!checked and word) try cg.newLabel() else null;
     const ptr_loaded = if (slow) |s| blk: {
         if (do_store == null) {
             break :blk try boundsCheckWithPtr(cg, offset, width, ctxOffset("memory_ptr"), s);
@@ -950,40 +959,51 @@ pub fn emitRoutine(cg: *Codegen, routine: Routine) Error!void {
     try e.ret();
 }
 
-/// Inline within-capacity MSTORE growth for sequential bump allocations
-/// (`offset == memory_len` or `offset == memory_len + 32`), avoiding register
-/// parking and helper calls while charging exact quadratic expansion gas.
-fn emitMstoreFastGrow(cg: *Codegen, off_limbs: Limbs, rejoin_store: Label) Error!void {
-    const off_reg = off_limbs[0];
-    if (off_reg == zr) return;
+/// Inline within-capacity memory expansion for word `MSTORE` and `MLOAD`
+/// (both `.constant` and `.limbs` offsets, including offset 0 and Solidity's
+/// `0x40` free-memory prologue), avoiding 14-register parking and C-ABI calls
+/// while charging exact quadratic expansion gas and zero-filling `[old_len..new_len)`.
+fn emitMemFastGrow(cg: *Codegen, off_op: Operand, rejoin: Label) Error!void {
     const e = &cg.e;
+    const max_inline_off: u64 = 0x10_0000;
     const fallback = try cg.newLabel();
-    const gap_ok = try cg.newLabel();
-    const high = try orLimbs(cg, &.{ off_limbs[1], off_limbs[2], off_limbs[3] });
-    if (high != zr) try cg.cbnz(high, fallback);
+    const zero_loop = try cg.newLabel();
+    switch (off_op) {
+        .constant => |c| {
+            if (c > max_inline_off) return;
+            if (c == 0) try e.mov(T.d, zr) else try e.movImm64(T.d, @intCast(c));
+        },
+        .limbs => |off_limbs| {
+            const high = try orLimbs(cg, &.{ off_limbs[1], off_limbs[2], off_limbs[3] });
+            if (high != zr) try cg.cbnz(high, fallback);
+            try e.mov(T.d, off_limbs[0]);
+            try e.movImm64(T.a, max_inline_off);
+            try e.cmp(T.d, T.a);
+            try cg.bcond(.hi, fallback);
+        },
+    }
     // Custom memory_resize hooks must always be notified via the helper.
     try e.ldr(T.a, R.helpers, helperOffset("memory_resize"));
     try cg.cbnz(T.a, fallback);
-    try e.ldr(T.a, R.ctx, ctxOffset("memory_len"));
-    try e.subs(T.d, off_reg, T.a);
-    try cg.cbz(T.d, gap_ok);
-    try e.cmpImm(T.d, 32);
-    try cg.bcond(.ne, fallback);
-    cg.bind(gap_ok);
-    // `memory_len` is a multiple of 32 and `gap` is 0 or 32, so `off + 32` is word-aligned.
-    try e.addsImm(T.b, off_reg, 32);
-    try cg.bcond(.hs, fallback);
-    try e.ldr(T.c, R.ctx, ctxOffset("memory_cap"));
-    try e.cmp(T.b, T.c);
+    // `nw = (off + 63) >> 5`, `new_len = nw << 5` (word-aligned, >= off + 32).
+    try e.addImm(T.b, T.d, 63);
+    try e.lsrImm(T.c, T.b, 5);
+    try e.lslImm(T.b, T.c, 5);
+    try e.ldr(T.a, R.ctx, ctxOffset("memory_cap"));
+    try e.cmp(T.b, T.a);
     try cg.bcond(.hi, fallback);
-    try e.ldr(T.c, R.ctx, ctxOffset("memory_limit"));
-    try e.cmp(T.b, T.c);
+    try e.ldr(T.a, R.ctx, ctxOffset("memory_limit"));
+    try e.cmp(T.b, T.a);
     try cg.bcond(.hi, fallback);
     try e.ldr(T.a, R.ctx, ctxOffset("memory_ptr"));
     try cg.cbz(T.a, fallback);
-    // Charge exact quadratic memory expansion gas: (3*nw + (nw*nw >> 9)) - memory_cost.
+    try e.ldr(T.d, R.ctx, ctxOffset("memory_len"));
+    try e.cmp(T.b, T.d);
+    try cg.bcond(.ls, fallback);
+    // Exact quadratic gas: (3 * nw + ((nw * nw) >> 9)) - memory_cost.
     // Guard `nw <= 0xFFFF_FFFF` so `nw * nw` never wraps 64-bit arithmetic in standalone runs.
-    try e.lsrImm(T.c, T.b, 5);
+    // On tight gas (`R.gas < delta`), fall back without mutating gas or memory so
+    // the helper restores `rem_gas` and reports exact OOG semantics.
     try e.lsrImm(T.a, T.c, 32);
     try cg.cbnz(T.a, fallback);
     try e.mul(T.a, T.c, T.c);
@@ -993,16 +1013,20 @@ fn emitMstoreFastGrow(cg: *Codegen, off_limbs: Limbs, rejoin_store: Label) Error
     try e.add(T.c, T.a, T.c);
     try e.ldr(T.a, R.ctx, ctxOffset("memory_cost"));
     try e.sub(T.a, T.c, T.a);
-    try e.subs(R.gas, R.gas, T.a);
-    try cg.bcond(.lt, Codegen.exit_oog);
+    try e.cmp(R.gas, T.a);
+    try cg.bcond(.lt, fallback);
+    try e.sub(R.gas, R.gas, T.a);
     try e.str(T.c, R.ctx, ctxOffset("memory_cost"));
     try e.str(T.b, R.ctx, ctxOffset("memory_len"));
-    try cg.cbz(T.d, rejoin_store);
     try e.ldr(T.a, R.ctx, ctxOffset("memory_ptr"));
-    try e.add(T.a, T.a, off_reg);
-    try e.stp(zr, zr, T.a, -32, .offset);
-    try e.stp(zr, zr, T.a, -16, .offset);
-    try cg.b(rejoin_store);
+    try e.add(T.c, T.a, T.b);
+    try e.add(T.a, T.a, T.d);
+    cg.bind(zero_loop);
+    try e.stp(zr, zr, T.a, 16, .post);
+    try e.stp(zr, zr, T.a, 16, .post);
+    try e.cmp(T.a, T.c);
+    try cg.bcond(.lo, zero_loop);
+    try cg.b(rejoin);
     cg.bind(fallback);
 }
 
@@ -1010,8 +1034,8 @@ pub fn emitSlow(cg: *Codegen, slow: Slow) Error!void {
     const vs = &cg.vs;
     cg.bind(slow.entry);
     if (slow.rejoin_store) |rejoin| {
-        if (slow.kind == .mstore and slow.operands[0] == .limbs) {
-            try emitMstoreFastGrow(cg, slow.operands[0].limbs, rejoin);
+        if (slow.kind == .mstore or slow.kind == .mload) {
+            try emitMemFastGrow(cg, slow.operands[0], rejoin);
         }
     }
     for (slow.operands[0..slow.count], 0..) |operand, index| {
@@ -1065,4 +1089,53 @@ test "Routine.label and routineOf map every SlowKind to a distinct routine label
     try std.testing.expectEqual(Routine.ctx, routineOf(.mcopy));
     try std.testing.expectEqual(Routine.ctx_void, routineOf(.calldataload));
     try std.testing.expectEqual(Routine.binary, routineOf(.binary));
+}
+
+test "emitMemFastGrow expands MSTORE(0), MSTORE(0x40), unaligned MSTORE, and MLOAD within capacity without calling C helpers" {
+    const compiler = @import("compiler.zig");
+    if (!compiler.native_supported or @import("builtin").cpu.arch != .aarch64) return;
+    const allocator = std.testing.allocator;
+    const FailHelpers = struct {
+        fn unexpected(_: *root.JitContext) callconv(.c) u32 {
+            return @backingInt(root.ExitCode.fallback);
+        }
+    };
+    var helpers = root.default_helpers;
+    helpers.mstore = &FailHelpers.unexpected;
+    helpers.mload = &FailHelpers.unexpected;
+
+    // 1. MSTORE(0x40, 0x80) (Solidity prologue!), MSTORE(0, 42), MSTORE(5, 0xAB), MLOAD(96), RETURN(0, 128)
+    const code = [_]u8{
+        0x60, 0x80, 0x60, 0x40, 0x52, // MSTORE(0x40, 0x80) -> grows 0..96
+        0x60, 0x2A, 0x5F, 0x52, // MSTORE(0, 42)
+        0x60, 0xAB, 0x60, 0x05, 0x52, // MSTORE(5, 0xAB)
+        0x60, 0x60, 0x51, 0x50, // MLOAD(96) -> grows 96..128, POP
+        0x60, 0x80, 0x5F, 0xF3, // RETURN(0, 128)
+    };
+    var prog = (try compiler.compile(allocator, &code, .{})).?;
+    defer prog.deinit();
+
+    var mem_buf: [4096]u8 align(32) = @splat(0xEE); // poisoned bytes must be zeroed on expansion!
+    var frame: root.Frame = undefined;
+    frame.init(100_000, &.{}, &helpers);
+    defer {
+        frame.ctx.memory_ptr = null;
+        frame.ctx.memory_cap = 0;
+        frame.deinit();
+    }
+    frame.ctx.memory_ptr = &mem_buf;
+    frame.ctx.memory_cap = mem_buf.len;
+    frame.ctx.memory_len = 0;
+    frame.ctx.memory_cost = 0;
+
+    try std.testing.expectEqual(root.ExitCode.return_ok, prog.run(&frame.ctx));
+    try std.testing.expectEqual(@as(usize, 128), frame.ctx.memory_len);
+    // Exact quadratic cost for 4 words = 3*4 + (16 >> 9) = 12
+    try std.testing.expectEqual(@as(u64, 12), frame.ctx.memory_cost);
+    // Zero-filled region [96..128) must be all zeros (not 0xEE poison!)
+    try std.testing.expect(std.mem.allEqual(u8, mem_buf[96..128], 0));
+    // MSTORE(0x40, 0x80) wrote 0x80 at byte 95
+    try std.testing.expectEqual(@as(u8, 0x80), mem_buf[0x5F]);
+    // MSTORE(5, 0xAB) wrote 0xAB at byte 36
+    try std.testing.expectEqual(@as(u8, 0xAB), mem_buf[36]);
 }

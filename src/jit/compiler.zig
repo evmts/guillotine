@@ -187,12 +187,24 @@ pub const Assembly = struct {
 pub const AssembleError = error{ OutOfMemory, ImmediateOutOfRange, UnsupportedOpcode, UnboundLabel };
 pub const CompileError = AssembleError || jit_mem.Error;
 
-const Built = struct {
+pub const Built = struct {
     native_len: usize,
     uses_keccak: bool,
     uses_frame_env: bool,
     uses_tx_env: bool,
     env_mask: analysis.EnvMask,
+};
+
+/// Unmapped machine code produced for the host CPU architecture, ready to be
+/// copied into an `ExecPool` on the owning thread.
+pub const NativeBytes = struct {
+    code: []u8,
+    built: Built,
+
+    pub fn deinit(self: *NativeBytes, allocator: std.mem.Allocator) void {
+        if (self.code.len != 0) allocator.free(self.code);
+        self.code = &.{};
+    }
 };
 
 /// Analyzes `code` and fills `cg` with machine code. Returns null when the
@@ -238,6 +250,7 @@ pub fn assembleWithKinds(
     var cg = codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
+    cg.inline_return = options.inline_return;
     const built = (try build(code, &an, &cg)) orelse return null;
     return .{
         .words = try cg.e.words.toOwnedSlice(allocator),
@@ -317,6 +330,7 @@ pub fn assembleX86_64WithKinds(
     var cg = x86_64_codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
+    cg.inline_return = options.inline_return;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
     return .{
         .code = try cg.e.buf.toOwnedSlice(allocator),
@@ -327,7 +341,7 @@ pub fn assembleX86_64WithKinds(
 }
 
 /// Maps finished machine code and wraps it as a `Program`.
-fn mapProgram(machine_code: []const u8, built: Built, options: Options, pool: ?*jit_mem.ExecPool) CompileError!Program {
+pub fn mapProgram(machine_code: []const u8, built: Built, options: Options, pool: ?*jit_mem.ExecPool) CompileError!Program {
     var mem = if (pool) |p| try p.create(machine_code) else try jit_mem.ExecMemory.create(machine_code);
     errdefer mem.deinit();
     return .{
@@ -342,6 +356,57 @@ fn mapProgram(machine_code: []const u8, built: Built, options: Options, pool: ?*
     };
 }
 
+/// Compiles `code` for the host CPU architecture into a heap-owned byte buffer
+/// using `scratch` for temporary allocations. Pure CPU work: safe to run on
+/// background worker threads without touching executable memory mappings.
+pub fn assembleNativeBytes(
+    out_allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+) AssembleError!?NativeBytes {
+    if (comptime !native_supported) return null;
+    return switch (comptime builtin.cpu.arch) {
+        .aarch64 => assembleNativeAarch64(out_allocator, scratch, code, options),
+        .x86_64 => assembleNativeX86_64(out_allocator, scratch, code, options),
+        else => null,
+    };
+}
+
+fn assembleNativeAarch64(
+    out_allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+) AssembleError!?NativeBytes {
+    const kinds = analysis.kindTable(options);
+    var an: analysis.Analysis = .{};
+    defer an.deinit(scratch);
+    var cg = codegen.Codegen.init(scratch, code, &kinds, &an, options.exp_byte_gas);
+    defer cg.deinit();
+    cg.count_budget = options.instruction_budget;
+    cg.inline_return = options.inline_return;
+    const built = (try build(code, &an, &cg)) orelse return null;
+    return .{ .code = try out_allocator.dupe(u8, cg.e.bytes()), .built = built };
+}
+
+fn assembleNativeX86_64(
+    out_allocator: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+) AssembleError!?NativeBytes {
+    const kinds = analysis.kindTable(options);
+    var an: analysis.Analysis = .{};
+    defer an.deinit(scratch);
+    var cg = x86_64_codegen.Codegen.init(scratch, code, &kinds, &an, options.exp_byte_gas);
+    defer cg.deinit();
+    cg.count_budget = options.instruction_budget;
+    cg.inline_return = options.inline_return;
+    const built = (try buildX86_64(code, &an, &cg)) orelse return null;
+    return .{ .code = try out_allocator.dupe(u8, cg.e.bytes()), .built = built };
+}
+
 fn compileAarch64(
     allocator: std.mem.Allocator,
     code: []const u8,
@@ -354,6 +419,7 @@ fn compileAarch64(
     var cg = codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
+    cg.inline_return = options.inline_return;
     const built = (try build(code, &an, &cg)) orelse return null;
     return try mapProgram(cg.e.bytes(), built, options, pool);
 }
@@ -370,6 +436,7 @@ fn compileX86_64(
     var cg = x86_64_codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
+    cg.inline_return = options.inline_return;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
     return try mapProgram(cg.e.bytes(), built, options, pool);
 }

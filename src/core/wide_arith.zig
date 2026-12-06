@@ -305,7 +305,7 @@ pub inline fn recip2by1(d: u64) u64 {
 
 /// Exact `(hi * 2^64 + lo) / d` with `hi < d` and normalized `d >= 2^63`,
 /// using `d_inv = recip2by1(d)` (zero hardware divisions; Möller-Granlund Algorithm 4).
-inline fn divWidePreinv(hi: u64, lo: u64, d: u64, d_inv: u64, rem_out: *u64) u64 {
+pub inline fn divWidePreinv(hi: u64, lo: u64, d: u64, d_inv: u64, rem_out: *u64) u64 {
     const prod: u128 = @as(u128, hi) * d_inv + ((@as(u128, hi) << 64) | lo);
     var q1: u64 = @truncate(prod >> 64);
     const q0: u64 = @truncate(prod);
@@ -374,26 +374,20 @@ inline fn rem512Step4(un: *[9]u64, vn: [4]u64, d_inv: u64, j: usize) void {
     }
 }
 
-/// Unrolled remainder of a 512-bit value modulo a 4-limb (193..256-bit) divisor.
-pub fn rem512By4Limbs(u: [8]u64, v: [4]u64) u256 {
+/// Unrolled remainder of a 512-bit value modulo a pre-normalized 4-limb divisor `(vn, d_inv, shift)`.
+pub fn rem512By4LimbsPrecomp(u: [8]u64, vn: [4]u64, d_inv: u64, s: u6) u256 {
     var m: usize = 8;
     while (m > 4 and u[m - 1] == 0) m -= 1;
-    const s = @clz(v[3]);
-    var vn: [4]u64 = v;
     var un: [9]u64 = @splat(0);
     if (s == 0) {
         inline for (0..8) |i| un[i] = u[i];
     } else {
-        const left: u6 = @intCast(s);
         const right: u6 = @intCast(64 - @as(usize, s));
-        vn[0] = v[0] << left;
-        inline for (1..4) |i| vn[i] = (v[i] << left) | (v[i - 1] >> right);
-        un[0] = u[0] << left;
-        inline for (1..8) |i| un[i] = (u[i] << left) | (u[i - 1] >> right);
+        un[0] = u[0] << s;
+        inline for (1..8) |i| un[i] = (u[i] << s) | (u[i - 1] >> right);
         un[8] = u[7] >> right;
     }
 
-    const d_inv = recip2by1(vn[3]);
     var j: usize = m - 4;
     while (true) {
         rem512Step4(&un, vn, d_inv, j);
@@ -405,11 +399,23 @@ pub fn rem512By4Limbs(u: [8]u64, v: [4]u64) u256 {
     if (s == 0) {
         inline for (0..4) |i| r[i] = un[i];
     } else {
-        const right: u6 = @intCast(s);
         const left: u6 = @intCast(64 - @as(usize, s));
-        inline for (0..4) |i| r[i] = (un[i] >> right) | (un[i + 1] << left);
+        inline for (0..4) |i| r[i] = (un[i] >> s) | (un[i + 1] << left);
     }
     return fromLimbs(r);
+}
+
+/// Unrolled remainder of a 512-bit value modulo a 4-limb (193..256-bit) divisor.
+pub fn rem512By4Limbs(u: [8]u64, v: [4]u64) u256 {
+    const s: u6 = @intCast(@clz(v[3]));
+    var vn: [4]u64 = v;
+    if (s != 0) {
+        const right: u6 = @intCast(64 - @as(usize, s));
+        vn[0] = v[0] << s;
+        inline for (1..4) |i| vn[i] = (v[i] << s) | (v[i - 1] >> right);
+    }
+    const d_inv = recip2by1(vn[3]);
+    return rem512By4LimbsPrecomp(u, vn, d_inv, s);
 }
 
 /// `(a * b) % modulus` over the 512-bit product, or 0 when `modulus` is 0.
@@ -433,10 +439,12 @@ pub inline fn mulmod(a: u256, b: u256, modulus: u256) u256 {
     const wide = @as(u512, a) * b;
     if (wide < modulus) return @truncate(wide);
     if ((wide >> 256) == 0) return rem(@truncate(wide), modulus);
+    const mod_limbs = toLimbs(modulus);
+    if (mod_limbs[3] != 0) {
+        return @import("barrett_mulmod.zig").mulmod4Limbs(a, b, wide, modulus);
+    }
     var product: [8]u64 = undefined;
     inline for (0..8) |i| product[i] = @truncate(wide >> (64 * i));
-    const mod_limbs = toLimbs(modulus);
-    if (mod_limbs[3] != 0) return rem512By4Limbs(product, mod_limbs);
     var q: [8]u64 = undefined;
     return fromLimbs(W.divRemOpts(8, 4, false, true, product, mod_limbs, &q));
 }

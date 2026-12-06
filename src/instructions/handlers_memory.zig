@@ -27,6 +27,7 @@ pub fn Handlers(FrameType: type) type {
         const mload_general_handler = handler_abi.wrap(FrameType, mload_general);
         const mstore_general_handler = handler_abi.wrap(FrameType, mstore_general);
         const mstore8_general_handler = handler_abi.wrap(FrameType, mstore8_general);
+        const mcopy_general_handler = handler_abi.wrap(FrameType, mcopy_general);
 
         /// MLOAD opcode (0x51) - Load word from memory.
         pub fn mload(
@@ -353,9 +354,60 @@ pub fn Handlers(FrameType: type) type {
         }
 
         /// MCOPY opcode (0x5e) - Memory copy operation (EIP-5656).
-        /// Copies memory from one location to another.
-        /// Stack order per EIP-5656: [dest, src, length] (same as CALLDATACOPY)
-        pub fn mcopy(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
+        /// Native preserve_none fast path for zero-length and in-bounds copies;
+        /// tail-calls `mcopy_general_handler` when memory must expand or on errors.
+        pub fn mcopy(
+            self: *FrameType,
+            cursor: [*]const Dispatch.Item,
+            sp: [*]WordType,
+            gas: FrameType.GasType,
+            t0: u64,
+            t1: u64,
+            t2: u64,
+            t3: u64,
+        ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+            var s = N.StackView.init(sp, t0, t1, t2, t3);
+            const dest_word = s.peek_unsafe();
+            const src_word = s.sp[1];
+            const size_word = s.sp[2];
+            if (size_word == 0) {
+                N.before(self, .MCOPY, cursor, s, gas);
+                _ = s.pop_unsafe();
+                _ = s.pop_unsafe();
+                _ = s.pop_unsafe();
+                return N.next(self, .MCOPY, cursor, s, gas);
+            }
+            if (comptime FrameType.Memory.is_flat) {
+                const mem_len = self.memory.flat.len;
+                if (size_word <= mem_len) {
+                    const count: usize = @intCast(size_word);
+                    const max_off = mem_len - count;
+                    if (dest_word <= max_off and src_word <= max_off) {
+                        const dest: usize = @intCast(dest_word);
+                        const src: usize = @intCast(src_word);
+                        const copy_gas: u64 = ((@as(u64, count) + 31) >> 5) * GasConstants.CopyGas;
+                        const gas_after_opt: ?FrameType.GasType = if (comptime FrameType.gas_checks_disabled)
+                            gas
+                        else
+                            verified_ops.chargeGasChecked(FrameType.GasType, gas, copy_gas);
+                        if (gas_after_opt) |gas_after| {
+                            @branchHint(.likely);
+                            N.before(self, .MCOPY, cursor, s, gas);
+                            _ = s.pop_unsafe();
+                            _ = s.pop_unsafe();
+                            _ = s.pop_unsafe();
+                            const bytes = self.memory.flat.data;
+                            @memmove(bytes[dest..][0..count], bytes[src..][0..count]);
+                            return N.next(self, .MCOPY, cursor, s, gas_after);
+                        }
+                    }
+                }
+            }
+            return @call(handler_abi.tail_mod, mcopy_general_handler, .{ self, cursor, sp, gas, t0, t1, t2, t3 });
+        }
+
+        /// General MCOPY path: handles memory expansion, non-flat memory, and error reporting.
+        fn mcopy_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
             self.beforeInstruction(.MCOPY, cursor);
             self.validateOpcodeHandler(.MCOPY, cursor);
             const dest_offset = self.stack.pop_unsafe(); // Top of stack (dest)

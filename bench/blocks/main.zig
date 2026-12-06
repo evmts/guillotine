@@ -34,6 +34,18 @@ pub const JitEvmConfig = blk: {
     break :blk config;
 };
 pub const JitEvmType = evm.Evm(JitEvmConfig);
+const KcEvmConfig = blk: {
+    var config = EvmConfig;
+    config.enable_keccak_cache = true;
+    break :blk config;
+};
+const KcEvmType = evm.Evm(KcEvmConfig);
+const JitKcEvmConfig = blk: {
+    var config = JitEvmConfig;
+    config.enable_keccak_cache = true;
+    break :blk config;
+};
+const JitKcEvmType = evm.Evm(JitKcEvmConfig);
 const NoFusionEvmConfig = blk: {
     var config = EvmConfig;
     config.enable_fusion = false;
@@ -61,6 +73,8 @@ fn WorkerEvmOf(comptime base: evm.EvmConfig) type {
 }
 pub const WorkerEvm = WorkerEvmOf(EvmConfig);
 pub const JitWorkerEvm = WorkerEvmOf(JitEvmConfig);
+const KcWorkerEvm = WorkerEvmOf(KcEvmConfig);
+const JitKcWorkerEvm = WorkerEvmOf(JitKcEvmConfig);
 const NoFusionWorkerEvm = WorkerEvmOf(NoFusionEvmConfig);
 const Tier1OnlyWorkerEvm = WorkerEvmOf(Tier1OnlyEvmConfig);
 
@@ -74,6 +88,9 @@ pub const JitRuntimeConfig = struct {
     gas_per_byte: u64 = JitEvmConfig.jit_gas_per_byte,
     ski_mult_x10: u32 = JitEvmConfig.jit_ski_mult_x10,
     compile_floor_bytes: u32 = JitEvmConfig.jit_compile_floor_bytes,
+    bg_workers: u8 = 0,
+    max_code_bytes: usize = 0,
+    gas_weight_shift: u6 = 0,
 };
 
 /// Give a JIT-enabled `vm` its compiled-program cache with the runtime admission
@@ -94,6 +111,9 @@ pub fn configureJitEx(comptime Vm: type, vm: *Vm, cfg: JitRuntimeConfig) !void {
         .gas_per_byte = cfg.gas_per_byte,
         .ski_mult_x10 = cfg.ski_mult_x10,
         .compile_floor_bytes = cfg.compile_floor_bytes,
+        .max_code_bytes = cfg.max_code_bytes,
+        .bg_workers = cfg.bg_workers,
+        .gas_weight_shift = cfg.gas_weight_shift,
         .options = Bridge.options,
         // The database stores code under its keccak256.
         .content_addressed = true,
@@ -316,6 +336,10 @@ pub const CliOpts = struct {
     jit_cfg: JitRuntimeConfig = .{},
     jit_mode_explicit: bool = false,
     jit_min_bytes_explicit: bool = false,
+    /// Maximum native JIT code bytes retained in MiB (for summary reporting).
+    jit_max_mb: usize = 0,
+    /// Opt-in Keccak-256 memoization cache (off by default for fair Keccak-OFF runs).
+    keccak_cache: bool = false,
     /// Disable bytecode fusion optimizations (interpreter ablation).
     no_fusion: bool = false,
     /// Disable Tier 0 cold baseline interpreter (always compile Tier 1 dispatch).
@@ -491,6 +515,25 @@ fn parseCli(args: []const []const u8) !CliOpts {
             if (i >= args.len) return error.MissingArgument;
             opts.jit_cfg.compile_floor_bytes = try std.fmt.parseInt(u32, args[i], 10);
             opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-bg-workers")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.bg_workers = try std.fmt.parseInt(u8, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-max-mb")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            const mb = try std.fmt.parseInt(usize, args[i], 10);
+            opts.jit_cfg.max_code_bytes = std.math.mul(usize, mb, 1024 * 1024) catch return error.InvalidArgument;
+            opts.jit_max_mb = mb;
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-gas-shift")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.gas_weight_shift = try std.fmt.parseInt(u6, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--keccak-cache")) {
+            opts.keccak_cache = true;
         } else if (std.mem.eql(u8, a, "--no-fusion")) {
             opts.no_fusion = true;
         } else if (std.mem.eql(u8, a, "--no-tier0")) {
@@ -504,6 +547,12 @@ fn parseCli(args: []const []const u8) !CliOpts {
         }
     }
     if (opts.iterations == 0) return error.NoIterations;
+    if ((opts.jit or opts.keccak_cache) and (opts.no_fusion or opts.no_tier0)) {
+        return error.UnsupportedOptionCombination;
+    }
+    if (opts.no_fusion and opts.no_tier0) {
+        return error.UnsupportedOptionCombination;
+    }
     return opts;
 }
 
@@ -765,7 +814,7 @@ pub fn executeOneTx(
     var gas_left: u64 = 0;
     message: {
         if (tx.to) |to| {
-            if (tx.input.len == 0 and tx.access_list.len == 0 and tx.authorizations.len == 0) {
+            if (tx.authorizations.len == 0) {
                 if (try vm.plainTransfer(tx.from, to, tx.value, execution_gas)) |result| {
                     success = result.success;
                     gas_left = result.gas_left;
@@ -1192,36 +1241,155 @@ fn prewarmWorkers(
     if (job.failure) |err| return err;
 }
 
-fn verifyState(expected: *const evm.Database, actual: *const evm.Database) !void {
+fn writeStateMismatch(io: std.Io, expected: *const evm.Database, actual: *const evm.Database) !void {
+    var buf: [4096]u8 = undefined;
+    var stderr = std.Io.File.stderr().writer(io, &buf);
+    const w = &stderr.interface;
+    try w.print(
+        "PostStateMismatch counts: accounts={d}/{d} storage={d}/{d} code={d}/{d} delegations={d}/{d} transient={d}/{d}\n",
+        .{
+            actual.accounts.count(),           expected.accounts.count(),
+            actual.storage.count(),            expected.storage.count(),
+            actual.code_storage.count(),       expected.code_storage.count(),
+            actual.delegation_targets.count(), expected.delegation_targets.count(),
+            actual.transient_storage.count(),  expected.transient_storage.count(),
+        },
+    );
+    var shown: usize = 0;
+    var accounts = expected.accounts.iterator();
+    while (accounts.next()) |entry| {
+        if (shown >= 5) break;
+        const got = actual.accounts.get(entry.key_ptr.*);
+        if (got == null or !std.meta.eql(got.?, entry.value_ptr.*)) {
+            try w.print("  account diff {x}: exp={any} got={any}\n", .{ entry.key_ptr.*, entry.value_ptr.*, got });
+            shown += 1;
+        }
+    }
+    var extra_acc = actual.accounts.iterator();
+    while (extra_acc.next()) |entry| {
+        if (shown >= 10) break;
+        if (expected.accounts.get(entry.key_ptr.*) == null) {
+            try w.print("  account extra in actual {x}: {any}\n", .{ entry.key_ptr.*, entry.value_ptr.* });
+            shown += 1;
+        }
+    }
+    var slots = expected.storage.iterator();
+    while (slots.next()) |entry| {
+        if (shown >= 15) break;
+        const got = actual.storage.get(entry.key_ptr.*);
+        if (got == null or got.? != entry.value_ptr.*) {
+            try w.print("  storage diff addr={x} slot={x}: exp={x} got={any}\n", .{ entry.key_ptr.address, entry.key_ptr.key, entry.value_ptr.*, got });
+            shown += 1;
+        }
+    }
+    var extra_slots = actual.storage.iterator();
+    while (extra_slots.next()) |entry| {
+        if (shown >= 20) break;
+        if (expected.storage.get(entry.key_ptr.*) == null) {
+            try w.print("  storage extra in actual addr={x} slot={x}: val={x}\n", .{ entry.key_ptr.address, entry.key_ptr.key, entry.value_ptr.* });
+            shown += 1;
+        }
+    }
+    var delegations = expected.delegation_targets.iterator();
+    while (delegations.next()) |entry| {
+        if (shown >= 25) break;
+        const got = actual.delegation_targets.get(entry.key_ptr.*);
+        if (got == null or !std.mem.eql(u8, &got.?, entry.value_ptr)) {
+            try w.print("  delegation diff {x}: exp={x} got={any}\n", .{ entry.key_ptr.*, entry.value_ptr.*, got });
+            shown += 1;
+        }
+    }
+    var codes = expected.code_storage.iterator();
+    while (codes.next()) |entry| {
+        if (shown >= 30) break;
+        const got = actual.code_storage.get(entry.key_ptr.*);
+        if (got == null or !std.mem.eql(u8, got.?, entry.value_ptr.*)) {
+            try w.print("  code diff hash={x}: exp_len={d} got_present={}\n", .{ entry.key_ptr.*, entry.value_ptr.len, got != null });
+            shown += 1;
+        }
+    }
+    var transient = expected.transient_storage.iterator();
+    while (transient.next()) |entry| {
+        if (shown >= 35) break;
+        const got = actual.transient_storage.get(entry.key_ptr.*);
+        if (got == null or got.? != entry.value_ptr.*) {
+            try w.print("  transient diff addr={x} slot={x}: exp={x} got={any}\n", .{ entry.key_ptr.address, entry.key_ptr.key, entry.value_ptr.*, got });
+            shown += 1;
+        }
+    }
+    try w.flush();
+}
+
+fn logStateMismatch(io: std.Io, expected: *const evm.Database, actual: *const evm.Database) void {
+    writeStateMismatch(io, expected, actual) catch |err| {
+        std.log.err("failed to write PostStateMismatch diagnostics: {s}", .{@errorName(err)});
+    };
+}
+
+fn verifyState(io: std.Io, expected: *const evm.Database, actual: *const evm.Database) !void {
     if (actual.accounts.count() != expected.accounts.count() or
         actual.storage.count() != expected.storage.count() or
         actual.code_storage.count() != expected.code_storage.count() or
         actual.delegation_targets.count() != expected.delegation_targets.count() or
-        actual.transient_storage.count() != expected.transient_storage.count()) return error.PostStateMismatch;
+        actual.transient_storage.count() != expected.transient_storage.count())
+    {
+        logStateMismatch(io, expected, actual);
+        return error.PostStateMismatch;
+    }
     var delegations = expected.delegation_targets.iterator();
     while (delegations.next()) |entry| {
-        const target = actual.delegation_targets.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
-        if (!std.mem.eql(u8, &target, entry.value_ptr)) return error.PostStateMismatch;
+        const target = actual.delegation_targets.get(entry.key_ptr.*) orelse {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        };
+        if (!std.mem.eql(u8, &target, entry.value_ptr)) {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        }
     }
     var transient = expected.transient_storage.iterator();
     while (transient.next()) |entry| {
-        const value = actual.transient_storage.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
-        if (value != entry.value_ptr.*) return error.PostStateMismatch;
+        const value = actual.transient_storage.get(entry.key_ptr.*) orelse {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        };
+        if (value != entry.value_ptr.*) {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        }
     }
     var accounts = expected.accounts.iterator();
     while (accounts.next()) |entry| {
-        const account = actual.accounts.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
-        if (!std.meta.eql(account, entry.value_ptr.*)) return error.PostStateMismatch;
+        const account = actual.accounts.get(entry.key_ptr.*) orelse {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        };
+        if (!std.meta.eql(account, entry.value_ptr.*)) {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        }
     }
     var slots = expected.storage.iterator();
     while (slots.next()) |entry| {
-        const value = actual.storage.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
-        if (value != entry.value_ptr.*) return error.PostStateMismatch;
+        const value = actual.storage.get(entry.key_ptr.*) orelse {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        };
+        if (value != entry.value_ptr.*) {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        }
     }
     var codes = expected.code_storage.iterator();
     while (codes.next()) |entry| {
-        const code = actual.code_storage.get(entry.key_ptr.*) orelse return error.PostStateMismatch;
-        if (!std.mem.eql(u8, code, entry.value_ptr.*)) return error.PostStateMismatch;
+        const code = actual.code_storage.get(entry.key_ptr.*) orelse {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        };
+        if (!std.mem.eql(u8, code, entry.value_ptr.*)) {
+            logStateMismatch(io, expected, actual);
+            return error.PostStateMismatch;
+        }
     }
 }
 
@@ -1366,8 +1534,12 @@ const WorkerCtx = struct {
 };
 
 fn workerEntry(ctx: *WorkerCtx) void {
-    const result = if (ctx.opts.jit)
+    const result = if (ctx.opts.jit and ctx.opts.keccak_cache)
+        runBenchOnLargeStack(JitKcEvmType, JitKcWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+    else if (ctx.opts.jit)
         runBenchOnLargeStack(JitEvmType, JitWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
+    else if (ctx.opts.keccak_cache)
+        runBenchOnLargeStack(KcEvmType, KcWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
     else if (ctx.opts.no_fusion)
         runBenchOnLargeStack(NoFusionEvmType, NoFusionWorkerEvm, ctx.io, ctx.opts, ctx.bundle)
     else if (ctx.opts.no_tier0)
@@ -1500,7 +1672,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         vm.database = &db;
         const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (w == 0) opts.verbose_mismatches else 0);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
-        if (workers.len > 1) try verifyState(&oracle, &db);
+        if (workers.len > 1) try verifyState(io, &oracle, &db);
         if (w == 0) {
             cold_stats = st;
             have_cold = true;
@@ -1529,7 +1701,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         vm.database = &db;
         const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
-        if (workers.len > 1) try verifyState(&oracle, &db);
+        if (workers.len > 1) try verifyState(io, &oracle, &db);
         times_ns[iter] = st.elapsed_ns;
         last_stats = st;
         vm.database = &dummy_db;
@@ -1572,6 +1744,8 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         var compiles: u64 = if (vm.jit_bridge.cache) |*c| c.compiles else 0;
         var jit_evictions: u64 = if (vm.jit_bridge.cache) |*c| c.evictions else 0;
         var rejects: u64 = if (vm.jit_bridge.cache) |*c| c.admission_rejects else 0;
+        var active_bg: usize = if (vm.jit_bridge.cache) |*c| c.active_bg_workers else 0;
+        var async_failures: u64 = if (vm.jit_bridge.cache) |*c| c.async_compile_failures else 0;
         for (workers) |slot| {
             if (slot) |worker| {
                 jit.native_frames += worker.jit_bridge.stats.native_frames;
@@ -1583,14 +1757,20 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
                     compiles += c.compiles;
                     jit_evictions += c.evictions;
                     rejects += c.admission_rejects;
+                    active_bg = @max(active_bg, c.active_bg_workers);
+                    async_failures += c.async_compile_failures;
                 }
             }
         }
-        try out.print("Tier 2 JIT: mode={s} cap={d} threshold={d} min_bytes={d} compiled={d} compiles={d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
+        try out.print("Tier 2 JIT: mode={s} cap={d} threshold={d} min_bytes={d} bg_workers={d} max_mb={d} gas_shift={d} keccak_cache={} compiled={d} compiles={d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
             @tagName(if (opts.jit_cfg.threshold <= 1) evm.jit.AdmissionPolicy.call_count else opts.jit_cfg.admission),
             opts.jit_cfg.capacity,
             @max(opts.jit_cfg.threshold, 1),
             if (opts.jit_cfg.threshold <= 1) @as(u32, 0) else opts.jit_cfg.min_code_bytes,
+            active_bg,
+            opts.jit_max_mb,
+            opts.jit_cfg.gas_weight_shift,
+            opts.keccak_cache,
             compiled_count,
             compiles,
             jit_evictions,
@@ -1598,7 +1778,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
             jit.native_frames,
             jit.interpreted_frames,
             jit.unhashed_frames,
-            jit.compile_failures,
+            jit.compile_failures + async_failures,
         });
     }
     if (pool != null) {
@@ -1625,6 +1805,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         \\Transactions: {d} (exact status+gas match: {d}/{d}, status: {d}/{d}, gas: {d}/{d})
         \\Total gas:    {d} (expected mainnet: {d})
         \\Cold run:     {d:.2} ms ({d:.2} MGas/s)
+        \\RealWarm 2H:  {d:.2} ms ({d:.2} MGas/s)
         \\Warm median:  {d:.2} ms ({d:.2} ms/block, {d:.2} MGas/s, {d:.0} tx/s)
         \\Warm mean:    {d:.2} ms (min: {d:.2} ms, iters={d}, warmup={d})
         \\
@@ -1647,6 +1828,8 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         last_stats.expected_gas_total,
         cold_ms,
         (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(if (have_cold) cold_stats.elapsed_ns else median_ns)),
+        realistic_warm_ms,
+        realistic_warm_mgas,
         median_ms,
         ms_per_block,
         mgas_per_sec,

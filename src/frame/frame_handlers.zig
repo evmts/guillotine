@@ -151,7 +151,7 @@ pub fn getOpcodeHandlers(
     h[@backingInt(Opcode.JUMPI)] = &JumpHandlers.jumpi;
     h[@backingInt(Opcode.PC)] = &ContextHandlers.pc;
     h[@backingInt(Opcode.MSIZE)] = &MemoryHandlers.msize;
-    h[@backingInt(Opcode.MCOPY)] = handler_abi.wrap(FrameType, MemoryHandlers.mcopy);
+    h[@backingInt(Opcode.MCOPY)] = &MemoryHandlers.mcopy;
     h[@backingInt(Opcode.GAS)] = &ContextHandlers.gas;
     h[@backingInt(Opcode.JUMPDEST)] = &JumpHandlers.jumpdest;
     h[@backingInt(Opcode.TLOAD)] = &StorageHandlers.tload;

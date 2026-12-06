@@ -18,11 +18,13 @@
 //! so the code is position independent.
 //!
 //! Register map inside a compiled function (all pinned ones callee-saved):
-//!   r12 ctx  r13 EVM stack top  r14 gas  r15 helpers table
-//!   rbp instruction budget  rbx scratch (saved)
-//!   rax rcx rdx rsi rdi r8-r11 scratch; rdi rsi rdx rcx carry helper arguments.
-//! The prologue pushes six registers and 8 bytes of padding, so rsp is
-//! 16-byte aligned at every helper call.
+//!   r12 ctx  r13 EVM stack top  r14 gas
+//!   rbp instruction budget (allocatable when `!count_budget`)
+//!   rbx, r15 allocatable callee-saved GPRs; r8-r11, rsi, rdi allocatable caller-saved GPRs
+//!   rax rcx rdx scratch; rdi rsi rdx rcx carry helper arguments.
+//! The prologue pushes six registers and reserves a 16-byte scratch frame
+//! `[rsp+0..15]` (with 8 bytes of alignment padding), so rsp is 16-byte
+//! aligned at every helper call.
 
 const std = @import("std");
 const root = @import("root.zig");
@@ -70,8 +72,8 @@ pub const MemSlowStub = struct {
     val_op: lower.Operand,
     dest: i32,
     dest_regs: ?[4]x86.Reg = null,
-    rejoin_store: ?Label = null,
     rem_gas: u64 = 0,
+    rejoin_op: ?Label = null,
     post_shift: ?PostShift = null,
     post_mask: ?PostMask = null,
 };
@@ -106,6 +108,7 @@ pub const McopySlowStub = struct {
 pub const Routine = enum(u8) {
     mem_gas,
     mem_nogas,
+    mem_grow,
     binary,
     mul4x4,
 
@@ -113,6 +116,7 @@ pub const Routine = enum(u8) {
         return switch (self) {
             .mem_gas => Codegen.routine_mem_gas,
             .mem_nogas => Codegen.routine_mem_nogas,
+            .mem_grow => Codegen.routine_mem_grow,
             .binary => Codegen.routine_binary,
             .mul4x4 => Codegen.routine_mul4x4,
         };
@@ -148,6 +152,8 @@ pub const Codegen = struct {
     exp_byte_gas: u8,
     /// Charge every block against the instruction budget.
     count_budget: bool = true,
+    /// Inline RETURN/REVERT when size is 0 or in-bounds, bypassing `helpers.ret`.
+    inline_return: bool = false,
     /// Byte offset of each label, or `unbound`. Block `i` owns label
     /// `fixed_labels + i`; labels after the blocks are local.
     labels: std.ArrayList(u32) = .empty,
@@ -198,9 +204,10 @@ pub const Codegen = struct {
     pub const exit_budget: Label = 8;
     pub const routine_mem_gas: Label = 9;
     pub const routine_mem_nogas: Label = 10;
-    pub const routine_binary: Label = 11;
-    pub const routine_mul4x4: Label = 12;
-    const fixed_labels = 13;
+    pub const routine_mem_grow: Label = 11;
+    pub const routine_binary: Label = 12;
+    pub const routine_mul4x4: Label = 13;
+    const fixed_labels = 14;
     const routine_count = @typeInfo(Routine).@"enum".field_names.len;
 
     /// `an` may still be empty; it must be analyzed before `generate`.
@@ -318,7 +325,6 @@ pub const Codegen = struct {
         try e.movRR(R.ctx, .rdi);
         try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
-        try e.load(R.helpers, R.ctx, ctxOffset("helpers"));
         if (self.count_budget) try e.load(R.budget, R.ctx, ctxOffset("instruction_budget"));
     }
 
@@ -370,7 +376,8 @@ pub const Codegen = struct {
         try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
         try e.movRR(.rdi, R.ctx);
         if (arg) |value| try e.movImm(.rsi, value);
-        try e.callMem(R.helpers, offset);
+        try e.load(.rax, R.ctx, ctxOffset("helpers"));
+        try e.callMem(.rax, offset);
         try e.load(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.load(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.testRR32(.rax, .rax);
@@ -391,7 +398,8 @@ pub const Codegen = struct {
         const shape = instr.shape();
         try self.st.flush();
         try self.st.sync();
-        try e.load(.rax, R.helpers, shape.helper);
+        try e.load(.rax, R.ctx, ctxOffset("helpers"));
+        try e.load(.rax, .rax, shape.helper);
         try e.testRR(.rax, .rax);
         try self.jcc(.e, exit_budget);
         try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
@@ -452,7 +460,7 @@ pub const Codegen = struct {
             }
             return .{ .label = blockLabel(index), .carry = 0 };
         }
-        if (blk.min_stack == 0 and blk.max_growth == 0 and bounds_ok) {
+        if (bounds_ok) {
             return .{ .label = checkedLabel(index), .carry = 0 };
         }
         return .{ .label = blockLabel(index), .carry = 0 };
@@ -489,6 +497,14 @@ pub const Codegen = struct {
         try self.jcc(cond, entry);
     }
 
+    fn hasHeaderStub(self: *const Codegen, index: usize) bool {
+        const blocks = self.an.blocks.items;
+        const block = blocks[index];
+        if (self.x86Carry(block) > 0) return true;
+        const falls_in = index > 0 and blocks[index - 1].falls_through;
+        return block.is_dest and !falls_in and (block.min_stack > 0 or block.max_growth > 0);
+    }
+
     fn emitBlock(self: *Codegen, index: usize) Error!void {
         const e = &self.e;
         const blocks = self.an.blocks.items;
@@ -501,13 +517,15 @@ pub const Codegen = struct {
         const prev_fell_into_carry = self.fell_into_carry;
         self.fell_into_carry = false;
         const hdr_carry = self.x86Carry(block);
-        if (!continues and hdr_carry > 0) {
+        const falls_in = index > 0 and blocks[index - 1].falls_through;
+        const split_checked = !continues and self.hasHeaderStub(index);
+        if (split_checked) {
             self.known_mem_bound = self.entry_mem_bound;
             if (continues_cfg) {
                 try self.st.flush();
                 try self.st.sync();
             }
-            if (index > 0 and blocks[index - 1].falls_through and !prev_fell_into_carry) {
+            if (falls_in and !prev_fell_into_carry) {
                 try self.jmp(blockLabel(index));
             }
             self.bind(checkedLabel(index));
@@ -714,7 +732,7 @@ pub const Codegen = struct {
             },
             .mcopy => try lower.mcopy(self, helper),
             .host, .host_exit => try self.emitHost(instr),
-            .stop, .invalid, .jumpdest, .ret, .revert, .jump, .jumpi => try self.emitControl(instr.kind),
+            .stop, .invalid, .jumpdest, .ret, .revert, .jump, .jumpi => try self.emitControl(instr),
             .unsupported => return error.UnsupportedOpcode,
         }
         return instr.next();
@@ -864,9 +882,9 @@ pub const Codegen = struct {
         return pc;
     }
 
-    fn emitControl(self: *Codegen, kind: Kind) Error!void {
+    fn emitControl(self: *Codegen, instr: Instr) Error!void {
         const st = &self.st;
-        switch (kind) {
+        switch (instr.kind) {
             .stop => {
                 try st.flush();
                 try st.sync();
@@ -874,13 +892,9 @@ pub const Codegen = struct {
             },
             .invalid => try self.jmp(exit_invalid_opcode),
             .jumpdest => {},
-            .ret, .revert => {
-                const revert = kind == .revert;
-                try self.ctxCall(helperOffset("ret"), @intFromBool(revert), 2, 0);
-                try self.exitWith(if (revert) .revert else .return_ok);
-            },
+            .ret, .revert => try self.emitReturn(instr.kind == .revert),
             .jump => {
-                const dest = try st.known(0);
+                const dest = (try st.known(0)) orelse self.an.resolvedTarget(instr.pc);
                 if (dest) |target| {
                     try st.drop(1);
                     const res = self.resolveStaticTarget(target);
@@ -898,9 +912,85 @@ pub const Codegen = struct {
                     try self.dynamicJump(-32);
                 }
             },
-            .jumpi => try self.emitJumpi(),
+            .jumpi => try self.emitJumpi(instr.pc),
             else => return error.UnsupportedOpcode,
         }
+    }
+
+    /// Inline RETURN / REVERT fast path: avoids C-ABI `ret` call when `size == 0`
+    /// or `offset + size <= memory_len`, falling back to `ctx.helpers.ret` only
+    /// when memory must expand or bounds overflow.
+    fn emitReturn(self: *Codegen, revert: bool) Error!void {
+        const st = &self.st;
+        const e = &self.e;
+        const exit_code: ExitCode = if (revert) .revert else .return_ok;
+        if (!self.inline_return) {
+            try st.flush();
+            try st.sync();
+            try self.ctxCallBody(helperOffset("ret"), @intFromBool(revert));
+            return self.exitWith(exit_code);
+        }
+        if (try st.known(1)) |sz| {
+            if (sz == 0) {
+                try st.drop(2);
+                try st.flush();
+                try st.sync();
+                try e.storeImm32(R.ctx, ctxOffset("output_offset"), 0);
+                try e.storeImm32(R.ctx, ctxOffset("output_len"), 0);
+                return self.exitWith(exit_code);
+            }
+            if (try st.known(0)) |off| {
+                if (off <= std.math.maxInt(u32) and sz <= std.math.maxInt(u32) and
+                    @as(u64, @intCast(off)) + @as(u64, @intCast(sz)) <= self.known_mem_bound)
+                {
+                    try st.drop(2);
+                    try st.flush();
+                    try st.sync();
+                    try self.storeCtxU64(ctxOffset("output_offset"), @intCast(off));
+                    try self.storeCtxU64(ctxOffset("output_len"), @intCast(sz));
+                    return self.exitWith(exit_code);
+                }
+            }
+        }
+        try st.flush();
+        try st.sync();
+        const slow = try self.newLabel();
+        const zero_out = try self.newLabel();
+        try e.load(.rax, R.sp, 40);
+        try e.aluRM(.@"or", .rax, R.sp, 48);
+        try e.aluRM(.@"or", .rax, R.sp, 56);
+        try self.jcc(.ne, slow);
+        try e.load(.rdx, R.sp, 32); // rdx = size
+        try e.testRR(.rdx, .rdx);
+        try self.jcc(.e, zero_out);
+        try e.load(.rax, R.sp, 8);
+        try e.aluRM(.@"or", .rax, R.sp, 16);
+        try e.aluRM(.@"or", .rax, R.sp, 24);
+        try self.jcc(.ne, slow);
+        try e.load(.rax, R.sp, 0); // rax = off
+        try e.load(.rcx, R.ctx, ctxOffset("memory_len"));
+        try e.aluRR(.sub, .rcx, .rdx);
+        try self.jcc(.b, slow);
+        try e.aluRR(.cmp, .rax, .rcx);
+        try self.jcc(.a, slow);
+        try e.store(R.ctx, ctxOffset("output_offset"), .rax);
+        try e.store(R.ctx, ctxOffset("output_len"), .rdx);
+        try e.lea(R.sp, R.sp, 64);
+        try self.exitWith(exit_code);
+        self.bind(zero_out);
+        try e.storeImm32(R.ctx, ctxOffset("output_offset"), 0);
+        try e.storeImm32(R.ctx, ctxOffset("output_len"), 0);
+        try e.lea(R.sp, R.sp, 64);
+        try self.exitWith(exit_code);
+        self.bind(slow);
+        try self.ctxCallBody(helperOffset("ret"), @intFromBool(revert));
+        try self.exitWith(exit_code);
+    }
+
+    fn storeCtxU64(self: *Codegen, field: i32, value: u64) Error!void {
+        if (std.math.cast(i32, value)) |imm| return self.e.storeImm32(R.ctx, field, imm);
+        try self.e.movImm(.rax, value);
+        return self.e.store(R.ctx, field, .rax);
     }
 
     /// Jumps to a known destination directly, else to the one in the slot at
@@ -913,10 +1003,10 @@ pub const Codegen = struct {
     /// JUMPI. An unknown operand is always in its slot. Once both operands
     /// are popped and the stack is synced, the destination's slot is at
     /// `[r13 - 64]` and the condition's at `[r13 - 32]`.
-    fn emitJumpi(self: *Codegen) Error!void {
+    fn emitJumpi(self: *Codegen, pc: u16) Error!void {
         const st = &self.st;
         const e = &self.e;
-        const dest = try st.known(0);
+        const dest = (try st.known(0)) orelse self.an.resolvedTarget(pc);
         const condition = try st.known(1);
         if (dest != null and condition != null) {
             try st.drop(2);
@@ -1019,80 +1109,88 @@ pub const Codegen = struct {
         }
     }
 
-    /// Inline within-capacity MSTORE growth for sequential bump allocations
-    /// (`offset == memory_len` or `offset == memory_len + 32`), avoiding register
-    /// parking and C helper calls while charging exact quadratic expansion gas.
-    fn emitMstoreFastGrow(self: *Codegen, off_op: lower.Operand, rejoin: Label) Error!void {
+    /// Shared out-of-line within-capacity memory expansion routine for word
+    /// `MSTORE` and `MLOAD`: entered via `call rel32` with `rax = offset` (u64),
+    /// clobbers only `rax, rcx, rdx` plus caller scratch `[rsp+8..23]` (zero live-reg
+    /// spills and zero C-ABI calls). Returns `ZF=1` (`eax=0`) on growth success or
+    /// `ZF=0` (`eax=1`) when fallback to the C helper is required.
+    fn emitMemFastGrow(self: *Codegen) Error!void {
         const e = &self.e;
-        const fallback = try self.newLabel();
-        const gap_ok = try self.newLabel();
-        if (!off_op.isNarrow()) {
-            try lower.loadLimb(e, .rax, off_op, 1);
-            try lower.aluLimb(e, .@"or", .rax, off_op, 2);
-            try lower.aluLimb(e, .@"or", .rax, off_op, 3);
-            try self.jcc(.ne, fallback);
-        }
-        try e.load(.rax, R.helpers, helperOffset("memory_resize"));
-        try e.testRR(.rax, .rax);
-        try self.jcc(.ne, fallback);
-        try lower.loadLimb(e, .rcx, off_op, 0);
-        try e.movRR(.rdx, .rcx);
-        try e.aluRM(.sub, .rdx, R.ctx, ctxOffset("memory_len"));
-        try self.jcc(.b, fallback);
-        try e.testRR(.rdx, .rdx);
-        try self.jcc(.e, gap_ok);
-        try e.aluRI(.cmp, .rdx, 32);
-        try self.jcc(.ne, fallback);
-        self.bind(gap_ok);
-        try e.movRR(.rax, .rcx);
-        try e.aluRI(.add, .rax, 32);
-        try self.jcc(.b, fallback);
-        try e.aluRM(.cmp, .rax, R.ctx, ctxOffset("memory_cap"));
-        try self.jcc(.a, fallback);
-        try e.aluRM(.cmp, .rax, R.ctx, ctxOffset("memory_limit"));
-        try self.jcc(.a, fallback);
-        try e.load(.rdx, R.ctx, ctxOffset("memory_ptr"));
-        try e.testRR(.rdx, .rdx);
-        try self.jcc(.e, fallback);
+        const max_inline_off: u64 = 0x10_0000;
+        const fail = try self.newLabel();
+        const zero_loop = try self.newLabel();
+        try e.aluRI(.cmp, .rax, @intCast(max_inline_off));
+        try self.jcc(.a, fail);
+        try e.load(.rcx, R.ctx, ctxOffset("helpers"));
+        try e.aluMI(.cmp, .rcx, helperOffset("memory_resize"), 0);
+        try self.jcc(.ne, fail);
+        try e.aluRI(.add, .rax, 63);
         try e.movRR(.rcx, .rax);
         try e.shrImm(.rcx, 5);
-        // Guard `nw <= 0xFFFF_FFFF` so `nw * nw` never wraps 64-bit arithmetic in standalone runs.
         try e.movRR(.rax, .rcx);
-        try e.shrImm(.rax, 32);
-        try e.testRR(.rax, .rax);
-        try self.jcc(.ne, fallback);
+        try e.shlImm(.rax, 5);
+        try e.aluRM(.cmp, .rax, R.ctx, ctxOffset("memory_cap"));
+        try self.jcc(.a, fail);
+        try e.aluRM(.cmp, .rax, R.ctx, ctxOffset("memory_limit"));
+        try self.jcc(.a, fail);
+        try e.aluMI(.cmp, R.ctx, ctxOffset("memory_ptr"), 0);
+        try self.jcc(.e, fail);
+        // Caller prologue reserves a 32-byte-aligned 128-byte scratch frame at
+        // caller `[rsp+0..127]` which holds no live state across slow stubs.
+        // After `call routine_mem_grow` pushes the 8-byte return address, those
+        // two scratch slots sit at `[rsp+8]` (new_len) and `[rsp+16]` (new_cost).
+        try e.store(.rsp, 8, .rax);
+        try e.movRR(.rdx, .rcx);
+        try e.imulRR(.rdx, .rcx);
+        try e.shrImm(.rdx, 9);
         try e.movRR(.rax, .rcx);
-        try e.imulRR(.rax, .rcx);
-        try e.shrImm(.rax, 9);
-        try e.aluRR(.add, .rax, .rcx);
-        try e.shlImm(.rcx, 1);
+        try e.aluRR(.add, .rcx, .rcx);
         try e.aluRR(.add, .rcx, .rax);
-        try e.movRR(.rax, .rcx);
-        try e.aluRM(.sub, .rax, R.ctx, ctxOffset("memory_cost"));
-        try e.aluRR(.sub, R.gas, .rax);
-        try self.jcc(.l, exit_oog);
-        try e.store(R.ctx, ctxOffset("memory_cost"), .rcx);
-        try lower.loadLimb(e, .rax, off_op, 0);
-        try e.movRR(.rcx, .rax);
+        try e.aluRR(.add, .rdx, .rcx);
+        try e.store(.rsp, 16, .rdx);
+        try e.aluRM(.sub, .rdx, R.ctx, ctxOffset("memory_cost"));
+        try e.aluRR(.cmp, R.gas, .rdx);
+        try self.jcc(.b, fail);
+        try e.aluRR(.sub, R.gas, .rdx);
+        try e.load(.rax, R.ctx, ctxOffset("memory_ptr"));
+        try e.load(.rcx, R.ctx, ctxOffset("memory_len"));
+        try e.aluRR(.add, .rcx, .rax);
+        try e.load(.rdx, .rsp, 8);
+        try e.aluRR(.add, .rdx, .rax);
+        try e.aluRR(.xor, .rax, .rax);
+        self.bind(zero_loop);
+        try e.store(.rcx, 0, .rax);
+        try e.store(.rcx, 8, .rax);
+        try e.store(.rcx, 16, .rax);
+        try e.store(.rcx, 24, .rax);
         try e.aluRI(.add, .rcx, 32);
-        try e.movRR(.rdx, .rax);
-        try e.aluRM(.sub, .rdx, R.ctx, ctxOffset("memory_len"));
-        try e.store(R.ctx, ctxOffset("memory_len"), .rcx);
-        try e.testRR(.rdx, .rdx);
-        try self.jcc(.e, rejoin);
-        try e.load(.rcx, R.ctx, ctxOffset("memory_ptr"));
-        try e.aluRR(.add, .rcx, .rax);
-        for (0..4) |limb| try e.storeImm32(.rcx, -32 + @as(i32, @intCast(8 * limb)), 0);
-        try self.jmp(rejoin);
-        self.bind(fallback);
+        try e.aluRR(.cmp, .rcx, .rdx);
+        try self.jcc(.b, zero_loop);
+        try e.load(.rax, .rsp, 8);
+        try e.store(R.ctx, ctxOffset("memory_len"), .rax);
+        try e.load(.rax, .rsp, 16);
+        try e.store(R.ctx, ctxOffset("memory_cost"), .rax);
+        try e.aluRR(.xor, .rax, .rax); // ZF = 1 (success)
+        try e.ret();
+        self.bind(fail);
+        try e.movImm(.rax, 1);
+        try e.testRR32(.rax, .rax); // ZF = 0 (fallback)
+        try e.ret();
     }
 
     fn emitMemSlowStubs(self: *Codegen) Error!void {
         const e = &self.e;
         for (self.mem_stubs.items) |stub| {
             self.bind(stub.entry);
-            if (stub.rejoin_store) |rejoin| {
-                if (stub.kind == .mstore) try self.emitMstoreFastGrow(stub.off_op, rejoin);
+            if (stub.rejoin_op) |rejoin| {
+                const max_inline_off: u64 = 0x10_0000;
+                if (stub.off_op != .constant or stub.off_op.constant <= max_inline_off) {
+                    const fallback = try self.newLabel();
+                    try lower.offsetOpToRax(self, stub.off_op, fallback);
+                    try self.callRoutine(.mem_grow);
+                    try self.jcc(.e, rejoin);
+                    self.bind(fallback);
+                }
             }
             try lower.Stack.storeSlotTo(e, .rsp, 0, stub.off_op);
             if (stub.kind == .mstore or stub.kind == .mstore8) {
@@ -1102,7 +1200,8 @@ pub const Codegen = struct {
             if (has_gas and stub.rem_gas > 0) {
                 try self.aluConst(.add, R.gas, stub.rem_gas);
             }
-            try e.load(.rax, R.helpers, stub.helper);
+            try e.load(.rax, R.ctx, ctxOffset("helpers"));
+            try e.load(.rax, .rax, stub.helper);
             try self.callRoutine(if (has_gas) .mem_gas else .mem_nogas);
             if (has_gas and stub.rem_gas > 0) {
                 try self.chargeGas(stub.rem_gas);
@@ -1157,7 +1256,8 @@ pub const Codegen = struct {
             try lower.Stack.storeSlotTo(e, .rsp, 0, stub.top);
             try lower.Stack.storeSlotTo(e, .rsp, 32, stub.second);
             try e.lea(.rdx, R.sp, stub.dest);
-            try e.load(.rax, R.helpers, stub.helper);
+            try e.load(.rax, R.ctx, ctxOffset("helpers"));
+            try e.load(.rax, .rax, stub.helper);
             try self.callRoutine(.binary);
             try self.jmp(stub.done);
         }
@@ -1198,7 +1298,8 @@ pub const Codegen = struct {
             try e.store(R.ctx, ctxOffset("stack_ptr"), .rsp);
             try e.store(R.ctx, ctxOffset("gas_remaining"), R.gas);
             try e.movRR(.rdi, R.ctx);
-            try e.callMem(R.helpers, stub.helper);
+            try e.load(.rax, R.ctx, ctxOffset("helpers"));
+            try e.callMem(.rax, stub.helper);
             for (lower.caller_saved_alloc, 0..) |r, idx| {
                 try e.load(r, .rsp, @intCast(128 + idx * 8));
             }
@@ -1254,6 +1355,10 @@ pub const Codegen = struct {
             }
             try e.aluRI(.add, .rsp, 8);
             try e.ret();
+        }
+        if (self.routines[@backingInt(Routine.mem_grow)]) {
+            self.bind(routine_mem_grow);
+            try self.emitMemFastGrow();
         }
         if (self.routines[@backingInt(Routine.binary)]) {
             self.bind(routine_binary);
@@ -1325,7 +1430,7 @@ pub const Codegen = struct {
         try self.fixups.ensureTotalCapacity(self.allocator, est_fixups);
         try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 2 * blocks.len);
         try self.prologue();
-        if (blocks.len > 0 and self.x86Carry(blocks[0]) > 0) {
+        if (blocks.len > 0 and self.hasHeaderStub(0)) {
             try self.jmp(blockLabel(0));
         }
         for (0..blocks.len) |index| {

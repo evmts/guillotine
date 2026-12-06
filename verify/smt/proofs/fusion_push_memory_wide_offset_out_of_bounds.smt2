@@ -46,7 +46,7 @@
 ;;   |             N.before(self, .PUSH_MEMORY_OUT_OF_BOUNDS, cursor, s, gas);
 ;;   |             return N.exit(self, .PUSH_MEMORY_OUT_OF_BOUNDS, s, gas, .out_of_bounds);
 ;;   |         }
-;; --- src/instructions/handlers_memory.zig:176 (mload_general)
+;; --- src/instructions/handlers_memory.zig:177 (mload_general)
 ;;   |         pub fn mload_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
 ;;   |             self.beforeInstruction(.MLOAD, cursor);
 ;;   |             self.validateOpcodeHandler(.MLOAD, cursor);
@@ -99,7 +99,7 @@
 ;;   | 
 ;;   |             return dispatch_next.nextInstruction(FrameType, self, cursor, .MLOAD);
 ;;   |         }
-;; --- src/instructions/handlers_memory.zig:231 (mstore_general)
+;; --- src/instructions/handlers_memory.zig:232 (mstore_general)
 ;;   |         pub fn mstore_general(self: *FrameType, cursor: [*]const Dispatch.Item) Error![*]const FrameType.Dispatch.Item {
 ;;   |             self.beforeInstruction(.MSTORE, cursor);
 ;;   |             // MSTORE stores a 32-byte word to memory
@@ -150,7 +150,7 @@
 ;;   | 
 ;;   |             return dispatch_next.nextInstruction(FrameType, self, cursor, .MSTORE);
 ;;   |         }
-;; --- src/instructions/handlers_memory.zig:284 (mstore8_general)
+;; --- src/instructions/handlers_memory.zig:285 (mstore8_general)
 ;;   |         pub fn mstore8_general(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
