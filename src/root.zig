@@ -29,6 +29,7 @@ pub const MemoryError = @import("memory/memory.zig").MemoryError;
 // EVM main module and configuration
 pub const Evm = @import("evm.zig").Evm;
 pub const EvmConfig = @import("evm_config.zig").EvmConfig;
+pub const TierPolicy = @import("evm_config.zig").TierPolicy;
 pub const PrecompileOverride = @import("evm_config.zig").PrecompileOverride;
 pub const RuntimePrecompileOverride = @import("evm_config.zig").RuntimePrecompileOverride;
 pub const PrecompileOutput = @import("evm_config.zig").PrecompileOutput;

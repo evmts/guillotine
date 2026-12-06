@@ -81,21 +81,10 @@ const JitKcWorkerEvm = WorkerEvmOf(JitKcEvmConfig);
 const NoFusionWorkerEvm = WorkerEvmOf(NoFusionEvmConfig);
 const Tier1OnlyWorkerEvm = WorkerEvmOf(Tier1OnlyEvmConfig);
 
+/// The tier promotion configuration of one run. `policy` starts from the
+/// production `EvmConfig.tier_policy`; the `--jit-*` flags override single fields.
 pub const JitRuntimeConfig = struct {
-    admission: evm.jit.AdmissionPolicy = JitEvmConfig.jit_admission,
-    threshold: u32 = JitEvmConfig.jit_hot_threshold,
-    capacity: usize = JitEvmConfig.jit_cache_capacity,
-    bytes_per_hit: u32 = 0,
-    min_code_bytes: u32 = JitEvmConfig.jit_min_code_bytes,
-    gas_min: u64 = JitEvmConfig.jit_gas_min,
-    gas_per_byte: u64 = JitEvmConfig.jit_gas_per_byte,
-    ski_mult_x10: u32 = JitEvmConfig.jit_ski_mult_x10,
-    compile_floor_bytes: u32 = JitEvmConfig.jit_compile_floor_bytes,
-    enable_templates: bool = JitEvmConfig.jit_enable_templates,
-    bg_workers: u8 = JitEvmConfig.jit_async_workers,
-    async_ski_mult_x10: u32 = JitEvmConfig.jit_async_ski_mult_x10,
-    max_code_bytes: usize = 0,
-    gas_weight_shift: u6 = 0,
+    policy: evm.TierPolicy = .{},
     /// Tier 3 (LLVM) promotion of Tier 2 programs; needs `-Dllvm-jit=true`.
     tier3: Tier3Opts = .{},
 };
@@ -152,48 +141,32 @@ pub const Tier3Opts = struct {
     }
 };
 
-/// Give a JIT-enabled `vm` its compiled-program cache with the runtime admission
-/// configuration. Does nothing for an `Evm` without the JIT.
+/// Give a JIT-enabled `vm` its compiled-program cache under the runtime policy
+/// `cfg`. Does nothing for an `Evm` without the JIT.
 pub fn configureJitEx(comptime Vm: type, vm: *Vm, cfg: JitRuntimeConfig) !void {
     if (comptime Vm.JitBridge == void) return;
     const Bridge = Vm.JitBridge;
     if (comptime !Bridge.supported) return error.JitUnsupported;
     if (cfg.tier3.active() and !Bridge.jit.llvm.enabled) return error.LlvmJitNotBuilt;
-    const eager = cfg.threshold <= 1;
+    try cfg.policy.validate();
+    var cache_config = Bridge.jit.jit_cache.Config.fromPolicy(cfg.policy, Bridge.options);
+    // The database stores code under its keccak256.
+    cache_config.content_addressed = true;
+    cache_config.record_compile_timing = comptime Vm.jit_audit_enabled;
+    cache_config.tier3 = try cfg.tier3.config(Bridge.jit.llvm);
     vm.jit_bridge.deinit();
-    vm.jit_bridge.cache = try Bridge.jit.JitCache.init(vm.allocator, .{
-        .capacity = cfg.capacity,
-        .hot_threshold = @max(cfg.threshold, 1),
-        .bytes_per_hit = if (eager) 0 else cfg.bytes_per_hit,
-        .min_code_bytes = if (eager) 0 else cfg.min_code_bytes,
-        .admission = if (eager) .call_count else cfg.admission,
-        .gas_min = cfg.gas_min,
-        .gas_per_byte = cfg.gas_per_byte,
-        .ski_mult_x10 = cfg.ski_mult_x10,
-        .compile_floor_bytes = cfg.compile_floor_bytes,
-        .max_code_bytes = cfg.max_code_bytes,
-        .bg_workers = if (eager) 0 else cfg.bg_workers,
-        .bg_allocator = std.heap.smp_allocator,
-        .gas_weight_shift = cfg.gas_weight_shift,
-        .options = Bridge.options,
-        // The database stores code under its keccak256.
-        .content_addressed = true,
-        .record_compile_timing = comptime Vm.jit_audit_enabled,
-        .enable_templates = if (eager) false else cfg.enable_templates,
-        .async_ski_mult_x10 = cfg.async_ski_mult_x10,
-        .tier3 = try cfg.tier3.config(Bridge.jit.llvm),
-    });
+    vm.jit_bridge.cache = try Bridge.jit.JitCache.init(vm.allocator, cache_config);
 }
 
 /// Legacy helper configuring call-count or cost-weighted JIT mode.
 pub fn configureJit(comptime Vm: type, vm: *Vm, threshold: u32, capacity: usize, cost_weighted: bool) !void {
-    return configureJitEx(Vm, vm, .{
+    return configureJitEx(Vm, vm, .{ .policy = .{
         .admission = .call_count,
-        .threshold = threshold,
-        .capacity = capacity,
+        .call_threshold = threshold,
+        .cache_capacity = capacity,
         .bytes_per_hit = if (cost_weighted) 128 else 0,
         .min_code_bytes = if (cost_weighted) 64 else 0,
-    });
+    } });
 }
 
 /// Create a worker `Evm` in `allocator`, with its JIT cache when `W` has one.
@@ -596,12 +569,12 @@ fn parseCli(args: []const []const u8) !CliOpts {
             if (i >= args.len) return error.MissingArgument;
             const m = args[i];
             if (std.mem.eql(u8, m, "call")) {
-                opts.jit_cfg.admission = .call_count;
-                if (!opts.jit_min_bytes_explicit) opts.jit_cfg.min_code_bytes = 0;
+                opts.jit_cfg.policy.admission = .call_count;
+                if (!opts.jit_min_bytes_explicit) opts.jit_cfg.policy.min_code_bytes = 0;
             } else if (std.mem.eql(u8, m, "gas")) {
-                opts.jit_cfg.admission = .self_gas;
+                opts.jit_cfg.policy.admission = .self_gas;
             } else if (std.mem.eql(u8, m, "ski")) {
-                opts.jit_cfg.admission = .ski_rental_ticks;
+                opts.jit_cfg.policy.admission = .ski_rental_ticks;
             } else {
                 return error.InvalidArgument;
             }
@@ -609,77 +582,83 @@ fn parseCli(args: []const []const u8) !CliOpts {
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-cost-weighted")) {
             opts.jit = true;
-            opts.jit_cfg.admission = .call_count;
-            opts.jit_cfg.bytes_per_hit = 128;
-            if (!opts.jit_min_bytes_explicit) opts.jit_cfg.min_code_bytes = 64;
+            opts.jit_cfg.policy.admission = .call_count;
+            opts.jit_cfg.policy.bytes_per_hit = 128;
+            if (!opts.jit_min_bytes_explicit) opts.jit_cfg.policy.min_code_bytes = 64;
             opts.jit_mode_explicit = true;
         } else if (std.mem.eql(u8, a, "--jit-threshold")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.threshold = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit_cfg.policy.call_threshold = try std.fmt.parseInt(u32, args[i], 10);
             if (!opts.jit_mode_explicit) {
-                opts.jit_cfg.admission = .call_count;
-                if (!opts.jit_min_bytes_explicit) opts.jit_cfg.min_code_bytes = 0;
+                opts.jit_cfg.policy.admission = .call_count;
+                if (!opts.jit_min_bytes_explicit) opts.jit_cfg.policy.min_code_bytes = 0;
             }
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-capacity")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.capacity = try std.fmt.parseInt(usize, args[i], 10);
+            opts.jit_cfg.policy.cache_capacity = try std.fmt.parseInt(usize, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-min-bytes")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.min_code_bytes = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit_cfg.policy.min_code_bytes = try std.fmt.parseInt(u32, args[i], 10);
             opts.jit_min_bytes_explicit = true;
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-gas-min")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.gas_min = try std.fmt.parseInt(u64, args[i], 10);
+            opts.jit_cfg.policy.gas_min = try std.fmt.parseInt(u64, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-gas-per-byte")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.gas_per_byte = try std.fmt.parseInt(u64, args[i], 10);
+            opts.jit_cfg.policy.gas_per_byte = try std.fmt.parseInt(u64, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-ski-mult")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.ski_mult_x10 = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit_cfg.policy.ski_mult_x10 = try std.fmt.parseInt(u32, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-compile-floor")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.compile_floor_bytes = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit_cfg.policy.compile_floor_bytes = try std.fmt.parseInt(u32, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-bg-workers") or std.mem.eql(u8, a, "--jit-async")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.bg_workers = try std.fmt.parseInt(u8, args[i], 10);
+            const workers = try std.fmt.parseInt(u8, args[i], 10);
+            opts.jit_cfg.policy.compile = if (workers == 0) .sync else .{ .background = workers };
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-async-mult")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.async_ski_mult_x10 = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit_cfg.policy.async_ski_mult_x10 = try std.fmt.parseInt(u32, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--no-jit-templates")) {
-            opts.jit_cfg.enable_templates = false;
+            opts.jit_cfg.policy.enable_templates = false;
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-templates")) {
-            opts.jit_cfg.enable_templates = true;
+            opts.jit_cfg.policy.enable_templates = true;
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-max-mb")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
             const mb = try std.fmt.parseInt(usize, args[i], 10);
-            opts.jit_cfg.max_code_bytes = std.math.mul(usize, mb, 1024 * 1024) catch return error.InvalidArgument;
+            opts.jit_cfg.policy.max_native_bytes = std.math.mul(usize, mb, 1024 * 1024) catch return error.InvalidArgument;
             opts.jit_max_mb = mb;
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-max-code-bytes")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.policy.max_code_bytes = try std.fmt.parseInt(u32, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-gas-shift")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_cfg.gas_weight_shift = try std.fmt.parseInt(u6, args[i], 10);
+            opts.jit_cfg.policy.gas_weight_shift = try std.fmt.parseInt(u6, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--llvm-jit-threshold")) {
             i += 1;
@@ -1838,6 +1817,55 @@ fn workerEntry(ctx: *WorkerCtx) void {
     };
 }
 
+/// Result slot of the discovery thread.
+const DiscoveryJob = struct {
+    allocator: std.mem.Allocator,
+    bundle: *const Bundle,
+    db: *evm.Database,
+    result: anyerror!TruePrestate = error.DiscoveryDidNotRun,
+};
+
+/// Run the untimed prestate-discovery pass on `job`'s own VM. Every
+/// thread-local the pass warms (the Keccak cache table, allocator thread
+/// caches) belongs to this thread and dies with it.
+fn discoveryEntry(job: *DiscoveryJob) void {
+    job.result = discoverWithOwnVm(job.allocator, job.bundle, job.db);
+}
+
+fn discoverWithOwnVm(allocator: std.mem.Allocator, bundle: *const Bundle, db: *evm.Database) !TruePrestate {
+    const vm = try allocator.create(EvmType);
+    defer allocator.destroy(vm);
+    vm.* = try EvmType.init(
+        allocator,
+        db,
+        .{
+            .chain_id = bundle.chain_id,
+            .number = bundle.start_block,
+            .timestamp = bundle.blocks[0].timestamp,
+            .difficulty = 0,
+            .gas_limit = bundle.blocks[0].gas_limit,
+            .coinbase = bundle.blocks[0].coinbase,
+            .base_fee = bundle.blocks[0].base_fee,
+            .prev_randao = bundle.blocks[0].prev_randao,
+        },
+        .{ .gas_limit = bundle.blocks[0].gas_limit, .coinbase = bundle.blocks[0].coinbase, .chain_id = bundle.chain_id },
+        0,
+        voltaire.ZERO_ADDRESS,
+    );
+    defer vm.deinit();
+    return discoverTruePrestate(allocator, bundle, vm);
+}
+
+/// Discover the bundle's true prestate on a dedicated thread and join it before
+/// returning, so the timed passes on the calling thread inherit none of the
+/// discovery pass's thread-local state. `allocator` must be thread-safe.
+pub fn discoverOnOwnThread(allocator: std.mem.Allocator, bundle: *const Bundle, db: *evm.Database) !TruePrestate {
+    var job = DiscoveryJob{ .allocator = allocator, .bundle = bundle, .db = db };
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, discoveryEntry, .{&job});
+    thread.join();
+    return job.result;
+}
+
 /// Replay the bundle on `Vm` (serial) and, with `--threads` above one, on
 /// workers of type `W`. Discovery and the serial oracle always interpret.
 fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: CliOpts, bundle: *const Bundle) !void {
@@ -1845,31 +1873,9 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     var dummy_db = evm.Database.init(allocator);
     defer dummy_db.deinit();
 
-    // Separate discovery VM so cold run measures genuine cold DispatchCache!
-    // Scoped so its entire DispatchCache is freed before `vm` is initialized.
-    const true_pre = blk: {
-        const disc_vm = try allocator.create(EvmType);
-        defer allocator.destroy(disc_vm);
-        disc_vm.* = try EvmType.init(
-            allocator,
-            &dummy_db,
-            .{
-                .chain_id = bundle.chain_id,
-                .number = bundle.start_block,
-                .timestamp = bundle.blocks[0].timestamp,
-                .difficulty = 0,
-                .gas_limit = bundle.blocks[0].gas_limit,
-                .coinbase = bundle.blocks[0].coinbase,
-                .base_fee = bundle.blocks[0].base_fee,
-                .prev_randao = bundle.blocks[0].prev_randao,
-            },
-            .{ .gas_limit = bundle.blocks[0].gas_limit, .coinbase = bundle.blocks[0].coinbase, .chain_id = bundle.chain_id },
-            0,
-            voltaire.ZERO_ADDRESS,
-        );
-        defer disc_vm.deinit();
-        break :blk try discoverTruePrestate(allocator, bundle, disc_vm);
-    };
+    // Discovery runs on its own VM and its own thread, so the Cold pass starts
+    // with a cold DispatchCache and cold thread-local state (Keccak cache).
+    const true_pre = try discoverOnOwnThread(allocator, bundle, &dummy_db);
     defer allocator.free(true_pre.code_hashes);
     defer allocator.free(true_pre.accounts);
     defer allocator.free(true_pre.slots);
@@ -2070,13 +2076,13 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
             }
         }
         try out.print("Tier 2 JIT: mode={s} cap={d} threshold={d} min_bytes={d} bg_workers={d} max_mb={d} gas_shift={d} keccak_cache={} compiled={d} compiles={d} tpl_compiles={d} tpl_binds={d} tpl_widens={d} async_q={d}/{d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
-            @tagName(if (opts.jit_cfg.threshold <= 1) evm.jit.AdmissionPolicy.call_count else opts.jit_cfg.admission),
-            opts.jit_cfg.capacity,
-            @max(opts.jit_cfg.threshold, 1),
-            if (opts.jit_cfg.threshold <= 1) @as(u32, 0) else opts.jit_cfg.min_code_bytes,
+            @tagName(if (opts.jit_cfg.policy.call_threshold <= 1) evm.jit.AdmissionPolicy.call_count else opts.jit_cfg.policy.admission),
+            opts.jit_cfg.policy.cache_capacity,
+            @max(opts.jit_cfg.policy.call_threshold, 1),
+            if (opts.jit_cfg.policy.call_threshold <= 1) @as(u32, 0) else opts.jit_cfg.policy.min_code_bytes,
             active_bg,
             opts.jit_max_mb,
-            opts.jit_cfg.gas_weight_shift,
+            opts.jit_cfg.policy.gas_weight_shift,
             opts.keccak_cache,
             compiled_count,
             compiles,

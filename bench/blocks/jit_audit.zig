@@ -263,9 +263,9 @@ fn runUninstrumentedConfig(
         return .{
             .label = label,
             .jit = true,
-            .threshold = jit_cfg.threshold,
-            .capacity = jit_cfg.capacity,
-            .cost_weighted = jit_cfg.bytes_per_hit > 0,
+            .threshold = jit_cfg.policy.call_threshold,
+            .capacity = jit_cfg.policy.cache_capacity,
+            .cost_weighted = jit_cfg.policy.bytes_per_hit > 0,
             .cold_ms = @as(f64, @floatFromInt(st.elapsed_ns)) / 1e6,
             .realistic_warm_ms = @as(f64, @floatFromInt(st.realistic_warm_ns)) / 1e6,
             .compiles = if (c) |cache| cache.compiles else 0,
@@ -727,9 +727,9 @@ fn runLivePassC(
 
     var row = LivePassCRow{
         .label = label,
-        .threshold = jit_cfg.threshold,
-        .capacity = jit_cfg.capacity,
-        .cost_weighted = jit_cfg.bytes_per_hit > 0,
+        .threshold = jit_cfg.policy.call_threshold,
+        .capacity = jit_cfg.policy.cache_capacity,
+        .cost_weighted = jit_cfg.policy.bytes_per_hit > 0,
         .wall_ms = @as(f64, @floatFromInt(st.elapsed_ns)) / 1e6,
         .compiles = if (vm.jit_bridge.cache) |*c| c.compiles else 0,
         .evictions = if (vm.jit_bridge.cache) |*c| c.evictions else 0,
@@ -839,15 +839,15 @@ fn runAudit(io: std.Io, opts: AuditOpts, bundle: *const replay.Bundle) !void {
     if (!opts.skip_uninstrumented) {
         const cfgs = [_]struct { label: []const u8, jit: bool, cfg: replay.JitRuntimeConfig }{
             .{ .label = "Interpreter (Tier 0+1, JIT OFF)", .jit = false, .cfg = .{} },
-            .{ .label = "JIT old default (thr=2, cap=24576)", .jit = true, .cfg = .{ .admission = .call_count, .threshold = 2, .capacity = 24576, .min_code_bytes = 0 } },
-            .{ .label = "JIT old default-cap (thr=2, cap=64)", .jit = true, .cfg = .{ .admission = .call_count, .threshold = 2, .capacity = 64, .min_code_bytes = 0 } },
-            .{ .label = "JIT thr=64 (cap=24576)", .jit = true, .cfg = .{ .admission = .call_count, .threshold = 64, .capacity = 24576, .min_code_bytes = 0 } },
-            .{ .label = "JIT thr=256 (cap=24576)", .jit = true, .cfg = .{ .admission = .call_count, .threshold = 256, .capacity = 24576, .min_code_bytes = 0 } },
-            .{ .label = "JIT cost-weighted (thr=2,bph=128,min=64)", .jit = true, .cfg = .{ .admission = .call_count, .threshold = 2, .capacity = 24576, .bytes_per_hit = 128, .min_code_bytes = 64 } },
-            .{ .label = "JIT self_gas (500k+512/B, min=256, cap=256)", .jit = true, .cfg = .{ .admission = .self_gas, .threshold = 2, .capacity = 256, .min_code_bytes = 256, .gas_min = 500_000, .gas_per_byte = 512, .compile_floor_bytes = 512 } },
-            .{ .label = "JIT ski_rental (3.0x, min=256, cap=256) [DEFAULT]", .jit = true, .cfg = .{ .admission = .ski_rental_ticks, .threshold = 2, .capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 30, .compile_floor_bytes = 512 } },
-            .{ .label = "JIT ski_rental (4.0x, min=256, cap=256)", .jit = true, .cfg = .{ .admission = .ski_rental_ticks, .threshold = 2, .capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 40, .compile_floor_bytes = 512 } },
-            .{ .label = "JIT ski_rental (5.0x, min=256, cap=256)", .jit = true, .cfg = .{ .admission = .ski_rental_ticks, .threshold = 2, .capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 50, .compile_floor_bytes = 512 } },
+            .{ .label = "JIT old default (thr=2, cap=24576)", .jit = true, .cfg = .{ .policy = .{ .admission = .call_count, .call_threshold = 2, .cache_capacity = 24576, .min_code_bytes = 0 } } },
+            .{ .label = "JIT old default-cap (thr=2, cap=64)", .jit = true, .cfg = .{ .policy = .{ .admission = .call_count, .call_threshold = 2, .cache_capacity = 64, .min_code_bytes = 0 } } },
+            .{ .label = "JIT thr=64 (cap=24576)", .jit = true, .cfg = .{ .policy = .{ .admission = .call_count, .call_threshold = 64, .cache_capacity = 24576, .min_code_bytes = 0 } } },
+            .{ .label = "JIT thr=256 (cap=24576)", .jit = true, .cfg = .{ .policy = .{ .admission = .call_count, .call_threshold = 256, .cache_capacity = 24576, .min_code_bytes = 0 } } },
+            .{ .label = "JIT cost-weighted (thr=2,bph=128,min=64)", .jit = true, .cfg = .{ .policy = .{ .admission = .call_count, .call_threshold = 2, .cache_capacity = 24576, .bytes_per_hit = 128, .min_code_bytes = 64 } } },
+            .{ .label = "JIT self_gas (500k+512/B, min=256, cap=256)", .jit = true, .cfg = .{ .policy = .{ .admission = .self_gas, .call_threshold = 2, .cache_capacity = 256, .min_code_bytes = 256, .gas_min = 500_000, .gas_per_byte = 512, .compile_floor_bytes = 512 } } },
+            .{ .label = "JIT ski_rental (3.0x, min=256, cap=256) [DEFAULT]", .jit = true, .cfg = .{ .policy = .{ .admission = .ski_rental_ticks, .call_threshold = 2, .cache_capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 30, .compile_floor_bytes = 512 } } },
+            .{ .label = "JIT ski_rental (4.0x, min=256, cap=256)", .jit = true, .cfg = .{ .policy = .{ .admission = .ski_rental_ticks, .call_threshold = 2, .cache_capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 40, .compile_floor_bytes = 512 } } },
+            .{ .label = "JIT ski_rental (5.0x, min=256, cap=256)", .jit = true, .cfg = .{ .policy = .{ .admission = .ski_rental_ticks, .call_threshold = 2, .cache_capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 50, .compile_floor_bytes = 512 } } },
         };
         try out.writeAll("\n--- 1. Uninstrumented Wall-Clock Baselines (Cold Pass + 2nd-Half Realistic Warm) ---\n");
         try out.writeAll("| Configuration | Cold (ms) | vs Interp | 2nd-Half (ms) | vs Interp | Compiles | Evict | Native Frames |\n");
@@ -1002,7 +1002,7 @@ fn runAudit(io: std.Io, opts: AuditOpts, bundle: *const replay.Bundle) !void {
         jit_vm.database = &db;
         jit_vm.jit_audit = &master_rec;
 
-        const st = try replay.replayAllBlocks(replay.JitWorkerEvm, io, allocator, &db, jit_vm, bundle, &.{}, .{ .admission = .call_count, .threshold = 1, .capacity = big_cap, .min_code_bytes = 0 }, null, 5);
+        const st = try replay.replayAllBlocks(replay.JitWorkerEvm, io, allocator, &db, jit_vm, bundle, &.{}, .{ .policy = .{ .admission = .call_count, .call_threshold = 1, .cache_capacity = big_cap, .min_code_bytes = 0 } }, null, 5);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         try master_rec.checkError();
         if (master_rec.events.items.len != n_frames) return error.FrameCountMismatchPassB;
@@ -1267,13 +1267,13 @@ fn runAudit(io: std.Io, opts: AuditOpts, bundle: *const replay.Bundle) !void {
     defer live_rows.deinit(allocator);
     if (!opts.skip_live_pass_c) {
         const live_cfgs = [_]struct { label: []const u8, cfg: replay.JitRuntimeConfig }{
-            .{ .label = "Live thr=2 (cap=24576)", .cfg = .{ .admission = .call_count, .threshold = 2, .capacity = 24576, .min_code_bytes = 0 } },
-            .{ .label = "Live thr=256 (cap=24576)", .cfg = .{ .admission = .call_count, .threshold = 256, .capacity = 24576, .min_code_bytes = 0 } },
-            .{ .label = "Live cost-weighted", .cfg = .{ .admission = .call_count, .threshold = 2, .capacity = 24576, .bytes_per_hit = 128, .min_code_bytes = 64 } },
-            .{ .label = "Live self_gas (500k+512/B)", .cfg = .{ .admission = .self_gas, .threshold = 2, .capacity = 256, .min_code_bytes = 256, .gas_min = 500_000, .gas_per_byte = 512, .compile_floor_bytes = 512 } },
-            .{ .label = "Live ski_rental (3.0x) [DEFAULT]", .cfg = .{ .admission = .ski_rental_ticks, .threshold = 2, .capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 30, .compile_floor_bytes = 512 } },
-            .{ .label = "Live ski_rental (4.0x)", .cfg = .{ .admission = .ski_rental_ticks, .threshold = 2, .capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 40, .compile_floor_bytes = 512 } },
-            .{ .label = "Live ski_rental (5.0x)", .cfg = .{ .admission = .ski_rental_ticks, .threshold = 2, .capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 50, .compile_floor_bytes = 512 } },
+            .{ .label = "Live thr=2 (cap=24576)", .cfg = .{ .policy = .{ .admission = .call_count, .call_threshold = 2, .cache_capacity = 24576, .min_code_bytes = 0 } } },
+            .{ .label = "Live thr=256 (cap=24576)", .cfg = .{ .policy = .{ .admission = .call_count, .call_threshold = 256, .cache_capacity = 24576, .min_code_bytes = 0 } } },
+            .{ .label = "Live cost-weighted", .cfg = .{ .policy = .{ .admission = .call_count, .call_threshold = 2, .cache_capacity = 24576, .bytes_per_hit = 128, .min_code_bytes = 64 } } },
+            .{ .label = "Live self_gas (500k+512/B)", .cfg = .{ .policy = .{ .admission = .self_gas, .call_threshold = 2, .cache_capacity = 256, .min_code_bytes = 256, .gas_min = 500_000, .gas_per_byte = 512, .compile_floor_bytes = 512 } } },
+            .{ .label = "Live ski_rental (3.0x) [DEFAULT]", .cfg = .{ .policy = .{ .admission = .ski_rental_ticks, .call_threshold = 2, .cache_capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 30, .compile_floor_bytes = 512 } } },
+            .{ .label = "Live ski_rental (4.0x)", .cfg = .{ .policy = .{ .admission = .ski_rental_ticks, .call_threshold = 2, .cache_capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 40, .compile_floor_bytes = 512 } } },
+            .{ .label = "Live ski_rental (5.0x)", .cfg = .{ .policy = .{ .admission = .ski_rental_ticks, .call_threshold = 2, .cache_capacity = 256, .min_code_bytes = 256, .ski_mult_x10 = 50, .compile_floor_bytes = 512 } } },
         };
         try out.writeAll("\n--- 5. Live Online Pass C Cross-Check (Real JitCache + Real Live Compile Timings) ---\n");
         try out.writeAll("| Live Config | Wall(ms) | Compiles | Comp(ms) | TP | FP (Unam/Anti) | FalseHit% | FN | RealizedGain(ms) |\n");

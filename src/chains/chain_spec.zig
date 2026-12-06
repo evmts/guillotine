@@ -72,9 +72,9 @@ pub const EvmProfile = enum {
     optimized,
     /// `optimized` + bounded thread-local Keccak-256 cache (`enable_keccak_cache = true`).
     keccak_cached,
-    /// `optimized` + Tier 2 native JIT with balanced admission (`jit_hot_threshold = 16`).
+    /// `optimized` + Tier 2 native JIT with balanced admission (`tier_policy.call_threshold = 16`).
     jit_balanced,
-    /// `optimized` + Tier 2 native JIT with aggressive admission (`jit_hot_threshold = 2`).
+    /// `optimized` + Tier 2 native JIT with aggressive admission (`tier_policy.call_threshold = 2`).
     jit_aggressive,
     /// Ablation profile: `optimized` with Tier 0 cold baseline disabled (`enable_cold_tier0 = false`).
     tier1_only,

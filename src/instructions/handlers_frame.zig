@@ -64,32 +64,12 @@ pub fn Handlers(FrameType: type) type {
                 self.afterComplete(opcode);
                 return Error.OutOfGas;
             }
-            self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), end) catch {
+            // Any source offset is legal; bytes past the end of `src` read as zero.
+            const offset: usize = std.math.cast(usize, src_offset) orelse std.math.maxInt(usize);
+            self.memory.copyPaddedGrowing(self.getEvm().getCallArenaAllocator(), dest, src, offset, size) catch {
                 self.afterComplete(opcode);
                 return Error.AllocationError;
             };
-            const base: usize = self.memory.checkpoint;
-            const bytes = self.memory.get_buffer_ref().items;
-            const start = std.math.add(usize, base, dest) catch {
-                self.afterComplete(opcode);
-                return Error.OutOfBounds;
-            };
-            const stop = std.math.add(usize, start, size) catch {
-                self.afterComplete(opcode);
-                return Error.OutOfBounds;
-            };
-            if (stop > bytes.len) {
-                self.afterComplete(opcode);
-                return Error.OutOfBounds;
-            }
-            const dst = bytes[start..stop];
-            const copied = if (src_offset < src.len) blk: {
-                const off: usize = @intCast(src_offset);
-                const copy_len = @min(size, src.len - off);
-                @memmove(dst[0..copy_len], src[off .. off + copy_len]);
-                break :blk copy_len;
-            } else 0;
-            @memset(dst[copied..], 0);
         }
 
         /// APPROVE (0xAA): stack [offset, length, scope] -> [] (terminates VERIFY frame)

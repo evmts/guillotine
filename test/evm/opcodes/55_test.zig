@@ -145,7 +145,7 @@ test "sstore no-op followed by mutation and revert restores original value (Tier
         const EvmT = evm.Evm(.{
             .enable_cold_tier0 = false,
             .enable_jit = use_jit,
-            .jit_hot_threshold = 1,
+            .tier_policy = .eager,
         });
         var instance = try EvmT.init(allocator, &database, block_info, tx_context, 0, caller_addr);
         defer instance.deinit();
@@ -228,7 +228,7 @@ test "child EXTCODECOPY exceeding configured memory_limit returns OutOfBounds wi
         const EvmT = evm.Evm(.{
             .enable_cold_tier0 = false,
             .enable_jit = use_jit,
-            .jit_hot_threshold = 1,
+            .tier_policy = .eager,
             .memory_limit = 98304,
         });
         var instance = try EvmT.init(allocator, &database, block_info, tx_context, 0, caller_addr);

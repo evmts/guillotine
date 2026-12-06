@@ -1,6 +1,6 @@
 //! Wires the native JIT into `Evm` (`EvmConfig.enable_jit`).
 //!
-//! `JitBridge(EvmType, settings)` owns the cache of compiled programs.
+//! `JitBridge(EvmType, policy)` owns the cache of compiled programs.
 //! `Evm.execute_frame` builds its `Frame` as usual and offers it to
 //! `tryExecute`. When the code is hot and compiles, the native program runs
 //! directly on that frame's stack buffer and memory, and `tryExecute` returns
@@ -36,36 +36,7 @@ const log = @import("../log.zig");
 
 const JitContext = root.JitContext;
 
-pub const Settings = struct {
-    /// Calls of one code hash before it compiles; 0 and 1 compile on first use.
-    hot_threshold: u32 = 2,
-    /// Compiled programs kept; frequency-gated eviction replaces the coldest tail entry.
-    cache_capacity: usize = 2048,
-    /// Admission policy governing when cold contracts promote to Tier 2 JIT.
-    admission: root.AdmissionPolicy = .ski_rental_ticks,
-    /// Minimum bytecode length eligible for Tier 2 compilation.
-    min_code_bytes: u32 = 256,
-    /// Minimum cumulative exclusive self-gas before compilation in `.self_gas` mode.
-    gas_min: u64 = 500_000,
-    /// Additional exclusive self-gas required per bytecode byte in `.self_gas` mode.
-    gas_per_byte: u64 = 512,
-    /// Ski-Rental multiplier in tenths for `.ski_rental_ticks` mode.
-    ski_mult_x10: u32 = 30,
-    /// Effective bytecode length floor used for compile-cost estimation.
-    compile_floor_bytes: u32 = 512,
-    /// Enable parameterized `PUSH32` template sharing across structural clones.
-    enable_templates: bool = true,
-    /// Background compiler worker threads (`0` = synchronous).
-    async_workers: u8 = 1,
-    /// Ski-Rental multiplier in tenths when `async_workers > 0`.
-    async_ski_mult_x10: u32 = 2,
-    /// Runs of a Tier 2 program before LLVM recompiles it; 0 turns Tier 3 off.
-    llvm_threshold: u32 = 0,
-    /// Background Tier 3 compile threads; 0 compiles on the executing thread.
-    llvm_workers: u8 = 0,
-    /// LLVM is the only native tier.
-    llvm_standalone: bool = false,
-};
+pub const TierPolicy = root.TierPolicy;
 
 pub const Stats = struct {
     /// Frames that ran as native code.
@@ -80,7 +51,8 @@ pub const Stats = struct {
     compile_failures: u64 = 0,
 };
 
-pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
+pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
+    comptime policy.validateComptime();
     return struct {
         const Self = @This();
         const Frame = EvmType.Frame;
@@ -119,18 +91,18 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         stats: Stats = .{},
         last_compile_event: root.audit.CompileEvent = .{},
 
-        /// The Tier 3 schedule of `settings`. The host never reads the stack
+        /// The Tier 3 schedule of `policy`. The host never reads the stack
         /// of a finished frame, so LLVM code does not write it back on exit.
         pub const tier3: root.llvm.Config = .{
-            .mode = if (settings.llvm_threshold == 0)
+            .mode = if (policy.llvm_threshold == 0)
                 .off
-            else if (settings.llvm_workers == 0)
+            else if (policy.llvm_workers == 0)
                 .sync
             else
                 .background,
-            .threshold = @max(settings.llvm_threshold, 1),
-            .workers = @max(settings.llvm_workers, 1),
-            .standalone = settings.llvm_standalone,
+            .threshold = @max(policy.llvm_threshold, 1),
+            .workers = @max(policy.llvm_workers, 1),
+            .standalone = policy.llvm_standalone,
             .engine = .{ .preserve_stack = false },
         };
 
@@ -562,19 +534,13 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 state.exit = .out_of_gas;
                 return exitCode(.out_of_gas);
             }
-            frame.memory.ensure_capacity(frame.getEvm().getCallArenaAllocator(), end_u) catch {
+            // Any source offset is legal; bytes past the end of `source` read as zero.
+            const off_u: usize = if (src_off < source.len) @intCast(src_off) else source.len;
+            // Grow and write in one step: the payload range is written once, never zero-filled first.
+            frame.memory.copyPaddedGrowing(frame.getEvm().getCallArenaAllocator(), dest_u, source, off_u, len_u) catch {
                 return runOp(ctx, op, true);
             };
             ctx.gas_remaining -= @intCast(total_gas);
-            const dst = frame.memory.flat.data[dest_u..end_u];
-            if (src_off < source.len) {
-                const off_u: usize = @intCast(src_off);
-                const avail = @min(len_u, source.len - off_u);
-                @memcpy(dst[0..avail], source[off_u .. off_u + avail]);
-                if (avail < len_u) @memset(dst[avail..len_u], 0);
-            } else {
-                @memset(dst, 0);
-            }
             syncMemoryToCtx(frame, ctx);
             ctx.stack_ptr = sp + 3;
             return 0;
@@ -1642,26 +1608,12 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
 
         fn ensureCache(self: *Self, allocator: std.mem.Allocator) ?*root.JitCache {
             if (self.cache) |*cache| return cache;
-            const eager = comptime settings.hot_threshold <= 1;
-            self.cache = root.JitCache.init(allocator, .{
-                .capacity = settings.cache_capacity,
-                .hot_threshold = @max(settings.hot_threshold, 1),
-                .admission = if (eager) .call_count else settings.admission,
-                .min_code_bytes = if (eager) 0 else settings.min_code_bytes,
-                .gas_min = settings.gas_min,
-                .gas_per_byte = settings.gas_per_byte,
-                .ski_mult_x10 = settings.ski_mult_x10,
-                .compile_floor_bytes = settings.compile_floor_bytes,
-                .bg_workers = if (eager) 0 else settings.async_workers,
-                .bg_allocator = std.heap.smp_allocator,
-                .options = options,
-                // The database stores code under its keccak256.
-                .content_addressed = true,
-                .record_compile_timing = comptime EvmType.jit_audit_enabled,
-                .enable_templates = if (eager) false else settings.enable_templates,
-                .async_ski_mult_x10 = settings.async_ski_mult_x10,
-                .tier3 = tier3,
-            }) catch |err| {
+            var cache_config = root.jit_cache.Config.fromPolicy(policy, options);
+            // The database stores code under its keccak256.
+            cache_config.content_addressed = true;
+            cache_config.record_compile_timing = comptime EvmType.jit_audit_enabled;
+            cache_config.tier3 = tier3;
+            self.cache = root.JitCache.init(allocator, cache_config) catch |err| {
                 self.stats.compile_failures += 1;
                 log.warn("JIT cache unavailable ({s}); interpreting", .{@errorName(err)});
                 return null;
@@ -1674,7 +1626,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         pub inline fn tracksWork(self: *const Self) bool {
             if (comptime !supported) return false;
             if (self.cache) |*cache| return cache.config.admission != .call_count;
-            return comptime (settings.hot_threshold > 1 and settings.admission != .call_count);
+            return comptime policy.tracksWork();
         }
 
         /// True when an uncompiled contract of `code_len` bytes should accumulate
@@ -1683,17 +1635,19 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             if (comptime !supported) return false;
             if (code_len == 0 or code_len > root.compiler.max_code_size) return false;
             if (self.cache) |*cache| {
+                const limit = cache.config.max_compile_code_bytes;
+                if (limit != 0 and code_len > limit) return false;
                 return cache.config.admission != .call_count and code_len >= cache.config.min_code_bytes;
             }
-            if (comptime !(settings.hot_threshold > 1 and settings.admission != .call_count)) return false;
-            return code_len >= settings.min_code_bytes;
+            if (comptime !policy.tracksWork()) return false;
+            return policy.admitsCodeLen(code_len);
         }
 
         /// True when the active admission policy measures exclusive interpreter ticks.
         pub inline fn tracksTicks(self: *const Self) bool {
             if (comptime !supported) return false;
             if (self.cache) |*cache| return cache.config.admission == .ski_rental_ticks;
-            return comptime (settings.hot_threshold > 1 and settings.admission == .ski_rental_ticks);
+            return comptime policy.tracksTicks();
         }
 
         /// Records exclusive interpreted work after an uncompiled frame finishes in Tier 0/1.
@@ -1933,7 +1887,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
 }
 
 test "evm_bridge: hasGas guards negative i64 gas and status maps native + handler exits" {
-    const Evm = @import("../evm.zig").Evm(.{ .enable_jit = true, .jit_hot_threshold = 1 });
+    const Evm = @import("../evm.zig").Evm(.{ .enable_jit = true, .tier_policy = .eager });
     const B = JitBridge(Evm, .{});
     const testing = std.testing;
 
@@ -1967,7 +1921,7 @@ test "evm_bridge: Tier 2 JIT direct trampolines match Tier 1 on storage, memory,
     const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
     const TransactionContext = @import("../block/transaction_context.zig").TransactionContext;
 
-    const JitEvm = @import("../evm.zig").Evm(.{ .enable_jit = true, .jit_hot_threshold = 1 });
+    const JitEvm = @import("../evm.zig").Evm(.{ .enable_jit = true, .tier_policy = .eager });
     const RefEvm = @import("../evm.zig").Evm(.{ .enable_jit = false, .enable_cold_tier0 = false });
 
     const caller = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };

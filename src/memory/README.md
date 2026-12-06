@@ -39,6 +39,7 @@ Default configuration (see `memory_config.zig`):
 
 ### Memory Operations
 - `ensure_capacity(allocator, new_size: u24)` — ensure memory capacity with zero-initialization
+- `copyPaddedGrowing(allocator, dest, source, source_offset, length)` — grow and write in one step (`CALLDATACOPY`, `CODECOPY`, `EXTCODECOPY`, `RETURNDATACOPY`); bytes past the end of `source` are zero. On growth only the gap before `dest` and the word padding after the range are zero-filled; the payload is written once
 - `set_data(allocator, offset, data)` — write raw data without EVM expansion
 - `set_data_evm(allocator, offset, data)` — write data with EVM word-alignment
 - `get_slice(offset, len)` — read raw data slice
@@ -149,6 +150,9 @@ When `vector_length > 1`, memory operations automatically use SIMD:
 - **Zeroing**: Vectorized initialization of new memory regions
 - **Copying**: Optimized data transfer for large operations
 - **Alignment**: Automatic handling of alignment requirements
+
+### Single-Pass Expanding Copies
+`copyPaddedGrowing` serves `CALLDATACOPY`, `CODECOPY`, `EXTCODECOPY` and `RETURNDATACOPY`. When the copy grows memory it zero-fills only the bytes the copy does not write (the gap before `dest`, the padding up to the word boundary), so each payload byte is written once instead of zeroed and then overwritten.
 
 ### Cached Gas Calculations
 Gas costs are calculated using optimized bit operations:

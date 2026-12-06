@@ -1,5 +1,5 @@
 //! Stateful differential tests: one transaction runs on
-//! `Evm(.{ .enable_jit = true, .jit_hot_threshold = 0 })` and on the same EVM
+//! `Evm(.{ .enable_jit = true, .tier_policy = .eager })` and on the same EVM
 //! without the JIT, each over its own copy of the same state. Success, revert
 //! flag, gas left, output, logs, created address and the storage the program
 //! wrote must be identical, and the JIT run must really have run natively.
@@ -141,7 +141,7 @@ fn expectSame(
     mode: Mode,
 ) !Observed {
     const allocator = testing.allocator;
-    const Jitted = evm.Evm(.{ .eips = .{ .hardfork = fork }, .enable_jit = true, .jit_hot_threshold = 0 });
+    const Jitted = evm.Evm(.{ .eips = .{ .hardfork = fork }, .enable_jit = true, .tier_policy = .eager });
     const Plain = evm.Evm(.{ .eips = .{ .hardfork = fork } });
     var plain = try observe(Plain, allocator, contracts, calldata, gas, value, mode);
     defer plain.deinit(allocator);
@@ -165,14 +165,12 @@ fn expectSame(
         const Llvm = evm.Evm(.{
             .eips = .{ .hardfork = fork },
             .enable_jit = true,
-            .jit_hot_threshold = 0,
-            .jit_llvm_standalone = true,
+            .tier_policy = .{ .call_threshold = 0, .llvm_standalone = true },
         });
         const Upgraded = evm.Evm(.{
             .eips = .{ .hardfork = fork },
             .enable_jit = true,
-            .jit_hot_threshold = 0,
-            .jit_llvm_threshold = 1,
+            .tier_policy = .{ .call_threshold = 0, .llvm_threshold = 1 },
         });
         inline for (.{ Llvm, Upgraded }) |Vm| {
             var tier3 = try observe(Vm, allocator, contracts, calldata, gas, value, mode);
@@ -586,8 +584,7 @@ test "stateful: a running program stays mapped while nested calls press on a tin
         const Tiny = evm.Evm(.{
             .eips = .{ .hardfork = .CANCUN },
             .enable_jit = true,
-            .jit_hot_threshold = 0,
-            .jit_cache_capacity = capacity,
+            .tier_policy = .{ .call_threshold = 0, .cache_capacity = capacity },
         });
         var tiny = try observe(Tiny, allocator, &contracts, &.{}, 600_000, 0, .call);
         defer tiny.deinit(allocator);
@@ -625,11 +622,7 @@ test "stateful: nested CALL and STATICCALL perform exactly one JIT admission che
     const JitEvm = evm.Evm(.{
         .eips = .{ .hardfork = .CANCUN },
         .enable_jit = true,
-        .jit_admission = .call_count,
-        .jit_min_code_bytes = 0,
-        .jit_hot_threshold = 4,
-        .jit_cache_capacity = 16,
-        .jit_async_workers = 0,
+        .tier_policy = .{ .admission = .call_count, .min_code_bytes = 0, .call_threshold = 4, .cache_capacity = 16, .compile = .sync },
     });
     var db = evm.Database.init(allocator);
     defer db.deinit();
@@ -819,10 +812,7 @@ test "stateful: full Tier 0 -> Tier 1 -> Tier 2 promotion lifecycle matches Warm
         .eips = .{ .hardfork = .OSAKA },
         .enable_cold_tier0 = true,
         .enable_jit = true,
-        .jit_admission = .call_count,
-        .jit_min_code_bytes = 0,
-        .jit_hot_threshold = 3,
-        .jit_async_workers = 0,
+        .tier_policy = .callCount(3),
     });
     const WarmVm = evm.Evm(.{
         .eips = .{ .hardfork = .OSAKA },
@@ -886,6 +876,105 @@ test "stateful: full Tier 0 -> Tier 1 -> Tier 2 promotion lifecycle matches Warm
                 try testing.expectEqual(@as(u64, 2), vm_t.jit_bridge.stats.interpreted_frames);
             }
         }
+    }
+}
+
+test "stateful: comptime tier_policy bounds compiled bytecode size and promotes by self-gas" {
+    const allocator = testing.allocator;
+    // 16-iteration accumulate loop into slot 0, as in the promotion lifecycle test.
+    var a = support.Asm{ .allocator = allocator };
+    defer a.deinit();
+    try a.push(0);
+    try a.push(16);
+    try a.mark(0);
+    try a.op(&.{ 0x80, 0x15 });
+    try a.pushLabel(1);
+    try a.op(&.{ 0x57, 0x80, 0x82, 0x01, 0x91, 0x50, 0x60, 0x01, 0x90, 0x03 });
+    try a.pushLabel(0);
+    try a.op(&.{0x56});
+    try a.mark(1);
+    try a.op(&.{ 0x50, 0x60, 0x00, 0x54, 0x01, 0x80, 0x60, 0x00, 0x55 });
+    try returnTop(&a);
+    const code = try a.finish();
+
+    // Eager, but the contract is one byte longer than the policy allows: it never compiles.
+    const CappedVm = evm.Evm(.{
+        .eips = .{ .hardfork = .OSAKA },
+        .enable_jit = true,
+        .tier_policy = .{ .call_threshold = 1, .max_code_bytes = 8 },
+    });
+    // Deterministic work admission: two calls of this loop burn more than 2,000 gas.
+    const GasVm = evm.Evm(.{
+        .eips = .{ .hardfork = .OSAKA },
+        .enable_jit = true,
+        .tier_policy = .{
+            .admission = .self_gas,
+            .call_threshold = 2,
+            .min_code_bytes = 8,
+            .gas_min = 2_000,
+            .gas_per_byte = 0,
+            .compile_floor_bytes = 1,
+            .compile = .sync,
+        },
+    });
+    const PlainVm = evm.Evm(.{ .eips = .{ .hardfork = .OSAKA } });
+    try testing.expect(code.len > 8);
+
+    var db_c = evm.Database.init(allocator);
+    defer db_c.deinit();
+    var db_g = evm.Database.init(allocator);
+    defer db_g.deinit();
+    var db_p = evm.Database.init(allocator);
+    defer db_p.deinit();
+    for ([_]*evm.Database{ &db_c, &db_g, &db_p }) |db| {
+        const hash = try db.set_code(code);
+        try db.set_account(target.bytes, evm.Account{ .balance = 0, .nonce = 1, .code_hash = hash, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(sender.bytes, evm.Account{ .balance = 1 << 100, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) });
+    }
+    const block_info = evm.BlockInfo{
+        .chain_id = 1,
+        .number = 1000,
+        .timestamp = 1_700_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @as([32]u8, @splat(0xAB)),
+    };
+    const context = evm.TransactionContext{
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+    var vm_c = try CappedVm.init(allocator, &db_c, block_info, context, 0, sender);
+    defer vm_c.deinit();
+    var vm_g = try GasVm.init(allocator, &db_g, block_info, context, 0, sender);
+    defer vm_g.deinit();
+    var vm_p = try PlainVm.init(allocator, &db_p, block_info, context, 0, sender);
+    defer vm_p.deinit();
+
+    for (0..8) |_| {
+        var rc = vm_c.call(.{ .call = .{ .caller = sender, .to = target, .value = 0, .input = &.{}, .gas = 200_000 } });
+        defer rc.deinit(allocator);
+        var rg = vm_g.call(.{ .call = .{ .caller = sender, .to = target, .value = 0, .input = &.{}, .gas = 200_000 } });
+        defer rg.deinit(allocator);
+        var rp = vm_p.call(.{ .call = .{ .caller = sender, .to = target, .value = 0, .input = &.{}, .gas = 200_000 } });
+        defer rp.deinit(allocator);
+        try testing.expect(rp.success);
+        try testing.expectEqual(rp.gas_left, rc.gas_left);
+        try testing.expectEqualSlices(u8, rp.output, rc.output);
+        try testing.expectEqual(rp.gas_left, rg.gas_left);
+        try testing.expectEqualSlices(u8, rp.output, rg.output);
+        try testing.expectEqual(try db_p.get_storage(target.bytes, 0), try db_c.get_storage(target.bytes, 0));
+        try testing.expectEqual(try db_p.get_storage(target.bytes, 0), try db_g.get_storage(target.bytes, 0));
+    }
+    if (native) {
+        try testing.expectEqual(@as(u64, 0), vm_c.jit_bridge.stats.native_frames);
+        try testing.expectEqual(@as(u64, 8), vm_c.jit_bridge.stats.interpreted_frames);
+        try testing.expect(vm_g.jit_bridge.stats.native_frames > 0);
+        try testing.expect(vm_g.jit_bridge.stats.interpreted_frames >= 1);
+        try testing.expectEqual(@as(u64, 1), vm_g.jit_bridge.cache.?.compiles);
     }
 }
 
@@ -1113,11 +1202,7 @@ test "stateful: nested JitCache pinning under capacity=2 eviction with hot_thres
     const TinyHot = evm.Evm(.{
         .eips = .{ .hardfork = .CANCUN },
         .enable_jit = true,
-        .jit_admission = .call_count,
-        .jit_min_code_bytes = 0,
-        .jit_hot_threshold = 2,
-        .jit_cache_capacity = 2,
-        .jit_async_workers = 0,
+        .tier_policy = .{ .admission = .call_count, .min_code_bytes = 0, .call_threshold = 2, .cache_capacity = 2, .compile = .sync },
     });
     const Plain = evm.Evm(.{ .eips = .{ .hardfork = .CANCUN } });
 
@@ -1227,7 +1312,7 @@ test "stateful: cross-tx JitCache persistence: CREATE initcode -> deployed runti
     try init_code.appendSlice(allocator, &runtime);
     try init_code.appendSlice(allocator, &.{ 0x5F, 0x52, 0x60, runtime.len, 0x60, 32 - runtime.len, 0xF3 });
 
-    const JitEvm = evm.Evm(.{ .eips = .{ .hardfork = .CANCUN }, .enable_jit = true, .jit_hot_threshold = 1 });
+    const JitEvm = evm.Evm(.{ .eips = .{ .hardfork = .CANCUN }, .enable_jit = true, .tier_policy = .eager });
     const PlainEvm = evm.Evm(.{ .eips = .{ .hardfork = .CANCUN } });
 
     var db_j = evm.Database.init(allocator);
@@ -1290,7 +1375,7 @@ test "stateful: cross-tx JitCache persistence: CREATE initcode -> deployed runti
 test "work-budget ski-rental and self_gas admission skip tiny stubs and promote heavy loops with exact parity" {
     const allocator = testing.allocator;
 
-    // Tiny 10-byte stub (< jit_min_code_bytes = 256): should never compile in work-budget modes.
+    // Tiny 10-byte stub (< tier_policy.min_code_bytes = 256): should never compile in work-budget modes.
     const tiny_stub = [_]u8{ 0x60, 0x2A, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
 
     // Heavy >= 256-byte contract: runs a 200-iteration arithmetic loop + SHA256 precompile (0x02)
@@ -1588,11 +1673,13 @@ test "stateful: parameterized PUSH32 clone templates + hot/cold REVERT outlining
     const TplSyncEvm = evm.Evm(.{
         .eips = .{ .hardfork = .OSAKA },
         .enable_jit = true,
-        .jit_admission = .call_count,
-        .jit_hot_threshold = 2,
-        .jit_min_code_bytes = 256,
-        .jit_enable_templates = true,
-        .jit_async_workers = 0,
+        .tier_policy = .{
+            .admission = .call_count,
+            .call_threshold = 2,
+            .min_code_bytes = 256,
+            .enable_templates = true,
+            .compile = .sync,
+        },
     });
 
     var db_p = evm.Database.init(allocator);

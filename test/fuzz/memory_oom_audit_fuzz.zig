@@ -30,7 +30,7 @@ const Provider = @import("provider");
 const primitives = @import("voltaire");
 const fuzz_alloc = @import("fuzz_alloc.zig");
 
-const Tier2JitVm = evm.Evm(.{ .enable_jit = true, .jit_hot_threshold = 0, .eips = .{ .hardfork = .OSAKA } });
+const Tier2JitVm = evm.Evm(.{ .enable_jit = true, .tier_policy = .eager, .eips = .{ .hardfork = .OSAKA } });
 const jit = Tier2JitVm.JitBridge.jit;
 
 const Address = primitives.Address.Address;

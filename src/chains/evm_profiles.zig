@@ -118,10 +118,12 @@ pub fn buildEvmConfig(comptime spec: ChainSpec, comptime profile: EvmProfile) ev
         .tracer_config = .disabled,
         .enable_jit = use_jit,
         .enable_keccak_cache = profile == .keccak_cached,
-        .jit_hot_threshold = jit_threshold,
-        .jit_cache_capacity = spec.recommended_jit_capacity,
-        .jit_admission = if (is_aggressive) .call_count else .ski_rental_ticks,
-        .jit_min_code_bytes = if (is_aggressive) 0 else 256,
+        .tier_policy = .{
+            .call_threshold = jit_threshold,
+            .cache_capacity = spec.recommended_jit_capacity,
+            .admission = if (is_aggressive) .call_count else .ski_rental_ticks,
+            .min_code_bytes = if (is_aggressive) 0 else 256,
+        },
     };
 }
 
@@ -166,8 +168,8 @@ test "buildEvmConfig applies chain limits, disabled precompiles, and profile tun
 
     const jit = comptime buildEvmConfig(spec, .jit_aggressive);
     try testing.expect(jit.enable_jit);
-    try testing.expectEqual(@as(u32, 2), jit.jit_hot_threshold);
-    try testing.expectEqual(@as(usize, 8_192), jit.jit_cache_capacity);
+    try testing.expectEqual(@as(u32, 2), jit.tier_policy.call_threshold);
+    try testing.expectEqual(@as(usize, 8_192), jit.tier_policy.cache_capacity);
 
     const kc = comptime buildEvmConfig(spec, .keccak_cached);
     try testing.expect(kc.enable_keccak_cache);

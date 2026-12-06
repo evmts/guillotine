@@ -16,19 +16,32 @@ const Evm = @import("evm").Evm;
 
 const NativeEvm = Evm(.{
     .enable_jit = true,
-    .jit_admission = .ski_rental_ticks, // default: online Ski-Rental admission
-    .jit_hot_threshold = 2,
-    .jit_cache_capacity = 256,
+    // Every field shown is the default. Each chain tunes its own at comptime.
+    .tier_policy = .{
+        .admission = .ski_rental_ticks, // online Ski-Rental admission
+        .call_threshold = 2,
+        .cache_capacity = 2048,
+        .max_code_bytes = 0, // longest bytecode that may compile; 0 = backend limit
+        .compile = .sync, // or .{ .background = n }
+        .enable_templates = false, // one native template per PUSH32-clone family
+    },
 });
+
+// Spare core per Evm: one background compile thread, 0.2x threshold, clone templates.
+const SpareCoreEvm = Evm(.{ .enable_jit = true, .tier_policy = .background });
+
+// Presets for the legacy call-count behavior.
+const EagerEvm = Evm(.{ .enable_jit = true, .tier_policy = .eager });
+const Thr256Evm = Evm(.{ .enable_jit = true, .tier_policy = .callCount(256) });
 ```
 
-Tier 2 supports three promotion policies on `EvmConfig.jit_admission`:
+Tier 2 supports three promotion policies on `EvmConfig.tier_policy.admission` (`TierPolicy`, `src/jit/tier_policy.zig`):
 
-- **`.ski_rental_ticks` (default):** Accumulates decayed exclusive interpreter hardware ticks (`rdtsc` on x86-64, `cntvct_el0` on AArch64) on uncompiled frames and calibrates `ticks_per_byte` from real compilation timings on the host CPU. Compiles once accumulated ticks reach `(jit_ski_mult_x10 / 10)` times the estimated compile cost (default `3.0×`), skipping tiny proxies under `jit_min_code_bytes` (default `256`).
-- **`.self_gas`:** Deterministic exclusive self-gas budget (`jit_gas_min + jit_gas_per_byte * max(code.len, jit_compile_floor_bytes)`, defaults `500_000` and `512`).
-- **`.call_count`:** Legacy invocation-count policy (`jit_hot_threshold`, default `2`; setting `0` or `1` forces eager first-use compilation with no minimum code size).
+- **`.ski_rental_ticks` (default):** Accumulates decayed exclusive interpreter hardware ticks (`rdtsc` on x86-64, `cntvct_el0` on AArch64) on uncompiled frames and calibrates `ticks_per_byte` from real compilation timings on the host CPU. Compiles once accumulated ticks reach `(ski_mult_x10 / 10)` times the estimated compile cost (default `3.0×`), skipping tiny proxies under `min_code_bytes` (default `256`).
+- **`.self_gas`:** Deterministic exclusive self-gas budget (`gas_min + gas_per_byte * max(code.len, compile_floor_bytes)`, defaults `500_000` and `512`).
+- **`.call_count`:** Legacy invocation-count policy (`call_threshold`, default `2`; setting `0` or `1` forces eager first-use compilation with no minimum code size).
 
-Under `.call_count` with `jit_hot_threshold = 2` on an empty cache:
+Under `.call_count` with `call_threshold = 2` on an empty cache:
 
 | Call | What happens |
 | --- | --- |

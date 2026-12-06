@@ -94,7 +94,7 @@ fn EvmFor(
         .enable_keccak_cache = enable_keccak_cache,
         .dispatch_cache_entries = 2048,
         .enable_jit = enable_jit,
-        .jit_hot_threshold = 0,
+        .tier_policy = .eager,
         .track_state_dump = false,
         .tracer_config = .disabled,
         .block_gas_limit = std.math.maxInt(i64),

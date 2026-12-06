@@ -54,16 +54,17 @@ Verified against `src/evm_config.zig`.
 | `cold_tier0_osr_gas` | `50_000` | Legacy compatibility field kept for C ABI v4 (`GuillotineExecutionOptions.cold_tier0_osr_gas`). Not read by Tier 0 since Tier 1 promotion is driven by per-block visit counts. |
 | `enable_jit` | `false` | Enables the zero-dependency Tier 2 native JIT (`src/jit/`, AArch64 and x86_64) for hot deployed contracts with default word/stack sizes and no tracer or inspector. Zero bytes and zero instructions when `false`. |
 | `enable_keccak_cache` | `false` | Opt-in bounded thread-local Keccak-256 cache for inputs `≤ 128` bytes (`src/instructions/keccak_cache.zig`). |
-| `jit_admission` | `.ski_rental_ticks` | Tier 2 promotion policy: `.ski_rental_ticks` (self-calibrating online Ski-Rental using exclusive hardware ticks), `.self_gas` (deterministic exclusive self-gas budget), or `.call_count` (legacy invocation counter). |
-| `jit_hot_threshold` | `2` (`u32`) | Minimum invocations of a code hash before Tier 2 compiles it (`0` or `1` forces eager `.call_count` compilation on first use with no minimum code size). |
-| `jit_cache_capacity` | `2048` | Maximum compiled native JIT programs retained per `Evm` (frequency-gated TinyLFU eviction from the LRU tail). |
-| `jit_min_code_bytes` | `256` (`u32`) | Minimum bytecode size eligible for Tier 2 compilation in work-budget modes (skips tiny forwarding proxies/stubs). |
-| `jit_ski_mult_x10` | `30` (`u32`) | Synchronous break-even multiplier in tenths for `.ski_rental_ticks` (`30` = `3.0×` estimated compile time when `jit_async_workers == 0`). |
-| `jit_compile_floor_bytes` | `512` (`u32`) | Effective bytecode length floor used for compile-cost estimation so tiny system contracts cannot compile on trivial accumulated work. |
-| `jit_enable_templates` | `true` | Shares one parameterized native template across structural `PUSH32`-immutable and CBOR-only factory clones (e.g. Uniswap V3 pools, vaults) so new clones execute natively on call #1. |
-| `jit_async_workers` | `1` (`u8`) | Priority background compiler worker threads (`0` = synchronous single-threaded; `1..8` = non-blocking off-thread `NativeBytes` compilation). |
-| `jit_async_ski_mult_x10` | `2` (`u32`) | Aggressive Ski-Rental multiplier in tenths when `jit_async_workers > 0` (`2` = `0.2×` estimated compile time; safe with zero foreground compile stall). |
-| `jit_gas_min` / `jit_gas_per_byte` | `500_000` / `512` | Base and per-byte exclusive self-gas thresholds for `.self_gas` admission. |
+| `tier_policy` | `.{}` (`TierPolicy`) | When code leaves Tier 0/1 for Tier 2, fixed at comptime per chain (`src/jit/tier_policy.zig`). Presets: `.eager` (compile on first use), `.callCount(n)`, `.background` (spare-core host). An invalid policy is a compile error. |
+| `tier_policy.admission` | `.ski_rental_ticks` | `.ski_rental_ticks` (self-calibrating online Ski-Rental using exclusive hardware ticks), `.self_gas` (deterministic exclusive self-gas budget), or `.call_count` (invocation counter). |
+| `tier_policy.call_threshold` | `2` (`u32`) | Minimum invocations of a code hash before Tier 2 compiles it (`0` or `1` forces eager compilation on first use with no minimum code size). |
+| `tier_policy.cache_capacity` / `max_native_bytes` | `2048` / `0` | Compiled programs and native code bytes retained per `Evm` (frequency-gated TinyLFU eviction; `0` bytes = unbounded). |
+| `tier_policy.min_code_bytes` / `max_code_bytes` | `256` / `0` (`u32`) | Shortest and longest bytecode eligible for Tier 2 compilation (`0` = backend limit). The floor skips forwarding proxies; the cap bounds the longest synchronous compile pause. |
+| `tier_policy.ski_mult_x10` / `async_ski_mult_x10` | `30` / `2` (`u32`) | Break-even multipliers in tenths for `.ski_rental_ticks`: `30` = `3.0×` estimated compile time under `.sync`; `2` = `0.2×` under background compilation, where the executing thread never stalls on a compile. |
+| `tier_policy.compile_floor_bytes` | `512` (`u32`) | Bytecode length floor of the compile-cost estimate so tiny system contracts cannot compile on trivial accumulated work. |
+| `tier_policy.gas_min` / `gas_per_byte` | `500_000` / `512` | Base and per-byte exclusive self-gas thresholds for `.self_gas` admission. |
+| `tier_policy.compile` | `.sync` | `.sync` compiles inside the call that crosses the threshold; `.{ .background = n }` compiles on `n` priority worker threads (`1..8`) while the interpreter keeps running. An eager policy and a single-threaded target always compile synchronously. The `TierPolicy.background` preset (one worker, `0.2×` threshold, templates) suits a host with a spare core per `Evm`; pinned to one core it measured 8–9% slower Cold on a 1,000-block mainnet replay. |
+| `tier_policy.enable_templates` | `false` | Shares one parameterized native template across structural `PUSH32`-immutable and CBOR-only factory clones (e.g. Uniswap V3 pools, vaults) so new clones execute natively on call #1. |
+| `tier_policy.llvm_threshold` / `llvm_workers` / `llvm_standalone` | `0` / `0` / `false` | Opt-in Tier 3 (LLVM) schedule; read only by a `-Dllvm-jit=true` build. |
 | `enable_jit_audit` | `false` | Comptime-gated per-frame exclusive timing and JIT compilation audit recorder (`zig build bench-jit-audit`). Zero overhead when `false`. |
 | `vector_length` | `0` | SIMD width; `0` auto-detects for the target. |
 | `stack_size` | `1024` | Stack slots. Smaller stacks shrink the frame. |

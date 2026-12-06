@@ -832,7 +832,7 @@ const default_options: ExecutionOptionsFFI = .{
     .enable_cold_tier0 = default_config.enable_cold_tier0,
     .enable_jit = default_config.enable_jit,
     .enable_fusion = default_config.enable_fusion,
-    .jit_hot_threshold = default_config.jit_hot_threshold,
+    .jit_hot_threshold = default_config.tier_policy.call_threshold,
     .cold_tier0_osr_gas = cold_tier0_osr_gas_default,
 };
 
@@ -876,13 +876,12 @@ fn setJitThreshold(instance: anytype, threshold: u32) !void {
     const Bridge = @TypeOf(instance.*).JitBridge;
     if (comptime Bridge == void) return;
     if (comptime !Bridge.supported) return;
-    instance.jit_bridge.cache = try Bridge.jit.JitCache.init(instance.allocator, .{
-        .capacity = default_config.jit_cache_capacity,
-        .hot_threshold = @max(threshold, 1),
-        .options = Bridge.options,
-        // The database stores code under its keccak256.
-        .content_addressed = true,
-    });
+    var policy = evm.TierPolicy.callCount(threshold);
+    policy.cache_capacity = default_config.tier_policy.cache_capacity;
+    var cache_config = Bridge.jit.jit_cache.Config.fromPolicy(policy, Bridge.options);
+    // The database stores code under its keccak256.
+    cache_config.content_addressed = true;
+    instance.jit_bridge.cache = try Bridge.jit.JitCache.init(instance.allocator, cache_config);
 }
 
 fn createTierBox(info: *const BlockInfoFFI, options: ExecutionOptionsFFI) !*HandleBox {
@@ -925,7 +924,7 @@ export fn guillotine_evm_create_with_options(
 fn effectiveOptions(instance: anytype) ExecutionOptionsFFI {
     const E = @TypeOf(instance.*);
     const jit = comptime (E.JitBridge != void and E.JitBridge.supported);
-    var threshold: u32 = default_config.jit_hot_threshold;
+    var threshold: u32 = default_config.tier_policy.call_threshold;
     if (comptime jit) {
         if (instance.jit_bridge.cache) |*cache| threshold = cache.config.hot_threshold;
     }

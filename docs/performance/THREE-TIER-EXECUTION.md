@@ -36,7 +36,7 @@ No single execution tier is optimal for all three regimes. Guillotine therefore 
        • 64-bit narrow-word fast paths                 • SIMD 1-bit JUMPDEST bitmap
        • Hot contracts (calls ≥ N or OSR)              • ~3–8 µs cold start on Seaport
                  ▲                                     • Backward-jump OSR on long loops
-                 │ promote (hits ≥ jit_hot_threshold)            │
+                 │ promote (TierPolicy admission)                │
                  │                                               │ promote on Call #2
        [ Tier 1: Fused Tailcall Dispatch ]  ◄────────────────────┘ (or OSR at >50k gas)
        • Single-pass schedule compiler (no bitmap copy, no OpcodeData union, no toOwnedSlice copy)
@@ -87,14 +87,14 @@ Previously, cold schedule construction did 3.5 passes over bytecode:
 
 Full specification in [JIT-ARCHITECTURE.md](./JIT-ARCHITECTURE.md). Summary:
 - **Zero external compiler dependencies (no LLVM):** Compiles directly from EVM bytecode to AArch64 and x86_64 machine code in **`5.5 µs – 1.1 ms`** (`1,000×–13,000×` faster compilation than LLVM 22/23), backed by a refcounted W^X `ExecPool` (macOS `MAP_JIT`, Linux dual RW/RX `memfd`).
-- **Online Ski-Rental admission & async background compilation (`src/jit/jit_cache.zig`, `src/jit/async_compiler.zig`):** Separates a 4-way decaying hotness directory from the compiled cache (`jit_cache_capacity = 256`, TinyLFU eviction). Default `.ski_rental_ticks` measures exclusive interpreter ticks (`rdtsc`/`cntvct_el0`) on uncompiled frames and promotes once decayed interpreted time reaches `3.0×` (`jit_ski_mult_x10 = 30`) self-calibrated compile cost, skipping tiny forwarding stubs under `jit_min_code_bytes = 256`. Deterministic `.self_gas` (`500k + 512 gas/B`), legacy `.call_count`, and optional off-thread `bg_workers` (`1..8`) are also supported, alongside `zig build bench-jit-audit` (`src/jit/audit.zig`) for measuring false hits, false negatives, and clairvoyant oracle regret.
+- **Online Ski-Rental admission & async background compilation (`src/jit/jit_cache.zig`, `src/jit/async_compiler.zig`):** Separates a 4-way decaying hotness directory from the compiled cache (`tier_policy.cache_capacity = 2048`, TinyLFU eviction). Default `.ski_rental_ticks` measures exclusive interpreter ticks (`rdtsc`/`cntvct_el0`) on uncompiled frames and promotes once decayed interpreted time reaches `3.0×` (`tier_policy.ski_mult_x10 = 30`) self-calibrated compile cost, skipping tiny forwarding stubs under `tier_policy.min_code_bytes = 256`. Deterministic `.self_gas` (`500k + 512 gas/B`), legacy `.call_count`, and optional off-thread compilation (`tier_policy.compile = .{ .background = 1..8 }`) are also supported, alongside `zig build bench-jit-audit` (`src/jit/audit.zig`) for measuring false hits, false negatives, and clairvoyant oracle regret.
 - **Full stateful EVM coverage:** All 10 environment opcodes inline from `JitContext`; direct C-ABI trampolines cover `EXTCODESIZE`/`EXTCODEHASH`/`BALANCE`/`SELFBALANCE`/`MCOPY`, direct `TLOAD`/`TSTORE`, Tier 1 warm-slot reuse for `SLOAD`/`SSTORE`, plus `CALL*`, `LOG*`, `CREATE*`, and `SELFDESTRUCT`.
 - **High-performance codegen:** Intra-block virtual register stack caching, loop/static-jump register-carry, 64-bit narrow-word fast paths, inline `MLOAD`/`MSTORE`/`MSTORE8`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ`/dynamic `BYTE`/`SIGNEXTEND`, and fused compare-and-branch (`ISZERO/EQ/LT/GT + PUSH + JUMPI`).
 - **Wired into `Evm`:** Controlled by `EvmConfig.enable_jit` (comptime zero-cost when `false`).
 
 ### Tier 3 (optional) — LLVM 23 Optimizing Backend (`src/jit/tier3/`)
 
-Built only with `-Dllvm-jit=true -Dllvm-prefix=<LLVM 23>`; a default build has no LLVM in it. Tier 3 compiles the same analyzed bytecode to one LLVM function with the Tier 2 entry signature, so `JitCache` upgrades a contract by storing one function pointer, on the executing thread or from background workers. It is 1.2x to 1.45x faster than Tier 2 on compute-bound contracts and neutral to slower on the 1,000-block mainnet replay, and it compiles about a thousand times slower, so it is off by default (`jit_llvm_threshold = 0`). Design, measurements and the adoption decision: [src/jit/tier3/README.md](../../src/jit/tier3/README.md).
+Built only with `-Dllvm-jit=true -Dllvm-prefix=<LLVM 23>`; a default build has no LLVM in it. Tier 3 compiles the same analyzed bytecode to one LLVM function with the Tier 2 entry signature, so `JitCache` upgrades a contract by storing one function pointer, on the executing thread or from background workers. It is 1.2x to 1.45x faster than Tier 2 on compute-bound contracts and neutral to slower on the 1,000-block mainnet replay, and it compiles about a thousand times slower, so it is off by default (`tier_policy.llvm_threshold = 0`). Design, measurements and the adoption decision: [src/jit/tier3/README.md](../../src/jit/tier3/README.md).
 
 ---
 
@@ -119,27 +119,11 @@ pub const EvmConfig = struct {
     /// Opt-in bounded thread-local Keccak-256 cache for inputs <= 128 bytes (default: false).
     enable_keccak_cache: bool = false,
 
-    /// Minimum calls of one code hash before compilation (0 or 1 compiles eagerly on call #1).
-    jit_hot_threshold: u32 = 2,
-
-    /// Maximum compiled native JIT programs kept per Evm (frequency-gated TinyLFU eviction).
-    jit_cache_capacity: usize = 256,
-
-    /// Promotion policy: `.ski_rental_ticks` (default), `.self_gas`, or `.call_count`.
-    jit_admission: @import("jit/jit_cache.zig").AdmissionPolicy = .ski_rental_ticks,
-
-    /// Minimum bytecode size eligible for JIT compilation in work-budget modes.
-    jit_min_code_bytes: u32 = 256,
-
-    /// Base and per-byte exclusive self-gas budgets for `.self_gas` admission.
-    jit_gas_min: u64 = 500_000,
-    jit_gas_per_byte: u64 = 512,
-
-    /// Ski-Rental multiplier in tenths (`30` = 3.0x estimated compile ticks).
-    jit_ski_mult_x10: u32 = 30,
-
-    /// Effective bytecode length floor used for compile-cost estimation.
-    jit_compile_floor_bytes: u32 = 512,
+    /// When code leaves Tier 0/1 for Tier 2 (and Tier 2 for Tier 3): admission mode
+    /// (`.ski_rental_ticks` default, `.self_gas`, `.call_count`), call threshold, bytecode
+    /// size bounds, cache capacity, sync or background compilation, LLVM schedule.
+    /// Presets: `.eager`, `.callCount(n)`. See `src/jit/tier_policy.zig`.
+    tier_policy: TierPolicy = .{},
 
     /// Comptime-gated per-frame exclusive timing & JIT audit recorder (`zig build bench-jit-audit`).
     enable_jit_audit: bool = false,
@@ -154,7 +138,7 @@ Every tier MUST satisfy Guillotine's zero-tolerance mission-critical correctness
 1. **EEST State Tests (`tests@v21.0.3`):** `66,652 / 66,652` (`100.00%`) passing in:
    - Tier 0 forced (`tier1_promote_threshold = maxInt`),
    - Tier 1 fused & unfused (`ReleaseSafe` + `ReleaseFast`),
-   - Tier 2 JIT enabled (`enable_jit = true`, `jit_hot_threshold = 1`).
+   - Tier 2 JIT enabled (`enable_jit = true`, `tier_policy = .eager`).
 2. **100-Block Mainnet Parity:** `29,560 / 29,560` (`100.00%`, `0` gas diff across `2,973,053,521` gas) in cold, warm, JIT, and parallel modes.
 3. **Differential Fuzz & Formal Proofs:** `zig build check`, `zig build check-memory-audit` (`724 / 724` scopes), `zig build test`, `test-jit`, `test-fuzz` (`23` modules / `144` test blocks), `fuzz-campaign` (`120` targets), `test-lean-diff` (`116,384 / 116,384`), `verify-zean` (`55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems), `verify-lean` (`19` `GuillotineVerify` modules / `286` public theorems), `verify-smt` (`176` theorems, `286` pins), and `verify-ir` (`44 / 44` LLVM 20 IR pairs) all green with zero `@panic`/`unreachable`/`catch {}`.
 

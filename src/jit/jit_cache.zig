@@ -28,6 +28,7 @@ const options_mod = @import("options.zig");
 const audit = @import("audit.zig");
 const template = @import("template.zig");
 const llvm = @import("tier3/root.zig");
+const tier_policy = @import("tier_policy.zig");
 
 const log = std.log.scoped(.jit_cache);
 const Options = options_mod.Options;
@@ -60,20 +61,8 @@ pub inline fn readTicks() u64 {
 /// (24-100 MHz `cntvct_el0`), shift 0 avoids truncating short calls.
 pub const tick_shift: u6 = if (builtin.cpu.arch == .x86_64) 4 else 0;
 
-pub const AdmissionPolicy = enum {
-    /// Legacy invocation-count policy: compile on the hit reaching
-    /// `hot_threshold + code.len / bytes_per_hit`.
-    call_count,
-    /// Deterministic exclusive self-gas Ski-Rental policy: accumulate decayed
-    /// exclusive gas executed in Tier 0/1 and compile once
-    /// `decayed_self_gas >= gas_min + gas_per_byte * max(code.len, compile_floor_bytes)`.
-    self_gas,
-    /// Self-calibrating hardware-tick Ski-Rental policy: accumulate decayed
-    /// exclusive interpreter ticks (`rdtsc`/`cntvct_el0`) on uncompiled frames
-    /// and calibrate `ticks_per_byte` from actual compilation timings on this CPU.
-    /// Compiles once `decayed_interp_ticks >= (ski_mult_x10 / 10) * est_compile_ticks(code.len)`.
-    ski_rental_ticks,
-};
+pub const AdmissionPolicy = tier_policy.AdmissionPolicy;
+pub const TierPolicy = tier_policy.TierPolicy;
 
 pub const Config = struct {
     capacity: usize = 64,
@@ -83,6 +72,8 @@ pub const Config = struct {
     bytes_per_hit: u32 = 0,
     /// Optional minimum bytecode length for JIT admission (skips tiny forwarding stubs/proxies).
     min_code_bytes: u32 = 0,
+    /// Longest bytecode eligible for JIT admission (0 = the backend's limit).
+    max_compile_code_bytes: u32 = 0,
     /// Admission policy governing when cold contracts promote to Tier 2 JIT.
     admission: AdmissionPolicy = .call_count,
     /// Minimum cumulative exclusive self-gas before compilation in `.self_gas` mode.
@@ -130,6 +121,35 @@ pub const Config = struct {
     /// Tier 3 (LLVM) promotion of compiled programs. Ignored unless the build
     /// links LLVM (`llvm.enabled`) and the backend maps native code.
     tier3: llvm.Config = .{},
+
+    /// The cache configuration that enforces `policy`. An eager policy
+    /// (`call_threshold <= 1`) counts calls, has no size floor, compiles
+    /// synchronously and shares no templates. Background compilation allocates
+    /// from `smp_allocator`, which is thread-safe whatever allocator the cache
+    /// itself uses.
+    pub fn fromPolicy(policy: TierPolicy, options: Options) Config {
+        const eager = policy.isEager();
+        const workers = policy.effectiveWorkers();
+        return .{
+            .capacity = policy.cache_capacity,
+            .hot_threshold = @max(policy.call_threshold, 1),
+            .bytes_per_hit = if (eager) 0 else policy.bytes_per_hit,
+            .min_code_bytes = policy.effectiveMinCodeBytes(),
+            .max_compile_code_bytes = policy.max_code_bytes,
+            .admission = policy.effectiveAdmission(),
+            .gas_min = policy.gas_min,
+            .gas_per_byte = policy.gas_per_byte,
+            .ski_mult_x10 = policy.ski_mult_x10,
+            .compile_floor_bytes = policy.compile_floor_bytes,
+            .max_code_bytes = policy.max_native_bytes,
+            .bg_workers = workers,
+            .bg_allocator = if (builtin.single_threaded) null else std.heap.smp_allocator,
+            .gas_weight_shift = policy.gas_weight_shift,
+            .enable_templates = !eager and policy.enable_templates,
+            .async_ski_mult_x10 = policy.async_ski_mult_x10,
+            .options = options,
+        };
+    }
 };
 
 /// Where a compiled entry stands with Tier 3.
@@ -582,6 +602,7 @@ pub fn Cache(comptime Backend: type) type {
             if (self.config.admission == .call_count) return;
             if (self.config.min_code_bytes > 0 and code_len < self.config.min_code_bytes) return;
             if (code_len == 0 or code_len > compiler.max_code_size) return;
+            if (self.aboveCompileLimit(code_len)) return;
 
             var work_u64: u64 = switch (self.config.admission) {
                 .call_count => return,
@@ -1010,6 +1031,12 @@ pub fn Cache(comptime Backend: type) type {
                 pool.waitIdle();
                 if (pool.hasCompleted()) self.drainCompleted(pool);
             }
+        }
+
+        /// True when `code_len` exceeds the policy's compile size limit.
+        inline fn aboveCompileLimit(self: *const Self, code_len: usize) bool {
+            const limit = self.config.max_compile_code_bytes;
+            return limit != 0 and code_len > limit;
         }
 
         fn estimateCodeBytes(code_len: usize) usize {
@@ -1573,6 +1600,7 @@ pub fn Cache(comptime Backend: type) type {
             if (self.config.min_code_bytes > 0 and code.len < self.config.min_code_bytes) {
                 return null;
             }
+            if (self.aboveCompileLimit(code.len)) return null;
             const htag = makeHotTag(hash, options_bits);
             const tier3_standalone = if (comptime tiered)
                 (if (self.tier3) |service| service.config.standalone else false)
@@ -2569,4 +2597,95 @@ test "async template compilation calibrates ticks and binds clones off-thread" {
     try testing.expectEqual(@import("root.zig").ExitCode.return_ok, p3.run(&frame.ctx));
     try testing.expectEqual(@as(u256, 0x30 + 0x1000 + 77), std.mem.readInt(u256, frame.output()[0..32], .big));
     try testing.expect(cache.isConsistent());
+}
+
+test "max_compile_code_bytes keeps longer bytecode interpreted and tracks no work for it" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{
+        .capacity = 4,
+        .hot_threshold = 1,
+        .max_compile_code_bytes = 6,
+    });
+    defer cache.deinit();
+
+    const fits = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x00 };
+    const long = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x01, 0x50, 0x00 };
+    const k_long = key(7, 1);
+    for (0..5) |_| try testing.expect((try cache.lookup(&k_long, &long)) == null);
+    try testing.expectEqual(@as(u64, 0), cache.compile_attempts);
+    try testing.expect((try cache.lookup(&key(8, 1), &fits)) != null);
+    try testing.expectEqual(@as(u64, 1), cache.compiles);
+
+    var by_gas = try AssemblyCache.init(allocator, .{
+        .capacity = 4,
+        .hot_threshold = 2,
+        .admission = .self_gas,
+        .gas_min = 1,
+        .gas_per_byte = 0,
+        .compile_floor_bytes = 1,
+        .max_compile_code_bytes = 6,
+    });
+    defer by_gas.deinit();
+    for (0..5) |_| {
+        try testing.expect((try by_gas.lookup(&k_long, &long)) == null);
+        by_gas.recordWork(&k_long, long.len, by_gas.config.options, 1_000_000, 0);
+    }
+    try testing.expectEqual(@as(u64, 0), by_gas.compile_attempts);
+    try testing.expect(by_gas.isConsistent());
+}
+
+test "Config.fromPolicy maps every TierPolicy field and normalizes eager policies" {
+    const policy: TierPolicy = .{
+        .admission = .self_gas,
+        .call_threshold = 7,
+        .bytes_per_hit = 128,
+        .gas_weight_shift = 3,
+        .gas_min = 11,
+        .gas_per_byte = 13,
+        .ski_mult_x10 = 17,
+        .compile_floor_bytes = 19,
+        .min_code_bytes = 23,
+        .max_code_bytes = 29,
+        .cache_capacity = 31,
+        .max_native_bytes = 37,
+        .compile = .sync,
+        .enable_templates = true,
+        .async_ski_mult_x10 = 41,
+    };
+    const config = Config.fromPolicy(policy, .{});
+    try testing.expectEqual(AdmissionPolicy.self_gas, config.admission);
+    try testing.expectEqual(@as(u32, 7), config.hot_threshold);
+    try testing.expectEqual(@as(u32, 128), config.bytes_per_hit);
+    try testing.expectEqual(@as(u6, 3), config.gas_weight_shift);
+    try testing.expectEqual(@as(u64, 11), config.gas_min);
+    try testing.expectEqual(@as(u64, 13), config.gas_per_byte);
+    try testing.expectEqual(@as(u32, 17), config.ski_mult_x10);
+    try testing.expectEqual(@as(u32, 19), config.compile_floor_bytes);
+    try testing.expectEqual(@as(u32, 23), config.min_code_bytes);
+    try testing.expectEqual(@as(u32, 29), config.max_compile_code_bytes);
+    try testing.expectEqual(@as(usize, 31), config.capacity);
+    try testing.expectEqual(@as(usize, 37), config.max_code_bytes);
+    try testing.expectEqual(@as(usize, 0), config.bg_workers);
+    try testing.expectEqual(@as(u32, 41), config.async_ski_mult_x10);
+    try testing.expect(config.enable_templates);
+
+    var eager = policy;
+    eager.call_threshold = 0;
+    const eager_config = Config.fromPolicy(eager, .{});
+    try testing.expectEqual(AdmissionPolicy.call_count, eager_config.admission);
+    try testing.expectEqual(@as(u32, 1), eager_config.hot_threshold);
+    try testing.expectEqual(@as(u32, 0), eager_config.min_code_bytes);
+    try testing.expectEqual(@as(u32, 0), eager_config.bytes_per_hit);
+    try testing.expect(!eager_config.enable_templates);
+    var eager_background = eager;
+    eager_background.compile = .{ .background = 2 };
+    try testing.expectEqual(@as(usize, 0), Config.fromPolicy(eager_background, .{}).bg_workers);
+
+    if (!builtin.single_threaded) {
+        var background = policy;
+        background.compile = .{ .background = 2 };
+        const background_config = Config.fromPolicy(background, .{});
+        try testing.expectEqual(@as(usize, 2), background_config.bg_workers);
+        try testing.expect(background_config.bg_allocator != null);
+    }
 }

@@ -88,22 +88,10 @@ pub fn Evm(config: EvmConfig) type {
         });
 
         /// Tier 2 native execution (`src/jit`); `void` unless `config.enable_jit`.
-        pub const JitBridge = if (config.enable_jit) @import("jit/evm_bridge.zig").JitBridge(Self, .{
-            .hot_threshold = config.jit_hot_threshold,
-            .cache_capacity = config.jit_cache_capacity,
-            .admission = config.jit_admission,
-            .min_code_bytes = config.jit_min_code_bytes,
-            .gas_min = config.jit_gas_min,
-            .gas_per_byte = config.jit_gas_per_byte,
-            .ski_mult_x10 = config.jit_ski_mult_x10,
-            .compile_floor_bytes = config.jit_compile_floor_bytes,
-            .enable_templates = config.jit_enable_templates,
-            .async_workers = config.jit_async_workers,
-            .async_ski_mult_x10 = config.jit_async_ski_mult_x10,
-            .llvm_threshold = config.jit_llvm_threshold,
-            .llvm_workers = config.jit_llvm_workers,
-            .llvm_standalone = config.jit_llvm_standalone,
-        }) else void;
+        pub const JitBridge = if (config.enable_jit)
+            @import("jit/evm_bridge.zig").JitBridge(Self, config.tier_policy)
+        else
+            void;
         pub const jit_audit_enabled = config.enable_jit_audit;
         const jit_audit_mod = @import("jit/audit.zig");
         const jit_cache_mod = @import("jit/jit_cache.zig");

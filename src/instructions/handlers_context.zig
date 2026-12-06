@@ -53,31 +53,6 @@ pub fn Handlers(FrameType: type) type {
             return N.next(self, opcode, cursor, s, gas_left);
         }
 
-        const CopyRange = struct {
-            dest: usize,
-            source: []const u8,
-            offset: usize,
-            length: usize,
-        };
-
-        /// Write `range.length` bytes of `range.source`, starting at `range.offset`, to memory at `range.dest`.
-        /// Bytes past the end of `source` read as zero, including every byte when
-        /// `offset` lies beyond it. The caller has charged gas and grown memory over
-        /// `[dest, dest + length)`. False when that range is not inside memory.
-        inline fn copyPadded(self: *FrameType, range: CopyRange) bool {
-            const base: usize = self.memory.checkpoint;
-            const bytes = self.memory.get_buffer_ref().items;
-            const start = std.math.add(usize, base, range.dest) catch return false;
-            const end = std.math.add(usize, start, range.length) catch return false;
-            if (end > bytes.len) return false;
-            const target = bytes[start..end];
-            const copied = if (range.offset < range.source.len) @min(range.source.len - range.offset, range.length) else 0;
-            // @memmove, like MCOPY: correct even if `source` were a view of this buffer.
-            if (copied != 0) @memmove(target[0..copied], range.source[range.offset..][0..copied]);
-            @memset(target[copied..], 0);
-            return true;
-        }
-
         /// The word CALLDATALOAD reads from the last `tail.len` (< 32) bytes of calldata,
         /// zero-padded on the right. Kept out of line so the common full-word load needs
         /// no stack frame.
@@ -262,16 +237,13 @@ pub fn Handlers(FrameType: type) type {
                 return Error.OutOfGas;
             }
 
-            // Ensure memory capacity (new_size already validated to fit in u32)
-            self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), @as(u32, @intCast(new_size))) catch |err| {
+            // Grow and write in one step: the payload range is written once, never zero-filled first.
+            const arena = self.getEvm().getCallArenaAllocator();
+            const calldata = self.calldata_slice;
+            self.memory.copyPaddedGrowing(arena, dest_offset_usize, calldata, offset_usize, length_usize) catch |err| {
                 self.afterComplete(.CALLDATACOPY);
                 return FrameType.memoryHalt(err);
             };
-
-            if (!copyPadded(self, .{ .dest = dest_offset_usize, .source = self.calldata_slice, .offset = offset_usize, .length = length_usize })) {
-                self.afterComplete(.CALLDATACOPY);
-                return Error.OutOfBounds;
-            }
 
             return dispatch_next.nextInstruction(FrameType, self, cursor, .CALLDATACOPY);
         }
@@ -334,16 +306,12 @@ pub fn Handlers(FrameType: type) type {
                 return Error.OutOfGas;
             }
 
-            // Ensure memory capacity (new_size already validated to fit in u32)
-            self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), @as(u32, @intCast(new_size))) catch |err| {
+            // Grow and write in one step: the payload range is written once, never zero-filled first.
+            const arena = self.getEvm().getCallArenaAllocator();
+            self.memory.copyPaddedGrowing(arena, dest_offset_usize, self.code, offset_usize, length_usize) catch |err| {
                 self.afterComplete(.CODECOPY);
                 return FrameType.memoryHalt(err);
             };
-
-            if (!copyPadded(self, .{ .dest = dest_offset_usize, .source = self.code, .offset = offset_usize, .length = length_usize })) {
-                self.afterComplete(.CODECOPY);
-                return Error.OutOfBounds;
-            }
 
             return dispatch_next.nextInstruction(FrameType, self, cursor, .CODECOPY);
         }
@@ -456,12 +424,6 @@ pub fn Handlers(FrameType: type) type {
                 return Error.OutOfGas;
             }
 
-            // Ensure memory capacity (new_size already validated to fit in u32)
-            self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), @as(u32, @intCast(new_size))) catch |err| {
-                self.afterComplete(.EXTCODECOPY);
-                return FrameType.memoryHalt(err);
-            };
-
             const code = self.getEvm().get_code(addr) catch |err| switch (err) {
                 else => {
                     self.afterComplete(.EXTCODECOPY);
@@ -469,10 +431,12 @@ pub fn Handlers(FrameType: type) type {
                 },
             };
 
-            if (!copyPadded(self, .{ .dest = dest_offset_usize, .source = code, .offset = offset_usize, .length = length_usize })) {
+            // Grow and write in one step: the payload range is written once, never zero-filled first.
+            const arena = self.getEvm().getCallArenaAllocator();
+            self.memory.copyPaddedGrowing(arena, dest_offset_usize, code, offset_usize, length_usize) catch |err| {
                 self.afterComplete(.EXTCODECOPY);
-                return Error.OutOfBounds;
-            }
+                return FrameType.memoryHalt(err);
+            };
 
             return dispatch_next.nextInstruction(FrameType, self, cursor, .EXTCODECOPY);
         }
@@ -641,15 +605,11 @@ pub fn Handlers(FrameType: type) type {
                 return Error.OutOfGas;
             }
 
-            // Ensure memory capacity (new_size already validated to fit in u32)
-            self.memory.ensure_capacity(self.getEvm().getCallArenaAllocator(), @as(u32, @intCast(new_size))) catch |err| {
-                self.afterComplete(.RETURNDATACOPY);
-                return FrameType.memoryHalt(err);
-            };
-
-            // Copy return data to memory (no zero-padding needed since bounds are checked)
-            const src_slice = return_data[offset_usize..][0..length_usize];
-            self.memory.set_data(self.getEvm().getCallArenaAllocator(), @as(u32, @intCast(dest_offset_usize)), src_slice) catch |err| {
+            // Grow and write in one step. The source range was bounds-checked above, so
+            // no byte is padding.
+            const arena = self.getEvm().getCallArenaAllocator();
+            const memory = &self.memory;
+            memory.copyPaddedGrowing(arena, dest_offset_usize, return_data, offset_usize, length_usize) catch |err| {
                 self.afterComplete(.RETURNDATACOPY);
                 return FrameType.memoryHalt(err);
             };

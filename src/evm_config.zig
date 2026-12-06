@@ -10,6 +10,7 @@ const primitives = @import("voltaire");
 const Address = primitives.Address;
 const SafetyCounter = @import("internal/safety_counter.zig").SafetyCounter;
 const Mode = @import("internal/safety_counter.zig").Mode;
+pub const TierPolicy = @import("jit/tier_policy.zig").TierPolicy;
 
 /// Custom precompile implementation
 pub const PrecompileOverride = struct {
@@ -266,59 +267,17 @@ pub const EvmConfig = struct {
     /// (matching alloy-primitives/keccak-cache-global). Off by default.
     enable_keccak_cache: bool = false,
 
-    /// Calls of one code hash before it is compiled. 0 or 1 compiles eagerly on
-    /// first use (forcing `.call_count` admission with no minimum code size).
-    jit_hot_threshold: u32 = 2,
-
-    /// Compiled programs kept per `Evm`; frequency-gated eviction replaces the
-    /// coldest unpinned entry from the LRU tail.
-    jit_cache_capacity: usize = 2048,
-
-    /// Admission policy governing when cold contracts promote to Tier 2 JIT.
-    jit_admission: @import("jit/jit_cache.zig").AdmissionPolicy = .ski_rental_ticks,
-
-    /// Minimum contract bytecode length eligible for Tier 2 JIT compilation
-    /// (skips tiny forwarding proxies/stubs where Tier 0/1 is already faster).
-    jit_min_code_bytes: u32 = 256,
-
-    /// Minimum cumulative exclusive self-gas before compilation in `.self_gas` mode.
-    jit_gas_min: u64 = 500_000,
-
-    /// Additional exclusive self-gas required per bytecode byte in `.self_gas` mode.
-    jit_gas_per_byte: u64 = 512,
-
-    /// Ski-Rental break-even multiplier in tenths for `.ski_rental_ticks` mode
-    /// (`30` = 3.0x estimated compile ticks, 2-competitive for ~1.5x JIT speedup).
-    jit_ski_mult_x10: u32 = 30,
-
-    /// Effective bytecode length floor used for compile-cost estimation.
-    jit_compile_floor_bytes: u32 = 512,
-
-    /// Share one parameterized native template across structural `PUSH32`-immutable
-    /// and CBOR-only contract clones (e.g. Uniswap V3 pools, vaults, factory clones).
-    jit_enable_templates: bool = true,
-
-    /// Background compiler worker threads (`0` = synchronous single-threaded;
-    /// `1..8` = non-blocking priority background compilation pool).
-    jit_async_workers: u8 = 1,
-
-    /// Aggressive Ski-Rental multiplier in tenths when `jit_async_workers > 0`
-    /// (`2` = 0.2x estimated compile ticks; safe because foreground compile stall is 0).
-    jit_async_ski_mult_x10: u32 = 2,
+    /// When code leaves Tier 0/1 for Tier 2 native code: admission mode (call
+    /// count, deterministic self-gas, or measured ticks), call threshold, bytecode
+    /// size bounds, cache size, synchronous or background compilation, and the
+    /// opt-in Tier 3 (LLVM) promotion schedule. Fixed at comptime so each chain
+    /// (mainnet, Base, OP Stack, a custom L2) tunes its own. Read only when
+    /// `enable_jit` is true. See `src/jit/tier_policy.zig`.
+    tier_policy: TierPolicy = .{},
 
     /// Comptime-gated per-frame exclusive timing and JIT compilation audit recorder.
     /// Zero bytes and zero instructions when false (the default).
     enable_jit_audit: bool = false,
-
-    /// Tier 3 (LLVM, `src/jit/tier3`): runs of a Tier 2 program before LLVM
-    /// recompiles it. 0 turns Tier 3 off. Needs `enable_jit` and a build with
-    /// `-Dllvm-jit=true`; every other build ignores the three Tier 3 fields.
-    jit_llvm_threshold: u32 = 0,
-    /// Background compile threads for Tier 3. 0 compiles on the executing
-    /// thread, at the run that crosses `jit_llvm_threshold`.
-    jit_llvm_workers: u8 = 0,
-    /// Compile with LLVM instead of Tier 2 when code reaches `jit_hot_threshold`.
-    jit_llvm_standalone: bool = false,
 
     /// Get the effective SIMD vector length for the current target
     /// Automatically detects optimal vector length for CPU if not explicitly set

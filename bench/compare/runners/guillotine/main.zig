@@ -245,7 +245,7 @@ fn executeWith(
         // Threshold 0: every contract compiles on its first call, so the
         // preflight compiles and every later run is native from its first frame.
         .enable_jit = enable_native_jit,
-        .jit_hot_threshold = 0,
+        .tier_policy = .eager,
     });
     const Address = evm.Primitives.Address;
 

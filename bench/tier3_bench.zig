@@ -50,7 +50,7 @@ fn Runner(comptime profile: workloads.Profile) type {
             .eips = .{ .hardfork = hardfork },
             .block_gas_limit = gas_limit,
             .enable_jit = true,
-            .jit_hot_threshold = 0,
+            .tier_policy = .eager,
         });
         const Address = evm.Primitives.Address;
         const caller = Address.fromU256(0x1000);

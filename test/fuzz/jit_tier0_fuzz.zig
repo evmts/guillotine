@@ -47,31 +47,35 @@ const BENEFICIARY = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xbb} };
 const Tier0Vm = evm.Evm(.{ .enable_cold_tier0 = true, .enable_jit = false, .eips = .{ .hardfork = .OSAKA } });
 const Tier1FusionOnVm = evm.Evm(.{ .enable_cold_tier0 = false, .enable_fusion = true, .enable_jit = false, .eips = .{ .hardfork = .OSAKA } });
 const Tier1FusionOffVm = evm.Evm(.{ .enable_cold_tier0 = false, .enable_fusion = false, .enable_jit = false, .eips = .{ .hardfork = .OSAKA } });
-const Tier2JitVm = evm.Evm(.{ .enable_jit = true, .jit_hot_threshold = 0, .eips = .{ .hardfork = .OSAKA } });
+const Tier2JitVm = evm.Evm(.{ .enable_jit = true, .tier_policy = .eager, .eips = .{ .hardfork = .OSAKA } });
 const jit = Tier2JitVm.JitBridge.jit;
-const Tier2JitKeccakCacheVm = evm.Evm(.{ .enable_jit = true, .jit_hot_threshold = 0, .enable_keccak_cache = true, .eips = .{ .hardfork = .OSAKA } });
+const Tier2JitKeccakCacheVm = evm.Evm(.{ .enable_jit = true, .tier_policy = .eager, .enable_keccak_cache = true, .eips = .{ .hardfork = .OSAKA } });
 const Tier2SkiGasVm = evm.Evm(.{
     .enable_jit = true,
-    .jit_hot_threshold = 2,
-    .jit_admission = .self_gas,
-    .jit_min_code_bytes = 16,
-    .jit_gas_min = 500,
-    .jit_gas_per_byte = 4,
-    .jit_compile_floor_bytes = 16,
+    .tier_policy = .{
+        .call_threshold = 2,
+        .admission = .self_gas,
+        .min_code_bytes = 16,
+        .gas_min = 500,
+        .gas_per_byte = 4,
+        .compile_floor_bytes = 16,
+    },
     .eips = .{ .hardfork = .OSAKA },
 });
 const Tier2SkiTicksVm = evm.Evm(.{
     .enable_jit = true,
-    .jit_hot_threshold = 2,
-    .jit_admission = .ski_rental_ticks,
-    .jit_min_code_bytes = 16,
-    .jit_ski_mult_x10 = 10,
-    .jit_compile_floor_bytes = 16,
+    .tier_policy = .{
+        .call_threshold = 2,
+        .admission = .ski_rental_ticks,
+        .min_code_bytes = 16,
+        .ski_mult_x10 = 10,
+        .compile_floor_bytes = 16,
+    },
     .eips = .{ .hardfork = .OSAKA },
 });
 const Tier2JitAuditOnVm = evm.Evm(.{
     .enable_jit = true,
-    .jit_hot_threshold = 0,
+    .tier_policy = .eager,
     .enable_jit_audit = true,
     .eips = .{ .hardfork = .OSAKA },
 });
@@ -1482,7 +1486,7 @@ pub fn fuzzJitSkiRentalAdmission(_: void, input: []const u8) anyerror!void {
     var code_a = std.ArrayList(u8).empty;
     defer code_a.deinit(allocator);
     if (is_loop) {
-        // Bounded loop + storage update (length > 16 bytes so eligible under jit_min_code_bytes=16).
+        // Bounded loop + storage update (length > 16 bytes so eligible under tier_policy.min_code_bytes=16).
         const iters: u8 = 4 + (input[4] % 16);
         try code_a.appendSlice(allocator, &.{
             0x60, 0x00, 0x54, // acc = SLOAD(0)

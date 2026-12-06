@@ -96,7 +96,7 @@ KECCAK256 is not expanded in IR: it calls `RuntimeHelpers.keccak256`, whose brid
 
 Only the thread that owns the cache touches a cache entry. A worker posts its result to a queue; the owner polls one atomic counter per lookup and performs the swap. Tier 2 code stays mapped beside the LLVM code until the entry is evicted, so a frame that entered it before the swap finishes there. A result whose entry was evicted meanwhile is freed. Each worker owns one `Engine`; a code handle remembers its engine and `release` only queues it there, so no LLVM object is used by two threads at once.
 
-`EvmConfig`: `jit_llvm_threshold` (0 is off), `jit_llvm_workers` (0 is synchronous), `jit_llvm_standalone`.
+`EvmConfig.tier_policy` (`TierPolicy`): `llvm_threshold` (0 is off), `llvm_workers` (0 is synchronous), `llvm_standalone`.
 
 ## Tests
 
@@ -136,7 +136,7 @@ Contract microbenchmarks (`zig build bench-tier3`), median call:
 
 Why: the replay runs 7.0 million native frames in 10 s, so a frame lasts 1.4 µs including its storage and call work. There is little straight-line 256-bit arithmetic for LLVM to improve. LLVM takes about 1 s per contract (88 ms per KiB of bytecode) against well under a millisecond for Tier 2, and emits 22 bytes of object code per byte of bytecode. An earlier build that put every hot contract (769) on LLVM replayed 4% slower than Tier 2.
 
-Decision: keep `jit_llvm_threshold = 0`. Use Tier 3 by explicit choice for a long-running, compute-bound contract, with `mode = .background`. Revisit when both hold on this bundle: LLVM compiles under 20 ms per KiB, and the fully cached replay beats Tier 2 by 5%.
+Decision: keep `tier_policy.llvm_threshold = 0`. Use Tier 3 by explicit choice for a long-running, compute-bound contract, with `mode = .background`. Revisit when both hold on this bundle: LLVM compiles under 20 ms per KiB, and the fully cached replay beats Tier 2 by 5%.
 
 ## Limits
 

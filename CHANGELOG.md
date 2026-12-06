@@ -112,6 +112,21 @@ and 2.4x on cold SSTORE.
 - `GrowingArenaAllocator.resetRetainCapacity` returns `void`: it can no longer fail.
 - `Database.storage_slot_counts` is gone; use `Database.storage.nonZeroCount(address)`.
 - `CallResult.accessed_addresses` lists the fork's precompiles first.
+- `EvmConfig.tier_policy` (`TierPolicy`, `src/jit/tier_policy.zig`) replaces the flat `jit_hot_threshold`,
+  `jit_cache_capacity`, `jit_admission`, `jit_min_code_bytes`, `jit_gas_min`, `jit_gas_per_byte`,
+  `jit_ski_mult_x10`, `jit_compile_floor_bytes`, `jit_enable_templates`, `jit_async_workers`,
+  `jit_async_ski_mult_x10` and `jit_llvm_*` fields. `compile` (`.sync` or `.{ .background = n }`)
+  replaces the worker count. Defaults changed: `compile = .sync` and `enable_templates = false`
+  (were one background worker and templates on); `TierPolicy.background` restores both. On the
+  1,000-block mainnet replay pinned to one core the old defaults ran Cold 8–9% slower than `thr=256`. It adds `max_code_bytes` (longest bytecode that
+  may compile) and `max_native_bytes`. `.eager` and `.callCount(n)` cover the old
+  `jit_hot_threshold = 0` and `= n` settings. An invalid policy is a compile error. The C ABI field
+  `jit_hot_threshold` is unchanged.
+- `Memory.copyPaddedGrowing` grows and writes in one step for `CALLDATACOPY`, `CODECOPY`, `EXTCODECOPY`
+  and `RETURNDATACOPY`: an expanding copy zero-fills only the gap before the destination and the word
+  padding after it, not the payload range.
+- `bench/blocks`: the untimed prestate-discovery pass runs on its own thread, so the Cold pass starts
+  with empty thread-local state (Keccak cache table, Barrett modulus cache).
 
 ### Fixed
 

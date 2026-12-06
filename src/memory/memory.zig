@@ -433,6 +433,73 @@ pub fn Memory(config: MemoryConfig) type {
             }
         }
 
+        /// Extend the buffer to cover `new_size` bytes past the checkpoint, rounded up
+        /// to a whole 32-byte word, WITHOUT zeroing. Returns the buffer length before
+        /// the extension, or null when the buffer already covered the size. The caller
+        /// must initialize every byte of `items[old_len..]` before anything reads it:
+        /// a reused buffer exposes the bytes of an earlier frame.
+        inline fn extendUninit(self: *Self, allocator: std.mem.Allocator, new_size: usize) !?usize {
+            const checkpoint_usize = @as(usize, self.checkpoint);
+            // EVM memory only ever grows in whole 32-byte words (MSIZE is a multiple of 32).
+            const rounded, const round_overflow = @addWithOverflow(new_size, 31);
+            if (round_overflow != 0) {
+                @branchHint(.unlikely);
+                return MemoryError.MemoryOverflow;
+            }
+            const new_size_usize = rounded & ~@as(usize, 31);
+            const required_total, const total_overflow = @addWithOverflow(checkpoint_usize, new_size_usize);
+            if (total_overflow != 0 or required_total > MEMORY_LIMIT) {
+                @branchHint(.unlikely);
+                return MemoryError.MemoryOverflow;
+            }
+
+            const old_len = self.buffer_ptr.*.items.len;
+            if (required_total <= old_len) return null;
+            try self.reserveTotal(allocator, required_total);
+            self.buffer_ptr.*.items.len = required_total;
+            return old_len;
+        }
+
+        /// Copy `length` bytes of `source`, starting at `source_offset`, to memory at
+        /// `dest`, growing memory to cover `[dest, dest + length)`. Bytes past the end
+        /// of `source` are written as zero, including every byte when `source_offset`
+        /// lies beyond it. A zero `length` changes nothing.
+        ///
+        /// On growth only the bytes the copy does not write are zero-filled: the gap
+        /// between the old end and `dest`, and the padding up to the word boundary.
+        /// The payload range is written once instead of zeroed and then overwritten.
+        pub inline fn copyPaddedGrowing(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            dest: usize,
+            source: []const u8,
+            source_offset: usize,
+            length: usize,
+        ) !void {
+            if (length == 0) return;
+            const end, const end_overflow = @addWithOverflow(dest, length);
+            if (end_overflow != 0) {
+                @branchHint(.unlikely);
+                return MemoryError.MemoryOverflow;
+            }
+            if (try self.extendUninit(allocator, end)) |old_len| {
+                self.sync();
+                // Zero what the copy below does not write: the gap before the range
+                // and the padding up to the new word-aligned end.
+                const items = self.buffer_ptr.*.items;
+                const start = @as(usize, self.checkpoint) + dest;
+                const tail = @max(start + length, old_len);
+                if (start > old_len) @memset(items[old_len..start], 0);
+                if (tail < items.len) @memset(items[tail..], 0);
+            }
+            // `extendUninit` bounded checkpoint + round_up(end) by MEMORY_LIMIT.
+            const target = self.buffer_ptr.*.items[@as(usize, self.checkpoint) + dest ..][0..length];
+            const copied = if (source_offset < source.len) @min(source.len - source_offset, length) else 0;
+            // @memmove, like MCOPY: correct even if `source` were a view of this buffer.
+            if (copied != 0) @memmove(target[0..copied], source[source_offset..][0..copied]);
+            if (copied != length) @memset(target[copied..], 0);
+        }
+
         /// Make the buffer's capacity at least `required_total`: by committing pages
         /// in place for a reservation, upgrading an inline buffer, or through `allocator`.
         inline fn reserveTotal(self: *Self, allocator: std.mem.Allocator, required_total: usize) !void {
@@ -1618,4 +1685,104 @@ test "growWithinCapacityZeroed zeroes stale inline bytes across word and unalign
         @as(u256, 0x112233445566778899AABBCCDDEEFF00) << 128,
         try memory.get_u256(16),
     );
+}
+
+test "copyPaddedGrowing zeroes the gap and the word padding of a reused buffer, not the payload" {
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    var backing: Mem.InlineBacking = undefined;
+    // Poison the inline buffer as a reused frame buffer would be.
+    @memset(&backing.buf, 0xA5);
+    var memory = Mem.init_inline(&backing);
+    const never = std.testing.failing_allocator;
+
+    // 40 bytes at offset 70 of empty memory: gap [0, 70), payload [70, 110), padding [110, 128).
+    var payload: [40]u8 = undefined;
+    for (&payload, 0..) |*byte, i| byte.* = @intCast(i + 1);
+    try memory.copyPaddedGrowing(never, 70, &payload, 0, payload.len);
+    try std.testing.expectEqual(@as(usize, 128), memory.size());
+    const bytes = try memory.get_slice(0, 128);
+    try std.testing.expect(std.mem.allEqual(u8, bytes[0..70], 0));
+    try std.testing.expectEqualSlices(u8, &payload, bytes[70..110]);
+    try std.testing.expect(std.mem.allEqual(u8, bytes[110..128], 0));
+    // Nothing past the new end was touched.
+    try std.testing.expectEqual(@as(u8, 0xA5), backing.buf[128]);
+}
+
+test "copyPaddedGrowing pads a short source with zeros and keeps bytes below the old end" {
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    var backing: Mem.InlineBacking = undefined;
+    @memset(&backing.buf, 0xA5);
+    var memory = Mem.init_inline(&backing);
+    const never = std.testing.failing_allocator;
+
+    try memory.set_u256_evm(never, 0, std.math.maxInt(u256));
+    // Straddles the old end (32): 5 source bytes from offset 3, then 59 bytes of padding.
+    const source = [_]u8{ 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17 };
+    try memory.copyPaddedGrowing(never, 16, &source, 3, 64);
+    try std.testing.expectEqual(@as(usize, 96), memory.size());
+    const bytes = try memory.get_slice(0, 96);
+    try std.testing.expect(std.mem.allEqual(u8, bytes[0..16], 0xFF));
+    try std.testing.expectEqualSlices(u8, source[3..], bytes[16..21]);
+    try std.testing.expect(std.mem.allEqual(u8, bytes[21..96], 0));
+
+    // A source offset past the end writes only zeros, also inside existing memory.
+    try memory.copyPaddedGrowing(never, 0, &source, 100, 16);
+    try std.testing.expectEqual(@as(usize, 96), memory.size());
+    try std.testing.expect(std.mem.allEqual(u8, (try memory.get_slice(0, 16)), 0));
+    try std.testing.expectEqualSlices(u8, source[3..], (try memory.get_slice(16, 5)));
+}
+
+test "copyPaddedGrowing matches ensure_capacity plus copy for every small shape" {
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    const never = std.testing.failing_allocator;
+    var source: [96]u8 = undefined;
+    for (&source, 0..) |*byte, i| byte.* = @intCast(0x40 + i);
+
+    for ([_]usize{ 0, 32, 64 }) |initial| {
+        for ([_]usize{ 0, 1, 31, 32, 33, 63, 64, 65, 100 }) |dest| {
+            for ([_]usize{ 0, 1, 31, 32, 33, 96 }) |length| {
+                for ([_]usize{ 0, 5, 95, 96, 200 }) |offset| {
+                    var fast_backing: Mem.InlineBacking = undefined;
+                    @memset(&fast_backing.buf, 0xA5);
+                    var fast = Mem.init_inline(&fast_backing);
+                    var slow_backing: Mem.InlineBacking = undefined;
+                    @memset(&slow_backing.buf, 0x5A);
+                    var slow = Mem.init_inline(&slow_backing);
+                    if (initial != 0) {
+                        try fast.ensure_capacity(never, initial);
+                        try slow.ensure_capacity(never, initial);
+                        @memset(fast_backing.buf[0..initial], 0xC3);
+                        @memset(slow_backing.buf[0..initial], 0xC3);
+                    }
+
+                    try fast.copyPaddedGrowing(never, dest, &source, offset, length);
+                    if (length != 0) {
+                        try slow.ensure_capacity(never, dest + length);
+                        const copied = if (offset < source.len) @min(source.len - offset, length) else 0;
+                        if (copied != 0) @memcpy(slow_backing.buf[dest..][0..copied], source[offset..][0..copied]);
+                        @memset(slow_backing.buf[dest + copied .. dest + length], 0);
+                    }
+
+                    try std.testing.expectEqual(slow.size(), fast.size());
+                    const want = slow_backing.buf[0..slow.size()];
+                    try std.testing.expectEqualSlices(u8, want, fast_backing.buf[0..fast.size()]);
+                }
+            }
+        }
+    }
+}
+
+test "copyPaddedGrowing refuses a range past the memory limit and leaves memory unchanged" {
+    const Mem = Memory(.{ .owned = true, .flat = true });
+    var backing: Mem.InlineBacking = undefined;
+    var memory = Mem.init_inline(&backing);
+    const never = std.testing.failing_allocator;
+    const source = [_]u8{0xAB};
+    const overflow = MemoryError.MemoryOverflow;
+    try std.testing.expectError(overflow, memory.copyPaddedGrowing(never, std.math.maxInt(usize), &source, 0, 2));
+    try std.testing.expectError(overflow, memory.copyPaddedGrowing(never, Mem.MEMORY_LIMIT, &source, 0, 1));
+    try std.testing.expectEqual(@as(usize, 0), memory.size());
+    // A zero length never grows memory, whatever the destination.
+    try memory.copyPaddedGrowing(never, std.math.maxInt(usize), &source, 0, 0);
+    try std.testing.expectEqual(@as(usize, 0), memory.size());
 }

@@ -350,8 +350,9 @@ Osaka and are reported as unavailable on Prague.
 `src/jit/` compiles hot EVM bytecode directly to **AArch64** or **x86_64**
 machine code with zero LLVM dependency and zero external assembler at runtime.
 Enable it at comptime via `EvmConfig.enable_jit = true` (default admission
-policy `.ski_rental_ticks`, configurable `jit_hot_threshold`,
-`jit_cache_capacity`, `jit_min_code_bytes`, `jit_ski_mult_x10`, and
+policy `.ski_rental_ticks`; every promotion knob lives in the comptime
+`EvmConfig.tier_policy`: `call_threshold`, `cache_capacity`,
+`min_code_bytes`, `max_code_bytes`, `ski_mult_x10`, `compile`; plus
 `enable_jit_audit`).
 
 | File | Role |
@@ -365,7 +366,7 @@ policy `.ski_rental_ticks`, configurable `jit_hot_threshold`,
 | `src/jit/host_trampolines.zig`, `src/jit/evm_bridge.zig` | Full stateful host trampolines (`SLOAD`/`SSTORE`/`TLOAD`/`TSTORE`/`CALL*`/`LOG*`/`CREATE*`/env) & `Evm` integration bridge |
 | `src/jit/compiler.zig`, `src/jit/async_compiler.zig` | `assemble`, `assembleX86_64`, per-arch `compile` (`.aarch64` & `.x86_64`), `Program`, `RunGuard`, and optional background compilation worker pool (`bg_workers = 1..8`) |
 | `src/jit/jit_mem.zig` | W^X executable page mapping (macOS `MAP_JIT` + refcounted 4 KiB-aligned 256 KiB `ExecPool` + per-thread `pthread_jit_write_protect_np`, Linux dual RW/RX `memfd` with immediate RW `munmap` on retire) |
-| `src/jit/jit_cache.zig`, `src/jit/audit.zig` | Separated 4-way decaying hotness directory + frequency-gated TinyLFU compiled cache (`EvmConfig` default `jit_cache_capacity = 256`, `.ski_rental_ticks` / `.self_gas` / `.call_count` admission) and per-frame exclusive timing audit (`zig build bench-jit-audit`) |
+| `src/jit/jit_cache.zig`, `src/jit/audit.zig` | Separated 4-way decaying hotness directory + frequency-gated TinyLFU compiled cache (`EvmConfig.tier_policy` default `cache_capacity = 2048`, `.ski_rental_ticks` / `.self_gas` / `.call_count` admission) and per-frame exclusive timing audit (`zig build bench-jit-audit`) |
 
 ### Eligibility and safety
 

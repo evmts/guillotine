@@ -15,7 +15,7 @@ Compiler from EVM bytecode to AArch64 and x86-64 machine code, with no dependenc
 - **`codegen.zig`**: AArch64 blocks, gas segments, control flow, hot/cold `REVERT`/`INVALID` block outlining with zero-edge-stub cold-skip branch inversion, helper and host calls, the optional jump table, branch patching.
 - **`x86_64_codegen.zig`** / **`x86_64_lower.zig`**: x86-64 System V ABI GPR register-allocated code generator, loop-carried GPRs, 2-limb `reg256`, hot/cold `REVERT`/`INVALID` block outlining with cold-skip branch inversion, inline SSE `MCOPY`, and all 10 inlined env opcodes. A pushed constant that is a jump destination (an internal call's return address) emits `PREFETCHT0` of its jump table entry, which the returning dynamic `JUMP` reads later (x86-64 only; not yet measured on AArch64).
 - **`compiler.zig`**: `assemble` and `assembleX86_64` (emit machine code on any host), `compile` and `compileTemplateInPoolWithKinds` (maps code for AArch64 and x86-64 native hosts), `assembleNativeBytes` / `assembleTemplateNativeBytes` (pure-CPU off-thread assembly), `RunGuard` (context checks and the fallback contract).
-- **`async_compiler.zig`**: priority, template-aware off-thread background compilation worker pool (`JitCache.Config.bg_workers = 1..8`, `EvmConfig.jit_async_workers = 1` default) running pure-CPU `NativeBytes` assembly and calibrating compile ticks while callers stay in Tier 0/1.
+- **`async_compiler.zig`**: priority, template-aware off-thread background compilation worker pool (`JitCache.Config.bg_workers = 1..8`, `EvmConfig.tier_policy.compile = .{ .background = n }`, the `TierPolicy.background` preset) running pure-CPU `NativeBytes` assembly and calibrating compile ticks while callers stay in Tier 0/1.
 - **`runtime_helpers.zig`**: default helpers the native code calls (division, EXP, memory, KECCAK256, RETURN).
 - **`host_trampolines.zig`**: the table of stateful opcodes and their nullable C-ABI trampolines (`HostHelpers`).
 - **`evm_bridge.zig`**: `JitBridge(Evm)`: the compiled-program cache, 256-entry hint cache, lazy `JitContext` env setup, Tier 1 warm-slot reuse for `SLOAD`/`SSTORE`, direct C-ABI trampolines (`EXTCODESIZE`/`EXTCODEHASH`/`BALANCE`/`SELFBALANCE`/`MCOPY`/`TLOAD`/`TSTORE`), and fallback to interpreter handlers. The only file here that imports the EVM.
@@ -59,7 +59,34 @@ calls: materialize the window before context helpers and host trampolines
 
 ## `Evm` integration
 
-`EvmConfig.enable_jit` (default `false`) adds `Evm.jit_bridge`. By default (`jit_admission = .ski_rental_ticks`, `jit_cache_capacity = 2048`, `jit_enable_templates = true`, `jit_async_workers = 1`, `jit_async_ski_mult_x10 = 2`, `jit_ski_mult_x10 = 30`, `jit_min_code_bytes = 256`), the bridge skips tiny stubs/proxies under 256 bytes, detects structural `PUSH32`-immutable / CBOR clone families (`template.zig`) so hundreds of factory pools share one native template bound on call #1, tracks exclusive interpreter ticks on uncompiled frames (zero `rdtsc`/`cntvct_el0` overhead on compiled steady-state call trees), self-calibrates compile cost per bytecode byte from live compilations, and offloads compilation to a priority background worker thread (`0.2×` async Ski-Rental threshold, zero foreground compile stall; setting `jit_async_workers = 0` falls back to synchronous `3.0×` Ski-Rental). Deterministic gas-budget admission (`jit_admission = .self_gas`, default `500k + 512 gas/B`) and legacy invocation counting (`jit_admission = .call_count`) are also available; setting `jit_hot_threshold <= 1` forces eager call-1 synchronous compilation. The bridge runs on AArch64 and x86-64 hosts with 256-bit words, the 1024-item stack, gas checks on, and no tracer or inspector; every other configuration interprets.
+`EvmConfig.enable_jit` (default `false`) adds `Evm.jit_bridge`. `EvmConfig.tier_policy` (`TierPolicy`, `tier_policy.zig`) fixes at comptime when code leaves Tier 0/1 for Tier 2, so each chain tunes its own:
+
+| Field | Default | Meaning |
+| :--- | :--- | :--- |
+| `admission` | `.ski_rental_ticks` | `.call_count` (invocations), `.self_gas` (deterministic exclusive Tier 0/1 gas), or `.ski_rental_ticks` (measured interpreter time against a self-calibrated compile-cost estimate) |
+| `call_threshold` | `2` | Calls before a contract may compile; `0` or `1` compiles on first use whatever `admission` says |
+| `gas_min`, `gas_per_byte` | `500_000`, `512` | `.self_gas` budget: `gas_min + gas_per_byte * max(code.len, compile_floor_bytes)` |
+| `ski_mult_x10`, `async_ski_mult_x10` | `30`, `2` | `.ski_rental_ticks` break-even in tenths: 3.0 times the estimated compile time under `.sync`, 0.2 times under background compilation |
+| `bytes_per_hit`, `gas_weight_shift` | `0`, `0` | `.call_count` refinements: size-scaled threshold, gas-weighted hit credits |
+| `compile_floor_bytes` | `512` | Bytecode length floor of the compile-cost estimate |
+| `min_code_bytes`, `max_code_bytes` | `256`, `0` | Bytecode size bounds for compilation (`0` = backend limit) |
+| `cache_capacity`, `max_native_bytes` | `2048`, `0` | Compiled programs and native bytes kept per `Evm` |
+| `compile` | `.sync` | `.sync` compiles inside the call that crosses the threshold; `.{ .background = n }` compiles on `n` threads (1 to 8) while the interpreter keeps running. Eager policies and single-threaded targets compile synchronously |
+| `enable_templates` | `false` | One parameterized native template per family of `PUSH32`-immutable or CBOR-only clones |
+| `llvm_threshold`, `llvm_workers`, `llvm_standalone` | `0`, `0`, `false` | Opt-in Tier 3 (LLVM) schedule (`tier3/README.md`); read only by a `-Dllvm-jit=true` build |
+
+```zig
+const L2Evm = Evm(.{ .enable_jit = true, .tier_policy = .{ .admission = .self_gas, .gas_min = 200_000 } });
+const SpareCoreEvm = Evm(.{ .enable_jit = true, .tier_policy = .background });
+const EagerEvm = Evm(.{ .enable_jit = true, .tier_policy = .eager });
+const LegacyEvm = Evm(.{ .enable_jit = true, .tier_policy = .callCount(256) });
+```
+
+An invalid policy (zero capacity, more than 8 background workers, `min_code_bytes` above `max_code_bytes`) is a compile error. `jit_cache.Config.fromPolicy` is the single place a policy becomes a cache configuration; `bench/blocks` passes the same struct at runtime to sweep policies on one binary. The bridge runs on AArch64 and x86-64 hosts with 256-bit words, the 1024-item stack, gas checks on, and no tracer or inspector; every other configuration interprets.
+
+Under the default policy the bridge skips stubs and proxies under 256 bytes, tracks exclusive interpreter ticks on uncompiled frames (no `rdtsc`/`cntvct_el0` on compiled steady-state call trees), calibrates compile cost per bytecode byte from its own compilations, and compiles a contract inside the call at which its interpreted time reaches 3.0 times the estimated compile time.
+
+`TierPolicy.background` is the preset for a host with a spare core per `Evm`: one priority background compile thread (`compile = .{ .background = 1 }`, promotion at `async_ski_mult_x10 = 2`, 0.2 times the estimate) and clone templates (`enable_templates`, `template.zig`: one native template per family of `PUSH32`-immutable or CBOR-only clones, bound on call 1). Measured on mainnet blocks 26,498,000 to 26,498,999 pinned to one core (EPYC 7443P, 2026-12-06, paired runs against `callCount(256)`): the default ties it on Cold and Realistic Warm (within 0.6%); `background` is 8% to 9% slower Cold, within 2% on Realistic Warm and 1% to 4% faster on steady passes; templates with `.sync` are 6% to 8% slower on all three. With a core of its own for the worker, `background` measured faster on a 200-block range (commit `77d14db9`). Deterministic gas-budget admission (`admission = .self_gas`, default `500k + 512 gas/B`) and invocation counting (`admission = .call_count`) are also available; `call_threshold <= 1` forces eager synchronous compilation on call 1. The bridge runs on AArch64 and x86-64 hosts with 256-bit words, the 1024-item stack, gas checks on, and no tracer or inspector; every other configuration interprets.
 
 `Evm.execute_frame` builds its `Frame` and offers it to `JitBridge.tryExecute`. Native code runs on that frame's stack buffer and memory. Each trampoline runs the interpreter's handler for its opcode on the frame, after charging the opcode's static gas, so storage, logs, calls, creates and memory expansion have one implementation and one gas schedule in both tiers. A frame that starts natively finishes natively: no trampoline returns `fallback`, so no side effect runs twice.
 
