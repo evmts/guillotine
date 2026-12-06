@@ -508,7 +508,7 @@ test "x86_64 differential: multi-segment control flow, jump table, EXP, MCOPY an
     try program.mark(3);
     try program.op(&.{ 0x80, 0x15 });
     try program.pushLabel(4);
-    try program.op(&.{ 0x57 });
+    try program.op(&.{0x57});
     // acc = acc + (calldata[64] ** n)
     try program.op(&.{ 0x80, 0x60, 0x40, 0x35, 0x0A, 0x91, 0x01, 0x90 });
     try program.op(&.{ 0x60, 0x01, 0x90, 0x03 });
@@ -532,7 +532,8 @@ test "x86_64 differential: multi-segment control flow, jump table, EXP, MCOPY an
         0x60, 0x20, 0x35, 0x1E, // CLZ(calldata[32])
         0x60, 0x40, 0x35, 0x1E, // CLZ(calldata[64])
         0x18, 0x60, 0x60, 0x52,
-        0x60, 0x20, 0x60, 0x60, 0xF3,
+        0x60, 0x20, 0x60, 0x60,
+        0xF3,
     });
 
     const code = try program.finish();

@@ -46,6 +46,7 @@ const lower = @import("lower.zig");
 const vstack = @import("vstack.zig");
 const fast_paths = @import("fast_paths.zig");
 const ops = @import("ops.zig");
+const arm64_fast = @import("arm64_fast.zig");
 
 const ExitCode = root.ExitCode;
 const Emitter = a64.Emitter;
@@ -134,12 +135,22 @@ pub const Codegen = struct {
     headers: std.ArrayList(HeaderEntry) = .empty,
     /// Stack headroom (items above current `R.sp`) already proven since `R.sp` last changed.
     checked_growth: i64 = 0,
+    /// Stack depth (items at and below current `R.sp`) already proven since `R.sp` last changed.
+    checked_items: i64 = 0,
     /// High-water mark of EVM `memory_len` (in bytes) proven along the current
     /// straight-line path; memory never shrinks within a frame.
     known_mem_bound: u64 = 0,
+    /// Word-aligned memory bound established unconditionally by block 0 before
+    /// any block `index > 0` can execute (e.g., Solidity's `0x40` free-memory
+    /// pointer init proves `memory_len >= 96` in every subsequent block).
+    entry_mem_bound: u64 = 0,
     /// Static gas already prepaid for instructions strictly after the current
     /// instruction in the active gas segment.
     seg_remaining_gas: u64 = 0,
+    /// Sequential cursor into `an.extra_seg_gas` for multi-segment blocks.
+    extra_seg_cursor: usize = 0,
+    /// Bitmask of fixed exit labels (`0..fixed_labels`) referenced by fixups.
+    used_exits: u16 = 0,
 
     // Fixed labels, allocated first in this order.
     pub const epilogue: Label = 0;
@@ -214,6 +225,7 @@ pub const Codegen = struct {
     }
 
     fn fixup(self: *Codegen, label: Label, kind: a64.FixupKind) Error!void {
+        if (label < fixed_labels) self.used_exits |= @as(u16, 1) << @intCast(label);
         try self.fixups.append(self.allocator, .{ .at = self.e.offset(), .label = label, .kind = kind });
     }
 
@@ -296,7 +308,7 @@ pub const Codegen = struct {
         try e.ldr(R.limit, R.ctx, ctxOffset("stack_limit"));
         try e.ldr(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.ldr(R.helpers, R.ctx, ctxOffset("helpers"));
-        try e.ldr(R.budget, R.ctx, ctxOffset("instruction_budget"));
+        if (self.count_budget) try e.ldr(R.budget, R.ctx, ctxOffset("instruction_budget"));
         if (self.an.blocks.items.len > 0 and self.an.blocks.items[0].carry > 0) {
             try self.b(blockLabel(0));
         }
@@ -313,14 +325,17 @@ pub const Codegen = struct {
             .{ .label = exit_budget, .code = .fallback },
         };
         for (stubs) |stub| {
+            if ((self.used_exits & (@as(u16, 1) << @intCast(stub.label))) == 0) continue;
             self.bind(stub.label);
             try e.movzW(0, @intCast(@backingInt(stub.code)));
             try e.movz(R.gas, 0, 0);
             try self.b(epilogue);
         }
         // Helper failures keep the helper's code in w0; all are exceptional.
-        self.bind(exit_helper_err);
-        try e.movz(R.gas, 0, 0);
+        if ((self.used_exits & (@as(u16, 1) << @intCast(exit_helper_err))) != 0) {
+            self.bind(exit_helper_err);
+            try e.movz(R.gas, 0, 0);
+        }
 
         self.bind(epilogue);
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
@@ -357,6 +372,7 @@ pub const Codegen = struct {
         const e = &self.e;
         try self.vs.flush();
         self.checked_growth = 0;
+        self.checked_items = 0;
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
         try e.str(R.gas, R.ctx, ctxOffset("gas_remaining"));
         try e.mov(0, R.ctx);
@@ -375,6 +391,7 @@ pub const Codegen = struct {
         const shape = instr.shape();
         try self.vs.flush();
         self.checked_growth = 0;
+        self.checked_items = 0;
         try e.ldr(R.call, R.helpers, shape.helper);
         try self.cbz(R.call, exit_budget);
         try e.str(R.sp, R.ctx, ctxOffset("stack_ptr"));
@@ -404,9 +421,8 @@ pub const Codegen = struct {
         }
         try self.cmpConst(index, self.an.table_len);
         try self.bcond(.hs, exit_invalid_jump);
-        try self.fixup(jump_table, .adrp);
-        try e.adrpPlaceholder(T.a);
-        try e.addImm(T.a, T.a, 0);
+        try self.fixup(jump_table, .adr);
+        try e.adrPlaceholder(T.a);
         try e.ldrswIndexed(T.b, T.a, index);
         try self.cbz(T.b, exit_invalid_jump);
         try e.add(T.a, T.a, T.b);
@@ -420,18 +436,27 @@ pub const Codegen = struct {
         return if (self.vs.len() >= carry) carry else 0;
     }
 
+    fn canSkipCarryBounds(self: *const Codegen, index: usize, carry: u8) bool {
+        if (carry == 0) return false;
+        const blk = self.an.blocks.items[index];
+        const sp_growth: i64 = @as(i64, @intCast(self.vs.len())) - @as(i64, self.vs.depth);
+        const overflow_ok = self.checked_growth - sp_growth >= @as(i64, blk.max_growth);
+        const underflow_ok = blk.min_stack <= carry or
+            self.checked_items + sp_growth >= @as(i64, blk.min_stack);
+        return overflow_ok and underflow_ok;
+    }
+
     /// Leaves the current block for block `index`, which is the next block
     /// when `adjacent` is set.
     fn leaveTo(self: *Codegen, index: usize, adjacent: bool) Error!void {
         const carry = self.carryTo(index);
-        const sp_growth: i64 = @as(i64, @intCast(self.vs.len())) - @as(i64, self.vs.depth);
-        const skip_overflow = carry > 0 and !adjacent and
-            self.checked_growth - sp_growth >= @as(i64, self.an.blocks.items[index].max_growth);
+        const skip_bounds = !adjacent and self.canSkipCarryBounds(index, carry);
         try self.vs.transfer(carry);
         self.checked_growth = 0;
+        self.checked_items = 0;
         if (carry > 0) {
             // A loop header starts with its register entry.
-            if (!adjacent) try self.b(if (skip_overflow) self.carryCheckedLabel(index) else self.carryLabel(index));
+            if (!adjacent) try self.b(if (skip_bounds) self.carryCheckedLabel(index) else self.carryLabel(index));
             return;
         }
         if (!adjacent or self.an.blocks.items[index].carry > 0) try self.b(blockLabel(index));
@@ -446,14 +471,12 @@ pub const Codegen = struct {
             const index = self.an.destBlock(target) orelse break :blk exit_invalid_jump;
             const carry = self.carryTo(index);
             if (carry == 0 and vs.isFlushed()) break :blk blockLabel(index);
-            const sp_growth: i64 = @as(i64, @intCast(vs.len())) - @as(i64, vs.depth);
-            const skip_overflow = carry > 0 and
-                self.checked_growth - sp_growth >= @as(i64, self.an.blocks.items[index].max_growth);
+            const skip_bounds = self.canSkipCarryBounds(index, carry);
             const entry = try self.newLabel();
             try self.edges.append(self.allocator, .{
                 .entry = entry,
                 .target = if (carry > 0)
-                    (if (skip_overflow) self.carryCheckedLabel(index) else self.carryLabel(index))
+                    (if (skip_bounds) self.carryCheckedLabel(index) else self.carryLabel(index))
                 else
                     blockLabel(index),
                 .start = @intCast(self.saved.items.len),
@@ -481,18 +504,17 @@ pub const Codegen = struct {
         if (vs.len() > max_edge_window) {
             try vs.flush(); // Keeps the condition flags for b.cond intact.
             self.checked_growth = 0;
+            self.checked_items = 0;
             return self.bcond(cond, blockLabel(index));
         }
         const carry = self.carryTo(index);
         if (carry == 0 and vs.isFlushed()) return self.bcond(cond, blockLabel(index));
-        const sp_growth: i64 = @as(i64, @intCast(vs.len())) - @as(i64, vs.depth);
-        const skip_overflow = carry > 0 and
-            self.checked_growth - sp_growth >= @as(i64, self.an.blocks.items[index].max_growth);
+        const skip_bounds = self.canSkipCarryBounds(index, carry);
         const entry = try self.newLabel();
         try self.edges.append(self.allocator, .{
             .entry = entry,
             .target = if (carry > 0)
-                (if (skip_overflow) self.carryCheckedLabel(index) else self.carryLabel(index))
+                (if (skip_bounds) self.carryCheckedLabel(index) else self.carryLabel(index))
             else
                 blockLabel(index),
             .start = @intCast(self.saved.items.len),
@@ -522,30 +544,6 @@ pub const Codegen = struct {
         try self.b(header.body);
     }
 
-    /// True when `kind` forces `R.gas` to be exact at this opcode. GAS, MLOAD,
-    /// MSTORE and MSTORE8 do not break segments: GAS adjusts by `seg_remaining_gas`
-    /// and memory slow paths temporarily restore `seg_remaining_gas` before
-    /// invoking the runtime helper.
-    fn endsSegment(kind: Kind) bool {
-        return switch (kind) {
-            .exp, .keccak, .mcopy, .ret, .revert, .host, .host_exit => true,
-            else => false,
-        };
-    }
-
-    /// Static gas of the segment that starts at `start`, within one block.
-    fn segmentGas(self: *const Codegen, start: u32, end_pc: u32) u64 {
-        var total: u64 = 0;
-        var pc = start;
-        while (pc < end_pc) {
-            const instr = Instr.decode(self.code, self.kinds, pc);
-            total += instr.shape().gas;
-            if (endsSegment(instr.kind)) break;
-            pc = instr.next();
-        }
-        return total;
-    }
-
     /// The checks every block entry makes: instruction budget, static gas of
     /// the first segment, `items` stack items at and below `R.sp`, and room
     /// for `growth` more above it.
@@ -555,7 +553,7 @@ pub const Codegen = struct {
             try self.subsConst(R.budget, block.count);
             try self.bcond(.lo, exit_budget);
         }
-        const seg = self.segmentGas(block.start_pc, block.end_pc);
+        const seg: u64 = block.first_seg_gas;
         try self.chargeGas(seg);
         self.seg_remaining_gas = seg;
         if (items > 0) {
@@ -577,19 +575,25 @@ pub const Codegen = struct {
         const blocks = self.an.blocks.items;
         const block = blocks[index];
         if (block.carry > 0) {
-            self.known_mem_bound = 0;
+            self.known_mem_bound = self.entry_mem_bound;
             // Carried items exist: the edge that passes them had them in its
             // window. Only deeper items still need the underflow check.
-            // Check overflow first so backedges with proven headroom can jump
-            // directly to `carryCheckedLabel`.
+            // Check both underflow and overflow before `carryCheckedLabel` so
+            // backedges with proven bounds jump straight to the gas check.
             self.bind(self.carryLabel(index));
+            if (block.min_stack > block.carry) {
+                try self.e.sub(T.a, R.base, R.sp);
+                try self.cmpConst(T.a, @as(u64, block.min_stack) * 32);
+                try self.bcond(.lo, exit_underflow);
+            }
             if (block.max_growth > 0) {
                 try self.e.sub(T.a, R.sp, R.limit);
                 try self.cmpConst(T.a, @as(u64, block.max_growth) * 32);
                 try self.bcond(.lo, exit_overflow);
             }
             self.bind(self.carryCheckedLabel(index));
-            try self.blockChecks(block, if (block.min_stack > block.carry) block.min_stack else 0, 0);
+            try self.blockChecks(block, 0, 0);
+            self.checked_items = block.min_stack;
             self.checked_growth = block.max_growth;
             const body = try self.newLabel();
             self.bind(body);
@@ -598,10 +602,11 @@ pub const Codegen = struct {
         }
         self.bind(blockLabel(index));
         const continues = index > 0 and !block.is_dest and blocks[index - 1].falls_through;
-        if (!continues) self.known_mem_bound = 0;
+        if (!continues) self.known_mem_bound = self.entry_mem_bound;
         if (!continues or vs.len() > max_continued_window) {
             if (continues) try vs.flush();
             try self.blockChecks(block, block.min_stack, block.max_growth);
+            self.checked_items = block.min_stack;
             self.checked_growth = block.max_growth;
             return vs.begin(block.min_stack);
         }
@@ -609,10 +614,12 @@ pub const Codegen = struct {
         // `len - depth` items above `R.sp`.
         const len: i64 = @intCast(vs.len());
         const extra: u64 = @intCast(@max(0, @as(i64, block.min_stack) - len));
-        const items = if (extra > 0) @as(u64, @intCast(vs.depth)) + extra else 0;
+        const need_items: i64 = if (extra > 0) @as(i64, vs.depth) + @as(i64, @intCast(extra)) else 0;
+        const items: u64 = if (need_items > self.checked_items) @intCast(need_items) else 0;
         const needed: i64 = @as(i64, block.max_growth) + len - vs.depth;
         const growth: i64 = if (needed <= self.checked_growth) 0 else needed;
         try self.blockChecks(block, items, growth);
+        if (need_items > self.checked_items) self.checked_items = need_items;
         if (needed > self.checked_growth) self.checked_growth = needed;
         try vs.extend(extra);
     }
@@ -625,13 +632,14 @@ pub const Codegen = struct {
         var segment_ended = false;
         while (pc < block.end_pc) {
             if (segment_ended) {
-                const seg = self.segmentGas(pc, block.end_pc);
+                const seg: u64 = self.an.extra_seg_gas.items[self.extra_seg_cursor];
+                self.extra_seg_cursor += 1;
                 try self.chargeGas(seg);
                 self.seg_remaining_gas = seg;
             }
             const instr = Instr.decode(self.code, self.kinds, pc);
             self.seg_remaining_gas -= instr.shape().gas;
-            segment_ended = endsSegment(instr.kind);
+            segment_ended = instr.kind.endsSegment();
             const next_pc = try self.emitInstr(instr, block.end_pc);
             var skipped = instr.next();
             while (skipped < next_pc and skipped < block.end_pc) {
@@ -671,7 +679,11 @@ pub const Codegen = struct {
                 try self.addConstTo(reg, R.gas, self.seg_remaining_gas);
                 try vs.push(.{ .reg64 = reg });
             },
-            .add, .sub, .mul, .and_, .or_, .xor => try ops.emitBinary(self, instr),
+            .add, .sub, .mul, .or_, .xor => try ops.emitBinary(self, instr),
+            .and_ => {
+                if (try arm64_fast.tryFusedAndBranch(self, instr, end_pc)) |next_pc| return next_pc;
+                try ops.emitBinary(self, instr);
+            },
             .lt, .gt, .slt, .sgt, .eq, .iszero => return ops.emitCompare(self, instr, end_pc),
             .not => try ops.emitNot(self),
             .binary_helper => switch (instr.op) {
@@ -683,10 +695,14 @@ pub const Codegen = struct {
                 else => try ops.pureHelper(self, instr),
             },
             .unary_helper => try ops.emitClz(self),
-            .ternary_helper => try ops.pureHelper(self, instr),
+            .ternary_helper => try arm64_fast.emitTernaryMod(self, instr),
             .calldataload => {
                 if (self.peekProjectedShift(instr, end_pc)) |proj| {
                     try fast_paths.loadProjected(self, .calldataload, proj.signed, proj.amount);
+                    return proj.next_pc;
+                }
+                if (self.peekProjectedMask(instr, end_pc)) |proj| {
+                    try fast_paths.loadMasked(self, .calldataload, proj.mask);
                     return proj.next_pc;
                 }
                 try fast_paths.load(self, .calldataload);
@@ -696,12 +712,27 @@ pub const Codegen = struct {
                     try fast_paths.loadProjected(self, .mload, proj.signed, proj.amount);
                     return proj.next_pc;
                 }
+                if (self.peekProjectedMask(instr, end_pc)) |proj| {
+                    try fast_paths.loadMasked(self, .mload, proj.mask);
+                    return proj.next_pc;
+                }
                 try fast_paths.load(self, .mload);
             },
             .mstore => try fast_paths.store(self, .mstore),
             .mstore8 => try fast_paths.store(self, .mstore8),
             .exp => try ops.emitExp(self, instr),
-            .keccak => try self.ctxCall(instr.shape().helper, null, 2, 1),
+            .keccak => {
+                if (vs.peek(1)) |size_val| {
+                    if (size_val == .const_u256 and size_val.const_u256 == 0) {
+                        const off_val = try self.popVal();
+                        _ = try self.popVal();
+                        vs.releaseVal(off_val);
+                        try vs.pushConst(0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470);
+                        return instr.next();
+                    }
+                }
+                try self.ctxCall(instr.shape().helper, null, 2, 1);
+            },
             .mcopy => try fast_paths.copy(self, instr),
             .host, .host_exit => try self.emitHost(instr),
             .stop, .invalid, .jumpdest, .ret, .revert, .jump, .jumpi => try self.emitControl(instr.kind),
@@ -736,6 +767,26 @@ pub const Codegen = struct {
         };
     }
 
+    const ProjectedMask = struct {
+        mask: u64,
+        next_pc: u32,
+    };
+
+    /// Matches `MLOAD/CALLDATALOAD; PUSH (1..u64::MAX); AND` within the current block.
+    fn peekProjectedMask(self: *const Codegen, instr: Instr, end_pc: u32) ?ProjectedMask {
+        const p1 = instr.next();
+        if (p1 >= end_pc) return null;
+        const push_instr = Instr.decode(self.code, self.kinds, p1);
+        if (push_instr.kind != .push) return null;
+        const p2 = push_instr.next();
+        if (p2 >= end_pc) return null;
+        const and_instr = Instr.decode(self.code, self.kinds, p2);
+        if (and_instr.kind != .and_) return null;
+        const mask_val = push_instr.immediate(self.code);
+        if (mask_val == 0 or mask_val > std.math.maxInt(u64)) return null;
+        return .{ .mask = @intCast(mask_val), .next_pc = and_instr.next() };
+    }
+
     fn emitControl(self: *Codegen, kind: Kind) Error!void {
         const vs = &self.vs;
         switch (kind) {
@@ -767,6 +818,7 @@ pub const Codegen = struct {
                 // The flush changes no flag and no register `target` owns.
                 try vs.flush();
                 self.checked_growth = 0;
+                self.checked_items = 0;
                 const skip = try self.newLabel();
                 try self.bcond(.eq, skip);
                 try self.dynamicJump(limbs);
@@ -777,7 +829,7 @@ pub const Codegen = struct {
         }
     }
 
-    fn emitJump(self: *Codegen, dest: VVal) Error!void {
+    pub fn emitJump(self: *Codegen, dest: VVal) Error!void {
         const vs = &self.vs;
         if (dest == .const_u256) {
             const index = self.an.destBlock(dest.const_u256) orelse return self.b(exit_invalid_jump);
@@ -794,14 +846,27 @@ pub const Codegen = struct {
     /// table, if any, follows it.
     pub fn generate(self: *Codegen) Error!usize {
         self.vs.e = &self.e;
+        self.vs.setBudgetMode(self.count_budget);
         const blocks = self.an.blocks.items;
-        // Typical code needs four to five instructions per bytecode byte.
-        try self.e.words.ensureTotalCapacity(self.allocator, self.code.len * 5 + 256);
-        try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 3 + 64);
-        try self.fixups.ensureTotalCapacity(self.allocator, blocks.len * 8 + 64);
+        // Size temporary buffers from live instruction counts instead of raw
+        // bytecode length so dead/constant-folded contracts avoid huge reserves.
+        const est_words = @min(
+            self.code.len * 5 + 256,
+            @as(usize, self.an.live_non_push) * 3 + @as(usize, self.an.live_heavy_ops) * 20 + blocks.len * 10 + 128,
+        );
+        const est_fixups = blocks.len * 3 + @as(usize, self.an.live_heavy_ops) * 3 + 32;
+        try self.e.words.ensureTotalCapacity(self.allocator, est_words);
+        try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 3 + self.an.live_slow_ops * 2 + 32);
+        try self.fixups.ensureTotalCapacity(self.allocator, est_fixups);
+        if (self.an.live_slow_ops > 0) {
+            try self.slows.ensureTotalCapacity(self.allocator, self.an.live_slow_ops);
+        }
         try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 3 * blocks.len);
         try self.prologue();
-        for (0..blocks.len) |index| try self.emitBlock(index);
+        for (0..blocks.len) |index| {
+            try self.emitBlock(index);
+            if (index == 0) self.entry_mem_bound = (self.known_mem_bound + 31) & ~@as(u64, 31);
+        }
         // After the last block, where no block can fall into them.
         for (self.edges.items) |edge| try self.emitEdgeStub(edge);
         for (self.headers.items) |header| try self.emitHeaderEntry(header);

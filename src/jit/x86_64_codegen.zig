@@ -29,6 +29,7 @@ const root = @import("root.zig");
 const x86 = @import("x86_64_emitter.zig");
 const analysis = @import("analysis.zig");
 const lower = @import("x86_64_lower.zig");
+const x86_64_fast = @import("x86_64_fast.zig");
 
 const ExitCode = root.ExitCode;
 const Emitter = x86.Emitter;
@@ -55,6 +56,11 @@ pub const PostShift = struct {
     dest_r1: ?lower.Reg = null,
 };
 
+pub const PostMask = struct {
+    mask: u64,
+    dest_r0: ?lower.Reg = null,
+};
+
 pub const MemSlowStub = struct {
     entry: Label,
     done: Label,
@@ -63,8 +69,11 @@ pub const MemSlowStub = struct {
     off_op: lower.Operand,
     val_op: lower.Operand,
     dest: i32,
+    dest_regs: ?[4]x86.Reg = null,
+    rejoin_store: ?Label = null,
     rem_gas: u64 = 0,
     post_shift: ?PostShift = null,
+    post_mask: ?PostMask = null,
 };
 
 pub const BinarySlowStub = struct {
@@ -82,6 +91,7 @@ pub const MulSlowStub = struct {
     top: lower.Operand,
     second: lower.Operand,
     dest: i32,
+    dest_regs: ?[4]x86.Reg = null,
 };
 
 pub const McopySlowStub = struct {
@@ -155,12 +165,26 @@ pub const Codegen = struct {
     /// High-water mark of EVM `memory_len` (in bytes) proven along the current
     /// straight-line path; memory never shrinks within a frame.
     known_mem_bound: u64 = 0,
+    /// Word-aligned memory bound established unconditionally by block 0 before
+    /// any block `index > 0` can execute.
+    entry_mem_bound: u64 = 0,
     /// Static gas prepaid for instructions strictly after the current
     /// instruction in the active gas segment.
     seg_remaining_gas: u64 = 0,
+    /// Sequential cursor into `an.extra_seg_gas` for multi-segment blocks.
+    extra_seg_cursor: usize = 0,
+    /// Bitmask of fixed exit labels (`0..fixed_labels`) referenced by fixups.
+    used_exits: u16 = 0,
+    /// True when the preceding block transferred carried values and fell through
+    /// directly into the next block's `checkedLabel`.
+    fell_into_carry: bool = false,
     /// The stack model of the block being emitted. Its emitter pointer is
     /// set by `generate`, after which the Codegen must not move.
     st: lower.Stack,
+
+    /// Conditional branch windows longer than this share writeback before the
+    /// branch instead of duplicating the full virtual stack into an edge stub.
+    pub const max_edge_window = 16;
 
     // Fixed labels, allocated first in this order.
     pub const epilogue: Label = 0;
@@ -252,11 +276,13 @@ pub const Codegen = struct {
     }
 
     pub fn jmp(self: *Codegen, label: Label) Error!void {
+        if (label < fixed_labels) self.used_exits |= @as(u16, 1) << @intCast(label);
         const at = try self.e.jmpPlaceholder();
         try self.fixups.append(self.allocator, .{ .at = at, .label = label });
     }
 
     pub fn jcc(self: *Codegen, cond: x86.Cond, label: Label) Error!void {
+        if (label < fixed_labels) self.used_exits |= @as(u16, 1) << @intCast(label);
         const at = try self.e.jccPlaceholder(cond);
         try self.fixups.append(self.allocator, .{ .at = at, .label = label });
     }
@@ -306,14 +332,19 @@ pub const Codegen = struct {
             .{ .label = exit_invalid_opcode, .code = .invalid_opcode },
             .{ .label = exit_budget, .code = .fallback },
         };
+        var any_stub = false;
         for (stubs) |stub| {
+            if ((self.used_exits & (@as(u16, 1) << @intCast(stub.label))) == 0) continue;
+            any_stub = true;
             self.bind(stub.label);
             try e.movImm(.rax, @backingInt(stub.code));
             try self.jmp(exit_helper_err);
         }
         // Helper failures keep the helper's code in eax; all are exceptional.
-        self.bind(exit_helper_err);
-        try e.movImm(R.gas, 0);
+        if (any_stub or (self.used_exits & (@as(u16, 1) << @intCast(exit_helper_err))) != 0) {
+            self.bind(exit_helper_err);
+            try e.movImm(R.gas, 0);
+        }
 
         self.bind(epilogue);
         try e.store(R.ctx, ctxOffset("stack_ptr"), R.sp);
@@ -408,8 +439,9 @@ pub const Codegen = struct {
         return @intCast(@min(blk.carry, lower.maxCarry(self.count_budget)));
     }
 
-    fn resolveStaticTarget(self: *const Codegen, target: u256) struct { label: Label, carry: u8 } {
-        const index = self.an.destBlock(target) orelse return .{ .label = exit_invalid_jump, .carry = 0 };
+    pub const StaticTarget = struct { label: Label, carry: u8 };
+
+    fn resolveStaticTargetIndex(self: *const Codegen, index: u32) StaticTarget {
         const blk = self.an.blocks.items[index];
         const carry = self.x86Carry(blk);
         const bounds_ok = self.st.availItemsAfterSync() >= @as(i64, blk.min_stack) and
@@ -426,8 +458,20 @@ pub const Codegen = struct {
         return .{ .label = blockLabel(index), .carry = 0 };
     }
 
-    fn emitCondBranch(self: *Codegen, cond: x86.Cond, target_pc: u256) Error!void {
-        const res = self.resolveStaticTarget(target_pc);
+    pub fn resolveStaticTarget(self: *const Codegen, target: u256) StaticTarget {
+        const index = self.an.destBlock(target) orelse return .{ .label = exit_invalid_jump, .carry = 0 };
+        return self.resolveStaticTargetIndex(index);
+    }
+
+    pub fn emitCondBranch(self: *Codegen, cond: x86.Cond, target_pc: u256) Error!void {
+        const index = self.an.destBlock(target_pc) orelse return self.jcc(cond, exit_invalid_jump);
+        if (self.st.slots.items.len > max_edge_window) {
+            // Flush + sync use only MOV/MOVDQU/LEA, preserving flags for `jcc`.
+            try self.st.flush();
+            try self.st.sync();
+            return self.jcc(cond, blockLabel(index));
+        }
+        const res = self.resolveStaticTargetIndex(index);
         if (res.carry == 0 and self.st.isFlushedSynced()) {
             return self.jcc(cond, res.label);
         }
@@ -445,47 +489,25 @@ pub const Codegen = struct {
         try self.jcc(cond, entry);
     }
 
-    /// True when `kind` forces `R.gas` to be exact at this opcode. GAS, MLOAD,
-    /// MSTORE and MSTORE8 do not break segments: GAS adjusts by `seg_remaining_gas`
-    /// and memory slow paths temporarily restore `seg_remaining_gas` before
-    /// invoking the runtime helper.
-    fn endsSegment(kind: Kind) bool {
-        return switch (kind) {
-            .exp, .keccak, .mcopy, .ret, .revert, .host, .host_exit => true,
-            else => false,
-        };
-    }
-
-    /// Static gas of the segment that starts at `start`, within one block.
-    fn segmentGas(self: *const Codegen, start: u32, end_pc: u32) u64 {
-        var total: u64 = 0;
-        var pc = start;
-        while (pc < end_pc) {
-            const instr = Instr.decode(self.code, self.kinds, pc);
-            total += instr.shape().gas;
-            if (endsSegment(instr.kind)) break;
-            pc = instr.next();
-        }
-        return total;
-    }
-
     fn emitBlock(self: *Codegen, index: usize) Error!void {
         const e = &self.e;
         const blocks = self.an.blocks.items;
         const block = blocks[index];
-        const seg_gas = self.segmentGas(block.start_pc, block.end_pc);
+        const seg_gas: u64 = block.first_seg_gas;
         const continues_cfg = index > 0 and !block.is_dest and blocks[index - 1].falls_through;
         const continues = continues_cfg and self.st.slots.items.len <= 32;
-        if (!continues_cfg) self.known_mem_bound = 0;
+        if (!continues_cfg) self.known_mem_bound = self.entry_mem_bound;
 
+        const prev_fell_into_carry = self.fell_into_carry;
+        self.fell_into_carry = false;
         const hdr_carry = self.x86Carry(block);
         if (!continues and hdr_carry > 0) {
-            self.known_mem_bound = 0;
+            self.known_mem_bound = self.entry_mem_bound;
             if (continues_cfg) {
                 try self.st.flush();
                 try self.st.sync();
             }
-            if (index > 0 and blocks[index - 1].falls_through) {
+            if (index > 0 and blocks[index - 1].falls_through and !prev_fell_into_carry) {
                 try self.jmp(blockLabel(index));
             }
             self.bind(checkedLabel(index));
@@ -569,13 +591,14 @@ pub const Codegen = struct {
         var segment_ended = false;
         while (pc < block.end_pc) {
             if (segment_ended) {
-                const seg = self.segmentGas(pc, block.end_pc);
+                const seg: u64 = self.an.extra_seg_gas.items[self.extra_seg_cursor];
+                self.extra_seg_cursor += 1;
                 try self.chargeGas(seg);
                 self.seg_remaining_gas = seg;
             }
             const instr = Instr.decode(self.code, self.kinds, pc);
             self.seg_remaining_gas -= instr.shape().gas;
-            segment_ended = endsSegment(instr.kind);
+            segment_ended = instr.kind.endsSegment();
             const next_pc = try self.emitInstr(instr, block.end_pc);
             var skipped = instr.next();
             while (skipped < next_pc and skipped < block.end_pc) {
@@ -589,6 +612,17 @@ pub const Codegen = struct {
             const next_continues = (index + 1 < blocks.len) and !blocks[index + 1].is_dest and
                 self.st.slots.items.len <= 32;
             if (!next_continues) {
+                if (index + 1 < blocks.len) {
+                    const next_blk = blocks[index + 1];
+                    const next_carry = self.x86Carry(next_blk);
+                    const bounds_ok = self.st.availItemsAfterSync() >= @as(i64, next_blk.min_stack) and
+                        self.st.availHeadroomAfterSync() >= @as(i64, next_blk.max_growth);
+                    if (next_carry > 0 and bounds_ok and self.st.slots.items.len >= next_carry) {
+                        try self.st.transferCarry(next_carry);
+                        self.fell_into_carry = true;
+                        return;
+                    }
+                }
                 try self.st.flush();
                 try self.st.sync();
                 if (index + 1 == blocks.len) try self.exitWith(.stop);
@@ -625,7 +659,11 @@ pub const Codegen = struct {
                     try lower.pushReg(st, .rax);
                 }
             },
-            .add, .sub, .and_, .or_, .xor => try lower.binaryCg(self, instr.op),
+            .add, .sub, .or_, .xor => try lower.binaryCg(self, instr.op),
+            .and_ => {
+                if (try x86_64_fast.tryFusedAndBranch(self, instr, end_pc)) |next_pc| return next_pc;
+                try lower.binaryCg(self, instr.op);
+            },
             .mul => try lower.mul(self),
             .lt, .gt, .slt, .sgt, .eq, .iszero => return self.emitCompare(instr, end_pc),
             .not => try lower.not(st),
@@ -638,10 +676,14 @@ pub const Codegen = struct {
                 else => try lower.pureHelper(self, instr),
             },
             .unary_helper => try lower.clz(self),
-            .ternary_helper => try lower.pureHelper(self, instr),
+            .ternary_helper => try x86_64_fast.emitTernaryMod(self, instr),
             .calldataload => {
                 if (self.peekProjectedShift(instr, end_pc)) |proj| {
                     try lower.loadWordProjected(self, .calldataload, helper, proj.signed, proj.amount);
+                    return proj.next_pc;
+                }
+                if (self.peekProjectedMask(instr, end_pc)) |proj| {
+                    try x86_64_fast.loadWordMasked(self, .calldataload, helper, proj.mask);
                     return proj.next_pc;
                 }
                 try lower.loadWord(self, .calldataload, helper);
@@ -651,12 +693,25 @@ pub const Codegen = struct {
                     try lower.loadWordProjected(self, .mload, helper, proj.signed, proj.amount);
                     return proj.next_pc;
                 }
+                if (self.peekProjectedMask(instr, end_pc)) |proj| {
+                    try x86_64_fast.loadWordMasked(self, .mload, helper, proj.mask);
+                    return proj.next_pc;
+                }
                 try lower.loadWord(self, .mload, helper);
             },
             .mstore => try lower.storeWord(self, .mstore, helper),
             .mstore8 => try lower.storeWord(self, .mstore8, helper),
             .exp => try self.emitExp(helper),
-            .keccak => try self.ctxCall(helper, null, 2, 1),
+            .keccak => {
+                if (try st.known(1)) |size_val| {
+                    if (size_val == 0) {
+                        try st.drop(2);
+                        try st.pushConst(0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470);
+                        return instr.next();
+                    }
+                }
+                try self.ctxCall(helper, null, 2, 1);
+            },
             .mcopy => try lower.mcopy(self, helper),
             .host, .host_exit => try self.emitHost(instr),
             .stop, .invalid, .jumpdest, .ret, .revert, .jump, .jumpi => try self.emitControl(instr.kind),
@@ -689,6 +744,26 @@ pub const Codegen = struct {
             .amount = @intCast(shift_val - 192),
             .next_pc = shift_instr.next(),
         };
+    }
+
+    const ProjectedMask = struct {
+        mask: u64,
+        next_pc: u32,
+    };
+
+    /// Matches `MLOAD/CALLDATALOAD; PUSH (1..u64::MAX); AND` within the current block.
+    fn peekProjectedMask(self: *const Codegen, instr: Instr, end_pc: u32) ?ProjectedMask {
+        const p1 = instr.next();
+        if (p1 >= end_pc) return null;
+        const push_instr = Instr.decode(self.code, self.kinds, p1);
+        if (push_instr.kind != .push) return null;
+        const p2 = push_instr.next();
+        if (p2 >= end_pc) return null;
+        const and_instr = Instr.decode(self.code, self.kinds, p2);
+        if (and_instr.kind != .and_) return null;
+        const mask_val = push_instr.immediate(self.code);
+        if (mask_val == 0 or mask_val > std.math.maxInt(u64)) return null;
+        return .{ .mask = @intCast(mask_val), .next_pc = and_instr.next() };
     }
 
     fn expByteLen(e: u256) u64 {
@@ -736,6 +811,8 @@ pub const Codegen = struct {
                 try lower.dup(st, 1);
                 return lower.mul(self);
             }
+        } else if (try st.known(0)) |base| {
+            if (try x86_64_fast.tryEmitExpPow2(self, base)) return;
         }
         return self.ctxCall(helper, self.exp_byte_gas, 2, 1);
     }
@@ -942,10 +1019,81 @@ pub const Codegen = struct {
         }
     }
 
+    /// Inline within-capacity MSTORE growth for sequential bump allocations
+    /// (`offset == memory_len` or `offset == memory_len + 32`), avoiding register
+    /// parking and C helper calls while charging exact quadratic expansion gas.
+    fn emitMstoreFastGrow(self: *Codegen, off_op: lower.Operand, rejoin: Label) Error!void {
+        const e = &self.e;
+        const fallback = try self.newLabel();
+        const gap_ok = try self.newLabel();
+        if (!off_op.isNarrow()) {
+            try lower.loadLimb(e, .rax, off_op, 1);
+            try lower.aluLimb(e, .@"or", .rax, off_op, 2);
+            try lower.aluLimb(e, .@"or", .rax, off_op, 3);
+            try self.jcc(.ne, fallback);
+        }
+        try e.load(.rax, R.helpers, helperOffset("memory_resize"));
+        try e.testRR(.rax, .rax);
+        try self.jcc(.ne, fallback);
+        try lower.loadLimb(e, .rcx, off_op, 0);
+        try e.movRR(.rdx, .rcx);
+        try e.aluRM(.sub, .rdx, R.ctx, ctxOffset("memory_len"));
+        try self.jcc(.b, fallback);
+        try e.testRR(.rdx, .rdx);
+        try self.jcc(.e, gap_ok);
+        try e.aluRI(.cmp, .rdx, 32);
+        try self.jcc(.ne, fallback);
+        self.bind(gap_ok);
+        try e.movRR(.rax, .rcx);
+        try e.aluRI(.add, .rax, 32);
+        try self.jcc(.b, fallback);
+        try e.aluRM(.cmp, .rax, R.ctx, ctxOffset("memory_cap"));
+        try self.jcc(.a, fallback);
+        try e.aluRM(.cmp, .rax, R.ctx, ctxOffset("memory_limit"));
+        try self.jcc(.a, fallback);
+        try e.load(.rdx, R.ctx, ctxOffset("memory_ptr"));
+        try e.testRR(.rdx, .rdx);
+        try self.jcc(.e, fallback);
+        try e.movRR(.rcx, .rax);
+        try e.shrImm(.rcx, 5);
+        // Guard `nw <= 0xFFFF_FFFF` so `nw * nw` never wraps 64-bit arithmetic in standalone runs.
+        try e.movRR(.rax, .rcx);
+        try e.shrImm(.rax, 32);
+        try e.testRR(.rax, .rax);
+        try self.jcc(.ne, fallback);
+        try e.movRR(.rax, .rcx);
+        try e.imulRR(.rax, .rcx);
+        try e.shrImm(.rax, 9);
+        try e.aluRR(.add, .rax, .rcx);
+        try e.shlImm(.rcx, 1);
+        try e.aluRR(.add, .rcx, .rax);
+        try e.movRR(.rax, .rcx);
+        try e.aluRM(.sub, .rax, R.ctx, ctxOffset("memory_cost"));
+        try e.aluRR(.sub, R.gas, .rax);
+        try self.jcc(.l, exit_oog);
+        try e.store(R.ctx, ctxOffset("memory_cost"), .rcx);
+        try lower.loadLimb(e, .rax, off_op, 0);
+        try e.movRR(.rcx, .rax);
+        try e.aluRI(.add, .rcx, 32);
+        try e.movRR(.rdx, .rax);
+        try e.aluRM(.sub, .rdx, R.ctx, ctxOffset("memory_len"));
+        try e.store(R.ctx, ctxOffset("memory_len"), .rcx);
+        try e.testRR(.rdx, .rdx);
+        try self.jcc(.e, rejoin);
+        try e.load(.rcx, R.ctx, ctxOffset("memory_ptr"));
+        try e.aluRR(.add, .rcx, .rax);
+        for (0..4) |limb| try e.storeImm32(.rcx, -32 + @as(i32, @intCast(8 * limb)), 0);
+        try self.jmp(rejoin);
+        self.bind(fallback);
+    }
+
     fn emitMemSlowStubs(self: *Codegen) Error!void {
         const e = &self.e;
         for (self.mem_stubs.items) |stub| {
             self.bind(stub.entry);
+            if (stub.rejoin_store) |rejoin| {
+                if (stub.kind == .mstore) try self.emitMstoreFastGrow(stub.off_op, rejoin);
+            }
             try lower.Stack.storeSlotTo(e, .rsp, 0, stub.off_op);
             if (stub.kind == .mstore or stub.kind == .mstore8) {
                 try lower.Stack.storeSlotTo(e, .rsp, 32, stub.val_op);
@@ -983,6 +1131,17 @@ pub const Codegen = struct {
                             for (1..4) |limb| try e.storeImm32(R.sp, stub.dest + @as(i32, @intCast(8 * limb)), 0);
                         }
                     }
+                } else if (stub.post_mask) |pm| {
+                    try e.load(.rax, .rsp, 0);
+                    try x86_64_fast.applyMask64(e, .rax, pm.mask);
+                    if (pm.dest_r0) |r0| {
+                        try e.movRR(r0, .rax);
+                    } else {
+                        try e.store(R.sp, stub.dest, .rax);
+                        for (1..4) |limb| try e.storeImm32(R.sp, stub.dest + @as(i32, @intCast(8 * limb)), 0);
+                    }
+                } else if (stub.dest_regs) |regs| {
+                    for (regs, 0..) |r, limb| try e.load(r, .rsp, @intCast(8 * limb));
                 } else {
                     try lower.copySlotBetween(e, R.sp, stub.dest, .rsp, 0);
                 }
@@ -1010,8 +1169,14 @@ pub const Codegen = struct {
             self.bind(stub.entry);
             try lower.Stack.storeSlotTo(e, .rsp, 0, stub.top);
             try lower.Stack.storeSlotTo(e, .rsp, 32, stub.second);
-            try e.lea(.rax, R.sp, stub.dest);
-            try self.callRoutine(.mul4x4);
+            if (stub.dest_regs) |regs| {
+                try e.movRR(.rax, .rsp);
+                try self.callRoutine(.mul4x4);
+                for (regs, 0..) |r, limb| try e.load(r, .rsp, @intCast(8 * limb));
+            } else {
+                try e.lea(.rax, R.sp, stub.dest);
+                try self.callRoutine(.mul4x4);
+            }
             try self.jmp(stub.done);
         }
     }
@@ -1108,7 +1273,7 @@ pub const Codegen = struct {
         }
         if (self.routines[@backingInt(Routine.mul4x4)]) {
             self.bind(routine_mul4x4);
-            try lower.emitMul4x4Routine(e);
+            try lower.emitMul4x4Routine(self);
         }
     }
 
@@ -1150,15 +1315,23 @@ pub const Codegen = struct {
         self.st.e = &self.e;
         self.st.setBudgetMode(self.count_budget);
         const blocks = self.an.blocks.items;
-        try self.e.buf.ensureTotalCapacity(self.allocator, self.code.len * 24 + 256);
-        try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 3 + 64);
-        try self.fixups.ensureTotalCapacity(self.allocator, blocks.len * 8 + 64);
+        const est_bytes = @min(
+            self.code.len * 24 + 256,
+            @as(usize, self.an.live_non_push) * 14 + @as(usize, self.an.live_heavy_ops) * 80 + blocks.len * 40 + 256,
+        );
+        const est_fixups = blocks.len * 3 + @as(usize, self.an.live_heavy_ops) * 3 + 32;
+        try self.e.buf.ensureTotalCapacity(self.allocator, est_bytes);
+        try self.labels.ensureTotalCapacity(self.allocator, fixed_labels + blocks.len * 2 + self.an.live_slow_ops * 2 + 32);
+        try self.fixups.ensureTotalCapacity(self.allocator, est_fixups);
         try self.labels.appendNTimes(self.allocator, unbound, fixed_labels + 2 * blocks.len);
         try self.prologue();
         if (blocks.len > 0 and self.x86Carry(blocks[0]) > 0) {
             try self.jmp(blockLabel(0));
         }
-        for (0..blocks.len) |index| try self.emitBlock(index);
+        for (0..blocks.len) |index| {
+            try self.emitBlock(index);
+            if (index == 0) self.entry_mem_bound = (self.known_mem_bound + 31) & ~@as(u64, 31);
+        }
         try self.emitEdgeStubs();
         try self.emitMemSlowStubs();
         try self.emitBinarySlowStubs();

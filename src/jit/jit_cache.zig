@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const analysis = @import("analysis.zig");
 const compiler = @import("compiler.zig");
 const jit_mem = @import("jit_mem.zig");
 const options_mod = @import("options.zig");
@@ -138,6 +139,9 @@ pub const AssemblyCache = Cache(AssemblyBackend);
 const none = std.math.maxInt(u32);
 /// Per compiled entry: its neighbours in the recency list and its index slot.
 const Link = struct { newer: u32, older: u32, slot: u32 };
+/// Direct-mapped recent-hit cache slot storing the tag alongside the entry index
+/// so misses reject in L1 without dereferencing `entries[idx]`.
+const RecentSlot = struct { tag: u64 = 0, idx: u32 = none };
 /// 4 ways × 16 bytes = one 64-byte cache line per hotness set.
 const hot_ways = 4;
 const HotSlot = struct {
@@ -179,9 +183,12 @@ pub fn Cache(comptime Backend: type) type {
         /// Lookups between periodic right-shift aging sweeps.
         decay_interval: u32,
         lookups_since_decay: u32 = 0,
+        /// Precomputed options bits and opcode kind table for `config.options`.
+        default_options_bits: u64,
+        default_kinds: analysis.KindTable,
         /// 64-entry direct-mapped fast-hit table indexed by `hash[0] & 63` to
         /// bypass open-addressed probing on repeated and ping-ponging calls.
-        recent: [64]u32 = @splat(none),
+        recent: [64]RecentSlot = @splat(.{}),
         /// Temporary buffers of one compilation. Reset, with its memory kept,
         /// after each one, so later compilations allocate nothing.
         scratch: std.heap.ArenaAllocator,
@@ -253,6 +260,8 @@ pub fn Cache(comptime Backend: type) type {
                 .home_shift = @intCast(64 - @as(u7, std.math.log2_int(usize, slot_count))),
                 .hot_mask = hot_set_count - 1,
                 .decay_interval = decay_interval,
+                .default_options_bits = config.options.bits(),
+                .default_kinds = analysis.kindTable(config.options),
             };
         }
 
@@ -273,7 +282,7 @@ pub fn Cache(comptime Backend: type) type {
             self.allocator.free(self.links);
             self.allocator.free(self.hot_sets);
             self.count = 0;
-            self.recent = @splat(none);
+            self.recent = @splat(.{});
         }
 
         fn release(self: *Self, entry: *Entry) void {
@@ -363,12 +372,12 @@ pub fn Cache(comptime Backend: type) type {
             if (self.oldest == none) self.oldest = number;
         }
 
-        fn promote(self: *Self, number: u32) void {
+        fn promote(self: *Self, number: u32, tag: u64) void {
             if (self.newest != number) {
                 self.unlink(number);
                 self.linkNewest(number);
             }
-            self.recent[self.entries[number].hash[0] & 63] = number;
+            self.recent[self.entries[number].hash[0] & 63] = .{ .tag = tag, .idx = number };
         }
 
         fn hotSet(self: *Self, htag: u64) *HotSet {
@@ -570,7 +579,7 @@ pub fn Cache(comptime Backend: type) type {
             const htag = victim.hot_tag;
             const decayed = victim.hits >> 1;
             const rslot = victim.hash[0] & 63;
-            if (self.recent[rslot] == number) self.recent[rslot] = none;
+            if (self.recent[rslot].idx == number) self.recent[rslot] = .{};
             self.removeSlot(self.links[number].slot);
             self.unlink(number);
             self.release(victim);
@@ -594,12 +603,12 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         fn findCompiled(self: *const Self, tag: u64, hash: *const [32]u8, options_bits: u64) ?u32 {
-            const r_idx = self.recent[hash[0] & 63];
-            if (r_idx != none) {
-                const entry = &self.entries[r_idx];
+            const rec = self.recent[hash[0] & 63];
+            if (rec.idx != none and rec.tag == tag) {
+                const entry = &self.entries[rec.idx];
                 if (entry.options_bits == options_bits and std.mem.eql(u8, &entry.hash, hash)) {
                     @branchHint(.likely);
-                    return r_idx;
+                    return rec.idx;
                 }
             }
             const slot = self.findSlot(tag, hash, options_bits) orelse return null;
@@ -608,7 +617,7 @@ pub fn Cache(comptime Backend: type) type {
 
         /// `lookupWith` under the cache's configured options.
         pub fn lookup(self: *Self, hash: *const [32]u8, code: []const u8) Backend.Error!?*const Backend.Program {
-            return self.lookupWith(hash, code, self.config.options);
+            return self.lookupKeyed(hash, code, self.config.options, self.default_options_bits);
         }
 
         /// Records a hit for `(hash, options)` and returns the compiled
@@ -622,13 +631,22 @@ pub fn Cache(comptime Backend: type) type {
             code: []const u8,
             options: Options,
         ) Backend.Error!?*const Backend.Program {
+            return self.lookupKeyed(hash, code, options, options.bits());
+        }
+
+        fn lookupKeyed(
+            self: *Self,
+            hash: *const [32]u8,
+            code: []const u8,
+            options: Options,
+            options_bits: u64,
+        ) Backend.Error!?*const Backend.Program {
             if (comptime !Backend.available) return null;
             self.maybeDecay();
-            const options_bits = options.bits();
             const tag = makeTag(hash, options_bits);
             if (self.findCompiled(tag, hash, options_bits)) |number| {
                 @branchHint(.likely);
-                self.promote(number);
+                self.promote(number, tag);
                 const entry = &self.entries[number];
                 entry.hits +|= entry.work_per_hit;
                 return if (self.sameCode(entry, code)) &entry.program else null;
@@ -700,7 +718,7 @@ pub fn Cache(comptime Backend: type) type {
 
             const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
             const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
-            var program = (try self.compile(code, options)) orelse {
+            var program = (try self.compile(code, options, options_bits)) orelse {
                 hot_slot.ineligible = true;
                 return null;
             };
@@ -741,16 +759,31 @@ pub fn Cache(comptime Backend: type) type {
             };
             self.insertSlot(tag, victim_idx);
             self.linkNewest(victim_idx);
-            self.recent[hash[0] & 63] = victim_idx;
+            self.recent[hash[0] & 63] = .{ .tag = tag, .idx = victim_idx };
             self.compiled_count += 1;
             self.compiles += 1;
             return &self.entries[victim_idx].program;
         }
 
-        fn compile(self: *Self, code: []const u8, options: Options) Backend.Error!?Backend.Program {
-            if (comptime !Backend.scratch_compiles) return Backend.compile(self.allocator, code, options);
+        fn compile(self: *Self, code: []const u8, options: Options, options_bits: u64) Backend.Error!?Backend.Program {
+            const use_default = options_bits == self.default_options_bits;
+            if (comptime !Backend.scratch_compiles) {
+                if (comptime Backend == AssemblyBackend) {
+                    if (use_default) return compiler.assembleWithKinds(self.allocator, code, options, &self.default_kinds);
+                }
+                return Backend.compile(self.allocator, code, options);
+            }
             defer _ = self.scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
             if (comptime Backend == NativeBackend) {
+                if (use_default) {
+                    return compiler.compileInPoolWithKinds(
+                        self.scratch.allocator(),
+                        code,
+                        options,
+                        &self.default_kinds,
+                        &self.exec_pool,
+                    );
+                }
                 return compiler.compileInPool(self.scratch.allocator(), code, options, &self.exec_pool);
             }
             return Backend.compile(self.scratch.allocator(), code, options);
@@ -771,8 +804,8 @@ pub fn Cache(comptime Backend: type) type {
             var occupied: usize = 0;
             for (self.slots) |slot| occupied += @intFromBool(slot != 0);
             if (occupied != self.count or self.count != self.compiled_count) return false;
-            for (self.recent) |r_idx| {
-                if (r_idx != none and r_idx >= self.count) return false;
+            for (self.recent) |rec| {
+                if (rec.idx != none and rec.idx >= self.count) return false;
             }
             for (self.entries[0..self.count], 0..) |*entry, number| {
                 const tag = makeTag(&entry.hash, entry.options_bits);

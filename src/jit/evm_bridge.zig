@@ -221,6 +221,10 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             ctx.memory_cost = 3 * words + ((words * words) >> 9);
         }
 
+        inline fn syncReturnDataToCtx(evm: *EvmType, ctx: *JitContext) void {
+            ctx.returndata_len = if (evm.get_return_data()) |rd| rd.len else 0;
+        }
+
         /// Runs the interpreter's handler of `op` on the frame behind `ctx`.
         /// Returns 0 when execution continues or the frame ended without a
         /// halt (RETURN, REVERT, SELFDESTRUCT), else the native halt code.
@@ -241,6 +245,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             ctx.stack_ptr = @ptrCast(@alignCast(frame.stack.stack_ptr));
             ctx.gas_remaining = frame.gas_remaining;
             syncMemoryToCtx(frame, ctx);
+            syncReturnDataToCtx(frame.getEvm(), ctx);
             if (frame.dispatch.cursor != schedule) return 0;
             state.exit = exit;
             return switch (exit) {
@@ -1299,6 +1304,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 const in_buf: []const u8 = if (in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..in_end];
                 const out_buf: []u8 = if (out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..out_end];
                 const outcome = evm.executeNestedStaticCode(frame.contract_address, addr, hit.hash, hit.bytes, in_buf, forwarded, out_buf);
+                syncReturnDataToCtx(evm, ctx);
                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                 sp[5] = @intFromBool(outcome.success);
                 ctx.stack_ptr = sp + 5;
@@ -1361,6 +1367,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 const in_buf: []const u8 = if (in_end == 0) &.{} else ctx.memory_ptr.?[@intCast(in_off)..in_end];
                 const out_buf: []u8 = if (out_end == 0) &.{} else ctx.memory_ptr.?[@intCast(out_off)..out_end];
                 const outcome = evm.executeNestedCallCode(frame.contract_address, addr, hit.hash, hit.bytes, in_buf, forwarded, out_buf);
+                syncReturnDataToCtx(evm, ctx);
                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                 sp[6] = @intFromBool(outcome.success);
                 ctx.stack_ptr = sp + 6;
@@ -1432,6 +1439,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                     forwarded,
                     out_buf,
                 );
+                syncReturnDataToCtx(evm, ctx);
                 ctx.gas_remaining = @intCast((rem_after_access - forwarded) + outcome.gas_left);
                 sp[5] = @intFromBool(outcome.success);
                 ctx.stack_ptr = sp + 5;
@@ -1609,6 +1617,41 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             return self.executePinned(compiled, frame, code);
         }
 
+        fn initEnvFields(mask: root.analysis.EnvMask, frame: *Frame, ctx: *JitContext) void {
+            if (mask.address) {
+                ctx.address = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.contract_address.bytes, .big));
+            }
+            if (mask.caller) {
+                ctx.caller = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.caller.bytes, .big));
+            }
+            if (mask.callvalue) {
+                ctx.callvalue = handler_abi.toLimbs(u256, frame.value);
+            }
+            if (!mask.anyTx()) return;
+            const evm = frame.getEvm();
+            const block_info = evm.get_block_info();
+            if (mask.timestamp) ctx.timestamp = @intCast(block_info.timestamp);
+            if (mask.number) ctx.number = @intCast(block_info.number);
+            if (mask.gaslimit) ctx.gaslimit = @intCast(block_info.gas_limit);
+            if (mask.chainid) ctx.chainid = @intCast(evm.get_chain_id());
+            if (mask.origin) {
+                ctx.origin = handler_abi.toLimbs(u256, std.mem.readInt(u160, &evm.get_tx_origin().bytes, .big));
+            }
+            if (mask.coinbase) {
+                ctx.coinbase = handler_abi.toLimbs(u256, std.mem.readInt(u160, &block_info.coinbase.bytes, .big));
+            }
+            if (mask.gasprice) ctx.gasprice = handler_abi.toLimbs(u256, evm.get_gas_price());
+            if (mask.prevrandao) {
+                const randao_word: u256 = if (comptime hardfork.isAtLeast(.MERGE))
+                    std.mem.readInt(u256, &block_info.prev_randao, .big)
+                else
+                    block_info.difficulty;
+                ctx.prevrandao = handler_abi.toLimbs(u256, randao_word);
+            }
+            if (mask.basefee) ctx.basefee = handler_abi.toLimbs(u256, block_info.base_fee);
+            if (mask.blobbasefee) ctx.blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee);
+        }
+
         fn run(compiled: *const root.Program, frame: *Frame, code: []const u8) Frame.Error {
             frame.code = code;
             var state = State{ .frame = frame };
@@ -1634,29 +1677,8 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             ctx.host_ctx = &state;
             ctx.memory_limit = Frame.Memory.MEMORY_LIMIT;
             ctx.instruction_budget = std.math.maxInt(u64);
-            if (compiled.uses_frame_env) {
-                ctx.address = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.contract_address.bytes, .big));
-                ctx.caller = handler_abi.toLimbs(u256, std.mem.readInt(u160, &frame.caller.bytes, .big));
-                ctx.callvalue = handler_abi.toLimbs(u256, frame.value);
-            }
-            if (compiled.uses_tx_env) {
-                const evm = frame.getEvm();
-                const block_info = evm.get_block_info();
-                const randao_word: u256 = if (comptime hardfork.isAtLeast(.MERGE))
-                    std.mem.readInt(u256, &block_info.prev_randao, .big)
-                else
-                    block_info.difficulty;
-                ctx.timestamp = @intCast(block_info.timestamp);
-                ctx.number = @intCast(block_info.number);
-                ctx.gaslimit = @intCast(block_info.gas_limit);
-                ctx.chainid = @intCast(evm.get_chain_id());
-                ctx.origin = handler_abi.toLimbs(u256, std.mem.readInt(u160, &evm.get_tx_origin().bytes, .big));
-                ctx.coinbase = handler_abi.toLimbs(u256, std.mem.readInt(u160, &block_info.coinbase.bytes, .big));
-                ctx.gasprice = handler_abi.toLimbs(u256, evm.get_gas_price());
-                ctx.prevrandao = handler_abi.toLimbs(u256, randao_word);
-                ctx.basefee = handler_abi.toLimbs(u256, block_info.base_fee);
-                ctx.blobbasefee = handler_abi.toLimbs(u256, block_info.blob_base_fee);
-            }
+            syncReturnDataToCtx(frame.getEvm(), &ctx);
+            if (compiled.env_mask.any()) initEnvFields(compiled.env_mask, frame, &ctx);
             const rc = compiled.entry(&ctx);
             syncMemoryFromCtx(frame, &ctx);
             frame.stack.stack_ptr = @ptrCast(ctx.stack_ptr);

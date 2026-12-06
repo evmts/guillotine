@@ -10,7 +10,7 @@ const jit = @import("jit");
 /// What `report` measures. A second implementation with the same
 /// declarations can be compared in the same process.
 pub const Current = struct {
-    pub const label = "jit";
+    pub const label = "jit-a64";
     pub const instr_size = @sizeOf(jit.analysis.Instr);
     pub const Cache = jit.jit_cache.AssemblyCache;
 
@@ -27,6 +27,17 @@ pub const Current = struct {
 
     pub fn cacheHit(cache: *Cache, hash: *const [32]u8, code: []const u8) !bool {
         return (try cache.lookup(hash, code)) != null;
+    }
+};
+
+pub const X86_64 = struct {
+    pub const label = "jit-x64";
+    pub const instr_size = @sizeOf(jit.analysis.Instr);
+
+    pub fn emit(allocator: std.mem.Allocator, code: []const u8) !?Emitted {
+        var assembly = (try jit.assembleX86_64(allocator, code, .{})) orelse return null;
+        defer assembly.deinit(allocator);
+        return .{ .native = assembly.native_len, .table = assembly.tableLen() };
     }
 };
 
@@ -226,6 +237,26 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &buffer);
     try report(Current, init.io, std.heap.smp_allocator, &stdout.interface);
+    try reportCompileOnly(X86_64, init.io, std.heap.smp_allocator, &stdout.interface);
+}
+
+pub fn reportCompileOnly(comptime Impl: type, io: std.Io, allocator: std.mem.Allocator, writer: *std.Io.Writer) !void {
+    try writer.print(
+        "[{s}] {s:<13} {s:>6} {s:>8} {s:>7} {s:>9} {s:>6} {s:>10} {s:>10}\n",
+        .{ Impl.label, "shape", "code", "native", "table", "peak tmp", "allocs", "median ns", "min ns" },
+    );
+    for (std.enums.values(Shape)) |shape| {
+        for (sizes) |size| {
+            const code = try buildProgram(allocator, shape, size);
+            defer allocator.free(code);
+            const row = try measureCompile(Impl, io, allocator, code);
+            try writer.print(
+                "[{s}] {s:<13} {d:>6} {d:>8} {d:>7} {d:>9} {d:>6} {d:>10} {d:>10}\n",
+                .{ Impl.label, @tagName(shape), code.len, row.native, row.table, row.peak, row.allocations, row.median_ns, row.min_ns },
+            );
+        }
+    }
+    try writer.flush();
 }
 
 test "benchmark programs have the requested shape and size" {

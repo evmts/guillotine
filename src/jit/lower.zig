@@ -289,8 +289,9 @@ pub fn logic(vs: *VStack, kind: Kind, a: Limbs, b: Limbs) Error!Limbs {
     return out;
 }
 
-/// a AND constant. Limbs the mask keeps whole or clears cost nothing, so the
-/// address mask 2^160 - 1 is one `and` on limb 2.
+/// a AND constant. Limbs the mask keeps whole or clears cost nothing, and
+/// low-bit masks `(1 << w) - 1` (`1 <= w <= 63`, e.g. `address` 2^160 - 1,
+/// `uint8..uint224`) lower to one `ubfx` instruction with zero constant materialization.
 pub fn andConst(vs: *VStack, a: Limbs, mask: u256) Error!Limbs {
     var out: Limbs = vstack.zero_limbs;
     errdefer vs.release(out);
@@ -302,6 +303,10 @@ pub fn andConst(vs: *VStack, a: Limbs, mask: u256) Error!Limbs {
             continue;
         }
         out[k] = try vs.allocOver(a[k], zr);
+        if ((bits & (bits + 1)) == 0) {
+            try vs.e.ubfx(out[k], a[k], 0, @intCast(@ctz(~bits)));
+            continue;
+        }
         try vs.e.movImm64(T.a, bits);
         try vs.e.andReg(out[k], a[k], T.a);
     }
@@ -515,10 +520,8 @@ pub fn signExtendConst(vs: *VStack, a: Limbs, byte_index: u8) Error!Limbs {
         return out;
     }
     if (bit_in_limb < 64) {
-        const sh: u6 = @intCast(64 - bit_in_limb);
         out[w] = try vs.allocOver(a[w], zr);
-        try vs.e.lslImm(out[w], a[w], sh);
-        try vs.e.asrImm(out[w], out[w], sh);
+        try vs.e.sbfx(out[w], a[w], 0, @intCast(bit_in_limb));
     } else {
         out[w] = vs.retain(a[w]);
     }
@@ -599,12 +602,11 @@ pub fn sdivConst64Into(vs: *VStack, dst: Reg, src: Reg, d: u64) Error!void {
     try e.add(dst, T.a, T.b);
 }
 
-/// Unsigned 64-bit division or remainder by a non-power-of-two constant `d >= 3`
-/// using Granlund-Montgomery reciprocal multiplication (`umulh` + shifts, ~3-5 cycles
-/// instead of a 12-cycle `udiv`).
-pub fn divModConst64(vs: *VStack, a: Reg, d: u64, modulo: bool) Error!Limbs {
-    if (a == zr) return vstack.zero_limbs;
+/// Emits unsigned 64-bit `a / d` or `a % d` for non-power-of-two constant `d >= 3`
+/// into `out` using Granlund-Montgomery reciprocal multiplication. Clobbers `T.a` and `T.b`.
+pub fn divModConst64Into(vs: *VStack, out: Reg, a: Reg, d: u64, modulo: bool) Error!void {
     const e = vs.e;
+    if (a == zr) return e.movz(out, 0, 0);
     const l: u7 = @intCast(64 - @clz(d - 1)); // 2^(l-1) < d < 2^l
     const s_simple: u8 = @as(u8, 64) + @as(u8, l) - 1;
     const pow_s: u128 = @as(u128, 1) << @intCast(s_simple);
@@ -613,50 +615,39 @@ pub fn divModConst64(vs: *VStack, a: Reg, d: u64, modulo: bool) Error!Limbs {
     const m_simple: u128 = (pow_s + err_s) / d;
     const max_n: u128 = std.math.maxInt(u64);
     const fits_simple = m_simple <= max_n and err_s * max_n < pow_s;
+    const shift: u6 = @intCast(l - 1);
 
-    const out = try vs.alloc();
     if (fits_simple) {
         try e.movImm64(T.a, @intCast(m_simple));
         try e.umulh(T.b, a, T.a);
-        const shift: u6 = @intCast(l - 1);
-        if (modulo) {
-            if (shift != 0) try e.lsrImm(T.b, T.b, shift);
-            try e.movImm64(T.a, d);
-            try e.msub(out, T.b, T.a, a);
-        } else {
-            if (shift != 0) {
-                try e.lsrImm(out, T.b, shift);
-            } else {
-                try e.mov(out, T.b);
-            }
-        }
-        return .{ out, zr, zr, zr };
+    } else {
+        const hi_val: u128 = @as(u128, 1) << @intCast(l);
+        const q_hi = hi_val / d;
+        const r_hi = hi_val % d;
+        const q_lo = (r_hi << 64) / d;
+        const m_prime: u64 = @truncate(((q_hi << 64) + q_lo + 1) -% (@as(u128, 1) << 64));
+        try e.movImm64(T.a, m_prime);
+        try e.umulh(T.b, a, T.a);
+        try e.sub(T.a, a, T.b);
+        try e.lsrImm(T.a, T.a, 1);
+        try e.add(T.b, T.b, T.a);
     }
-    // General Granlund-Montgomery: m' = floor(2^(64+l) / d) + 1 - 2^64 (always fits u64).
-    // Compute floor(2^(64+l) / d) via two-step division to stay in u128 (64+l can be 128).
-    const hi_val: u128 = @as(u128, 1) << @intCast(l);
-    const q_hi = hi_val / d;
-    const r_hi = hi_val % d;
-    // (r_hi * 2^64) / d: r_hi < d <= 2^64 - 1 so r_hi << 64 fits in u128.
-    const q_lo = (r_hi << 64) / d;
-    const m_prime: u64 = @truncate(((q_hi << 64) + q_lo + 1) -% (@as(u128, 1) << 64));
-    try e.movImm64(T.a, m_prime);
-    try e.umulh(T.b, a, T.a);
-    try e.sub(T.a, a, T.b);
-    try e.lsrImm(T.a, T.a, 1);
-    try e.add(T.b, T.b, T.a);
-    const shift: u6 = @intCast(l - 1);
     if (modulo) {
         if (shift != 0) try e.lsrImm(T.b, T.b, shift);
         try e.movImm64(T.a, d);
-        try e.msub(out, T.b, T.a, a);
-    } else {
-        if (shift != 0) {
-            try e.lsrImm(out, T.b, shift);
-        } else {
-            try e.mov(out, T.b);
-        }
+        return e.msub(out, T.b, T.a, a);
     }
+    if (shift != 0) return e.lsrImm(out, T.b, shift);
+    return e.mov(out, T.b);
+}
+
+/// Unsigned 64-bit division or remainder by a non-power-of-two constant `d >= 3`
+/// using Granlund-Montgomery reciprocal multiplication (`umulh` + shifts, ~3-5 cycles
+/// instead of a 12-cycle `udiv`).
+pub fn divModConst64(vs: *VStack, a: Reg, d: u64, modulo: bool) Error!Limbs {
+    if (a == zr) return vstack.zero_limbs;
+    const out = try vs.alloc();
+    try divModConst64Into(vs, out, a, d, modulo);
     return .{ out, zr, zr, zr };
 }
 
@@ -896,8 +887,8 @@ test "AND with the 160-bit address mask touches only limb 2" {
     defer f.deinit();
     const a = try f.operand(wide);
     const masked = try andConst(&f.vs, a, (1 << 160) - 1);
-    // movz x16,#0xffff ; movk x16,#0xffff,lsl #16 ; and x2,x2,x16
-    try testing.expectEqual(@as(usize, 3), f.e.words.items.len);
+    // ubfx x2, x2, #0, #32
+    try testing.expectEqual(@as(usize, 1), f.e.words.items.len);
     try testing.expectEqual(Limbs{ a[0], a[1], a[2], zr }, masked);
 }
 

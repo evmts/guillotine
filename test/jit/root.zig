@@ -10,4 +10,5 @@ test {
     _ = @import("loop_test.zig");
     _ = @import("regalloc_test.zig");
     _ = @import("x86_64_test.zig");
+    _ = @import("edge_and_opt_test.zig");
 }

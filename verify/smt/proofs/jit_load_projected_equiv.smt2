@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/fast_paths.zig:276 (loadProjected)
+;; --- src/jit/fast_paths.zig:280 (loadProjected)
 ;;   | pub fn loadProjected(cg: *Codegen, kind: SlowKind, signed: bool, amount: u6) Error!void {
 ;;   |     const vs = &cg.vs;
 ;;   |     const e = &cg.e;
@@ -58,7 +58,8 @@
 ;;   |         });
 ;;   |         cg.bind(done.?);
 ;;   |         if (memory and offset == .constant) {
-;;   |             cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(offset.constant)) + 32);
+;;   |             const end32 = (@as(u64, @intCast(offset.constant)) + 32 + 31) & ~@as(u64, 31);
+;;   |             cg.known_mem_bound = @max(cg.known_mem_bound, end32);
 ;;   |         }
 ;;   |     }
 ;;   |     if (signed) {

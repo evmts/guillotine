@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/lower.zig:341 (compare)
+;; --- src/jit/lower.zig:346 (compare)
 ;;   | pub fn compare(vs: *VStack, kind: Kind, a: Limbs, b: Limbs) Error!a64.Cond {
 ;;   |     return switch (kind) {
 ;;   |         .lt => less(vs, a, b, false),
@@ -18,7 +18,7 @@
 ;;   |         else => error.UnsupportedOpcode,
 ;;   |     };
 ;;   | }
-;; --- src/jit/lower.zig:354 (less)
+;; --- src/jit/lower.zig:359 (less)
 ;;   | fn less(vs: *VStack, x: Limbs, y: Limbs, signed: bool) Error!a64.Cond {
 ;;   |     // With both top limbs zero the operands are non-negative.
 ;;   |     const full = signed and (x[3] != zr or y[3] != zr);
@@ -31,7 +31,7 @@
 ;;   |     for (1..last + 1) |k| try vs.e.sbcs(zr, x[k], y[k]);
 ;;   |     return if (full) .lt else .lo;
 ;;   | }
-;; --- src/jit/lower.zig:367 (equal)
+;; --- src/jit/lower.zig:372 (equal)
 ;;   | fn equal(vs: *VStack, x: Limbs, y: Limbs) Error!a64.Cond {
 ;;   |     var started = false;
 ;;   |     for (0..4) |k| {

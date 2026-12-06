@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:334 (removeSlot)
+;; --- src/jit/jit_cache.zig:343 (removeSlot)
 ;;   |         fn removeSlot(self: *Self, slot: usize) void {
 ;;   |             const mask = self.slots.len - 1;
 ;;   |             var hole = slot;

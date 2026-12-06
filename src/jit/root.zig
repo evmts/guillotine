@@ -33,8 +33,10 @@ pub const vstack = @import("vstack.zig");
 pub const lower = @import("lower.zig");
 pub const fast_paths = @import("fast_paths.zig");
 pub const ops = @import("ops.zig");
+pub const arm64_fast = @import("arm64_fast.zig");
 pub const codegen = @import("codegen.zig");
 pub const x86_64_lower = @import("x86_64_lower.zig");
+pub const x86_64_fast = @import("x86_64_fast.zig");
 pub const x86_64_codegen = @import("x86_64_codegen.zig");
 pub const compiler = @import("compiler.zig");
 pub const jit_cache = @import("jit_cache.zig");
@@ -127,6 +129,9 @@ pub const JitContext = extern struct {
     prevrandao: [4]u64 = @splat(0),
     basefee: [4]u64 = @splat(0),
     blobbasefee: [4]u64 = @splat(0),
+    /// Byte length of the latest child call/create return data buffer,
+    /// refreshed after every call/create trampoline so RETURNDATASIZE is inline.
+    returndata_len: usize = 0,
 };
 
 comptime {

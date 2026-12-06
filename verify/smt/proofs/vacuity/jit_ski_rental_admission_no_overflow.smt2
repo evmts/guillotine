@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:390 (recordWork)
+;; --- src/jit/jit_cache.zig:399 (recordWork)
 ;;   |         pub fn recordWork(
 ;;   |             self: *Self,
 ;;   |             hash: *const [32]u8,
@@ -73,7 +73,7 @@
 ;;   |                 1;
 ;;   |             set[victim_way] = .{ .tag = htag, .hits = work_delta, .calls = init_calls, .ineligible = false };
 ;;   |         }
-;; --- src/jit/jit_cache.zig:639 (lookupMiss)
+;; --- src/jit/jit_cache.zig:657 (lookupMiss)
 ;;   |         fn lookupMiss(
 ;;   |             self: *Self,
 ;;   |             tag: u64,
@@ -138,7 +138,7 @@
 ;;   | 
 ;;   |             const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
 ;;   |             const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
-;;   |             var program = (try self.compile(code, options)) orelse {
+;;   |             var program = (try self.compile(code, options, options_bits)) orelse {
 ;;   |                 hot_slot.ineligible = true;
 ;;   |                 return null;
 ;;   |             };
@@ -179,7 +179,7 @@
 ;;   |             };
 ;;   |             self.insertSlot(tag, victim_idx);
 ;;   |             self.linkNewest(victim_idx);
-;;   |             self.recent[hash[0] & 63] = victim_idx;
+;;   |             self.recent[hash[0] & 63] = .{ .tag = tag, .idx = victim_idx };
 ;;   |             self.compiled_count += 1;
 ;;   |             self.compiles += 1;
 ;;   |             return &self.entries[victim_idx].program;

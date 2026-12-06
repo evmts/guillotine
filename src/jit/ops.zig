@@ -13,6 +13,7 @@ const lower = @import("lower.zig");
 const vstack = @import("vstack.zig");
 const codegen = @import("codegen.zig");
 const fast_paths = @import("fast_paths.zig");
+const arm64_fast = @import("arm64_fast.zig");
 
 const Codegen = codegen.Codegen;
 const Error = codegen.Error;
@@ -48,6 +49,15 @@ pub fn pushEnv(cg: *Codegen, instr: Instr) Error!void {
 pub fn powerOfTwo(value: u256) ?u8 {
     if (value == 0 or value & (value - 1) != 0) return null;
     return @intCast(@ctz(value));
+}
+
+fn sameVal(a: VVal, b: VVal) bool {
+    return switch (a) {
+        .reg64 => |ra| b == .reg64 and b.reg64 == ra,
+        .reg256 => |la| b == .reg256 and std.mem.eql(vstack.Reg, &la, &b.reg256),
+        .mem_slot => |ma| b == .mem_slot and b.mem_slot == ma,
+        .const_u256 => |ca| b == .const_u256 and b.const_u256 == ca,
+    };
 }
 
 fn emitMulByBit(cg: *Codegen, bit_val: VVal, other_val: VVal) Error!void {
@@ -130,7 +140,18 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
             if (constant == 1) vs.markTopBit();
             return;
         }
+        if (instr.kind == .or_ or instr.kind == .xor) {
+            const limbs = try vs.toRegs(other);
+            const out = try arm64_fast.orXorConst(vs, instr.kind, limbs, constant);
+            vs.release(limbs);
+            return vs.pushLimbs(out);
+        }
         if (instr.kind == .mul) {
+            if (constant == 1) {
+                try vs.push(other);
+                if (other_bit) vs.markTopBit();
+                return;
+            }
             if (powerOfTwo(constant)) |shift| {
                 const limbs = try vs.toRegs(other);
                 const out = try lower.shlConst(vs, limbs, shift);
@@ -138,8 +159,10 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
                 return vs.pushLimbs(out);
             }
         }
-        // x + c, c + x and x - c for a small c: one immediate, no register.
-        if ((instr.kind == .add or subtrahend) and constant != 0 and constant <= lower.max_small) {
+        // x + c, c + x and x - c for any AArch64 add/sub immediate (12-bit or shifted 12-bit).
+        const is_add_sub_imm = constant != 0 and
+            (constant <= lower.max_small or (constant <= 0xFFF000 and (constant & 0xFFF) == 0));
+        if ((instr.kind == .add or subtrahend) and is_add_sub_imm) {
             const limbs = try vs.toRegs(other);
             if (limbs[0] != vstack.zr) {
                 const small: u32 = @intCast(constant);
@@ -155,6 +178,20 @@ pub fn emitBinary(cg: *Codegen, instr: Instr) Error!void {
             return vs.pushLimbs(out);
         }
     }
+    if (sameVal(a, b_val)) switch (instr.kind) {
+        .sub, .xor => {
+            vs.releaseVal(a);
+            vs.releaseVal(b_val);
+            return vs.pushConst(0);
+        },
+        .and_, .or_ => {
+            vs.releaseVal(b_val);
+            try vs.push(a);
+            if (ae.is_bit) vs.markTopBit();
+            return;
+        },
+        else => {},
+    };
     if (instr.kind == .mul and (ae.is_bit or be.is_bit)) {
         try emitMulByBit(cg, if (ae.is_bit) a else b_val, if (ae.is_bit) b_val else a);
         if (ae.is_bit and be.is_bit) vs.markTopBit();
@@ -275,11 +312,12 @@ pub fn emitByte(cg: *Codegen) Error!void {
     try vs.pushLimbs(out);
 }
 
-/// SHL, SHR and SAR by a constant are inline; a variable shift calls the helper.
+/// SHL, SHR and SAR: constant shifts are inline; dynamic shifts use inline
+/// 64-bit / <64 fast paths with the binary slow stub for wide shifts >= 64.
 pub fn emitShift(cg: *Codegen, instr: Instr) Error!void {
     const vs = &cg.vs;
     const shift = vs.peek(0) orelse return error.UnsupportedOpcode;
-    if (shift != .const_u256) return pureHelper(cg, instr);
+    if (shift != .const_u256) return arm64_fast.emitDynamicShift(cg, instr);
     _ = try cg.popVal();
     const value = try cg.popVal();
     if (value == .const_u256) {
@@ -304,11 +342,12 @@ pub fn emitShift(cg: *Codegen, instr: Instr) Error!void {
     if (instr.op == 0x1C and amount == 255) vs.markTopBit();
 }
 
-/// SIGNEXTEND(byte_index, value): constant byte index is inline (0..30), else helper.
+/// SIGNEXTEND(byte_index, value): constant byte index is inline (0..30), dynamic
+/// byte index uses inline `< 8` / `>= 31` fast paths with binary slow stub.
 pub fn emitSignExtend(cg: *Codegen, instr: Instr) Error!void {
     const vs = &cg.vs;
     const idx = vs.peek(0) orelse return error.UnsupportedOpcode;
-    if (idx != .const_u256) return pureHelper(cg, instr);
+    if (idx != .const_u256) return arm64_fast.emitDynamicSignExtend(cg, instr);
     _ = try cg.popVal();
     const value = try cg.popVal();
     if (value == .const_u256) {
@@ -376,6 +415,8 @@ pub fn emitExp(cg: *Codegen, instr: Instr) Error!void {
             vs.release(la);
             return vs.pushLimbs(out);
         }
+    } else if (base_peek == .const_u256) {
+        if (try arm64_fast.tryEmitExpPow2(cg, base_peek.const_u256, exp_peek)) return;
     }
     return cg.ctxCall(instr.shape().helper, cg.exp_byte_gas, 2, 1);
 }
@@ -418,9 +459,63 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
         const a_const = a == .const_u256;
         const c = if (a_const) a.const_u256 else b_val.const_u256;
         const other = if (a_const) b_val else a;
+        // Unsigned comparisons with 0: LT(x, 0) / GT(0, x) are always 0;
+        // GT(x, 0) / LT(0, x) are x != 0.
+        if (c == 0 and ((instr.kind == .lt and !a_const) or (instr.kind == .gt and a_const))) {
+            vs.releaseVal(other);
+            try vs.pushConst(0);
+            vs.markTopBit();
+            return instr.next();
+        }
+        if (c == 0 and ((instr.kind == .gt and !a_const) or (instr.kind == .lt and a_const))) {
+            const lo = try vs.toRegs(other);
+            const fused_opt = fusedBranch(cg, instr.next(), end_pc);
+            if (fused_opt) |fused| {
+                if (vs.len() <= codegen.max_edge_window) {
+                    const combined = try fast_paths.orLimbs(cg, &lo);
+                    vs.release(lo);
+                    try cg.branchZero(combined, fused.inverted, fused.target);
+                    return fused.next_pc;
+                }
+            }
+            try lower.testZero(vs, lo);
+            vs.release(lo);
+            if (fused_opt) |fused| {
+                try cg.branchTo(if (fused.inverted) .eq else .ne, fused.target);
+                return fused.next_pc;
+            }
+            try vs.pushLimbs(try lower.boolean(vs, .ne));
+            vs.markTopBit();
+            return instr.next();
+        }
+        // Signed sign-bit checks: SLT(x, 0) / SGT(0, x) -> x < 0 (top bit set);
+        // SGT(x, -1) / SLT(-1, x) -> x >= 0 (top bit clear).
+        const is_neg_check = (c == 0 and ((instr.kind == .slt and !a_const) or (instr.kind == .sgt and a_const)));
+        const is_nonneg_check = (c == std.math.maxInt(u256) and
+            ((instr.kind == .sgt and !a_const) or (instr.kind == .slt and a_const)));
+        if (is_neg_check or is_nonneg_check) {
+            if (other.isNarrow()) {
+                vs.releaseVal(other);
+                try vs.pushConst(if (is_nonneg_check) 1 else 0);
+                vs.markTopBit();
+                return instr.next();
+            }
+            const lo = try vs.toRegs(other);
+            const cond: a64.Cond = if (is_neg_check) .lt else .ge;
+            try cg.e.cmp(lo[3], vstack.zr);
+            vs.release(lo);
+            if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
+                try cg.branchTo(if (fused.inverted) cond.invert() else cond, fused.target);
+                return fused.next_pc;
+            }
+            try vs.pushLimbs(try lower.boolean(vs, cond));
+            vs.markTopBit();
+            return instr.next();
+        }
         if (instr.kind == .eq and c == 0) {
             const lo = try vs.toRegs(other);
-            if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
+            const fused_opt = fusedBranch(cg, instr.next(), end_pc);
+            if (fused_opt) |fused| {
                 if (vs.len() <= codegen.max_edge_window) {
                     const combined = try fast_paths.orLimbs(cg, &lo);
                     vs.release(lo);
@@ -429,6 +524,29 @@ pub fn emitCompare(cg: *Codegen, instr: Instr, end_pc: u32) Error!u32 {
                 }
             }
             try lower.testZero(vs, lo);
+            vs.release(lo);
+            if (fused_opt) |fused| {
+                try cg.branchTo(if (fused.inverted) .ne else .eq, fused.target);
+                return fused.next_pc;
+            }
+            try vs.pushLimbs(try lower.boolean(vs, .eq));
+            vs.markTopBit();
+            return instr.next();
+        }
+        // Wide EQ(x, small_const < 4096) without materializing the constant into a register.
+        if (instr.kind == .eq and c < 4096 and !other.isNarrow()) {
+            const lo = try vs.toRegs(other);
+            if (lo[0] == vstack.zr) {
+                // c > 0 (c == 0 handled above), while low 64 bits of `other` are statically 0.
+                vs.release(lo);
+                try vs.pushConst(0);
+                vs.markTopBit();
+                return instr.next();
+            }
+            try cg.e.cmpImm(lo[0], @intCast(c));
+            for (1..4) |k| {
+                if (lo[k] != vstack.zr) try cg.e.ccmp(lo[k], vstack.zr, 0, .eq);
+            }
             vs.release(lo);
             if (fusedBranch(cg, instr.next(), end_pc)) |fused| {
                 try cg.branchTo(if (fused.inverted) .ne else .eq, fused.target);
@@ -490,6 +608,7 @@ pub fn pureHelper(cg: *Codegen, instr: Instr) Error!void {
     const shape = instr.shape();
     try cg.vs.flush();
     cg.checked_growth = 0;
+    cg.checked_items = 0;
     switch (instr.kind) {
         .binary_helper => {
             try e.mov(0, R.sp);

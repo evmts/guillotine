@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/ops.zig:48 (powerOfTwo)
+;; --- src/jit/ops.zig:49 (powerOfTwo)
 ;;   | pub fn powerOfTwo(value: u256) ?u8 {
 ;;   |     if (value == 0 or value & (value - 1) != 0) return null;
 ;;   |     return @intCast(@ctz(value));

@@ -77,12 +77,86 @@ pub const Kind = enum(u8) {
         };
     }
 
-    /// Ends a gas segment: the gas register must be exact at this opcode.
+    /// Ends a gas segment: `R.gas` must be exact at this opcode. GAS, MLOAD,
+    /// MSTORE and MSTORE8 do not break segments (GAS adjusts by remaining gas;
+    /// memory slow paths restore it around runtime helper calls).
     pub fn endsSegment(self: Kind) bool {
         return switch (self) {
-            .gas, .exp, .keccak, .mload, .mstore, .mstore8, .mcopy, .ret, .revert, .host, .host_exit => true,
+            .exp, .keccak, .mcopy, .ret, .revert, .host, .host_exit => true,
             else => false,
         };
+    }
+
+    pub fn isSlowStub(self: Kind) bool {
+        return switch (self) {
+            .mload, .mstore, .mstore8, .mcopy, .calldataload, .binary_helper => true,
+            else => false,
+        };
+    }
+
+    pub fn isHeavy(self: Kind) bool {
+        return switch (self) {
+            .mload, .mstore, .mstore8, .mcopy, .calldataload, .binary_helper, .ternary_helper, .exp, .keccak, .host, .host_exit, .ret, .revert => true,
+            else => false,
+        };
+    }
+
+    pub fn isStackOnly(self: Kind) bool {
+        return switch (self) {
+            .push, .pop, .dup, .swap, .jumpdest, .pc, .codesize => true,
+            else => false,
+        };
+    }
+};
+
+/// Exact frame/block environment fields referenced by live code.
+pub const EnvMask = packed struct(u16) {
+    address: bool = false,
+    origin: bool = false,
+    caller: bool = false,
+    callvalue: bool = false,
+    gasprice: bool = false,
+    coinbase: bool = false,
+    timestamp: bool = false,
+    number: bool = false,
+    prevrandao: bool = false,
+    gaslimit: bool = false,
+    chainid: bool = false,
+    basefee: bool = false,
+    blobbasefee: bool = false,
+    _pad: u3 = 0,
+
+    pub fn any(self: EnvMask) bool {
+        return @as(u16, @bitCast(self)) != 0;
+    }
+
+    pub fn anyFrame(self: EnvMask) bool {
+        return self.address or self.caller or self.callvalue;
+    }
+
+    pub fn anyTx(self: EnvMask) bool {
+        return self.origin or self.gasprice or self.coinbase or self.timestamp or
+            self.number or self.prevrandao or self.gaslimit or self.chainid or
+            self.basefee or self.blobbasefee;
+    }
+
+    pub fn record(self: *EnvMask, op: u8) void {
+        switch (op) {
+            0x30 => self.address = true,
+            0x32 => self.origin = true,
+            0x33 => self.caller = true,
+            0x34 => self.callvalue = true,
+            0x3A => self.gasprice = true,
+            0x41 => self.coinbase = true,
+            0x42 => self.timestamp = true,
+            0x43 => self.number = true,
+            0x44 => self.prevrandao = true,
+            0x45 => self.gaslimit = true,
+            0x46 => self.chainid = true,
+            0x48 => self.basefee = true,
+            0x4A => self.blobbasefee = true,
+            else => {},
+        }
     }
 };
 
@@ -134,6 +208,7 @@ fn shapeOf(comptime op: u8) Shape {
         0x34 => return envShape(.env_word, "callvalue"),
         0x38 => return .{ .kind = .codesize, .pops = 0, .pushes = 1, .gas = 2 },
         0x3A => return envShape(.env_word, "gasprice"),
+        0x3D => return envShape(.env_u64, "returndata_len"),
         0x41 => return envShape(.env_address, "coinbase"),
         0x42 => return envShape(.env_u64, "timestamp"),
         0x43 => return envShape(.env_u64, "number"),
@@ -249,6 +324,32 @@ pub fn pushLen(op: u8) u8 {
     return if (op >= 0x60 and op <= 0x7F) op - 0x5F else 0;
 }
 
+/// Fast-path big-endian PUSH immediate reader for `code[pc]` (`0x5F..0x7F`).
+pub inline fn pushImmediate(code: []const u8, pc: usize, op: u8) u256 {
+    if (op == 0x5F) return 0;
+    const len: usize = pushLen(op);
+    const first = @min(pc + 1, code.len);
+    const avail = code.len - first;
+    if (avail >= len) {
+        switch (len) {
+            0 => return 0,
+            1 => return code[first],
+            2 => return std.mem.readInt(u16, code[first..][0..2], .big),
+            4 => return std.mem.readInt(u32, code[first..][0..4], .big),
+            8 => return std.mem.readInt(u64, code[first..][0..8], .big),
+            else => if (len < 8) {
+                var value: u64 = 0;
+                for (code[first..][0..len]) |byte| value = (value << 8) | byte;
+                return value;
+            },
+        }
+    }
+    var word: [32]u8 = @splat(0);
+    const present = @min(len, avail);
+    @memcpy(word[32 - len ..][0..present], code[first..][0..present]);
+    return std.mem.readInt(u256, &word, .big);
+}
+
 /// One decoded instruction. Never stored in bulk: the analysis and the code
 /// generator decode from the bytecode as they walk it.
 pub const Instr = extern struct {
@@ -273,31 +374,20 @@ pub const Instr = extern struct {
 
     /// The PUSH immediate, zero-padded on the right when the code ends early.
     pub fn immediate(self: Instr, code: []const u8) u256 {
-        const len: usize = pushLen(self.op);
-        const first = @min(@as(usize, self.pc) + 1, code.len);
-        const present = @min(len, code.len - first);
-        if (len <= 8 and present == len) {
-            // The common case: a short immediate that is all there.
-            var value: u64 = 0;
-            for (code[first..][0..len]) |byte| value = (value << 8) | byte;
-            return value;
-        }
-        // Right-align the immediate in a 32-byte big-endian word; bytes past
-        // the end of the code stay zero.
-        var word: [32]u8 = @splat(0);
-        @memcpy(word[32 - len ..][0..present], code[first..][0..present]);
-        return std.mem.readInt(u256, &word, .big);
+        return pushImmediate(code, self.pc, self.op);
     }
 };
 
 comptime {
     if (@sizeOf(Instr) != 4) @compileError("Instr must stay a 4-byte record");
     if (max_code_size > std.math.maxInt(u16)) @compileError("Instr.pc and Block fields are 16-bit");
-    if (@sizeOf(Block) != 14) @compileError("Block must stay a 14-byte record");
+    if (@sizeOf(Block) != 20) @compileError("Block must stay a 20-byte record");
 }
 
 /// A run of consecutive live instructions with one entry at `start_pc`.
 pub const Block = extern struct {
+    /// Static gas of the first gas segment of this block.
+    first_seg_gas: u32 = 0,
     start_pc: u16,
     /// Exclusive, clamped to the code length.
     end_pc: u16,
@@ -325,26 +415,48 @@ fn carryOf(min_stack: u16) u8 {
     return @intCast(@min(min_stack, max_carry));
 }
 
+const no_block: u16 = std.math.maxInt(u16);
+
 pub const Analysis = struct {
     /// Sorted by `start_pc`.
     blocks: std.ArrayList(Block) = .empty,
+    /// Static gas totals for every segment after the first inside blocks that
+    /// contain multiple segments, stored in strict block/segment emission order.
+    extra_seg_gas: std.ArrayList(u32) = .empty,
+    /// Optional O(1) `pc -> block index` map (`no_block` for non-JUMPDEST),
+    /// populated for branch-heavy contracts (`dest_count >= 16`).
+    dest_map: []u16 = &.{},
     uses_keccak: bool = false,
     /// True when live code executes ADDRESS, CALLER, or CALLVALUE.
     uses_frame_env: bool = false,
     /// True when live code executes ORIGIN, GASPRICE, COINBASE, TIMESTAMP,
     /// NUMBER, PREVRANDAO, GASLIMIT, CHAINID, BASEFEE, or BLOBBASEFEE.
     uses_tx_env: bool = false,
+    /// Per-field environment usage bitmask.
+    env_mask: EnvMask = .{},
     /// One past the last JUMPDEST pc, or 0 when there is no JUMPDEST.
     table_len: u32 = 0,
+    /// Live instruction counts for accurate codegen buffer pre-sizing.
+    live_instrs: u32 = 0,
+    live_non_push: u32 = 0,
+    live_heavy_ops: u32 = 0,
+    live_slow_ops: u32 = 0,
 
     pub fn deinit(self: *Analysis, allocator: std.mem.Allocator) void {
         self.blocks.deinit(allocator);
+        self.extra_seg_gas.deinit(allocator);
+        if (self.dest_map.len > 0) allocator.free(self.dest_map);
+        self.dest_map = &.{};
     }
 
     /// Index of the block that starts at the JUMPDEST at `target`.
     pub fn destBlock(self: *const Analysis, target: u256) ?u32 {
         if (target >= self.table_len) return null;
         const pc: u16 = @intCast(target);
+        if (self.dest_map.len > 0) {
+            const idx = self.dest_map[pc];
+            return if (idx == no_block) null else idx;
+        }
         var low: usize = 0;
         var high: usize = self.blocks.items.len;
         while (low < high) {
@@ -404,6 +516,94 @@ fn markLoop(out: *Analysis, open: *Open, target: u256) void {
     header.carry = carryOf(header.min_stack);
 }
 
+/// Pass 1: discover whether any dynamic JUMP/JUMPI exists and record all
+/// static PUSH-immediate jump targets. Exits as soon as a dynamic jump is
+/// found because Pass 2 then treats every decoded JUMPDEST as a target.
+fn scanJumpTargets(code: []const u8, push0_enabled: bool, static_targets: []u8) bool {
+    @memset(static_targets, 0);
+    var scan_pc: usize = 0;
+    var prev_push_pc: usize = code.len;
+    while (scan_pc < code.len) {
+        const op = code[scan_pc];
+        if (op >= 0x60 and op <= 0x7F) {
+            prev_push_pc = scan_pc;
+            scan_pc += 1 + @as(usize, op - 0x5F);
+            continue;
+        }
+        if (op == 0x5F and push0_enabled) {
+            prev_push_pc = scan_pc;
+            scan_pc += 1;
+            continue;
+        }
+        if (op == 0x56 or op == 0x57) {
+            if (prev_push_pc < code.len) {
+                const target = pushImmediate(code, prev_push_pc, code[prev_push_pc]);
+                if (target < code.len) {
+                    const t: usize = @intCast(target);
+                    static_targets[t >> 3] |= @as(u8, 1) << @intCast(t & 7);
+                }
+            } else {
+                return true;
+            }
+        }
+        prev_push_pc = code.len;
+        scan_pc += 1;
+    }
+    return false;
+}
+
+const SegTracker = struct {
+    first_gas: u32 = 0,
+    cur_gas: u32 = 0,
+    in_first: bool = true,
+    prev_ended: bool = false,
+
+    fn reset(self: *SegTracker) void {
+        self.* = .{};
+    }
+
+    fn addInstr(
+        self: *SegTracker,
+        allocator: std.mem.Allocator,
+        extra: *std.ArrayList(u32),
+        kind: Kind,
+        gas: u8,
+    ) error{OutOfMemory}!void {
+        if (self.prev_ended) {
+            if (self.in_first) {
+                self.first_gas = self.cur_gas;
+                self.in_first = false;
+            } else {
+                try extra.append(allocator, self.cur_gas);
+            }
+            self.cur_gas = 0;
+            self.prev_ended = false;
+        }
+        self.cur_gas += gas;
+        if (kind.endsSegment()) self.prev_ended = true;
+    }
+
+    fn finish(self: *SegTracker, allocator: std.mem.Allocator, extra: *std.ArrayList(u32)) error{OutOfMemory}!u32 {
+        if (self.in_first) return self.cur_gas;
+        try extra.append(allocator, self.cur_gas);
+        return self.first_gas;
+    }
+};
+
+fn closeBlock(
+    allocator: std.mem.Allocator,
+    out: *Analysis,
+    block: Open,
+    seg: *SegTracker,
+    end_pc: usize,
+    falls_through: bool,
+) error{OutOfMemory}!void {
+    var closed = block.close(end_pc, falls_through);
+    closed.first_seg_gas = try seg.finish(allocator, &out.extra_seg_gas);
+    try out.blocks.append(allocator, closed);
+    seg.reset();
+}
+
 /// Splits `code` (at most `max_code_size` bytes) into blocks. Returns false
 /// when live code contains an unsupported opcode.
 pub fn analyze(
@@ -413,39 +613,15 @@ pub fn analyze(
     out: *Analysis,
 ) error{OutOfMemory}!bool {
     if (code.len > max_code_size) return false;
-    // Pass 1: discover whether any dynamic JUMP/JUMPI exists and record all
-    // static PUSH-immediate jump targets. When there are no dynamic jumps,
-    // non-target JUMPDESTs can only be entered by fallthrough (or are dead
-    // code) and do not need to split basic blocks or emit per-JUMPDEST gas
-    // checks/stack flushes.
-    var has_dynamic_jump = false;
-    var static_targets: [(max_code_size + 7) / 8]u8 = @splat(0);
-    {
-        var scan_pc: usize = 0;
-        var scan_push: ?Instr = null;
-        while (scan_pc < code.len) {
-            const instr = Instr.decode(code, kinds, @intCast(scan_pc));
-            scan_pc = instr.next();
-            const before = scan_push;
-            scan_push = if (instr.kind == .push) instr else null;
-            if (instr.kind == .jump or instr.kind == .jumpi) {
-                if (before) |push| {
-                    const target = push.immediate(code);
-                    if (target < code.len) {
-                        const t: usize = @intCast(target);
-                        static_targets[t >> 3] |= @as(u8, 1) << @intCast(t & 7);
-                    }
-                } else {
-                    has_dynamic_jump = true;
-                }
-            }
-        }
-    }
+    var targets_buf: [(max_code_size + 7) / 8]u8 = undefined;
+    const static_targets = targets_buf[0 .. (code.len + 7) >> 3];
+    const has_dynamic_jump = scanJumpTargets(code, kinds[0x5F] == .push, static_targets);
 
     var live = true;
     var open: ?Open = null;
-    // The PUSH right before the current instruction, in the same block.
+    var seg: SegTracker = .{};
     var pushed: ?Instr = null;
+    var dest_count: u32 = 0;
     var forward_jumps: std.ArrayList(u16) = .empty;
     defer forward_jumps.deinit(allocator);
     var pc: usize = 0;
@@ -461,25 +637,28 @@ pub fn analyze(
             const is_target = has_dynamic_jump or
                 ((static_targets[instr.pc >> 3] & (@as(u8, 1) << @intCast(instr.pc & 7))) != 0);
             if (is_target) {
-                if (open) |block| try out.blocks.append(allocator, block.close(instr.pc, true));
+                if (open) |block| try closeBlock(allocator, out, block, &seg, instr.pc, true);
                 open = null;
                 live = true;
                 opens_dest = true;
+                dest_count += 1;
                 out.table_len = @as(u32, instr.pc) + 1;
             }
         }
         if (!live) continue;
         if (instr.kind == .unsupported) return false;
+        out.live_instrs += 1;
+        if (!instr.kind.isStackOnly()) out.live_non_push += 1;
+        if (instr.kind.isHeavy()) out.live_heavy_ops += 1;
+        if (instr.kind.isSlowStub()) out.live_slow_ops += 1;
         if (instr.kind == .keccak) out.uses_keccak = true;
-        switch (instr.kind) {
-            .env_address, .env_word, .env_u64 => switch (instr.op) {
-                0x30, 0x33, 0x34 => out.uses_frame_env = true,
-                else => out.uses_tx_env = true,
-            },
-            else => {},
+        if (instr.kind == .env_address or instr.kind == .env_word or instr.kind == .env_u64) {
+            out.env_mask.record(instr.op);
         }
         var block = open orelse Open{ .start_pc = instr.pc, .is_dest = opens_dest };
-        block.add(instr.shape());
+        const shape = instr.shape();
+        block.add(shape);
+        try seg.addInstr(allocator, &out.extra_seg_gas, instr.kind, shape.gas);
         if (instr.kind == .jump or instr.kind == .jumpi) {
             if (before) |push| {
                 const target = push.immediate(code);
@@ -491,19 +670,29 @@ pub fn analyze(
             }
         }
         if (instr.kind.terminates()) {
-            try out.blocks.append(allocator, block.close(end_pc, false));
+            try closeBlock(allocator, out, block, &seg, end_pc, false);
             open = null;
             live = false;
             continue;
         }
         if (instr.kind == .jumpi) {
-            try out.blocks.append(allocator, block.close(end_pc, true));
+            try closeBlock(allocator, out, block, &seg, end_pc, true);
             open = null;
             continue;
         }
         open = block;
     }
-    if (open) |block| try out.blocks.append(allocator, block.close(code.len, true));
+    if (open) |block| try closeBlock(allocator, out, block, &seg, code.len, true);
+    out.uses_frame_env = out.env_mask.anyFrame();
+    out.uses_tx_env = out.env_mask.anyTx();
+    if (dest_count >= 16 and out.table_len > 0) {
+        const map = try allocator.alloc(u16, out.table_len);
+        @memset(map, no_block);
+        for (out.blocks.items, 0..) |block, idx| {
+            if (block.is_dest) map[block.start_pc] = @intCast(idx);
+        }
+        out.dest_map = map;
+    }
     for (forward_jumps.items) |target| {
         const index = out.destBlock(target) orelse continue;
         const header = &out.blocks.items[index];
@@ -529,6 +718,7 @@ test "analysis splits blocks and drops dead code" {
     try std.testing.expectEqual(@as(u32, 5), an.table_len);
     try std.testing.expectEqual(@as(u16, 1), an.blocks.items[0].max_growth);
     try std.testing.expectEqual(Block{
+        .first_seg_gas = 11,
         .start_pc = 0,
         .end_pc = 3,
         .count = 2,

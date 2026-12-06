@@ -147,6 +147,9 @@ pub const VStack = struct {
     /// Values that share each register. DUP and limb sharing can pile many
     /// references on one register, so the count is wide.
     refs: [32]u32 = @splat(0),
+    /// Bit `r` is set when register `r` is allocatable under the active budget mode.
+    /// When `instruction_budget` is disabled, x25 (`R.budget`, callee-saved) joins the pool.
+    alloc_mask_val: u32 = alloc_mask,
     /// Bit `r` is set when register `r` holds no value (`refs[r] == 0`).
     free: u32 = alloc_mask,
     /// Where the search for a free register starts, to spread reuse.
@@ -154,6 +157,11 @@ pub const VStack = struct {
     /// No entry below this index holds a register, so a spill starts its
     /// search here instead of at the bottom of a deep window.
     first_reg: usize = 0,
+
+    pub fn setBudgetMode(self: *VStack, count_budget: bool) void {
+        self.alloc_mask_val = if (count_budget) alloc_mask else (alloc_mask | (@as(u32, 1) << R.budget));
+        self.free = self.alloc_mask_val;
+    }
 
     pub fn init(allocator: std.mem.Allocator, e: *Emitter) VStack {
         return .{ .e = e, .allocator = allocator };
@@ -167,7 +175,7 @@ pub const VStack = struct {
     pub fn begin(self: *VStack, min_stack: u16) Error!void {
         self.items.clearRetainingCapacity();
         self.refs = @splat(0);
-        self.free = alloc_mask;
+        self.free = self.alloc_mask_val;
         try self.items.ensureTotalCapacity(self.allocator, min_stack);
         self.items.items.len = min_stack;
         self.rebase();
@@ -281,7 +289,7 @@ pub const VStack = struct {
 
     /// Bit `r` is set when register `r` holds a value.
     pub fn liveMask(self: *const VStack) u32 {
-        return ~self.free & alloc_mask;
+        return ~self.free & self.alloc_mask_val;
     }
 
     fn holdsRegister(val: VVal) bool {
@@ -384,6 +392,13 @@ pub const VStack = struct {
         const at = try self.slot(offset);
         try self.e.ldp(limbs[0], limbs[1], at.base, at.offset, .offset);
         try self.e.ldp(limbs[2], limbs[3], at.base, at.offset + 16, .offset);
+    }
+
+    /// Loads limb 0 (the least significant 64 bits) of the slot at `offset` into `reg`.
+    /// Clobbers `T.a`.
+    pub fn loadLimb0Into(self: *VStack, reg: Reg, offset: i32) Error!void {
+        const at = try self.slot(offset);
+        try self.e.ldp(reg, T.a, at.base, at.offset, .offset);
     }
 
     /// Loads limb 3 (the most significant 64 bits) of the slot at `offset` into `reg`.

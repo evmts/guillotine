@@ -5005,7 +5005,7 @@ theorem(
     Theorem(
         name="jit_exec_slab_bump_and_refcount_safety",
         claim="""For ALL slab bump states (used <= slab_size = 2 MiB, used aligned to slot_align in {64, 4096}),
-code_len in [1..256 KiB], and live refcount:
+code_len in [1..512 KiB], and live refcount:
 1) aligned bump allocation `used' = used + alignUp(code_len, slot_align)` when `<= slab_size`
    preserves alignment, stays in [0..slab_size], and never overlaps [0..used);
 2) ExecSlab.release/retire never destroys a slab while live > 0 (zero use-after-free).""",
@@ -5024,9 +5024,9 @@ code_len in [1..256 KiB], and live refcount:
 (define-fun live_after_release () (_ BitVec 64) (bvsub live #x0000000000000001))
 (define-fun release_destroys () Bool (and (= live_after_release #x0000000000000000) retired))""",
         hyps=[
-            ("slot_align is 64 (x86_64) or 4096 (aarch64)", "(or (= slot_align #x0000000000000040) (= slot_align #x0000000000001000))"),
+            ("slot_align is 64 (x86_64 and aarch64) or 4096", "(or (= slot_align #x0000000000000040) (= slot_align #x0000000000001000))"),
             ("used <= slab_size and aligned", "(and (bvule used slab_size) (= (bvand used align_mask) #x0000000000000000))"),
-            ("1 <= code_len <= 256 KiB", "(and (bvuge code_len #x0000000000000001) (bvule code_len #x0000000000040000))"),
+            ("1 <= code_len <= 512 KiB", "(and (bvuge code_len #x0000000000000001) (bvule code_len #x0000000000080000))"),
             ("live >= 1 for release", "(bvuge live #x0000000000000001)"),
         ],
         goal="""(and (bvuge aligned_len code_len)

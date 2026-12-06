@@ -1391,3 +1391,111 @@ test "work-budget ski-rental and self_gas admission skip tiny stubs and promote 
         try testing.expectEqual(@as(u16, 0), vm_s.jit_uncompiled_ancestors);
     }
 }
+
+test "stateful: selective EnvMask initializes every individual environment opcode accurately" {
+    const env_ops = [_]u8{ 0x30, 0x32, 0x33, 0x34, 0x3A, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x48, 0x4A };
+    for (env_ops) |op| {
+        // Each contract reads ONLY one env opcode so EnvMask has a single bit set.
+        const code = [_]u8{ op, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+        const contracts = [_]Contract{.{ .address = target, .code = &code }};
+        var seen = try expectSame(.OSAKA, &contracts, &.{}, 100_000, 12345, .call);
+        defer seen.deinit(testing.allocator);
+        try testing.expect(seen.success);
+        try testing.expectEqual(@as(usize, 32), seen.output.len);
+    }
+}
+
+test "stateful: inline RETURNDATASIZE tracks CALL, STATICCALL, DELEGATECALL, REVERT, empty, and OOG" {
+    // Callee 1 (callee): returns 64 bytes of non-zero data.
+    const ret64_code = [_]u8{
+        0x60, 0xAA, 0x5F, 0x52,
+        0x60, 0xBB, 0x60, 0x20,
+        0x52, 0x60, 0x40, 0x5F,
+        0xF3,
+    };
+    // Callee 2: returns 13 bytes.
+    const ret13_code = [_]u8{ 0x60, 0x42, 0x5F, 0x52, 0x60, 0x0D, 0x5F, 0xF3 };
+    // Callee 3: reverts with 36 bytes.
+    const rev36_code = [_]u8{ 0x60, 0x99, 0x5F, 0x52, 0x60, 0x24, 0x5F, 0xFD };
+    // Callee 4: stops with empty return data.
+    const empty_code = [_]u8{0x00};
+    // Callee 5: runs out of gas via INVALID.
+    const oog_code = [_]u8{0xFE};
+
+    const addr2 = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0x22} };
+    const addr3 = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0x23} };
+    const addr4 = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0x24} };
+    const addr5 = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0x25} };
+
+    var a = support.Asm{ .allocator = testing.allocator };
+    defer a.deinit();
+    // 0: initial RETURNDATASIZE -> mem[0]
+    try a.op(&.{ 0x3D, 0x5F, 0x52 });
+    // 1: STATICCALL(gas, callee, 0, 0, 0, 0) -> RETURNDATASIZE (64) -> mem[32]
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(std.mem.readInt(u160, &callee.bytes, .big));
+    try a.op(&.{ 0x5A, 0xFA, 0x50, 0x3D, 0x60, 0x20, 0x52 });
+    // 2: CALL(gas, addr2, 0, 0, 0, 0, 0) -> RETURNDATASIZE (13) -> mem[64]
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(std.mem.readInt(u160, &addr2.bytes, .big));
+    try a.op(&.{ 0x5A, 0xF1, 0x50, 0x3D, 0x60, 0x40, 0x52 });
+    // 3: DELEGATECALL(gas, addr3, 0, 0, 0, 0) -> reverts with 36 -> RETURNDATASIZE (36) -> mem[96]
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(std.mem.readInt(u160, &addr3.bytes, .big));
+    try a.op(&.{ 0x5A, 0xF4, 0x50, 0x3D, 0x60, 0x60, 0x52 });
+    // 4: CALL(gas, addr4, 0, 0, 0, 0, 0) -> empty -> RETURNDATASIZE (0) -> mem[128]
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(std.mem.readInt(u160, &addr4.bytes, .big));
+    try a.op(&.{ 0x5A, 0xF1, 0x50, 0x3D, 0x60, 0x80, 0x52 });
+    // 5: STATICCALL(gas, callee) then CALL(5000, addr5) -> INVALID clears returndata -> mem[160]
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(std.mem.readInt(u160, &callee.bytes, .big));
+    try a.op(&.{ 0x5A, 0xFA, 0x50 });
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(0);
+    try a.push(std.mem.readInt(u160, &addr5.bytes, .big));
+    try a.push(5000);
+    try a.op(&.{ 0xF1, 0x50, 0x3D, 0x60, 0xA0, 0x52 });
+    // Return all 6 words (192 bytes).
+    try a.push(192);
+    try a.push(0);
+    try a.op(&.{0xF3});
+
+    const contracts = [_]Contract{
+        .{ .address = target, .code = try a.finish() },
+        .{ .address = callee, .code = &ret64_code },
+        .{ .address = addr2, .code = &ret13_code },
+        .{ .address = addr3, .code = &rev36_code },
+        .{ .address = addr4, .code = &empty_code },
+        .{ .address = addr5, .code = &oog_code },
+    };
+    var seen = try expectSame(.OSAKA, &contracts, &.{}, 400_000, 0, .call);
+    defer seen.deinit(testing.allocator);
+    try testing.expect(seen.success);
+    const want = [_]u256{ 0, 64, 13, 36, 0, 0 };
+    for (want, 0..) |w, i| {
+        try testing.expectEqual(w, std.mem.readInt(u256, seen.output[i * 32 ..][0..32], .big));
+    }
+    const gases = [_]u64{ 25_000, 35_000, 45_000, 60_000, 100_000, 200_000 };
+    try expectSameAcrossGas(.OSAKA, &contracts, &.{}, &gases);
+}

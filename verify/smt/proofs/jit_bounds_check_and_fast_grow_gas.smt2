@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/fast_paths.zig:137 (boundsCheck)
+;; --- src/jit/fast_paths.zig:140 (boundsCheck)
 ;;   | fn boundsCheck(cg: *Codegen, offset: Operand, width: u32, len_field: u32, slow: Label) Error!void {
 ;;   |     const e = &cg.e;
 ;;   |     switch (offset) {
@@ -37,7 +37,7 @@
 ;;   |         },
 ;;   |     }
 ;;   | }
-;; --- src/jit/fast_paths.zig:825 (emitMstoreFastGrow)
+;; --- src/jit/fast_paths.zig:956 (emitMstoreFastGrow)
 ;;   | fn emitMstoreFastGrow(cg: *Codegen, off_limbs: Limbs, rejoin_store: Label) Error!void {
 ;;   |     const off_reg = off_limbs[0];
 ;;   |     if (off_reg == zr) return;

@@ -30,6 +30,7 @@ const lower = @import("lower.zig");
 const vstack = @import("vstack.zig");
 const codegen = @import("codegen.zig");
 const ops = @import("ops.zig");
+const arm64_fast = @import("arm64_fast.zig");
 
 const Codegen = codegen.Codegen;
 const Error = codegen.Error;
@@ -75,13 +76,15 @@ pub const Slow = struct {
     rem_gas: u64 = 0,
     /// Optional high-limb shift fused with `MLOAD` / `CALLDATALOAD` (`SHR`/`SAR` >= 192).
     post_shift: ?PostShift = null,
+    /// Optional low-64 mask fused with `MLOAD` / `CALLDATALOAD` (`AND (1..u64::MAX)`).
+    post_mask: ?u64 = null,
 };
 
 /// Constant offsets up to this are bounds-checked at compile time against
 /// the 32-bit immediates the fast path uses; larger ones go through registers.
 const max_const_offset = std.math.maxInt(u32);
 
-fn helperOffset(comptime name: []const u8) u32 {
+pub fn helperOffset(comptime name: []const u8) u32 {
     return @offsetOf(root.RuntimeHelpers, name);
 }
 
@@ -115,12 +118,12 @@ fn operandOf(cg: *Codegen, val: VVal) Error!Operand {
 }
 
 /// A memory or calldata offset: a small constant stays a constant.
-fn offsetOf(cg: *Codegen, val: VVal) Error!Operand {
+pub fn offsetOf(cg: *Codegen, val: VVal) Error!Operand {
     if (val == .const_u256 and val.const_u256 <= max_const_offset) return .{ .constant = val.const_u256 };
     return .{ .limbs = try cg.vs.toRegs(val) };
 }
 
-fn releaseOperand(cg: *Codegen, operand: Operand) void {
+pub fn releaseOperand(cg: *Codegen, operand: Operand) void {
     switch (operand) {
         .limbs => |limbs| cg.vs.release(limbs),
         .constant => {},
@@ -162,7 +165,7 @@ fn boundsCheck(cg: *Codegen, offset: Operand, width: u32, len_field: u32, slow: 
 
 /// Like `boundsCheck`, and simultaneously loads `ptr_field` into `T.b` via one `ldp`
 /// when `cmpConst` won't clobber `T.b`. Returns true when `T.b` already holds `ptr`.
-fn boundsCheckWithPtr(cg: *Codegen, offset: Operand, width: u32, ptr_field: u32, slow: Label) Error!bool {
+pub fn boundsCheckWithPtr(cg: *Codegen, offset: Operand, width: u32, ptr_field: u32, slow: Label) Error!bool {
     const e = &cg.e;
     switch (offset) {
         .constant => |value| {
@@ -197,7 +200,7 @@ fn boundsCheckWithPtr(cg: *Codegen, offset: Operand, width: u32, ptr_field: u32,
 }
 
 /// `T.b` = the context pointer at `ptr_field` (already in `T.b` if `ptr_loaded`) plus `offset`.
-fn addressWithLoaded(cg: *Codegen, offset: Operand, ptr_field: u32, ptr_loaded: bool) Error!void {
+pub fn addressWithLoaded(cg: *Codegen, offset: Operand, ptr_field: u32, ptr_loaded: bool) Error!void {
     const e = &cg.e;
     if (!ptr_loaded) try e.ldr(T.b, R.ctx, ptr_field);
     switch (offset) {
@@ -263,7 +266,8 @@ pub fn load(cg: *Codegen, kind: SlowKind) Error!void {
         });
         cg.bind(done.?);
         if (memory and offset == .constant) {
-            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(offset.constant)) + 32);
+            const end32 = (@as(u64, @intCast(offset.constant)) + 32 + 31) & ~@as(u64, 31);
+            cg.known_mem_bound = @max(cg.known_mem_bound, end32);
         }
     }
     try vs.pushLimbs(dest);
@@ -322,7 +326,8 @@ pub fn loadProjected(cg: *Codegen, kind: SlowKind, signed: bool, amount: u6) Err
         });
         cg.bind(done.?);
         if (memory and offset == .constant) {
-            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(offset.constant)) + 32);
+            const end32 = (@as(u64, @intCast(offset.constant)) + 32 + 31) & ~@as(u64, 31);
+            cg.known_mem_bound = @max(cg.known_mem_bound, end32);
         }
     }
     if (signed) {
@@ -331,6 +336,50 @@ pub fn loadProjected(cg: *Codegen, kind: SlowKind, signed: bool, amount: u6) Err
         try vs.push(.{ .reg64 = r0 });
         if (amount == 63) vs.markTopBit();
     }
+}
+
+/// Fused `MLOAD/CALLDATALOAD; PUSH (1..u64::MAX); AND`: loads only the bottom
+/// 8 bytes (`off + 24`) on the fast path while keeping full 32-byte bounds checks.
+pub fn loadMasked(cg: *Codegen, kind: SlowKind, mask: u64) Error!void {
+    const vs = &cg.vs;
+    const e = &cg.e;
+    const memory = kind == .mload;
+    const ptr_field = if (memory) ctxOffset("memory_ptr") else ctxOffset("calldata_ptr");
+    const offset = try offsetOf(cg, try cg.popVal());
+    const r0 = try vs.alloc();
+    errdefer vs.releaseReg(r0);
+    const dest: Limbs = .{ r0, zr, zr, zr };
+    const checked = memory and offset == .constant and
+        @as(u64, @intCast(offset.constant)) + 32 <= cg.known_mem_bound;
+    const slow: ?Label = if (checked) null else try cg.newLabel();
+    const done: ?Label = if (checked) null else try cg.newLabel();
+    const ptr_loaded = if (slow) |s| try boundsCheckWithPtr(cg, offset, 32, ptr_field, s) else false;
+    try addressWithLoaded(cg, offset, ptr_field, ptr_loaded);
+    try e.ldr(r0, T.b, 24);
+    try e.rev(r0, r0);
+    try arm64_fast.applyMask64(e, r0, mask);
+    releaseOperand(cg, offset);
+    if (slow) |s| {
+        try cg.slows.append(cg.allocator, .{
+            .kind = kind,
+            .helper = if (memory) helperOffset("mload") else helperOffset("calldataload"),
+            .entry = s,
+            .done = done.?,
+            .count = 1,
+            .operands = .{ offset, .{ .constant = 0 }, .{ .constant = 0 } },
+            .dest = dest,
+            .top_home = vs.home(vs.len()),
+            .rem_gas = if (memory) cg.seg_remaining_gas else 0,
+            .post_mask = mask,
+        });
+        cg.bind(done.?);
+        if (memory and offset == .constant) {
+            const end32 = (@as(u64, @intCast(offset.constant)) + 32 + 31) & ~@as(u64, 31);
+            cg.known_mem_bound = @max(cg.known_mem_bound, end32);
+        }
+    }
+    try vs.push(.{ .reg64 = r0 });
+    if (mask == 1) vs.markTopBit();
 }
 
 /// The byte-swapped limb `index` of `value` in a register: `zr`, or `scratch`.
@@ -406,7 +455,8 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
         });
         cg.bind(done.?);
         if (offset == .constant) {
-            cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(offset.constant)) + width);
+            const end32 = (@as(u64, @intCast(offset.constant)) + width + 31) & ~@as(u64, 31);
+            cg.known_mem_bound = @max(cg.known_mem_bound, end32);
         }
     }
 }
@@ -415,18 +465,70 @@ pub fn store(cg: *Codegen, kind: SlowKind) Error!void {
 /// registers (q0-q7, which hold nothing else).
 const max_inline_copy = 128;
 
-/// MCOPY. A constant size of whole words up to `max_inline_copy` whose
-/// source and destination lie inside active memory is copied inline: every
-/// load precedes every store, so overlapping ranges behave like `memmove`.
-/// The copy still pays its three gas per word; only the expansion, which is
-/// zero here, is skipped. Everything else takes the helper.
+/// Loads `bytes` (8..128) from `T.b` into q0..q7 (or T.c/T.d for 8..15).
+fn emitCopyLoad(e: *a64.Emitter, bytes: u32) Error!void {
+    if (bytes < 16) {
+        try e.ldr(T.c, T.b, 0);
+        if (bytes > 8) {
+            try e.addImm(T.a, T.b, bytes - 8);
+            try e.ldr(T.d, T.a, 0);
+        }
+        return;
+    }
+    const pairs: usize = bytes / 32;
+    for (0..pairs) |pair| try e.ldpQ(@intCast(2 * pair), @intCast(2 * pair + 1), T.b, @intCast(32 * pair), .offset);
+    var next_q: Reg = @intCast(2 * pairs);
+    var rem_off: u32 = @intCast(32 * pairs);
+    if (bytes - rem_off >= 16) {
+        try e.ldrQ(next_q, T.b, rem_off);
+        next_q += 1;
+        rem_off += 16;
+    }
+    if (rem_off < bytes) {
+        try e.addImm(T.a, T.b, bytes - 16);
+        try e.ldrQ(next_q, T.a, 0);
+    }
+}
+
+/// Stores `bytes` (8..128) to `T.b` from q0..q7 (or T.c/T.d for 8..15).
+fn emitCopyStore(e: *a64.Emitter, bytes: u32) Error!void {
+    if (bytes < 16) {
+        try e.str(T.c, T.b, 0);
+        if (bytes > 8) {
+            try e.addImm(T.a, T.b, bytes - 8);
+            try e.str(T.d, T.a, 0);
+        }
+        return;
+    }
+    const pairs: usize = bytes / 32;
+    for (0..pairs) |pair| try e.stpQ(@intCast(2 * pair), @intCast(2 * pair + 1), T.b, @intCast(32 * pair), .offset);
+    var next_q: Reg = @intCast(2 * pairs);
+    var rem_off: u32 = @intCast(32 * pairs);
+    if (bytes - rem_off >= 16) {
+        try e.strQ(next_q, T.b, rem_off);
+        next_q += 1;
+        rem_off += 16;
+    }
+    if (rem_off < bytes) {
+        try e.addImm(T.a, T.b, bytes - 16);
+        try e.strQ(next_q, T.a, 0);
+    }
+}
+
+/// MCOPY. Constant size 0 is a no-op (zero dynamic gas, zero expansion).
+/// Constant sizes 8..128 whose source and destination lie inside active memory
+/// copy inline using overlapping load-all-before-store-all (`memmove`-safe).
 pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
     const vs = &cg.vs;
-    const e = &cg.e;
     const helper = instr.shape().helper;
     const size = vs.peek(2) orelse return error.UnsupportedOpcode;
-    const inline_size = size == .const_u256 and size.const_u256 != 0 and
-        size.const_u256 <= max_inline_copy and size.const_u256 % 32 == 0;
+    if (size == .const_u256 and size.const_u256 == 0) {
+        vs.releaseVal(try cg.popVal());
+        vs.releaseVal(try cg.popVal());
+        _ = try cg.popVal();
+        return;
+    }
+    const inline_size = size == .const_u256 and size.const_u256 >= 8 and size.const_u256 <= max_inline_copy;
     if (!inline_size) return cg.ctxCall(helper, null, 3, 0);
     const bytes: u32 = @intCast(size.const_u256);
     const dest = try offsetOf(cg, try cg.popVal());
@@ -437,14 +539,20 @@ pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
     const all_checked = dest_checked and src_checked;
     const slow: ?Label = if (all_checked) null else try cg.newLabel();
     const done: ?Label = if (all_checked) null else try cg.newLabel();
-    if (!dest_checked) try boundsCheck(cg, dest, bytes, ctxOffset("memory_len"), slow.?);
-    if (!src_checked) try boundsCheck(cg, src, bytes, ctxOffset("memory_len"), slow.?);
-    try cg.chargeGas(3 * (bytes / 32));
-    const pairs: usize = bytes / 32;
+    if (!all_checked) {
+        if (dest == .constant and src == .constant) {
+            const hi = Operand{ .constant = @max(dest.constant, src.constant) };
+            try boundsCheck(cg, hi, bytes, ctxOffset("memory_len"), slow.?);
+        } else {
+            if (!dest_checked) try boundsCheck(cg, dest, bytes, ctxOffset("memory_len"), slow.?);
+            if (!src_checked) try boundsCheck(cg, src, bytes, ctxOffset("memory_len"), slow.?);
+        }
+    }
+    try cg.chargeGas(3 * ((bytes + 31) / 32));
     try address(cg, src, ctxOffset("memory_ptr"));
-    for (0..pairs) |pair| try e.ldpQ(@intCast(2 * pair), @intCast(2 * pair + 1), T.b, @intCast(32 * pair), .offset);
+    try emitCopyLoad(&cg.e, bytes);
     try address(cg, dest, ctxOffset("memory_ptr"));
-    for (0..pairs) |pair| try e.stpQ(@intCast(2 * pair), @intCast(2 * pair + 1), T.b, @intCast(32 * pair), .offset);
+    try emitCopyStore(&cg.e, bytes);
     releaseOperand(cg, dest);
     releaseOperand(cg, src);
     if (slow) |s| {
@@ -459,8 +567,12 @@ pub fn copy(cg: *Codegen, instr: analysis.Instr) Error!void {
             .top_home = vs.home(vs.len() + 2),
         });
         cg.bind(done.?);
-        if (dest == .constant) cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(dest.constant)) + bytes);
-        if (src == .constant) cg.known_mem_bound = @max(cg.known_mem_bound, @as(u64, @intCast(src.constant)) + bytes);
+        if (dest == .constant) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, (@as(u64, @intCast(dest.constant)) + bytes + 31) & ~@as(u64, 31));
+        }
+        if (src == .constant) {
+            cg.known_mem_bound = @max(cg.known_mem_bound, (@as(u64, @intCast(src.constant)) + bytes + 31) & ~@as(u64, 31));
+        }
     }
 }
 
@@ -495,13 +607,21 @@ fn emitPreinvStep(
     try e.csel(rem_reg, T.d, T.c, .hs);
 }
 
-/// Inline 256-bit ÷ constant `u64` (DIV or MOD) using precomputed `recip_2by1`:
-/// zero helper calls, zero register parks, zero hardware divisions.
+/// Inline 256-bit ÷ constant `u64` (DIV or MOD): checks for runtime 64-bit
+/// dividends first (3-5 instructions via `divModConst64Into`), and skips leading
+/// statically-zero limbs in the Möller-Granlund 2-by-1 wide fallback.
 fn divModConstU64(cg: *Codegen, dividend: VVal, constant: u64, modulo: bool) Error!void {
     const vs = &cg.vs;
     const e = &cg.e;
     const a = try vs.toRegs(dividend);
     errdefer vs.release(a);
+    var highest: usize = 3;
+    while (highest > 0 and a[highest] == zr) highest -= 1;
+    if (highest == 0) {
+        const out = try lower.divModConst64(vs, a[0], constant, modulo);
+        vs.release(a);
+        return vs.pushLimbs(out);
+    }
     const s: u6 = @intCast(@clz(constant));
     const d: u64 = constant << s;
     const d_inv: u64 = @intCast(((@as(u128, ~d) << 64) | std.math.maxInt(u64)) / d);
@@ -515,19 +635,31 @@ fn divModConstU64(cg: *Codegen, dividend: VVal, constant: u64, modulo: bool) Err
     const ui_reg: Reg = if (s > 0) try vs.alloc() else zr;
     errdefer if (ui_reg != zr) vs.releaseReg(ui_reg);
 
-    try e.movImm64(d_reg, d);
-    try e.movImm64(d_inv_reg, d_inv);
-    if (s == 0 or a[3] == zr) {
-        try e.movz(rem_reg, 0, 0);
-    } else {
-        try e.lsrImm(rem_reg, a[3], @intCast(64 - @as(u7, s)));
-    }
-
     var dest: Limbs = vstack.zero_limbs;
     errdefer vs.release(dest);
-    if (!modulo) dest = try vs.alloc4();
+    if (!modulo) {
+        for (0..highest + 1) |k| dest[k] = try vs.alloc();
+    }
 
-    var step: usize = 4;
+    const wide = try cg.newLabel();
+    const done = try cg.newLabel();
+    const high = try orLimbs(cg, a[1 .. highest + 1]);
+    try cg.cbnz(high, wide);
+    try lower.divModConst64Into(vs, if (modulo) rem_reg else dest[0], a[0], constant, modulo);
+    if (!modulo) {
+        for (1..highest + 1) |k| try e.movz(dest[k], 0, 0);
+    }
+    try cg.b(done);
+
+    cg.bind(wide);
+    try e.movImm64(d_reg, d);
+    try e.movImm64(d_inv_reg, d_inv);
+    if (s == 0) {
+        try e.movz(rem_reg, 0, 0);
+    } else {
+        try e.lsrImm(rem_reg, a[highest], @intCast(64 - @as(u7, s)));
+    }
+    var step: usize = highest + 1;
     while (step > 0) {
         step -= 1;
         const ui: Reg = if (s == 0)
@@ -543,15 +675,14 @@ fn divModConstU64(cg: *Codegen, dividend: VVal, constant: u64, modulo: bool) Err
         };
         try emitPreinvStep(e, rem_reg, ui, d_reg, d_inv_reg, if (modulo) null else dest[step]);
     }
+    if (modulo and s > 0) try e.lsrImm(rem_reg, rem_reg, s);
+    cg.bind(done);
 
     vs.release(a);
     vs.releaseReg(d_reg);
     vs.releaseReg(d_inv_reg);
     if (ui_reg != zr) vs.releaseReg(ui_reg);
-    if (modulo) {
-        if (s > 0) try e.lsrImm(rem_reg, rem_reg, s);
-        return vs.push(.{ .reg64 = rem_reg });
-    }
+    if (modulo) return vs.push(.{ .reg64 = rem_reg });
     vs.releaseReg(rem_reg);
     return vs.pushLimbs(dest);
 }
@@ -910,6 +1041,9 @@ pub fn emitSlow(cg: *Codegen, slow: Slow) Error!void {
                 } else if (ps.amount != 0) {
                     try cg.e.lsrImm(slow.dest[0], slow.dest[0], ps.amount);
                 }
+            } else if (slow.post_mask) |mask| {
+                try vs.loadLimb0Into(slow.dest[0], slow.top_home);
+                try arm64_fast.applyMask64(&cg.e, slow.dest[0], mask);
             } else {
                 try vs.loadInto(slow.dest, slow.top_home);
             }

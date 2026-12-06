@@ -135,6 +135,7 @@ pub const Program = struct {
     uses_keccak: bool,
     uses_frame_env: bool = true,
     uses_tx_env: bool = true,
+    env_mask: analysis.EnvMask = .{},
     /// Bytes of native code, excluding the jump table.
     native_len: usize,
     replay_exceptional_halts: bool = false,
@@ -154,8 +155,8 @@ pub const Program = struct {
     }
 };
 
-/// Position-independent AArch64 machine code that is not mapped. Its first word is
-/// the entry point of a `EntryFn`; it must be loaded at a 4 KiB boundary.
+/// Position-independent AArch64 machine code that is not mapped. Its first word
+/// is the entry point of an `EntryFn`; requires only 4-byte alignment (`ADR`).
 pub const Assembly = struct {
     /// Native code followed by the jump table, if any.
     words: []u32,
@@ -191,6 +192,7 @@ const Built = struct {
     uses_keccak: bool,
     uses_frame_env: bool,
     uses_tx_env: bool,
+    env_mask: analysis.EnvMask,
 };
 
 /// Analyzes `code` and fills `cg` with machine code. Returns null when the
@@ -212,6 +214,7 @@ fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) Assembl
         .uses_keccak = an.uses_keccak,
         .uses_frame_env = an.uses_frame_env,
         .uses_tx_env = an.uses_tx_env,
+        .env_mask = an.env_mask,
     };
 }
 
@@ -221,9 +224,18 @@ fn build(code: []const u8, an: *analysis.Analysis, cg: *codegen.Codegen) Assembl
 /// out of registers.
 pub fn assemble(allocator: std.mem.Allocator, code: []const u8, options: Options) AssembleError!?Assembly {
     const kinds = analysis.kindTable(options);
+    return assembleWithKinds(allocator, code, options, &kinds);
+}
+
+pub fn assembleWithKinds(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    kinds: *const analysis.KindTable,
+) AssembleError!?Assembly {
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
-    var cg = codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
+    var cg = codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     const built = (try build(code, &an, &cg)) orelse return null;
@@ -282,6 +294,7 @@ fn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Cod
         .uses_keccak = an.uses_keccak,
         .uses_frame_env = an.uses_frame_env,
         .uses_tx_env = an.uses_tx_env,
+        .env_mask = an.env_mask,
     };
 }
 
@@ -290,9 +303,18 @@ fn buildX86_64(code: []const u8, an: *analysis.Analysis, cg: *x86_64_codegen.Cod
 /// unsupported opcode.
 pub fn assembleX86_64(allocator: std.mem.Allocator, code: []const u8, options: Options) AssembleError!?X86_64Assembly {
     const kinds = analysis.kindTable(options);
+    return assembleX86_64WithKinds(allocator, code, options, &kinds);
+}
+
+pub fn assembleX86_64WithKinds(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    kinds: *const analysis.KindTable,
+) AssembleError!?X86_64Assembly {
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
-    var cg = x86_64_codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
+    var cg = x86_64_codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
@@ -314,27 +336,38 @@ fn mapProgram(machine_code: []const u8, built: Built, options: Options, pool: ?*
         .uses_keccak = built.uses_keccak,
         .uses_frame_env = built.uses_frame_env,
         .uses_tx_env = built.uses_tx_env,
+        .env_mask = built.env_mask,
         .native_len = built.native_len,
         .replay_exceptional_halts = options.replay_exceptional_halts,
     };
 }
 
-fn compileAarch64(allocator: std.mem.Allocator, code: []const u8, options: Options, pool: ?*jit_mem.ExecPool) CompileError!?Program {
-    const kinds = analysis.kindTable(options);
+fn compileAarch64(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    kinds: *const analysis.KindTable,
+    pool: ?*jit_mem.ExecPool,
+) CompileError!?Program {
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
-    var cg = codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
+    var cg = codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     const built = (try build(code, &an, &cg)) orelse return null;
     return try mapProgram(cg.e.bytes(), built, options, pool);
 }
 
-fn compileX86_64(allocator: std.mem.Allocator, code: []const u8, options: Options, pool: ?*jit_mem.ExecPool) CompileError!?Program {
-    const kinds = analysis.kindTable(options);
+fn compileX86_64(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    kinds: *const analysis.KindTable,
+    pool: ?*jit_mem.ExecPool,
+) CompileError!?Program {
     var an: analysis.Analysis = .{};
     defer an.deinit(allocator);
-    var cg = x86_64_codegen.Codegen.init(allocator, code, &kinds, &an, options.exp_byte_gas);
+    var cg = x86_64_codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
     cg.count_budget = options.instruction_budget;
     const built = (try buildX86_64(code, &an, &cg)) orelse return null;
@@ -350,10 +383,22 @@ pub fn compile(allocator: std.mem.Allocator, code: []const u8, options: Options)
 
 /// Compiles `code` and places its executable machine code into `pool` when provided.
 pub fn compileInPool(allocator: std.mem.Allocator, code: []const u8, options: Options, pool: ?*jit_mem.ExecPool) CompileError!?Program {
+    const kinds = analysis.kindTable(options);
+    return compileInPoolWithKinds(allocator, code, options, &kinds, pool);
+}
+
+/// Like `compileInPool`, reusing a caller-cached `KindTable` for `options`.
+pub fn compileInPoolWithKinds(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    options: Options,
+    kinds: *const analysis.KindTable,
+    pool: ?*jit_mem.ExecPool,
+) CompileError!?Program {
     if (comptime !native_supported) return null;
     return switch (comptime builtin.cpu.arch) {
-        .aarch64 => compileAarch64(allocator, code, options, pool),
-        .x86_64 => compileX86_64(allocator, code, options, pool),
+        .aarch64 => compileAarch64(allocator, code, options, kinds, pool),
+        .x86_64 => compileX86_64(allocator, code, options, kinds, pool),
         else => null,
     };
 }

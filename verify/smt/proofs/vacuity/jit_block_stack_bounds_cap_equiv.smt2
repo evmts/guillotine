@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/analysis.zig:379 (close)
+;; --- src/jit/analysis.zig:491 (close)
 ;;   |     fn close(self: Open, end_pc: usize, falls_through: bool) Block {
 ;;   |         const cap = root.stack_capacity + 1;
 ;;   |         const min_stack: u16 = @intCast(@min(-self.lowest, cap));
@@ -29,7 +29,7 @@
 ;;   |             .carry = if (self.loop) carryOf(min_stack) else 0,
 ;;   |         };
 ;;   |     }
-;; --- src/jit/analysis.zig:371 (add)
+;; --- src/jit/analysis.zig:483 (add)
 ;;   |     fn add(self: *Open, shape: Shape) void {
 ;;   |         self.count += 1;
 ;;   |         self.height -= shape.pops;
@@ -37,7 +37,7 @@
 ;;   |         self.height += shape.pushes;
 ;;   |         self.highest = @max(self.highest, self.height);
 ;;   |     }
-;; --- src/jit/codegen.zig:620 (emitBlock)
+;; --- src/jit/codegen.zig:627 (emitBlock)
 ;;   |     fn emitBlock(self: *Codegen, index: usize) Error!void {
 ;;   |         const blocks = self.an.blocks.items;
 ;;   |         const block = blocks[index];
@@ -46,13 +46,14 @@
 ;;   |         var segment_ended = false;
 ;;   |         while (pc < block.end_pc) {
 ;;   |             if (segment_ended) {
-;;   |                 const seg = self.segmentGas(pc, block.end_pc);
+;;   |                 const seg: u64 = self.an.extra_seg_gas.items[self.extra_seg_cursor];
+;;   |                 self.extra_seg_cursor += 1;
 ;;   |                 try self.chargeGas(seg);
 ;;   |                 self.seg_remaining_gas = seg;
 ;;   |             }
 ;;   |             const instr = Instr.decode(self.code, self.kinds, pc);
 ;;   |             self.seg_remaining_gas -= instr.shape().gas;
-;;   |             segment_ended = endsSegment(instr.kind);
+;;   |             segment_ended = instr.kind.endsSegment();
 ;;   |             const next_pc = try self.emitInstr(instr, block.end_pc);
 ;;   |             var skipped = instr.next();
 ;;   |             while (skipped < next_pc and skipped < block.end_pc) {

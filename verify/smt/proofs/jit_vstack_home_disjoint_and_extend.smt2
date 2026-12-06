@@ -11,11 +11,11 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/vstack.zig:231 (home)
+;; --- src/jit/vstack.zig:239 (home)
 ;;   |     pub fn home(self: *const VStack, index: usize) i32 {
 ;;   |         return 32 * (self.depth - 1 - @as(i32, @intCast(index)));
 ;;   |     }
-;; --- src/jit/vstack.zig:193 (extend)
+;; --- src/jit/vstack.zig:201 (extend)
 ;;   |     pub fn extend(self: *VStack, extra: usize) Error!void {
 ;;   |         if (extra == 0) return;
 ;;   |         const old = self.items.items.len;

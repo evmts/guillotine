@@ -115,26 +115,65 @@ pub const Emitter = struct {
         return self.buf.items;
     }
 
-    inline fn byte(self: *Emitter, b: u8) Error!void {
-        const len = self.buf.items.len;
-        if (len < self.buf.capacity) {
-            self.buf.items.ptr[len] = b;
-            self.buf.items.len = len + 1;
-            return;
+    inline fn ensure(self: *Emitter, n: usize) Error!void {
+        if (self.buf.capacity - self.buf.items.len < n) {
+            try self.grow(n);
         }
-        try self.buf.append(self.allocator, b);
+    }
+
+    fn grow(self: *Emitter, n: usize) Error!void {
+        @branchHint(.cold);
+        try self.buf.ensureUnusedCapacity(self.allocator, n);
+    }
+
+    inline fn byteFast(self: *Emitter, b: u8) void {
+        const len = self.buf.items.len;
+        self.buf.items.ptr[len] = b;
+        self.buf.items.len = len + 1;
+    }
+
+    inline fn imm32Fast(self: *Emitter, value: i32) void {
+        const len = self.buf.items.len;
+        std.mem.writeInt(i32, self.buf.items.ptr[len..][0..4], value, .little);
+        self.buf.items.len = len + 4;
+    }
+
+    inline fn imm64Fast(self: *Emitter, value: u64) void {
+        const len = self.buf.items.len;
+        std.mem.writeInt(u64, self.buf.items.ptr[len..][0..8], value, .little);
+        self.buf.items.len = len + 8;
+    }
+
+    inline fn byte(self: *Emitter, b: u8) Error!void {
+        try self.ensure(1);
+        self.byteFast(b);
     }
 
     inline fn imm32(self: *Emitter, value: i32) Error!void {
-        const len = self.buf.items.len;
-        if (len + 4 <= self.buf.capacity) {
-            std.mem.writeInt(i32, self.buf.items.ptr[len..][0..4], value, .little);
-            self.buf.items.len = len + 4;
-            return;
+        try self.ensure(4);
+        self.imm32Fast(value);
+    }
+
+    inline fn rexFast(self: *Emitter, w: bool, reg: u8, index: u8, base: u8) void {
+        self.byteFast(0x40 | @as(u8, @intFromBool(w)) << 3 | (reg & 1) << 2 | (index & 1) << 1 | (base & 1));
+    }
+
+    inline fn modrmRegFast(self: *Emitter, reg: u8, rm: u8) void {
+        self.byteFast(0xC0 | (reg & 7) << 3 | (rm & 7));
+    }
+
+    inline fn modrmMemFast(self: *Emitter, reg: u8, base: Reg, disp: i32) void {
+        const r = (reg & 7) << 3;
+        const needs_sib = base.low() == 4;
+        const fits8 = disp >= -128 and disp <= 127;
+        const mode: u8 = if (disp == 0 and base.low() != 5) 0x00 else if (fits8) 0x40 else 0x80;
+        self.byteFast(mode | r | (if (needs_sib) @as(u8, 4) else base.low()));
+        if (needs_sib) self.byteFast(0x24);
+        switch (mode) {
+            0x40 => self.byteFast(@bitCast(@as(i8, @intCast(disp)))),
+            0x80 => self.imm32Fast(disp),
+            else => {},
         }
-        var raw: [4]u8 = undefined;
-        std.mem.writeInt(i32, &raw, value, .little);
-        try self.buf.appendSlice(self.allocator, &raw);
     }
 
     fn rex(self: *Emitter, w: bool, reg: u8, index: u8, base: u8) Error!void {
@@ -147,124 +186,124 @@ pub const Emitter = struct {
 
     /// ModRM (+SIB) (+disp) for [base + disp]. `reg` is the 3-bit field.
     fn modrmMem(self: *Emitter, reg: u8, base: Reg, disp: i32) Error!void {
-        const r = (reg & 7) << 3;
-        const needs_sib = base.low() == 4;
-        const fits8 = disp >= -128 and disp <= 127;
-        const mode: u8 = if (disp == 0 and base.low() != 5) 0x00 else if (fits8) 0x40 else 0x80;
-        try self.byte(mode | r | (if (needs_sib) @as(u8, 4) else base.low()));
-        if (needs_sib) try self.byte(0x24);
-        switch (mode) {
-            0x40 => try self.byte(@bitCast(@as(i8, @intCast(disp)))),
-            0x80 => try self.imm32(disp),
-            else => {},
-        }
+        try self.ensure(6);
+        self.modrmMemFast(reg, base, disp);
     }
 
     /// MOV dst, src (64-bit).
     pub fn movRR(self: *Emitter, dst: Reg, src: Reg) Error!void {
-        try self.rex(true, src.ext(), 0, dst.ext());
-        try self.byte(0x89);
-        try self.modrmReg(src.low(), dst.low());
+        try self.ensure(3);
+        self.rexFast(true, src.ext(), 0, dst.ext());
+        self.byteFast(0x89);
+        self.modrmRegFast(src.low(), dst.low());
     }
 
     /// MOV dst, imm64 (shortest form: mov r32, imm32 / mov r64, simm32 / movabs).
     pub fn movImm(self: *Emitter, dst: Reg, value: u64) Error!void {
+        try self.ensure(10);
         if (value <= std.math.maxInt(u32)) {
-            if (dst.ext() != 0) try self.rex(false, 0, 0, 1);
-            try self.byte(0xB8 + dst.low());
-            try self.imm32(@bitCast(@as(u32, @intCast(value))));
+            if (dst.ext() != 0) self.rexFast(false, 0, 0, 1);
+            self.byteFast(0xB8 + dst.low());
+            self.imm32Fast(@bitCast(@as(u32, @intCast(value))));
             return;
         }
         const signed: i64 = @bitCast(value);
         if (signed >= std.math.minInt(i32) and signed <= std.math.maxInt(i32)) {
-            try self.rex(true, 0, 0, dst.ext());
-            try self.byte(0xC7);
-            try self.modrmReg(0, dst.low());
-            try self.imm32(@intCast(signed));
+            self.rexFast(true, 0, 0, dst.ext());
+            self.byteFast(0xC7);
+            self.modrmRegFast(0, dst.low());
+            self.imm32Fast(@intCast(signed));
             return;
         }
-        try self.rex(true, 0, 0, dst.ext());
-        try self.byte(0xB8 + dst.low());
-        var raw: [8]u8 = undefined;
-        std.mem.writeInt(u64, &raw, value, .little);
-        try self.buf.appendSlice(self.allocator, &raw);
+        self.rexFast(true, 0, 0, dst.ext());
+        self.byteFast(0xB8 + dst.low());
+        self.imm64Fast(value);
     }
 
     /// MOV dst, [base + disp].
     pub fn load(self: *Emitter, dst: Reg, base: Reg, disp: i32) Error!void {
-        try self.rex(true, dst.ext(), 0, base.ext());
-        try self.byte(0x8B);
-        try self.modrmMem(dst.low(), base, disp);
+        try self.ensure(8);
+        self.rexFast(true, dst.ext(), 0, base.ext());
+        self.byteFast(0x8B);
+        self.modrmMemFast(dst.low(), base, disp);
     }
 
     /// MOV dst32, dword [base + disp] (zero-extends to 64 bits).
     pub fn load32(self: *Emitter, dst: Reg, base: Reg, disp: i32) Error!void {
-        if (dst.ext() != 0 or base.ext() != 0) try self.rex(false, dst.ext(), 0, base.ext());
-        try self.byte(0x8B);
-        try self.modrmMem(dst.low(), base, disp);
+        try self.ensure(8);
+        if (dst.ext() != 0 or base.ext() != 0) self.rexFast(false, dst.ext(), 0, base.ext());
+        self.byteFast(0x8B);
+        self.modrmMemFast(dst.low(), base, disp);
     }
 
     /// MOV [base + disp], src.
     pub fn store(self: *Emitter, base: Reg, disp: i32, src: Reg) Error!void {
-        try self.rex(true, src.ext(), 0, base.ext());
-        try self.byte(0x89);
-        try self.modrmMem(src.low(), base, disp);
+        try self.ensure(8);
+        self.rexFast(true, src.ext(), 0, base.ext());
+        self.byteFast(0x89);
+        self.modrmMemFast(src.low(), base, disp);
     }
 
     /// LEA dst, [base + disp].
     pub fn lea(self: *Emitter, dst: Reg, base: Reg, disp: i32) Error!void {
-        try self.rex(true, dst.ext(), 0, base.ext());
-        try self.byte(0x8D);
-        try self.modrmMem(dst.low(), base, disp);
+        try self.ensure(8);
+        self.rexFast(true, dst.ext(), 0, base.ext());
+        self.byteFast(0x8D);
+        self.modrmMemFast(dst.low(), base, disp);
     }
 
     /// op dst, src (64-bit register form).
     pub fn aluRR(self: *Emitter, op: Alu, dst: Reg, src: Reg) Error!void {
-        try self.rex(true, src.ext(), 0, dst.ext());
-        try self.byte(op.rmFromReg());
-        try self.modrmReg(src.low(), dst.low());
+        try self.ensure(3);
+        self.rexFast(true, src.ext(), 0, dst.ext());
+        self.byteFast(op.rmFromReg());
+        self.modrmRegFast(src.low(), dst.low());
     }
 
     /// op dst, [base + disp].
     pub fn aluRM(self: *Emitter, op: Alu, dst: Reg, base: Reg, disp: i32) Error!void {
-        try self.rex(true, dst.ext(), 0, base.ext());
-        try self.byte(op.rmFromReg() + 2);
-        try self.modrmMem(dst.low(), base, disp);
+        try self.ensure(8);
+        self.rexFast(true, dst.ext(), 0, base.ext());
+        self.byteFast(op.rmFromReg() + 2);
+        self.modrmMemFast(dst.low(), base, disp);
     }
 
     /// op dst, simm32.
     pub fn aluRI(self: *Emitter, op: Alu, dst: Reg, value: i32) Error!void {
-        try self.rex(true, 0, 0, dst.ext());
+        try self.ensure(7);
+        self.rexFast(true, 0, 0, dst.ext());
         if (value >= -128 and value <= 127) {
-            try self.byte(0x83);
-            try self.modrmReg(@backingInt(op), dst.low());
-            try self.byte(@bitCast(@as(i8, @intCast(value))));
+            self.byteFast(0x83);
+            self.modrmRegFast(@backingInt(op), dst.low());
+            self.byteFast(@bitCast(@as(i8, @intCast(value))));
             return;
         }
-        try self.byte(0x81);
-        try self.modrmReg(@backingInt(op), dst.low());
-        try self.imm32(value);
+        self.byteFast(0x81);
+        self.modrmRegFast(@backingInt(op), dst.low());
+        self.imm32Fast(value);
     }
 
     /// op [base + disp], src.
     pub fn aluMR(self: *Emitter, op: Alu, base: Reg, disp: i32, src: Reg) Error!void {
-        try self.rex(true, src.ext(), 0, base.ext());
-        try self.byte(op.rmFromReg());
-        try self.modrmMem(src.low(), base, disp);
+        try self.ensure(8);
+        self.rexFast(true, src.ext(), 0, base.ext());
+        self.byteFast(op.rmFromReg());
+        self.modrmMemFast(src.low(), base, disp);
     }
 
     /// op qword [base + disp], simm32.
     pub fn aluMI(self: *Emitter, op: Alu, base: Reg, disp: i32, value: i32) Error!void {
-        try self.rex(true, 0, 0, base.ext());
+        try self.ensure(12);
+        self.rexFast(true, 0, 0, base.ext());
         if (value >= -128 and value <= 127) {
-            try self.byte(0x83);
-            try self.modrmMem(@backingInt(op), base, disp);
-            try self.byte(@bitCast(@as(i8, @intCast(value))));
+            self.byteFast(0x83);
+            self.modrmMemFast(@backingInt(op), base, disp);
+            self.byteFast(@bitCast(@as(i8, @intCast(value))));
             return;
         }
-        try self.byte(0x81);
-        try self.modrmMem(@backingInt(op), base, disp);
-        try self.imm32(value);
+        self.byteFast(0x81);
+        self.modrmMemFast(@backingInt(op), base, disp);
+        self.imm32Fast(value);
     }
 
     /// MOVZX dst64, byte [base + disp].

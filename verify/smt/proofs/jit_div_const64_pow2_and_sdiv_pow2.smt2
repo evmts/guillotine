@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/jit/lower.zig:577 (sdivConst64Into)
+;; --- src/jit/lower.zig:580 (sdivConst64Into)
 ;;   | pub fn sdivConst64Into(vs: *VStack, dst: Reg, src: Reg, d: u64) Error!void {
 ;;   |     const e = vs.e;
 ;;   |     if ((d & (d - 1)) == 0) {

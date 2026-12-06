@@ -11,14 +11,14 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/codegen.zig:552 (blockChecks)
+;; --- src/jit/codegen.zig:550 (blockChecks)
 ;;   |     fn blockChecks(self: *Codegen, block: analysis.Block, items: u64, growth: i64) Error!void {
 ;;   |         const e = &self.e;
 ;;   |         if (self.count_budget) {
 ;;   |             try self.subsConst(R.budget, block.count);
 ;;   |             try self.bcond(.lo, exit_budget);
 ;;   |         }
-;;   |         const seg = self.segmentGas(block.start_pc, block.end_pc);
+;;   |         const seg: u64 = block.first_seg_gas;
 ;;   |         try self.chargeGas(seg);
 ;;   |         self.seg_remaining_gas = seg;
 ;;   |         if (items > 0) {

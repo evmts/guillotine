@@ -3,7 +3,7 @@
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
 ;;   For ALL slab bump states (used <= slab_size = 2 MiB, used aligned to slot_align in {64, 4096}),
-;;   code_len in [1..256 KiB], and live refcount:
+;;   code_len in [1..512 KiB], and live refcount:
 ;;   1) aligned bump allocation `used' = used + alignUp(code_len, slot_align)` when `<= slab_size`
 ;;      preserves alignment, stays in [0..slab_size], and never overlaps [0..used);
 ;;   2) ExecSlab.release/retire never destroys a slab while live > 0 (zero use-after-free).
@@ -45,12 +45,12 @@
 (define-fun release_destroys () Bool (and (= live_after_release #x0000000000000000) retired))
 
 ;; ---- Hypotheses
-; slot_align is 64 (x86_64) or 4096 (aarch64)
+; slot_align is 64 (x86_64 and aarch64) or 4096
 (assert (or (= slot_align #x0000000000000040) (= slot_align #x0000000000001000)))
 ; used <= slab_size and aligned
 (assert (and (bvule used slab_size) (= (bvand used align_mask) #x0000000000000000)))
-; 1 <= code_len <= 256 KiB
-(assert (and (bvuge code_len #x0000000000000001) (bvule code_len #x0000000000040000)))
+; 1 <= code_len <= 512 KiB
+(assert (and (bvuge code_len #x0000000000000001) (bvule code_len #x0000000000080000)))
 ; live >= 1 for release
 (assert (bvuge live #x0000000000000001))
 

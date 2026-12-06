@@ -116,9 +116,9 @@ fn offsetPc(pc: u64, delta: i64) u64 {
 }
 
 /// Calls the function at the start of `code` with `arg0` in x0 and returns
-/// x0. `code` must start on a 4 KiB boundary, as the JIT's page-relative
-/// addressing requires.
-pub fn call(code: []align(4096) const u32, arg0: u64, step_limit: u64, stats: ?*Stats) Error!u64 {
+/// x0. Accepts any 4-byte aligned code slice (`ADR` is byte-granular; callers
+/// testing `ADRP` directly may still pass a 4 KiB aligned buffer).
+pub fn call(code: []const u32, arg0: u64, step_limit: u64, stats: ?*Stats) Error!u64 {
     var native_stack: [512]u64 align(16) = undefined;
     const stack_top = @intFromPtr(&native_stack) + @sizeOf(@TypeOf(native_stack));
     var m = Machine{
@@ -241,6 +241,12 @@ fn branch(m: *Machine, word: u32) Error!bool {
         m.pc += 4;
         return true;
     }
+    if (word & 0x9F000000 == 0x10000000) {
+        const delta = signExtend(field(word, 5, 19) << 2 | field(word, 29, 2), 21);
+        m.setReg(r5(word, 0), offsetPc(m.pc, delta));
+        m.pc += 4;
+        return true;
+    }
     if (word & 0xFFFFFC1F == 0xD61F0000 or word & 0xFFFFFC1F == 0xD65F0000) {
         m.pc = m.reg(r5(word, 5));
         return true;
@@ -360,8 +366,10 @@ fn bitfield(m: *Machine, word: u32) Error!void {
             return m.setReg(rd, value << (63 - imms));
         },
         0 => {
-            if (imms != 63) return error.UnsupportedInstruction;
-            return m.setReg(rd, @bitCast(@as(i64, @bitCast(value)) >> immr));
+            if (imms < immr) return error.UnsupportedInstruction;
+            const width: u7 = @as(u7, imms - immr) + 1;
+            const sh: u6 = @intCast(64 - width);
+            return m.setReg(rd, @bitCast(@as(i64, @bitCast((value >> immr) << sh)) >> sh));
         },
         else => return error.UnsupportedInstruction,
     }

@@ -41,7 +41,7 @@ pub const Cond = enum(u4) {
 pub const Error = error{ OutOfMemory, ImmediateOutOfRange, BranchOutOfRange };
 
 /// Kinds of PC-relative instructions that can be patched after labels bind.
-pub const FixupKind = enum { b26, imm19, adrp };
+pub const FixupKind = enum { b26, imm19, adrp, adr };
 
 pub const Emitter = struct {
     words: std.ArrayList(u32) = .empty,
@@ -274,6 +274,9 @@ pub const Emitter = struct {
     pub fn lsrv(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
         try self.rrr(0x9AC02400, rd, rn, rm);
     }
+    pub fn asrv(self: *Emitter, rd: Reg, rn: Reg, rm: Reg) Error!void {
+        try self.rrr(0x9AC02800, rd, rn, rm);
+    }
     /// LSL Xd, Xn, #shift (UBFM alias).
     pub fn lslImm(self: *Emitter, rd: Reg, rn: Reg, shift: u6) Error!void {
         const immr: u32 = (64 - @as(u32, shift)) & 63;
@@ -288,6 +291,11 @@ pub const Emitter = struct {
     pub fn ubfx(self: *Emitter, rd: Reg, rn: Reg, lsb: u6, width: u6) Error!void {
         const imms: u32 = @as(u32, lsb) + @as(u32, width) - 1;
         try self.emit(0xD3400000 | @as(u32, lsb) << 16 | imms << 10 | @as(u32, rn) << 5 | rd);
+    }
+    /// SBFX Xd, Xn, #lsb, #width (SBFM alias; requires `lsb + width <= 64`, `width >= 1`).
+    pub fn sbfx(self: *Emitter, rd: Reg, rn: Reg, lsb: u6, width: u6) Error!void {
+        const imms: u32 = @as(u32, lsb) + @as(u32, width) - 1;
+        try self.emit(0x93400000 | @as(u32, lsb) << 16 | imms << 10 | @as(u32, rn) << 5 | rd);
     }
     /// ASR Xd, Xn, #shift (SBFM alias).
     pub fn asrImm(self: *Emitter, rd: Reg, rn: Reg, shift: u6) Error!void {
@@ -427,11 +435,15 @@ pub const Emitter = struct {
     pub fn adrpPlaceholder(self: *Emitter, rd: Reg) Error!void {
         try self.emit(0x90000000 | @as(u32, rd));
     }
+    pub fn adrPlaceholder(self: *Emitter, rd: Reg) Error!void {
+        try self.emit(0x10000000 | @as(u32, rd));
+    }
 
     /// Patches the PC-relative field of the instruction at byte offset `at`
     /// so that it refers to byte offset `target`. For `.adrp`, the following
-    /// instruction must be an ADD (immediate) that receives the low 12 bits.
-    /// Offsets are relative to a 4 KiB aligned base.
+    /// instruction must be an ADD (immediate) that receives the low 12 bits
+    /// (requires a 4 KiB aligned base). `.adr` uses a signed byte displacement
+    /// within ±1 MiB and works at any 4-byte aligned base.
     pub fn patch(self: *Emitter, at: u32, target: u32, kind: FixupKind) Error!void {
         const index = at / 4;
         const delta: i64 = @as(i64, target) - @as(i64, at);
@@ -454,6 +466,11 @@ pub const Emitter = struct {
                 const p: u32 = @as(u32, @truncate(@as(u64, @bitCast(pages)))) & 0x1FFFFF;
                 self.words.items[index] |= (p & 3) << 29 | (p >> 2) << 5;
                 self.words.items[index + 1] |= (target & 0xFFF) << 10;
+            },
+            .adr => {
+                if (delta < -(1 << 20) or delta >= (1 << 20)) return error.BranchOutOfRange;
+                const d: u32 = @as(u32, @truncate(@as(u64, @bitCast(delta)))) & 0x1FFFFF;
+                self.words.items[index] |= (d & 3) << 29 | (d >> 2) << 5;
             },
         }
     }
@@ -529,6 +546,14 @@ test "arm64 encodings match clang" {
     try expected.append(allocator, .{ .word = 0x9AC22020, .text = "lsl x0, x1, x2" });
     try e.lsrv(0, 1, 2);
     try expected.append(allocator, .{ .word = 0x9AC22420, .text = "lsr x0, x1, x2" });
+    try e.asrv(0, 1, 2);
+    try expected.append(allocator, .{ .word = 0x9AC22820, .text = "asr x0, x1, x2" });
+    try e.sbfx(0, 1, 0, 8);
+    try expected.append(allocator, .{ .word = 0x93401C20, .text = "sbfx x0, x1, #0, #8" });
+    try e.sbfx(0, 1, 0, 56);
+    try expected.append(allocator, .{ .word = 0x9340DC20, .text = "sbfx x0, x1, #0, #56" });
+    try e.sbfx(4, 5, 8, 16);
+    try expected.append(allocator, .{ .word = 0x93485CA4, .text = "sbfx x4, x5, #8, #16" });
     try e.lslImm(0, 1, 5);
     try expected.append(allocator, .{ .word = 0xD37BE820, .text = "lsl x0, x1, #5" });
     try e.lsrImm(0, 1, 5);
@@ -628,11 +653,15 @@ test "arm64 branch patching" {
     try e.cbnzWPlaceholder(0); // 12
     try e.adrpPlaceholder(9); // 16
     try e.addImm(9, 9, 0); // 20
+    try e.adrPlaceholder(16); // 24
+    try e.adrPlaceholder(16); // 28
     try e.patch(0, 16, .b26);
     try e.patch(4, 0, .imm19);
     try e.patch(8, 24, .imm19);
     try e.patch(12, 4, .imm19);
     try e.patch(16, 0x1234 + 0x3000, .adrp);
+    try e.patch(24, 36, .adr); // +12
+    try e.patch(28, 0, .adr); // -28
     // b #16 ; b.lt #-4 ; cbnz x1, #16 ; cbnz w0, #-8 ; adrp x9, 4 pages ; add x9, x9, #0x234
     try std.testing.expectEqual(@as(u32, 0x14000004), e.words.items[0]);
     try std.testing.expectEqual(@as(u32, 0x54FFFFEB), e.words.items[1]);
@@ -640,6 +669,9 @@ test "arm64 branch patching" {
     try std.testing.expectEqual(@as(u32, 0x35FFFFC0), e.words.items[3]);
     try std.testing.expectEqual(@as(u32, 0x90000029), e.words.items[4]);
     try std.testing.expectEqual(@as(u32, 0x9108D129), e.words.items[5]);
+    try std.testing.expectEqual(@as(u32, 0x10000070), e.words.items[6]);
+    try std.testing.expectEqual(@as(u32, 0x10FFFF30), e.words.items[7]);
+    try std.testing.expectError(error.BranchOutOfRange, e.patch(24, 24 + (1 << 20), .adr));
 }
 
 test "arm64 movImm64 picks short sequences" {
