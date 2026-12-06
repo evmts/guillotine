@@ -9,11 +9,11 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/jit/jit_cache.zig:227 (home)
+;; --- src/jit/jit_cache.zig:233 (home)
 ;;   |         fn home(self: *const Self, tag: u64) usize {
 ;;   |             return @intCast((tag *% 0xD6E8_FEB8_6659_FD93) >> self.home_shift);
 ;;   |         }
-;; --- src/jit/jit_cache.zig:144 (init)
+;; --- src/jit/jit_cache.zig:150 (init)
 ;;   |         pub fn init(allocator: std.mem.Allocator, config: Config) error{ InvalidConfig, OutOfMemory }
 ;; ==========================================================================
 (set-info :smt-lib-version 2.6)

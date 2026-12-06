@@ -348,6 +348,98 @@
       "flows": []
     },
     {
+      "id": "formal-verify",
+      "description": "Daily Lean 4 0-sorry & SMT pin verification, zig fmt --check, wide_arith/PQ unit tests, and doc-count freshness for evmts/guillotine.",
+      "summary": null,
+      "featured": false,
+      "kind": "ts",
+      "path": ".smithers/workflows/formal-verify.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "gardening",
+      "description": "Daily repository gardening for evmts/guillotine: prompt integrity, factory/wiki/arbitrum checks, unit test inventory, evm2 report freshness, and Zig fmt.",
+      "summary": null,
+      "featured": false,
+      "kind": "ts",
+      "path": ".smithers/workflows/gardening.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
       "id": "release",
       "description": "Verify Guillotine release lockstep, Vocs documentation build, FFI + Node-API artifacts, and @tevm/guillotine tarball consumer smoke tests.",
       "summary": null,
@@ -649,6 +741,34 @@
         "on": "manual",
         "flow": "release",
         "title": "Verify release readiness and docs build"
+      },
+      {
+        "on": "cron",
+        "flow": "gardening",
+        "title": "Daily repository gardening",
+        "cron": "25 6 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "gardening",
+        "title": "Run Daily repository gardening"
+      },
+      {
+        "on": "cron",
+        "flow": "formal-verify",
+        "title": "Daily Lean 4, Zig fmt, PQ & doc-count verification",
+        "cron": "35 4 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "formal-verify",
+        "title": "Run Daily Lean 4, Zig fmt, PQ & doc-count verification"
       }
     ]
   }

@@ -33,7 +33,7 @@ const core = CiJob.make("core", {
     { name: "zig-fmt", run: "zig fmt --check src/" },
     { name: "zig-build", run: "zig build -j1 -Dstrip=true", timeoutSeconds: 600 },
     { name: "zig-unit", run: "zig build test-unit -j1 -Dstrip=true", timeoutSeconds: 600 },
-    { name: "zig-suites", run: "zig build test-modexp -j1 -Dstrip=true && zig build test-precompiles -j1 -Dstrip=true && zig build test-fusions -j1 -Dstrip=true && zig build test-layer2 -j1 -Dstrip=true && zig build test-bench -j1 -Dstrip=true && zig build test-evmc -j1 -Dstrip=true && zig build test-jit -j1 -Dstrip=true", timeoutSeconds: 900 }
+    { name: "zig-suites", run: "zig build test-modexp -j1 -Dstrip=true && zig build test-precompiles -j1 -Dstrip=true && zig build test-fusions -j1 -Dstrip=true && zig build test-layer2 -j1 -Dstrip=true && zig build test-bench -j1 -Dstrip=true && zig build test-evmc -j1 -Dstrip=true && zig build test-jit -j1 -Dstrip=true", timeoutSeconds: 600 }
   ]
 })
 

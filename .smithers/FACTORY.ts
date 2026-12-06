@@ -145,6 +145,30 @@ export const factory = S.Factory({
       flow: "release",
       title: "Verify release readiness and docs build",
       on: { _tag: "Manual" }
+    },
+    "gardening-daily": {
+      _tag: "TriggerBinding",
+      flow: "gardening",
+      title: "Daily repository gardening",
+      on: { _tag: "Cron", cron: "25 6 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" }
+    },
+    "gardening-manual": {
+      _tag: "TriggerBinding",
+      flow: "gardening",
+      title: "Run Daily repository gardening",
+      on: { _tag: "Manual" }
+    },
+    "formal-verify-daily": {
+      _tag: "TriggerBinding",
+      flow: "formal-verify",
+      title: "Daily Lean 4, Zig fmt, PQ & doc-count verification",
+      on: { _tag: "Cron", cron: "35 4 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" }
+    },
+    "formal-verify-manual": {
+      _tag: "TriggerBinding",
+      flow: "formal-verify",
+      title: "Run Daily Lean 4, Zig fmt, PQ & doc-count verification",
+      on: { _tag: "Manual" }
     }
   },
   machine: {
