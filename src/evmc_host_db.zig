@@ -183,7 +183,9 @@ pub const EvmcHostDb = struct {
             self.loaded_transient_log.clearRetainingCapacity();
             self.dirty_storage_log.clearRetainingCapacity();
             self.dirty_transient_log.clearRetainingCapacity();
-            self.host_storage_undo.clearRetainingCapacity();
+            // Do NOT clear `host_storage_undo` here: `rollbackAllHostWrites()` still
+            // needs the full top-level undo trail if the outer EVMC message reverts or
+            // halts after a committed child snapshot.
         }
     }
 
