@@ -29,6 +29,7 @@ pub const Workload = struct {
     input: []const u8 = &.{},
     operations: u32 = 1,
     expected: ?u256 = null,
+    expected_output: ?[]const u8 = null,
     output_len: ?usize = null,
     // Prepopulate independent storage slots for cold/warm SLOAD cases.
     storage: bool = false,
@@ -95,7 +96,7 @@ const Assembler = struct {
 pub fn build(allocator: std.mem.Allocator) ![]Workload {
     var list: std.ArrayList(Workload) = .empty;
     errdefer list.deinit(allocator);
-    const arithmetic = [_]struct { name: []const u8, opcode: u8, expected: u256 }{
+    const arithmetic = [_]struct { name: []const u8, opcode: u8, first: u256 = 3, second: u256 = 7, expected: u256 }{
         .{ .name = "ADD", .opcode = 0x01, .expected = 10 },
         .{ .name = "MUL", .opcode = 0x02, .expected = 21 },
         .{ .name = "DIV", .opcode = 0x04, .expected = 2 },
@@ -106,14 +107,17 @@ pub fn build(allocator: std.mem.Allocator) ![]Workload {
         .{ .name = "OR", .opcode = 0x17, .expected = 7 },
         .{ .name = "XOR", .opcode = 0x18, .expected = 4 },
         .{ .name = "SHL", .opcode = 0x1b, .expected = 384 },
-        .{ .name = "SHR", .opcode = 0x1c, .expected = 0 },
-        .{ .name = "SAR", .opcode = 0x1d, .expected = 0 },
+        // Push value first, shift second (LIFO top = shift, second = value):
+        // SHR: 0x1234 >> 3 = 0x246 (non-zero output exercises real bit shift).
+        .{ .name = "SHR", .opcode = 0x1c, .first = 0x1234, .second = 3, .expected = 0x246 },
+        // SAR: (-16) >> 1 = -8 (verifies sign-extending arithmetic shift vs SHR).
+        .{ .name = "SAR", .opcode = 0x1d, .first = std.math.maxInt(u256) - 15, .second = 1, .expected = std.math.maxInt(u256) - 7 },
     };
     for (arithmetic) |item| {
         var code = Assembler{ .allocator = allocator };
         for (0..repetitions) |_| {
-            try code.push(3);
-            try code.push(7);
+            try code.push(item.first);
+            try code.push(item.second);
             try code.op(item.opcode);
             try code.store(0);
         }
@@ -456,13 +460,17 @@ fn precompiles(allocator: std.mem.Allocator, list: *std.ArrayList(Workload)) !vo
     add[63] = 2;
     add[95] = 1;
     add[127] = 2;
-    try list.append(allocator, .{ .name = "precompile/BN254-add", .category = "precompile", .source = .{ .precompile = 6 }, .input = add, .output_len = 64 });
+    const bn254_add_expected = try decodeHex(allocator, "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd3" ++
+        "15ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4");
+    try list.append(allocator, .{ .name = "precompile/BN254-add", .category = "precompile", .source = .{ .precompile = 6 }, .input = add, .output_len = 64, .expected_output = bn254_add_expected });
     const mul = try allocator.alloc(u8, 96);
     @memset(mul, 0);
     mul[31] = 1;
     mul[63] = 2;
     mul[95] = 17;
-    try list.append(allocator, .{ .name = "precompile/BN254-mul", .category = "precompile", .source = .{ .precompile = 7 }, .input = mul, .output_len = 64 });
+    const bn254_mul_expected = try decodeHex(allocator, "1c6a451060210f3baad93fe1631753751da9857edae0468e8e4bee7dd33cfb2c" ++
+        "2331a64aa86c50d2d1e0237893ef7744a77228881ce73fcc2ad555a37d4ab405");
+    try list.append(allocator, .{ .name = "precompile/BN254-mul", .category = "precompile", .source = .{ .precompile = 7 }, .input = mul, .output_len = 64, .expected_output = bn254_mul_expected });
     // EIP-197 G2 generator paired with the non-infinity G1 generator. A
     // single nontrivial pairing evaluates false (the 32-byte zero word).
     const pairing = try decodeHex(allocator, "0000000000000000000000000000000000000000000000000000000000000001" ++

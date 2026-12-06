@@ -123,7 +123,7 @@ fn now(io: std.Io) std.Io.Timestamp {
 }
 
 fn since(io: std.Io, start: std.Io.Timestamp) u64 {
-    return @intCast(start.durationTo(now(io)).nanoseconds);
+    return @intCast(@max(0, start.durationTo(now(io)).nanoseconds));
 }
 
 pub const CompileRow = struct {
@@ -144,7 +144,10 @@ pub fn measureCompile(comptime Impl: type, io: std.Io, child: std.mem.Allocator,
     const repeats: usize = @max(1, 20_000 / code.len);
     for (&samples) |*sample| {
         const start = now(io);
-        for (0..repeats) |_| _ = try Impl.emit(child, code);
+        for (0..repeats) |_| {
+            const res = try Impl.emit(child, code);
+            std.mem.doNotOptimizeAway(res);
+        }
         sample.* = since(io, start) / repeats;
     }
     std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
@@ -281,4 +284,23 @@ test "benchmark cache measurement runs" {
     const io = std.testing.io;
     const row = try measureCache(Current, io, std.testing.allocator, 16);
     try std.testing.expect(row.hit_ns < 1_000_000_000 and row.miss_ns < 1_000_000_000);
+}
+
+test "measureCompile enforces zero leaks and bounded alloc/code-size budgets on AArch64 and x86_64" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    inline for (.{ Current, X86_64 }) |Impl| {
+        for (std.enums.values(Shape)) |shape| {
+            const code = try buildProgram(allocator, shape, 1024);
+            defer allocator.free(code);
+            const row = try measureCompile(Impl, io, allocator, code);
+            try std.testing.expect(row.native > 0);
+            try std.testing.expect(row.allocations > 0 and row.allocations <= 64);
+            // Native code bloat must stay bounded (< 40 bytes native per EVM bytecode byte).
+            try std.testing.expect(row.native <= code.len * 40);
+            // Temporary peak allocation stays bounded (< 512 bytes per EVM bytecode byte + 64 KiB fixed slack).
+            try std.testing.expect(row.peak <= code.len * 512 + 65_536);
+            try std.testing.expect(row.min_ns <= row.median_ns);
+        }
+    }
 }

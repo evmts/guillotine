@@ -1984,7 +1984,8 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     }
     var oracle = evm.Database.init(allocator);
     defer oracle.deinit();
-    if (workers.len > 1) {
+    const verify_oracle = workers.len > 1 or opts.jit or opts.keccak_cache or opts.no_fusion or opts.no_tier0;
+    if (verify_oracle) {
         try populateFromTruePrestate(&oracle, bundle, &true_pre);
         const oracle_vm = try allocator.create(EvmType);
         defer allocator.destroy(oracle_vm);
@@ -2020,7 +2021,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         vm.database = &db;
         const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (w == 0) opts.verbose_mismatches else 0);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
-        if (workers.len > 1) try verifyState(io, &oracle, &db);
+        if (verify_oracle) try verifyState(io, &oracle, &db);
         if (w == 0) {
             cold_stats = st;
             have_cold = true;
@@ -2057,7 +2058,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         }
         const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
-        if (workers.len > 1) try verifyState(io, &oracle, &db);
+        if (verify_oracle) try verifyState(io, &oracle, &db);
         times_ns[iter] = st.elapsed_ns;
         cpu_ns[iter] = st.cpu_ns;
         last_stats = st;
@@ -2073,16 +2074,19 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     const median_ms: f64 = @as(f64, @floatFromInt(median_ns)) / 1_000_000.0;
     const mean_ms: f64 = mean_ns / 1_000_000.0;
     const min_ms: f64 = @as(f64, @floatFromInt(times_ns[0])) / 1_000_000.0;
-    const cold_ms: f64 = if (have_cold) @as(f64, @floatFromInt(cold_stats.elapsed_ns)) / 1_000_000.0 else @as(f64, @floatFromInt(last_stats.elapsed_ns)) / 1_000_000.0;
+    const cold_elapsed_ns: u64 = if (have_cold) cold_stats.elapsed_ns else last_stats.elapsed_ns;
+    const cold_ms: f64 = @as(f64, @floatFromInt(cold_elapsed_ns)) / 1_000_000.0;
+    const cold_mgas_per_sec: f64 = if (cold_elapsed_ns > 0) (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(cold_elapsed_ns)) else 0.0;
     const rw_stats = if (have_cold) cold_stats else last_stats;
     const realistic_warm_ms: f64 = @as(f64, @floatFromInt(rw_stats.realistic_warm_ns)) / 1_000_000.0;
-    const realistic_warm_mgas: f64 = if (rw_stats.realistic_warm_ns > 0) (@as(f64, @floatFromInt(rw_stats.realistic_warm_gas)) * 1_000.0) / @as(f64, @floatFromInt(rw_stats.realistic_warm_ns)) else 0;
-    const ms_per_block: f64 = median_ms / @as(f64, @floatFromInt(bundle.blocks.len));
-    const mgas_per_sec: f64 = (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(median_ns));
-    const txs_per_sec: f64 = (@as(f64, @floatFromInt(last_stats.tx_count)) * 1_000_000_000.0) / @as(f64, @floatFromInt(median_ns));
+    const realistic_warm_mgas: f64 = if (rw_stats.realistic_warm_ns > 0) (@as(f64, @floatFromInt(rw_stats.realistic_warm_gas)) * 1_000.0) / @as(f64, @floatFromInt(rw_stats.realistic_warm_ns)) else 0.0;
+    const ms_per_block: f64 = if (bundle.blocks.len > 0) median_ms / @as(f64, @floatFromInt(bundle.blocks.len)) else 0.0;
+    const mgas_per_sec: f64 = if (median_ns > 0) (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(median_ns)) else 0.0;
+    const txs_per_sec: f64 = if (median_ns > 0) (@as(f64, @floatFromInt(last_stats.tx_count)) * 1_000_000_000.0) / @as(f64, @floatFromInt(median_ns)) else 0.0;
+    const reexec_pct: f64 = if (last_stats.tx_count > 0) 100.0 * @as(f64, @floatFromInt(last_stats.reexecutions)) / @as(f64, @floatFromInt(last_stats.tx_count)) else 0.0;
 
-    try out.print("Threads: {d}   Re-executions: {d} ({d:.2}% of transactions)\n", .{ opts.threads, last_stats.reexecutions, 100.0 * @as(f64, @floatFromInt(last_stats.reexecutions)) / @as(f64, @floatFromInt(last_stats.tx_count)) });
-    if (workers.len > 1) try out.writeAll("Post-state matches serial replay (accounts, storage and code).\n");
+    try out.print("Threads: {d}   Re-executions: {d} ({d:.2}% of transactions)\n", .{ opts.threads, last_stats.reexecutions, reexec_pct });
+    if (verify_oracle) try out.writeAll("Post-state matches serial replay (accounts, storage and code).\n");
     var hits = vm.dispatch_cache.hits;
     var misses = vm.dispatch_cache.misses;
     var evictions = vm.dispatch_cache.evictions;
@@ -2216,7 +2220,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         last_stats.actual_gas_total,
         last_stats.expected_gas_total,
         cold_ms,
-        (@as(f64, @floatFromInt(last_stats.actual_gas_total)) * 1_000.0) / @as(f64, @floatFromInt(if (have_cold) cold_stats.elapsed_ns else median_ns)),
+        cold_mgas_per_sec,
         realistic_warm_ms,
         realistic_warm_mgas,
         median_ms,
@@ -2241,7 +2245,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     if (opts.json_out) |path| {
         const json_data = try std.fmt.allocPrint(
             allocator,
-            "{{\"threads\":{d},\"jit\":{},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"realistic_warm_ms\":{d:.2},\"realistic_warm_gas\":{d},\"realistic_warm_mgas\":{d:.1},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1}}}\n",
+            "{{\"engine\":\"guillotine\",\"threads\":{d},\"jit\":{},\"reexecutions\":{d},\"start_block\":{d},\"end_block\":{d},\"blocks\":{d},\"transactions\":{d},\"exact_matches\":{d},\"status_matches\":{d},\"gas_matches\":{d},\"actual_gas_total\":{d},\"expected_gas_total\":{d},\"cold_ms\":{d:.2},\"realistic_warm_ms\":{d:.2},\"realistic_warm_gas\":{d},\"realistic_warm_mgas\":{d:.1},\"warm_median_ms\":{d:.2},\"warm_mean_ms\":{d:.2},\"warm_min_ms\":{d:.2},\"ms_per_block\":{d:.2},\"mgas_per_sec\":{d:.2},\"txs_per_sec\":{d:.1}}}\n",
             .{
                 opts.threads,
                 opts.jit,
@@ -2284,4 +2288,182 @@ fn runMain(io: std.Io, process_args: std.process.Args) !void {
     const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, workerEntry, .{&ctx});
     thread.join();
     if (ctx.err) |err| return err;
+}
+
+test "synthetic 2-block Osaka replay verifies serial vs parallel and verifyState" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sender_a = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xa1} };
+    const sender_b = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xa2} };
+    const receiver = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xb1} };
+    const counter = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xc1} };
+    const coinbase = Address{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{0xcb} };
+
+    // PUSH0 SLOAD PUSH1 1 ADD PUSH0 SSTORE STOP
+    var code_empty = [_]u8{};
+    var code_counter = [_]u8{ 0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00 };
+    var codes = [_][]u8{ &code_empty, &code_counter };
+
+    var pre_accounts = [_]PreAccount{
+        .{ .address = sender_a.bytes, .balance = 10_000_000_000, .nonce = 0, .code_id = 0, .first_block = 0, .first_tx = 0, .exact_pre_start = true },
+        .{ .address = sender_b.bytes, .balance = 10_000_000_000, .nonce = 0, .code_id = 0, .first_block = 0, .first_tx = 0, .exact_pre_start = true },
+        .{ .address = counter.bytes, .balance = 0, .nonce = 1, .code_id = 1, .first_block = 0, .first_tx = 0, .exact_pre_start = true },
+    };
+
+    var empty_input = [_]u8{};
+    var txs_blk0 = [_]Tx{
+        .{
+            .tx_type = 2,
+            .from = sender_a,
+            .to = receiver,
+            .nonce = 0,
+            .gas = 21_000,
+            .gas_price = 20,
+            .max_fee_per_gas = 20,
+            .max_priority_fee_per_gas = 5,
+            .value = 1_000,
+            .input = &empty_input,
+            .access_list = &.{},
+            .blob_hashes = &.{},
+            .authorizations = &.{},
+            .expected_gas_used = 21_000,
+            .expected_status = true,
+        },
+        .{
+            .tx_type = 2,
+            .from = sender_b,
+            .to = counter,
+            .nonce = 0,
+            .gas = 100_000,
+            .gas_price = 20,
+            .max_fee_per_gas = 20,
+            .max_priority_fee_per_gas = 5,
+            .value = 0,
+            .input = &empty_input,
+            .access_list = &.{},
+            .blob_hashes = &.{},
+            .authorizations = &.{},
+            .expected_gas_used = 45_216,
+            .expected_status = true,
+        },
+    };
+    var txs_blk1 = [_]Tx{
+        .{
+            .tx_type = 2,
+            .from = sender_a,
+            .to = counter,
+            .nonce = 1,
+            .gas = 100_000,
+            .gas_price = 20,
+            .max_fee_per_gas = 20,
+            .max_priority_fee_per_gas = 5,
+            .value = 0,
+            .input = &empty_input,
+            .access_list = &.{},
+            .blob_hashes = &.{},
+            .authorizations = &.{},
+            .expected_gas_used = 28_116,
+            .expected_status = true,
+        },
+    };
+    var withdrawals_blk1 = [_]Withdrawal{
+        .{ .address = receiver, .amount_wei = 500_000_000_000 },
+    };
+    var blocks = [_]Block{
+        .{
+            .number = 100,
+            .hash = @splat(0xaa),
+            .parent_hash = @splat(0x99),
+            .timestamp = 1_750_000_000,
+            .coinbase = coinbase,
+            .gas_limit = 30_000_000,
+            .gas_used = 0,
+            .base_fee = 10,
+            .prev_randao = @splat(0x11),
+            .excess_blob_gas = 0,
+            .blob_gas_used = 0,
+            .blob_base_fee = 1,
+            .beacon_root = null,
+            .withdrawals = &.{},
+            .txs = &txs_blk0,
+        },
+        .{
+            .number = 101,
+            .hash = @splat(0xbb),
+            .parent_hash = @splat(0xaa),
+            .timestamp = 1_750_000_012,
+            .coinbase = coinbase,
+            .gas_limit = 30_000_000,
+            .gas_used = 0,
+            .base_fee = 10,
+            .prev_randao = @splat(0x22),
+            .excess_blob_gas = 0,
+            .blob_gas_used = 0,
+            .blob_base_fee = 1,
+            .beacon_root = null,
+            .withdrawals = &withdrawals_blk1,
+            .txs = &txs_blk1,
+        },
+    };
+    const bundle = Bundle{
+        .chain_id = 1,
+        .start_block = 100,
+        .end_block = 101,
+        .total_txs = 3,
+        .total_gas_used = 21_000 + 45_216 + 28_116,
+        .ancestor_hashes = @splat(@splat(0)),
+        .codes = &codes,
+        .accounts = &pre_accounts,
+        .slots = &.{},
+        .blocks = &blocks,
+    };
+
+    var dummy_db = evm.Database.init(allocator);
+    defer dummy_db.deinit();
+    const disc_vm = try allocator.create(EvmType);
+    defer allocator.destroy(disc_vm);
+    disc_vm.* = try EvmType.init(allocator, &dummy_db, .{ .chain_id = 1, .number = 100, .timestamp = 1_750_000_000, .difficulty = 0, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = 10, .prev_randao = @splat(0) }, .{ .gas_limit = 30_000_000, .coinbase = coinbase, .chain_id = 1 }, 0, voltaire.ZERO_ADDRESS);
+    defer disc_vm.deinit();
+    const true_pre = try discoverTruePrestate(allocator, &bundle, disc_vm);
+    defer allocator.free(true_pre.code_hashes);
+    defer allocator.free(true_pre.accounts);
+    defer allocator.free(true_pre.slots);
+
+    // Serial replay (oracle)
+    var serial_db = evm.Database.init(allocator);
+    defer serial_db.deinit();
+    try populateFromTruePrestate(&serial_db, &bundle, &true_pre);
+    const serial_vm = try allocator.create(EvmType);
+    defer allocator.destroy(serial_vm);
+    serial_vm.* = try EvmType.init(allocator, &serial_db, .{ .chain_id = 1, .number = 100, .timestamp = 1_750_000_000, .difficulty = 0, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = 10, .prev_randao = @splat(0) }, .{ .gas_limit = 30_000_000, .coinbase = coinbase, .chain_id = 1 }, 0, voltaire.ZERO_ADDRESS);
+    defer serial_vm.deinit();
+    const serial_stats = try replayAllBlocks(WorkerEvm, io, allocator, &serial_db, serial_vm, &bundle, &.{}, .{}, null, 0);
+    try std.testing.expectEqual(@as(usize, 3), serial_stats.tx_count);
+    try std.testing.expectEqual(@as(usize, 3), serial_stats.status_matches);
+    try std.testing.expectEqual(@as(u256, 2), try serial_db.get_storage(counter.bytes, 0));
+    try std.testing.expectEqual(@as(u256, 1_000 + 500_000_000_000), try serial_db.get_balance(receiver.bytes));
+
+    // Parallel replay (2 workers) + exact verifyState parity against serial oracle
+    var par_db = evm.Database.init(allocator);
+    defer par_db.deinit();
+    try populateFromTruePrestate(&par_db, &bundle, &true_pre);
+    const par_vm = try allocator.create(NoFusionEvmType);
+    defer allocator.destroy(par_vm);
+    par_vm.* = try NoFusionEvmType.init(allocator, &par_db, .{ .chain_id = 1, .number = 100, .timestamp = 1_750_000_000, .difficulty = 0, .gas_limit = 30_000_000, .coinbase = coinbase, .base_fee = 10, .prev_randao = @splat(0) }, .{ .gas_limit = 30_000_000, .coinbase = coinbase, .chain_id = 1 }, 0, voltaire.ZERO_ADDRESS);
+    defer par_vm.deinit();
+    var workers = [_]?*NoFusionWorkerEvm{ null, null };
+    defer for (workers) |slot| {
+        if (slot) |w| {
+            const owner = w.allocator;
+            w.deinit();
+            owner.destroy(w);
+        }
+    };
+    const pool = try Executor.WorkerPool.init(allocator, io, 2);
+    defer pool.deinit();
+    const par_stats = try replayAllBlocks(NoFusionWorkerEvm, io, allocator, &par_db, par_vm, &bundle, &workers, .{}, pool, 0);
+    try std.testing.expectEqual(serial_stats.actual_gas_total, par_stats.actual_gas_total);
+    try std.testing.expectEqual(serial_stats.status_matches, par_stats.status_matches);
+    try verifyState(io, &serial_db, &par_db);
 }

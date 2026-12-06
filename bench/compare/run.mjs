@@ -41,6 +41,7 @@ const opts = {
   coldMinSamples: 7,
   coldMaxSamples: 40,
   timeoutMs: 120_000,
+  allowDiscrepancies: false,
 };
 
 for (let i = 0; i < argv.length; i++) {
@@ -55,6 +56,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--max-samples") opts.maxSamples = Number(argv[++i]);
   else if (a === "--target-ms") opts.targetMs = Number(argv[++i]);
   else if (a === "--cold-target-ms") opts.coldTargetMs = Number(argv[++i]);
+  else if (a === "--allow-discrepancies") opts.allowDiscrepancies = true;
   else if (a === "--help" || a === "-h") {
     console.log(`Usage: node bench/compare/run.mjs [options]
   --filter <substr>        Substring filter on workload name or category
@@ -66,7 +68,8 @@ for (let i = 0; i < argv.length; i++) {
   --min-samples <N>        Minimum measured samples (default: 15)
   --max-samples <N>        Maximum measured samples (default: 150)
   --target-ms <M>          Target measurement time ms for warm/jit (default: 1200)
-  --cold-target-ms <M>     Target measurement time ms for cold (default: 600)`);
+  --cold-target-ms <M>     Target measurement time ms for cold (default: 600)
+  --allow-discrepancies    Exit 0 even if cross-EVM verification discrepancies are found`);
     process.exit(0);
   } else throw new Error(`unknown option: ${a}`);
 }
@@ -1150,6 +1153,9 @@ if (anyDiscrepancy) {
         console.log(`    - ${name} [${d.mode}] ${d.engine}: ${d.error}`);
       }
     }
+  }
+  if (!opts.allowDiscrepancies) {
+    process.exitCode = 1;
   }
 } else {
   console.log(`\n✅ 100% differential verification passed across all engines and workloads!`);

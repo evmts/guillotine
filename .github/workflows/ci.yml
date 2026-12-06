@@ -97,8 +97,8 @@ jobs:
         run: node .smithers/reports/audit.mjs --check
       - name: Run Smithers factory, auth, playground, wiki, and audit tests
         run: node --test .smithers/tests/*.test.mjs
-      - name: Test evm2 benchmark dispatch and parity checks
-        run: node --test bench/evm2.test.mjs
+      - name: Test evm2 and compare benchmark harnesses
+        run: node --test bench/evm2.test.mjs bench/compare/run.test.mjs
       - name: Check evm2 report evidence digests and freshness
         run: node bench/evm2-publish.mjs --check
       - name: Verify Smithers factory projection and Arbitrum documentation freshness
@@ -241,6 +241,9 @@ jobs:
       - name: Benchmark harness tests
         if: ${{ !cancelled() }}
         run: zig build test-bench $ZIG_CI_FLAGS
+      - name: Benchmark fixture differential tests
+        if: ${{ !cancelled() }}
+        run: zig build test-fixtures-differential $ZIG_CI_FLAGS
       - name: Fusion tests
         if: ${{ !cancelled() }}
         run: zig build test-fusions $ZIG_CI_FLAGS

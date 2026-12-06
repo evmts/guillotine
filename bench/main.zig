@@ -42,14 +42,34 @@ fn run(io: std.Io, process_args: std.process.Args) !void {
     var rows: std.ArrayList(report.Row) = .empty;
     defer rows.deinit(allocator);
     var matched: usize = 0;
+    var compare_gas_mismatch = false;
     for (suite) |workload| {
         if (!cli.matches(workload.name, options.filter)) continue;
         matched += 1;
-        try rows.append(allocator, execute(io, evm, true, false, workload, options));
+        const fused_row = execute(io, evm, true, false, workload, options);
+        try rows.append(allocator, fused_row);
         if (options.compare) {
-            try rows.append(allocator, execute(io, evm, false, false, workload, options));
+            var no_fusion_row = execute(io, evm, false, false, workload, options);
+            if (std.mem.eql(u8, fused_row.status, "ok") and
+                std.mem.eql(u8, no_fusion_row.status, "ok") and
+                fused_row.gas_used != no_fusion_row.gas_used)
+            {
+                no_fusion_row.status = "failed";
+                no_fusion_row.reason = "CompareGasMismatch";
+                compare_gas_mismatch = true;
+            }
+            try rows.append(allocator, no_fusion_row);
             if (comptime build.loop_available) {
-                try rows.append(allocator, execute(io, loop_evm, false, true, workload, options));
+                var loop_row = execute(io, loop_evm, false, true, workload, options);
+                if (std.mem.eql(u8, fused_row.status, "ok") and
+                    std.mem.eql(u8, loop_row.status, "ok") and
+                    fused_row.gas_used != loop_row.gas_used)
+                {
+                    loop_row.status = "failed";
+                    loop_row.reason = "CompareGasMismatch";
+                    compare_gas_mismatch = true;
+                }
+                try rows.append(allocator, loop_row);
             } else {
                 var row = base(workload, false, true);
                 row.status = "unavailable";
@@ -68,6 +88,7 @@ fn run(io: std.Io, process_args: std.process.Args) !void {
         failed = failed or std.mem.eql(u8, row.status, "failed");
         unavailable = unavailable or std.mem.eql(u8, row.status, "unavailable");
     }
+    if (compare_gas_mismatch) return error.CompareGasMismatch;
     if (failed) return error.BenchmarkFailed;
     if (unavailable) return error.BenchmarkUnavailable;
 }

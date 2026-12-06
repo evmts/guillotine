@@ -303,10 +303,29 @@ fn executeWith(
     block.gas_limit = try parseHexU64(w.block.gas_limit);
     block.chain_id = try parseHexU64(w.block.chain_id);
 
+    var access_list_entries: std.ArrayList(evm.AccessListEntry) = .empty;
+    defer {
+        for (access_list_entries.items) |entry| allocator.free(entry.storage_keys);
+        access_list_entries.deinit(allocator);
+    }
+    try access_list_entries.ensureTotalCapacity(allocator, w.tx.access_list.len);
+    for (w.tx.access_list) |entry| {
+        const keys = try allocator.alloc(u256, entry.storage_keys.len);
+        errdefer allocator.free(keys);
+        for (entry.storage_keys, 0..) |hex_key, ki| {
+            keys[ki] = try parseHexU256(hex_key);
+        }
+        access_list_entries.appendAssumeCapacity(.{
+            .address = .{ .bytes = try parseAddress(entry.address) },
+            .storage_keys = keys,
+        });
+    }
+
     const tx_ctx = evm.TransactionContext{
         .gas_limit = tx_gas_limit,
         .coinbase = block.coinbase,
         .chain_id = @intCast(block.chain_id),
+        .access_list = access_list_entries.items,
         .allow_gas_price_below_base_fee = true,
     };
 
@@ -333,7 +352,7 @@ fn executeWith(
 
     if (!preflight.success) {
         try emitFailure(io, opts, w, preflight.gas_left, tx_gas_limit, preflight.output, "preflight execution reverted or failed");
-        return;
+        return error.BenchmarkExecutionFailed;
     }
     const ref_gas_used = tx_gas_limit - preflight.gas_left;
     const ref_output = try allocator.dupe(u8, preflight.output);
@@ -370,14 +389,14 @@ fn executeWith(
             defer res.deinit(allocator);
             if (!res.success or (tx_gas_limit - res.gas_left) != ref_gas_used or !std.mem.eql(u8, res.output, ref_output)) {
                 try emitFailure(io, opts, w, res.gas_left, tx_gas_limit, res.output, "cold warmup non-determinism");
-                return;
+                return error.BenchmarkNonDeterminism;
             }
         } else {
             var res = machine.simulate(call_params);
             defer res.deinit(allocator);
             if (!res.success or (tx_gas_limit - res.gas_left) != ref_gas_used or !std.mem.eql(u8, res.output, ref_output)) {
                 try emitFailure(io, opts, w, res.gas_left, tx_gas_limit, res.output, "warm warmup non-determinism");
-                return;
+                return error.BenchmarkNonDeterminism;
             }
         }
     }
@@ -405,7 +424,7 @@ fn executeWith(
             defer res.deinit(allocator);
             if (!res.success or (tx_gas_limit - res.gas_left) != ref_gas_used or !std.mem.eql(u8, res.output, ref_output)) {
                 try emitFailure(io, opts, w, res.gas_left, tx_gas_limit, res.output, "cold measurement non-determinism");
-                return;
+                return error.BenchmarkNonDeterminism;
             }
         } else {
             const t0 = std.Io.Clock.awake.now(io);
@@ -414,7 +433,7 @@ fn executeWith(
             defer res.deinit(allocator);
             if (!res.success or (tx_gas_limit - res.gas_left) != ref_gas_used or !std.mem.eql(u8, res.output, ref_output)) {
                 try emitFailure(io, opts, w, res.gas_left, tx_gas_limit, res.output, "warm measurement non-determinism");
-                return;
+                return error.BenchmarkNonDeterminism;
             }
         }
         try samples.append(allocator, sample_ns);

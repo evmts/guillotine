@@ -381,7 +381,7 @@ fn benchMvMemoryWritePublishRead(allocator: std.mem.Allocator, ops: u32) !u64 {
         const ph = mv_memory.hashKey(probe);
         switch (mv.readHashed(probe, ph, 15)) {
             .value => |v| acc +%= @truncate(v.value.storage),
-            else => {},
+            else => return error.UnexpectedMvRead,
         }
     }
     std.mem.doNotOptimizeAway(&acc);
@@ -631,9 +631,10 @@ fn run(io: std.Io, process_args: std.process.Args) !void {
         }
         for (samples) |*sample| {
             const start = std.Io.Timestamp.now(io, .awake);
-            _ = try c.runFn(std.heap.smp_allocator, c.ops_per_iter);
+            const result = try c.runFn(std.heap.smp_allocator, c.ops_per_iter);
+            std.mem.doNotOptimizeAway(result);
             const dt = start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
-            sample.* = @intCast(@max(dt, 1));
+            sample.* = @intCast(@max(dt, 0));
         }
         const s = try stats.summarize(samples, c.ops_per_iter, 0);
         const ops_f: f64 = @floatFromInt(c.ops_per_iter);

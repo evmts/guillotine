@@ -196,6 +196,9 @@ pub fn Runner(comptime evm: type, comptime fusion: bool, comptime profile: workl
             if (workload.output_len) |length| {
                 if (result.output.len != length) return error.UnexpectedOutputLength;
             }
+            if (workload.expected_output) |expected_bytes| {
+                if (!std.mem.eql(u8, result.output, expected_bytes)) return error.UnexpectedOutput;
+            }
             if (workload.expected) |expected| {
                 if (result.output.len != 32) return error.UnexpectedOutputLength;
                 if (std.mem.readInt(u256, result.output[0..32], .big) != expected) return error.UnexpectedOutput;
@@ -242,7 +245,8 @@ pub fn Runner(comptime evm: type, comptime fusion: bool, comptime profile: workl
                 row.sample_index = index;
                 const start = std.Io.Timestamp.now(io, .awake);
                 var result = self.invoke();
-                sample.* = @intCast(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds);
+                const dt_ns = start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+                sample.* = @intCast(@max(0, dt_ns));
                 defer result.deinit(self.allocator);
                 try check(workload, result, row);
                 if (result.gas_left != reference.gas_left or !std.mem.eql(u8, result.output, reference.output)) return error.NonDeterministicExecution;
@@ -262,4 +266,68 @@ fn loadFixture(io: std.Io, allocator: std.mem.Allocator, name: []const u8, file:
     const hex = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
     defer allocator.free(hex);
     return workloads.decodeHex(allocator, hex);
+}
+
+test "engine Runner validates opcode, contract algorithm, and precompile workloads" {
+    const evm = @import("guillotine");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const suite = try workloads.build(arena.allocator());
+    const targets = [_][]const u8{
+        "opcode/ADD",
+        "opcode/SHR",
+        "opcode/SAR",
+        "opcode/CLZ",
+        "contract/Fibonacci",
+        "precompile/BN254-add",
+        "precompile/BN254-mul",
+        "precompile/P256VERIFY",
+    };
+    const SuiteRunner = Runner(evm, true, .suite);
+    const UnfusedRunner = Runner(evm, false, .suite);
+    const opts = cli.Options{ .warmup = 1, .iterations = 2 };
+    var verified: usize = 0;
+    for (targets) |name| {
+        var found: ?workloads.Workload = null;
+        for (suite) |w| {
+            if (std.mem.eql(u8, w.name, name)) {
+                found = w;
+                break;
+            }
+        }
+        const workload = found orelse return error.MissingBenchmarkWorkload;
+        if (SuiteRunner.available(workload) != null) continue;
+
+        var fused_row = report.Row{
+            .name = workload.name,
+            .category = workload.category,
+            .hardfork = hardforkName(.suite),
+            .gas_limit = gasLimit(.suite),
+            .mode = "tailcall+fusions",
+            .enable_fusion = true,
+            .disable_tailcall_dispatch = false,
+            .operations_per_call = workload.operations,
+        };
+        var fused = try SuiteRunner.init(allocator, io, workload, &fused_row);
+        defer fused.deinit(workload);
+        try fused.measure(io, workload, opts, &fused_row);
+        try std.testing.expectEqualStrings("ok", fused_row.status);
+        try std.testing.expect(fused_row.gas_used.? > 0);
+
+        var unfused_row = fused_row;
+        unfused_row.mode = "tailcall-no-fusions";
+        unfused_row.enable_fusion = false;
+        unfused_row.status = "failed";
+        unfused_row.gas_used = null;
+        var unfused = try UnfusedRunner.init(allocator, io, workload, &unfused_row);
+        defer unfused.deinit(workload);
+        try unfused.measure(io, workload, opts, &unfused_row);
+        try std.testing.expectEqualStrings("ok", unfused_row.status);
+        // Fused and unfused modes must charge identical gas on every workload.
+        try std.testing.expectEqual(fused_row.gas_used, unfused_row.gas_used);
+        verified += 1;
+    }
+    try std.testing.expectEqual(targets.len, verified);
 }

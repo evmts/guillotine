@@ -155,6 +155,7 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (evm.import_table.get("voltaire")) |voltaire_mod| {
         jit_audit_mod.addImport("voltaire", voltaire_mod);
     }
+    jit_audit_mod.addImport("blocks_options", blocks_config.createModule());
     const jit_audit_exe = b.addExecutable(.{ .name = "guillotine-jit-audit", .root_module = jit_audit_mod, .use_llvm = true });
     jit_audit_exe.root_module.link_libc = true;
     if (options.target.result.os.tag == .linux) jit_audit_exe.root_module.linkSystemLibrary("unwind", .{});
@@ -1087,9 +1088,77 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,
     });
-    const test_step = b.step("test-bench", "Check benchmark statistics, CLI, and workload construction");
+    const engine_test_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "engine.zig"),
+        .target = options.target,
+        .optimize = .debug,
+    });
+    engine_test_mod.addImport("guillotine", options.evm);
+    engine_test_mod.addImport("bench_options", config.createModule());
+    const engine_tests = b.addTest(.{
+        .name = "bench-engine-tests",
+        .root_module = engine_test_mod,
+        .use_llvm = true,
+    });
+    engine_tests.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) engine_tests.root_module.linkSystemLibrary("unwind", .{});
+    const run_engine_tests = b.addRunArtifact(engine_tests);
+    run_engine_tests.setCwd(repository);
+
+    const blocks_test_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "blocks/main.zig"),
+        .target = options.target,
+        .optimize = .debug,
+    });
+    blocks_test_mod.addImport("guillotine", options.evm);
+    if (options.evm.import_table.get("voltaire")) |voltaire_mod| {
+        blocks_test_mod.addImport("voltaire", voltaire_mod);
+    }
+    blocks_test_mod.addImport("blocks_options", blocks_config.createModule());
+    const blocks_tests = b.addTest(.{
+        .name = "bench-blocks-tests",
+        .root_module = blocks_test_mod,
+        .use_llvm = true,
+    });
+    blocks_tests.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) blocks_tests.root_module.linkSystemLibrary("unwind", .{});
+    const run_blocks_tests = b.addRunArtifact(blocks_tests);
+    run_blocks_tests.setCwd(repository);
+
+    const perf_budget_mod = b.createModule(.{
+        .root_source_file = repository.path(b, "test/perf_budgets_test.zig"),
+        .target = options.target,
+        .optimize = .debug,
+    });
+    perf_budget_mod.addImport("guillotine", options.evm);
+    if (options.evm.import_table.get("voltaire")) |voltaire_mod| {
+        perf_budget_mod.addImport("voltaire", voltaire_mod);
+    }
+    const perf_budget_tests = b.addTest(.{
+        .name = "perf-budgets-tests",
+        .root_module = perf_budget_mod,
+        .use_llvm = true,
+    });
+    perf_budget_tests.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) perf_budget_tests.root_module.linkSystemLibrary("unwind", .{});
+    const run_perf_budget_tests = b.addRunArtifact(perf_budget_tests);
+    run_perf_budget_tests.setCwd(repository);
+
+    const test_step = b.step("test-bench", "Check benchmark statistics, CLI, workloads, engine, block replay, and deterministic perf budgets");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(micro_tests).step);
+    test_step.dependOn(&run_engine_tests.step);
+    test_step.dependOn(&run_blocks_tests.step);
+    test_step.dependOn(&run_perf_budget_tests.step);
+
+    const build_all_step = b.step("bench-build-all", "Build core benchmark runners to guard against compile bitrot");
+    build_all_step.dependOn(compile);
+    build_all_step.dependOn(compare_build);
+    build_all_step.dependOn(blocks_build);
+    build_all_step.dependOn(jit_audit_build);
+    build_all_step.dependOn(micro_build);
+    build_all_step.dependOn(cli_zig_step);
+    build_all_step.dependOn(arb_bench_step);
     microarch_step.addMicroarchSteps(b, .{
         .target = options.target,
         .evm_fast = evm,
