@@ -106,6 +106,10 @@ and 2.4x on cold SSTORE.
 
 ### Changed
 
+- `ParallelExecutor.Stats.work` reports worker time by activity (execute, aborted, publish, validate, idle,
+  wake, join); `guillotine-bench-blocks --threads N` prints it as a `Workers (...)` line for the cold and
+  the last run, and accepts `--spin-us`.
+
 - `EvmConfig.arena_capacity_limit` default reduced from `64 MiB` to `4 MiB` (per-call growth still
   unbounded up to `GrowingArenaAllocator.MAX_ABSOLUTE_CAPACITY`, trimmed back after the call).
 - `DispatchSchedule.jump_table` replaces `Dispatch.createJumpTable` and `DispatchSchedule.jumpdests`.
@@ -130,6 +134,16 @@ and 2.4x on cold SSTORE.
 
 ### Fixed
 
+- Block-STM (`src/block/scheduler.zig`): a worker now checks whether the block is complete before it parks.
+  A worker whose last poll lost that check to another worker's in-flight claim could park, the other
+  worker could park on its next poll, and the block then never ended (all threads asleep on a loaded host).
+- Block-STM (`src/block/worker_pool.zig`): `--threads N` ran `N` pool threads beside the dispatching
+  thread, so `N + 1` threads shared `N` cores. The dispatching thread now runs worker 0 and the pool owns
+  `N - 1` threads. Idle workers poll for `WorkerPool.spin_ns` (100 µs) before they park.
+- Tier 2 background compilation (`src/jit/async_compiler.zig`): the execution thread shared a spin lock
+  with the compile threads and waited whenever the kernel preempted a lock holder. Submission and the
+  lookup-path drain now take the lock with one attempt and are repeated by a later lookup when refused,
+  and compile threads run at Linux nice 10.
 - `verify/smt/run_smt_suite.py` parses the multi-line `LOG0..LOG4` table entry; its opcode audit
   failed on it and the suite exited 1.
 

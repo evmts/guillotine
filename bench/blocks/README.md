@@ -71,6 +71,11 @@ $ ./zig-out/bin/guillotine-bench-blocks --threads 4 --iterations 5 --warmup 1
 $ ./zig-out/bin/guillotine-bench-blocks --threads 8 --iterations 5 --warmup 1
 ```
 
+`--threads N` runs `N` executing threads: the replay thread is worker 0 of the pool. Pin the process to
+`N` whole cores. A parallel run prints a `Workers (...)` line with the share of worker time spent in
+complete executions, aborted executions, publication, validation and idle, and the wake and join delays.
+`--spin-us <microseconds>` sets how long an idle worker polls before it parks (default 100; 0 parks at once).
+
 4. Optional: Tier 3 (LLVM 23, `src/jit/tier3`). Build with LLVM, then add the `--llvm-jit-*` flags to a `--jit` run:
 
 ```console

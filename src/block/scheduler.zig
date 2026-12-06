@@ -36,6 +36,38 @@ pub const Stats = struct {
     speculate_ns: u64 = 0,
     /// Wall time of the serial installation into the base database.
     install_ns: u64 = 0,
+    /// Worker CPU time by activity, summed over every worker.
+    work: Work = .{},
+};
+
+/// Where the workers of one block spent their time, in nanoseconds.
+pub const Work = struct {
+    /// Incarnations that ran to the end and were published.
+    execute_ns: u64 = 0,
+    /// Incarnations stopped early by an estimate, an alarm or a dependency.
+    aborted_ns: u64 = 0,
+    publish_ns: u64 = 0,
+    validate_ns: u64 = 0,
+    /// Polling for a task and parked in the kernel.
+    idle_ns: u64 = 0,
+    /// From the dispatch of the block to the first poll of each worker.
+    wake_ns: u64 = 0,
+    /// From the completion of the block to the return of the dispatcher.
+    join_ns: u64 = 0,
+    aborted: u64 = 0,
+    parks: u64 = 0,
+
+    pub fn add(self: *Work, other: Work) void {
+        self.execute_ns += other.execute_ns;
+        self.aborted_ns += other.aborted_ns;
+        self.publish_ns += other.publish_ns;
+        self.validate_ns += other.validate_ns;
+        self.idle_ns += other.idle_ns;
+        self.wake_ns += other.wake_ns;
+        self.join_ns += other.join_ns;
+        self.aborted += other.aborted;
+        self.parks += other.parks;
+    }
 };
 
 fn acquire(mutex: *std.atomic.Mutex) void {
@@ -114,8 +146,8 @@ pub fn Scheduler(comptime Context: type) type {
     return struct {
         const Self = @This();
         const Task = struct { index: u32, incarnation: u32, kind: enum { execute, validate } };
-        /// Fruitless polls before an idle worker parks in the kernel.
-        const spin_limit = 4096;
+        /// Fruitless polls between two clock readings of an idle worker.
+        const polls_per_clock = 16;
 
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -143,6 +175,14 @@ pub fn Scheduler(comptime Context: type) type {
         failure_lock: std.atomic.Mutex = .unlocked,
         failure: ?anyerror = null,
         failure_tx: ?u32 = null,
+        /// Guarded by `failure_lock`. Each worker adds its own totals once.
+        work_total: Work = .{},
+        /// Clock reading just before the workers were dispatched.
+        dispatched: u64 = 0,
+        /// Clock reading when the block was found complete.
+        finished: Atomic(u64) = .init(0),
+        /// How long a worker without a task polls before it parks in the kernel.
+        spin_ns: u64 = 0,
 
         fn recordFailure(self: *Self, err: anyerror, tx_idx: ?u32) void {
             acquire(&self.failure_lock);
@@ -166,6 +206,7 @@ pub fn Scheduler(comptime Context: type) type {
         }
 
         fn finish(self: *Self) void {
+            self.finished.store(self.clock(), .monotonic);
             self.done.store(true, .seq_cst);
             _ = self.epoch.fetchAdd(1, .seq_cst);
             self.io.futexWake(u32, &self.epoch.raw, std.math.maxInt(u32));
@@ -199,32 +240,66 @@ pub fn Scheduler(comptime Context: type) type {
             defer _ = self.executions.fetchAdd(executions, .monotonic);
             var validations: u64 = 0;
             defer _ = self.validations.fetchAdd(validations, .monotonic);
+            var spent: Work = .{};
+            defer {
+                acquire(&self.failure_lock);
+                self.work_total.add(spent);
+                self.failure_lock.unlock();
+            }
+            var mark = self.clock();
+            spent.wake_ns = mark -| self.dispatched;
             var task: ?Task = null;
             var idle: u32 = 0;
+            var since: u64 = 0;
             while (!self.done.load(.seq_cst)) {
                 const current = task orelse self.nextTask() orelse {
-                    self.rest(&idle);
+                    self.rest(&idle, &since, &spent);
                     continue;
                 };
                 idle = 0;
+                since = 0;
+                self.lap(&mark, &spent.idle_ns);
                 task = switch (current.kind) {
-                    .execute => try self.execute(db, mask, &worker, current, &executions),
+                    .execute => try self.execute(db, mask, &worker, current, &executions, &mark, &spent),
                     .validate => validated: {
                         validations += 1;
-                        break :validated try self.validate(current);
+                        const next = try self.validate(current);
+                        self.lap(&mark, &spent.validate_ns);
+                        break :validated next;
                     },
                 };
             }
+            self.lap(&mark, &spent.idle_ns);
         }
 
-        /// Spin while tasks may still appear, then park until a cursor moves back.
-        fn rest(self: *Self, idle: *u32) void {
-            idle.* += 1;
-            if (idle.* < spin_limit) return std.atomic.spinLoopHint();
-            idle.* = 0;
+        fn clock(self: *const Self) u64 {
+            return @intCast(@max(std.Io.Timestamp.now(self.io, .awake).nanoseconds, 0));
+        }
+
+        /// Charge the time since `mark` to `bucket` and restart the interval.
+        fn lap(self: *const Self, mark: *u64, bucket: *u64) void {
+            const now = self.clock();
+            bucket.* += now -| mark.*;
+            mark.* = now;
+        }
+
+        /// Poll while tasks may still appear, then park until a cursor moves back.
+        /// `since` is the clock reading of the first fruitless poll, zero when unset.
+        fn rest(self: *Self, idle: *u32, since: *u64, spent: *Work) void {
+            idle.* +%= 1;
+            if (idle.* % polls_per_clock != 0) return std.atomic.spinLoopHint();
+            const now = self.clock();
+            if (since.* == 0) since.* = now;
+            if (now -| since.* < self.spin_ns) return;
+            since.* = 0;
+            spent.parks += 1;
             const epoch = self.epoch.load(.seq_cst);
             _ = self.sleepers.fetchAdd(1, .seq_cst);
             defer _ = self.sleepers.fetchSub(1, .seq_cst);
+            // The last poll may have skipped the completion check, or lost it to
+            // a claim another worker had in flight. That worker may park next,
+            // so the last worker to park must be the one that ends the block.
+            self.checkDone();
             if (self.done.load(.seq_cst)) return;
             if (self.execution_idx.load(.seq_cst) < self.total() or self.lowestDirty() != null) return;
             self.io.futexWaitUncancelable(u32, &self.epoch.raw, epoch);
@@ -352,6 +427,8 @@ pub fn Scheduler(comptime Context: type) type {
             worker: anytype,
             task: Task,
             executions: *u64,
+            mark: *u64,
+            spent: *Work,
         ) !?Task {
             while (true) {
                 executions.* += 1;
@@ -375,17 +452,26 @@ pub fn Scheduler(comptime Context: type) type {
                         },
                         error.Dependency => {
                             const blocking = db.dependency orelse return error.InvalidDependency;
+                            spent.aborted += 1;
+                            self.lap(mark, &spent.aborted_ns);
                             if (try self.wait(task.index, blocking)) return null;
                             continue;
                         },
-                        error.Stale => continue,
+                        error.Stale => {
+                            spent.aborted += 1;
+                            self.lap(mark, &spent.aborted_ns);
+                            continue;
+                        },
                         // An inconsistent speculative view can take a path serial
                         // execution never visits. Validation decides which it was.
                         else => db.abandon(),
                     }
                 }
                 db.alarm = null;
-                return self.publish(db, mask, task, result, failure);
+                self.lap(mark, &spent.execute_ns);
+                const next = try self.publish(db, mask, task, result, failure);
+                self.lap(mark, &spent.publish_ns);
+                return next;
             }
         }
 
@@ -462,6 +548,32 @@ pub fn Scheduler(comptime Context: type) type {
     };
 }
 
+test "Work.add sums every activity bucket and counter" {
+    var total: Work = .{ .execute_ns = 1, .aborted_ns = 2, .publish_ns = 3, .validate_ns = 4 };
+    total.add(.{
+        .execute_ns = 10,
+        .aborted_ns = 20,
+        .publish_ns = 30,
+        .validate_ns = 40,
+        .idle_ns = 50,
+        .wake_ns = 60,
+        .join_ns = 70,
+        .aborted = 8,
+        .parks = 9,
+    });
+    try std.testing.expectEqual(Work{
+        .execute_ns = 11,
+        .aborted_ns = 22,
+        .publish_ns = 33,
+        .validate_ns = 44,
+        .idle_ns = 50,
+        .wake_ns = 60,
+        .join_ns = 70,
+        .aborted = 8,
+        .parks = 9,
+    }, total);
+}
+
 test "Receipt.withLogs deep copies topics and data without aliasing" {
     const allocator = std.testing.allocator;
     var topics = [_]u256{ 0x11, 0x22 };
@@ -503,6 +615,61 @@ test "Retained.begin reuses row and scratch capacity across growing and shrinkin
     try retained.begin(&base, cb, 10, 4);
     try std.testing.expect(retained.rows.items.len >= 10);
     try std.testing.expect(retained.scratch.items.len >= 4);
+}
+
+test "Scheduler.rest ends a finished block instead of parking on it" {
+    const allocator = std.testing.allocator;
+    var base = Database.init(allocator);
+    defer base.deinit();
+    var retained = Retained.init(allocator);
+    defer retained.deinit();
+    try retained.begin(&base, @splat(0), 2, 1);
+
+    const Ctx = struct {};
+    const Plan = Scheduler(Ctx);
+    var sched: Plan = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .base = &base,
+        .memory = &retained.memory,
+        .coinbase = @splat(0),
+        .rows = retained.rows.items[0..2],
+        .scratch = retained.scratch.items[0..1],
+        .dirty = @ptrCast(retained.bits.items[0..retained.memory.stride]),
+        .alarms = @ptrCast(retained.bits.items[retained.memory.stride..][0..retained.memory.stride]),
+        .masks = retained.bits.items[2 * retained.memory.stride ..],
+        .ctx = .{},
+    };
+    // Every row ran and validated, and no task is in flight, but the worker
+    // that held the last task went to park without a completion check.
+    sched.execution_idx.store(2, .seq_cst);
+
+    // A second thread ends the block if the worker under test parks on it.
+    const Rescue = struct {
+        rescued: Atomic(bool) = .init(false),
+
+        fn run(self: *@This(), plan: *Plan) void {
+            for (0..200) |_| {
+                if (plan.done.load(.seq_cst)) return;
+                std.testing.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+            self.rescued.store(true, .seq_cst);
+            plan.finish();
+        }
+    };
+    var rescue: Rescue = .{};
+    const thread = try std.Thread.spawn(.{}, Rescue.run, .{ &rescue, &sched });
+
+    // The next poll is the one that reads the clock, and the window is zero.
+    var idle: u32 = Plan.polls_per_clock - 1;
+    var since: u64 = 0;
+    var spent: Work = .{};
+    sched.rest(&idle, &since, &spent);
+    thread.join();
+
+    try std.testing.expect(sched.done.load(.seq_cst));
+    try std.testing.expect(!rescue.rescued.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 1), spent.parks);
 }
 
 test "Scheduler.seed parks hinted dependents and ignores out-of-range hints" {

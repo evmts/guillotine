@@ -430,6 +430,8 @@ pub const CliOpts = struct {
     bundle_path: []const u8 = ".cache/mainnet-blocks/26498000-26498099.json",
     iterations: usize = 3,
     threads: usize = 1,
+    /// Microseconds an idle Block-STM worker polls before it parks (null keeps the pool default).
+    spin_us: ?u64 = null,
     warmup: usize = 1,
     blob_update_fraction: u64 = 11684671,
     json_out: ?[]const u8 = null,
@@ -546,6 +548,10 @@ fn parseCli(args: []const []const u8) !CliOpts {
             if (i >= args.len) return error.MissingArgument;
             const threads = try std.fmt.parseInt(usize, args[i], 10);
             opts.threads = if (threads == 0) try std.Thread.getCpuCount() else threads;
+        } else if (std.mem.eql(u8, a, "--spin-us")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.spin_us = try std.fmt.parseInt(u64, args[i], 10);
         } else if (std.mem.eql(u8, a, "--iterations")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -1364,6 +1370,7 @@ const Phases = struct {
     recover_ns: u64 = 0,
     speculate_ns: u64 = 0,
     install_ns: u64 = 0,
+    work: evm.block.Work = .{},
 };
 
 fn executeParallel(
@@ -1420,6 +1427,7 @@ fn executeParallel(
     phases.validations += stats.validations;
     phases.speculate_ns += stats.speculate_ns;
     phases.install_ns += stats.install_ns;
+    phases.work.add(stats.work);
 }
 
 /// Compile every pre-state contract into each worker's private `DispatchCache`.
@@ -1866,6 +1874,48 @@ pub fn discoverOnOwnThread(allocator: std.mem.Allocator, bundle: *const Bundle, 
     return job.result;
 }
 
+/// Wall time by phase and worker time by activity for one parallel replay.
+fn printPhases(out: *std.Io.Writer, label: []const u8, stats: *const ReplayStats, workers: usize) !void {
+    const ph = stats.phases;
+    const total_ms = @as(f64, @floatFromInt(stats.elapsed_ns)) / 1e6;
+    const recover_ms = @as(f64, @floatFromInt(ph.recover_ns)) / 1e6;
+    const speculate_ms = @as(f64, @floatFromInt(ph.speculate_ns)) / 1e6;
+    const install_ms = @as(f64, @floatFromInt(ph.install_ns)) / 1e6;
+    try out.print(
+        "Phases ({s}): total={d:.1} ms recover={d:.1} ms ({d} tuples) execute+validate={d:.1} ms " ++
+            "({d} validations) install={d:.1} ms other={d:.1} ms\n",
+        .{
+            label,        total_ms,       recover_ms, ph.tuples,
+            speculate_ms, ph.validations, install_ms, total_ms - recover_ms - speculate_ms - install_ms,
+        },
+    );
+    const w = ph.work;
+    const budget = @as(f64, @floatFromInt(ph.speculate_ns)) * @as(f64, @floatFromInt(workers));
+    const share = if (budget > 0) 100.0 / budget else 0;
+    try out.print(
+        "Workers ({s}): execute={d:.1} ms ({d:.1}%) aborted={d:.1} ms ({d:.1}%, {d} runs) publish={d:.1} ms " ++
+            "({d:.1}%) validate={d:.1} ms ({d:.1}%) idle={d:.1} ms ({d:.1}%, {d} parks) wake={d:.1} ms ({d:.1}%) join={d:.1} ms\n",
+        .{
+            label,
+            @as(f64, @floatFromInt(w.execute_ns)) / 1e6,
+            @as(f64, @floatFromInt(w.execute_ns)) * share,
+            @as(f64, @floatFromInt(w.aborted_ns)) / 1e6,
+            @as(f64, @floatFromInt(w.aborted_ns)) * share,
+            w.aborted,
+            @as(f64, @floatFromInt(w.publish_ns)) / 1e6,
+            @as(f64, @floatFromInt(w.publish_ns)) * share,
+            @as(f64, @floatFromInt(w.validate_ns)) / 1e6,
+            @as(f64, @floatFromInt(w.validate_ns)) * share,
+            @as(f64, @floatFromInt(w.idle_ns)) / 1e6,
+            @as(f64, @floatFromInt(w.idle_ns)) * share,
+            w.parks,
+            @as(f64, @floatFromInt(w.wake_ns)) / 1e6,
+            @as(f64, @floatFromInt(w.wake_ns)) * share,
+            @as(f64, @floatFromInt(w.join_ns)) / 1e6,
+        },
+    );
+}
+
 /// Replay the bundle on `Vm` (serial) and, with `--threads` above one, on
 /// workers of type `W`. Discovery and the serial oracle always interpret.
 fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: CliOpts, bundle: *const Bundle) !void {
@@ -1927,6 +1977,9 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     // unmap interrupts every thread of the process to flush its TLB.
     const pool: ?*Executor.WorkerPool = if (count > 1) try Executor.WorkerPool.init(std.heap.c_allocator, io, count) else null;
     defer if (pool) |p| p.deinit();
+    if (pool) |p| {
+        if (opts.spin_us) |us| p.spin_ns = std.math.mul(u64, us, std.time.ns_per_us) catch return error.InvalidArgument;
+    }
     var oracle = evm.Database.init(allocator);
     defer oracle.deinit();
     if (workers.len > 1) {
@@ -2124,16 +2177,8 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         }
     }
     if (pool != null) {
-        const ph = last_stats.phases;
-        const total_ms = @as(f64, @floatFromInt(last_stats.elapsed_ns)) / 1e6;
-        const recover_ms = @as(f64, @floatFromInt(ph.recover_ns)) / 1e6;
-        const speculate_ms = @as(f64, @floatFromInt(ph.speculate_ns)) / 1e6;
-        const install_ms = @as(f64, @floatFromInt(ph.install_ns)) / 1e6;
-        try out.print("Phases (last run): total={d:.1} ms recover={d:.1} ms ({d} tuples) execute+validate={d:.1} ms ({d} validations) install={d:.1} ms other={d:.1} ms\n", .{
-            total_ms,                                          recover_ms,     ph.tuples,
-            speculate_ms,                                      ph.validations, install_ms,
-            total_ms - recover_ms - speculate_ms - install_ms,
-        });
+        if (have_cold) try printPhases(out, "cold run", &cold_stats, workers.len);
+        try printPhases(out, "last run", &last_stats, workers.len);
     }
     if (pool != null) try out.print("Worker DispatchCache misses: cold run(s)={d} prewarm={d} timed runs={d}\n", .{
         cold_misses,

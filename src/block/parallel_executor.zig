@@ -63,9 +63,11 @@ pub const ParallelExecutor = struct {
             .alarms = @ptrCast(state.bits.items[state.memory.stride..][0..state.memory.stride]),
             .masks = state.bits.items[2 * state.memory.stride ..],
             .ctx = ctx,
+            .spin_ns = pool.spin_ns,
         };
         plan.seed();
         const started = now(pool.io);
+        plan.dispatched = started;
         pool.dispatch(workers, &plan, @TypeOf(plan).entry);
         const speculated = now(pool.io);
         const CtxType = if (@typeInfo(@TypeOf(ctx)) == .pointer) std.meta.Child(@TypeOf(ctx)) else @TypeOf(ctx);
@@ -83,6 +85,7 @@ pub const ParallelExecutor = struct {
                 return err;
             }
         }
+        plan.work_total.join_ns = speculated -| plan.finished.load(.monotonic);
         const executions = plan.executions.load(.monotonic);
         const stats_pre: Stats = .{
             .executions = executions,
@@ -90,6 +93,7 @@ pub const ParallelExecutor = struct {
             .validations = plan.validations.load(.monotonic),
             .speculate_ns = speculated -| started,
             .install_ns = 0,
+            .work = plan.work_total,
         };
         if (comptime @hasDecl(CtxType, "beforeInstall")) {
             try ctx.beforeInstall(rows, stats_pre);
@@ -105,6 +109,7 @@ pub const ParallelExecutor = struct {
             .validations = stats_pre.validations,
             .speculate_ns = stats_pre.speculate_ns,
             .install_ns = now(pool.io) -| speculated,
+            .work = stats_pre.work,
         };
     }
 
@@ -451,8 +456,16 @@ test "Block-STM pool replays many blocks with dependency hints and matches seria
             // Block sizes vary so retained rows shrink and grow.
             const count = 1 + (ctx.block * 11) % expected.len;
             for (expected[0..count], 0..) |*receipt, idx| receipt.* = try ctx.execute(&worker, &serial, @intCast(idx));
+            // Odd blocks park idle workers at once, even blocks keep them polling.
+            pool.spin_ns = if (ctx.block % 2 == 0) ParallelExecutor.WorkerPool.default_spin_ns else 0;
             const stats = try ParallelExecutor.runWithPool(pool, &db, @splat(0xc0), receipts[0..count], &ctx);
             try std.testing.expectEqual(count + stats.reexecutions, stats.executions);
+            // Workers account for their time by activity and never for more than they had.
+            const work = stats.work;
+            const accounted = work.execute_ns + work.aborted_ns + work.publish_ns + work.validate_ns + work.idle_ns;
+            try std.testing.expect(work.execute_ns > 0);
+            try std.testing.expect(accounted + work.wake_ns <= stats.speculate_ns * @min(threads, count));
+            try std.testing.expect(work.join_ns <= stats.speculate_ns);
             try std.testing.expectEqualSlices(ParallelExecutor.Receipt, expected[0..count], receipts[0..count]);
             try std.testing.expectEqual(try serial.get_state_root(), try db.get_state_root());
         }

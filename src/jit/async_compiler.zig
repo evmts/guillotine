@@ -6,13 +6,20 @@
 //! owning execution thread via a lock-guarded completion queue, checked with a
 //! single atomic load (`hasCompleted`) on the hot lookup path.
 //!
+//! The execution thread never waits for a worker. `submitEx` and `tryDrain`
+//! take the queue lock with one attempt and give up when a worker holds it,
+//! because the kernel may have preempted that worker for a whole time slice.
+//! A refused submission is repeated by a later lookup and a refused drain by
+//! the next one. Workers lower their own scheduling priority (Linux nice 10),
+//! so execution runs first when the pool shares its cores.
+//!
 //! Ownership:
-//! - `submit` duplicates `code` into `Job.code_copy`; on queue full or OOM it
-//!   returns `false` without blocking the execution thread.
+//! - `submit` duplicates `code` into `Job.code_copy`; on queue full, a busy
+//!   lock or OOM it returns `false` without blocking the execution thread.
 //! - A worker takes ownership of `Job.code_copy`, produces `Result.native` (or
 //!   `null` when ineligible/failed), and moves both into `completed`.
-//! - `drain` transfers ownership of every `Result` to the caller, which must
-//!   call `Result.deinit(allocator)` (or take ownership of `code_copy`).
+//! - `drain` and `tryDrain` transfer ownership of every `Result` to the caller,
+//!   which must call `Result.deinit(allocator)` (or take ownership of `code_copy`).
 //! - `deinit` signals shutdown, joins every worker, and frees all unconsumed
 //!   pending jobs and completed results.
 
@@ -46,6 +53,8 @@ inline fn readTicks() u64 {
 
 pub const max_workers: usize = 8;
 pub const default_queue_capacity: usize = 256;
+/// Nice value of a compile worker on Linux. A worker already nicer keeps its value.
+pub const worker_nice: i32 = 10;
 const worker_stack_size: usize = 4 * 1024 * 1024;
 const scratch_retain_limit: usize = 2 * 1024 * 1024;
 
@@ -127,6 +136,9 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
         return false;
     }
     pub fn drain(_: *@This(), _: std.mem.Allocator, _: *std.ArrayList(Result)) !void {}
+    pub fn tryDrain(_: *@This(), _: std.mem.Allocator, _: *std.ArrayList(Result)) !bool {
+        return true;
+    }
     pub fn waitIdle(_: *@This()) void {}
 } else struct {
     const Self = @This();
@@ -148,6 +160,10 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
     stopping: Atomic(bool) = .init(false),
     submit_failures: Atomic(u64) = .init(0),
     compile_failures: Atomic(u64) = .init(0),
+    /// Submissions and drains the execution thread gave up because a worker held the lock.
+    contended: Atomic(u64) = .init(0),
+    /// Workers that could not lower their scheduling priority.
+    priority_failures: Atomic(u32) = .init(0),
 
     fn io() std.Io {
         return std.Io.Threaded.global_single_threaded.io();
@@ -227,14 +243,19 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
     }
 
     /// Priority- and template-aware job submission. Returns `false` if the queue
-    /// is full or allocation fails; never blocks the execution thread.
+    /// is full, a worker holds the queue lock, or allocation fails. It never
+    /// waits: the caller submits again on a later lookup.
     pub fn submitEx(self: *Self, spec: JobSpec, code: []const u8) bool {
         if (self.in_flight.load(.acquire) >= self.queue_cap) return false;
         const code_copy = self.allocator.dupe(u8, code) catch {
             _ = self.submit_failures.fetchAdd(1, .monotonic);
             return false;
         };
-        acquire(&self.lock);
+        if (!self.lock.tryLock()) {
+            self.allocator.free(code_copy);
+            _ = self.contended.fetchAdd(1, .monotonic);
+            return false;
+        }
         if (self.pending.items.len >= self.queue_cap) {
             self.lock.unlock();
             self.allocator.free(code_copy);
@@ -278,9 +299,29 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
     }
 
     /// Moves all finished results into `out` and resets the `completed_ready` flag.
+    /// Waits for the queue lock: call it only after `waitIdle`, when no worker
+    /// can hold the lock for longer than one empty poll.
     pub fn drain(self: *Self, out_alloc: std.mem.Allocator, out: *std.ArrayList(Result)) !void {
         acquire(&self.lock);
         defer self.lock.unlock();
+        try self.moveCompleted(out_alloc, out);
+    }
+
+    /// `drain` for the execution thread. Returns `false` and moves nothing when
+    /// a worker holds the queue lock; `hasCompleted` stays true, so the next
+    /// lookup tries again.
+    pub fn tryDrain(self: *Self, out_alloc: std.mem.Allocator, out: *std.ArrayList(Result)) !bool {
+        if (!self.lock.tryLock()) {
+            _ = self.contended.fetchAdd(1, .monotonic);
+            return false;
+        }
+        defer self.lock.unlock();
+        try self.moveCompleted(out_alloc, out);
+        return true;
+    }
+
+    /// The caller holds `lock`. On OOM `completed` keeps every result.
+    fn moveCompleted(self: *Self, out_alloc: std.mem.Allocator, out: *std.ArrayList(Result)) !void {
         const n = self.completed.items.len;
         if (n == 0) {
             self.completed_ready.store(false, .release);
@@ -325,7 +366,23 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
         self.lock.unlock();
     }
 
+    /// Lets the execution thread run first when the pool shares its cores.
+    /// Returns false when the kernel refused the change.
+    fn lowerPriority() bool {
+        if (comptime builtin.target.os.tag != .linux) return true;
+        const linux = std.os.linux;
+        const process: usize = 0;
+        const caller: usize = 0;
+        // The raw system call reports `20 - nice`, so a result is never negative.
+        const current = linux.syscall2(.getpriority, process, caller);
+        if (linux.errno(current) != .SUCCESS) return false;
+        if (current <= 20 - worker_nice) return true;
+        const nice: usize = @intCast(worker_nice);
+        return linux.errno(linux.syscall3(.setpriority, process, caller, nice)) == .SUCCESS;
+    }
+
     fn workerLoop(self: *Self) void {
+        if (!lowerPriority()) _ = self.priority_failures.fetchAdd(1, .monotonic);
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         while (true) {
@@ -418,4 +475,43 @@ test "AsyncCompiler compiles contracts off-thread without leaks or races" {
         try std.testing.expect(r.native != null);
         try std.testing.expect(r.native.?.code.len > 0);
     }
+}
+
+test "AsyncCompiler never makes the execution thread wait for the queue lock" {
+    if (!compiler.native_supported or builtin.single_threaded) return;
+    const allocator = std.testing.allocator;
+    const pool = try AsyncCompiler.init(allocator, 1, 8);
+    defer pool.deinit();
+    const code = [_]u8{ 0x60, 0x07, 0x60, 0x03, 0x01, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3 };
+    const opts = Options{};
+    var results: std.ArrayList(Result) = .empty;
+    defer {
+        for (results.items) |*r| r.deinit(allocator);
+        results.deinit(allocator);
+    }
+
+    // One finished job waits in the completion queue.
+    try std.testing.expect(pool.submit(@splat(1), 1, 1, opts, opts.bits(), 4, &code));
+    pool.waitIdle();
+    try std.testing.expect(pool.hasCompleted());
+
+    // The test holds the lock the way a preempted worker would. Both calls
+    // must return at once: if either waited, this test would never finish.
+    AsyncCompiler.acquire(&pool.lock);
+    try std.testing.expect(!pool.submit(@splat(2), 2, 2, opts, opts.bits(), 4, &code));
+    try std.testing.expect(!try pool.tryDrain(allocator, &results));
+    pool.lock.unlock();
+    try std.testing.expectEqual(@as(usize, 0), results.items.len);
+    try std.testing.expect(pool.hasCompleted());
+    try std.testing.expectEqual(@as(u64, 2), pool.contended.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.submit_failures.load(.monotonic));
+
+    // With the lock free again the same calls succeed and nothing was lost.
+    try std.testing.expect(pool.submit(@splat(2), 2, 2, opts, opts.bits(), 4, &code));
+    pool.waitIdle();
+    try std.testing.expect(try pool.tryDrain(allocator, &results));
+    try std.testing.expectEqual(@as(usize, 2), results.items.len);
+    try std.testing.expect(!pool.hasCompleted());
+    for (results.items) |*r| try std.testing.expect(r.native != null);
+    try std.testing.expectEqual(@as(u32, 0), pool.priority_failures.load(.monotonic));
 }

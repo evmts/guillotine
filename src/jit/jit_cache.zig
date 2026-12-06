@@ -1029,7 +1029,7 @@ pub fn Cache(comptime Backend: type) type {
         pub fn waitIdle(self: *Self) void {
             if (self.async_pool) |pool| {
                 pool.waitIdle();
-                if (pool.hasCompleted()) self.drainCompleted(pool);
+                if (pool.hasCompleted()) self.drainWith(pool, .wait);
             }
         }
 
@@ -1055,14 +1055,25 @@ pub fn Cache(comptime Backend: type) type {
             return self.config.bg_allocator orelse self.allocator;
         }
 
+        fn drainFailed(self: *Self, err: anyerror) void {
+            self.async_compile_failures += 1;
+            log.warn("async JIT drain failed: {s}", .{@errorName(err)});
+        }
+
+        /// Installs finished background compilations on the lookup path. It skips
+        /// the drain while a worker holds the queue lock; the next lookup repeats it.
         fn drainCompleted(self: *Self, pool: *async_compiler.AsyncCompiler) void {
+            self.drainWith(pool, .poll);
+        }
+
+        /// `.wait` is for callers that must see every finished result.
+        fn drainWith(self: *Self, pool: *async_compiler.AsyncCompiler, mode: enum { poll, wait }) void {
             if (comptime Backend != NativeBackend) return;
             self.drain_buf.clearRetainingCapacity();
-            pool.drain(self.allocator, &self.drain_buf) catch |err| {
-                self.async_compile_failures += 1;
-                log.warn("async JIT drain failed: {s}", .{@errorName(err)});
-                return;
-            };
+            switch (mode) {
+                .poll => _ = pool.tryDrain(self.allocator, &self.drain_buf) catch |err| return self.drainFailed(err),
+                .wait => pool.drain(self.allocator, &self.drain_buf) catch |err| return self.drainFailed(err),
+            }
             for (self.drain_buf.items) |*res| {
                 self.installAsyncResult(res);
             }

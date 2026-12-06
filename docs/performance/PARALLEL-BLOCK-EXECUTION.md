@@ -41,6 +41,8 @@ For a block with `N` transactions indexed `0 .. N-1`:
   3. **Conflict / Abort:** If any read version changed, mark `tx_i`'s writes as `ESTIMATE`, increment `tx_i`'s incarnation, schedule `tx_i` for re-execution, and reset `validation_idx = min(validation_idx, tx_i + 1)`.
   4. **Coinbase / Fee-Recipient Handling:** Do **not** let every transaction's tip credit to `block.coinbase` cause false conflicts on `coinbase.balance`! Defer coinbase priority-fee accumulation to the deterministic serial commit phase unless a transaction actually **reads** `coinbase`'s balance (`BALANCE(coinbase)` / `SELFBALANCE` when `address == coinbase` / `tx.from == coinbase`), in which case it falls back to exact versioned read! This single optimization avoids 99% of artificial conflicts on Ethereum mainnet blocks!
 
+  5. **Threads and parking:** `--threads T` means `T` executing threads. The thread that dispatches a block runs it as worker 0 and `WorkerPool` owns the other `T - 1`, so the pool never runs `T + 1` threads on `T` cores. An idle worker polls for `WorkerPool.spin_ns` (100 µs, about the cost of one park and wake) before it parks on a futex, and it checks whether the block is complete before it parks, so the last worker to park ends the block. `Stats.work` reports worker time by activity (execute, aborted, publish, validate, idle, wake, join).
+
 ### 2.4 Deterministic Serial Commit
 Once all `tx_0 .. tx_{N-1}` are validated:
 - Apply finalized write sets in strict `0 .. N-1` order to `base_db` (plus accumulated coinbase priority fees, EIP-7002/7251 post-block system calls, and EIP-4895 withdrawals).

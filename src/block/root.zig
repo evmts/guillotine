@@ -3,6 +3,7 @@ pub const MVMemory = mv_memory.MVMemory;
 pub const SpeculativeDb = @import("speculative_db.zig").SpeculativeDb;
 pub const ParallelExecutor = @import("parallel_executor.zig").ParallelExecutor;
 pub const WorkerPool = @import("worker_pool.zig").WorkerPool;
+pub const Work = @import("scheduler.zig").Work;
 
 test {
     _ = @import("mv_memory.zig");

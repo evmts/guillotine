@@ -12,7 +12,7 @@ This module does not implement blockchain consensus or block validation. It prov
 - `transaction_context.zig` — Per-transaction context (gas limit, coinbase, chain id, blob fields).
 - `../frame/block_info_config.zig` — Configuration types for BlockInfo field types and validation.
 - `parallel_executor.zig` — Block-STM entry points: `run`, `runWithPool`, `recover`, `recoverWithPool`.
-- `worker_pool.zig` — Persistent worker threads that park on a futex between jobs and keep the Block-STM tables.
+- `worker_pool.zig` — Persistent workers (the dispatching thread is worker 0) that poll, then park on a futex between jobs, and keep the Block-STM tables.
 - `scheduler.zig` — Lock-free scheduler: execution cursor, validation bit set, dependency lists, early abort.
 - `mv_memory.zig` — Multi-version memory, the per-transaction `WriteSet`, and the reader index.
 - `speculative_db.zig` — Database adapter of one incarnation: read set, write overlay, deferred beneficiary tips.
@@ -37,8 +37,18 @@ WorkerPool.init(allocator, io, threads)        once per replay
 pool.deinit()
 ```
 
-- **Pool.** Threads start once. Between jobs they spin briefly, then park on a futex. Rows, scratch
-  databases and the multi-version memory keep their capacity across blocks.
+- **Pool.** A pool of `N` workers owns `N - 1` threads; the thread that dispatches a block runs it as
+  worker 0, so `N` workers never run more than `N` threads and the dispatcher never sleeps through a block.
+  It needs a stack as deep as a pool thread's (`WorkerPool.stack_size`). Threads start once. An idle worker
+  polls for `WorkerPool.spin_ns` (100 µs by default, about the cost of one park and wake), then parks on a
+  futex. A longer window saves wake-ups on dedicated cores; on shared cores a polling worker spends its
+  time slice and is preempted when work arrives (a 2 ms window was slower on a loaded host). Before it
+  parks, a worker checks whether the block is complete, so the last worker to park ends the block. Rows,
+  scratch databases and the multi-version memory keep their capacity across blocks.
+- **Accounting.** `Stats.work` reports where the workers spent the block: complete executions, aborted
+  executions, publication, validation, idle time (polling and parked), the delay between dispatch and each
+  worker's first poll, and the delay between completion and the dispatcher's return. `bench/blocks`
+  prints it as the `Workers (...)` line of a `--threads` run.
 - **Scheduler.** An atomic cursor hands out executions in index order. A publication sets a validation bit
   for itself and for every higher row that read one of its keys; the reader index in `MVMemory` finds those
   rows without scanning. The block is done when the cursor passed the end, no bit is set and no task is in flight.
