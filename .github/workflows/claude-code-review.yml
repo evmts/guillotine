@@ -12,6 +12,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: claude-review-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   claude-review:
     # Optional: Filter by PR author

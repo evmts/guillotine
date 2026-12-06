@@ -1,0 +1,9 @@
+0000000100001000 <instructions.handlers_arithmetic.Handlers(Frame).add>:
+100001000:	stp	x29, x30, [sp, #-32]!
+100001004:	stp	x19, x20, [sp, #16]
+100001008:	add	x0, x1, x2
+10000100c:	cbz	x0, 0x100001018
+100001010:	ldr	x8, [x3, #8]
+100001014:	ldp	x19, x20, [sp, #16]
+100001018:	ldp	x29, x30, [sp], #32
+10000101c:	br	x8

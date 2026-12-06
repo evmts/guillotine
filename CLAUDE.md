@@ -532,3 +532,41 @@ Guillotine runs publicly on Smithers Cloud at `https://smithers.sh/evmts/guillot
 - **Shared object store & trust boundaries**: `.smithers/WORKSPACE.ts` targets `https://build.smithers.sh` with split `SMITHERS_CACHE_READ_TOKEN` (safe for untrusted local/PR runs) and `SMITHERS_CACHE_WRITE_TOKEN` (strictly `push` to `main` and attested sandboxes).
 - **Incremental build graph**: Run `scripts/smthrs targets`, `scripts/smthrs target //.smithers:factory-check`, and `scripts/smthrs test //...` from the repo root.
 - **Lighthouse backpressure & wiki**: Run `node .smithers/reports/audit.mjs --write --run-uphill --check` and `node .smithers/wiki/build-feed.mjs --write --check` to update `docs/public/audit.html` and `docs/public/wiki.html`.
+
+## Agent DevX, Microarchitecture & PMU Playbook
+
+Tools designed specifically so AI coding agents can isolate CPU cache pressure, branch misprediction penalties, I-cache/spill regressions, and multi-architecture deltas without guessing:
+
+- **Zero-friction toolchain bootstrap & doctor** (auto-resolves pinned Zig `0.17.1`, `smthrs`, `llvm-mca`, `objdump`, PMU capability):
+  ```bash
+  source scripts/agent-env.sh
+  bash scripts/agent-env.sh --doctor
+  ```
+- **Concurrent agent isolation**: Always create a dedicated `jj workspace` off `main` (`jj --no-pager workspace add /Users/williamcory/devx-lanes/<topic> -r main`) so parallel agents never collide on default `@`.
+- **CPU Cache Pressure & Branch Prediction Regression Suite** (`bench/microarch_bench.zig`, `bench/pmu.zig`):
+  - Comptime hot-struct cache-line layout gates (`SlotKey <= 64B`, `Dispatch.Item <= 16B`, `Account <= 128B`), L1d->L2->L3 working-set ladders, predictable-vs-chaotic 50/50 branch-misprediction isolation (including branchless `verified_ops` invariant + real EVM `JUMPI` and polymorphic tail-call BTB pressure), and Linux `perf_event_open(2)` / macOS `rusage`+`CNTVCT_EL0` telemetry:
+  ```bash
+  zig build test-microarch
+  zig build bench-microarch -- --iterations=20 --warmup=5 --check-invariants --json /tmp/microarch.json
+  ```
+- **Multi-Architecture Static Pipeline (`llvm-mca`) / I-Cache / Apple Silicon `xctrace` PMU & Statistical A/B Gate** (`scripts/arch-profile.py`):
+  ```bash
+  # I-cache bytes, cond/indirect branches, stack spills, and LLVM-MCA IPC (apple-m3, znver3, skylake, neoverse-n2)
+  python3 scripts/arch-profile.py static --binary zig-out/bin/guillotine-microarch-bench --cpu apple-m3
+  # Real Apple Silicon HW CPU Counters (non-root)
+  python3 scripts/arch-profile.py xctrace -- ./zig-out/bin/guillotine-microarch-bench --filter branch/evm_dispatch --iterations=15
+  # Statistical Mann-Whitney U + 95% bootstrap CI regression comparison
+  python3 scripts/arch-profile.py compare bench/microarch_baselines/arm64-darwin.json /tmp/microarch.json
+  ```
+- **Procedural / Random EVM Workload Generator** (`scripts/bench-gen.py` — prevents benchmark overfitting across 6 microarch stress families):
+  ```bash
+  python3 scripts/bench-gen.py --seed 2026 --count 12 --steps 128 --out /tmp/procedural.json
+  ```
+- **Cross-Architecture Fan-Out (`local` + `nyc-01`/`nyc-02` EPYC 7443P)**:
+  ```bash
+  node scripts/fanout-bench.mjs --hosts local,best-remote --iterations 15 --out /tmp/cross-arch.json
+  ```
+- **Observability Linter, Deterministic Agent Evals & Reusable Smithers Factory Flows**:
+  - `python3 scripts/check-observability.py --stats` (and `scripts/smthrs test //.smithers:check-observability`)
+  - `node evals/validate-suite.mjs && node evals/runner.mjs --self-check` (and `scripts/smthrs test //evals:self-check`)
+  - Reusable factory flows in `.smithers/FACTORY.ts`: `microarch-audit` (daily + manual) and `opt-loop` (manual, with `.smithers/prompts/opt-loop.md`).

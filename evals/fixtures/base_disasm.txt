@@ -1,0 +1,4 @@
+0000000100001000 <instructions.handlers_arithmetic.Handlers(Frame).add>:
+100001000:	add	x0, x1, x2
+100001004:	ldr	x8, [x3, #8]
+100001008:	br	x8

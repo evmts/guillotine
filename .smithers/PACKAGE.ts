@@ -472,6 +472,41 @@ export const Package = S.Package({
 
     // Benchmarks: compile is cached; timing measurement is always fresh (manual).
     "bench-build": benchBuild,
+    "bench-microarch-build": S.Shell.Build({
+      ...zigCommon,
+      args: ["build", "bench-microarch-build", "--prefix", "zig-out/smithers"],
+      data: [benchSources],
+      outDirs: ["//zig-out/smithers"]
+    }),
+    "test-microarch": step("test-microarch", benchSources),
+    "check-observability": S.Shell.Test({
+      bin: S.Host.bin("python3"),
+      args: ["scripts/check-observability.py", "--stats"],
+      sandbox: "none",
+      timeout: "2m",
+      data: [
+        S.file("//scripts/check-observability.py"),
+        S.file("//bench/microarch_bench.zig"),
+        S.file("//CLAUDE.md"),
+        S.file("//.smithers/WORKSPACE.ts"),
+        S.file("//.smithers/PACKAGE.ts"),
+        S.glob("//.github/workflows/*.yml"),
+        S.glob("//src/**/*.zig", { exclude: generated })
+      ]
+    }),
+    "test-devx-scripts": S.Shell.Test({
+      bin: S.Host.bin("python3"),
+      args: ["-m", "unittest", "scripts/test_arch_profile.py", "scripts/test_check_observability.py"],
+      sandbox: "none",
+      timeout: "2m",
+      data: [
+        S.file("//scripts/arch-profile.py"),
+        S.file("//scripts/bench-gen.py"),
+        S.file("//scripts/check-observability.py"),
+        S.file("//scripts/test_arch_profile.py"),
+        S.file("//scripts/test_check_observability.py")
+      ]
+    }),
     bench: S.Shell.Run({
       shell: "zig-out/smithers/bin/guillotine-bench",
       sandbox: "none",

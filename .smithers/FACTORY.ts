@@ -58,9 +58,21 @@ export const playground = S.Flow({
   summary: "Inspect Guillotine bytecode dispatch fusions or run bounded native EVM calls."
 })
 
+export const microarchAudit = S.Flow({
+  flow: "microarch-audit",
+  featured: true,
+  summary: "Measure CPU cache pressure (L1d/L2/L3), branch misprediction penalties, I-cache/LLVM-MCA, and observability gates."
+})
+
+export const optLoop = S.Flow({
+  flow: "opt-loop",
+  featured: true,
+  summary: "Bounded optimization hill-climb loop with statistical A/B microarch gating and cross-arch fan-out."
+})
+
 export const factory = S.Factory({
   summary: "Guillotine EVM: register-passing Zig 0.17.1 EVM, formal proofs, Lighthouse backpressure, and Smithers Cloud CI.",
-  flows: [review, issueRepro, issuePoc, prTriage, uphill, wikiRefresh, releaseCheck, playground],
+  flows: [review, issueRepro, issuePoc, prTriage, uphill, wikiRefresh, releaseCheck, playground, microarchAudit, optLoop],
   on: {
     "issue.labeled:todo": {
       flow: "issue/poc",
@@ -168,6 +180,24 @@ export const factory = S.Factory({
       _tag: "TriggerBinding",
       flow: "formal-verify",
       title: "Run Daily Lean 4, Zig fmt, PQ & doc-count verification",
+      on: { _tag: "Manual" }
+    },
+    "microarch-audit-daily": {
+      _tag: "TriggerBinding",
+      flow: "microarch-audit",
+      title: "Daily CPU cache pressure, branch prediction, I-cache & observability audit",
+      on: { _tag: "Cron", cron: "45 5 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" }
+    },
+    "microarch-audit-manual": {
+      _tag: "TriggerBinding",
+      flow: "microarch-audit",
+      title: "Run CPU cache pressure, branch prediction, I-cache & observability audit",
+      on: { _tag: "Manual" }
+    },
+    "opt-loop-manual": {
+      _tag: "TriggerBinding",
+      flow: "opt-loop",
+      title: "Run bounded optimization hill-climb & microarch regression gate",
       on: { _tag: "Manual" }
     }
   },

@@ -14,6 +14,7 @@ const hygiene = CiJob.make("hygiene", {
     { name: "unit-test-inventory", run: "python3 scripts/check-unit-test-inventory.py" },
     { name: "wiki-check", run: "node .smithers/wiki/build-feed.mjs --check" },
     { name: "factory-tests", run: "node --test .smithers/tests/*.test.mjs", timeoutSeconds: 300 },
+    { name: "observability-and-evals", run: "python3 scripts/check-observability.py --stats && python3 -m unittest scripts/test_arch_profile.py scripts/test_check_observability.py && node evals/validate-suite.mjs && node evals/runner.mjs --self-check", timeoutSeconds: 180 },
     { name: "evm2-bench-fresh", run: "node --test bench/evm2.test.mjs && node bench/evm2-publish.mjs --check", timeoutSeconds: 120 },
     { name: "arbitrum-docs", run: "scripts/smthrs target //.smithers:factory-check && scripts/smthrs test //.smithers:arbitrum-docs-check && scripts/smthrs docs //.smithers:arbitrum-status-fresh", timeoutSeconds: 300 }
   ]

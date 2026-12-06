@@ -1,4 +1,5 @@
 const std = @import("std");
+const microarch_step = @import("microarch_step.zig");
 
 pub const Options = struct {
     target: std.Build.ResolvedTarget,
@@ -374,6 +375,13 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     const test_step = b.step("test-bench", "Check benchmark statistics, CLI, and workload construction");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(&b.addRunArtifact(micro_tests).step);
+    microarch_step.addMicroarchSteps(b, .{
+        .target = options.target,
+        .evm_fast = evm,
+        .evm_debug = options.evm,
+        .directory = directory,
+        .repository = repository,
+    });
     return .{ .exe = exe, .run = run, .bench = bench, .tests = test_step };
 }
 

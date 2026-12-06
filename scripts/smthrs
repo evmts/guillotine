@@ -23,6 +23,13 @@ fi
 if [ -d "$HOME/.bun/bin" ]; then
   PATH="$HOME/.bun/bin:$PATH"
 fi
+# Ensure macOS SDKROOT is exported so Smithers can store content-addressed local cache entries.
+if [ -z "${SDKROOT:-}" ] && [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
+  SDKROOT="$(xcrun --show-sdk-path 2>/dev/null || true)"
+  if [ -n "$SDKROOT" ]; then
+    export SDKROOT
+  fi
+fi
 export PATH
 
 if [ -n "${SMTHRS_BIN:-}" ] && [ -x "$SMTHRS_BIN" ]; then

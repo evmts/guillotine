@@ -1,0 +1,53 @@
+{
+  "schema_version": "guillotine-microarch.v1",
+  "arch": "aarch64",
+  "os": "macos",
+  "results": [
+    {
+      "name": "cache/slot_store_l1_64",
+      "category": "cache",
+      "ops_per_iter": 4096,
+      "median_ns_per_op": 6.0,
+      "samples_ns": [24500, 24600, 24400, 24550, 24620, 24580, 24520, 24590, 24570, 24576]
+    },
+    {
+      "name": "cache/slot_store_l3_65536",
+      "category": "cache",
+      "ops_per_iter": 4096,
+      "median_ns_per_op": 18.0,
+      "samples_ns": [73700, 73800, 73600, 73750, 73720, 73740, 73710, 73760, 73730, 73728]
+    },
+    {
+      "name": "branch/verified_ops_predictable",
+      "category": "branch",
+      "ops_per_iter": 8192,
+      "median_ns_per_op": 4.0,
+      "samples_ns": [32760, 32770, 32750, 32780, 32765, 32768, 32772, 32764, 32769, 32768]
+    },
+    {
+      "name": "branch/verified_ops_chaotic",
+      "category": "branch",
+      "ops_per_iter": 8192,
+      "median_ns_per_op": 4.04,
+      "samples_ns": [33090, 33100, 33080, 33095, 33105, 33096, 33092, 33098, 33094, 33095]
+    }
+  ],
+  "derived_pairs": [
+    {
+      "name": "knee/slot_store_l3_vs_l1",
+      "kind": "cache_knee",
+      "base_ns_per_op": 6.0,
+      "stress_ns_per_op": 18.0,
+      "penalty_ns_per_op": 12.0,
+      "ratio": 3.0
+    },
+    {
+      "name": "penalty/verified_ops_branchless_invariant",
+      "kind": "branch_penalty",
+      "base_ns_per_op": 4.0,
+      "stress_ns_per_op": 4.04,
+      "penalty_ns_per_op": 0.04,
+      "ratio": 1.01
+    }
+  ]
+}

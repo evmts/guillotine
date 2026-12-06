@@ -266,6 +266,98 @@
       }
     },
     {
+      "id": "microarch-audit",
+      "description": "Architecture-aware CPU cache pressure, branch prediction, struct cache-line layout, LLVM-MCA/I-cache static profile, and observability audit for evmts/guillotine.",
+      "summary": "Measure CPU cache pressure (L1d/L2/L3), branch misprediction penalties, I-cache/LLVM-MCA, and observability gates.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/microarch-audit.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "opt-loop",
+      "description": "Bounded optimization hill-climb gate for evmts/guillotine: verifies prompt/observability, runs microarch cache/branch regression checks, and statistically compares against per-architecture baselines.",
+      "summary": "Bounded optimization hill-climb loop with statistical A/B microarch gating and cross-arch fan-out.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/opt-loop.ts",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
       "id": "release-check",
       "description": "Audit Guillotine release readiness, version lockstep, changelog notes, formal verification evidence, and SDK packaging without publishing.",
       "summary": "Audit version lockstep, FFI artifacts, docs build, and npm dry-run packaging.",
@@ -769,6 +861,25 @@
         "on": "manual",
         "flow": "formal-verify",
         "title": "Run Daily Lean 4, Zig fmt, PQ & doc-count verification"
+      },
+      {
+        "on": "cron",
+        "flow": "microarch-audit",
+        "title": "Daily CPU cache pressure, branch prediction, I-cache & observability audit",
+        "cron": "45 5 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "microarch-audit",
+        "title": "Run CPU cache pressure, branch prediction, I-cache & observability audit"
+      },
+      {
+        "on": "manual",
+        "flow": "opt-loop",
+        "title": "Run bounded optimization hill-climb & microarch regression gate"
       }
     ]
   }
