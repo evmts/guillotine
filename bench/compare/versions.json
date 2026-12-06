@@ -28,24 +28,24 @@
       "language": "Rust",
       "tier": "interpreter",
       "repo": "https://github.com/alloy-rs/evm2",
-      "rev": "3f3238d4ec87",
-      "notes": "Pinned stable Rust with match table interpreter (dispatch_match, evm2 v1.0.0 default)"
+      "rev": "1f79389deb30",
+      "notes": "Pinned stable Rust with match table interpreter (dispatch_match, non-portable native crypto, mimalloc, fat LTO)"
     },
     "evm2-nightly": {
       "name": "evm2 nightly",
       "language": "Rust",
       "tier": "interpreter",
       "repo": "https://github.com/alloy-rs/evm2",
-      "rev": "3f3238d4ec87",
-      "notes": "Pinned dated nightly Rust with explicit tail-call interpreter (tco)"
+      "rev": "1f79389deb30",
+      "notes": "Pinned dated nightly Rust with explicit tail-call interpreter (--cfg tco, evm2/nightly, non-portable native crypto, mimalloc, fat LTO)"
     },
     "evm2-jit": {
       "name": "evm2 JIT",
       "language": "Rust",
       "tier": "jit",
       "repo": "https://github.com/alloy-rs/evm2",
-      "rev": "3f3238d4ec87",
-      "notes": "Alloy evm2-jit with LLVM 23 native compiler backend"
+      "rev": "1f79389deb30",
+      "notes": "Alloy evm2-jit with LLVM 23 native compiler backend + nightly TCO fallback + non-portable native crypto + mimalloc + fat LTO"
     },
     "revm": {
       "name": "revm",

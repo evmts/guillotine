@@ -426,10 +426,11 @@ fn TxBenchHandle(comptime fork: evm.Hardfork, comptime enable_jit: bool) type {
         fn runOn(self: *Self, runner: *TxRunnerHandle, out_opt: ?*GTxOutcome) i32 {
             self.vm.database = &runner.db;
             self.vm.setBlockInfo(self.block);
-            const want_details = out_opt != null;
+            // Always clone output and logs symmetrically with evm2's `TxResult` (which always
+            // materializes owned `output: Bytes` and `logs: Vec<Log>` during timed runs).
             var res = tx_runner.executeTxWithOptions(EvmType, allocator, self.vm, self.owned_tx.tx, .{
-                .clone_output = want_details,
-                .clone_logs = want_details,
+                .clone_output = true,
+                .clone_logs = true,
             }) catch {
                 self.vm.database = self.dummy_db;
                 return -1;
@@ -616,10 +617,9 @@ export fn guillotine_bench_tx_cold_run(prepared_ptr: ?*anyopaque, runner_ptr: ?*
             var vm: ColdEvm = undefined;
             vm.initInPlace(allocator, &runner.db, h.block, tx_ctx, h.owned_tx.tx.gas_price, h.owned_tx.tx.from) catch return -1;
             defer vm.deinit();
-            const want_details = out != null;
             var res = tx_runner.executeTxWithOptions(ColdEvm, allocator, &vm, h.owned_tx.tx, .{
-                .clone_output = want_details,
-                .clone_logs = want_details,
+                .clone_output = true,
+                .clone_logs = true,
             }) catch return -1;
             if (out) |o| {
                 runner.result = res;

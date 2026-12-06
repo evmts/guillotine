@@ -24,7 +24,7 @@ echo "==> [3/7] Building evm2 stable and nightly interpreters"
 evm2_status=0
 node "$ROOT/../build-evm2.mjs" compare || evm2_status=$?
 
-# LLVM JIT defaults to nightly TCO + Fat-LTO + native CPU (override with EVM2_JIT_TOOLCHAIN).
+# LLVM JIT defaults to nightly TCO + evm2/nightly + Fat-LTO + non-portable fast precompiles + mimalloc (override with EVM2_JIT_TOOLCHAIN).
 LLVM23_PREFIX="${LLVM_SYS_231_PREFIX:-/opt/homebrew/opt/llvm}"
 if [ -d "$LLVM23_PREFIX" ]; then
   EVM2_JIT_TOOLCHAIN="${EVM2_JIT_TOOLCHAIN:-nightly-2026-12-03}"
@@ -36,11 +36,12 @@ if [ -d "$LLVM23_PREFIX" ]; then
     fi
   fi
   EVM2_JIT_DISPATCH="${EVM2_JIT_DISPATCH:-$([ "$EVM2_JIT_TOOLCHAIN" = "1.100.1" ] && echo auto || echo tco)}"
+  EVM2_JIT_FEATURES="$([ "$EVM2_JIT_TOOLCHAIN" = "1.100.1" ] && echo jit || echo jit,nightly)"
   LLVM_SYS_231_PREFIX="$LLVM23_PREFIX" EVM2_DISPATCH_BACKEND="$EVM2_JIT_DISPATCH" \
     CARGO_PROFILE_RELEASE_OPT_LEVEL=3 CARGO_PROFILE_RELEASE_LTO=fat \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort \
     RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" \
-    cargo +"$EVM2_JIT_TOOLCHAIN" build --release --locked --features jit \
+    cargo +"$EVM2_JIT_TOOLCHAIN" build --release --locked --no-default-features --features "$EVM2_JIT_FEATURES" \
       --target-dir "$ROOT/runners/rust-evm2/target/jit" --manifest-path "$ROOT/runners/rust-evm2/Cargo.toml"
   cp "$ROOT/runners/rust-evm2/target/jit/release/compare-evm2" "$BIN_DIR/compare-evm2-jit"
 fi

@@ -3,132 +3,132 @@
 <style>body{font:1rem system-ui;margin:2rem auto;padding:0 1rem;max-width:66rem}table{border-collapse:collapse}th,td{padding:.5rem .75rem;text-align:right;border-bottom:1px solid #aaa}th:first-child,td:first-child{text-align:left}main{overflow:auto}</style></head>
 <body><main><h1>evm2 stable and nightly on Linux</h1>
 <p><a href="evm2-linux.json">Machine-readable report</a> · <a href="evm2-linux.md">Markdown</a></p>
-<p>Measured 2026-12-04T07:16:09.870012+00:00 to 2026-12-04T07:16:56.791137+00:00 on Linux x64, AMD EPYC 7443P 24-Core Processor, pinned to logical CPU 28.</p>
-<p>evm2 revision 3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef. Native release flags were opt-level=3, lto=thin, codegen-units=1, panic=abort, -C target-cpu=native.</p>
+<p>Measured 2026-12-06T21:37:31.176091+00:00 to 2026-12-06T21:39:10.395632+00:00 on Linux x64, AMD EPYC 7443P 24-Core Processor, pinned to logical CPU 28.</p>
+<p>evm2 revision 1f79389deb300aa8b3257ade03c7e773ee865fc3. Native release flags were opt-level=3, lto=fat, codegen-units=1, panic=abort, -C target-cpu=native.</p>
 <p>Cargo's resolved profile reported opt-level 3 without debug assertions or overflow checks for every build.</p>
 <p>45 workloads passed status, exact gas and return-byte parity in both modes. Both 100-block replay builds checked per-transaction status and gas against the pinned bundle.</p>
-<p>One interleaved repetition on CPU 28 per workload and warm/cold mode across all 45 canonical workloads (evm2 v1.0.0 3f3238d4). Every invocation verified status, gas and output.</p>
-<p>Two interleaved 100-block repetitions on CPU 28, one warmup and three measured replays each. The fixture checks per-transaction status and gas against execution receipts.</p>
-<p>The replay columns aggregate 2 paired rounds. Each latency column is the median of that build's own accepted runs.</p>
+<p>3 interleaved repetitions on CPU 28 per workload and warm/cold mode across all 45 canonical workloads (evm2 v1.0.0 1f79389d, call_tx simulation, mimalloc, non-portable native precompiles, lto=fat). Every invocation verified status, gas and output.</p>
+<p>3 interleaved 100-block repetitions on CPU 28, one warmup and three measured replays each (EmptyDB overlay, mimalloc, non-portable native precompiles, lto=fat). The fixture checks per-transaction status and gas against execution receipts.</p>
+<p>The replay columns aggregate 3 paired rounds. Each latency column is the median of that build's own accepted runs.</p>
 <p>Stable packed dispatch is confirmed by linked interpreter symbols. Nightly tail-call dispatch is confirmed by the verbose Cargo compiler command for each runner. The JSON includes the evidence excerpts.</p>
 <p>Every number comes from the 4 gzip receipt files in the raw evidence table. The first digest covers the downloaded file and the second covers its decompressed contents.</p>
 <h2>100-block mainnet replay</h2>
 <table><thead><tr><th>Metric</th><th>evm2 stable</th><th>evm2 nightly</th></tr></thead><tbody>
-<tr><td>Cold total (ms)</td><td>1375.56</td><td>1314.28</td></tr>
-<tr><td>Warm median (ms)</td><td>1363.71</td><td>1301.89</td></tr>
-<tr><td>Warm ms/block</td><td>13.64</td><td>13.02</td></tr>
-<tr><td>Warm MGas/s</td><td>2180.12</td><td>2283.64</td></tr>
-<tr><td>Warm tx/s</td><td>21676</td><td>22705</td></tr>
+<tr><td>Cold total (ms)</td><td>1330.05</td><td>1303.90</td></tr>
+<tr><td>Warm median (ms)</td><td>1328.51</td><td>1296.10</td></tr>
+<tr><td>Warm ms/block</td><td>13.29</td><td>12.96</td></tr>
+<tr><td>Warm MGas/s</td><td>2237.88</td><td>2293.84</td></tr>
+<tr><td>Warm tx/s</td><td>22250</td><td>22807</td></tr>
 <tr><td>Exact receipts</td><td>29560/29560</td><td>29560/29560</td></tr>
 </tbody></table>
 <h2>Warm per-transaction median</h2>
 <table><thead><tr><th>Workload</th><th>evm2 stable</th><th>evm2 nightly</th></tr></thead><tbody>
-<tr><td>snailtracer</td><td>48.00 ms</td><td>45.34 ms</td></tr>
-<tr><td>erc20_transfer</td><td>6.39 ms</td><td>6.28 ms</td></tr>
-<tr><td>hash_10k</td><td>3.85 ms</td><td>3.83 ms</td></tr>
-<tr><td>fibonacci</td><td>21.98 µs</td><td>20.34 µs</td></tr>
-<tr><td>factorial</td><td>28.15 µs</td><td>24.58 µs</td></tr>
-<tr><td>bswap64</td><td>1.30 µs</td><td>1.33 µs</td></tr>
-<tr><td>counter</td><td>1.30 µs</td><td>1.32 µs</td></tr>
-<tr><td>weth</td><td>2.79 µs</td><td>2.71 µs</td></tr>
-<tr><td>usdc_proxy</td><td>1.49 µs</td><td>1.53 µs</td></tr>
-<tr><td>fiat_token</td><td>1.28 µs</td><td>1.29 µs</td></tr>
-<tr><td>uniswap_v2_pair</td><td>1.44 µs</td><td>1.38 µs</td></tr>
-<tr><td>uniswap_v3_pool</td><td>17.44 µs</td><td>17.13 µs</td></tr>
-<tr><td>seaport</td><td>1.63 µs</td><td>1.64 µs</td></tr>
-<tr><td>curve_stableswap</td><td>58.91 µs</td><td>56.30 µs</td></tr>
-<tr><td>burntpix</td><td>38.16 ms</td><td>36.65 ms</td></tr>
-<tr><td>push0_proxy</td><td>1.39 µs</td><td>1.42 µs</td></tr>
-<tr><td>precompile_ecrecover</td><td>34.97 µs</td><td>35.01 µs</td></tr>
-<tr><td>precompile_sha256</td><td>1.32 µs</td><td>1.33 µs</td></tr>
+<tr><td>snailtracer</td><td>47.56 ms</td><td>44.73 ms</td></tr>
+<tr><td>erc20_transfer</td><td>6.32 ms</td><td>6.25 ms</td></tr>
+<tr><td>hash_10k</td><td>3.89 ms</td><td>3.88 ms</td></tr>
+<tr><td>fibonacci</td><td>22.72 µs</td><td>21.33 µs</td></tr>
+<tr><td>factorial</td><td>30.11 µs</td><td>26.47 µs</td></tr>
+<tr><td>bswap64</td><td>1.02 µs</td><td>1.05 µs</td></tr>
+<tr><td>counter</td><td>770 ns</td><td>835 ns</td></tr>
+<tr><td>weth</td><td>2.23 µs</td><td>2.42 µs</td></tr>
+<tr><td>usdc_proxy</td><td>945 ns</td><td>990 ns</td></tr>
+<tr><td>fiat_token</td><td>815 ns</td><td>865 ns</td></tr>
+<tr><td>uniswap_v2_pair</td><td>891 ns</td><td>930 ns</td></tr>
+<tr><td>uniswap_v3_pool</td><td>15.48 µs</td><td>15.57 µs</td></tr>
+<tr><td>seaport</td><td>1.16 µs</td><td>1.17 µs</td></tr>
+<tr><td>curve_stableswap</td><td>61.49 µs</td><td>55.46 µs</td></tr>
+<tr><td>burntpix</td><td>37.47 ms</td><td>34.06 ms</td></tr>
+<tr><td>push0_proxy</td><td>721 ns</td><td>775 ns</td></tr>
+<tr><td>precompile_ecrecover</td><td>34.67 µs</td><td>34.65 µs</td></tr>
+<tr><td>precompile_sha256</td><td>1.08 µs</td><td>1.08 µs</td></tr>
 <tr><td>precompile_modexp</td><td>1.24 ms</td><td>1.24 ms</td></tr>
-<tr><td>precompile_bn254_pairing</td><td>635.30 µs</td><td>635.04 µs</td></tr>
-<tr><td>precompile_bls12_381</td><td>4.34 µs</td><td>4.33 µs</td></tr>
-<tr><td>precompile_kzg</td><td>827.54 µs</td><td>827.50 µs</td></tr>
-<tr><td>precompile_p256verify</td><td>48.71 µs</td><td>48.68 µs</td></tr>
-<tr><td>onchain_lm_v2</td><td>261.71 ms</td><td>264.06 ms</td></tr>
-<tr><td>aggregation_router_v6</td><td>173.05 µs</td><td>170.90 µs</td></tr>
-<tr><td>universal_router</td><td>53.66 µs</td><td>52.47 µs</td></tr>
-<tr><td>entry_point_v0_7</td><td>187.47 µs</td><td>188.31 µs</td></tr>
-<tr><td>curve_tricrypto2</td><td>50.06 µs</td><td>51.38 µs</td></tr>
-<tr><td>balancer_vault</td><td>50.00 µs</td><td>49.00 µs</td></tr>
-<tr><td>succinct_staking</td><td>10.15 µs</td><td>9.81 µs</td></tr>
-<tr><td>uniswap_v4_pool_manager</td><td>11.41 µs</td><td>11.35 µs</td></tr>
-<tr><td>curve_3pool</td><td>19.49 µs</td><td>20.79 µs</td></tr>
-<tr><td>usdt</td><td>5.06 µs</td><td>4.96 µs</td></tr>
-<tr><td>univ2_router</td><td>1.45 µs</td><td>1.55 µs</td></tr>
-<tr><td>airdrop</td><td>1.35 µs</td><td>1.36 µs</td></tr>
-<tr><td>bswap64_opt</td><td>1.37 µs</td><td>1.31 µs</td></tr>
-<tr><td>loop_arithmetic</td><td>114.39 µs</td><td>116.26 µs</td></tr>
-<tr><td>loop_memory</td><td>56.50 µs</td><td>51.74 µs</td></tr>
-<tr><td>loop_storage</td><td>76.24 µs</td><td>73.74 µs</td></tr>
-<tr><td>loop_staticcall</td><td>55.68 µs</td><td>53.16 µs</td></tr>
-<tr><td>cold_large_contract</td><td>985 ns</td><td>960 ns</td></tr>
-<tr><td>loop_keccak_unique</td><td>704.50 µs</td><td>711.37 µs</td></tr>
-<tr><td>loop_transient_storage</td><td>135.53 µs</td><td>152.12 µs</td></tr>
-<tr><td>deep_call_revert</td><td>71.36 µs</td><td>68.31 µs</td></tr>
-<tr><td>loop_create2_deploy</td><td>66.81 µs</td><td>64.93 µs</td></tr>
+<tr><td>precompile_bn254_pairing</td><td>634.84 µs</td><td>632.82 µs</td></tr>
+<tr><td>precompile_bls12_381</td><td>2.28 µs</td><td>2.29 µs</td></tr>
+<tr><td>precompile_kzg</td><td>821.21 µs</td><td>820.53 µs</td></tr>
+<tr><td>precompile_p256verify</td><td>48.15 µs</td><td>48.19 µs</td></tr>
+<tr><td>onchain_lm_v2</td><td>341.71 ms</td><td>335.00 ms</td></tr>
+<tr><td>aggregation_router_v6</td><td>158.24 µs</td><td>154.81 µs</td></tr>
+<tr><td>universal_router</td><td>49.42 µs</td><td>48.27 µs</td></tr>
+<tr><td>entry_point_v0_7</td><td>178.50 µs</td><td>180.03 µs</td></tr>
+<tr><td>curve_tricrypto2</td><td>43.08 µs</td><td>48.45 µs</td></tr>
+<tr><td>balancer_vault</td><td>45.23 µs</td><td>45.27 µs</td></tr>
+<tr><td>succinct_staking</td><td>7.68 µs</td><td>8.40 µs</td></tr>
+<tr><td>uniswap_v4_pool_manager</td><td>9.70 µs</td><td>10.03 µs</td></tr>
+<tr><td>curve_3pool</td><td>17.80 µs</td><td>19.46 µs</td></tr>
+<tr><td>usdt</td><td>3.49 µs</td><td>3.44 µs</td></tr>
+<tr><td>univ2_router</td><td>1.11 µs</td><td>1.14 µs</td></tr>
+<tr><td>airdrop</td><td>810 ns</td><td>870 ns</td></tr>
+<tr><td>bswap64_opt</td><td>985 ns</td><td>970 ns</td></tr>
+<tr><td>loop_arithmetic</td><td>112.20 µs</td><td>113.93 µs</td></tr>
+<tr><td>loop_memory</td><td>66.07 µs</td><td>62.95 µs</td></tr>
+<tr><td>loop_storage</td><td>46.57 µs</td><td>45.47 µs</td></tr>
+<tr><td>loop_staticcall</td><td>53.35 µs</td><td>51.89 µs</td></tr>
+<tr><td>cold_large_contract</td><td>570 ns</td><td>611 ns</td></tr>
+<tr><td>loop_keccak_unique</td><td>711.29 µs</td><td>711.71 µs</td></tr>
+<tr><td>loop_transient_storage</td><td>144.63 µs</td><td>130.96 µs</td></tr>
+<tr><td>deep_call_revert</td><td>13.44 µs</td><td>13.36 µs</td></tr>
+<tr><td>loop_create2_deploy</td><td>51.23 µs</td><td>50.48 µs</td></tr>
 </tbody></table>
 <h2>Cold per-transaction median</h2>
 <table><thead><tr><th>Workload</th><th>evm2 stable</th><th>evm2 nightly</th></tr></thead><tbody>
-<tr><td>snailtracer</td><td>48.11 ms</td><td>45.11 ms</td></tr>
-<tr><td>erc20_transfer</td><td>7.14 ms</td><td>7.06 ms</td></tr>
-<tr><td>hash_10k</td><td>3.86 ms</td><td>3.82 ms</td></tr>
-<tr><td>fibonacci</td><td>22.53 µs</td><td>20.73 µs</td></tr>
-<tr><td>factorial</td><td>27.81 µs</td><td>25.05 µs</td></tr>
-<tr><td>bswap64</td><td>1.91 µs</td><td>1.78 µs</td></tr>
-<tr><td>counter</td><td>1.69 µs</td><td>1.79 µs</td></tr>
-<tr><td>weth</td><td>3.55 µs</td><td>3.55 µs</td></tr>
-<tr><td>usdc_proxy</td><td>2.15 µs</td><td>2.18 µs</td></tr>
-<tr><td>fiat_token</td><td>4.04 µs</td><td>4.16 µs</td></tr>
-<tr><td>uniswap_v2_pair</td><td>2.91 µs</td><td>3.07 µs</td></tr>
-<tr><td>uniswap_v3_pool</td><td>21.98 µs</td><td>23.34 µs</td></tr>
-<tr><td>seaport</td><td>5.16 µs</td><td>5.10 µs</td></tr>
-<tr><td>curve_stableswap</td><td>62.47 µs</td><td>59.33 µs</td></tr>
-<tr><td>burntpix</td><td>39.06 ms</td><td>36.37 ms</td></tr>
-<tr><td>push0_proxy</td><td>1.87 µs</td><td>1.85 µs</td></tr>
-<tr><td>precompile_ecrecover</td><td>35.31 µs</td><td>35.24 µs</td></tr>
-<tr><td>precompile_sha256</td><td>1.63 µs</td><td>1.57 µs</td></tr>
-<tr><td>precompile_modexp</td><td>1.24 ms</td><td>1.25 ms</td></tr>
-<tr><td>precompile_bn254_pairing</td><td>634.40 µs</td><td>636.43 µs</td></tr>
-<tr><td>precompile_bls12_381</td><td>4.55 µs</td><td>4.63 µs</td></tr>
-<tr><td>precompile_kzg</td><td>826.98 µs</td><td>827.43 µs</td></tr>
-<tr><td>precompile_p256verify</td><td>49.00 µs</td><td>49.02 µs</td></tr>
-<tr><td>onchain_lm_v2</td><td>263.37 ms</td><td>259.53 ms</td></tr>
-<tr><td>aggregation_router_v6</td><td>206.50 µs</td><td>203.47 µs</td></tr>
-<tr><td>universal_router</td><td>69.62 µs</td><td>65.39 µs</td></tr>
-<tr><td>entry_point_v0_7</td><td>199.17 µs</td><td>204.21 µs</td></tr>
-<tr><td>curve_tricrypto2</td><td>57.49 µs</td><td>58.88 µs</td></tr>
-<tr><td>balancer_vault</td><td>56.25 µs</td><td>56.10 µs</td></tr>
-<tr><td>succinct_staking</td><td>19.21 µs</td><td>19.30 µs</td></tr>
-<tr><td>uniswap_v4_pool_manager</td><td>16.13 µs</td><td>15.89 µs</td></tr>
-<tr><td>curve_3pool</td><td>24.35 µs</td><td>24.68 µs</td></tr>
-<tr><td>usdt</td><td>6.70 µs</td><td>6.66 µs</td></tr>
-<tr><td>univ2_router</td><td>4.17 µs</td><td>4.38 µs</td></tr>
-<tr><td>airdrop</td><td>2.35 µs</td><td>2.40 µs</td></tr>
-<tr><td>bswap64_opt</td><td>1.80 µs</td><td>1.81 µs</td></tr>
-<tr><td>loop_arithmetic</td><td>111.56 µs</td><td>132.25 µs</td></tr>
-<tr><td>loop_memory</td><td>52.35 µs</td><td>50.17 µs</td></tr>
-<tr><td>loop_storage</td><td>79.84 µs</td><td>76.04 µs</td></tr>
-<tr><td>loop_staticcall</td><td>56.72 µs</td><td>53.87 µs</td></tr>
-<tr><td>cold_large_contract</td><td>3.30 µs</td><td>3.29 µs</td></tr>
-<tr><td>loop_keccak_unique</td><td>683.79 µs</td><td>690.49 µs</td></tr>
-<tr><td>loop_transient_storage</td><td>128.45 µs</td><td>131.93 µs</td></tr>
-<tr><td>deep_call_revert</td><td>83.84 µs</td><td>79.67 µs</td></tr>
-<tr><td>loop_create2_deploy</td><td>65.90 µs</td><td>63.99 µs</td></tr>
+<tr><td>snailtracer</td><td>48.11 ms</td><td>45.39 ms</td></tr>
+<tr><td>erc20_transfer</td><td>6.40 ms</td><td>6.29 ms</td></tr>
+<tr><td>hash_10k</td><td>3.87 ms</td><td>3.86 ms</td></tr>
+<tr><td>fibonacci</td><td>21.74 µs</td><td>20.42 µs</td></tr>
+<tr><td>factorial</td><td>27.97 µs</td><td>24.78 µs</td></tr>
+<tr><td>bswap64</td><td>1.51 µs</td><td>1.45 µs</td></tr>
+<tr><td>counter</td><td>1.36 µs</td><td>1.41 µs</td></tr>
+<tr><td>weth</td><td>3.06 µs</td><td>3.20 µs</td></tr>
+<tr><td>usdc_proxy</td><td>1.80 µs</td><td>1.82 µs</td></tr>
+<tr><td>fiat_token</td><td>3.70 µs</td><td>3.71 µs</td></tr>
+<tr><td>uniswap_v2_pair</td><td>2.66 µs</td><td>2.63 µs</td></tr>
+<tr><td>uniswap_v3_pool</td><td>20.12 µs</td><td>20.34 µs</td></tr>
+<tr><td>seaport</td><td>4.54 µs</td><td>4.51 µs</td></tr>
+<tr><td>curve_stableswap</td><td>65.05 µs</td><td>59.41 µs</td></tr>
+<tr><td>burntpix</td><td>38.20 ms</td><td>34.94 ms</td></tr>
+<tr><td>push0_proxy</td><td>1.49 µs</td><td>1.48 µs</td></tr>
+<tr><td>precompile_ecrecover</td><td>34.99 µs</td><td>34.99 µs</td></tr>
+<tr><td>precompile_sha256</td><td>1.42 µs</td><td>1.36 µs</td></tr>
+<tr><td>precompile_modexp</td><td>1.24 ms</td><td>1.24 ms</td></tr>
+<tr><td>precompile_bn254_pairing</td><td>635.18 µs</td><td>634.38 µs</td></tr>
+<tr><td>precompile_bls12_381</td><td>2.59 µs</td><td>2.60 µs</td></tr>
+<tr><td>precompile_kzg</td><td>821.80 µs</td><td>822.82 µs</td></tr>
+<tr><td>precompile_p256verify</td><td>48.79 µs</td><td>48.54 µs</td></tr>
+<tr><td>onchain_lm_v2</td><td>268.07 ms</td><td>244.58 ms</td></tr>
+<tr><td>aggregation_router_v6</td><td>182.22 µs</td><td>180.05 µs</td></tr>
+<tr><td>universal_router</td><td>57.39 µs</td><td>56.57 µs</td></tr>
+<tr><td>entry_point_v0_7</td><td>189.46 µs</td><td>192.38 µs</td></tr>
+<tr><td>curve_tricrypto2</td><td>50.87 µs</td><td>55.79 µs</td></tr>
+<tr><td>balancer_vault</td><td>52.43 µs</td><td>53.10 µs</td></tr>
+<tr><td>succinct_staking</td><td>15.58 µs</td><td>16.09 µs</td></tr>
+<tr><td>uniswap_v4_pool_manager</td><td>14.09 µs</td><td>14.63 µs</td></tr>
+<tr><td>curve_3pool</td><td>21.59 µs</td><td>23.38 µs</td></tr>
+<tr><td>usdt</td><td>5.97 µs</td><td>6.03 µs</td></tr>
+<tr><td>univ2_router</td><td>3.67 µs</td><td>3.71 µs</td></tr>
+<tr><td>airdrop</td><td>2.04 µs</td><td>2.07 µs</td></tr>
+<tr><td>bswap64_opt</td><td>1.46 µs</td><td>1.37 µs</td></tr>
+<tr><td>loop_arithmetic</td><td>113.12 µs</td><td>113.31 µs</td></tr>
+<tr><td>loop_memory</td><td>51.32 µs</td><td>48.81 µs</td></tr>
+<tr><td>loop_storage</td><td>54.94 µs</td><td>54.97 µs</td></tr>
+<tr><td>loop_staticcall</td><td>53.60 µs</td><td>51.31 µs</td></tr>
+<tr><td>cold_large_contract</td><td>2.80 µs</td><td>2.88 µs</td></tr>
+<tr><td>loop_keccak_unique</td><td>695.41 µs</td><td>703.51 µs</td></tr>
+<tr><td>loop_transient_storage</td><td>139.52 µs</td><td>142.08 µs</td></tr>
+<tr><td>deep_call_revert</td><td>20.80 µs</td><td>20.48 µs</td></tr>
+<tr><td>loop_create2_deploy</td><td>56.77 µs</td><td>56.16 µs</td></tr>
 </tbody></table>
 <h2>Build provenance</h2>
 <table><thead><tr><th>Suite</th><th>Interpreter</th><th>Toolchain</th><th>Compiler</th><th>Dispatch cfg</th><th>Binary SHA-256</th></tr></thead><tbody>
-<tr><td>compare</td><td>evm2 stable</td><td>1.100.1</td><td>rustc 1.100.1 (20ddd0171 2026-11-25)</td><td>dispatch_match</td><td>b2a33e3ce62046136b0498b05f93ee22c5dc821f7a87943fb255fec53d126647</td></tr>
-<tr><td>compare</td><td>evm2 nightly</td><td>nightly-2026-12-03</td><td>rustc 1.102.0-nightly (064405c5f 2026-12-02)</td><td>tco</td><td>60a0d6918e33b168b1ae680d366b66961189ac1894c95d2973a5221f0801e184</td></tr>
-<tr><td>blocks</td><td>evm2 stable</td><td>1.100.1</td><td>rustc 1.100.1 (20ddd0171 2026-11-25)</td><td>dispatch_match</td><td>d6437a5246ec85f013b7bfa51ceab8b0a6d65e374ca159c1f0d90d775f6c9021</td></tr>
-<tr><td>blocks</td><td>evm2 nightly</td><td>nightly-2026-12-03</td><td>rustc 1.102.0-nightly (064405c5f 2026-12-02)</td><td>tco</td><td>2445016a53027d6f02a5f7c09b8202da9192a2f7f2e2e8798ed57adf6fb56036</td></tr>
+<tr><td>compare</td><td>evm2 stable</td><td>1.100.1</td><td>rustc 1.100.1 (20ddd0171 2026-11-25)</td><td>dispatch_match</td><td>d36c0373b1db81408ff87122bfc68cc0668f39686793df38baea20e8a16321a1</td></tr>
+<tr><td>compare</td><td>evm2 nightly</td><td>nightly-2026-12-03</td><td>rustc 1.102.0-nightly (064405c5f 2026-12-02)</td><td>tco</td><td>cb0e591f6fd253b187501e94bebef415c2b3bee1dbc19693eb300fd75f9907b7</td></tr>
+<tr><td>blocks</td><td>evm2 stable</td><td>1.100.1</td><td>rustc 1.100.1 (20ddd0171 2026-11-25)</td><td>dispatch_match</td><td>7cf603007af0a84c42e8f1b5be1f6d38076ac2b79e58bf2f5b22be31963cdcd6</td></tr>
+<tr><td>blocks</td><td>evm2 nightly</td><td>nightly-2026-12-03</td><td>rustc 1.102.0-nightly (064405c5f 2026-12-02)</td><td>tco</td><td>6e5885a33973b088a722cc78f91ef15f17af6c9d41e857ea6277a201ae4f4bb5</td></tr>
 </tbody></table>
 <h2>Raw evidence</h2>
 <table><thead><tr><th>File</th><th>SHA-256 (gzip file)</th><th>SHA-256 (decompressed)</th></tr></thead><tbody>
-<tr><td><a href="evm2-evidence/env.json.gz">env.json.gz</a></td><td>d47a1113ad6a09964546695c89119071dc2e6dee74b57f49973adb2435badca4</td><td>3176ffeef9edda38ded3d999c014c7fbf3adc7637252b1c4df5d4039925511c5</td></tr>
-<tr><td><a href="evm2-evidence/compare.jsonl.gz">compare.jsonl.gz</a></td><td>cd4b423dfbce5f662389f08d4073c296dc9cbe7f36607213c3fcc60bbc956118</td><td>d10c667a62d55469460073e51a4f65405bcb3392015d2b527c4be5593c15eb14</td></tr>
-<tr><td><a href="evm2-evidence/blocks.jsonl.gz">blocks.jsonl.gz</a></td><td>12d8df7233900c2d72b2c94b72d9163684a715a13bf28a60e2664312e197c959</td><td>cb0e1f912f6885b3b7a632f66e3ec61d8b6e22d0a89b812784c5af3b3047dac4</td></tr>
-<tr><td><a href="evm2-evidence/provenance.json.gz">provenance.json.gz</a></td><td>a511dff09df21b0a17dc7094b235a46a8c88aa95779415898add1f5d10d2cd65</td><td>31e8ef09758d3c7b4216e7d26e98cdf6a85620e9273b14e9b6d9203b3f55a468</td></tr>
+<tr><td><a href="evm2-evidence/env.json.gz">env.json.gz</a></td><td>06deaa5cd46c5a2e2096f9058bddd4ef57dd7ce0b0a255a1b95c4d11e9c20b34</td><td>b12766c3ea35df4cf0cc8745c692bb25513311c894469ef993553923aceffe7e</td></tr>
+<tr><td><a href="evm2-evidence/compare.jsonl.gz">compare.jsonl.gz</a></td><td>3f26d75777302d6dbc73b59fcca511b03b4d60a4bcb3f5f994315b0380faee86</td><td>02cc22ce5eb61ec17b3eae310b108146f6671daffe8ac91f82521daf40938809</td></tr>
+<tr><td><a href="evm2-evidence/blocks.jsonl.gz">blocks.jsonl.gz</a></td><td>b0bc4f919e7f36dc73a490308981d19e533d2ce4399bc917bed448fe5e381cfe</td><td>76ca9df08c56d0797587c6cb4014b2c6b7dc64723acd2242bba50363827f77bd</td></tr>
+<tr><td><a href="evm2-evidence/provenance.json.gz">provenance.json.gz</a></td><td>be6ae62f79b2ef96eb89e7b41e0d9f61dbee8b8605211d14c4118721fd980338</td><td>75e6426314e75ec060ab9927c7bd9debdb89109fc3e1ae6291f721605ae427a9</td></tr>
 </tbody></table>
 </main></body></html>

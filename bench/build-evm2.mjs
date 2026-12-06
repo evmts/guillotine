@@ -42,8 +42,9 @@ function build(suite, runner, spec) {
   if (!hostTarget) throw new Error("rustc did not identify its native target");
   const nativeTargetCfgs = run([compiler, "--print", "cfg", "-C", "target-cpu=native"]).trim().split("\n");
   const metadata = JSON.parse(run(["cargo", "metadata", "--locked", "--format-version", "1", "--manifest-path", manifest]));
+  const featureArgs = spec.variant === "nightly" ? ["--features", "nightly"] : [];
   const messages = run([
-    "cargo", "build", "--locked", "--release", "--no-default-features", "--manifest-path", manifest,
+    "cargo", "build", "--locked", "--release", "--no-default-features", ...featureArgs, "--manifest-path", manifest,
     "--target", hostTarget, "--target-dir", target, "--message-format=json-render-diagnostics",
     "--config", "profile.release.opt-level=3", "--config", 'profile.release.lto="fat"',
     "--config", "profile.release.codegen-units=1", "--config", 'profile.release.panic="abort"',

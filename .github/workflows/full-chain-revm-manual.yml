@@ -28,6 +28,8 @@ jobs:
     timeout-minutes: 2880
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Verify manual gate and run full-chain revm replay
         env:
           CONFIRM_FULL_CHAIN_REPLAY: "1"

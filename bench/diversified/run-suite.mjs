@@ -17,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { assertDistinctBinaries, pairBinaries } from "../evm2.mjs";
 
 const ROOT = import.meta.dirname;
 const REPO_ROOT = path.resolve(ROOT, "../..");
@@ -56,14 +57,21 @@ fs.mkdirSync(opts.outDir, { recursive: true });
 
 function discoverEngines() {
   const gBin = path.join(REPO_ROOT, "zig-out/bin/guillotine-compare");
+  const [stableSpec, nightlySpec] = pairBinaries("compare", COMPARE_BIN);
+  const stableBin = fs.existsSync(stableSpec.bin)
+    ? stableSpec.bin
+    : path.join(COMPARE_BIN, "compare-evm2");
+  const nightlyBin = fs.existsSync(nightlySpec.bin)
+    ? nightlySpec.bin
+    : path.join(COMPARE_BIN, "compare-evm2-tco");
   const candidates = [
     { id: "guillotine", bin: gBin, engineArg: "guillotine", defaultMode: "warm" },
     { id: "guillotine-nofusion", bin: gBin, engineArg: "guillotine-nofusion", defaultMode: "warm" },
     { id: "guillotine-jit", bin: gBin, engineArg: "guillotine-jit", defaultMode: "jit" },
     { id: "revm", bin: path.join(COMPARE_BIN, "compare-revm"), engineArg: "revm", defaultMode: "warm" },
-    { id: "evm2", bin: path.join(COMPARE_BIN, "compare-evm2"), engineArg: "evm2", defaultMode: "warm" },
-    { id: "evm2-tco", bin: path.join(COMPARE_BIN, "compare-evm2-tco"), engineArg: "evm2-tco", defaultMode: "warm" },
-    { id: "evm2-nightly", bin: path.join(COMPARE_BIN, "compare-evm2-nightly"), engineArg: "evm2-nightly", defaultMode: "warm" },
+    { id: "evm2", bin: stableBin, engineArg: "evm2", defaultMode: "warm" },
+    { id: "evm2-tco", bin: nightlyBin, engineArg: "evm2-nightly", defaultMode: "warm" },
+    { id: "evm2-jit", bin: path.join(COMPARE_BIN, "compare-evm2-jit"), engineArg: "evm2-jit", defaultMode: "jit" },
     { id: "evmone-advanced", bin: path.join(COMPARE_BIN, "compare-evmone"), engineArg: "evmone-advanced", defaultMode: "warm" },
     { id: "evmone-baseline", bin: path.join(COMPARE_BIN, "compare-evmone"), engineArg: "evmone-baseline", defaultMode: "warm" },
     { id: "ethrex-levm", bin: path.join(COMPARE_BIN, "compare-ethrex"), engineArg: "ethrex-levm", defaultMode: "warm" },
@@ -74,6 +82,10 @@ function discoverEngines() {
   if (opts.engines) {
     const wanted = new Set(opts.engines);
     avail = avail.filter((e) => wanted.has(e.id));
+  }
+  const evm2Pair = avail.filter((e) => e.id === "evm2" || e.id === "evm2-tco");
+  if (evm2Pair.length === 2) {
+    assertDistinctBinaries(evm2Pair);
   }
   return avail;
 }

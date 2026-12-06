@@ -1,3 +1,6 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod replay;
 
 use alloy_consensus::{
@@ -15,12 +18,31 @@ use evm2::{
     env::BlockEnvExt,
     ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
     evm::{
-        AccountInfo, BEACON_ROOTS_ADDRESS, DynDatabase, HISTORY_STORAGE_ADDRESS, InMemoryDB,
-        SystemTx,
+        AccountInfo, BEACON_ROOTS_ADDRESS, DynDatabase, EmptyDB, HISTORY_STORAGE_ADDRESS, SystemTx,
     },
 };
-use replay::{Account, Block, Bundle, Replay, Result, Slot, Transaction};
+use replay::{Account, Block, Bundle, EngineOpts, Replay, Result, Slot, Transaction};
 use std::rc::Rc;
+
+#[cfg(feature = "jit")]
+use alloy_primitives::map::B256Map;
+#[cfg(feature = "jit")]
+use evm2::{
+    InterpreterRunner,
+    interpreter::{InstrStop, Interpreter},
+};
+#[cfg(feature = "jit")]
+use evm2_jit_context::{EvmCompilerFn, can_run_compiled};
+#[cfg(feature = "jit")]
+use evm2_jit_runtime::{
+    EvmCompiler, OptimizationLevel,
+    evm2_evm::JitInterpreterRunner,
+    runtime::{JitBackend, RuntimeConfig, RuntimeTuning},
+};
+#[cfg(feature = "jit")]
+use serde::Deserialize;
+#[cfg(feature = "jit")]
+use std::{collections::HashSet, fs, sync::Arc};
 
 const SPEC: SpecId = SpecId::OSAKA;
 
@@ -152,6 +174,55 @@ fn bytecodes(raw_codes: &[Bytes]) -> Rc<[(B256, Bytecode)]> {
         .collect()
 }
 
+#[cfg(feature = "jit")]
+#[derive(Deserialize)]
+struct UltraRealisticContract {
+    address: Address,
+}
+
+#[cfg(feature = "jit")]
+#[derive(Deserialize)]
+struct UltraRealisticList {
+    contracts: Vec<UltraRealisticContract>,
+}
+
+#[cfg(feature = "jit")]
+#[derive(Clone, Debug)]
+struct AotJitRunner {
+    functions: Arc<B256Map<EvmCompilerFn>>,
+    fallback: Option<JitInterpreterRunner>,
+}
+
+#[cfg(feature = "jit")]
+impl InterpreterRunner<BaseEvmTypes> for AotJitRunner {
+    fn run<'frame, 'host>(
+        &self,
+        interpreter: &mut Interpreter<'frame, 'host, BaseEvmTypes>,
+        host: &mut Evm<'host, BaseEvmTypes>,
+    ) -> Option<InstrStop> {
+        if can_run_compiled(interpreter) {
+            if let Some(&func) = self.functions.get(&interpreter.original_bytecode_hash()) {
+                interpreter.prepare_run(host);
+                return Some(unsafe { func.call_with_interpreter(interpreter) });
+            }
+        }
+        self.fallback
+            .as_ref()
+            .and_then(|runner| runner.run(interpreter, host))
+    }
+}
+
+#[cfg(feature = "jit")]
+fn parse_jit_opt(s: &str) -> OptimizationLevel {
+    match s {
+        "none" | "0" => OptimizationLevel::None,
+        "less" | "1" => OptimizationLevel::Less,
+        "default" | "2" => OptimizationLevel::Default,
+        "aggressive" | "3" => OptimizationLevel::Aggressive,
+        other => panic!("unknown --jit-opt: {other}"),
+    }
+}
+
 struct Engine {
     evm: Evm<'static, BaseEvmTypes>,
     blocks: Rc<[PreparedBlock]>,
@@ -246,7 +317,7 @@ impl Replay for Engine {
     }
 }
 
-fn prepare(bundle: &Bundle) -> Result<impl FnMut(bool) -> Engine + use<>> {
+fn prepare(bundle: &Bundle, opts: &EngineOpts) -> Result<impl FnMut(bool) -> Engine + use<>> {
     let blocks: Rc<[PreparedBlock]> = bundle
         .blocks
         .iter()
@@ -254,28 +325,146 @@ fn prepare(bundle: &Bundle) -> Result<impl FnMut(bool) -> Engine + use<>> {
         .collect::<Result<_>>()?;
     let discovery_codes = bytecodes(&bundle.codes);
     let timed_codes = bytecodes(&bundle.codes);
-    let mut db = InMemoryDB::default();
-    for (&number, hash) in &bundle.ancestor_hashes {
-        db.insert_block_hash(&U256::from(number), hash);
+    let ancestor_hashes: Rc<[(U256, B256)]> = bundle
+        .ancestor_hashes
+        .iter()
+        .map(|(&number, &hash)| (U256::from(number), hash))
+        .collect();
+    let tx_registry = ethereum_tx_registry(SPEC);
+    let _ = Precompiles::<BaseEvmTypes>::base(SPEC);
+
+    #[cfg(not(feature = "jit"))]
+    if opts.jit || opts.ultrarealistic.is_some() {
+        return Err("JIT / Ultra-Realistic mode requires building blocks-evm2 with --features jit".into());
     }
-    Ok(move |discovery| Engine {
-        evm: Evm::new(
+
+    #[cfg(feature = "jit")]
+    let jit_backend: Option<JitBackend> = if opts.jit {
+        let mut tuning = RuntimeTuning::default();
+        tuning.jit_hot_threshold = opts.jit_threshold;
+        tuning.jit_worker_count = opts.jit_workers;
+        tuning.jit_opt_level = parse_jit_opt(&opts.jit_opt);
+        if let Some(max_bytes) = opts.jit_max_bytes {
+            tuning.jit_max_bytecode_len = max_bytes;
+        }
+        let config = RuntimeConfig {
+            enabled: true,
+            blocking: opts.jit_blocking,
+            single_error: true,
+            tuning,
+            ..Default::default()
+        }
+        .with_env_overrides()?;
+        Some(JitBackend::new(config)?)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "jit")]
+    let mut _aot_compiler_guard = None;
+    #[cfg(feature = "jit")]
+    let aot_functions: Option<Arc<B256Map<EvmCompilerFn>>> = if let Some(ref list_path) = opts.ultrarealistic {
+        let list: UltraRealisticList = serde_json::from_str(&fs::read_to_string(list_path)?)?;
+        let canonical: HashSet<Address> = list.contracts.into_iter().map(|c| c.address).collect();
+        let mut target_code_ids: HashSet<usize> = HashSet::new();
+        for acc in &bundle.accounts {
+            if acc.code_id != 0 && canonical.contains(&acc.address) {
+                target_code_ids.insert(acc.code_id);
+            }
+        }
+        let mut compiler = EvmCompiler::new_llvm(false)?;
+        compiler.set_opt_level(parse_jit_opt(&opts.jit_opt));
+        let mut funcs = B256Map::default();
+        let t0 = std::time::Instant::now();
+        for code_id in target_code_ids {
+            let raw = &bundle.codes[code_id];
+            if raw.is_empty() {
+                continue;
+            }
+            let (hash, _) = &timed_codes[code_id];
+            if funcs.contains_key(hash) {
+                continue;
+            }
+            let name = format!("aot_{hash:x}_{SPEC:?}");
+            match unsafe { compiler.jit(&name, raw.as_ref(), SPEC) } {
+                Ok(func) => {
+                    compiler.clear_ir()?;
+                    funcs.insert(*hash, func);
+                }
+                Err(err) => {
+                    eprintln!("ultra-realistic AOT skip {hash:x}: {err:?}");
+                    let _ = compiler.clear_ir();
+                }
+            }
+        }
+        eprintln!(
+            "evm2 ultra-realistic AOT: pre-compiled {} canonical contracts in {:.1} ms",
+            funcs.len(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        _aot_compiler_guard = Some(compiler);
+        Some(Arc::new(funcs))
+    } else {
+        None
+    };
+
+    Ok(move |discovery| {
+        #[cfg(feature = "jit")]
+        let _keep_alive = &_aot_compiler_guard;
+        // Overlay directly over EmptyDB (zero double-layer InMemoryDB indirection, -80 MiB RSS).
+        let mut evm = Evm::new(
             SPEC,
             blocks[0].env,
-            ethereum_tx_registry(SPEC),
-            db.clone(),
+            tx_registry.clone(),
+            EmptyDB::default(),
             Precompiles::base(SPEC),
-        ),
-        blocks: Rc::clone(&blocks),
-        // Each measured pass gets fresh state while reusing the cold pass's code analysis.
-        codes: Rc::clone(if discovery {
-            &discovery_codes
-        } else {
-            &timed_codes
-        }),
+        );
+        {
+            let overlay = evm.overlay_db_mut();
+            for &(number, hash) in ancestor_hashes.iter() {
+                overlay.insert_block_hash(&number, &hash);
+            }
+        }
+        #[cfg(feature = "jit")]
+        if !discovery {
+            match (&aot_functions, &jit_backend) {
+                (Some(funcs), Some(backend)) => {
+                    evm.set_interpreter_runner(AotJitRunner {
+                        functions: Arc::clone(funcs),
+                        fallback: Some(JitInterpreterRunner::new(backend.clone())),
+                    });
+                }
+                (Some(funcs), None) => {
+                    evm.set_interpreter_runner(AotJitRunner {
+                        functions: Arc::clone(funcs),
+                        fallback: None,
+                    });
+                }
+                (None, Some(backend)) => {
+                    evm.set_interpreter_runner(JitInterpreterRunner::new(backend.clone()));
+                }
+                (None, None) => {}
+            }
+        }
+        Engine {
+            evm,
+            blocks: Rc::clone(&blocks),
+            // Each measured pass gets fresh state while reusing the cold pass's code analysis.
+            codes: Rc::clone(if discovery {
+                &discovery_codes
+            } else {
+                &timed_codes
+            }),
+        }
     })
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "jit")]
+    if let std::ops::ControlFlow::Break(()) =
+        evm2_jit_runtime::runtime::maybe_run_jit_helper().map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
     replay::run("evm2", prepare)
 }

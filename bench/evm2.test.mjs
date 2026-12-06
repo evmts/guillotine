@@ -48,8 +48,8 @@ test("duplicate paths, hard links and copies cannot supply both variants", (t) =
 });
 
 test("Cargo must show the exact evm2 revision and the expected active dispatch cfg", () => {
-  const package_id = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#1.0.0";
-  const source = `git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#${stable.rev}`;
+  const package_id = "git+https://github.com/alloy-rs/evm2?rev=1f79389deb30#1.0.0";
+  const source = `git+https://github.com/alloy-rs/evm2?rev=1f79389deb30#${stable.rev}`;
   const metadata = { packages: [{ id: package_id, name: "evm2", source }] };
   const receipt = { reason: "build-script-executed", package_id, cfgs: ["dispatch_match"] };
   assert.deepEqual(verifyCargoDispatch(metadata, [receipt], stable), ["dispatch_match"]);
@@ -59,7 +59,7 @@ test("Cargo must show the exact evm2 revision and the expected active dispatch c
 });
 
 test("Cargo's resolved release profile must be opt-level 3 without debug assertions or overflow checks", () => {
-  const package_id = "git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#1.0.0";
+  const package_id = "git+https://github.com/alloy-rs/evm2?rev=1f79389deb30#1.0.0";
   const metadata = { packages: [{ id: package_id, name: "evm2" }] };
   const release = { opt_level: "3", debuginfo: 0, debug_assertions: false, overflow_checks: false, test: false };
   const messages = () => [

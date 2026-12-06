@@ -6,18 +6,31 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87" }
-evm2-jit-context = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87", optional = true }
-evm2-jit-llvm = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87", optional = true }
-evm2-jit-runtime = { git = "https://github.com/alloy-rs/evm2", rev = "3f3238d4ec87", optional = true, features = ["llvm"] }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30", default-features = false, features = [
+    "std",
+    "map-foldhash",
+    "parse",
+    "asm-keccak",
+    "gmp",
+    "secp256k1",
+    "blst",
+    "bn254-mcl",
+    "p256-aws-lc-rs",
+] }
+evm2-jit-context = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30", optional = true }
+evm2-jit-llvm = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30", optional = true }
+evm2-jit-runtime = { git = "https://github.com/alloy-rs/evm2", rev = "1f79389deb30", optional = true, features = ["llvm", "asm-keccak"] }
 alloy-consensus = { version = "2", default-features = false }
-alloy-primitives = { version = "1.6", features = ["map-foldhash"] }
+alloy-primitives = { version = "1.6", features = ["map-foldhash", "asm-keccak"] }
+mimalloc = { version = "0.1", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
 
 [features]
 default = []
+nightly = ["evm2/nightly"]
+kc = ["alloy-primitives/keccak-cache-global"]
 jit = ["dep:evm2-jit-context", "dep:evm2-jit-llvm", "dep:evm2-jit-runtime"]
 
 [profile.release]

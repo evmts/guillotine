@@ -1,3 +1,6 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use evm2::{
@@ -5,7 +8,7 @@ use evm2::{
     bytecode::Bytecode,
     env::{BlockEnv, BlockEnvExt},
     ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
-    evm::{AccountInfo, InMemoryDB},
+    evm::{AccountInfo, EmptyDB, InMemoryDB},
 };
 use serde::Deserialize;
 use std::{env, fs, hint::black_box, time::Instant};
@@ -22,7 +25,10 @@ use evm2_jit_context::{EvmCompilerFn, can_run_compiled};
 #[cfg(feature = "jit")]
 use evm2_jit_runtime::{EvmCompiler, OptimizationLevel};
 #[cfg(feature = "jit")]
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Deserialize)]
 struct JsonBlock {
@@ -64,6 +70,14 @@ struct JsonWorkload {
     tx: JsonTx,
 }
 
+struct SeedAccount {
+    address: Address,
+    balance: U256,
+    nonce: u64,
+    raw_code: Bytes,
+    storage: Vec<(U256, U256)>,
+}
+
 struct Opts {
     workload: String,
     engine: String,
@@ -72,6 +86,8 @@ struct Opts {
     min_samples: usize,
     max_samples: usize,
     target_ms: u64,
+    tx_commit: bool,
+    jit_opt: String,
 }
 
 fn parse_args() -> Opts {
@@ -84,17 +100,53 @@ fn parse_args() -> Opts {
         min_samples: 15,
         max_samples: 200,
         target_ms: 1500,
+        tx_commit: false,
+        jit_opt: "default".into(),
     };
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--workload" => { i += 1; opts.workload = args[i].clone(); }
-            "--engine" => { i += 1; opts.engine = args[i].clone(); }
-            "--mode" => { i += 1; opts.mode = args[i].clone(); }
-            "--warmup" => { i += 1; opts.warmup = args[i].parse().unwrap(); }
-            "--min-samples" => { i += 1; opts.min_samples = args[i].parse().unwrap(); }
-            "--max-samples" => { i += 1; opts.max_samples = args[i].parse().unwrap(); }
-            "--target-ms" => { i += 1; opts.target_ms = args[i].parse().unwrap(); }
+            "--workload" => {
+                i += 1;
+                opts.workload = args[i].clone();
+            }
+            "--engine" => {
+                i += 1;
+                opts.engine = args[i].clone();
+            }
+            "--mode" => {
+                i += 1;
+                opts.mode = args[i].clone();
+            }
+            "--warmup" => {
+                i += 1;
+                opts.warmup = args[i].parse().unwrap();
+            }
+            "--min-samples" => {
+                i += 1;
+                opts.min_samples = args[i].parse().unwrap();
+            }
+            "--max-samples" => {
+                i += 1;
+                opts.max_samples = args[i].parse().unwrap();
+            }
+            "--iterations" => {
+                i += 1;
+                let n: usize = args[i].parse().unwrap();
+                opts.min_samples = n;
+                opts.max_samples = n;
+            }
+            "--target-ms" => {
+                i += 1;
+                opts.target_ms = args[i].parse().unwrap();
+            }
+            "--tx-commit" => {
+                opts.tx_commit = true;
+            }
+            "--jit-opt" => {
+                i += 1;
+                opts.jit_opt = args[i].clone();
+            }
             other => panic!("unknown arg: {other}"),
         }
         i += 1;
@@ -104,22 +156,37 @@ fn parse_args() -> Opts {
 }
 
 fn trim_hex(s: &str) -> &str {
-    s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim())
+    s.trim()
+        .strip_prefix("0x")
+        .or_else(|| s.trim().strip_prefix("0X"))
+        .unwrap_or(s.trim())
 }
 
 fn parse_u64(s: &str) -> u64 {
     let h = trim_hex(s);
-    if h.is_empty() { 0 } else { u64::from_str_radix(h, 16).unwrap() }
+    if h.is_empty() {
+        0
+    } else {
+        u64::from_str_radix(h, 16).unwrap()
+    }
 }
 
 fn parse_u128(s: &str) -> u128 {
     let h = trim_hex(s);
-    if h.is_empty() { 0 } else { u128::from_str_radix(h, 16).unwrap() }
+    if h.is_empty() {
+        0
+    } else {
+        u128::from_str_radix(h, 16).unwrap()
+    }
 }
 
 fn parse_u256(s: &str) -> U256 {
     let h = trim_hex(s);
-    if h.is_empty() { U256::ZERO } else { U256::from_str_radix(h, 16).unwrap() }
+    if h.is_empty() {
+        U256::ZERO
+    } else {
+        U256::from_str_radix(h, 16).unwrap()
+    }
 }
 
 fn parse_addr(s: &str) -> Address {
@@ -132,7 +199,11 @@ fn parse_b256(s: &str) -> B256 {
 
 fn parse_bytes(s: &str) -> Bytes {
     let h = trim_hex(s);
-    if h.is_empty() { Bytes::new() } else { Bytes::from(hex::decode(h).unwrap()) }
+    if h.is_empty() {
+        Bytes::new()
+    } else {
+        Bytes::from(hex::decode(h).unwrap())
+    }
 }
 
 fn parse_spec(s: &str) -> Option<SpecId> {
@@ -156,24 +227,56 @@ fn parse_spec(s: &str) -> Option<SpecId> {
     })
 }
 
-fn build_db(w: &JsonWorkload, preanalyze: bool) -> InMemoryDB {
+fn parse_accounts(w: &JsonWorkload) -> Vec<SeedAccount> {
+    w.accounts
+        .iter()
+        .map(|acc| SeedAccount {
+            address: parse_addr(&acc.address),
+            balance: parse_u256(&acc.balance),
+            nonce: acc.nonce,
+            raw_code: parse_bytes(&acc.code),
+            storage: acc
+                .storage
+                .iter()
+                .map(|[k, v]| (parse_u256(k), parse_u256(v)))
+                .collect(),
+        })
+        .collect()
+}
+
+fn build_db(accounts: &[SeedAccount], preanalyze: bool) -> InMemoryDB {
     let mut db = InMemoryDB::default();
-    for acc in &w.accounts {
-        let addr = parse_addr(&acc.address);
-        let code = parse_bytes(&acc.code);
-        let bytecode = Bytecode::from_stored(code);
+    for acc in accounts {
+        let bytecode = Bytecode::from_stored(acc.raw_code.clone());
         if preanalyze {
             let _ = bytecode.legacy_jump_table();
         }
         let mut info = AccountInfo::default().with_code(bytecode);
-        info.balance = parse_u256(&acc.balance);
+        info.balance = acc.balance;
         info.nonce = acc.nonce;
-        db.insert_account_info(&addr, info);
-        for [k, v] in &acc.storage {
-            db.insert_account_storage(&addr, &parse_u256(k), &parse_u256(v));
+        db.insert_account_info(&acc.address, info);
+        for &(k, v) in &acc.storage {
+            db.insert_account_storage(&acc.address, &k, &v);
         }
     }
     db
+}
+
+fn seed_overlay(evm: &mut Evm<'static, BaseEvmTypes>, accounts: &[SeedAccount], preanalyze: bool) {
+    let overlay = evm.overlay_db_mut();
+    for acc in accounts {
+        let bytecode = Bytecode::from_stored(acc.raw_code.clone());
+        if preanalyze {
+            let _ = bytecode.legacy_jump_table();
+        }
+        let mut info = AccountInfo::default().with_code(bytecode);
+        info.balance = acc.balance;
+        info.nonce = acc.nonce;
+        overlay.insert_account_info(&acc.address, info);
+        for &(k, v) in &acc.storage {
+            overlay.insert_account_storage(&acc.address, &k, &v);
+        }
+    }
 }
 
 fn build_block(w: &JsonWorkload) -> BlockEnv {
@@ -204,9 +307,40 @@ fn build_tx(w: &JsonWorkload) -> RecoveredTxEnvelope {
 }
 
 #[cfg(feature = "jit")]
+fn parse_jit_opt(s: &str) -> OptimizationLevel {
+    match s {
+        "none" | "0" => OptimizationLevel::None,
+        "less" | "1" => OptimizationLevel::Less,
+        "default" | "2" => OptimizationLevel::Default,
+        "aggressive" | "3" => OptimizationLevel::Aggressive,
+        other => panic!("unknown --jit-opt: {other}"),
+    }
+}
+
+#[cfg(feature = "jit")]
 #[derive(Clone, Debug)]
 struct FixedJitRunner {
+    single: Option<(B256, EvmCompilerFn)>,
     functions: Arc<B256Map<EvmCompilerFn>>,
+    native_hits: Arc<AtomicU64>,
+    fallback_hits: Arc<AtomicU64>,
+}
+
+#[cfg(feature = "jit")]
+impl FixedJitRunner {
+    fn new(functions: Arc<B256Map<EvmCompilerFn>>) -> Self {
+        let single = if functions.len() == 1 {
+            functions.iter().next().map(|(&h, &f)| (h, f))
+        } else {
+            None
+        };
+        Self {
+            single,
+            functions,
+            native_hits: Arc::new(AtomicU64::new(0)),
+            fallback_hits: Arc::new(AtomicU64::new(0)),
+        }
+    }
 }
 
 #[cfg(feature = "jit")]
@@ -217,9 +351,27 @@ impl InterpreterRunner<BaseEvmTypes> for FixedJitRunner {
         host: &mut Evm<'host, BaseEvmTypes>,
     ) -> Option<InstrStop> {
         if !can_run_compiled(interpreter) {
+            self.fallback_hits.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let func = *self.functions.get(&interpreter.original_bytecode_hash())?;
+        let hash = interpreter.original_bytecode_hash();
+        let func = if let Some((h, f)) = self.single {
+            if h == hash {
+                f
+            } else {
+                self.fallback_hits.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        } else {
+            match self.functions.get(&hash) {
+                Some(&f) => f,
+                None => {
+                    self.fallback_hits.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            }
+        };
+        self.native_hits.fetch_add(1, Ordering::Relaxed);
         interpreter.prepare_run(host);
         Some(unsafe { func.call_with_interpreter(interpreter) })
     }
@@ -259,7 +411,11 @@ fn emit_success(
     let iqr_ns = p75_ns - p25_ns;
     let p95_idx = ((n * 95 + 99) / 100).saturating_sub(1).min(n - 1);
     let p95_ns = sorted[p95_idx] as f64;
-    let mgas_per_sec = if median_ns > 0.0 { (gas_used as f64 * 1000.0) / median_ns } else { 0.0 };
+    let mgas_per_sec = if median_ns > 0.0 {
+        (gas_used as f64 * 1000.0) / median_ns
+    } else {
+        0.0
+    };
 
     let compile_json = match compile_ns {
         Some(v) => v.to_string(),
@@ -308,8 +464,13 @@ fn main() {
     let mut version = Version::new(spec);
     version.chain_id = parse_u64(&w.block.chain_id);
     let exec_cfg = ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(spec, version);
+    // Construct shared immutable TxRegistry once outside timing loops (TxRegistry is an Arc wrapper).
+    // Precompiles::base(spec) returns a borrowed static table (zero allocation).
+    let tx_registry = ethereum_tx_registry(spec);
+    let _ = Precompiles::<BaseEvmTypes>::base(spec); // warm OnceLock outside timer
     let block = build_block(&w);
     let tx = build_tx(&w);
+    let accounts = parse_accounts(&w);
     let is_cold = opts.mode == "cold";
     let is_init = opts.mode == "init";
     let is_jit = opts.engine == "evm2-jit" || opts.mode == "jit";
@@ -317,18 +478,32 @@ fn main() {
     if is_init {
         let warmups = opts.warmup.min(20);
         for _ in 0..warmups {
-            let db = build_db(&w, false);
-            let evm = Evm::<BaseEvmTypes>::new_with_execution_config(exec_cfg.clone(), spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
+            let evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                exec_cfg.clone(),
+                spec,
+                block,
+                tx_registry.clone(),
+                EmptyDB::default(),
+                Precompiles::base(spec),
+            );
             black_box(evm);
         }
         let mut samples = Vec::with_capacity(opts.max_samples);
         let target_ns = opts.target_ms * 1_000_000;
         let mut elapsed_ns: u64 = 0;
         while samples.len() < opts.max_samples {
-            if samples.len() >= opts.min_samples && elapsed_ns >= target_ns { break; }
-            let db = build_db(&w, false);
+            if samples.len() >= opts.min_samples && elapsed_ns >= target_ns {
+                break;
+            }
             let t0 = Instant::now();
-            let evm = Evm::<BaseEvmTypes>::new_with_execution_config(exec_cfg.clone(), spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
+            let evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                exec_cfg.clone(),
+                spec,
+                block,
+                tx_registry.clone(),
+                EmptyDB::default(),
+                Precompiles::base(spec),
+            );
             let dt = t0.elapsed().as_nanos() as u64;
             black_box(evm);
             samples.push(dt);
@@ -338,43 +513,44 @@ fn main() {
         return;
     }
 
-    let warm_db = build_db(&w, !is_cold);
-
     #[cfg(feature = "jit")]
     let mut _compiler_guard = None;
     #[cfg(feature = "jit")]
-    let mut jit_functions: Option<Arc<B256Map<EvmCompilerFn>>> = None;
+    let mut jit_runner: Option<FixedJitRunner> = None;
     let mut compile_ns: Option<u64> = None;
     let mut jit_compiled = false;
 
-    if is_jit {
+    if is_jit && !is_cold {
         #[cfg(feature = "jit")]
         {
+            let opt_level = parse_jit_opt(&opts.jit_opt);
             let mut compiler = EvmCompiler::new_llvm(false).expect("LLVM JIT init");
-            compiler.set_opt_level(OptimizationLevel::Default);
+            compiler.set_opt_level(opt_level);
             let mut funcs = B256Map::default();
             let t0 = Instant::now();
-            for acc in &w.accounts {
-                let code = parse_bytes(&acc.code);
-                if code.is_empty() {
+            for acc in &accounts {
+                if acc.raw_code.is_empty() {
                     continue;
                 }
-                let bc = Bytecode::from_stored(code.clone());
+                let bc = Bytecode::from_stored(acc.raw_code.clone());
                 let hash = bc.hash_slow();
                 if funcs.contains_key(&hash) {
                     continue;
                 }
                 let name = format!("contract_{hash:x}_{spec:?}");
-                let func = unsafe {
-                    compiler.jit(&name, code.as_ref(), spec).expect("evm2-jit compile")
-                };
-                compiler.clear_ir().expect("clear ir");
-                funcs.insert(hash, func);
+                match unsafe { compiler.jit(&name, acc.raw_code.as_ref(), spec) } {
+                    Ok(func) => {
+                        compiler.clear_ir().expect("clear ir");
+                        funcs.insert(hash, func);
+                    }
+                    Err(_) => {
+                        compiler.clear_ir().expect("clear ir");
+                    }
+                }
             }
             if !funcs.is_empty() {
                 compile_ns = Some(t0.elapsed().as_nanos() as u64);
-                jit_compiled = true;
-                jit_functions = Some(Arc::new(funcs));
+                jit_runner = Some(FixedJitRunner::new(Arc::new(funcs)));
                 _compiler_guard = Some(compiler);
             }
         }
@@ -385,44 +561,131 @@ fn main() {
         }
     }
 
-    let run_once = |cold: bool| -> Result<(bool, u64, Vec<u8>, u64), String> {
+    // Warm mode default: reuse a single Evm with EmptyDB overlay and call_tx() (eth_call-style
+    // zero-commit simulation), symmetric with Guillotine's reused `machine.simulate(call_params)`.
+    // Pass --tx-commit to time fresh-Evm + InMemoryDB::clone() + transact().map(ExecutedTx::commit).
+    let warm_commit_db = if !is_cold && opts.tx_commit {
+        Some(build_db(&accounts, true))
+    } else {
+        None
+    };
+
+    let mut warm_evm = if !is_cold && !opts.tx_commit {
+        let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+            exec_cfg.clone(),
+            spec,
+            block,
+            tx_registry.clone(),
+            EmptyDB::default(),
+            Precompiles::base(spec),
+        );
+        seed_overlay(&mut evm, &accounts, true);
+        #[cfg(feature = "jit")]
+        if let Some(ref runner) = jit_runner {
+            evm.set_interpreter_runner(runner.clone());
+        }
+        Some(evm)
+    } else {
+        None
+    };
+
+    let mut run_once = |cold: bool| -> Result<(bool, u64, Vec<u8>, u64, Option<u64>, bool), String> {
         if cold {
-            let db = build_db(&w, false);
+            let db = build_db(&accounts, false);
+            #[cfg(feature = "jit")]
+            let mut cold_compiler = if is_jit {
+                let mut c = EvmCompiler::new_llvm(false).map_err(|e| format!("{e:?}"))?;
+                c.set_opt_level(parse_jit_opt(&opts.jit_opt));
+                Some(c)
+            } else {
+                None
+            };
             let t0 = Instant::now();
             let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
                 exec_cfg.clone(),
                 spec,
                 block,
-                ethereum_tx_registry(spec),
+                tx_registry.clone(),
                 db,
                 Precompiles::base(spec),
             );
-            let res = black_box(evm.transact(&tx).map(evm2::ExecutedTx::commit))
-                .map_err(|e| format!("{e:?}"))?;
+            #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
+            let mut sample_compile_ns: Option<u64> = None;
+            #[cfg_attr(not(feature = "jit"), allow(unused_mut))]
+            let mut sample_jit_used = false;
+            #[cfg(feature = "jit")]
+            let mut cold_runner_ref: Option<FixedJitRunner> = None;
+            #[cfg(feature = "jit")]
+            if let Some(ref mut c) = cold_compiler {
+                let tc = Instant::now();
+                let mut funcs = B256Map::default();
+                for acc in &accounts {
+                    if acc.raw_code.is_empty() {
+                        continue;
+                    }
+                    let bc = Bytecode::from_stored(acc.raw_code.clone());
+                    let hash = bc.hash_slow();
+                    if funcs.contains_key(&hash) {
+                        continue;
+                    }
+                    let name = format!("cold_{hash:x}_{spec:?}");
+                    if let Ok(func) = unsafe { c.jit(&name, acc.raw_code.as_ref(), spec) } {
+                        let _ = c.clear_ir();
+                        funcs.insert(hash, func);
+                    } else {
+                        let _ = c.clear_ir();
+                    }
+                }
+                if !funcs.is_empty() {
+                    sample_compile_ns = Some(tc.elapsed().as_nanos() as u64);
+                    let r = FixedJitRunner::new(Arc::new(funcs));
+                    evm.set_interpreter_runner(r.clone());
+                    cold_runner_ref = Some(r);
+                }
+            }
+            let res = black_box(evm.call_tx(&tx)).map_err(|e| format!("{e:?}"))?;
             let dt = t0.elapsed().as_nanos() as u64;
-            Ok((res.is_success(), res.tx_gas_used(), res.output.to_vec(), dt))
+            #[cfg(feature = "jit")]
+            if let Some(r) = cold_runner_ref {
+                sample_jit_used = r.native_hits.load(Ordering::Relaxed) > 0
+                    && r.fallback_hits.load(Ordering::Relaxed) == 0;
+            }
+            Ok((
+                res.is_success(),
+                res.tx_gas_used(),
+                res.output.to_vec(),
+                dt,
+                sample_compile_ns,
+                sample_jit_used,
+            ))
+        } else if let Some(ref mut evm) = warm_evm {
+            let t0 = Instant::now();
+            let res = black_box(evm.call_tx(&tx)).map_err(|e| format!("{e:?}"))?;
+            let dt = t0.elapsed().as_nanos() as u64;
+            Ok((res.is_success(), res.tx_gas_used(), res.output.to_vec(), dt, None, false))
         } else {
+            let db = warm_commit_db.as_ref().expect("warm_commit_db").clone();
             let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
                 exec_cfg.clone(),
                 spec,
                 block,
-                ethereum_tx_registry(spec),
-                warm_db.clone(),
+                tx_registry.clone(),
+                db,
                 Precompiles::base(spec),
             );
             #[cfg(feature = "jit")]
-            if let Some(ref funcs) = jit_functions {
-                evm.set_interpreter_runner(FixedJitRunner { functions: Arc::clone(funcs) });
+            if let Some(ref runner) = jit_runner {
+                evm.set_interpreter_runner(runner.clone());
             }
             let t0 = Instant::now();
             let res = black_box(evm.transact(&tx).map(evm2::ExecutedTx::commit))
                 .map_err(|e| format!("{e:?}"))?;
             let dt = t0.elapsed().as_nanos() as u64;
-            Ok((res.is_success(), res.tx_gas_used(), res.output.to_vec(), dt))
+            Ok((res.is_success(), res.tx_gas_used(), res.output.to_vec(), dt, None, false))
         }
     };
 
-    let (ok, ref_gas, ref_out, preflight_ns) = match run_once(is_cold) {
+    let (ok, ref_gas, ref_out, preflight_ns, cold_comp_ns, cold_jit_used) = match run_once(is_cold) {
         Ok(v) => v,
         Err(e) => {
             emit_failure(&opts, &w, 0, &e);
@@ -434,14 +697,27 @@ fn main() {
         return;
     }
 
+    if is_cold && is_jit {
+        compile_ns = cold_comp_ns;
+        jit_compiled = cold_jit_used;
+    } else {
+        #[cfg(feature = "jit")]
+        if let Some(ref runner) = jit_runner {
+            jit_compiled = runner.native_hits.load(Ordering::Relaxed) > 0
+                && runner.fallback_hits.load(Ordering::Relaxed) == 0;
+        }
+    }
+
     let budget_warmup = if preflight_ns > 0 {
-        opts.warmup.min((500_000_000 / preflight_ns.max(1)) as usize).max(2)
+        opts.warmup
+            .min((500_000_000 / preflight_ns.max(1)) as usize)
+            .max(2)
     } else {
         opts.warmup
     };
 
     for _ in 0..budget_warmup {
-        let (ok, gas, out, _) = run_once(is_cold).expect("warmup run");
+        let (ok, gas, out, _, _, _) = run_once(is_cold).expect("warmup run");
         if !ok || gas != ref_gas || out != ref_out {
             emit_failure(&opts, &w, gas, "warmup non-determinism");
             return;
@@ -456,14 +732,29 @@ fn main() {
         if samples.len() >= opts.min_samples && elapsed_ns >= target_ns {
             break;
         }
-        let (ok, gas, out, dt) = run_once(is_cold).expect("sample run");
+        let (ok, gas, out, dt, c_ns, c_jit) = run_once(is_cold).expect("sample run");
         if !ok || gas != ref_gas || out != ref_out {
             emit_failure(&opts, &w, gas, "sample non-determinism");
             return;
+        }
+        if is_cold && is_jit {
+            if c_ns.is_some() {
+                compile_ns = c_ns;
+            }
+            jit_compiled = jit_compiled && c_jit;
         }
         samples.push(dt);
         elapsed_ns += dt;
     }
 
-    emit_success(&opts, &w, ref_gas, &ref_out, budget_warmup, &samples, compile_ns, jit_compiled);
+    emit_success(
+        &opts,
+        &w,
+        ref_gas,
+        &ref_out,
+        budget_warmup,
+        &samples,
+        compile_ns,
+        jit_compiled,
+    );
 }

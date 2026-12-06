@@ -343,10 +343,7 @@ const BundleField = enum {
     blocks,
 };
 
-const AccessEntry = struct {
-    address: Address,
-    keys: []u256,
-};
+const AccessEntry = evm.tx_runner.AccessListEntry;
 
 const Tx = struct {
     tx_type: u8,
@@ -357,6 +354,7 @@ const Tx = struct {
     gas_price: u256,
     max_fee_per_gas: ?u256,
     max_priority_fee_per_gas: u256,
+    max_fee_per_blob_gas: ?u256,
     value: u256,
     input: []u8,
     access_list: []AccessEntry,
@@ -450,6 +448,9 @@ pub const CliOpts = struct {
     no_fusion: bool = false,
     /// Disable Tier 0 cold baseline interpreter (always compile Tier 1 dispatch).
     no_tier0: bool = false,
+    /// Route each transaction through Guillotine's validating `tx_runner.executeTx`
+    /// (full sender nonce, balance, fee-cap, and blob-fee checks) instead of Direct-Tx.
+    validating_tx: bool = false,
 };
 
 pub fn nowNs(io: std.Io) u64 {
@@ -704,6 +705,8 @@ fn parseCli(args: []const []const u8) !CliOpts {
             opts.no_fusion = true;
         } else if (std.mem.eql(u8, a, "--no-tier0")) {
             opts.no_tier0 = true;
+        } else if (std.mem.eql(u8, a, "--validating-tx")) {
+            opts.validating_tx = true;
         } else if (std.mem.eql(u8, a, "--verbose-mismatches")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -929,7 +932,7 @@ fn convertTx(arena: std.mem.Allocator, jtx: JsonTx) !Tx {
         for (je.storage_keys, 0..) |k, ki| keys[ki] = try parseHexU256(k);
         access_list[ei] = .{
             .address = .{ .bytes = try parseAddress(je.address) },
-            .keys = keys,
+            .storage_keys = keys,
         };
     }
 
@@ -957,6 +960,7 @@ fn convertTx(arena: std.mem.Allocator, jtx: JsonTx) !Tx {
         .gas_price = try parseHexU256(jtx.gas_price),
         .max_fee_per_gas = if (jtx.max_fee_per_gas.len > 0) try parseHexU256(jtx.max_fee_per_gas) else null,
         .max_priority_fee_per_gas = if (jtx.max_priority_fee_per_gas.len > 0) try parseHexU256(jtx.max_priority_fee_per_gas) else 0,
+        .max_fee_per_blob_gas = if (jtx.max_fee_per_blob_gas.len > 0) try parseHexU256(jtx.max_fee_per_blob_gas) else null,
         .value = try parseHexU256(jtx.value),
         .input = try arena.dupe(u8, jtx.input.bytes),
         .access_list = access_list,
@@ -1054,7 +1058,7 @@ pub fn executeOneTx(
     const tokens = eips.tokens_in_calldata(tx.input);
     var list_gas: u64 = 0;
     for (tx.access_list) |entry| {
-        list_gas += 2400 + @as(u64, @intCast(entry.keys.len)) * 1900;
+        list_gas += 2400 + @as(u64, @intCast(entry.storage_keys.len)) * 1900;
     }
     list_gas += @as(u64, @intCast(tx.authorizations.len)) * 25_000;
 
@@ -1095,7 +1099,7 @@ pub fn executeOneTx(
         try eips.pre_warm_transaction_addresses(&vm.access_list, tx.from, tx.to, blk.coinbase);
         for (tx.access_list) |entry| {
             try vm.access_list.pre_warm_addresses(&[_]Address{entry.address});
-            for (entry.keys) |k| _ = try vm.access_list.access_storage_slot(entry.address, k);
+            for (entry.storage_keys) |k| _ = try vm.access_list.access_storage_slot(entry.address, k);
         }
 
         if (tx.authorizations.len > 0) {
@@ -1654,6 +1658,36 @@ fn verifyState(io: std.Io, expected: *const evm.Database, actual: *const evm.Dat
     }
 }
 
+pub fn executeOneTxValidating(
+    allocator: std.mem.Allocator,
+    vm: anytype,
+    tx: *const Tx,
+) !Executor.Receipt {
+    const Vm = @TypeOf(vm.*);
+    var res = try evm.tx_runner.executeTxWithOptions(Vm, allocator, vm, .{
+        .tx_type = tx.tx_type,
+        .from = tx.from,
+        .to = tx.to,
+        .nonce = tx.nonce,
+        .gas_limit = tx.gas,
+        .gas_price = tx.gas_price,
+        .max_fee_per_gas = tx.max_fee_per_gas,
+        .max_priority_fee_per_gas = tx.max_priority_fee_per_gas,
+        .max_fee_per_blob_gas = tx.max_fee_per_blob_gas,
+        .value = tx.value,
+        .input = tx.input,
+        .access_list = tx.access_list,
+        .blob_hashes = tx.blob_hashes,
+        .authorizations = tx.authorizations,
+        .disable_balance_check = false,
+    }, .{
+        .clone_output = false,
+        .clone_logs = false,
+    });
+    defer res.deinit(allocator);
+    return .{ .success = res.success, .gas_used = res.gas_used };
+}
+
 pub fn replayAllBlocks(
     comptime W: type,
     io: std.Io,
@@ -1665,6 +1699,22 @@ pub fn replayAllBlocks(
     jit_cfg: JitRuntimeConfig,
     pool: ?*Executor.WorkerPool,
     log_mismatches: usize,
+) !ReplayStats {
+    return replayAllBlocksWithMode(W, io, allocator, db, vm, bundle, workers, jit_cfg, pool, log_mismatches, false);
+}
+
+pub fn replayAllBlocksWithMode(
+    comptime W: type,
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    db: *evm.Database,
+    vm: anytype,
+    bundle: *const Bundle,
+    workers: []?*W,
+    jit_cfg: JitRuntimeConfig,
+    pool: ?*Executor.WorkerPool,
+    log_mismatches: usize,
+    validating_tx: bool,
 ) !ReplayStats {
     const eips = evm.Eips{ .hardfork = .OSAKA };
     var block_hashes: [256][32]u8 = bundle.ancestor_hashes;
@@ -1727,7 +1777,12 @@ pub fn replayAllBlocks(
         defer if (receipts) |rs| allocator.free(rs);
         if (receipts) |rs| try executeParallel(W, pool.?, allocator, workers, jit_cfg, db, vm, &blk, rs, &phases);
         for (blk.txs, 0..) |tx, ti| {
-            const r = if (receipts) |rs| rs[ti] else try executeOneTx(allocator, db, vm, eips, bundle.chain_id, &blk, &tx, &.{});
+            const r = if (receipts) |rs|
+                rs[ti]
+            else if (validating_tx)
+                try executeOneTxValidating(allocator, vm, &tx)
+            else
+                try executeOneTx(allocator, db, vm, eips, bundle.chain_id, &blk, &tx, &.{});
 
             tx_count += 1;
             actual_gas_total += r.gas_used;
@@ -2008,7 +2063,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         defer db.deinit();
         try populateFromTruePrestate(&db, bundle, &true_pre);
         vm.database = &db;
-        const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (w == 0) opts.verbose_mismatches else 0);
+        const st = try replayAllBlocksWithMode(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (w == 0) opts.verbose_mismatches else 0, opts.validating_tx);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (verify_oracle) try verifyState(io, &oracle, &db);
         if (w == 0) {
@@ -2045,7 +2100,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         if (comptime Vm.JitBridge != void) {
             if (vm.jit_bridge.cache) |*cache| cache.settleTier3();
         }
-        const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0);
+        const st = try replayAllBlocksWithMode(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0, opts.validating_tx);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (verify_oracle) try verifyState(io, &oracle, &db);
         times_ns[iter] = st.elapsed_ns;

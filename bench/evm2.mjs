@@ -4,7 +4,8 @@ import { cpus, hostname } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 
-const rev = "3f3238d4ec87b5f10afd02b44fed8a3693c4b7ef";
+const rev = "1f79389deb300aa8b3257ade03c7e773ee865fc3";
+const shortRev = rev.slice(0, 12);
 export const evm2Variants = [
   { id: "evm2", label: "evm2 stable", variant: "stable", toolchain: "1.100.1", selection: "auto", cfg: "dispatch_match", rev },
   { id: "evm2-nightly", label: "evm2 nightly", variant: "nightly", toolchain: "nightly-2026-12-03", selection: "tco", cfg: "tco", rev },
@@ -115,7 +116,7 @@ const dispatchCfgs = (cfgs) => cfgs.filter((cfg) => ["tco", "dispatch_match", "d
 
 export function verifyCargoDispatch(metadata, messages, spec) {
   const evm2 = metadata.packages.filter((pkg) => pkg.name === "evm2");
-  if (evm2.length !== 1 || evm2[0].source !== `git+https://github.com/alloy-rs/evm2?rev=3f3238d4ec87#${spec.rev}`) {
+  if (evm2.length !== 1 || evm2[0].source !== `git+https://github.com/alloy-rs/evm2?rev=${shortRev}#${spec.rev}`) {
     throw new Error(`${spec.label}: Cargo did not resolve the pinned evm2 revision`);
   }
   const builds = messages.filter((msg) => msg.reason === "build-script-executed" && msg.package_id === evm2[0].id);
