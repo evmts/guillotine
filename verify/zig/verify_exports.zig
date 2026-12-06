@@ -474,21 +474,22 @@ export fn eip3529_refund_cap_fast(gas_used: u64, refund: u64) u64 {
 // 11. Real Production Kernels: fork_gas.sstoreCost, fast_lz.literals & flzMatch
 // ============================================================================
 
-export fn fork_gas_sstore_london_gas_ref(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold: bool) u64 {
+export fn fork_gas_sstore_london_gas_ref(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold_raw: u8) u64 {
     const o = fromAbi(orig);
     const c = fromAbi(curr);
     const n = fromAbi(new_val);
+    const is_cold = is_cold_raw != 0;
     const cold: u64 = if (is_cold) 2100 else 0;
     if (c == n) return cold + 100;
     if (o == c) return cold + (if (o == 0) @as(u64, 20000) else @as(u64, 2900));
     return cold + 100;
 }
-export fn fork_gas_sstore_london_gas_fast(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold: bool) u64 {
-    return fork_gas.sstoreCost(.OSAKA, fromAbi(orig), fromAbi(curr), fromAbi(new_val), is_cold).gas;
+export fn fork_gas_sstore_london_gas_fast(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold_raw: u8) u64 {
+    return fork_gas.sstoreCost(.OSAKA, fromAbi(orig), fromAbi(curr), fromAbi(new_val), is_cold_raw != 0).gas;
 }
 
-export fn fork_gas_sstore_london_refund_ref(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold: bool) i64 {
-    _ = is_cold;
+export fn fork_gas_sstore_london_refund_ref(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold_raw: u8) i64 {
+    _ = is_cold_raw;
     const o = fromAbi(orig);
     const c = fromAbi(curr);
     const n = fromAbi(new_val);
@@ -501,8 +502,8 @@ export fn fork_gas_sstore_london_refund_ref(orig: U256Abi, curr: U256Abi, new_va
     if (o == n) r += if (o == 0) 19900 else 2800;
     return r;
 }
-export fn fork_gas_sstore_london_refund_fast(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold: bool) i64 {
-    return fork_gas.sstoreCost(.OSAKA, fromAbi(orig), fromAbi(curr), fromAbi(new_val), is_cold).refund;
+export fn fork_gas_sstore_london_refund_fast(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold_raw: u8) i64 {
+    return fork_gas.sstoreCost(.OSAKA, fromAbi(orig), fromAbi(curr), fromAbi(new_val), is_cold_raw != 0).refund;
 }
 
 export fn fast_lz_literals_u32_ref(r: u32, size: u32) u32 {
