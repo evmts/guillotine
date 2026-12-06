@@ -26,9 +26,6 @@ open GuillotineEthLib.StepStack
 open EthLib.Base (U256 byteAt)
 open EthLib.Execution.Evm
 
-set_option maxHeartbeats 3200000
-set_option maxRecDepth 4000
-
 /-! ## Pure EthLib characterizations for JUMP / JUMPI / JUMPDEST / readFrame -/
 
 private theorem byteAt_eq_ofNat {e : Evm .fusaka Nat} {op : Nat}
@@ -346,16 +343,16 @@ private theorem mc_ctrl_prologue {st : State} {b : FrameBuffers} {e : Evm .fusak
   apply mc_bind (prim_alloc_eval halloc1) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_store_eval (ref_local_eval (env_set_self e3 4 _) (ptr_val_valid _ _ _ _))
     (ref_local_eval (by simp [e3, e2, e1, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hstore1) unit_val_hasType
-  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [e5, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast1) (ptr_val_hasType _ _ _ _)
+  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast1) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_alloc_eval halloc2) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_store_eval (ref_local_eval (env_set_self e6 7 _) (ptr_val_valid _ _ _ _))
     (ref_local_eval (by simp [e6, e5, e4, e3, e2, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hstore2) unit_val_hasType
-  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [e8, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast2) (ptr_val_hasType _ _ _ _)
+  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast2) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_alloc_eval halloc3) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_store_eval (ref_local_eval (env_set_self e9 10 _) (ptr_val_valid _ _ _ _))
     (ref_local_eval (by simp [e9, e8, e7, e6, e5, e4, e3, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hstore3) unit_val_hasType
-  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [e11, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast3) (ptr_val_hasType _ _ _ _)
-  apply mc_bind (prim_load_eval (ref_local_eval (by simp [e12, e11, e10, e9, e8, e7, e6, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlrR) (ptr_val_hasType _ _ _ _)
+  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast3) (ptr_val_hasType _ _ _ _)
+  apply mc_bind (prim_load_eval (ref_local_eval (by simp [e9, e8, e7, e6, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlrR) (ptr_val_hasType _ _ _ _)
   apply mc_bind (StepBase.prim_elementPointer_eval (ref_local_eval (env_set_self e12 13 _) (ptr_val_valid _ _ _ _))
     (ref_const_eval (u64_val_valid (by omega : 1 < 2 ^ 64))) helpSp) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_load_eval (ref_local_eval (env_set_self e13 14 _) (ptr_val_valid _ _ _ _)) hloadSp) (u64_val_hasType hsp_lt)
@@ -850,7 +847,7 @@ private theorem stepCtrl_jumpi_after92_eq :
 
 private theorem stepCtrl_jumpi_to92 {st stP stG st1 : State} {b : FrameBuffers} {e : Evm .fusaka Nat}
     {env : MemoryAir.Env} {args : List Value}
-    (ctx : CtrlCtx st stP b e env 87) (hsp_ge : 2 ≤ e.stack.val.length) (hgas : 10 ≤ e.gas)
+    (ctx : CtrlCtx st stP b e env 87) (hsp_ge : 2 ≤ e.stack.val.length) (_hgas : 10 ≤ e.gas)
     (hstepsG : Steps Generated.functions
       (start Generated.functions Generated.FunctionId.fn_chargeGas [.pointer regsPtrTy b.regsAddr, u64Val 10] stP .reuse)
       (.finished (.ok (.scalar (.bool true))) stG))

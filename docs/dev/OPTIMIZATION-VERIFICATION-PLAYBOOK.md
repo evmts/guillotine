@@ -86,7 +86,7 @@ Every new optimization PR or wave must attach the matching verification artifact
 ### 1. Tier 2 / Tier 3 Native JIT Lowering, Analysis, & Cache (`src/jit/`)
 
 - **Bit-vector / Guard / Lowering Proof**: Add a source-pinned theorem in `verify/smt/run_smt_suite.py` (with a vacuity check!) covering every newly added fast path (e.g., narrow arithmetic `#DE`-freedom, shift/mask bit widths, `u64` wraparound guards, `Options.bits()` packing, cache budget eviction). Update pins with `--update-pins --strict-audit`.
-- **Unbounded / Inductive Invariant**: If the optimization relies on lattice termination (`AbsStack`), concurrent pre-reservation (`AsyncCompiler`), or multi-step cache invariants, add a zero-`sorry` proof in `verify/lean/GuillotineVerify/PerfOptimizations.lean`.
+- **Unbounded / Inductive Invariant**: If the optimization relies on lattice termination (`AbsStack`), concurrent pre-reservation (`AsyncCompiler`), or multi-step cache invariants, add a zero-`sorry`, zero-`bv_decide` pure-kernel proof in [`verify/lean/GuillotineVerify/PerfOptimizations.lean`](../../verify/lean/GuillotineVerify/PerfOptimizations.lean) following [`.agents/skills/writing-lean-proofs/SKILL.md`](../../.agents/skills/writing-lean-proofs/SKILL.md) and pass `zig build verify-lean-lint` ([`GuillotineLint/AxiomCheck.lean`](../../verify/lean/GuillotineLint/AxiomCheck.lean)).
 - **Dual-ISA Simulation Parity**: Add explicit boundary unit tests in `test/jit/edge_and_opt_test.zig` exercising BOTH `a64_sim` and `x86_64_sim` with the optimization flag toggled `false` vs `true`.
 - **Dual-ISA Fuzz Coverage**: Ensure `test/fuzz/jit_cross_isa_fuzz.zig` exercises the new opcode/CFG/flag combination across both ISAs under `ReleaseSafe`.
 - **Compile & Codegen Cost**: Verify `jit/analyze_4kb_static_cfg` and `jit/assemble_dual_isa_4kb` in `bench/micro_bench.zig` via `scripts/bench-compare.py`.
@@ -99,7 +99,7 @@ Every new optimization PR or wave must attach the matching verification artifact
 
 ### 3. Crypto, Precompiles, & SIMD Kernels (`src/core/barrett_mulmod.zig`, `lib/voltaire/src/crypto/`, `src/eips_and_hardforks/`)
 
-- **Algebraic Proof**: Prove reduction bounds and carry-freedom in Lean 4 (`GuillotineVerify/PerfOptimizations.lean`) and/or SMT-LIB2 (`verify/smt/run_smt_suite.py`).
+- **Algebraic Proof**: Prove reduction bounds and carry-freedom in Lean 4 (e.g. [`barrett_mulmod_correct`](../../verify/lean/GuillotineVerify/PerfOptimizations.lean#L259-L289) in [`PerfOptimizations.lean`](../../verify/lean/GuillotineVerify/PerfOptimizations.lean), [`barrett_normalized_quotient_bound`](../../verify/lean/GuillotineVerify/Arithmetic.lean#L362) in [`Arithmetic.lean`](../../verify/lean/GuillotineVerify/Arithmetic.lean)) and/or SMT-LIB2 (`verify/smt/run_smt_suite.py`).
 - **Oracle Differential Fuzzer**: Add a direct differential fuzz target in `test/fuzz/perf_kernels_fuzz.zig` against an independent reference (`wide_arith`, `std.crypto`, `u512`, scalar loop) plus boundary seeds (`0`, `1`, `p-1`, `maxInt(u256)`).
 - **Microbenchmark Kernel**: Add a deterministic kernel in `bench/micro_bench.zig` and gate A/B improvements with `scripts/bench-compare.py`.
 

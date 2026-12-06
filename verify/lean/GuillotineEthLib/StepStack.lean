@@ -23,9 +23,6 @@ open GuillotineEthLib.StepStackCtrl
 open EthLib.Base (U256 byteAt)
 open EthLib.Execution.Evm
 
-set_option maxHeartbeats 3200000
-set_option maxRecDepth 4000
-
 theorem prim_add_nat_eval {args : List Value} {env : MemoryAir.Env} {st : State}
     {l r : Scalar.Ref} {w a b : Nat}
     (hl : l.eval (MemoryAir.scalarEnv env) = .ok (.int false w a))
@@ -80,7 +77,7 @@ private theorem ethlib_popStep_ge1 (e : Evm .fusaka Nat) (hsp : 1 ≤ e.stack.va
     have hcost : GasCosts.OPCODE_POP = 2 := rfl
     have hpop : Stack.pop ⟨x :: rest, hlen⟩ = .ok (x, ⟨rest, Nat.le_of_succ_le hlen⟩) := rfl
     simp only [hpop, hcost, bind, Except.bind, pure, Except.pure, ethlib_chargeGas_nat]
-    by_cases hgas : 2 ≤ gas <;> simp [hgas, bind, Except.bind, pure, Except.pure]
+    by_cases hgas : 2 ≤ gas <;> simp [hgas]
 
 private theorem ethlib_pushData_zero (code : ByteArray) (pc : Nat) :
     pushData code pc 0 = 0 := by
@@ -110,7 +107,7 @@ private theorem ethlib_pushN_eq (n : Fin 33) (e : Evm .fusaka Nat) :
       simp [hsp, hne, pure, Except.pure]
     · have heq : e.stack.val.length = STACK_LIMIT := by
         have hp := e.stack.property; unfold STACK_LIMIT at hp ⊢; omega
-      rw [dif_neg hsp, dif_pos heq]
+      rw [dite_eq_right hsp, dite_eq_left heq]
   · simp only [hgas, ↓reduceIte, bind, Except.bind]
 
 private theorem ethlib_dupN_eq (n : Fin 16) (e : Evm .fusaka Nat) :
@@ -139,7 +136,7 @@ private theorem ethlib_dupN_eq (n : Fin 16) (e : Evm .fusaka Nat) :
         simp [hlt, hne, pure, Except.pure]
       · have heq : e.stack.val.length = STACK_LIMIT := by
           have hp := e.stack.property; unfold STACK_LIMIT at hp ⊢; omega
-        rw [dif_neg hlt, dif_pos heq]
+        rw [dite_eq_right hlt, dite_eq_left heq]
     · have hget : e.stack.val[n.val]? = none := List.getElem?_eq_none (by omega)
       simp [hsp, hget]
   · simp only [hgas, ↓reduceIte, bind, Except.bind]
@@ -184,7 +181,7 @@ private theorem byteAt_eq_ofNat {e : Evm .fusaka Nat} {op : Nat}
     (h : (byteAt e.code e.pc).toNat = op) : byteAt e.code e.pc = UInt8.ofNat op := by
   apply UInt8.toNat_inj.mp
   have hlt : op < 256 := by rw [← h]; exact (byteAt e.code e.pc).toNat_lt
-  simp [h, UInt8.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+  simp [h, Nat.mod_eq_of_lt hlt]
 
 theorem nextId_gt_of_load_root {st : State} {w m : Bool} {ty : Ty} {id : Nat} {v : Value}
     (hv : st.valid = true) (hload : Memory.load st (.pointer (.pointer w m ty) ⟨id, 0⟩) = .ok v) :
@@ -192,7 +189,7 @@ theorem nextId_gt_of_load_root {st : State} {w m : Bool} {ty : Ty} {id : Nat} {v
   cases hlu : st.heap.lookup id with
   | none =>
     simp [Memory.load, Memory.access, hlu, bind, Except.bind] at hload
-    split at hload <;> simp_all [Memory.access, hlu]
+    split at hload <;> simp_all
   | some c => exact (Memory.valid_lookup st id c hv hlu).1
 
 /-! ## `fn_stepStack` AIR code slices -/
@@ -656,7 +653,7 @@ private theorem stepStack_push_to48 {st stP : State} {b : FrameBuffers} {e : Evm
   apply mc_jump_hit (ref_local_eval (env_set_self _ 43 _) (bool_val_valid true)) (bool_val_hasType true)
   apply mc_branch_true (ref_local_eval (env_set_self (e40.set 43 _) 41 _) (bool_val_valid true))
   apply mc_bind (prim_sub_nat_eval
-    (scalar_ref_local_eval (scalarEnv_of_env (by simp [e41, e40, env_set_ne, ctx.he0, u8Val])) (u8_scalar_valid ctx.opLt))
+    (scalar_ref_local_eval (scalarEnv_of_env (by simp [e40, env_set_ne, ctx.he0, u8Val])) (u8_scalar_valid ctx.opLt))
     (scalar_ref_const_eval (u8_scalar_valid (by decide : 95 < 256)))
     (by omega) (by omega))
     (u8_val_hasType hn_lt256)
@@ -668,7 +665,7 @@ private theorem stepStack_push_to48 {st stP : State} {b : FrameBuffers} {e : Evm
   by_cases hn0 : n = 0
   · have hcond : decide (n = 0) = true := decide_eq_true hn0
     apply mc_bind (prim_cmp_u_eval (op := .eq)
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e47, env_set_self, u64Val])) (u64_scalar_valid hn_lt64))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hn_lt64))
       (scalar_ref_const_eval (u64_scalar_valid (by omega : 0 < 2 ^ 64))) (by simp only [Scalar.Comparison.eval, decide_eq_true_eq]; omega))
       (bool_val_hasType true)
     apply mc_branch_true (ref_local_eval (env_set_self e47 49 _) (bool_val_valid true))
@@ -678,7 +675,7 @@ private theorem stepStack_push_to48 {st stP : State} {b : FrameBuffers} {e : Evm
     rw [he48_eq]; exact Steps.refl _
   · have hcond : decide (n = 0) = false := decide_eq_false hn0
     apply mc_bind (prim_cmp_u_eval (op := .eq)
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e47, env_set_self, u64Val])) (u64_scalar_valid hn_lt64))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hn_lt64))
       (scalar_ref_const_eval (u64_scalar_valid (by omega : 0 < 2 ^ 64))) (by simp only [Scalar.Comparison.eval, decide_eq_false_iff_not]; omega))
       (bool_val_hasType false)
     apply mc_branch_false (ref_local_eval (env_set_self e47 49 _) (bool_val_valid false))
@@ -698,7 +695,7 @@ theorem mapM_eval4 {env : MemoryAir.Env} {r1 r2 r3 r4 : MemoryAir.Ref} {v1 v2 v3
     [r1, r2, r3, r4].mapM (fun r => r.eval env) = .ok [v1, v2, v3, v4] := by
   simp [List.mapM_cons, List.mapM_nil, h1, h2, h3, h4, bind, Except.bind, pure, Except.pure]
 
-private theorem stepStack_push_blk68_eval {st stP stG : State} {b : FrameBuffers} {e : Evm .fusaka Nat}
+private theorem stepStack_push_blk68_eval {st stG : State} {b : FrameBuffers} {e : Evm .fusaka Nat}
     {env67 : MemoryAir.Env} {args : List Value} {n : Nat}
     {fs : List (Control.Machine.Frame Ty Prim MemoryAir.Ref)}
     (hrel : FrameRel st b e 3072) (hn_lt33 : n < 33) (hpc_lt : e.pc < e.code.size)
@@ -922,7 +919,7 @@ private theorem stepStack_push {st stP : State} {b : FrameBuffers} {e : Evm .fus
         (.pointer (.pointer true false u64Ty) ⟨b.regsAddr.allocation, 8 * 0⟩)).set 67 (u64Val e.pc))
       let val : U256 := pushData e.code e.pc n
       obtain ⟨env68, stW, hsteps68, hvW, hluW, hpresW, he68_68, he68_lt⟩ :=
-        stepStack_push_blk68_eval (stP := stP) (env67 := env67) (args := args)
+        stepStack_push_blk68_eval (env67 := env67) (args := args)
           (fs := [Control.Machine.Frame.block 39 (.scalar .unit) stepStack_after39])
           hrel hn_lt33 ctx.pcLt hvG hposG hheadG hstG_nid hregsG hloadCL hcodeRegG hcodeBytesG hlrR_G
           (by simp [env67, env53, env_set_ne, h48_3])
@@ -1113,6 +1110,17 @@ private theorem stepStack_push {st stP : State} {b : FrameBuffers} {e : Evm .fus
     exact mc_ret_top (ref_const_eval (u8_val_valid (by decide : 4 < 256))) (u8_val_hasType (by decide))
 
 /-! ## Branch 3: `DUP1..DUP16` (`128 ≤ op ≤ 143`) -/
+
+private theorem stack_load_preserved {st stG : State} {b : FrameBuffers} {e : Evm .fusaka Nat}
+    (hrel : FrameRel st b e 3072)
+    (hlu : stG.heap.lookup b.stackAddr.allocation = st.heap.lookup b.stackAddr.allocation)
+    {slot idx : Nat} (hidx : idx < e.stack.val.length)
+    (hslot : slot = e.stack.val.length - 1 - idx) :
+    Memory.load stG (.pointer (.pointer true false u256Ty) ⟨b.stackAddr.allocation, 32 * slot⟩) =
+      .ok (u256Val (e.stack.val[idx]'hidx)) := by
+  have hoff := hrel.stackReg.1
+  rw [hslot, Memory.load_eq_of_lookup st stG true false u256Ty ⟨b.stackAddr.allocation, 32 * (e.stack.val.length - 1 - idx)⟩ hlu]
+  simpa [stackPtr, hoff, u256Ty, u256Val] using hrel.stackEq idx hidx
 
 private theorem stepStack_dup {st stP : State} {b : FrameBuffers} {e : Evm .fusaka Nat}
     {env : MemoryAir.Env} {args : List Value} {op : Nat}
@@ -1320,13 +1328,8 @@ private theorem stepStack_dup {st stP : State} {b : FrameBuffers} {e : Evm .fusa
           stack_elementPointer hvG hstackG (by omega)
         let dupVal : U256 := e.stack.val[n]'(by omega)
         have hloadSrc : Memory.load stG (.pointer (.pointer true false u256Ty) ⟨b.stackAddr.allocation, 32 * (e.stack.val.length - d)⟩) =
-            .ok (u256Val dupVal) := by
-          have hoff := hrel.stackReg.1
-          have hslot : e.stack.val.length - d = e.stack.val.length - 1 - n := by omega
-          rw [hslot]
-          exact (Memory.load_eq_of_lookup st stG true false u256Ty ⟨b.stackAddr.allocation, 32 * (e.stack.val.length - 1 - n)⟩
-            (hpresPG b.stackAddr.allocation hstack_lt (Ne.symm hrel.regsStackDisj))).trans
-            (by simpa [stackPtr, hoff, u256Ty, u256Val, dupVal] using hrel.stackEq n (by omega))
+            .ok (u256Val dupVal) :=
+          stack_load_preserved hrel (hpresPG _ hstack_lt (Ne.symm hrel.regsStackDisj)) (by omega) (by omega)
         obtain ⟨st1, hstoreVal, hv1, _, _, hstack1, hloadVal1, hothStack1, hlu1⟩ :=
           stack_store_ok hvG hstackG (w := dupVal) hsp_lt1024
         have hlrR_1 : Memory.load st1 (.pointer (.pointer false false regsPtrTy) ⟨st.nextId, 0⟩) =
@@ -1697,18 +1700,11 @@ private theorem stepStack_swap {st stP : State} {b : FrameBuffers} {e : Evm .fus
           .ok (.pointer (.pointer true false u256Ty) ⟨b.stackAddr.allocation, 32 * iBot⟩) :=
         stack_elementPointer hvG hstackG hiBot_lt
       have hloadTop : Memory.load stG (.pointer (.pointer true false u256Ty) ⟨b.stackAddr.allocation, 32 * iTop⟩) =
-          .ok (u256Val wTop) := by
-        have hoff := hrel.stackReg.1
-        rw [Memory.load_eq_of_lookup st stG true false u256Ty ⟨b.stackAddr.allocation, 32 * iTop⟩ (hpresPG _ hstack_lt (Ne.symm hrel.regsStackDisj))]
-        simpa [iTop, stackPtr, hoff, u256Ty, u256Val] using hrel.stackEq 0 (by omega)
+          .ok (u256Val wTop) :=
+        stack_load_preserved hrel (hpresPG _ hstack_lt (Ne.symm hrel.regsStackDisj)) (by omega) (by omega)
       have hloadBot : Memory.load stG (.pointer (.pointer true false u256Ty) ⟨b.stackAddr.allocation, 32 * iBot⟩) =
-          .ok (u256Val wBot) := by
-        have hoff := hrel.stackReg.1
-        have hslot : iBot = e.stack.val.length - 1 - (n + 1) := by omega
-        rw [hslot]
-        exact (Memory.load_eq_of_lookup st stG true false u256Ty ⟨b.stackAddr.allocation, 32 * (e.stack.val.length - 1 - (n + 1))⟩
-          (hpresPG b.stackAddr.allocation hstack_lt (Ne.symm hrel.regsStackDisj))).trans
-          (by simpa [stackPtr, hoff, u256Ty, u256Val, wBot] using hrel.stackEq (n + 1) (by omega))
+          .ok (u256Val wBot) :=
+        stack_load_preserved hrel (hpresPG _ hstack_lt (Ne.symm hrel.regsStackDisj)) (by omega) (by omega)
       obtain ⟨st1, hstoreTop, hv1, _, _, hstack1, hloadTop1, hothStack1, hlu1⟩ :=
         stack_store_ok hvG hstackG (w := wBot) hiTop_lt
       have hlrS_1 : Memory.load st1 (.pointer (.pointer false false stackPtrTy) ⟨st.nextId + 1, 0⟩) =

@@ -28,9 +28,6 @@ open GuillotineEthLib.StepArithCmp
 open EthLib.Base (U256 byteAt)
 open EthLib.Execution.Evm
 
-set_option maxHeartbeats 3200000
-set_option maxRecDepth 4000
-
 /-! ## Pure word-level bridge lemmas for comparison & bitwise ops -/
 
 private theorem u256_allOnes_toNat :
@@ -87,13 +84,13 @@ private theorem ethlib_getByte_eq (idx val : U256) :
   unfold getByte
   by_cases hge : 32 ≤ idx.toNat
   · have hnotlt : ¬ idx.toNat < 32 := by omega
-    simp [hge, hnotlt]
+    simp [hge]
   · have hlt : idx.toNat < 32 := by omega
-    simp only [hge, hlt, ↓reduceIte]
+    simp only [hge, ↓reduceIte]
     have hshift : 8 * (31 - idx.toNat) = (31 - idx.toNat) * 8 := Nat.mul_comm 8 _
     apply BitVec.eq_of_toNat_eq
     have h255 : (BitVec.ofNat 256 255).toNat = 255 := by decide
-    simp only [BitVec.toNat_and, BitVec.toNat_ushiftRight, h255, hshift]
+    simp only [BitVec.toNat_and, BitVec.toNat_ushiftRight, h255]
     rw [show (255 : U256).toNat = 255 from by decide]
 
 private theorem ethlib_bitwiseShl_eq (shift val : U256) :
@@ -310,7 +307,7 @@ private theorem stepCmpBitwise_blk50 {mark op spLen : Nat} {args : List Value}
       let e3 := e2.set 52 (u256Val 0)
       refine ⟨e3.set 50 (u256Val 0), stG, ?_, hvG, preservesHeapBounds_refl stG, fun _ _ => rfl,
         by simp [e3, e2, e1, env_set_ne, h49_5], by simp [e3, e2, e1, env_set_ne, h49_p],
-        by have hfn : cmpBitUnFn 21 x = 0 := by show isZero x = 0; rw [ethlib_isZero_eq]; exact ite_eq_right hx0
+        by have hfn : cmpBitUnFn 21 x = 0 := by change isZero x = 0; rw [ethlib_isZero_eq]; exact ite_eq_right hx0
            rw [hfn]; exact env_set_self e3 50 (u256Val 0)⟩
       dsimp only [cmpBitBlk50Code, cmpBitAfter30, cmpBitUnBody, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitUn]
       apply mc_block; apply mc_inRanges_take hop_lt h49_0; apply mc_block
@@ -329,7 +326,7 @@ private theorem stepCmpBitwise_blk50 {mark op spLen : Nat} {args : List Value}
     let e3 := e2.set 61 (u256Val res)
     refine ⟨e3.set 50 (u256Val res), stG, ?_, hvG, preservesHeapBounds_refl stG, fun _ _ => rfl,
       by simp [e3, e2, e1, env_set_ne, h49_5], by simp [e3, e2, e1, env_set_ne, h49_p],
-      by have hfn : cmpBitUnFn 25 x = res := by show bitwiseNot x = res; exact ethlib_bitwiseNot_eq x
+      by have hfn : cmpBitUnFn 25 x = res := by change bitwiseNot x = res; exact ethlib_bitwiseNot_eq x
          rw [hfn]; exact env_set_self e3 50 (u256Val res)⟩
     dsimp only [cmpBitBlk50Code, cmpBitAfter30, cmpBitUnBody, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitUn]
     apply mc_block
@@ -419,8 +416,8 @@ private theorem stepCmpBitwise_blk98_lo {mark op spLen : Nat} {args : List Value
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_take hop_lt h97_0; apply mc_block
     apply mc_bind (prim_cmp_u_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e1, env_set_ne, h97_92])) (u256_scalar_valid x))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e1, env_set_ne, h97_97])) (u256_scalar_valid y))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_97])) (u256_scalar_valid y))
       (by simp only [Scalar.Comparison.eval, bRes]; by_cases h : x.toNat < y.toNat <;> simp [h])) (bool_val_hasType bRes)
     by_cases hlt : x.toNat < y.toNat
     · have hb : bRes = true := decide_eq_true hlt; have hw : wRes = 1 := ite_eq_left hlt
@@ -447,10 +444,10 @@ private theorem stepCmpBitwise_blk98_lo {mark op spLen : Nat} {args : List Value
       by simpa [cmpBitBinSpec, ethlib_greaterThan_eq, wRes] using env_set_self e4 98 (u256Val wRes)⟩
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-    apply mc_inRanges_take hop_lt (by simp [e1, env_set_ne, h97_0]); apply mc_block
+    apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0]); apply mc_block
     apply mc_bind (prim_cmp_u_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_97])) (u256_scalar_valid y))
       (by simp only [Scalar.Comparison.eval, bRes]; by_cases h : y.toNat < x.toNat <;> simp [h, gt_iff_lt])) (bool_val_hasType bRes)
     by_cases hgt : y.toNat < x.toNat
     · have hb : bRes = true := decide_eq_true hgt; have hw : wRes = 1 := ite_eq_left hgt
@@ -482,12 +479,12 @@ private theorem stepCmpBitwise_blk98_lo {mark op spLen : Nat} {args : List Value
       by simpa [cmpBitBinSpec, ethlib_signedLessThan_eq, wRes] using env_set_self e7 98 (u256Val wRes)⟩
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-    apply mc_inRanges_take hop_lt (by simp [e2, e1, env_set_ne, h97_0]); apply mc_block
-    apply mc_bind (prim_bitcast_s256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))) (s256_val_hasType x)
-    apply mc_bind (prim_bitcast_s256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))) (s256_val_hasType y)
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0]); apply mc_block
+    apply mc_bind (prim_bitcast_s256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))) (s256_val_hasType x)
+    apply mc_bind (prim_bitcast_s256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_97])) (u256_scalar_valid y))) (s256_val_hasType y)
     apply mc_bind (prim_cmp_s256_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e5, e4, env_set_ne, env_set_self])) (s256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e4, env_set_ne, env_set_self])) (s256_scalar_valid x))
       (scalar_ref_local_eval (scalarEnv_of_env (env_set_self e4 118 _)) (s256_scalar_valid y))
       (by simp only [Scalar.Comparison.eval, bRes])) (bool_val_hasType bRes)
     by_cases hslt : x.toSigned < y.toSigned
@@ -521,13 +518,13 @@ private theorem stepCmpBitwise_blk98_lo {mark op spLen : Nat} {args : List Value
       by simpa [cmpBitBinSpec, ethlib_signedGreaterThan_eq, wRes] using env_set_self e8 98 (u256Val wRes)⟩
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_take hop_lt (by simp [e3, e2, e1, env_set_ne, h97_0]); apply mc_block
-    apply mc_bind (prim_bitcast_s256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))) (s256_val_hasType x)
-    apply mc_bind (prim_bitcast_s256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))) (s256_val_hasType y)
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0]); apply mc_block
+    apply mc_bind (prim_bitcast_s256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))) (s256_val_hasType x)
+    apply mc_bind (prim_bitcast_s256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_97])) (u256_scalar_valid y))) (s256_val_hasType y)
     apply mc_bind (prim_cmp_s256_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e6, e5, env_set_ne, env_set_self])) (s256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e5, env_set_ne, env_set_self])) (s256_scalar_valid x))
       (scalar_ref_local_eval (scalarEnv_of_env (env_set_self e5 128 _)) (s256_scalar_valid y))
       (by simp only [Scalar.Comparison.eval, bRes, gt_iff_lt])) (bool_val_hasType bRes)
     by_cases hsgt : y.toSigned < x.toSigned
@@ -560,13 +557,13 @@ private theorem stepCmpBitwise_blk98_lo {mark op spLen : Nat} {args : List Value
       by simpa [cmpBitBinSpec, ethlib_equal_eq, wRes] using env_set_self e7 98 (u256Val wRes)⟩
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_take hop_lt (by simp [e4, e3, e2, e1, env_set_ne, h97_0]); apply mc_block
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0]); apply mc_block
     apply mc_bind (prim_cmp_u_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_97])) (u256_scalar_valid y))
       (by simp only [Scalar.Comparison.eval, bRes, Int.natCast_inj])) (bool_val_hasType bRes)
     by_cases heq : x.toNat = y.toNat
     · have hb : bRes = true := decide_eq_true heq; have hw : wRes = 1 := ite_eq_left heq
@@ -596,14 +593,14 @@ private theorem stepCmpBitwise_blk98_lo {mark op spLen : Nat} {args : List Value
       by simpa [cmpBitBinSpec, bitwiseAnd] using env_set_self e7 98 (u256Val (x &&& y))⟩
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_take hop_lt (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
     apply mc_bind (prim_u256_and_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))) (u256_val_hasType _)
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_97])) (u256_scalar_valid y))) (u256_val_hasType _)
     apply mc_jump_hit (ref_local_eval (env_set_self e6 144 _) (u256_val_valid _)) (u256_val_hasType _)
     exact Steps.refl _
   · -- OR (23)
@@ -622,15 +619,15 @@ private theorem stepCmpBitwise_blk98_lo {mark op spLen : Nat} {args : List Value
       by simpa [cmpBitBinSpec, bitwiseOr] using env_set_self e8 98 (u256Val (x ||| y))⟩
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_take hop_lt (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
     apply mc_bind (prim_u256_or_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))) (u256_val_hasType _)
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_97])) (u256_scalar_valid y))) (u256_val_hasType _)
     apply mc_jump_hit (ref_local_eval (env_set_self e7 148 _) (u256_val_valid _)) (u256_val_hasType _)
     exact Steps.refl _
   · -- XOR (24)
@@ -650,16 +647,16 @@ private theorem stepCmpBitwise_blk98_lo {mark op spLen : Nat} {args : List Value
       by simpa [cmpBitBinSpec, bitwiseXor] using env_set_self e9 98 (u256Val (x ^^^ y))⟩
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_take hop_lt (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
     apply mc_bind (prim_u256_xor_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))) (u256_val_hasType _)
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_97])) (u256_scalar_valid y))) (u256_val_hasType _)
     apply mc_jump_hit (ref_local_eval (env_set_self e8 152 _) (u256_val_valid _)) (u256_val_hasType _)
     exact Steps.refl _
 
@@ -705,17 +702,17 @@ private theorem stepCmpBitwise_blk98_hi {mark op spLen : Nat} {args : List Value
         by simpa [cmpBitBinSpec, ethlib_getByte_eq, hge] using env_set_self e11 98 (u256Val 0)⟩
       dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
       apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_take hop_lt (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
       apply mc_block; apply mc_block
       apply mc_bind (prim_cmp_u_eval
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
         (scalar_ref_const_eval (u256_scalar_valid (BitVec.ofNat 256 32)))
         (by simp only [Scalar.Comparison.eval, decide_eq_true_eq, u256_32_toNat]; exact_mod_cast hge)) (bool_val_hasType true)
       apply mc_branch_true (ref_local_eval (env_set_self e9 158 _) (bool_val_valid true))
@@ -741,35 +738,35 @@ private theorem stepCmpBitwise_blk98_hi {mark op spLen : Nat} {args : List Value
         by simpa [cmpBitBinSpec, ethlib_getByte_eq, hge, res] using env_set_self e17 98 (u256Val res)⟩
       dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
       apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_take hop_lt (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
       apply mc_block; apply mc_block
       apply mc_bind (prim_cmp_u_eval
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
         (scalar_ref_const_eval (u256_scalar_valid (BitVec.ofNat 256 32)))
         (by simp only [Scalar.Comparison.eval, u256_32_toNat]; exact decide_eq_false (by omega))) (bool_val_hasType false)
       apply mc_branch_false (ref_local_eval (env_set_self e9 158 _) (bool_val_valid false))
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
       apply mc_bind (prim_cast_unchecked_eval (m := 8) (x := (x.toNat : Nat))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
         (by omega) (by omega)) (u8_val_hasType (by omega))
       apply mc_bind (prim_arith_unchecked_eval (op := .sub) (w := 8) (a := (31 : Nat)) (b := (x.toNat : Nat)) (c := ((31 - x.toNat : Nat) : Int))
         (scalar_ref_const_eval (u8_scalar_valid (by decide)))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e12, u8Val, env_set_self])) (u8_scalar_valid (by omega)))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u8_scalar_valid (by omega)))
         (by simp only [Scalar.Arithmetic.eval]; omega) (by omega) (by exact_mod_cast hrem31)) (u8_val_hasType hrem31)
       apply mc_bind (prim_arith_unchecked_eval (op := .mul) (w := 8) (a := ((31 - x.toNat : Nat) : Int)) (b := (8 : Nat)) (c := (((31 - x.toNat) * 8 : Nat) : Int))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e13, u8Val, env_set_self])) (u8_scalar_valid hrem31))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u8_scalar_valid hrem31))
         (scalar_ref_const_eval (u8_scalar_valid (by decide)))
         (by simp only [Scalar.Arithmetic.eval]; push_cast; rfl) (by omega) (by exact_mod_cast hsh)) (u8_val_hasType hsh)
       apply mc_bind (prim_u256_shr_eval hsh
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e14, e13, e12, e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e14, u8Val, env_set_self])) (u8_scalar_valid hsh))) (u256_val_hasType _)
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u8_scalar_valid hsh))) (u256_val_hasType _)
       apply mc_bind (prim_u256_and_eval
         (scalar_ref_local_eval (scalarEnv_of_env (env_set_self e14 165 _)) (u256_scalar_valid _))
         (scalar_ref_const_eval (u256_scalar_valid (BitVec.ofNat 256 255)))) (u256_val_hasType res)
@@ -797,18 +794,18 @@ private theorem stepCmpBitwise_blk98_hi {mark op spLen : Nat} {args : List Value
         by simpa [cmpBitBinSpec, ethlib_bitwiseShl_eq, hge] using env_set_self e12 98 (u256Val 0)⟩
       dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
       apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_take hop_lt (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
       apply mc_block; apply mc_block
       apply mc_bind (prim_cmp_u_eval
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
         (scalar_ref_const_eval (u256_scalar_valid (BitVec.ofNat 256 256)))
         (by simp only [Scalar.Comparison.eval, decide_eq_true_eq, u256_256_toNat]; exact_mod_cast hge)) (bool_val_hasType true)
       apply mc_branch_true (ref_local_eval (env_set_self e10 172 _) (bool_val_valid true))
@@ -829,28 +826,28 @@ private theorem stepCmpBitwise_blk98_hi {mark op spLen : Nat} {args : List Value
         by simpa [cmpBitBinSpec, ethlib_bitwiseShl_eq, hge, res] using env_set_self e15 98 (u256Val res)⟩
       dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
       apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_take hop_lt (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
       apply mc_block; apply mc_block
       apply mc_bind (prim_cmp_u_eval
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
         (scalar_ref_const_eval (u256_scalar_valid (BitVec.ofNat 256 256)))
         (by simp only [Scalar.Comparison.eval, u256_256_toNat]; exact decide_eq_false (by omega))) (bool_val_hasType false)
       apply mc_branch_false (ref_local_eval (env_set_self e10 172 _) (bool_val_valid false))
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
       apply mc_bind (prim_cast_unchecked_eval (m := 8) (x := (x.toNat : Nat))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e12, e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
         (by omega) (by exact_mod_cast hlt256)) (u8_val_hasType hlt256)
       apply mc_bind (prim_u256_shl_eval hlt256
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e13, e12, e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e13, u8Val, env_set_self])) (u8_scalar_valid hlt256))) (u256_val_hasType res)
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u8_scalar_valid hlt256))) (u256_val_hasType res)
       apply mc_jump_hit (ref_local_eval (env_set_self e13 177 _) (u256_val_valid res)) (u256_val_hasType res)
       apply mc_jump_hit (ref_local_eval (env_set_self e14 170 _) (u256_val_valid res)) (u256_val_hasType res)
       exact Steps.refl _
@@ -876,19 +873,19 @@ private theorem stepCmpBitwise_blk98_hi {mark op spLen : Nat} {args : List Value
         by simpa [cmpBitBinSpec, ethlib_bitwiseShr_eq, hge] using env_set_self e13 98 (u256Val 0)⟩
       dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
       apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_take hop_lt (by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
       apply mc_block; apply mc_block
       apply mc_bind (prim_cmp_u_eval
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
         (scalar_ref_const_eval (u256_scalar_valid (BitVec.ofNat 256 256)))
         (by simp only [Scalar.Comparison.eval, decide_eq_true_eq, u256_256_toNat]; exact_mod_cast hge)) (bool_val_hasType true)
       apply mc_branch_true (ref_local_eval (env_set_self e11 182 _) (bool_val_valid true))
@@ -909,29 +906,29 @@ private theorem stepCmpBitwise_blk98_hi {mark op spLen : Nat} {args : List Value
         by simpa [cmpBitBinSpec, ethlib_bitwiseShr_eq, hge, res] using env_set_self e16 98 (u256Val res)⟩
       dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
       apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_skip hop_lt (by decide) (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-      apply mc_inRanges_take hop_lt (by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+      apply mc_inRanges_take hop_lt (by simp [env_set_ne, h97_0])
       apply mc_block; apply mc_block
       apply mc_bind (prim_cmp_u_eval
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, h97_92])) (u256_scalar_valid x))
         (scalar_ref_const_eval (u256_scalar_valid (BitVec.ofNat 256 256)))
         (by simp only [Scalar.Comparison.eval, u256_256_toNat]; exact decide_eq_false (by omega))) (bool_val_hasType false)
       apply mc_branch_false (ref_local_eval (env_set_self e11 182 _) (bool_val_valid false))
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
       apply mc_bind (prim_cast_unchecked_eval (m := 8) (x := (x.toNat : Nat))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e13, e12, e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92])) (u256_scalar_valid x))
         (by omega) (by exact_mod_cast hlt256)) (u8_val_hasType hlt256)
       apply mc_bind (prim_u256_shr_eval hlt256
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e14, e13, e12, e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e14, u8Val, env_set_self])) (u8_scalar_valid hlt256))) (u256_val_hasType res)
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_97])) (u256_scalar_valid y))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u8_scalar_valid hlt256))) (u256_val_hasType res)
       apply mc_jump_hit (ref_local_eval (env_set_self e14 187 _) (u256_val_valid res)) (u256_val_hasType res)
       apply mc_jump_hit (ref_local_eval (env_set_self e15 180 _) (u256_val_valid res)) (u256_val_hasType res)
       exact Steps.refl _
@@ -960,16 +957,16 @@ private theorem stepCmpBitwise_blk98_hi {mark op spLen : Nat} {args : List Value
       by simpa [cmpBitBinSpec, res] using env_set_self e12 98 (u256Val res)⟩
     dsimp only [cmpBitBlk98Code, cmpBitAfter12, cmpBitRestBody, Generated.fn_stepCmpBitwise, cmpBitCommitBin]
     apply mc_block; apply mc_inRanges_skip hop_lt (by decide) h97_0
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e5, e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
-    apply mc_inRanges_skip hop_lt (by decide) (by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
+    apply mc_inRanges_skip hop_lt (by decide) (by simp [env_set_ne, h97_0])
     apply mc_call (cargs := [u256Val x, u256Val y])
       (by
         have hx' : (e10.set 49786 (.scalar (.bool false))) 92 = some (u256Val x) := by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h97_92]

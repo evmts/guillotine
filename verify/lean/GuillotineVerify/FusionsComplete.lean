@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 import GuillotineVerify.Fusions
 import GuillotineVerify.Superinstructions
 import GuillotineVerify.Memory
@@ -171,20 +171,124 @@ def limb1 (w : Word) : Limb := w.extractLsb' 64 64
 def limb2 (w : Word) : Limb := w.extractLsb' 128 64
 def limb3 (w : Word) : Limb := w.extractLsb' 192 64
 
+/-- Bitwise OR of two bitvectors is zero iff both operands are zero. -/
+theorem or_eq_zero_iff {n : Nat} (a b : BitVec n) :
+    (a ||| b = 0#n) ↔ a = 0#n ∧ b = 0#n := by
+  constructor
+  · intro h
+    constructor
+    · apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      have hbit := congrArg (fun x => x.getLsbD i) h
+      simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero] at hbit
+      cases ha : a.getLsbD i
+      · simp [BitVec.getLsbD_zero]
+      · simp [ha] at hbit
+    · apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      have hbit := congrArg (fun x => x.getLsbD i) h
+      simp only [BitVec.getLsbD_or, BitVec.getLsbD_zero] at hbit
+      cases hb : b.getLsbD i
+      · simp [BitVec.getLsbD_zero]
+      · simp [hb] at hbit
+  · rintro ⟨rfl, rfl⟩
+    simp
+
+/-- Helper: bit `i < 256` of a 64-bit limb zero-extended to 256 bits and shifted left by `k`. -/
+private theorem getLsbD_limb_shift (l : Limb) (k i : Nat) (hi : i < 256) :
+    (l.zeroExtend 256 <<< k).getLsbD i =
+      (decide (k ≤ i) && decide (i - k < 64) && l.getLsbD (i - k)) := by
+  rw [BitVec.getLsbD_shiftLeft, BitVec.zeroExtend, BitVec.getLsbD_setWidth]
+  by_cases hk : i < k
+  · have hnot : ¬ (k ≤ i) := by omega
+    simp [hk, hnot]
+  · have hge : k ≤ i := by omega
+    have hlt : i - k < 256 := by omega
+    by_cases hw : i - k < 64
+    · simp [hk, hge, hlt, hi, hw]
+    · have hoob : l.getLsbD (i - k) = false := BitVec.getLsbD_of_ge l (i - k) (by omega)
+      simp [hk, hge, hlt, hi, hw, hoob]
+
+theorem getLsbD_packLimbs (l0 l1 l2 l3 : Limb) (i : Nat) (hi : i < 256) :
+    (packLimbs l0 l1 l2 l3).getLsbD i =
+      if i < 64 then l0.getLsbD i
+      else if i < 128 then l1.getLsbD (i - 64)
+      else if i < 192 then l2.getLsbD (i - 128)
+      else l3.getLsbD (i - 192) := by
+  unfold packLimbs
+  simp only [BitVec.getLsbD_or, BitVec.zeroExtend, BitVec.getLsbD_setWidth,
+    getLsbD_limb_shift _ _ i hi, hi, decide_true, Bool.true_and]
+  by_cases h0 : i < 64
+  · simp [h0, show ¬ (64 ≤ i) by omega, show ¬ (128 ≤ i) by omega, show ¬ (192 ≤ i) by omega]
+  · by_cases h1 : i < 128
+    · simp [h0, h1, show 64 ≤ i by omega, show i - 64 < 64 by omega,
+        show ¬ (128 ≤ i) by omega, show ¬ (192 ≤ i) by omega]
+    · by_cases h2 : i < 192
+      · simp [h0, h1, h2, show 64 ≤ i by omega, show ¬ (i - 64 < 64) by omega,
+          show 128 ≤ i by omega, show i - 128 < 64 by omega, show ¬ (192 ≤ i) by omega]
+      · simp [h0, h1, h2, show 64 ≤ i by omega, show ¬ (i - 64 < 64) by omega,
+          show 128 ≤ i by omega, show ¬ (i - 128 < 64) by omega,
+          show 192 ≤ i by omega, show i - 192 < 64 by omega]
+
+@[simp]
+theorem limb0_packLimbs (l0 l1 l2 l3 : Limb) : limb0 (packLimbs l0 l1 l2 l3) = l0 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp [limb0, hi, getLsbD_packLimbs l0 l1 l2 l3 i (by omega)]
+
+@[simp]
+theorem limb1_packLimbs (l0 l1 l2 l3 : Limb) : limb1 (packLimbs l0 l1 l2 l3) = l1 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp [limb1, hi,
+    getLsbD_packLimbs l0 l1 l2 l3 (64 + i) (by omega),
+    show ¬ (64 + i < 64) by omega, show 64 + i < 128 by omega]
+
+@[simp]
+theorem limb2_packLimbs (l0 l1 l2 l3 : Limb) : limb2 (packLimbs l0 l1 l2 l3) = l2 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp [limb2, hi,
+    getLsbD_packLimbs l0 l1 l2 l3 (128 + i) (by omega),
+    show ¬ (128 + i < 64) by omega, show ¬ (128 + i < 128) by omega,
+    show 128 + i < 192 by omega]
+
+@[simp]
+theorem limb3_packLimbs (l0 l1 l2 l3 : Limb) : limb3 (packLimbs l0 l1 l2 l3) = l3 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp [limb3, hi,
+    getLsbD_packLimbs l0 l1 l2 l3 (192 + i) (by omega),
+    show ¬ (192 + i < 64) by omega, show ¬ (192 + i < 128) by omega,
+    show ¬ (192 + i < 192) by omega]
+
 theorem packLimbs_roundtrip (w : Word) :
     packLimbs (limb0 w) (limb1 w) (limb2 w) (limb3 w) = w := by
-  unfold packLimbs limb0 limb1 limb2 limb3
-  bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [getLsbD_packLimbs _ _ _ _ i hi]
+  by_cases h0 : i < 64
+  · simp [h0, limb0]
+  · by_cases h1 : i < 128
+    · simp [h0, h1, limb1, show i - 64 < 64 by omega,
+        show 64 + (i - 64) = i by omega]
+    · by_cases h2 : i < 192
+      · simp [h0, h1, h2, limb2, show i - 128 < 64 by omega,
+          show 128 + (i - 128) = i by omega]
+      · simp [h0, h1, h2, limb3, show i - 192 < 64 by omega,
+          show 192 + (i - 192) = i by omega]
 
 theorem packLimbs2_eq_packLimbs (l0 l1 : Limb) :
     packLimbs2 l0 l1 = packLimbs l0 l1 0#64 0#64 := by
   unfold packLimbs2 packLimbs
-  bv_decide
+  have hz : (0#64).zeroExtend 256 = 0#256 := by decide
+  simp [hz]
 
 theorem packLimbs3_eq_packLimbs (l0 l1 l2 : Limb) :
     packLimbs3 l0 l1 l2 = packLimbs l0 l1 l2 0#64 := by
   unfold packLimbs3 packLimbs
-  bv_decide
+  have hz : (0#64).zeroExtend 256 = 0#256 := by decide
+  simp [hz]
 
 /-- `fused_limb_ops.maskAddressLimbs`: `word & (2^160 - 1)`. -/
 def maskAddressLimbs (w : Word) : Word :=
@@ -194,8 +298,31 @@ def mask160 : Word := (1#256 <<< 160) - 1#256
 
 theorem maskAddressLimbs_eq_and_mask160 (w : Word) :
     maskAddressLimbs w = w &&& mask160 := by
-  unfold maskAddressLimbs packLimbs limb0 limb1 limb2 mask160
-  bv_decide
+  have hm160 : ∀ i, mask160.getLsbD i = decide (i < 160) := by
+    intro i
+    have hnat : mask160.toNat = 2 ^ 160 - 1 := by decide
+    rw [← BitVec.testBit_toNat, hnat]
+    exact Nat.testBit_two_pow_sub_one 160 i
+  have hm32 : ∀ j, (0xFFFFFFFF#64).getLsbD j = decide (j < 32) := by
+    intro j
+    have hnat : (0xFFFFFFFF#64).toNat = 2 ^ 32 - 1 := by decide
+    rw [← BitVec.testBit_toNat, hnat]
+    exact Nat.testBit_two_pow_sub_one 32 j
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  unfold maskAddressLimbs
+  rw [getLsbD_packLimbs _ _ _ _ i hi, BitVec.getLsbD_and (x := w), hm160 i]
+  by_cases h0 : i < 64
+  · simp [h0, show i < 160 by omega, limb0]
+  · by_cases h1 : i < 128
+    · simp [h0, h1, show i < 160 by omega, limb1,
+        show i - 64 < 64 by omega, show 64 + (i - 64) = i by omega]
+    · by_cases h2 : i < 192
+      · by_cases h160 : i < 160
+        · simp [h0, h1, h2, h160, limb2, hm32,
+            show i - 128 < 64 by omega, show i - 128 < 32 by omega, show 128 + (i - 128) = i by omega]
+        · simp [h0, h1, h2, h160, hm32, show ¬ (i - 128 < 32) by omega]
+      · simp [h0, h1, h2, show ¬ (i < 160) by omega]
 
 /-- `fused_limb_ops.eqLimbs`: limb-wise XOR/OR equality check. -/
 def eqLimbs (a b : Word) : Bool :=
@@ -208,8 +335,14 @@ def eqLimbs (a b : Word) : Bool :=
 
 theorem eqLimbs_eq_word_eq (a b : Word) :
     eqLimbs a b = (a == b) := by
-  unfold eqLimbs limb0 limb1 limb2 limb3
-  bv_decide
+  unfold eqLimbs
+  rw [Bool.eq_iff_iff]
+  simp only [beq_iff_eq, or_eq_zero_iff, BitVec.xor_eq_zero_iff]
+  constructor
+  · rintro ⟨⟨⟨h0, h1⟩, h2⟩, h3⟩
+    rw [← packLimbs_roundtrip a, ← packLimbs_roundtrip b, h0, h1, h2, h3]
+  · rintro rfl
+    exact ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩
 
 /-- `fused_limb_ops.ltLimbs`: 4-limb borrow chain for unsigned `<`. -/
 def subBorrow (x y : Limb) (cin : Bool) : Bool :=
@@ -223,33 +356,76 @@ def ltLimbs (a b : Word) : Bool :=
   let b2 := subBorrow (limb2 a) (limb2 b) b1
   subBorrow (limb3 a) (limb3 b) b2
 
-private theorem word_toNat_decomp (w : Word) :
+/-- Two disjoint bitvectors have identical bitwise OR and modular sum. -/
+theorem or_eq_add_of_and_eq_zero {n : Nat} (a b : BitVec n) (h : a &&& b = 0#n) :
+    a ||| b = a + b :=
+  (BitVec.add_eq_or_of_and_eq_zero a b h).symm
+
+theorem word_toNat_packLimbs (l0 l1 l2 l3 : Limb) :
+    (packLimbs l0 l1 l2 l3).toNat =
+      l0.toNat + 2^64 * l1.toNat + 2^128 * l2.toNat + 2^192 * l3.toNat := by
+  let a0 : Word := l0.zeroExtend 256
+  let a1 : Word := l1.zeroExtend 256 <<< 64
+  let a2 : Word := l2.zeroExtend 256 <<< 128
+  let a3 : Word := l3.zeroExtend 256 <<< 192
+  have h01 : a0 &&& a1 = 0#256 := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [a0, a1, BitVec.getLsbD_and, BitVec.zeroExtend, BitVec.getLsbD_setWidth,
+      getLsbD_limb_shift _ _ i hi, BitVec.getLsbD_zero, hi, decide_true, Bool.true_and]
+    by_cases h : i < 64
+    · simp [show ¬ (64 ≤ i) by omega]
+    · simp [BitVec.getLsbD_of_ge l0 i (by omega)]
+  have h01_2 : (a0 ||| a1) &&& a2 = 0#256 := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [a0, a1, a2, BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.zeroExtend,
+      BitVec.getLsbD_setWidth, getLsbD_limb_shift _ _ i hi, BitVec.getLsbD_zero,
+      hi, decide_true, Bool.true_and]
+    by_cases h : i < 128
+    · simp [show ¬ (128 ≤ i) by omega]
+    · simp [BitVec.getLsbD_of_ge l0 i (by omega), show ¬ (i - 64 < 64) by omega]
+  have h012_3 : (a0 ||| a1 ||| a2) &&& a3 = 0#256 := by
+    apply BitVec.eq_of_getLsbD_eq; intro i hi
+    simp only [a0, a1, a2, a3, BitVec.getLsbD_and, BitVec.getLsbD_or, BitVec.zeroExtend,
+      BitVec.getLsbD_setWidth, getLsbD_limb_shift _ _ i hi, BitVec.getLsbD_zero,
+      hi, decide_true, Bool.true_and]
+    by_cases h : i < 192
+    · simp [show ¬ (192 ≤ i) by omega]
+    · simp [BitVec.getLsbD_of_ge l0 i (by omega), show ¬ (i - 64 < 64) by omega,
+        show ¬ (i - 128 < 64) by omega]
+  have hdisj : packLimbs l0 l1 l2 l3 = a0 + a1 + a2 + a3 := by
+    change ((a0 ||| a1) ||| a2) ||| a3 = a0 + a1 + a2 + a3
+    rw [or_eq_add_of_and_eq_zero _ _ h012_3, or_eq_add_of_and_eq_zero _ _ h01_2,
+      or_eq_add_of_and_eq_zero _ _ h01]
+  have hl0 := l0.isLt; have hl1 := l1.isLt; have hl2 := l2.isLt; have hl3 := l3.isLt
+  rw [hdisj]
+  simp only [a0, a1, a2, a3, BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.zeroExtend,
+    BitVec.toNat_setWidth, Nat.shiftLeft_eq]
+  rw [Nat.mod_eq_of_lt (show l0.toNat < 2^256 by omega),
+      Nat.mod_eq_of_lt (show l1.toNat < 2^256 by omega),
+      Nat.mod_eq_of_lt (show l2.toNat < 2^256 by omega),
+      Nat.mod_eq_of_lt (show l3.toNat < 2^256 by omega)]
+  omega
+
+theorem word_toNat_decomp (w : Word) :
     w.toNat = (limb0 w).toNat + 2^64 * (limb1 w).toNat +
               2^128 * (limb2 w).toNat + 2^192 * (limb3 w).toNat := by
   have h := congrArg BitVec.toNat (packLimbs_roundtrip w)
-  have h0 := (limb0 w).isLt
-  have h1 := (limb1 w).isLt
-  have h2 := (limb2 w).isLt
-  have h3 := (limb3 w).isLt
-  have hpack : (packLimbs (limb0 w) (limb1 w) (limb2 w) (limb3 w)).toNat =
-      (limb0 w).toNat + 2^64 * (limb1 w).toNat +
-      2^128 * (limb2 w).toNat + 2^192 * (limb3 w).toNat := by
-    have hdisj : packLimbs (limb0 w) (limb1 w) (limb2 w) (limb3 w) =
-        (limb0 w).zeroExtend 256 +
-        ((limb1 w).zeroExtend 256 <<< 64) +
-        ((limb2 w).zeroExtend 256 <<< 128) +
-        ((limb3 w).zeroExtend 256 <<< 192) := by
-      unfold packLimbs; bv_decide
-    rw [hdisj]
-    simp only [BitVec.toNat_add, BitVec.toNat_shiftLeft, BitVec.zeroExtend, BitVec.toNat_setWidth,
-      Nat.shiftLeft_eq]
-    have m0 : (limb0 w).toNat % 2^256 = (limb0 w).toNat := Nat.mod_eq_of_lt (by omega)
-    have m1 : (limb1 w).toNat % 2^256 = (limb1 w).toNat := Nat.mod_eq_of_lt (by omega)
-    have m2 : (limb2 w).toNat % 2^256 = (limb2 w).toNat := Nat.mod_eq_of_lt (by omega)
-    have m3 : (limb3 w).toNat % 2^256 = (limb3 w).toNat := Nat.mod_eq_of_lt (by omega)
-    rw [m0, m1, m2, m3]
-    omega
-  omega
+  rw [word_toNat_packLimbs] at h
+  exact h.symm
+
+/-- If the upper three limbs of `w` OR to zero, then `w` equals its zero-extended low limb. -/
+theorem eq_zeroExtend_limb0_of_hi_zero (w : Word)
+    (hhi : (limb1 w ||| limb2 w ||| limb3 w) = 0#64) :
+    w = (limb0 w).zeroExtend 256 := by
+  rcases (or_eq_zero_iff _ _).mp hhi with ⟨h12, h3⟩
+  rcases (or_eq_zero_iff _ _).mp h12 with ⟨h1, h2⟩
+  have hpack := packLimbs_roundtrip w
+  rw [h1, h2, h3] at hpack
+  have hzero : packLimbs (limb0 w) 0#64 0#64 0#64 = (limb0 w).zeroExtend 256 := by
+    unfold packLimbs
+    have hz : (0#64).zeroExtend 256 = 0#256 := by decide
+    simp [hz]
+  exact hpack.symm.trans hzero
 
 theorem ltLimbs_eq_word_lt (a b : Word) :
     ltLimbs a b = decide (a < b) := by
@@ -265,7 +441,7 @@ theorem ltLimbs_eq_word_lt (a b : Word) :
   by_cases h0 : (limb0 a).toNat < (limb0 b).toNat
   · by_cases h1 : (limb1 a).toNat < (limb1 b).toNat + 1
     · by_cases h2 : (limb2 a).toNat < (limb2 b).toNat + 1
-      · simp only [h0, h1, h2, decide_true, decide_false, ↓reduceIte, Bool.false_eq_true, Nat.add_zero]
+      · simp only [h0, h1, h2, decide_true, ↓reduceIte, Bool.false_eq_true, Nat.add_zero]
         congr 1; apply propext; omega
       · simp only [h0, h1, h2, decide_true, decide_false, ↓reduceIte, Bool.false_eq_true, Nat.add_zero]
         congr 1; apply propext; omega
@@ -283,7 +459,7 @@ theorem ltLimbs_eq_word_lt (a b : Word) :
     · by_cases h2 : (limb2 a).toNat < (limb2 b).toNat
       · simp only [h0, h1, h2, decide_true, decide_false, ↓reduceIte, Bool.false_eq_true, Nat.add_zero]
         congr 1; apply propext; omega
-      · simp only [h0, h1, h2, decide_true, decide_false, ↓reduceIte, Bool.false_eq_true, Nat.add_zero]
+      · simp only [h0, h1, h2, decide_false, ↓reduceIte, Bool.false_eq_true, Nat.add_zero]
         congr 1; apply propext; omega
 
 /-- `handlers_arithmetic_synthetic.zig:push_mul_inline` u64*u64 fast path. -/
@@ -291,9 +467,8 @@ theorem push_mul_inline_u64_fast (factor : Limb) (top : Word)
     (hnarrow : (limb1 top ||| limb2 top ||| limb3 top) = 0#64) :
     (factor.zeroExtend 128 * (limb0 top).zeroExtend 128).zeroExtend 256 =
     factor.zeroExtend 256 * top := by
-  have h1 : limb1 top = 0#64 := by bv_decide
-  have h2 : limb2 top = 0#64 := by bv_decide
-  have h3 : limb3 top = 0#64 := by bv_decide
+  rcases (or_eq_zero_iff _ _).mp hnarrow with ⟨h12, h3⟩
+  rcases (or_eq_zero_iff _ _).mp h12 with ⟨h1, h2⟩
   have hdecomp := word_toNat_decomp top
   have htop : top.toNat = (limb0 top).toNat := by
     simp [h1, h2, h3] at hdecomp; exact hdecomp
@@ -327,15 +502,14 @@ theorem pushDivU64_eq_evmDiv (dividend : Limb) (divisor : Word) :
   unfold pushDivU64 evmDiv
   by_cases hz : (divisor == 0#256) = true
   · simp [hz]
-  · simp only [hz, ↓reduceIte]
+  · simp only [hz]
     have hdecomp := word_toNat_decomp divisor
     have hd0 := (limb0 divisor).isLt
     have hdiv := dividend.isLt
     by_cases hhi : (limb1 divisor ||| limb2 divisor ||| limb3 divisor) = 0#64
     · simp only [hhi, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-      have h1 : limb1 divisor = 0#64 := by bv_decide
-      have h2 : limb2 divisor = 0#64 := by bv_decide
-      have h3 : limb3 divisor = 0#64 := by bv_decide
+      rcases (or_eq_zero_iff _ _).mp hhi with ⟨h12, h3⟩
+      rcases (or_eq_zero_iff _ _).mp h12 with ⟨h1, h2⟩
       have hdeq : divisor.toNat = (limb0 divisor).toNat := by
         simp [h1, h2, h3] at hdecomp; exact hdecomp
       apply BitVec.eq_of_toNat_eq
@@ -359,7 +533,7 @@ theorem pushDivU64_eq_evmDiv (dividend : Limb) (divisor : Word) :
         apply hhi
         simp [e1, e2, e3]
       apply BitVec.eq_of_toNat_eq
-      simp only [hz, Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat, BitVec.toNat_udiv,
+      simp only [Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat, BitVec.toNat_udiv,
         BitVec.zeroExtend, BitVec.toNat_setWidth]
       rw [Nat.mod_eq_of_lt (show dividend.toNat < 2^256 by omega)]
       exact (Nat.div_eq_of_lt (by omega)).symm
@@ -921,7 +1095,7 @@ private theorem andMask160_eq (s : FullState) :
     by_cases full : cap ≤ tail.length + 1
     · simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full,
         ↓reduceIte, List.length_cons]
-    · have hcomm : mask160 &&& a = a &&& mask160 := by bv_decide
+    · have hcomm : mask160 &&& a = a &&& mask160 := BitVec.and_comm mask160 a
       simp only [execSynthetic, SyntheticInstr.unfused, execFullSeq, stepEvm, fpush, full,
         ↓reduceIte, List.length_cons]
       rw [maskAddressLimbs_eq_and_mask160, hcomm]

@@ -1302,13 +1302,7 @@ private theorem environmentStep_good {op : Op} {run : Evm .fusaka Nat → Except
     | (simp only [show Fork.fusaka ≥ .london by decide,
         show Fork.fusaka ≥ .dencun by decide, show Fork.fusaka ≥ .istanbul by decide,
         show Fork.fusaka ≥ .paris by decide, show ¬(Fork.fusaka ≥ .amsterdam) by decide,
-        show .london ≤ Fork.fusaka by decide, show .dencun ≤ Fork.fusaka by decide,
-        show .istanbul ≤ Fork.fusaka by decide, show .paris ≤ Fork.fusaka by decide,
-        show ¬(.amsterdam ≤ Fork.fusaka) by decide, ↓reduceIte] at h
-       first
-         | (cases h; exact readFrame_good _ _)
-         | (cases h; exact blobhashStep_good _)
-         | cases h)
+        ↓reduceIte] at h)
     | cases h
 
 private theorem accountStep_good {op : Op} {run : Evm .fusaka Nat → Except EvmError (Evm .fusaka Nat)}
@@ -1881,15 +1875,11 @@ private theorem messageInstruction_good {op : Op} {run : Evm .fusaka Nat → Exc
     all_goals first
       | cases hc; exact callStep_good _
       | cases hc
-      | (simp only [show .homestead ≤ Fork.fusaka by decide, show .byzantium ≤ Fork.fusaka by decide,
-          ↓reduceIte] at hc; cases hc; exact callStep_good _)
   · unfold createInstruction at hcr
     split at hcr
     all_goals first
       | cases hcr; exact createStep_good _
       | cases hcr
-      | (simp only [show .constantinople ≤ Fork.fusaka by decide, ↓reduceIte] at hcr;
-          cases hcr; exact createStep_good _)
 
 private theorem host_byte_dispatch_cert :
     (List.finRange 256).all (fun i =>

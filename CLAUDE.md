@@ -26,6 +26,7 @@ Every line of code must be correct. Zero error tolerance.
 
 **EVERY code change**: `zig build check && zig build && zig build test-opcodes`
 **Any new/changed allocation or free**: update `MEMORY.md` and pass `zig build check-memory-audit`
+**Any Lean 4 proof change (`verify/lean/**/*.lean`)**: read [`.agents/skills/writing-lean-proofs/SKILL.md`](.agents/skills/writing-lean-proofs/SKILL.md) first (Trail of Bits Lean 4 standards: pure-kernel axioms `[propext, Classical.choice, Quot.sound]` only, zero `sorry`/`admit`/`axiom`/`native_decide`/`bv_decide`, zero unscoped `set_option`, zero warnings across 23 linters), register any new `GuillotineVerify`/`GuillotineSpec` module in [`verify/lean/GuillotineLint/AxiomCheck.lean`](verify/lean/GuillotineLint/AxiomCheck.lean), and pass `zig build verify-lean-lint` (`scripts/verify-lean.sh --all --style-lint`).
 **Exception**: `.md` files only
 
 Follow TDD
@@ -235,8 +236,9 @@ zig build test-unit -Dtest-filter='stack'
 - `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=N --threads=M` - Multi-threaded havoc fuzz campaign (`120` targets); failing inputs land in `.fuzz-crashes/`
 - `zig build test-jit` - Native JIT tests (`src/jit`, `test/jit`)
 - `zig build state-tests` - Official EEST state fixtures (`scripts/fetch-eest-fixtures.sh` first)
-- `zig build verify-zean` / `verify-ethlib` - Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`verify/lean/GuillotineZean`, 24 functions / 55 `#audit_proof` theorems + `verify/lean/GuillotineEthLib`, 164 `#audit_proof` canonical `ethereum/EthLib` refinement theorems; set `ZEAN_BIN` + `ZEAN_TOOLCHAIN` to also enforce `zean --check` AIR freshness)
-- `zig build verify-lean` - Hand-authored Lean `4.35.0` proofs (`verify/lean/GuillotineVerify`, 19 modules / 286 public theorems) & executable spec (`GuillotineSpec`, 9 modules)
+- `zig build verify-zean` / `verify-ethlib` - Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs ([`GuillotineZean.lean`](verify/lean/GuillotineZean.lean), 24 functions / 55 `#audit_proof` theorems + [`GuillotineEthLib/MainTheorem.lean`](verify/lean/GuillotineEthLib/MainTheorem.lean), 164 `#audit_proof` canonical `ethereum/EthLib` refinement theorems; set `ZEAN_BIN` + `ZEAN_TOOLCHAIN` to also enforce `zean --check` AIR freshness)
+- `zig build verify-lean` - Hand-authored Lean `4.35.0` proofs ([`GuillotineVerify`](verify/lean/GuillotineVerify/), 20 modules / 315 public / 365 total theorems) & executable spec ([`GuillotineSpec`](verify/lean/GuillotineSpec/), 9 modules)
+- `zig build verify-lean-lint` - Exhaustive kernel axiom audit ([`GuillotineLint/AxiomCheck.lean`](verify/lean/GuillotineLint/AxiomCheck.lean)), Batteries env linters ([`GuillotineLint/EnvLint.lean`](verify/lean/GuillotineLint/EnvLint.lean)), and 23-linter style sweep (`scripts/verify-lean.sh --all --style-lint`); run `python3 -m unittest scripts/test_lean_gates.py` to test negative gates
 - `zig build verify-smt` - Bitwuzla/Z3 SMT proofs (`176` theorems, `286` source pins in `model_pins.json`; refresh with `--update-pins` after review)
 - `zig build verify-ir` - Compiled `ReleaseFast` LLVM 20 SSA IR equivalence & poison/UB checks (`44` pairs)
 

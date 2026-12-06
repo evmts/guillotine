@@ -10,7 +10,7 @@ An external Lean reviewer does **not** need to read the ~42,000 lines of proof t
    - Single-frame: [`HostComposition.lean`](HostComposition.lean) (`GuillotineFrameExec`, `HostRefinesEthLib`, `HostRefinesEthLibFixedCap`, `MemGrowRefinesEthLib`)
    - Multi-frame call/create tree: [`MessageRefinement.lean`](MessageRefinement.lean) (`ConcreteExec`, `GuillotineMessageExec`, `GuillotineCreateExec`, `MessageSystemRefinesEthLib`, 6-category host decomposition)
 4. **Constructive non-vacuity & concrete end-to-end witness**: [`NonVacuity.lean`](NonVacuity.lean) (`frameRel_init_via_markJumpDests`, `hostRefinesEthLibFixedCap_inhabited`, `memGrowRefinesEthLib_mainnet_inhabited`, `e2e_mixed_host_and_zig_program`)
-5. **Pinned dependencies, AIR freshness, and kernel axiom audit**: [`lakefile.toml`](../lakefile.toml), [`zean.json`](../../../zean.json) (`zean . --check`), and [`GuillotineEthLib.lean`](../GuillotineEthLib.lean) (164 `#audit_proof` theorems, zero `sorryAx`, zero custom axioms)
+5. **Pinned dependencies, AIR freshness, and kernel axiom audit**: [`lakefile.toml`](../lakefile.toml), [`zean.json`](../../../zean.json) (`zean . --check`), [`GuillotineEthLib.lean`](../GuillotineEthLib.lean) (164 `#audit_proof` theorems), and repository-wide [`GuillotineLint/AxiomCheck.lean`](../GuillotineLint/AxiomCheck.lean) + [`EnvLint.lean`](../GuillotineLint/EnvLint.lean) (`Lean.collectAxioms` over every declaration in all 4 libraries, Batteries `simpNF`/`simpComm`/`synTaut`, 0 warnings across 23 linters, and 12 prove-it-can-fail gate tests in [`scripts/test_lean_gates.py`](../../../scripts/test_lean_gates.py)).
 
 ---
 
@@ -84,6 +84,8 @@ A key question for any formal-verification effort is what issues the verificatio
    While constructively proving `hostRefinesEthLibFixedCap_inhabited` in `NonVacuity.lean`, we discovered that the first draft of `HostRefinesEthLibFixedCap` omitted the frame budget precondition `e.gas + memoryGasCost e.memory.size ≤ maxBudget`. Without that precondition, a hostile state with `e.gas = 2^64 - 1` can legally expand memory past 16 MiB in a single host opcode (`KECCAK256`, `EXTCODECOPY`, `LOG*`, `CALL*`, `CREATE*`), making fixed-16 MiB `FrameRel` preservation mathematically impossible (`memLen ≤ maxAlignedMemCap` fails)! Adding the budget precondition (already conserved universally by `MemCapAnalysis.ethlib_step_preserves_gas_plus_memCost`) made the contract both sound and constructively inhabited.
 4. **Inaccurate hand-counted opcode count in prior `AUDIT.md` (fixed via kernel certificate)**:
    The earlier `AUDIT.md` informally stated "117 non-host opcodes" by hand-counting. Certifying the exact Fusaka 256-byte table with `decide +kernel` (`fusaka_opcode_counts`) established the exact counts: **112** in-kernel opcodes + **37** host opcodes + **107** invalid opcode bytes = **256** (plus implicit OOB `STOP` when `pc ≥ code.size`).
+5. **Transitive `bv_decide` trust-base leak & Lake root-glob audit gap (closed via `GuillotineLint` & pure-kernel proofs)**:
+   An audit under the Trail of Bits [`writing-lean-proofs`](../../../.agents/skills/writing-lean-proofs/SKILL.md) skill uncovered two mechanical soundness gaps: (a) `lakefile.toml` previously specified `globs = ["GuillotineZean.+"]` and `["GuillotineEthLib.+"]` (matching submodules only), silently skipping compilation of the root `#audit_proof` modules `GuillotineZean.lean` and `GuillotineEthLib.lean` during `lake build`; and (b) 71 `bv_decide` invocations in `GuillotineVerify` injected external SAT/native axioms (`_native.bv_decide.ax_*` / `Lean.ofReduceBool` / `Lean.trustCompiler`) that transitively tainted `GuillotineEthLib.MainTheorem.*` via `GuillotineVerify.Memory.clearLowFive` and `GuillotineVerify.Arithmetic.applyNegativeMask`. All 71 `bv_decide` calls were replaced with pure-kernel `BitVec`/`omega` proofs, `lakefile.toml` was fixed to build root audit modules, and [`GuillotineLint/AxiomCheck.lean`](../GuillotineLint/AxiomCheck.lean) + [`scripts/verify-lean.sh`](../../../scripts/verify-lean.sh) + [`scripts/test_lean_gates.py`](../../../scripts/test_lean_gates.py) now enforce strictly `[propext, Classical.choice, Quot.sound]` across every declaration in CI.
 
 ---
 
@@ -158,8 +160,11 @@ To avoid overstating our guarantees, this verification explicitly does **NOT** p
 # 1. Verify fresh Zig 0.17.1 AIR matches committed Generated.lean across all Zean clients (zero drift)
 zean . --check --toolchain <path-to-zig-0.17.1-toolchain-report.json>
 
-# 2. Build and kernel-audit all 164 theorems in GuillotineEthLib (Lean v4.35.0)
-elan run leanprover/lean4:v4.35.0 lake -d verify/lean build --no-cache GuillotineEthLib
+# 2. Build and kernel-audit all 5 Lean libraries (incl. GuillotineEthLib 164 #audit_proof + GuillotineLint) + 23-linter sweep
+bash scripts/verify-lean.sh --all --style-lint
+
+# 2b. Verify all 12 prove-it-can-fail Lean soundness & linter gate tests
+python3 -m unittest -v scripts/test_lean_gates.py
 
 # 3. Run Zig build, opcode differential tests, and 3-way verified_evm differential tests
 zig build && zig build test-opcodes && zig build test-integration -Dtest-filter='verified_evm'

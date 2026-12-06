@@ -93,7 +93,7 @@ private theorem scan_sound (ops : List BlockOp) (a : BlockAccumulator) (h cap : 
     have need : (op.inputs : Int) ≤ h + a.stackEffect := by
       cases op <;> simp [BlockAccumulator.step, BlockOp.inputs] at lowerStep ⊢ <;> omega
     have effect : (a.step op).stackEffect = a.stackEffect - op.inputs + op.outputs := by
-      cases op <;> simp [BlockAccumulator.step, BlockOp.inputs, BlockOp.outputs] <;> omega
+      cases op <;> simp [BlockAccumulator.step, BlockOp.inputs, BlockOp.outputs]
     have upper : h + (a.step op).stackEffect ≤ cap := by
       cases op <;> simp [BlockAccumulator.step] at upperStep ⊢ <;> omega
     have cost : (a.step op).gas = a.gas + op.gas := by

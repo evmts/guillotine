@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 import GuillotineVerify.Memory
 
 /-!
@@ -130,28 +130,28 @@ theorem runGuard_fallback_contract (g : RunGuard) (ctx ctx' : JitContext)
       by_cases hr : g.replayExceptionalHalts = true
       · simp only [hr, ↓reduceIte] at h
         cases h; simp [applyFallback, snapshot]
-      · simp only [hr, ↓reduceIte] at h
+      · simp only [hr] at h
         cases h
     · simp only [hg, ↓reduceIte] at h
       by_cases hk : (g.usesKeccak && !ctx.hasKeccakHelper) = true
       · simp only [hk, ↓reduceIte] at h
         cases h; simp [applyFallback, snapshot]
-      · simp only [hk, ↓reduceIte] at h
+      · simp only [hk] at h
         cases heng : engine { ctx with outputOffset := 0, outputLen := 0 } with
         | mk ctx1 exit =>
           simp only [heng] at h
           by_cases hfb : exit == .fallback
           · simp only [hfb, ↓reduceIte] at h
             cases h; simp [applyFallback, snapshot]
-          · simp only [hfb, ↓reduceIte] at h
+          · simp only [hfb] at h
             by_cases hrep : (g.replayExceptionalHalts && exit.isExceptional) = true
             · simp only [hrep, ↓reduceIte] at h
               cases h; simp [applyFallback, snapshot]
-            · simp only [hrep, ↓reduceIte] at h
+            · simp only [hrep] at h
               by_cases hexc : exit.isExceptional = true
               · simp only [hexc, ↓reduceIte] at h
                 cases h; simp [ExitCode.isExceptional] at hexc
-              · simp only [hexc, ↓reduceIte] at h
+              · simp only [hexc] at h
                 cases h
                 simp at hfb
   · have hvn : (!validateCtx ctx) = true := by simp [hv]
@@ -173,28 +173,28 @@ theorem runGuard_exceptional_restores_sp (g : RunGuard) (ctx ctx' : JitContext)
       by_cases hr : g.replayExceptionalHalts = true
       · simp only [hr, ↓reduceIte] at h
         cases h; simp [ExitCode.isExceptional] at hexc
-      · simp only [hr, ↓reduceIte] at h
+      · simp only [hr] at h
         cases h; rfl
     · simp only [hg, ↓reduceIte] at h
       by_cases hk : (g.usesKeccak && !ctx.hasKeccakHelper) = true
       · simp only [hk, ↓reduceIte] at h
         cases h; simp [ExitCode.isExceptional] at hexc
-      · simp only [hk, ↓reduceIte] at h
+      · simp only [hk] at h
         cases heng : engine { ctx with outputOffset := 0, outputLen := 0 } with
         | mk ctx1 exit =>
           simp only [heng] at h
           by_cases hfb : exit == .fallback
           · simp only [hfb, ↓reduceIte] at h
             cases h; simp [ExitCode.isExceptional] at hexc
-          · simp only [hfb, ↓reduceIte] at h
+          · simp only [hfb] at h
             by_cases hrep : (g.replayExceptionalHalts && exit.isExceptional) = true
             · simp only [hrep, ↓reduceIte] at h
               cases h; simp [ExitCode.isExceptional] at hexc
-            · simp only [hrep, ↓reduceIte] at h
+            · simp only [hrep] at h
               by_cases hex : exit.isExceptional = true
               · simp only [hex, ↓reduceIte] at h
                 cases h; rfl
-              · simp only [hex, ↓reduceIte] at h
+              · simp only [hex] at h
                 cases h
                 exact absurd hexc hex
   · have hvn : (!validateCtx ctx) = true := by simp [hv]
@@ -286,7 +286,79 @@ def invertCond (c : BitVec 4) : BitVec 4 := c ^^^ 1#4
 theorem invertCond_involution (c : BitVec 4) :
     invertCond (invertCond c) = c := by
   unfold invertCond
-  bv_decide
+  rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+
+private theorem getLsbD_zeroExtend_shiftLeft {w m : Nat} (x : BitVec w) (k i : Nat) (hi : i < m) :
+    (x.zeroExtend m <<< k).getLsbD i =
+      (decide (k ≤ i) && decide (i - k < w) && x.getLsbD (i - k)) := by
+  rw [BitVec.getLsbD_shiftLeft, BitVec.zeroExtend, BitVec.getLsbD_setWidth]
+  by_cases hk : i < k
+  · have hnot : ¬ (k ≤ i) := by omega
+    simp [hk, hnot]
+  · have hge : k ≤ i := by omega
+    have hlt : i - k < m := by omega
+    by_cases hw : i - k < w
+    · simp [hk, hge, hlt, hi, hw]
+    · have hoob : x.getLsbD (i - k) = false := BitVec.getLsbD_of_ge x (i - k) (by omega)
+      simp [hk, hge, hlt, hi, hw, hoob]
+
+private theorem getLsbD_const_low_zero {w : Nat} (c : BitVec w) (k i : Nat)
+    (hdiv : c.toNat % 2 ^ k = 0) (hi : i < k) :
+    c.getLsbD i = false := by
+  rw [← BitVec.testBit_toNat]
+  have h0 : (c.toNat % 2 ^ k).testBit i = false := by rw [hdiv]; exact Nat.zero_testBit i
+  rw [Nat.testBit_mod_two_pow] at h0
+  simpa [hi] using h0
+
+/-- Generic 4-field 32-bit instruction word roundtrip:
+    `op ||| (f2 <<< p2) ||| (f1 <<< p1) ||| f0` decodes back to `(f0, f1, f2, op[p3..32))`. -/
+private theorem pack4_32_roundtrip {w0 w1 w2 w3 p1 p2 p3 : Nat}
+    (op : BitVec 32) (opHi : BitVec w3)
+    (f0 : BitVec w0) (f1 : BitVec w1) (f2 : BitVec w2)
+    (h1 : p1 = w0) (h2 : p2 = p1 + w1) (h3 : p3 = p2 + w2) (h4 : p3 + w3 = 32)
+    (hlow : op.toNat % 2 ^ p3 = 0)
+    (hhi : op.extractLsb' p3 w3 = opHi) :
+    let w := op ||| (f2.zeroExtend 32 <<< p2) ||| (f1.zeroExtend 32 <<< p1) ||| f0.zeroExtend 32
+    w.extractLsb' 0 w0 = f0 ∧
+    w.extractLsb' p1 w1 = f1 ∧
+    w.extractLsb' p2 w2 = f2 ∧
+    w.extractLsb' p3 w3 = opHi := by
+  intro w
+  have getW : ∀ j (hj : j < 32),
+      w.getLsbD j =
+        (op.getLsbD j ||
+         (decide (p2 ≤ j) && decide (j - p2 < w2) && f2.getLsbD (j - p2)) ||
+         (decide (p1 ≤ j) && decide (j - p1 < w1) && f1.getLsbD (j - p1)) ||
+         f0.getLsbD j) := by
+    intro j hj
+    dsimp only [w]
+    rw [BitVec.getLsbD_or, BitVec.getLsbD_or, BitVec.getLsbD_or,
+      getLsbD_zeroExtend_shiftLeft f2 p2 j hj,
+      getLsbD_zeroExtend_shiftLeft f1 p1 j hj,
+      BitVec.zeroExtend, BitVec.getLsbD_setWidth]
+    simp [hj]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [BitVec.getLsbD_extractLsb', Nat.zero_add, getW i (by omega),
+      getLsbD_const_low_zero op p3 i hlow (by omega)]
+    simp [hi, show ¬ (p2 ≤ i) by omega, show ¬ (p1 ≤ i) by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [BitVec.getLsbD_extractLsb', getW (p1 + i) (by omega),
+      getLsbD_const_low_zero op p3 (p1 + i) hlow (by omega),
+      BitVec.getLsbD_of_ge f0 (p1 + i) (by omega)]
+    simp [hi, show ¬ (p2 ≤ p1 + i) by omega, show p1 ≤ p1 + i by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    rw [BitVec.getLsbD_extractLsb', getW (p2 + i) (by omega),
+      getLsbD_const_low_zero op p3 (p2 + i) hlow (by omega),
+      BitVec.getLsbD_of_ge f0 (p2 + i) (by omega)]
+    simp [hi, show p2 ≤ p2 + i by omega, show ¬ (p2 + i - p1 < w1) by omega]
+  · apply BitVec.eq_of_getLsbD_eq; intro i hi
+    have hop : op.getLsbD (p3 + i) = opHi.getLsbD i := by
+      have hbit := congrArg (fun x => x.getLsbD i) hhi
+      simpa [BitVec.getLsbD_extractLsb', hi] using hbit
+    rw [BitVec.getLsbD_extractLsb', getW (p3 + i) (by omega), hop,
+      BitVec.getLsbD_of_ge f0 (p3 + i) (by omega)]
+    simp [hi, show ¬ (p3 + i - p2 < w2) by omega, show ¬ (p3 + i - p1 < w1) by omega]
 
 /-- `arm64_emitter.zig:movz` encoding & bitfield decode roundtrip. -/
 def encodeMovz (rd : BitVec 5) (imm : BitVec 16) (hw : BitVec 2) : BitVec 32 :=
@@ -297,9 +369,8 @@ theorem encodeMovz_roundtrip (rd : BitVec 5) (imm : BitVec 16) (hw : BitVec 2) :
     w.extractLsb' 0 5 = rd ∧
     w.extractLsb' 5 16 = imm ∧
     w.extractLsb' 21 2 = hw ∧
-    w.extractLsb' 23 9 = 0x1A5#9 := by
-  unfold encodeMovz
-  bv_decide
+    w.extractLsb' 23 9 = 0x1A5#9 :=
+  pack4_32_roundtrip 0xD2800000#32 0x1A5#9 rd imm hw rfl rfl rfl rfl (by decide) (by decide)
 
 /-- `arm64_emitter.zig:movk` encoding & bitfield decode roundtrip. -/
 def encodeMovk (rd : BitVec 5) (imm : BitVec 16) (hw : BitVec 2) : BitVec 32 :=
@@ -310,9 +381,8 @@ theorem encodeMovk_roundtrip (rd : BitVec 5) (imm : BitVec 16) (hw : BitVec 2) :
     w.extractLsb' 0 5 = rd ∧
     w.extractLsb' 5 16 = imm ∧
     w.extractLsb' 21 2 = hw ∧
-    w.extractLsb' 23 9 = 0x1E5#9 := by
-  unfold encodeMovk
-  bv_decide
+    w.extractLsb' 23 9 = 0x1E5#9 :=
+  pack4_32_roundtrip 0xF2800000#32 0x1E5#9 rd imm hw rfl rfl rfl rfl (by decide) (by decide)
 
 /-- `arm64_emitter.zig:addsImm` (64-bit) encoding & bitfield decode roundtrip. -/
 def encodeAddsImm (rd rn : BitVec 5) (imm12 : BitVec 12) : BitVec 32 :=
@@ -323,14 +393,19 @@ theorem encodeAddsImm_roundtrip (rd rn : BitVec 5) (imm12 : BitVec 12) :
     w.extractLsb' 0 5 = rd ∧
     w.extractLsb' 5 5 = rn ∧
     w.extractLsb' 10 12 = imm12 ∧
-    w.extractLsb' 22 10 = 0x2C4#10 := by
-  unfold encodeAddsImm
-  bv_decide
+    w.extractLsb' 22 10 = 0x2C4#10 :=
+  pack4_32_roundtrip 0xB1000000#32 0x2C4#10 rd rn imm12 rfl rfl rfl rfl (by decide) (by decide)
 
 /-- `x86_64_emitter.zig` REX prefix encoding (`0x40 | W<<3 | R<<2 | X<<1 | B`) roundtrip. -/
 def encodeRex (w r x b : BitVec 1) : BitVec 8 :=
   0x40#8 ||| (w.zeroExtend 8 <<< 3) ||| (r.zeroExtend 8 <<< 2) |||
   (x.zeroExtend 8 <<< 1) ||| b.zeroExtend 8
+
+private theorem bit1_eq_zero_or_one (v : BitVec 1) : v = 0#1 ∨ v = 1#1 := by
+  have hv := v.isLt
+  by_cases h0 : v.toNat = 0
+  · left; exact BitVec.eq_of_toNat_eq h0
+  · right; exact BitVec.eq_of_toNat_eq (by change v.toNat = 1; omega)
 
 theorem encodeRex_roundtrip (w r x b : BitVec 1) :
     let rex := encodeRex w r x b
@@ -339,8 +414,11 @@ theorem encodeRex_roundtrip (w r x b : BitVec 1) :
     rex.extractLsb' 2 1 = r ∧
     rex.extractLsb' 1 1 = x ∧
     rex.extractLsb' 0 1 = b := by
-  unfold encodeRex
-  bv_decide
+  rcases bit1_eq_zero_or_one w with rfl | rfl <;>
+    rcases bit1_eq_zero_or_one r with rfl | rfl <;>
+    rcases bit1_eq_zero_or_one x with rfl | rfl <;>
+    rcases bit1_eq_zero_or_one b with rfl | rfl <;>
+    decide
 
 -- ============================================================================
 -- 4. `analysis.zig` Gas-Segment Exactness Invariant

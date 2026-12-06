@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 
 namespace GuillotineVerify.Memory
 
@@ -51,7 +51,17 @@ theorem alignUp32_no_overflow (n : BitVec 32) (hn : n.toNat ≤ 0xFFFFFF) :
     n.toNat + 31 < 2^32 := by omega
 
 private theorem clearLowFive (x : BitVec 32) :
-    x &&& ~~~(31 : BitVec 32) = (x >>> 5) <<< 5 := by bv_decide
+    x &&& ~~~(31 : BitVec 32) = (x >>> 5) <<< 5 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h31 : (31 : BitVec 32).getLsbD i = decide (i < 5) := by
+    rw [← BitVec.testBit_toNat]
+    exact Nat.testBit_two_pow_sub_one (n := 5) (i := i)
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_ushiftRight, hi, h31, decide_true, Bool.true_and]
+  by_cases h5 : i < 5
+  · simp [h5]
+  · simp [h5, show 5 + (i - 5) = i by omega]
 
 theorem alignUp32_eq_ceil_mult32 (n : BitVec 32) (hn : n.toNat ≤ 0xFFFFFF) :
     (alignUp32 n).toNat = ceilWords n.toNat * 32 := by

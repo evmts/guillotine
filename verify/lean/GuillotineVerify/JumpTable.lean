@@ -16,7 +16,7 @@ def bsearchRange (entries : List (Entry α)) (pc lo hi : Nat) (bound : hi ≤ en
     else bsearchRange entries pc lo mid (by dsimp [mid]; omega)
   else none
 termination_by hi - lo
-decreasing_by all_goals (first | omega | (dsimp [mid]; omega))
+decreasing_by all_goals omega
 
 private theorem bsearchRange_spec (entries : List (Entry α)) (pc lo hi : Nat)
     (bound : hi ≤ entries.length) (sorted : entries.Pairwise (fun a b => a.1 < b.1)) :
@@ -35,14 +35,14 @@ private theorem bsearchRange_spec (entries : List (Entry α)) (pc lo hi : Nat)
     have mh : lo + (hi - lo) / 2 < hi := by omega
     have mb : lo + (hi - lo) / 2 < entries.length := by omega
     by_cases eq : (entries[lo + (hi - lo) / 2]'mb).1 = pc
-    · rw [if_pos eq]
+    · rw [ite_eq_left eq]
       refine ⟨⟨fun h => (by cases h), fun h => absurd eq (h _ mb ml mh)⟩, ?_⟩
       intro found he
       cases he
       exact ⟨_, mb, ml, mh, rfl, eq⟩
-    · rw [if_neg eq]
+    · rw [ite_eq_right eq]
       by_cases left : (entries[lo + (hi - lo) / 2]'mb).1 < pc
-      · rw [if_pos left]
+      · rw [ite_eq_left left]
         have smaller := bsearchRange_spec entries pc (lo + (hi - lo) / 2 + 1) hi bound sorted
         constructor
         · rw [smaller.1]
@@ -60,7 +60,7 @@ private theorem bsearchRange_spec (entries : List (Entry α)) (pc lo hi : Nat)
         · intro found he
           obtain ⟨i, il, low, high, hv, hp⟩ := smaller.2 found he
           exact ⟨i, il, by omega, high, hv, hp⟩
-      · rw [if_neg left]
+      · rw [ite_eq_right left]
         have smaller := bsearchRange_spec entries pc lo (lo + (hi - lo) / 2) (by omega) sorted
         constructor
         · rw [smaller.1]

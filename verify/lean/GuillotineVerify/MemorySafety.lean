@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 import GuillotineVerify.Memory
 import GuillotineVerify.BasicBlock
 
@@ -177,7 +177,7 @@ def poolAcquire (p : PoolState) : PoolState :=
       inUse := p.inUse + 1
       inv_inUse_le_total := Nat.add_le_add_right p.inv_inUse_le_total 1 }
 
-def poolRelease (p : PoolState) (unmap : Bool) (hpos : p.inUse > 0) : PoolState :=
+def poolRelease (p : PoolState) (unmap : Bool) (_hpos : p.inUse > 0) : PoolState :=
   let newInUse := p.inUse - 1
   if unmap || (p.total - newInUse > p.maxRetained) then
     { p with
@@ -295,7 +295,7 @@ structure ExecSlabState where
     returns `[used, used + alignedLen) ⊆ [0, slabSize)`, preserves alignment,
     increments `live`, and never aliases any prior allocation `[0, used)`. -/
 def slabAlloc (s : ExecSlabState) (codeLen : Nat)
-    (hactive : s.retired = false)
+    (_hactive : s.retired = false)
     (hfits : s.used + alignUp codeLen s.slotAlign ≤ s.slabSize) :
     Nat × ExecSlabState :=
   let alen := alignUp codeLen s.slotAlign
@@ -320,7 +320,7 @@ def slabAlloc (s : ExecSlabState) (codeLen : Nat)
 
 /-- Releasing one live program from `ExecSlab` (`ExecSlab.release`):
     destroys the slab iff `live` drops to 0 AND `retired = true`; never causes UAF. -/
-def slabRelease (s : ExecSlabState) (hlive : s.live > 0) : ExecSlabState :=
+def slabRelease (s : ExecSlabState) (_hlive : s.live > 0) : ExecSlabState :=
   let newLive := s.live - 1
   let willDestroy := (newLive == 0) && s.retired
   { s with
@@ -329,7 +329,7 @@ def slabRelease (s : ExecSlabState) (hlive : s.live > 0) : ExecSlabState :=
     inv_no_uaf := by
       intro hpos
       have hnz : (newLive == 0) = false := by
-        simp [beq_iff_eq]; omega
+        simp; omega
       simp [willDestroy, hnz]
     inv_destroyed_iff := by
       intro hd
@@ -344,7 +344,7 @@ def slabRetire (s : ExecSlabState) : ExecSlabState :=
     destroyed := willDestroy
     inv_no_uaf := by
       intro hpos
-      simp [willDestroy, beq_iff_eq]; omega
+      simp [willDestroy]; omega
     inv_destroyed_iff := by
       intro hd
       simp only [willDestroy, beq_iff_eq] at hd

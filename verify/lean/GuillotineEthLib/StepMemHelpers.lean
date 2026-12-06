@@ -34,9 +34,6 @@ open GuillotineEthLib.StepCtrl
 open EthLib.Base (U256 byteAt natToBytes)
 open EthLib.Execution.Evm
 
-set_option maxHeartbeats 3200000
-set_option maxRecDepth 4000
-
 abbrev memPtrTy : Ty := .pointer true true u8Ty
 abbrev roBytePtrTy : Ty := .pointer false true u8Ty
 
@@ -94,7 +91,7 @@ theorem prim_shr_nat_eval {args : List Value} {env : MemoryAir.Env} {st : State}
     {l r : Scalar.Ref} {w sw a k c : Nat}
     (hl : l.eval (MemoryAir.scalarEnv env) = .ok (.int false w a))
     (hr : r.eval (MemoryAir.scalarEnv env) = .ok (.int false sw k))
-    (hw : w ≠ 0) (hsw : sw = Scalar.shiftCountWidth w) (hk : k < w) (ha : a < 2 ^ w)
+    (hw : w ≠ 0) (hsw : sw = Scalar.shiftCountWidth w) (hk : k < w) (_ha : a < 2 ^ w)
     (hc : a / 2 ^ k = c) :
     (MemoryAir.Prim.scalar (.shiftRight l r)).eval args env st =
       (.ok (.scalar (.int false w (c : Nat))), st) := by
@@ -115,7 +112,7 @@ theorem prim_bitcast_u64_eval {args : List Value} {env : MemoryAir.Env} {st : St
     unfold Scalar.normalize
     have hpow : ((2 ^ 64 : Nat) : Int) = (2 : Int) ^ 64 := by simp
     exact Int.emod_eq_of_lt (Int.natCast_nonneg _) (by rw [← hpow]; exact_mod_cast hx)
-  simp [Scalar.Prim.eval, hop, bind, Except.bind, Scalar.integer, hnorm, u64Val]
+  simp [Scalar.Prim.eval, hop, bind, Except.bind, Scalar.integer, hnorm]
 
 theorem u6_scalar_valid {n : Nat} (hn : n < 64) :
     (Scalar.Value.int false 6 n).valid = true :=
@@ -298,7 +295,7 @@ theorem extendMemory_pair_max {oldLen : Nat} (halign : oldLen % 32 = 0)
       simp [hb, hm]
     · have hm : ¬ max a b ≤ oldLen := by omega
       have hmax : max a b = b := by omega
-      simp [hb, hm, hmax]
+      simp [hb, hmax]
   · simp only [ha, ↓reduceIte]
     have ha_align : a % 32 = 0 := ceil32_mod32 _
     rw [extendMemory_single ha_align]; simp only [hlen, ↓reduceIte]
@@ -449,7 +446,7 @@ theorem byteAt_wordBytes (w : U256) (i : Nat) (hi : i < 32) :
   simp only [hsz, hi, ↓reduceDIte]
   change ((natToBytes 32 w.toNat).toArray[i]'(by simp [EthLib.Base.natToBytes_length, hi])).toNat = _
   rw [List.getElem_toArray, natToBytes_getElem_aux 32 w.toNat i hi]
-  simp [UInt8.toNat_ofNat]
+  simp
 
 /-! ## Mutable byte-buffer store step helper -/
 
@@ -464,6 +461,31 @@ private theorem heap_lookup_replace_other' (h : Heap) (id id' : Nat) (c : Alloca
     · by_cases hk' : k = id'
       · subst hk'; simp [Heap.replace_cons, Heap.lookup_cons, hk]
       · simp [Heap.replace_cons, Heap.lookup_cons, hk, hk', ih]
+
+private theorem nextAddress_of_store' {st st' : State} {ptr v : Value}
+    (h : Memory.store st ptr v = .ok st') : st'.nextAddress = st.nextAddress := by
+  unfold Memory.store at h
+  simp only [bind, Except.bind] at h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  rfl
+
+private theorem lookup_other_of_store' {st st' : State} {ty : Ty} {addr : Address} {v : Value}
+    (h : Memory.store st (.pointer (.pointer true false ty) addr) v = .ok st')
+    {id : Nat} (hid : id ≠ addr.allocation) :
+    st'.heap.lookup id = st.heap.lookup id := by
+  unfold Memory.store at h
+  simp only [bind, Except.bind] at h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  exact heap_lookup_replace_other' st.heap addr.allocation id _ (Ne.symm hid)
 
 theorem mem_byte_store_step {st : State} {memAddr : Address} {memCap idx v : Nat}
     (hv : st.valid = true)
@@ -487,15 +509,7 @@ theorem mem_byte_store_step {st : State} {memAddr : Address} {memCap idx v : Nat
   simp only [ByteArray.View.pointer, ByteArray.View.at, ByteArray.byte, hbv] at hst'
   have hv' := Memory.store_preserves_valid st _ _ st' hv hst'
   have hnid' : st'.nextId = st.nextId := nextId_of_store' hst'
-  have hna' : st'.nextAddress = st.nextAddress := by
-    unfold Memory.store at hst'
-    simp only [bind, Except.bind] at hst'
-    split at hst' <;> try cases hst'
-    split at hst' <;> try cases hst'
-    split at hst' <;> try cases hst'
-    split at hst' <;> try cases hst'
-    split at hst' <;> try cases hst'
-    rfl
+  have hna' : st'.nextAddress = st.nextAddress := nextAddress_of_store' hst'
   have hhb' : ∀ mark cursor, HeapBoundedBy st.heap mark cursor → HeapBoundedBy st'.heap mark cursor :=
     fun mark cursor hb => heapBoundedBy_of_store hb hst'
   have hmem' : ByteArray.Region st' ⟨memAddr, memCap⟩ true := ByteArray.Region.stored hmem hst'
@@ -507,19 +521,11 @@ theorem mem_byte_store_step {st : State} {memAddr : Address} {memCap idx v : Nat
     exact Memory.load_disjoint_after_store st true false u8Ty ⟨memAddr.allocation, memAddr.offset + idx⟩ (u8Val v) st'
       true false u8Ty (memAddr.offset + j) hst' (by
         intro pos hread entry hmem'
-        simp only [u8Ty, Ty.readOffsets, List.mem_singleton] at hread
+        simp only [Ty.readOffsets, List.mem_singleton] at hread
         simp only [u8Val, Value.leaves, List.mem_singleton] at hmem'
         subst pos; subst entry; omega)
-  have hoth_id : ∀ id, id ≠ memAddr.allocation → st'.heap.lookup id = st.heap.lookup id := by
-    intro id hid
-    unfold Memory.store at hst'
-    simp only [bind, Except.bind] at hst'
-    split at hst' <;> try cases hst'
-    split at hst' <;> try cases hst'
-    split at hst' <;> try cases hst'
-    split at hst' <;> try cases hst'
-    split at hst' <;> try cases hst'
-    exact heap_lookup_replace_other' st.heap memAddr.allocation id _ (Ne.symm hid)
+  have hoth_id : ∀ id, id ≠ memAddr.allocation → st'.heap.lookup id = st.heap.lookup id :=
+    fun _ hid => lookup_other_of_store' hst' hid
   exact ⟨st', hst', hv', hnid', hna', hhb', hmem', hload_self, hload_other, hoth_id⟩
 
 /-! ## Local root-cell convenience wrappers (8-byte pointer/u64 and 1-byte u8) -/
@@ -913,7 +919,7 @@ theorem call_chargeGasAndGrowMem (st : State) (regsAddr memAddr : Address)
     [.pointer regsPtrTy regsAddr, .pointer memPtrTy memAddr, u64Val baseCost, u256Val off, u256Val sz]
   have hacc : fn_chargeGasAndGrowMem.accepts args st = true := by
     simp [Function.accepts, fn_chargeGasAndGrowMem, args, hv,
-      u64_val_hasType hbaseLt, u256_val_hasType, ptr_val_hasType, regsPtrTy, memPtrTy]
+      u64_val_hasType hbaseLt, u256_val_hasType, regsPtrTy, memPtrTy]
   have hstart : start Generated.functions FunctionId.fn_chargeGasAndGrowMem args st .reuse =
       .suspended ⟨⟨u8Ty, st.nextId, args, ⟨fn_chargeGasAndGrowMem.body, fun _ => none, st, []⟩⟩, [], .reuse⟩ := by
     simp only [start, fn_chargeGasAndGrowMem_lookup, hacc, ↓reduceIte]; rfl
@@ -1152,9 +1158,9 @@ theorem call_chargeGasAndGrowMem (st : State) (regsAddr memAddr : Address)
         (u64_val_hasType hoff_lt64)
       apply mc_bind (prim_sub_nat_eval
         (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hcap_lt64))
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hoff_lt64))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hoff_lt64))
         hoff_le hrem_lt64) (u64_val_hasType hrem_lt64)
-      apply mc_bind (u256_cast_from_u64_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hrem_lt64)) hrem_lt64)
+      apply mc_bind (u256_cast_from_u64_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hrem_lt64)) hrem_lt64)
         (u256_val_hasType_of_lt64 hrem_lt64)
       apply mc_bind (prim_cmp_u_eval (op := .gt)
         (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u256Val])) (u256_scalar_valid sz))
@@ -1357,9 +1363,9 @@ theorem call_chargeGasAndGrowMem (st : State) (regsAddr memAddr : Address)
             (u64_val_hasType hoff_lt64)
           apply mc_bind (prim_sub_nat_eval
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hcap_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hoff_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hoff_lt64))
             hoff_le hrem_lt64) (u64_val_hasType hrem_lt64)
-          apply mc_bind (u256_cast_from_u64_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hrem_lt64)) hrem_lt64)
+          apply mc_bind (u256_cast_from_u64_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hrem_lt64)) hrem_lt64)
             (u256_val_hasType_of_lt64 hrem_lt64)
           apply mc_bind (prim_cmp_u_eval (op := .gt)
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u256Val])) (u256_scalar_valid sz))
@@ -1373,32 +1379,32 @@ theorem call_chargeGasAndGrowMem (st : State) (regsAddr memAddr : Address)
           apply mc_bind (u64_cast_from_u256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u256Val])) (u256_scalar_valid sz)) hsz_lt64)
             (u64_val_hasType hsz_lt64)
           apply mc_bind (prim_add_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hoff_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hsz_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid hoff_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hsz_lt64))
             hend_lt64) (u64_val_hasType hend_lt64)
           apply mc_bind (prim_cast_nat_eval (m := 32)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hend_lt64)) hend_lt32)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hend_lt64)) hend_lt32)
             (u32_val_hasType hend_lt32)
           apply mc_bind (prim_add_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u32Val])) (u32_scalar_valid hend_lt32))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u32_scalar_valid hend_lt32))
             (scalar_ref_const_eval (u32_scalar_valid (by omega : 31 < 2 ^ 32))) hend31_lt32)
             (u32_val_hasType hend31_lt32)
           apply mc_bind (prim_bitAnd_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u32Val])) (u32_scalar_valid hend31_lt32))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u32_scalar_valid hend31_lt32))
             (scalar_ref_const_eval (u32_scalar_valid (by omega : 4294967264 < 2 ^ 32))) hceil_eq) (u32_val_hasType haligned_lt32)
           apply mc_bind (prim_cast_nat_eval (m := 64)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u32Val, aligned])) (u32_scalar_valid haligned_lt32)) haligned_lt64)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, aligned])) (u32_scalar_valid haligned_lt32)) haligned_lt64)
             (u64_val_hasType haligned_lt64)
           apply mc_block
           apply mc_bind (prim_cmp_u_eval (op := .gt)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid haligned_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid haligned_lt64))
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hcap_lt64))
             (by simp only [Scalar.Comparison.eval, decide_eq_false_iff_not]; omega)) (bool_val_hasType false)
           apply mc_branch_false (ref_local_eval (env_set_self _ 47 _) (bool_val_valid false))
           apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
           apply mc_block
           apply mc_bind (prim_cmp_u_eval (op := .gt)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid haligned_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid haligned_lt64))
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hold_lt64))
             (by simp only [Scalar.Comparison.eval, decide_eq_true_eq]; omega)) (bool_val_hasType true)
           apply mc_branch_true (ref_local_eval (env_set_self _ 52 _) (bool_val_valid true))
@@ -1406,79 +1412,79 @@ theorem call_chargeGasAndGrowMem (st : State) (regsAddr memAddr : Address)
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hold_lt64)) hold_lt32)
             (u32_val_hasType hold_lt32)
           apply mc_bind (prim_cast_nat_eval (m := 32)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid haligned_lt64)) haligned_lt32)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid haligned_lt64)) haligned_lt32)
             (u32_val_hasType haligned_lt32)
           apply mc_block
           apply mc_block
           apply mc_bind (prim_cmp_u_eval (op := .le)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u32Val])) (u32_scalar_valid haligned_lt32))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u32Val])) (u32_scalar_valid hold_lt32))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u32_scalar_valid haligned_lt32))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u32_scalar_valid hold_lt32))
             (by simp only [Scalar.Comparison.eval, decide_eq_false_iff_not]; omega)) (bool_val_hasType false)
           apply mc_branch_false (ref_local_eval (env_set_self _ 57 _) (bool_val_valid false))
           apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
           -- old cost
           apply mc_bind (prim_cast_nat_eval (m := 64)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u32Val])) (u32_scalar_valid hold_lt32)) hold_lt64)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u32_scalar_valid hold_lt32)) hold_lt64)
             (u64_val_hasType hold_lt64)
           apply mc_bind (prim_add_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hold_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hold_lt64))
             (scalar_ref_const_eval (u64_scalar_valid (by omega : 31 < 2 ^ 64))) hold31_lt64)
             (u64_val_hasType hold31_lt64)
           apply mc_bind (prim_shr_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hold31_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hold31_lt64))
             (scalar_ref_const_eval (u6_scalar_valid (by decide : 5 < 64))) (by decide) rfl (by decide) hold31_lt64
             (show (oldLen + 31) / 2 ^ 5 = ow from rfl))
             (u64_val_hasType how_lt64)
           apply mc_bind (prim_mul_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid how_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid how_lt64))
             (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64))) how3_lt64)
             (u64_val_hasType how3_lt64)
           apply mc_bind (prim_mul_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid how_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid how_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid how_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid how_lt64))
             how2_lt64) (u64_val_hasType how2_lt64)
           apply mc_bind (prim_shr_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid how2_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid how2_lt64))
             (scalar_ref_const_eval (u6_scalar_valid (by decide : 9 < 64))) (by decide) rfl (by decide) how2_lt64
             (show ow * ow / 2 ^ 9 = ow * ow / 512 from rfl))
             (u64_val_hasType how2d_lt64)
           apply mc_bind (prim_add_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid how3_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid how2d_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid how3_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid how2d_lt64))
             hoc_lt64) (u64_val_hasType hoc_lt64)
           -- new cost
           apply mc_bind (prim_cast_nat_eval (m := 64)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u32Val])) (u32_scalar_valid haligned_lt32)) haligned_lt64)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u32_scalar_valid haligned_lt32)) haligned_lt64)
             (u64_val_hasType haligned_lt64)
           apply mc_bind (prim_add_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid haligned_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid haligned_lt64))
             (scalar_ref_const_eval (u64_scalar_valid (by omega : 31 < 2 ^ 64))) hnew31_lt64)
             (u64_val_hasType hnew31_lt64)
           apply mc_bind (prim_shr_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hnew31_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hnew31_lt64))
             (scalar_ref_const_eval (u6_scalar_valid (by decide : 5 < 64))) (by decide) rfl (by decide) hnew31_lt64
             (show (aligned + 31) / 2 ^ 5 = nw from rfl))
             (u64_val_hasType hnw_lt64)
           apply mc_bind (prim_mul_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hnw_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hnw_lt64))
             (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64))) hnw3_lt64)
             (u64_val_hasType hnw3_lt64)
           apply mc_bind (prim_mul_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hnw_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hnw_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid hnw_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid hnw_lt64))
             hnw2_lt64) (u64_val_hasType hnw2_lt64)
           apply mc_bind (prim_shr_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hnw2_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hnw2_lt64))
             (scalar_ref_const_eval (u6_scalar_valid (by decide : 9 < 64))) (by decide) rfl (by decide) hnw2_lt64
             (show nw * nw / 2 ^ 9 = nw * nw / 512 from rfl))
             (u64_val_hasType hnw2d_lt64)
           apply mc_bind (prim_add_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hnw3_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hnw2d_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid hnw3_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hnw2d_lt64))
             hnc_lt64) (u64_val_hasType hnc_lt64)
           apply mc_bind (prim_sub_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hnc_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hoc_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hnc_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid hoc_lt64))
             hoc_le_nc hdiff_lt64) (u64_val_hasType hdiff_lt64)
           apply mc_jump_hit (ref_local_eval (env_set_self _ 83 _) (u64_val_valid hdiff_lt64)) (u64_val_hasType hdiff_lt64)
           apply mc_bind (prim_store_eval (ref_local_eval (by simp [e8, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
@@ -1526,9 +1532,9 @@ theorem call_chargeGasAndGrowMem (st : State) (regsAddr memAddr : Address)
             (u64_val_hasType hoff_lt64)
           apply mc_bind (prim_sub_nat_eval
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hcap_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hoff_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hoff_lt64))
             hoff_le hrem_lt64) (u64_val_hasType hrem_lt64)
-          apply mc_bind (u256_cast_from_u64_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hrem_lt64)) hrem_lt64)
+          apply mc_bind (u256_cast_from_u64_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hrem_lt64)) hrem_lt64)
             (u256_val_hasType_of_lt64 hrem_lt64)
           apply mc_bind (prim_cmp_u_eval (op := .gt)
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u256Val])) (u256_scalar_valid sz))
@@ -1542,32 +1548,32 @@ theorem call_chargeGasAndGrowMem (st : State) (regsAddr memAddr : Address)
           apply mc_bind (u64_cast_from_u256_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u256Val])) (u256_scalar_valid sz)) hsz_lt64)
             (u64_val_hasType hsz_lt64)
           apply mc_bind (prim_add_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hoff_lt64))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hsz_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid hoff_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hsz_lt64))
             hend_lt64) (u64_val_hasType hend_lt64)
           apply mc_bind (prim_cast_nat_eval (m := 32)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid hend_lt64)) hend_lt32)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid hend_lt64)) hend_lt32)
             (u32_val_hasType hend_lt32)
           apply mc_bind (prim_add_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u32Val])) (u32_scalar_valid hend_lt32))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u32_scalar_valid hend_lt32))
             (scalar_ref_const_eval (u32_scalar_valid (by omega : 31 < 2 ^ 32))) hend31_lt32)
             (u32_val_hasType hend31_lt32)
           apply mc_bind (prim_bitAnd_nat_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u32Val])) (u32_scalar_valid hend31_lt32))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u32_scalar_valid hend31_lt32))
             (scalar_ref_const_eval (u32_scalar_valid (by omega : 4294967264 < 2 ^ 32))) hceil_eq) (u32_val_hasType haligned_lt32)
           apply mc_bind (prim_cast_nat_eval (m := 64)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u32Val, aligned])) (u32_scalar_valid haligned_lt32)) haligned_lt64)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, aligned])) (u32_scalar_valid haligned_lt32)) haligned_lt64)
             (u64_val_hasType haligned_lt64)
           apply mc_block
           apply mc_bind (prim_cmp_u_eval (op := .gt)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid haligned_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid haligned_lt64))
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hcap_lt64))
             (by simp only [Scalar.Comparison.eval, decide_eq_false_iff_not]; omega)) (bool_val_hasType false)
           apply mc_branch_false (ref_local_eval (env_set_self _ 47 _) (bool_val_valid false))
           apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
           apply mc_block
           apply mc_bind (prim_cmp_u_eval (op := .gt)
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self, u64Val])) (u64_scalar_valid haligned_lt64))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, env_set_self])) (u64_scalar_valid haligned_lt64))
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, env_set_ne, env_set_self, u64Val])) (u64_scalar_valid hold_lt64))
             (by simp only [Scalar.Comparison.eval, decide_eq_false_iff_not]; omega)) (bool_val_hasType false)
           apply mc_branch_false (ref_local_eval (env_set_self _ 52 _) (bool_val_valid false))
@@ -2068,7 +2074,7 @@ theorem call_storeBeWord (st : State) (memAddr : Address) (memCap off : Nat) (w 
   let args : List Value := [.pointer memPtrTy memAddr, u64Val off, u256Val w]
   have hacc : fn_storeBeWord.accepts args st = true := by
     simp [Function.accepts, fn_storeBeWord, args, hv,
-      u64_val_hasType hoff_lt64, u256_val_hasType, ptr_val_hasType, memPtrTy]
+      u64_val_hasType hoff_lt64, u256_val_hasType, memPtrTy]
   have hstart : start Generated.functions FunctionId.fn_storeBeWord args st .reuse =
       .suspended ⟨⟨.scalar .unit, st.nextId, args, ⟨fn_storeBeWord.body, fun _ => none, st, []⟩⟩, [], .reuse⟩ := by
     simp only [start, fn_storeBeWord_lookup, hacc, ↓reduceIte]; rfl
@@ -2194,7 +2200,7 @@ private theorem mm_fwd_loop
     (retTy : Ty) (mark : Nat) (args : List Value)
     (frames : List (Control.Machine.Frame Ty Prim MemoryAir.Ref)) (callers : List Caller)
     (idM idI : Nat) (memAddr : Address) (memCap dst src len : Nat) (orig : Nat → UInt8)
-    (hlt_ds : dst < src) (hfitD : dst + len ≤ memCap) (hfitS : src + len ≤ memCap)
+    (hlt_ds : dst < src) (_hfitD : dst + len ≤ memCap) (hfitS : src + len ≤ memCap)
     (hmemCap : memCap ≤ 0xFFFFFF)
     (hdisj_MR : idM ≠ memAddr.allocation)
     (hdisj_IR : idI ≠ memAddr.allocation)
@@ -2584,7 +2590,7 @@ theorem call_memmoveBytes (st : State) (memAddr : Address) (memCap dst src len :
   have hacc : fn_memmoveBytes.accepts args st = true := by
     simp [Function.accepts, fn_memmoveBytes, args, hv,
       u64_val_hasType hdst_lt64, u64_val_hasType hsrc_lt64, u64_val_hasType hlen_lt64,
-      ptr_val_hasType, memPtrTy]
+      memPtrTy]
   have hstart : start Generated.functions FunctionId.fn_memmoveBytes args st .reuse =
       .suspended ⟨⟨.scalar .unit, st.nextId, args, ⟨fn_memmoveBytes.body, fun _ => none, st, []⟩⟩, [], .reuse⟩ := by
     simp only [start, fn_memmoveBytes_lookup, hacc, ↓reduceIte]; rfl
@@ -3309,7 +3315,7 @@ theorem call_copyFromBufZeroPadded (st : State) (memAddr srcAddr : Address)
   have hacc : fn_copyFromBufZeroPadded.accepts args st = true := by
     simp [Function.accepts, fn_copyFromBufZeroPadded, args, hv,
       u64_val_hasType hdst_lt64, u64_val_hasType hsrcLen_lt64, u64_val_hasType hlen_lt64,
-      u256_val_hasType, ptr_val_hasType, memPtrTy, roBytePtrTy]
+      u256_val_hasType, memPtrTy, roBytePtrTy]
   have hstart : start Generated.functions FunctionId.fn_copyFromBufZeroPadded args st .reuse =
       .suspended ⟨⟨.scalar .unit, st.nextId, args, ⟨fn_copyFromBufZeroPadded.body, fun _ => none, st, []⟩⟩, [], .reuse⟩ := by
     simp only [start, fn_copyFromBufZeroPadded_lookup, hacc, ↓reduceIte]; rfl

@@ -272,11 +272,19 @@ export const Package = S.Package({
       data: [zigCoreSources, cSdkSources, S.file("//scripts/check-c-abi-parity.py")]
     }),
     "lean-hygiene": S.Shell.Test({
-      bin: S.Host.bin("python3"),
-      args: ["scripts/check-lean-hygiene.py", "--stats"],
+      bin: S.Host.bin("sh"),
+      args: [
+        "-eu",
+        "-c",
+        "python3 scripts/check-lean-hygiene.py --stats && python3 -m unittest scripts/test_check_lean_hygiene.py"
+      ],
       sandbox: "none",
       timeout: "2m",
-      data: [verifySources, S.file("//scripts/check-lean-hygiene.py")]
+      data: [
+        verifySources,
+        S.file("//scripts/check-lean-hygiene.py"),
+        S.file("//scripts/test_check_lean_hygiene.py")
+      ]
     }),
     "smt-pin-check": S.Shell.Test({
       bin: S.Host.bin("python3"),
@@ -395,6 +403,7 @@ export const Package = S.Package({
     "verify-lean": step("verify-lean", verifySources, true),
     "verify-zean": step("verify-zean", verifySources, true),
     "verify-ethlib": step("verify-ethlib", verifySources, true),
+    "verify-lean-lint": step("verify-lean-lint", verifySources, true),
     "test-lean-diff": step("test-lean-diff", verifySources, true),
 
     // Factory, wiki, auth, playground, and Lighthouse audit checks

@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 
 /-!
 # Formal Verification of Guillotine's JIT Virtual Stack & Register Allocator
@@ -86,12 +86,12 @@ def VVal.eval (rf : RegFile) (ms : MemStack) : VVal → Word
 theorem packLimbs_zeros (a : Limb) :
     packLimbs a 0#64 0#64 0#64 = a.zeroExtend 256 := by
   unfold packLimbs
-  bv_decide
+  have hz : (0#64).zeroExtend 256 = 0#256 := by decide
+  simp [hz]
 
 theorem packLimbs_all_zero :
     packLimbs 0#64 0#64 0#64 0#64 = 0#256 := by
-  unfold packLimbs
-  bv_decide
+  decide
 
 /-- `VVal.fromLimbs` is semantically identical to `.reg256`. -/
 theorem fromLimbs_eval (rf : RegFile) (ms : MemStack) (ls : Limbs) :

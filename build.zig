@@ -1537,30 +1537,21 @@ pub fn build(b: *std.Build) void {
         const check_memory_audit_step = b.step("check-memory-audit", "Verify every production allocation and free is documented and proved in MEMORY.md");
         check_memory_audit_step.dependOn(&run_check_memory_audit.step);
 
-        const run_verify_lean = b.addSystemCommand(&.{ "bash", "-c", "export PATH=\"$HOME/.elan/bin:$PATH\" && cd verify/lean && lake build GuillotineVerify GuillotineSpec" });
+        const run_verify_lean = b.addSystemCommand(&.{ "bash", "scripts/verify-lean.sh", "--verify" });
         const verify_lean_step = b.step("verify-lean", "Build and kernel-check hand-authored Lean 4 proofs and executable spec in verify/lean/");
         verify_lean_step.dependOn(&run_verify_lean.step);
 
-        const run_verify_zean = b.addSystemCommand(&.{
-            "bash",
-            "-c",
-            "export PATH=\"$HOME/.elan/bin:$PATH\" && " ++
-                "if [ -n \"${ZEAN_BIN:-}\" ] && [ -n \"${ZEAN_TOOLCHAIN:-}\" ]; then " ++
-                "ev=$(mktemp -d) && rmdir \"$ev\" && trap 'rm -rf \"$ev\"' EXIT && " ++
-                "\"$ZEAN_BIN\" . --check --toolchain \"$ZEAN_TOOLCHAIN\" --evidence \"$ev\"; " ++
-                "fi && " ++
-                "cd verify/lean && lake build GuillotineZean GuillotineEthLib",
-        });
+        const run_verify_zean = b.addSystemCommand(&.{ "bash", "scripts/verify-lean.sh", "--zean" });
         const verify_zean_step = b.step("verify-zean", "Build and kernel-check Zean direct Zig 0.17.1 AIR -> Lean 4 proofs and EthLib refinement (and run zean --check when ZEAN_BIN/ZEAN_TOOLCHAIN are set)");
         verify_zean_step.dependOn(&run_verify_zean.step);
 
-        const run_verify_ethlib = b.addSystemCommand(&.{
-            "bash",
-            "-c",
-            "export PATH=\"$HOME/.elan/bin:$PATH\" && cd verify/lean && lake build GuillotineEthLib",
-        });
+        const run_verify_ethlib = b.addSystemCommand(&.{ "bash", "scripts/verify-lean.sh", "--ethlib" });
         const verify_ethlib_step = b.step("verify-ethlib", "Build and kernel-audit Zean-lifted Zig -> ethereum/EthLib refinement proofs in verify/lean/");
         verify_ethlib_step.dependOn(&run_verify_ethlib.step);
+
+        const run_verify_lean_lint = b.addSystemCommand(&.{ "bash", "scripts/verify-lean.sh", "--all", "--style-lint" });
+        const verify_lean_lint_step = b.step("verify-lean-lint", "Run exhaustive Lean 4 kernel axiom audit (GuillotineLint), Batteries env linters, and 23-linter style sweep");
+        verify_lean_lint_step.dependOn(&run_verify_lean_lint.step);
 
         const verified_ops_unit = b.addTest(.{
             .name = "verified-ops-unit",

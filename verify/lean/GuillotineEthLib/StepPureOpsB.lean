@@ -29,8 +29,6 @@ open GuillotineEthLib.WordOpsClz
 open GuillotineEthLib.LoopOps
 open EthLib.Base (U256)
 
-set_option maxHeartbeats 1600000
-
 /-! ## General `u64` shift-right & `nextId` monotonicity helpers -/
 
 theorem prim_u64_shr_eval {args : List Value} {env : MemoryAir.Env} {st : State}
@@ -43,7 +41,7 @@ theorem prim_u64_shr_eval {args : List Value} {env : MemoryAir.Env} {st : State}
   have _ := hx
   have hsw : Scalar.shiftCountWidth 64 = 6 := by decide
   simp [Scalar.Prim.eval, hl, hr, hsw, hk, bind, Except.bind, Int.toNat_natCast,
-    Nat.shiftRight_eq_div_pow, u64Val]
+    Nat.shiftRight_eq_div_pow]
 
 theorem nextId_of_alloc {st st' : State} {ty : Ty} {ptr : Value}
     (h : Memory.allocate st ty = .ok (ptr, st')) : st'.nextId = st.nextId + 1 := by
@@ -706,7 +704,7 @@ theorem call_opClz (st : State) (x : U256)
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
       apply mc_bind (prim_alloc_eval ha1) (ptr_val_hasType true false u256Ty _)
       apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env2 7 _) (ptr_val_valid _ _ _ _))
-        (ref_local_eval (by simp [env7, env2, env3, env0, env_set_ne, env_set_self]) (u256_val_valid x)) hs1) unit_val_hasType
+        (ref_local_eval (by simp [env2, env3, env0, env_set_ne, env_set_self]) (u256_val_valid x)) hs1) unit_val_hasType
       apply mc_bind (prim_alloc_eval ha2) (ptr_val_hasType true false u256Ty _)
       apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env8 10 _) (ptr_val_valid _ _ _ _))
         (ref_const_eval (u256_val_valid 0)) hs2) unit_val_hasType
@@ -1054,7 +1052,7 @@ theorem call_opExpByteLen (st : State) (x : U256)
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
       apply mc_bind (prim_alloc_eval ha1) (ptr_val_hasType true false u256Ty _)
       apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env3 8 _) (ptr_val_valid _ _ _ _))
-        (ref_local_eval (by simp [env8, env3, env4, env0, env_set_ne, env_set_self]) (u256_val_valid x)) hs1) unit_val_hasType
+        (ref_local_eval (by simp [env3, env4, env0, env_set_ne, env_set_self]) (u256_val_valid x)) hs1) unit_val_hasType
       apply mc_bind (prim_alloc_eval ha2) (ptr_val_hasType true false u256Ty _)
       apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env9 11 _) (ptr_val_valid _ _ _ _))
         (ref_const_eval (u256_val_valid 0)) hs2) unit_val_hasType
@@ -1240,12 +1238,12 @@ private theorem exp_loop_steps (n : Nat) (origBase origExp : U256)
           (by dsimp only [env30, env29, env28]; rw [env_set_ne _ _ _ _ (by decide), env_set_ne _ _ _ _ (by decide), env_set_ne _ _ _ _ (by decide)]; exact hB17)
           (ptr_val_valid _ _ _ _)) (ref_local_eval (env_set_self env29 30 _) (u256_val_valid b')) hst2) unit_val_hasType
         apply mc_bind (prim_load_eval (ref_local_eval
-          (by simp [env31, env30, env29, env28, env_set_ne, hE17, pE]) (ptr_val_valid _ _ _ _)) hsl2.hl3) (u256_val_hasType e)
+          (by simp [env29, env28, env_set_ne, hE17, pE]) (ptr_val_valid _ _ _ _)) hsl2.hl3) (u256_val_hasType e)
         apply mc_bind (prim_u256_shr_eval (by decide)
           (scalar_ref_local_eval (scalarEnv_of_env (env_set_self env31 32 _)) (u256_scalar_valid e))
           (scalar_ref_const_eval (u8_scalar_valid (by decide)))) (u256_val_hasType e')
         apply mc_bind (prim_store_eval (ref_local_eval
-          (by simp [env33, env32, env31, env30, env29, env28, env_set_ne, hE17, pE]) (ptr_val_valid _ _ _ _))
+          (by simp [env32, env31, env30, env29, env28, env_set_ne, hE17, pE]) (ptr_val_valid _ _ _ _))
           (ref_local_eval (env_set_self env32 33 _) (u256_val_valid e')) hst3) unit_val_hasType
         apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
         apply mc_repeat_hit
@@ -1289,14 +1287,14 @@ private theorem exp_loop_steps (n : Nat) (origBase origExp : U256)
         apply mc_bind hcmp20 (bool_val_hasType true)
         apply mc_branch_true (ref_local_eval (env_set_self env19 20 _) (bool_val_valid true))
         apply mc_bind (prim_load_eval (ref_local_eval
-          (by simp [env20, env19, env18, env15, env14, env_set_ne, hpR]) (ptr_val_valid _ _ _ _)) hslot.hl1) (u256_val_hasType res)
+          (by simp [env19, env18, env15, env14, env_set_ne, hpR]) (ptr_val_valid _ _ _ _)) hslot.hl1) (u256_val_hasType res)
         apply mc_bind (prim_load_eval (ref_local_eval
-          (by simp [env21, env20, env19, env18, env15, env14, env_set_ne, hpB]) (ptr_val_valid _ _ _ _)) hslot.hl2) (u256_val_hasType b)
+          (by simp [env19, env18, env15, env14, env_set_ne, hpB]) (ptr_val_valid _ _ _ _)) hslot.hl2) (u256_val_hasType b)
         apply mc_bind (prim_u256_mul_wrap_eval
           (scalar_ref_local_eval (scalarEnv_of_env (by rw [env_set_ne _ _ _ _ (by decide)]; exact env_set_self env20 21 _)) (u256_scalar_valid res))
           (scalar_ref_local_eval (scalarEnv_of_env (env_set_self env21 22 _)) (u256_scalar_valid b))) (u256_val_hasType _)
         apply mc_bind (prim_store_eval (ref_local_eval
-          (by simp [env23, env22, env21, env20, env19, env18, env15, env14, env_set_ne, hpR]) (ptr_val_valid _ _ _ _))
+          (by simp [env22, env21, env20, env19, env18, env15, env14, env_set_ne, hpR]) (ptr_val_valid _ _ _ _))
           (ref_local_eval (env_set_self env22 23 _) (u256_val_valid _)) hst1) unit_val_hasType
         apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
         exact htail
@@ -1403,10 +1401,10 @@ theorem call_opExp (st : State) (base exp : U256)
     (ref_const_eval (u256_val_valid 1)) hs1) unit_val_hasType
   apply mc_bind (prim_alloc_eval ha2) (ptr_val_hasType true false u256Ty _)
   apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env4 5 _) (ptr_val_valid _ _ _ _))
-    (ref_local_eval (by simp [env5, env4, env3, env1, env0, env_set_ne, env_set_self]) (u256_val_valid base)) hs2) unit_val_hasType
+    (ref_local_eval (by simp [env4, env3, env1, env0, env_set_ne, env_set_self]) (u256_val_valid base)) hs2) unit_val_hasType
   apply mc_bind (prim_alloc_eval ha3) (ptr_val_hasType true false u256Ty _)
   apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env6 8 _) (ptr_val_valid _ _ _ _))
-    (ref_local_eval (by simp [env8, env6, env5, env4, env3, env1, env_set_ne, env_set_self]) (u256_val_valid exp)) hs3) unit_val_hasType
+    (ref_local_eval (by simp [env6, env5, env4, env3, env1, env_set_ne, env_set_self]) (u256_val_valid exp)) hs3) unit_val_hasType
   apply mc_block
   apply mc_loop
   exact hloop
@@ -1848,9 +1846,9 @@ private theorem mulmod_loop_steps (n : Nat) (x y m : U256) (hm : m ≠ 0)
         apply mc_bind hcmp46 (bool_val_hasType true)
         apply mc_branch_true (ref_local_eval (env_set_self env45 46 _) (bool_val_valid true))
         apply mc_bind (prim_load_eval (ref_local_eval
-          (by simp [env46, env45, env44, env41, env40, env_set_ne, hpR]) (ptr_val_valid _ _ _ _)) hslot.hl3) (u256_val_hasType res)
+          (by simp [env45, env44, env41, env40, env_set_ne, hpR]) (ptr_val_valid _ _ _ _)) hslot.hl3) (u256_val_hasType res)
         apply mc_bind (prim_load_eval (ref_local_eval
-          (by simp [env47, env46, env45, env44, env41, env40, env_set_ne, hpA]) (ptr_val_valid _ _ _ _)) hslot.hl1) (u256_val_hasType a)
+          (by simp [env45, env44, env41, env40, env_set_ne, hpA]) (ptr_val_valid _ _ _ _)) hslot.hl1) (u256_val_hasType a)
         refine mc_trans hseg51 ?_
         dsimp only [after51, fr43]
         apply mc_bind (prim_store_eval (ref_local_eval hR51 (ptr_val_valid _ _ _ _))
@@ -2049,17 +2047,17 @@ theorem call_opMulmod (st : State) (x y m : U256)
     apply mc_branch_false (ref_local_eval (env_set_self env9 12 _) (bool_val_valid false))
     apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
     apply mc_bind (prim_u256_udiv_eval hm_nz
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env11, env12, env9, env4, env5, env2, env1, env0, env_set_ne, env_set_self])) (u256_scalar_valid x))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env11, env12, env9, env4, env5, env2, env_set_ne, env_set_self])) (u256_scalar_valid m))) (u256_val_hasType qx)
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env9, env4, env5, env2, env1, env0, env_set_ne, env_set_self])) (u256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env9, env4, env5, env2, env_set_ne, env_set_self])) (u256_scalar_valid m))) (u256_val_hasType qx)
     apply mc_bind (prim_u256_mul_wrap_eval
       (scalar_ref_local_eval (scalarEnv_of_env (env_set_self env11 16 _)) (u256_scalar_valid qx))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env16, env11, env12, env9, env4, env5, env2, env_set_ne, env_set_self])) (u256_scalar_valid m))) (u256_val_hasType _)
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env11, env12, env9, env4, env5, env2, env_set_ne, env_set_self])) (u256_scalar_valid m))) (u256_val_hasType _)
     apply mc_bind (prim_u256_sub_wrap_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env17, env16, env11, env12, env9, env4, env5, env2, env1, env0, env_set_ne, env_set_self])) (u256_scalar_valid x))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env16, env11, env12, env9, env4, env5, env2, env1, env0, env_set_ne, env_set_self])) (u256_scalar_valid x))
       (scalar_ref_local_eval (scalarEnv_of_env (env_set_self env16 17 _)) (u256_scalar_valid _))) (u256_val_hasType a0)
     apply mc_jump_hit (ref_local_eval (env_set_self env17 18 _) (u256_val_valid a0)) (u256_val_hasType a0)
     apply mc_bind (prim_store_eval
-      (ref_local_eval (by simp [env10, env18, env17, env16, env11, env12, env9, pA, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
+      (ref_local_eval (by simp [env18, env17, env16, env11, env12, env9, pA, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
       (ref_local_eval (env_set_self env18 10 _) (u256_val_valid a0)) hs1) unit_val_hasType
     apply mc_bind (prim_alloc_eval ha2) (ptr_val_hasType true false u256Ty _)
     apply mc_block
@@ -2068,17 +2066,17 @@ theorem call_opMulmod (st : State) (x y m : U256)
     apply mc_branch_false (ref_local_eval (env_set_self env22 25 _) (bool_val_valid false))
     apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
     apply mc_bind (prim_u256_udiv_eval hm_nz
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env24, env25, env22, env20, env10, env18, env17, env16, env11, env12, env9, env4, env5, env2, env1, env_set_ne, env_set_self])) (u256_scalar_valid y))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env24, env25, env22, env20, env10, env18, env17, env16, env11, env12, env9, env4, env5, env2, env_set_ne, env_set_self])) (u256_scalar_valid m))) (u256_val_hasType qy)
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env22, env20, env10, env18, env17, env16, env11, env12, env9, env4, env5, env2, env1, env_set_ne, env_set_self])) (u256_scalar_valid y))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env22, env20, env10, env18, env17, env16, env11, env12, env9, env4, env5, env2, env_set_ne, env_set_self])) (u256_scalar_valid m))) (u256_val_hasType qy)
     apply mc_bind (prim_u256_mul_wrap_eval
       (scalar_ref_local_eval (scalarEnv_of_env (env_set_self env24 29 _)) (u256_scalar_valid qy))
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env29, env24, env25, env22, env20, env10, env18, env17, env16, env11, env12, env9, env4, env5, env2, env_set_ne, env_set_self])) (u256_scalar_valid m))) (u256_val_hasType _)
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env24, env25, env22, env20, env10, env18, env17, env16, env11, env12, env9, env4, env5, env2, env_set_ne, env_set_self])) (u256_scalar_valid m))) (u256_val_hasType _)
     apply mc_bind (prim_u256_sub_wrap_eval
-      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env30, env29, env24, env25, env22, env20, env10, env18, env17, env16, env11, env12, env9, env4, env5, env2, env1, env_set_ne, env_set_self])) (u256_scalar_valid y))
+      (scalar_ref_local_eval (scalarEnv_of_env (by simp [env29, env24, env25, env22, env20, env10, env18, env17, env16, env11, env12, env9, env4, env5, env2, env1, env_set_ne, env_set_self])) (u256_scalar_valid y))
       (scalar_ref_local_eval (scalarEnv_of_env (env_set_self env29 30 _)) (u256_scalar_valid _))) (u256_val_hasType b0)
     apply mc_jump_hit (ref_local_eval (env_set_self env30 31 _) (u256_val_valid b0)) (u256_val_hasType b0)
     apply mc_bind (prim_store_eval
-      (ref_local_eval (by simp [env23, env31, env30, env29, env24, env25, env22, pB, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
+      (ref_local_eval (by simp [env31, env30, env29, env24, env25, env22, pB, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _))
       (ref_local_eval (env_set_self env31 23 _) (u256_val_valid b0)) hs2) unit_val_hasType
     apply mc_bind (prim_alloc_eval ha3) (ptr_val_hasType true false u256Ty _)
     apply mc_bind (prim_store_eval

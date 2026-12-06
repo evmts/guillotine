@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 
 /-!
 # Formal Verification of Stateful Host Operations, UndoLog/Journal Atomicity,

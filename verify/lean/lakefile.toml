@@ -1,5 +1,34 @@
 name = "GuillotineVerify"
-defaultTargets = ["GuillotineVerify", "GuillotineSpec", "GuillotineZean", "GuillotineEthLib", "guillotine-lean-ref"]
+defaultTargets = ["GuillotineVerify", "GuillotineSpec", "GuillotineZean", "GuillotineEthLib", "GuillotineLint", "guillotine-lean-ref"]
+
+# Trail of Bits `writing-lean-proofs` mechanical linter enforcement:
+# core/extra linters run on every `lake build`; Mathlib `weak.linter.*`
+# options activate automatically when Mathlib linter modules are imported
+# (e.g. `GuillotineLint` and `scripts/verify-lean.sh --style-lint`).
+[leanOptions]
+linter.unusedVariables = true
+linter.unusedSimpArgs = true
+linter.deprecated = true
+linter.unnecessarySimpa = true
+linter.unnecessaryRwa = true
+linter.unusedRCasesPattern = true
+linter.tactic.unusedName = true
+linter.extra.unreachableTactic = true
+linter.extra.dupNamespace = true
+linter.extra.unusedDecidableInType = true
+linter.loopingSimpArgs = true
+weak.linter.auxLemma = true
+weak.linter.style.nativeDecide = true
+weak.linter.style.native = true
+weak.linter.style.admit = true
+weak.linter.style.maxHeartbeats = true
+weak.linter.style.multiGoal = true
+weak.linter.style.setOption = true
+weak.linter.style.show = true
+weak.linter.style.missingEnd = true
+weak.linter.style.openClassical = true
+weak.linter.unusedDecidableInType = true
+weak.linter.unusedFintypeInType = true
 
 # Direct Zig 0.17.1 AIR -> Lean 4 formal verification framework (OKcontract Labs, v0.2.1).
 [[require]]
@@ -17,24 +46,34 @@ rev = "a0d55cbc4c108f94db1f32ed014637f362af87bc"
 [[lean_lib]]
 name = "GuillotineVerify"
 globs = ["GuillotineVerify.+"]
+moreLeanArgs = ["-DwarningAsError=true"]
 
 # Direct Zig AIR -> Lean 4 models captured by Zean (`zean --check`) and machine-checked
-# proofs + `#audit_proof` axiom audits over Guillotine's actual compiled Zig code.
+# proofs + root `GuillotineZean` `#audit_proof` axiom audits over Guillotine's actual compiled Zig code.
 [[lean_lib]]
 name = "GuillotineZean"
-globs = ["GuillotineZean.+"]
+globs = ["GuillotineZean", "GuillotineZean.+"]
+moreLeanArgs = ["-DwarningAsError=true"]
 
 # Direct Zean-lifted Zig AIR refinement & equivalence proofs against canonical
-# `ethereum/EthLib` (`EthLib.Execution.Evm`) specifications.
+# `ethereum/EthLib` (`EthLib.Execution.Evm`) specifications + root `GuillotineEthLib` `#audit_proof` audits.
 [[lean_lib]]
 name = "GuillotineEthLib"
-globs = ["GuillotineEthLib.+"]
+globs = ["GuillotineEthLib", "GuillotineEthLib.+"]
 
 # Executable reference specification of Guillotine (EVM, gas, bytecode analysis,
 # OP Stack / Base, RLP). `GuillotineSpec.Main` is the oracle executable's root.
 [[lean_lib]]
 name = "GuillotineSpec"
 globs = ["GuillotineSpec.+"]
+moreLeanArgs = ["-DwarningAsError=true"]
+
+# Project-wide kernel axiom audit (`Lean.collectAxioms` over every declaration in all 4 libraries)
+# and Batteries environment linters (`simpNF`, `simpComm`, `synTaut`, instance checks).
+[[lean_lib]]
+name = "GuillotineLint"
+globs = ["GuillotineLint", "GuillotineLint.+"]
+moreLeanArgs = ["-DwarningAsError=true"]
 
 # Streaming differential-fuzz oracle: `lake exe guillotine-lean-ref`.
 [[lean_exe]]

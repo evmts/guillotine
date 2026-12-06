@@ -229,10 +229,10 @@ theorem cleanup_lookup_lt (heap : Heap) (mark id : Nat) (hlt : id < mark) :
       simp [List.filter, hcond, Heap.lookup_cons]
     · cases hkeep : (!cell.stack || decide (key < mark))
       · unfold List.filter
-        simp only [hkeep, Bool.false_eq_true, ↓reduceIte, Heap.lookup_cons, ite_eq_right hk]
+        simp only [hkeep, Heap.lookup_cons, ite_eq_right hk]
         exact ih
       · unfold List.filter
-        simp only [hkeep, ↓reduceIte, Heap.lookup_cons, ite_eq_right hk]
+        simp only [hkeep, Heap.lookup_cons, ite_eq_right hk]
         exact ih
 
 theorem cleanup_state_lookup_lt (st : State) (mark id : Nat) (hlt : id < mark) :
@@ -684,7 +684,7 @@ private theorem eval_clzCoreBlock {args : List Value} {env : Env} {st : State}
       dsimp only [clzStep]
       split
       · simp [BitVec.toNat_ofNat]; exact Nat.mod_le _ _
-      · simp only [Prod.snd]; omega
+      · simp only []; omega
     have hpV13 : env13 9 = some (.pointer (.pointer true false u256Ty) ⟨idV, 0⟩) := by
       simp [env13, env12, env10, env9, env_set_ne, env_set_self]
     have hpN13 : env13 12 = some (.pointer (.pointer true false u256Ty) ⟨idN, 0⟩) := by

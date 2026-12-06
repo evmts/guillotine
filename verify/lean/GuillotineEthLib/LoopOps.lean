@@ -157,7 +157,7 @@ theorem addModNoOverflow_spec {a b m : U256} (ha : a.toNat < m.toNat) (hb : b.to
     exact ⟨by omega, (Nat.mod_eq_of_lt (by omega)).symm⟩
 
 theorem mulmod_step_invariant {x y m a b res : U256}
-    (hm : 0 < m.toNat) (ha : a.toNat < m.toNat) (hres : res.toNat < m.toNat)
+    (_hm : 0 < m.toNat) (ha : a.toNat < m.toNat) (hres : res.toNat < m.toNat)
     (hinv : (res.toNat + a.toNat * b.toNat) % m.toNat = (x.toNat * y.toNat) % m.toNat) :
     let res' := if b.toNat % 2 = 1 then addModNoOverflow res a m else res
     let a' := addModNoOverflow a a m
@@ -417,7 +417,7 @@ private theorem scalar_subWrap256_eval {l r : Scalar.Ref} {args : List Scalar.Va
     exact h
   exact scalar_arith_eval hl hr hi
 
-private theorem bv256_rem_eq (x m : U256) (hm : m.toNat ≠ 0) :
+private theorem bv256_rem_eq (x m : U256) (_hm : m.toNat ≠ 0) :
     x - BitVec.ofNat 256 (x.toNat / m.toNat) * m = BitVec.ofNat 256 (x.toNat % m.toNat) := by
   apply BitVec.eq_of_toNat_eq
   have hdiv_lt : x.toNat / m.toNat < 2 ^ 256 := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) x.isLt
@@ -803,10 +803,10 @@ theorem evm_exp_eq_ethlib (state after : State) (basePtr expPtr outPtr : Value) 
     apply steps_bind (prim_arg_eval (i := 1) (args := args) rfl) ht_e
     apply steps_bind (prim_arg_eval (i := 2) (args := args) rfl) ht_out
     apply steps_bind
-      (prim_load_eval (ref_local_eval (by simp [env2, env1, env0, env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_b)) hl_b)
+      (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_b)) hl_b)
       (u256_val_hasType base)
     apply steps_bind
-      (prim_load_eval (ref_local_eval (by simp [env3, env2, env1, env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_e)) hl_e)
+      (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_e)) hl_e)
       (u256_val_hasType exp)
     apply steps_bind (prim_alloc_eval ha1) rfl
     apply steps_bind
@@ -815,12 +815,12 @@ theorem evm_exp_eq_ethlib (state after : State) (basePtr expPtr outPtr : Value) 
     apply steps_bind (prim_alloc_eval ha2) rfl
     apply steps_bind
       (prim_store_eval (ref_local_eval (env_set_self env7 8 _) rfl)
-        (ref_local_eval (by simp [env8, env7, env6, env4, env3, env_set_ne, env_set_self]) (u256_val_valid base)) hs2)
+        (ref_local_eval (by simp [env7, env6, env4, env3, env_set_ne, env_set_self]) (u256_val_valid base)) hs2)
       unit_val_hasType
     apply steps_bind (prim_alloc_eval ha3) rfl
     apply steps_bind
       (prim_store_eval (ref_local_eval (env_set_self env9 11 _) rfl)
-        (ref_local_eval (by simp [env11, env9, env8, env7, env6, env4, env_set_ne, env_set_self]) (u256_val_valid exp)) hs3)
+        (ref_local_eval (by simp [env9, env8, env7, env6, env4, env_set_ne, env_set_self]) (u256_val_valid exp)) hs3)
       unit_val_hasType
     apply steps_block
     apply steps_loop
@@ -850,7 +850,7 @@ private theorem steps_addMod_block {args : List Value} {env : Env} {st : State}
     {frames : List (Frame Ty Prim Ref)} {next : Control.Code Ty Prim Ref true}
     {bId i1 i2 i3 i4 i5 i6 : Nat} {a b m : U256}
     (ha : a.toNat < m.toNat) (hb : b.toNat < m.toNat)
-    (hi1_6 : i1 ≠ 6) (hi2_6 : i2 ≠ 6) (hi1_i2 : i1 ≠ i2) (hi3_i1 : i3 ≠ i1) (hi3_i2 : i3 ≠ i2)
+    (_hi1_6 : i1 ≠ 6) (_hi2_6 : i2 ≠ 6) (_hi1_i2 : i1 ≠ i2) (hi3_i1 : i3 ≠ i1) (hi3_i2 : i3 ≠ i2)
     (hi4_i1 : i4 ≠ i1) (hi4_i2 : i4 ≠ i2) (hi4_i3 : i4 ≠ i3)
     (hm : env 6 = some (u256Val m))
     (h1 : env i1 = some (u256Val a))
@@ -1415,9 +1415,9 @@ theorem evm_mulmod_eq_ethlib (state after : State) (xPtr yPtr mPtr outPtr : Valu
       apply steps_bind (prim_arg_eval (i := 1) (args := args) rfl) ht_y
       apply steps_bind (prim_arg_eval (i := 2) (args := args) rfl) ht_m
       apply steps_bind (prim_arg_eval (i := 3) (args := args) rfl) ht_out
-      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env3, env2, env1, env0, env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_x)) hl_x) (u256_val_hasType x)
-      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env4, env3, env2, env1, env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_y)) hl_y) (u256_val_hasType y)
-      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env5, env4, env3, env2, env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_m)) hl_m) (u256_val_hasType m)
+      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_x)) hl_x) (u256_val_hasType x)
+      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_y)) hl_y) (u256_val_hasType y)
+      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_m)) hl_m) (u256_val_hasType m)
       apply steps_block
       apply steps_block
       apply steps_bind hcmp6 (bool_val_hasType _)
@@ -1508,9 +1508,9 @@ theorem evm_mulmod_eq_ethlib (state after : State) (xPtr yPtr mPtr outPtr : Valu
       apply steps_bind (prim_arg_eval (i := 1) (args := args) rfl) ht_y
       apply steps_bind (prim_arg_eval (i := 2) (args := args) rfl) ht_m
       apply steps_bind (prim_arg_eval (i := 3) (args := args) rfl) ht_out
-      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env3, env2, env1, env0, env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_x)) hl_x) (u256_val_hasType x)
-      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env4, env3, env2, env1, env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_y)) hl_y) (u256_val_hasType y)
-      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env5, env4, env3, env2, env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_m)) hl_m) (u256_val_hasType m)
+      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_x)) hl_x) (u256_val_hasType x)
+      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_y)) hl_y) (u256_val_hasType y)
+      apply steps_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_valid_of_hasType ht_m)) hl_m) (u256_val_hasType m)
       apply steps_block
       apply steps_block
       apply steps_bind hcmp6 (bool_val_hasType _)

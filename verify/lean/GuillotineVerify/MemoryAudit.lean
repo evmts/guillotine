@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 import GuillotineVerify.MemorySafety
 
 /-!
@@ -289,7 +289,12 @@ theorem handleBox_temporal_and_aba_safe (h : HandleBoxState) (reqToken : Nat) :
 
 theorem keccakCache_index_bv_lt (h : BitVec 64) :
     (h &&& (BitVec.ofNat 64 131071)) < BitVec.ofNat 64 131072 := by
-  bv_decide
+  rw [BitVec.lt_def, BitVec.toNat_and]
+  have hle : h.toNat &&& (BitVec.ofNat 64 131071).toNat ≤ (BitVec.ofNat 64 131071).toNat :=
+    Nat.and_le_right
+  have hm1 : (BitVec.ofNat 64 131071).toNat = 131071 := by decide
+  have hm2 : (BitVec.ofNat 64 131072).toNat = 131072 := by decide
+  omega
 
 theorem keccakCache_index_in_bounds (h : BitVec 64) :
     (h &&& (BitVec.ofNat 64 131071)).toNat < 131072 := by

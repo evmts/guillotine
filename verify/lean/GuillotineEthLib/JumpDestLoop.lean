@@ -44,18 +44,18 @@ private theorem nextOpcode_eq_zig (code : ByteArray) (pc : Nat) :
   unfold EthLib.Execution.Evm.nextOpcode
   have hb : b = UInt8.ofNat b.toNat := by
     apply UInt8.eq_of_toBitVec_eq
-    simp [BitVec.ofNat_toNat]
+    simp
   have hspec := op_decode_step_fin ⟨b.toNat, b.toBitVec.isLt⟩
   rw [← hb] at hspec
   cases heq : EthLib.Execution.Evm.Op.decode b with
   | none =>
-    by_cases hp : 96 ≤ b.toNat ∧ b.toNat ≤ 127 <;> simp [heq, hp] at hspec ⊢ <;> omega
+    by_cases hp : 96 ≤ b.toNat ∧ b.toNat ≤ 127 <;> simp [heq, hp] at hspec ⊢
   | some op =>
     cases op with
     | push n =>
       by_cases hp : 96 ≤ b.toNat ∧ b.toNat ≤ 127 <;> simp [heq, hp] at hspec ⊢ <;> omega
     | _ =>
-      by_cases hp : 96 ≤ b.toNat ∧ b.toNat ≤ 127 <;> simp [heq, hp] at hspec ⊢ <;> omega
+      by_cases hp : 96 ≤ b.toNat ∧ b.toNat ≤ 127 <;> simp [heq, hp] at hspec ⊢
 
 private theorem nextOpcode_gt (code : ByteArray) (pc : Nat) :
     pc < EthLib.Execution.Evm.nextOpcode code pc := by
@@ -157,7 +157,7 @@ private theorem prim_arith_unchecked_eval {args : List Value} {env : Env} {st : 
   have hcontains : (Scalar.Ty.int false w).contains c = true := by
     have hpow : ((2 ^ w : Nat) : Int) = (2 : Int) ^ w := by simp
     unfold Scalar.Ty.contains Scalar.Ty.lower Scalar.Ty.upper
-    simp only [Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq]
+    simp only [decide_eq_true_eq]
     exact ⟨hlo, by rw [← hpow]; exact hhi⟩
   have hint : Scalar.integer false w (op.eval a b) .unchecked = .ok (.int false w c) := by
     rw [hval]
@@ -215,7 +215,7 @@ private theorem region_elementPointer {st : State} {view : ByteArray.View} {writ
       .ok (view.pointer mutable false index) := by
     simp only [ByteArray.View.pointer, Memory.pointerCast, hperm_b, hcompat, Bool.not_true,
       Bool.or_self, Bool.false_eq_true, ↓reduceIte, ByteArray.byte, Ty.layout, Ty.leafLayout,
-      Nat.reduceEqDiff, hacc1, bind, Except.bind]
+      hacc1, bind, Except.bind]
   simp only [Memory.elementPointer, ByteArray.View.pointer, ByteArray.View.at, Nat.add_zero] at hshift hcast ⊢
   rw [hshift]
   simpa [bind, Except.bind] using hcast
@@ -662,17 +662,17 @@ private theorem loop1_exec (st0 : State) (codeView destsView : ByteArray.View) (
     apply steps_bind (prim_load_eval (ref_local_eval he10 (ptr_val_valid _ _ _ _)) hinv.slot_i) (u64_val_hasType hi_lt64)
     apply steps_bind hcmp (bool_val_hasType true)
     apply steps_branch_true (ref_local_eval (env_set_self env15 16 _) (bool_val_valid true))
-    apply steps_bind (prim_load_eval (ref_local_eval (by simp [env16, env15, env_set_ne, he10]) (ptr_val_valid _ _ _ _)) hinv.slot_i) (u64_val_hasType hi_lt64)
+    apply steps_bind (prim_load_eval (ref_local_eval (by simp [env15, env_set_ne, he10]) (ptr_val_valid _ _ _ _)) hinv.slot_i) (u64_val_hasType hi_lt64)
     apply steps_bind hcast (u64_val_hasType hi_lt64)
-    apply steps_bind (prim_load_eval (ref_local_eval (by simp [env19, env18, env16, env15, env_set_ne, he9]) (ptr_val_valid _ _ _ _)) hinv.slot_dests) (ptr_val_hasType _ _ _ _)
+    apply steps_bind (prim_load_eval (ref_local_eval (by simp [env18, env16, env15, env_set_ne, he9]) (ptr_val_valid _ _ _ _)) hinv.slot_dests) (ptr_val_hasType _ _ _ _)
     apply steps_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env19 20 _) (ptr_val_valid _ _ _ _))
-      (ref_local_eval (by simp [env20, env19, env_set_ne, env_set_self]) (u64_val_valid hi_lt64)) help) (ptr_val_hasType _ _ _ _)
+      (ref_local_eval (by simp [env19, env_set_ne, env_set_self]) (u64_val_valid hi_lt64)) help) (ptr_val_hasType _ _ _ _)
     have hst1' : (Prim.store (Ref.local 21) (.constant (.scalar (.int false 8 0)))).eval args env21 st =
         (.ok (.scalar .unit), st1) :=
       prim_store_eval (ref_local_eval (env_set_self env20 21 _) (ptr_val_valid _ _ _ _))
         (ref_const_eval (u8_val_valid (by omega : 0 < 256))) hst1
     apply steps_bind hst1' unit_val_hasType
-    apply steps_bind (prim_load_eval (ref_local_eval (by simp [env22, env21, env20, env19, env18, env16, env15, env_set_ne, he10]) (ptr_val_valid _ _ _ _)) hst1_slot_i) (u64_val_hasType hi_lt64)
+    apply steps_bind (prim_load_eval (ref_local_eval (by simp [env21, env20, env19, env18, env16, env15, env_set_ne, he10]) (ptr_val_valid _ _ _ _)) hst1_slot_i) (u64_val_hasType hi_lt64)
     apply steps_bind hadd (u64_val_hasType hi1_lt64)
     have hst2' : (Prim.store (Ref.local 10) (Ref.local 25)).eval args env25 st1 = (.ok (.scalar .unit), st2) :=
       prim_store_eval (ref_local_eval (by simp [env25, env24, env22, env21, env20, env19, env18, env16, env15, env_set_ne, he10]) (ptr_val_valid _ _ _ _))
@@ -859,11 +859,11 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
             by_cases hkp : k = pc
             · subst hkp
               have hlr := load_byte_ro_of_store hinv.valid hinv.dests_reg (by rw [hdests_len]; exact hpc_lt) hst1
-              have hget : (flags.set k true hpc_lt)[k]'hk_lt = true := by simp [Vector.getElem_set]
+              have hget : (flags.set k true hpc_lt)[k]'hk_lt = true := by simp
               simpa [hk_lt, hget] using hlr
             · rw [ByteArray.load_byte_after_store_distinct hst1 (.inr (by omega))]
               have hget : (flags.set pc true hpc_lt)[k]'hk_lt = flags[k]'hk_lt := by
-                simp [Vector.getElem_set, Ne.symm hkp]
+                simp [Ne.symm hkp]
               have hprev := hinv.dests_rep k hk
               simpa [hk_lt, hget] using hprev
           slot_code :=
@@ -890,26 +890,26 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
         apply steps_bind (prim_load_eval (ref_local_eval he31 (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
         apply steps_bind hcmp37 (bool_val_hasType true)
         apply steps_branch_true (ref_local_eval (env_set_self env36 37 _) (bool_val_valid true))
-        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
+        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
         apply steps_bind hcast40 (u64_val_hasType hpc_lt64)
-        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env40, env39, env37, env36, env_set_ne, he6]) (ptr_val_valid _ _ _ _)) hinv.slot_code) (ptr_val_hasType _ _ _ _)
+        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env39, env37, env36, env_set_ne, he6]) (ptr_val_valid _ _ _ _)) hinv.slot_code) (ptr_val_hasType _ _ _ _)
         apply steps_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env40 41 _) (ptr_val_valid _ _ _ _))
-          (ref_local_eval (by simp [env41, env40, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help42) (ptr_val_hasType _ _ _ _)
+          (ref_local_eval (by simp [env40, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help42) (ptr_val_hasType _ _ _ _)
         apply steps_bind (prim_load_eval (ref_local_eval (env_set_self env41 42 _) (ptr_val_valid _ _ _ _)) hload43) (u8_val_hasType hop_lt)
         apply steps_block
         apply steps_bind hcmp45 (bool_val_hasType true)
         apply steps_branch_true (ref_local_eval (env_set_self env43 45 _) (bool_val_valid true))
-        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
+        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
         apply steps_bind hcast47 (u64_val_hasType hpc_lt64)
-        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env47, env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he9]) (ptr_val_valid _ _ _ _)) hinv.slot_dests) (ptr_val_hasType _ _ _ _)
+        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he9]) (ptr_val_valid _ _ _ _)) hinv.slot_dests) (ptr_val_hasType _ _ _ _)
         apply steps_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env47 48 _) (ptr_val_valid _ _ _ _))
-          (ref_local_eval (by simp [env48, env47, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help49) (ptr_val_hasType _ _ _ _)
+          (ref_local_eval (by simp [env47, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help49) (ptr_val_hasType _ _ _ _)
         have hst1' : (Prim.store (Ref.local 49) (.constant (.scalar (.int false 8 1)))).eval args env49 st =
             (.ok (.scalar .unit), st1) :=
           prim_store_eval (ref_local_eval (env_set_self env48 49 _) (ptr_val_valid _ _ _ _))
             (ref_const_eval (u8_val_valid (by omega : 1 < 256))) hst1
         apply steps_bind hst1' unit_val_hasType
-        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env50, env49, env48, env47, env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hst1_slot_pc) (u64_val_hasType hpc_lt64)
+        apply steps_bind (prim_load_eval (ref_local_eval (by simp [env49, env48, env47, env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hst1_slot_pc) (u64_val_hasType hpc_lt64)
         apply steps_bind hadd52 (u64_val_hasType hpc1_lt64)
         have hst2' : (Prim.store (Ref.local 31) (Ref.local 52)).eval args env52 st1 = (.ok (.scalar .unit), st2) :=
           prim_store_eval (ref_local_eval (by simp [env52, env51, env50, env49, env48, env47, env46, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _))
@@ -1007,11 +1007,11 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
             apply steps_bind (prim_load_eval (ref_local_eval he31 (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
             apply steps_bind hcmp37 (bool_val_hasType true)
             apply steps_branch_true (ref_local_eval (env_set_self env36 37 _) (bool_val_valid true))
-            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
+            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
             apply steps_bind hcast40 (u64_val_hasType hpc_lt64)
-            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env40, env39, env37, env36, env_set_ne, he6]) (ptr_val_valid _ _ _ _)) hinv.slot_code) (ptr_val_hasType _ _ _ _)
+            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env39, env37, env36, env_set_ne, he6]) (ptr_val_valid _ _ _ _)) hinv.slot_code) (ptr_val_hasType _ _ _ _)
             apply steps_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env40 41 _) (ptr_val_valid _ _ _ _))
-              (ref_local_eval (by simp [env41, env40, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help42) (ptr_val_hasType _ _ _ _)
+              (ref_local_eval (by simp [env40, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help42) (ptr_val_hasType _ _ _ _)
             apply steps_bind (prim_load_eval (ref_local_eval (env_set_self env41 42 _) (ptr_val_valid _ _ _ _)) hload43) (u8_val_hasType hop_lt)
             apply steps_block
             apply steps_bind hcmp45 (bool_val_hasType false)
@@ -1029,7 +1029,7 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
             apply steps_bind hcast63 (u64_val_hasType (by omega))
             apply steps_bind hadd64 (u64_val_hasType hstep_lt64)
             apply steps_block
-            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
+            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
             apply steps_bind hsub67 (u64_val_hasType (by omega))
             apply steps_bind hcmp68 (bool_val_hasType true)
             apply steps_branch_true (ref_local_eval (env_set_self env67 68 _) (bool_val_valid true))
@@ -1094,11 +1094,11 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
             apply steps_bind (prim_load_eval (ref_local_eval he31 (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
             apply steps_bind hcmp37 (bool_val_hasType true)
             apply steps_branch_true (ref_local_eval (env_set_self env36 37 _) (bool_val_valid true))
-            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
+            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
             apply steps_bind hcast40 (u64_val_hasType hpc_lt64)
-            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env40, env39, env37, env36, env_set_ne, he6]) (ptr_val_valid _ _ _ _)) hinv.slot_code) (ptr_val_hasType _ _ _ _)
+            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env39, env37, env36, env_set_ne, he6]) (ptr_val_valid _ _ _ _)) hinv.slot_code) (ptr_val_hasType _ _ _ _)
             apply steps_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env40 41 _) (ptr_val_valid _ _ _ _))
-              (ref_local_eval (by simp [env41, env40, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help42) (ptr_val_hasType _ _ _ _)
+              (ref_local_eval (by simp [env40, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help42) (ptr_val_hasType _ _ _ _)
             apply steps_bind (prim_load_eval (ref_local_eval (env_set_self env41 42 _) (ptr_val_valid _ _ _ _)) hload43) (u8_val_hasType hop_lt)
             apply steps_block
             apply steps_bind hcmp45 (bool_val_hasType false)
@@ -1116,12 +1116,12 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
             apply steps_bind hcast63 (u64_val_hasType (by omega))
             apply steps_bind hadd64 (u64_val_hasType hstep_lt64)
             apply steps_block
-            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
+            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
             apply steps_bind hsub67 (u64_val_hasType (by omega))
             apply steps_bind hcmp68 (bool_val_hasType false)
             apply steps_branch_false (ref_local_eval (env_set_self env67 68 _) (bool_val_valid false))
             apply steps_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
-            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env65, env68, env67, env66, env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
+            apply steps_bind (prim_load_eval (ref_local_eval (by simp [env67, env66, env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
             apply steps_bind hadd73 (u64_val_hasType hpc_next_lt64)
             have hst2' : (Prim.store (Ref.local 31) (Ref.local 73)).eval args env73 st = (.ok (.scalar .unit), st2) :=
               prim_store_eval (ref_local_eval (by simp [env73, env72, env65, env68, env67, env66, env64, env63, env62, env57, env59, env56, env45, env43, env42, env41, env40, env39, env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _))
@@ -1232,11 +1232,11 @@ private theorem loop2_exec (st0 : State) (codeView destsView : ByteArray.View) (
           apply steps_bind (prim_load_eval (ref_local_eval he31 (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
           apply steps_bind hcmp37 (bool_val_hasType true)
           apply steps_branch_true (ref_local_eval (env_set_self env36 37 _) (bool_val_valid true))
-          apply steps_bind (prim_load_eval (ref_local_eval (by simp [env37, env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
+          apply steps_bind (prim_load_eval (ref_local_eval (by simp [env36, env_set_ne, he31]) (ptr_val_valid _ _ _ _)) hinv.slot_pc) (u64_val_hasType hpc_lt64)
           apply steps_bind hcast40 (u64_val_hasType hpc_lt64)
-          apply steps_bind (prim_load_eval (ref_local_eval (by simp [env40, env39, env37, env36, env_set_ne, he6]) (ptr_val_valid _ _ _ _)) hinv.slot_code) (ptr_val_hasType _ _ _ _)
+          apply steps_bind (prim_load_eval (ref_local_eval (by simp [env39, env37, env36, env_set_ne, he6]) (ptr_val_valid _ _ _ _)) hinv.slot_code) (ptr_val_hasType _ _ _ _)
           apply steps_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env40 41 _) (ptr_val_valid _ _ _ _))
-            (ref_local_eval (by simp [env41, env40, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help42) (ptr_val_hasType _ _ _ _)
+            (ref_local_eval (by simp [env40, env_set_ne, env_set_self]) (u64_val_valid hpc_lt64)) help42) (ptr_val_hasType _ _ _ _)
           apply steps_bind (prim_load_eval (ref_local_eval (env_set_self env41 42 _) (ptr_val_valid _ _ _ _)) hload43) (u8_val_hasType hop_lt)
           apply steps_block
           apply steps_bind hcmp45 (bool_val_hasType false)
@@ -1442,12 +1442,12 @@ theorem mark_jump_dests_eq_ethlib (state : State) (codeView destsView : ByteArra
     apply steps_bind (prim_arg_eval (i := 2) (args := args) rfl) (ptr_val_hasType _ _ _ _)
     apply steps_bind (prim_alloc_eval ha1) (ptr_val_hasType _ _ _ _)
     apply steps_bind (prim_store_eval (ref_local_eval (env_set_self env2 4 _) (ptr_val_valid _ _ _ _))
-      (ref_local_eval (by simp [env4, env2, env1, env0, env_set_ne, env_set_self, ByteArray.View.pointer]) (ptr_val_valid _ _ _ _)) hs1) unit_val_hasType
-    apply steps_bind (prim_pointerCast_eval (ref_local_eval (by simp [env5, env4, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast6) (ptr_val_hasType _ _ _ _)
+      (ref_local_eval (by simp [env2, env1, env0, env_set_ne, env_set_self, ByteArray.View.pointer]) (ptr_val_valid _ _ _ _)) hs1) unit_val_hasType
+    apply steps_bind (prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast6) (ptr_val_hasType _ _ _ _)
     apply steps_bind (prim_alloc_eval (by rw [hstS1_nid] at ha2; exact ha2)) (ptr_val_hasType _ _ _ _)
     apply steps_bind (prim_store_eval (ref_local_eval (env_set_self env6 7 _) (ptr_val_valid _ _ _ _))
-      (ref_local_eval (by simp [env7, env6, env5, env4, env2, env_set_ne, env_set_self, ByteArray.View.pointer]) (ptr_val_valid _ _ _ _)) hs2) unit_val_hasType
-    apply steps_bind (prim_pointerCast_eval (ref_local_eval (by simp [env8, env7, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast9) (ptr_val_hasType _ _ _ _)
+      (ref_local_eval (by simp [env6, env5, env4, env2, env_set_ne, env_set_self, ByteArray.View.pointer]) (ptr_val_valid _ _ _ _)) hs2) unit_val_hasType
+    apply steps_bind (prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast9) (ptr_val_hasType _ _ _ _)
     apply steps_bind (prim_alloc_eval (by rw [hstS2_nid] at ha3; exact ha3)) (ptr_val_hasType _ _ _ _)
     apply steps_bind (prim_store_eval (ref_local_eval (env_set_self env9 10 _) (ptr_val_valid _ _ _ _))
       (ref_const_eval (u64_val_valid (by omega : 0 < 2 ^ 64))) hs3) unit_val_hasType

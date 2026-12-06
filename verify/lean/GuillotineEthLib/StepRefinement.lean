@@ -143,7 +143,7 @@ private theorem op_ofByte_none_of_invalid (op : Nat) (hop : op < 256)
     EthLib.Execution.Evm.Op.ofByte .fusaka (UInt8.ofNat op) = none := by
   have hpart := fusaka_opcode_partition ⟨op, hop⟩
   have htoNat : (UInt8.ofNat op).toNat = op := by
-    simp [UInt8.toNat_ofNat, Nat.mod_eq_of_lt hop]
+    simp [Nat.mod_eq_of_lt hop]
   have hzb : zigBucket (UInt8.ofNat op) = .invalid := by
     unfold zigBucket
     rw [htoNat]
@@ -832,13 +832,13 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
     apply mc_bind (prim_arg_eval (i := 6) (args := args) rfl) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_alloc_eval ha1) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_store_eval (ref_local_eval (env_set_self _ 7 _) (ptr_val_valid _ _ _ _))
-      (ref_local_eval (by simp [env7, env6, env5, env4, env3, env2, env1, env0, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs1) unit_val_hasType
-    apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env8, env7, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hc1) (ptr_val_hasType _ _ _ _)
+      (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs1) unit_val_hasType
+    apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hc1) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_alloc_eval ha2) (ptr_val_hasType _ _ _ _)
-    apply mc_bind (prim_store_eval (ref_local_eval (by simp [env10, env_set_self, hnid1]) (ptr_val_valid _ _ _ _))
-      (ref_local_eval (by simp [env10, env9, env8, env7, env6, env5, env4, env3, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs2) unit_val_hasType
-    apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env11, env10, env_set_ne, env_set_self, hnid1]) (ptr_val_valid _ _ _ _)) hc2) (ptr_val_hasType _ _ _ _)
-    apply mc_bind (prim_load_eval (ref_local_eval (by simp [env12, env11, env10, env9, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlr1_2) (ptr_val_hasType _ _ _ _)
+    apply mc_bind (prim_store_eval (ref_local_eval (by simp [env_set_self]) (ptr_val_valid _ _ _ _))
+      (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs2) unit_val_hasType
+    apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hc2) (ptr_val_hasType _ _ _ _)
+    apply mc_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlr1_2) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self _ 13 _) (ptr_val_valid _ _ _ _))
       (ref_const_eval (u64_val_valid (by decide : 0 < 2 ^ 64))) help_pc2) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_load_eval (ref_local_eval (env_set_self _ 14 _) (ptr_val_valid _ _ _ _)) hpc_load2) (u64_val_hasType hpc_lt)
@@ -928,11 +928,11 @@ theorem call_evmStep (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat)
       apply mc_branch_false (ref_local_eval (env_set_self _ 20 _) (bool_val_valid false))
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
       apply mc_bind (prim_cast_unchecked_eval (s := false) (w := 64) (m := 64)
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env16, env20, env19, env18, env17, env15, u64Val, env_set_ne, env_set_self])) (u64_scalar_valid hpc_lt))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env15, u64Val, env_set_ne, env_set_self])) (u64_scalar_valid hpc_lt))
         (by omega) (by omega)) (u64_val_hasType hpc_lt)
-      apply mc_bind (prim_load_eval (ref_local_eval (by simp [env28, env16, env20, env19, env18, env17, env15, env14, env13, env12, env_set_ne, env_set_self, hnid1]) (ptr_val_valid _ _ _ _)) hlr2) (ptr_val_hasType _ _ _ _)
+      apply mc_bind (prim_load_eval (ref_local_eval (by simp [env15, env14, env13, env12, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlr2) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self _ 29 _) (ptr_val_valid _ _ _ _))
-        (ref_local_eval (by simp [env29, env28, env_set_ne, env_set_self]; rfl) (u64_val_valid hpc_lt)) help_code2) (ptr_val_hasType _ _ _ _)
+        (ref_local_eval (by simp [env_set_ne, env_set_self]; rfl) (u64_val_valid hpc_lt)) help_code2) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_load_eval (ref_local_eval (env_set_self _ 30 _) (ptr_val_valid _ _ _ _)) hop_load2) (u8_val_hasType hop_lt)
       subst hbody
       exact hcont

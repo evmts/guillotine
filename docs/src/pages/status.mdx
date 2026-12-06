@@ -46,28 +46,27 @@ fixtures and run a subset.
 
 `zig build verify-zean` (and `zig build verify-ethlib`) builds and `#audit_proof`-checks
 two Zean-lifted Lean `4.35.0` packages captured directly from real Zig `0.17.1` AIR
-via [`okcontract/zean`](https://github.com/okcontract/zean) (`0` `sorry`, standard Lean
-axioms only):
+via [`okcontract/zean`](https://github.com/okcontract/zean) (`0` `sorry`, `0` `bv_decide`,
+pure Lean standard axioms `[propext, Classical.choice, Quot.sound]` verified by
+[`GuillotineLint/AxiomCheck.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineLint/AxiomCheck.lean)):
 
-- **`verify/lean/GuillotineZean` (`24` kernels / `55` `#audit_proof` theorems):**
-  `src/core/verified_ops.zig` across `scalar`, `memory` (native `u256`), and `loops`
-  profiles (`24` `Captured.decode` certificates + `31` correctness, fast-vs-reference
-  equivalence, memory-safety, and heap-framing theorems).
-- **`verify/lean/GuillotineEthLib` (`164` `#audit_proof` theorems):** refines
+- **[`verify/lean/GuillotineZean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean.lean) (`24` kernels / `55` `#audit_proof` theorems):**
+  [`src/core/verified_ops.zig`](https://github.com/evmts/guillotine/blob/main/src/core/verified_ops.zig) across `scalar` ([`ScalarOps/Proofs.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/ScalarOps/Proofs.lean)), `memory` ([`Word256Ops/Proofs.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/Word256Ops/Proofs.lean), [`StackOps/Proofs.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/StackOps/Proofs.lean)), and `loops` ([`JumpBsearch/Proofs.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/JumpBsearch/Proofs.lean), [`BytecodeJumpdest/Proofs.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/BytecodeJumpdest/Proofs.lean), [`MemoryCopy/Proofs.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/MemoryCopy/Proofs.lean)) profiles.
+- **[`verify/lean/GuillotineEthLib`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib.lean) (`164` `#audit_proof` theorems):** refines
   Guillotine's 28-function Zean-lifted Zig interpreter (`src/core/verified_evm*.zig` +
   `markJumpDests`) directly against canonical `ethereum/EthLib` (`Fork.fusaka`),
-  including `MainTheorem.lean`, 6-category host decomposition, recursive multi-frame
-  `processMessage` / `processCreateMessage` refinement, closed `statusMemCapExceeded`
-  and error-bijection postconditions, and constructive non-vacuity (`NonVacuity.lean`).
+  including [`MainTheorem.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean), 6-category host decomposition, recursive multi-frame
+  [`processMessage_mainnet_refines_ethlib`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean#L287) refinement, closed `statusMemCapExceeded`
+  and error-bijection postconditions ([`RefinementSpec.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/RefinementSpec.lean#L212-L288)), and constructive non-vacuity ([`NonVacuity.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/NonVacuity.lean), [`AUDIT.md`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/AUDIT.md)).
 
 Setting `ZEAN_BIN` and `ZEAN_TOOLCHAIN` also enforces zero AIR capture drift via `zean --check`.
 
-### Lean 4.35.0 proofs & differential fuzzing: 286 public theorems + 116,384 / 116,384 (100.00%)
+### Lean 4.35.0 proofs, lint gates & differential fuzzing: 315 public theorems + 116,384 / 116,384 (100.00%)
 
-`zig build verify-lean` checks the **19** hand-authored Lean `4.35.0` proof modules
-(`GuillotineVerify`: **286 public / 330 total theorems**, including `MemoryAudit`,
-`WarmSlotAndBlockSchedule`, `BlockSTM`, `StatefulHost`, `Jit*`, and `PrecompilesL2FFI`)
-and the 9-module executable EVM specification (`GuillotineSpec`) under `verify/lean/`.
+`zig build verify-lean` and `zig build verify-lean-lint` check the **20** hand-authored Lean `4.35.0` proof modules
+([`GuillotineVerify`](https://github.com/evmts/guillotine/tree/main/verify/lean/GuillotineVerify): **315 public / 365 total theorems**, including [`MemoryAudit`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/MemoryAudit.lean),
+[`PerfOptimizations`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/PerfOptimizations.lean), [`FusionsComplete`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/FusionsComplete.lean), [`WarmSlotAndBlockSchedule`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/WarmSlotAndBlockSchedule.lean), [`BlockSTM`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/BlockSTM.lean), [`StatefulHost`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/StatefulHost.lean), [`JitRuntime`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/JitRuntime.lean), and [`PrecompilesL2FFI`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/PrecompilesL2FFI.lean)),
+the 9-module executable EVM specification ([`GuillotineSpec`](https://github.com/evmts/guillotine/tree/main/verify/lean/GuillotineSpec)), and the repository-wide [`GuillotineLint`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineLint/AxiomCheck.lean) audit + 23-linter gate (0 warnings across all 75 Lean files, 0 `maxHeartbeats`/`maxRecDepth` overrides, enforced via the Trail of Bits [`writing-lean-proofs`](https://github.com/evmts/guillotine/blob/main/.agents/skills/writing-lean-proofs/SKILL.md) skill and [`scripts/test_lean_gates.py`](https://github.com/evmts/guillotine/blob/main/scripts/test_lean_gates.py)).
 `zig build test-lean-diff` runs randomized inputs through Guillotine and the Lean 4
 reference model; the recorded run (default seed, 2,000 iterations per campaign) matched
 on all 116,384 cases, with zero mismatches and zero crashes, across word operations,

@@ -22,8 +22,6 @@ open GuillotineEthLib.CoreOps GuillotineEthLib.WordOps
 open EthLib.Base (U256)
 open EthLib.Execution.Evm
 
-set_option maxHeartbeats 1200000
-
 private theorem scalar_boolNot_eval {operand : MemoryAir.Ref} {args : List Memory.Value}
     {env : Env} {state : State} {b : Bool}
     (ho : operand.eval env = .ok (.scalar (.bool b))) :
@@ -549,7 +547,7 @@ theorem evm_addmod_eq_ethlib (state after : State) (xPtr yPtr mPtr outPtr : Valu
             (scalar_ref_local_eval (scalarEnv_of_env (by rw [env_set_ne _ _ _ _ (by decide)]; simp only [env3, env2]; repeat (first | exact env_set_self .. | rw [env_set_ne _ _ _ _ (by decide)]))) (u256_scalar_valid a))
             (scalar_ref_local_eval (scalarEnv_of_env (by rw [env_set_ne _ _ _ _ (by decide)]; simp only [env3]; exact env_set_self ..)) (u256_scalar_valid diff))
             (by change Scalar.integer false 256 ((a.toNat : Int) - diff.toNat) .unchecked = _
-                rw [show (a.toNat : Int) - diff.toNat = ↑(EthLib.Execution.Evm.addmod x y m).toNat by rw [haddmod_eq, if_pos hge]; omega]
+                rw [show (a.toNat : Int) - diff.toNat = ↑(EthLib.Execution.Evm.addmod x y m).toNat by rw [haddmod_eq, ite_eq_left hge]; omega]
                 exact integer_unchecked_of_valid (u256_scalar_valid _)))) (u256_val_hasType _)]
           exact eval_jump_ok (ref_local_eval (env_set_self ..) (u256_val_valid _))
         rw [eval_block_jump_hit hb35 (u256_val_hasType _)]
@@ -585,7 +583,7 @@ theorem evm_addmod_eq_ethlib (state after : State) (xPtr yPtr mPtr outPtr : Valu
             (scalar_ref_local_eval (scalarEnv_of_env (by rw [env_set_ne _ _ _ _ (by decide)]; simp only [env3, env2]; repeat (first | exact env_set_self .. | rw [env_set_ne _ _ _ _ (by decide)]))) (u256_scalar_valid a))
             (scalar_ref_local_eval (scalarEnv_of_env (by rw [env_set_ne _ _ _ _ (by decide)]; simp only [env3]; rw [env_set_ne _ _ _ _ (by decide), env_set_self])) (u256_scalar_valid b))
             (by change Scalar.integer false 256 ((a.toNat : Int) + b.toNat) .unchecked = _
-                rw [show (a.toNat : Int) + b.toNat = ↑(EthLib.Execution.Evm.addmod x y m).toNat by rw [haddmod_eq, if_neg hge]; omega]
+                rw [show (a.toNat : Int) + b.toNat = ↑(EthLib.Execution.Evm.addmod x y m).toNat by rw [haddmod_eq, ite_eq_right hge]; omega]
                 exact integer_unchecked_of_valid (u256_scalar_valid _)))) (u256_val_hasType _)]
           exact eval_jump_ok (ref_local_eval (env_set_self ..) (u256_val_valid _))
         rw [eval_block_jump_hit hb35 (u256_val_hasType _)]
@@ -616,15 +614,15 @@ theorem signextend_ge31 (b v : U256) (hge : b.toNat ≥ 31) :
   by_cases hgt : b.toNat > 31
   · simp [hgt]
   · have hb31 : b.toNat = 31 := by omega
-    simp only [hgt, ↓reduceIte, hb31]
+    simp only [hb31]
     have hlt := v.isLt
     have hmod : v.toNat % 2 ^ (8 * (31 + 1)) = v.toNat := Nat.mod_eq_of_lt hlt
     rw [hmod]
     split
-    · apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+    · apply BitVec.eq_of_toNat_eq; simp
     · apply BitVec.eq_of_toNat_eq
       have hsub : 2 ^ 256 - 2 ^ (8 * (31 + 1)) + v.toNat = v.toNat := by omega
-      rw [hsub]; simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+      rw [hsub]; simp
 
 theorem signextend_lt31 (b v : U256) (hlt : b.toNat < 31) :
     let k := b.toNat * 8 + 7
@@ -711,7 +709,7 @@ theorem signextend_lt31 (b v : U256) (hlt : b.toNat < 31) :
   by_cases hneg : v &&& signBit ≠ 0
   · have hbit1 : v.toNat / 2 ^ k % 2 = 1 := hbit_eq.mp hneg
     have hnot_lt : ¬(v.toNat % 2 ^ (k + 1) < 2 ^ k) := by rw [hlow_lt_iff]; omega
-    rw [if_pos hneg]
+    rw [ite_eq_left hneg]
     simp only [hnot_lt, ↓reduceIte, Nat.add_sub_cancel]
     apply BitVec.eq_of_getLsbD_eq
     intro i hi
@@ -778,7 +776,7 @@ theorem signextend_lt31 (b v : U256) (hlt : b.toNat < 31) :
       have hnot1 : v.toNat / 2 ^ k % 2 ≠ 1 := fun h => hneg (hbit_eq.mpr h)
       have hmod2 := Nat.mod_lt (v.toNat / 2 ^ k) (by omega : 0 < 2); omega
     have hlt_low : v.toNat % 2 ^ (k + 1) < 2 ^ k := hlow_lt_iff.mpr hbit0
-    rw [if_neg hneg]
+    rw [ite_eq_right hneg]
     simp only [hlt_low, ↓reduceIte, Nat.add_sub_cancel]
     apply BitVec.eq_of_toNat_eq
     rw [BitVec.toNat_and, hmask_nat, Nat.and_two_pow_sub_one_eq_mod, BitVec.toNat_ofNat]
@@ -882,7 +880,7 @@ theorem evm_signextend_eq_ethlib (state after : State) (bPtr vPtr outPtr : Value
       · have hne_nat : ((v &&& signBit).toNat : Int) ≠ 0 := by
           intro h; exact hneg (BitVec.eq_of_toNat_eq (Int.ofNat.inj h))
         have hres_eq : v ||| (mask ^^^ BitVec.allOnes 256) = EthLib.Execution.Evm.signextend b v := by
-          rw [← hse]; dsimp only [signBit, mask, k] at hneg ⊢; rw [if_pos hneg]
+          rw [← hse]; dsimp only [signBit, mask, k] at hneg ⊢; rw [ite_eq_left hneg]
         let envF : Env :=
           Control.Env.set (Control.Env.set (Control.Env.set (Control.Env.set envM 17 (u256Val (v &&& signBit)))
             18 (.scalar (.bool true))) 19 (u256Val (mask ^^^ BitVec.allOnes 256))) 20 (u256Val (EthLib.Execution.Evm.signextend b v))
@@ -942,7 +940,7 @@ theorem evm_signextend_eq_ethlib (state after : State) (bPtr vPtr outPtr : Value
       · have heq0 : v &&& signBit = 0 := Classical.byContradiction hneg
         have heq0n : (v &&& signBit).toNat = 0 := by rw [heq0]; rfl
         have hres_eq : v &&& mask = EthLib.Execution.Evm.signextend b v := by
-          rw [← hse]; dsimp only [signBit, mask, k] at hneg ⊢; rw [if_neg hneg]
+          rw [← hse]; dsimp only [signBit, mask, k] at hneg ⊢; rw [ite_eq_right hneg]
         let envF : Env :=
           Control.Env.set (Control.Env.set (Control.Env.set (Control.Env.set envM 17 (u256Val (v &&& signBit)))
             18 (.scalar (.bool false))) 16 (.scalar .unit)) 24 (u256Val (EthLib.Execution.Evm.signextend b v))
@@ -1013,9 +1011,9 @@ theorem sar_neg_or_eq (val : U256) (k : Nat) (hk_pos : 0 < k) (hk_lt : k < 256)
     rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : k < 2 ^ 256)]
   unfold EthLib.Execution.Evm.bitwiseSar
   dsimp only
-  rw [hk_bv, if_pos hk_lt]
+  rw [hk_bv, ite_eq_left hk_lt]
   have hs : U256.toSigned val = (val.toNat : Int) - 2 ^ 256 := by
-    unfold U256.toSigned; rw [if_neg (by omega)]
+    unfold U256.toSigned; rw [ite_eq_right (by omega)]
   rw [hs]
   have hshift_int : ((val.toNat : Int) - (2 : Int) ^ 256) >>> k =
       ((val.toNat / 2 ^ k : Nat) : Int) - (2 : Int) ^ (256 - k) := by
@@ -1178,7 +1176,7 @@ theorem evm_sar_eq_ethlib (state after : State) (sPtr vPtr outPtr : Value) (shif
         by_cases h : 2 ^ 255 ≤ val.toNat
         · have h1 : ¬(val.toNat < 2 ^ 255) := by omega
           have h2 : ¬((val.toNat : Int) - 2 ^ 256 ≥ 0) := by omega
-          simp [h, h1, h2]; omega
+          simp [h, h1]; omega
         · have h1 : val.toNat < 2 ^ 255 := by omega
           have h2 : (val.toNat : Int) ≥ 0 := by omega
           simp [h, h1, h2]
@@ -1257,7 +1255,7 @@ theorem evm_sar_eq_ethlib (state after : State) (sPtr vPtr outPtr : Value) (shif
               rw [hsh, Int.add_mul_emod_self_right, Int.emod_eq_of_lt (by omega) (by exact_mod_cast hltv)]; rfl
           · have hlt255 : val.toNat < 2 ^ 255 := by
               simp only [isNeg, decide_eq_false_iff_not] at hpos; omega
-            have hs_eq : U256.toSigned val = (val.toNat : Int) := by unfold U256.toSigned; rw [if_pos hlt255]
+            have hs_eq : U256.toSigned val = (val.toNat : Int) := by unfold U256.toSigned; rw [ite_eq_left hlt255]
             rw [hs_eq]
             apply BitVec.eq_of_toNat_eq
             unfold U256.fromSigned

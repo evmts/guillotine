@@ -24,8 +24,6 @@ open GuillotineZean.MemoryHelpers GuillotineZean.EvmWordOps
 open EthLib.Base (U256)
 open EthLib.Execution.Evm
 
-set_option maxHeartbeats 800000
-
 /-! ## Shared Fast Symbolic-Evaluation Helpers -/
 
 theorem scalar_bitOr256_eval {left right : Scalar.Ref} {args : List Scalar.Value} {env : Scalar.Env}
@@ -483,7 +481,7 @@ theorem evm_iszero_eq_ethlib (state after : State) (xPtr outPtr : Value) (x : U2
         simp only [Scalar.Comparison.eval, decide_eq_false_iff_not]; exact hne
       rw [hfalse, eval_branch_false (ref_local_eval (env_set_self ..) (bool_val_valid false))]
       have hz : u256Val (EthLib.Execution.Evm.isZero x) = .scalar (.int false 256 0) := by
-        rw [EthLib.Execution.Evm.isZero, if_neg hx0]; rfl
+        rw [EthLib.Execution.Evm.isZero, ite_eq_right hx0]; rfl
       rw [hz]; exact eval_jump_ok (ref_const_eval (mem_scalar_valid u256_zero_valid))
   rw [eval_block_jump_hit hblk (u256_val_hasType _)]
   rw [eval_bind_ok (prim_store_eval
@@ -569,7 +567,7 @@ theorem evm_div_eq_ethlib (state after : State) (xPtr yPtr outPtr : Value) (x y 
     exact eval_ret_ok (ref_const_eval unit_val_valid)
   · have hyne : y.toNat ≠ 0 := fun h => hy0 (BitVec.eq_of_toNat_eq h)
     have hdiv : EthLib.Execution.Evm.div x y = BitVec.ofNat 256 (x.toNat / y.toNat) := by
-      rw [EthLib.Execution.Evm.div, if_neg hy0]
+      rw [EthLib.Execution.Evm.div, ite_eq_right hy0]
     have hb6 : Control.Code.eval MemoryAir.semantics
         (.bind 7 (.scalar .bool) (.scalar (.comparison .eq (.local 4) (.constant (.int false 256 0))))
         (.branch (.local 7) (.jump 5 (.constant (.scalar (.int false 256 0)))) (.jump 6 (.constant (.scalar .unit)))))

@@ -57,11 +57,15 @@ for (const file of leanFiles) {
   let sorryHit: string | null = null;
   for (let i = 0; i < fileLines.length; i++) {
     const code = fileLines[i]!.replace(/--.*$/, "").replace(/"(?:\\.|[^"\\])*"/g, '""');
-    if (/^\s*(?:theorem|lemma)\s+/.test(code)) totalTheorems++;
+    if (/^\s*(?:private\s+|protected\s+)?(?:theorem|lemma)\s+/.test(code)) totalTheorems++;
     if (!sorryHit && /\bsorry\b/.test(code)) {
       sorryHit = `line ${i + 1}: unproved sorry in Lean proof`;
-    } else if (!sorryHit && /^\s*axiom\s+/.test(code)) {
+    } else if (!sorryHit && /\badmit\b/.test(code)) {
+      sorryHit = `line ${i + 1}: unproved admit in Lean proof`;
+    } else if (!sorryHit && /^\s*(?:private\s+|protected\s+)?axiom\s+/.test(code)) {
       sorryHit = `line ${i + 1}: unproved axiom in Lean proof`;
+    } else if (!sorryHit && /\b(?:native_decide|bv_decide|implemented_by)\b/.test(code)) {
+      sorryHit = `line ${i + 1}: forbidden trust-base bypass in Lean proof`;
     }
   }
   lines.push(

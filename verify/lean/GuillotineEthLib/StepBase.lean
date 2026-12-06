@@ -235,7 +235,7 @@ theorem prim_arith_unchecked_eval {args : List Value} {env : MemoryAir.Env} {st 
   have hcontains : (Scalar.Ty.int false w).contains c = true := by
     have hpow : ((2 ^ w : Nat) : Int) = (2 : Int) ^ w := by simp
     unfold Scalar.Ty.contains Scalar.Ty.lower Scalar.Ty.upper
-    simp only [Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq]
+    simp only [decide_eq_true_eq]
     exact ⟨hlo, by rw [← hpow]; exact hhi⟩
   have hint : Scalar.integer false w (op.eval a b) .unchecked = .ok (.int false w c) := by
     rw [hval]; simp [Scalar.integer, hcontains]
@@ -251,7 +251,7 @@ theorem prim_cast_unchecked_eval {args : List Value} {env : MemoryAir.Env} {st :
   have hcontains : (Scalar.Ty.int false m).contains x = true := by
     have hpow : ((2 ^ m : Nat) : Int) = (2 : Int) ^ m := by simp
     unfold Scalar.Ty.contains Scalar.Ty.lower Scalar.Ty.upper
-    simp only [Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq]
+    simp only [decide_eq_true_eq]
     exact ⟨hlo, by rw [← hpow]; exact hhi⟩
   simp [Scalar.Prim.eval, hop, Scalar.integer, hcontains, bind, Except.bind]
 
@@ -592,7 +592,7 @@ theorem regs_elementPointer {st : State} {addr : Address} {i : Nat}
     Memory.array_access st addr.allocation regCount i 8 u64Ty ⟨8, 8⟩ cell
       hvalid hlu hty hwr rfl (by decide) (by decide) hi (by decide) false
   obtain ⟨_, hbasePos, actual, hactual, _, hbounded, hlimit⟩ := Memory.valid_lookup st _ cell hvalid hlu
-  have hshape : cell.type.layout = some ⟨regCount * 8, 8⟩ := by simp [hty, Ty.layout, u64Ty, Ty.leafLayout]
+  have hshape : cell.type.layout = some ⟨regCount * 8, 8⟩ := by simp [hty, Ty.layout, Ty.leafLayout]
   cases Option.some.inj (hactual.symm.trans hshape)
   dsimp only at hbounded
   have hraw : ¬((cell.base : Int) + (0 : Nat) + (8 * i : Nat) < 0 ∨
@@ -605,7 +605,7 @@ theorem regs_elementPointer {st : State} {addr : Address} {i : Nat}
   rw [haddr]
   have hacc_i0' : Memory.access st ⟨addr.allocation, 8 * i⟩ ⟨0, 8⟩ false = .ok cell := by rwa [hmul] at hacc_i0
   have hacc_i' : Memory.access st ⟨addr.allocation, 8 * i⟩ ⟨8, 8⟩ false = .ok cell := by rwa [hmul] at hacc_i
-  simp only [Memory.elementPointer, Memory.offsetPointer, Memory.pointerCast, regsPtrTy, u64Ty,
+  simp only [Memory.elementPointer, Memory.offsetPointer, Memory.pointerCast, u64Ty,
     Ty.layout, Ty.leafLayout, Nat.reduceEqDiff, Bool.false_eq_true, Bool.not_true, Bool.true_and,
     Bool.false_or, ↓reduceIte, hacc0, hmul, Int.natCast_zero, Int.add_zero,
     ite_eq_right (show ¬((cell.base : Int) + (8 * i : Nat) < 0 ∨ (cell.base : Int) + (8 * i : Nat) ≥ Memory.addressLimit) by omega),
@@ -636,7 +636,7 @@ theorem regs_store_ok {st : State} {addr : Address} {i v : Nat}
     simp [hty, Memory.leafType, u64Ty, Ty.layout, Ty.leafLayout, hi]
   have hwrite : cell.cells.write cell.type (8 * i) (u64Val v) = .ok (cell.cells.set (8 * i) (u64Val v)) := by
     have hvv := u64_scalar_valid hv
-    simp [Cells.write, u64Val, Value.leaves, Value.type, Scalar.Value.type, hview, Memory.leafFits, hleaf, hvv, bind, Except.bind]
+    simp [Cells.write, u64Val, Value.leaves, Value.type, Scalar.Value.type, hview, Memory.leafFits, hleaf, hvv]
   let cell' : Allocation := { cell with cells := cell.cells.set (8 * i) (u64Val v) }
   let after : State := { st with heap := st.heap.replace addr.allocation cell' }
   have hst : Memory.store st (.pointer (.pointer true false u64Ty) ⟨addr.allocation, 8 * i⟩) (u64Val v) = .ok after :=
@@ -651,7 +651,7 @@ theorem regs_store_ok {st : State} {addr : Address} {i v : Nat}
   exact Memory.load_disjoint_after_store st true false u64Ty ⟨addr.allocation, 8 * i⟩ (u64Val v) after
     true false u64Ty (8 * j) hst (by
       intro pos hread entry hmem
-      simp only [u64Ty, Ty.readOffsets, List.mem_singleton] at hread
+      simp only [Ty.readOffsets, List.mem_singleton] at hread
       simp only [u64Val, Value.leaves, List.mem_singleton] at hmem
       subst pos; subst entry; omega)
 
@@ -672,7 +672,7 @@ theorem stack_elementPointer {st : State} {addr : Address} {i : Nat}
     Memory.array_access st addr.allocation 1024 i 32 u256Ty ⟨32, 16⟩ cell
       hvalid hlu hty hwr rfl (by decide) (by decide) hi (by decide) false
   obtain ⟨_, hbasePos, actual, hactual, _, hbounded, hlimit⟩ := Memory.valid_lookup st _ cell hvalid hlu
-  have hshape : cell.type.layout = some ⟨1024 * 32, 16⟩ := by simp [hty, Ty.layout, u256Ty, Ty.leafLayout]
+  have hshape : cell.type.layout = some ⟨1024 * 32, 16⟩ := by simp [hty, Ty.layout, Ty.leafLayout]
   cases Option.some.inj (hactual.symm.trans hshape)
   dsimp only at hbounded
   have hmul : i * 32 = 32 * i := Nat.mul_comm i 32
@@ -681,7 +681,7 @@ theorem stack_elementPointer {st : State} {addr : Address} {i : Nat}
   rw [haddr]
   have hacc_i0' : Memory.access st ⟨addr.allocation, 32 * i⟩ ⟨0, 16⟩ false = .ok cell := by rwa [hmul] at hacc_i0
   have hacc_i' : Memory.access st ⟨addr.allocation, 32 * i⟩ ⟨32, 16⟩ false = .ok cell := by rwa [hmul] at hacc_i
-  simp only [Memory.elementPointer, Memory.offsetPointer, Memory.pointerCast, stackPtrTy, u256Ty,
+  simp only [Memory.elementPointer, Memory.offsetPointer, Memory.pointerCast, u256Ty,
     Ty.layout, Ty.leafLayout, Nat.reduceEqDiff, Bool.false_eq_true, Bool.not_true, Bool.true_and,
     Bool.false_or, ↓reduceIte, hacc0, hmul, Int.natCast_zero, Int.add_zero,
     ite_eq_right (show ¬((cell.base : Int) + (32 * i : Nat) < 0 ∨ (cell.base : Int) + (32 * i : Nat) ≥ Memory.addressLimit) by omega),
@@ -712,7 +712,7 @@ theorem stack_store_ok {st : State} {addr : Address} {i : Nat} {w : U256}
     simp [hty, Memory.leafType, u256Ty, Ty.layout, Ty.leafLayout, hi]
   have hwrite : cell.cells.write cell.type (32 * i) (u256Val w) = .ok (cell.cells.set (32 * i) (u256Val w)) := by
     have hvv := u256_scalar_valid w
-    simp [Cells.write, u256Val, Value.leaves, Value.type, Scalar.Value.type, hview, Memory.leafFits, hleaf, hvv, bind, Except.bind]
+    simp [Cells.write, u256Val, Value.leaves, Value.type, Scalar.Value.type, hview, Memory.leafFits, hleaf, hvv]
   let cell' : Allocation := { cell with cells := cell.cells.set (32 * i) (u256Val w) }
   let after : State := { st with heap := st.heap.replace addr.allocation cell' }
   have hst : Memory.store st (.pointer (.pointer true false u256Ty) ⟨addr.allocation, 32 * i⟩) (u256Val w) = .ok after :=
@@ -727,7 +727,7 @@ theorem stack_store_ok {st : State} {addr : Address} {i : Nat} {w : U256}
   exact Memory.load_disjoint_after_store st true false u256Ty ⟨addr.allocation, 32 * i⟩ (u256Val w) after
     true false u256Ty (32 * j) hst (by
       intro pos hread entry hmem
-      simp only [u256Ty, Ty.readOffsets, List.mem_singleton] at hread
+      simp only [Ty.readOffsets, List.mem_singleton] at hread
       simp only [u256Val, Value.leaves, List.mem_singleton] at hmem
       subst pos; subst entry; omega)
 
@@ -872,14 +872,14 @@ theorem call_haltError (st : State) (regsAddr : Address) (status : Nat)
     apply mc_bind (prim_arg_eval (i := 1) (args := args) rfl) (u8_val_hasType hstat)
     apply mc_bind (prim_alloc_eval ha) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env1 2 _) (ptr_val_valid _ _ _ _))
-      (ref_local_eval (by simp [env2, env1, env0, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs) unit_val_hasType
-    apply mc_bind (prim_pointerCast_eval (ref_local_eval (by simp [env3, env2, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast) (ptr_val_hasType _ _ _ _)
+      (ref_local_eval (by simp [env1, env0, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs) unit_val_hasType
+    apply mc_bind (prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_load_eval (ref_local_eval (env_set_self env3 4 _) (ptr_val_valid _ _ _ _)) hlrS) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env4 5 _) (ptr_val_valid _ _ _ _))
       (ref_const_eval (u64_val_valid (by omega : 2 < 2 ^ 64))) help) (ptr_val_hasType _ _ _ _)
     apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env5 6 _) (ptr_val_valid _ _ _ _))
       (ref_const_eval (u64_val_valid (by omega : 0 < 2 ^ 64))) hstW) unit_val_hasType
-    exact mc_ret_top (ref_local_eval (by simp [env7, env6, env5, env4, env3, env2, env1, env_set_ne, env_set_self]) (u8_val_valid hstat)) (u8_val_hasType hstat)
+    exact mc_ret_top (ref_local_eval (by simp [env5, env4, env3, env2, env1, env_set_ne, env_set_self]) (u8_val_valid hstat)) (u8_val_hasType hstat)
   let after := Memory.cleanupReusing st.nextId stW
   have hlu_regs : after.heap.lookup regsAddr.allocation = stW.heap.lookup regsAddr.allocation :=
     cleanupReusing_lookup_lt stW st.nextId regsAddr.allocation hregs_lt
@@ -988,8 +988,8 @@ theorem call_chargeGas (st : State) (regsAddr : Address) (gas cost : Nat)
       apply mc_bind (prim_arg_eval (i := 1) (args := args) rfl) (u64_val_hasType hcost_lt)
       apply mc_bind (prim_alloc_eval ha) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env1 2 _) (ptr_val_valid _ _ _ _))
-        (ref_local_eval (by simp [env2, env1, env0, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs) unit_val_hasType
-      apply mc_bind (prim_pointerCast_eval (ref_local_eval (by simp [env3, env2, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast) (ptr_val_hasType _ _ _ _)
+        (ref_local_eval (by simp [env1, env0, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs) unit_val_hasType
+      apply mc_bind (prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast) (ptr_val_hasType _ _ _ _)
       apply mc_block
       apply mc_bind (prim_load_eval (ref_local_eval (env_set_self env3 4 _) (ptr_val_valid _ _ _ _)) hlrS) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env4 6 _) (ptr_val_valid _ _ _ _))
@@ -998,12 +998,12 @@ theorem call_chargeGas (st : State) (regsAddr : Address) (gas cost : Nat)
       apply mc_bind hcmp9 (bool_val_hasType false)
       apply mc_branch_false (ref_local_eval (env_set_self env8 9 _) (bool_val_valid false))
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
-      apply mc_bind (prim_load_eval (ref_local_eval (by simp [env5, env9, env8, env7, env6, env4, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlrS) (ptr_val_hasType _ _ _ _)
+      apply mc_bind (prim_load_eval (ref_local_eval (by simp [env8, env7, env6, env4, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlrS) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env5 16 _) (ptr_val_valid _ _ _ _))
         (ref_const_eval (u64_val_valid (by omega : 2 < 2 ^ 64))) help) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_load_eval (ref_local_eval (env_set_self env16 17 _) (ptr_val_valid _ _ _ _)) hgas_S) (u64_val_hasType hgas_lt)
       apply mc_bind hsub19 (u64_val_hasType (by omega))
-      apply mc_bind (prim_store_eval (ref_local_eval (by simp [env19, env18, env17, env_set_ne, env_set_self, regGas]) (ptr_val_valid _ _ _ _))
+      apply mc_bind (prim_store_eval (ref_local_eval (by simp [env18, env17, env_set_ne, env_set_self, regGas]) (ptr_val_valid _ _ _ _))
         (ref_local_eval (env_set_self env18 19 _) (u64_val_valid (by omega))) hstW) unit_val_hasType
       exact mc_ret_top (ref_const_eval (bool_val_valid true)) (bool_val_hasType true)
     let after := Memory.cleanupReusing st.nextId stW
@@ -1048,8 +1048,8 @@ theorem call_chargeGas (st : State) (regsAddr : Address) (gas cost : Nat)
       apply mc_bind (prim_arg_eval (i := 1) (args := args) rfl) (u64_val_hasType hcost_lt)
       apply mc_bind (prim_alloc_eval ha) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env1 2 _) (ptr_val_valid _ _ _ _))
-        (ref_local_eval (by simp [env2, env1, env0, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs) unit_val_hasType
-      apply mc_bind (prim_pointerCast_eval (ref_local_eval (by simp [env3, env2, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast) (ptr_val_hasType _ _ _ _)
+        (ref_local_eval (by simp [env1, env0, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs) unit_val_hasType
+      apply mc_bind (prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast) (ptr_val_hasType _ _ _ _)
       apply mc_block
       apply mc_bind (prim_load_eval (ref_local_eval (env_set_self env3 4 _) (ptr_val_valid _ _ _ _)) hlrS) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env4 6 _) (ptr_val_valid _ _ _ _))
@@ -1057,7 +1057,7 @@ theorem call_chargeGas (st : State) (regsAddr : Address) (gas cost : Nat)
       apply mc_bind (prim_load_eval (ref_local_eval (env_set_self env6 7 _) (ptr_val_valid _ _ _ _)) hgas_S) (u64_val_hasType hgas_lt)
       apply mc_bind hcmp9 (bool_val_hasType true)
       apply mc_branch_true (ref_local_eval (env_set_self env8 9 _) (bool_val_valid true))
-      apply mc_bind (prim_load_eval (ref_local_eval (by simp [env9, env8, env7, env6, env4, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlrS) (ptr_val_hasType _ _ _ _)
+      apply mc_bind (prim_load_eval (ref_local_eval (by simp [env8, env7, env6, env4, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlrS) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env9 10 _) (ptr_val_valid _ _ _ _))
         (ref_const_eval (u64_val_valid (by omega : 2 < 2 ^ 64))) help) (ptr_val_hasType _ _ _ _)
       apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env10 11 _) (ptr_val_valid _ _ _ _))

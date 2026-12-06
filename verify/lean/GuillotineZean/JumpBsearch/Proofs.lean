@@ -19,8 +19,6 @@ namespace GuillotineZean.JumpBsearch
 open Compiler.ZigAir Compiler.ZigAir.Memory Compiler.ZigAir.MemoryAir MemoryAir.Verify
 open Control.Verification Std.WP GuillotineZean.MemoryHelpers GuillotineZean.LoopHelpers
 
-set_option maxRecDepth 4096
-
 abbrev u32Ty : Memory.Ty := .scalar (.int false 32)
 abbrev u32PtrTy : Memory.Ty := .pointer false true u32Ty
 abbrev u32Val (n : BitVec 32) : Memory.Value := .scalar (.int false 32 n.toNat)

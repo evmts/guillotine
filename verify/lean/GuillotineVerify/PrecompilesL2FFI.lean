@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 import GuillotineVerify.JitVStack
 
 /-!
@@ -176,12 +176,12 @@ def undoArbAlias  (a : Addr) : Addr := a - arbAliasOffset
 
 /-- Arbitrum L1→L2 address aliasing is a strict bijection on `BitVec 160`. -/
 theorem arb_alias_left_inv (a : Addr) : undoArbAlias (applyArbAlias a) = a := by
-  unfold undoArbAlias applyArbAlias arbAliasOffset
-  bv_decide
+  unfold undoArbAlias applyArbAlias
+  exact BitVec.add_sub_cancel a arbAliasOffset
 
 theorem arb_alias_right_inv (a : Addr) : applyArbAlias (undoArbAlias a) = a := by
-  unfold undoArbAlias applyArbAlias arbAliasOffset
-  bv_decide
+  unfold undoArbAlias applyArbAlias
+  exact BitVec.sub_add_cancel a arbAliasOffset
 
 -- ============================================================================
 -- 3. JIT Slow-Path Register Parking & Inline x86-64 BYTE/SIGNEXTEND
@@ -220,8 +220,11 @@ def evmByte (i : BitVec 5) (x : Word) : Word :=
 theorem evmByte_fits_u8 (i : BitVec 5) (x : Word) :
     (evmByte i x).toNat < 256 := by
   unfold evmByte
-  have h : ((x >>> ((31 - i.toNat) * 8)) &&& 0xFF#256) < 256#256 := by bv_decide
-  exact h
+  rw [BitVec.toNat_and]
+  have hle : (x >>> ((31 - i.toNat) * 8)).toNat &&& (0xFF#256).toNat ≤ (0xFF#256).toNat :=
+    Nat.and_le_right
+  have hff : (0xFF#256).toNat = 255 := by decide
+  omega
 
 -- ============================================================================
 -- 4. C-ABI / EVMC v12 FFI Boundary Safety (`src/evmc_c_api.zig`, `src/evm_c_api.zig`)

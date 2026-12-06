@@ -1,4 +1,5 @@
-import Std.Tactic.BVDecide
+import Std
+import GuillotineVerify.FusionsComplete
 
 /-!
 # Formal Verification of Guillotine's Performance Optimizations (Wave 3)
@@ -34,14 +35,25 @@ optimizations across `src/core/`, `src/jit/`, and `src/evmc_host_db.zig`:
 
 namespace GuillotineVerify.PerfOptimizations
 
-set_option exponentiation.threshold 520
-
 -- ============================================================================
 -- 1. Cached Normalized Barrett MULMOD (`src/core/barrett_mulmod.zig`)
 -- ============================================================================
 
 def B256 : Nat := 2 ^ 256
 def B512 : Nat := 2 ^ 512
+
+-- Scoped to `B512 = 2^512` and `2^320` exponent identities; avoids a file-wide override.
+set_option exponentiation.threshold 520 in
+private theorem B512_eq_B256_mul : B512 = B256 * B256 := by
+  unfold B512 B256
+  rw [← Nat.pow_add]
+
+set_option exponentiation.threshold 520 in
+private theorem four_mul_B256_le_pow320 : 4 * B256 ≤ 2 ^ 320 := by
+  unfold B256
+  have h22 : (4 : Nat) = 2 ^ 2 := by decide
+  rw [h22, ← Nat.pow_add]
+  exact Nat.pow_le_pow_right (by decide) (by omega)
 
 /-- One conditional subtraction `if r ≥ m then r - m else r`. -/
 def subIfGe (m r : Nat) : Nat :=
@@ -71,9 +83,7 @@ theorem barrett_q_hat_le_q
     q_hat * M ≤ X ∧ q_hat ≤ X / M := by
   intro q_hi q_hat
   have hB256_pos : 0 < B256 := by unfold B256; exact Nat.pow_pos (by decide)
-  have hB512_eq : B512 = B256 * B256 := by
-    unfold B512 B256
-    rw [← Nat.pow_add]
+  have hB512_eq : B512 = B256 * B256 := B512_eq_B256_mul
   -- Express q_hat = (q_hi * (B256 + mu_lo)) / B256
   have hqhat_eq : q_hat = (q_hi * (B256 + mu_lo)) / B256 := by
     dsimp only [q_hat]
@@ -120,9 +130,7 @@ theorem barrett_residual_lt_4M
     X < (q_hat + 4) * M ∧ X / M ≤ q_hat + 3 := by
   intro q_hi q_hat
   have hB256_pos : 0 < B256 := by unfold B256; exact Nat.pow_pos (by decide)
-  have hB512_eq : B512 = B256 * B256 := by
-    unfold B512 B256
-    rw [← Nat.pow_add]
+  have hB512_eq : B512 = B256 * B256 := B512_eq_B256_mul
   have hqhat_eq : q_hat = (q_hi * (B256 + mu_lo)) / B256 := by
     dsimp only [q_hat]
     rw [Nat.mul_add, Nat.add_comm (q_hi * B256), Nat.add_mul_div_right _ _ hB256_pos, Nat.add_comm]
@@ -277,12 +285,7 @@ theorem barrett_mulmod_correct
     omega
   have h4M_lt : 4 * M < 2 ^ 320 := by
     have h4 : 4 * M < 4 * B256 := Nat.mul_lt_mul_of_pos_left hM_lt (by decide)
-    have hB : 4 * B256 ≤ 2 ^ 320 := by
-      unfold B256
-      have h22 : (4 : Nat) = 2 ^ 2 := by decide
-      rw [h22, ← Nat.pow_add]
-      exact Nat.pow_le_pow_right (by decide) (by omega)
-    exact Nat.lt_of_lt_of_le h4 hB
+    exact Nat.lt_of_lt_of_le h4 four_mul_B256_le_pow320
   exact ⟨h_exact, Nat.lt_trans h_lt_4M h4M_lt⟩
 
 -- ============================================================================
@@ -445,8 +448,110 @@ def inlineReturnSpec (off sz : BitVec 256) (memLen : BitVec 64) : Bool :=
     2^576 inputs `(off, sz, memLen)`. -/
 theorem inline_return_bounds_equiv (off sz : BitVec 256) (memLen : BitVec 64) :
     inlineReturnFast off sz memLen = inlineReturnSpec off sz memLen := by
-  unfold inlineReturnFast inlineReturnSpec
-  bv_decide
+  have hszDecomp := FusionsComplete.word_toNat_decomp sz
+  have hoffDecomp := FusionsComplete.word_toNat_decomp off
+  have hmemLt := memLen.isLt
+  have hszLt := sz.isLt
+  have hoffLt := off.isLt
+  have hsz0 := (FusionsComplete.limb0 sz).isLt
+  have hsz1 := (FusionsComplete.limb1 sz).isLt
+  have hsz2 := (FusionsComplete.limb2 sz).isLt
+  have hsz3 := (FusionsComplete.limb3 sz).isLt
+  have hoff0 := (FusionsComplete.limb0 off).isLt
+  have hoff1 := (FusionsComplete.limb1 off).isLt
+  have hoff2 := (FusionsComplete.limb2 off).isLt
+  have hoff3 := (FusionsComplete.limb3 off).isLt
+  have hspecNat :
+      ((off.zeroExtend 257 + sz.zeroExtend 257) ≤ memLen.zeroExtend 257) ↔
+        off.toNat + sz.toNat ≤ memLen.toNat := by
+    change (off.zeroExtend 257 + sz.zeroExtend 257).toNat ≤ (memLen.zeroExtend 257).toNat ↔ _
+    simp only [BitVec.toNat_add, BitVec.zeroExtend, BitVec.toNat_setWidth]
+    rw [Nat.mod_eq_of_lt (show off.toNat < 2 ^ 257 by omega),
+        Nat.mod_eq_of_lt (show sz.toNat < 2 ^ 257 by omega),
+        Nat.mod_eq_of_lt (show off.toNat + sz.toNat < 2 ^ 257 by omega),
+        Nat.mod_eq_of_lt (show memLen.toNat < 2 ^ 257 by omega)]
+  have hspecDec :
+      inlineReturnSpec off sz memLen =
+        decide (sz.toNat = 0 ∨ off.toNat + sz.toNat ≤ memLen.toNat) := by
+    unfold inlineReturnSpec
+    rw [Bool.eq_iff_iff]
+    simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, BitVec.toNat_eq]
+    constructor
+    · rintro (h | h)
+      · left; exact h
+      · right; exact hspecNat.mp (by simpa using h)
+    · rintro (h | h)
+      · left; exact h
+      · right; exact by simpa using hspecNat.mpr h
+  rw [hspecDec]
+  unfold inlineReturnFast
+  change (let szHi := FusionsComplete.limb1 sz ||| FusionsComplete.limb2 sz ||| FusionsComplete.limb3 sz
+    let szLo := FusionsComplete.limb0 sz
+    let offHi := FusionsComplete.limb1 off ||| FusionsComplete.limb2 off ||| FusionsComplete.limb3 off
+    let offLo := FusionsComplete.limb0 off
+    if szHi != 0 then false
+    else if szLo == 0 then true
+    else if offHi != 0 then false
+    else if memLen < szLo then false
+    else offLo ≤ memLen - szLo) = _
+  dsimp only
+  by_cases hszHi : (FusionsComplete.limb1 sz ||| FusionsComplete.limb2 sz ||| FusionsComplete.limb3 sz) = 0
+  · have hszHi' : (FusionsComplete.limb1 sz ||| FusionsComplete.limb2 sz ||| FusionsComplete.limb3 sz) = 0#64 := hszHi
+    rcases (FusionsComplete.or_eq_zero_iff _ _).mp hszHi' with ⟨h12, h3⟩
+    rcases (FusionsComplete.or_eq_zero_iff _ _).mp h12 with ⟨h1, h2⟩
+    have hszEq : sz.toNat = (FusionsComplete.limb0 sz).toNat := by
+      simp [h1, h2, h3] at hszDecomp; exact hszDecomp
+    simp only [hszHi, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    by_cases hsz0z : FusionsComplete.limb0 sz = 0
+    · have hszZero : sz.toNat = 0 := by rw [hszEq, hsz0z]; rfl
+      simp [hsz0z, hszZero]
+    · have hszPos : 0 < sz.toNat := by
+        have : (FusionsComplete.limb0 sz).toNat ≠ 0 := fun hz => hsz0z (BitVec.eq_of_toNat_eq hz)
+        omega
+      simp only [beq_iff_eq, hsz0z, ↓reduceIte]
+      by_cases hoffHi : (FusionsComplete.limb1 off ||| FusionsComplete.limb2 off ||| FusionsComplete.limb3 off) = 0
+      · have hoffHi' : (FusionsComplete.limb1 off ||| FusionsComplete.limb2 off ||| FusionsComplete.limb3 off) = 0#64 := hoffHi
+        rcases (FusionsComplete.or_eq_zero_iff _ _).mp hoffHi' with ⟨o12, o3⟩
+        rcases (FusionsComplete.or_eq_zero_iff _ _).mp o12 with ⟨o1, o2⟩
+        have hoffEq : off.toNat = (FusionsComplete.limb0 off).toNat := by
+          simp [o1, o2, o3] at hoffDecomp; exact hoffDecomp
+        simp only [hoffHi, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+        by_cases hlt : memLen < FusionsComplete.limb0 sz
+        · have hltNat : memLen.toNat < sz.toNat := by
+            have : memLen.toNat < (FusionsComplete.limb0 sz).toNat := hlt
+            omega
+          simp only [hlt, ↓reduceIte]
+          symm; rw [decide_eq_false_iff_not]; omega
+        · have hleNat : (FusionsComplete.limb0 sz).toNat ≤ memLen.toNat := by
+            have : ¬ (memLen.toNat < (FusionsComplete.limb0 sz).toNat) := hlt
+            omega
+          have hge : FusionsComplete.limb0 sz ≤ memLen := hleNat
+          simp only [hlt, ↓reduceIte]
+          rw [Bool.eq_iff_iff]
+          simp only [decide_eq_true_eq, BitVec.le_def, BitVec.toNat_sub_of_le hge]
+          omega
+      · have hoffNe : ((FusionsComplete.limb1 off ||| FusionsComplete.limb2 off ||| FusionsComplete.limb3 off) != 0) = true := by
+          simpa [bne_iff_ne] using hoffHi
+        have hoffGe : 2 ^ 64 ≤ off.toNat := by
+          apply Classical.byContradiction
+          intro hlt
+          have e1 : FusionsComplete.limb1 off = 0#64 := BitVec.eq_of_toNat_eq (by change (FusionsComplete.limb1 off).toNat = 0; omega)
+          have e2 : FusionsComplete.limb2 off = 0#64 := BitVec.eq_of_toNat_eq (by change (FusionsComplete.limb2 off).toNat = 0; omega)
+          have e3 : FusionsComplete.limb3 off = 0#64 := BitVec.eq_of_toNat_eq (by change (FusionsComplete.limb3 off).toNat = 0; omega)
+          apply hoffHi; simp [e1, e2, e3]
+        simp only [hoffNe, ↓reduceIte]
+        symm; rw [decide_eq_false_iff_not]; omega
+  · have hszNe : ((FusionsComplete.limb1 sz ||| FusionsComplete.limb2 sz ||| FusionsComplete.limb3 sz) != 0) = true := by
+      simpa [bne_iff_ne] using hszHi
+    have hszGe : 2 ^ 64 ≤ sz.toNat := by
+      apply Classical.byContradiction
+      intro hlt
+      have e1 : FusionsComplete.limb1 sz = 0#64 := BitVec.eq_of_toNat_eq (by change (FusionsComplete.limb1 sz).toNat = 0; omega)
+      have e2 : FusionsComplete.limb2 sz = 0#64 := BitVec.eq_of_toNat_eq (by change (FusionsComplete.limb2 sz).toNat = 0; omega)
+      have e3 : FusionsComplete.limb3 sz = 0#64 := BitVec.eq_of_toNat_eq (by change (FusionsComplete.limb3 sz).toNat = 0; omega)
+      apply hszHi; simp [e1, e2, e3]
+    simp only [hszNe, ↓reduceIte]
+    symm; rw [decide_eq_false_iff_not]; omega
 
 -- ============================================================================
 -- 5. x86-64 Narrow `ADDMOD`/`MULMOD` `#DE`-Freedom & `EXP(2^k, e)` Bounds

@@ -7,6 +7,12 @@ on:
     paths:
       - 'src/**'
       - 'verify/**'
+      - 'scripts/check-lean-hygiene.py'
+      - 'scripts/test_check_lean_hygiene.py'
+      - 'scripts/verify-lean.sh'
+      - 'scripts/test_lean_gates.py'
+      - '.agents/skills/writing-lean-proofs/**'
+      - 'skills/writing-lean-proofs/**'
       - 'lib/voltaire/src/precompiles/**'
       - 'build.zig'
       - 'zean.json'
@@ -81,17 +87,17 @@ jobs:
           zig test -fllvm -OReleaseSafe src/core/verified_evm.zig
 
   lean-4-proofs:
-    name: Lean 4.35.0 Kernel Proofs (GuillotineVerify, Spec, Zean, EthLib)
+    name: Lean 4.35.0 Kernel Proofs & Lint Gates (Verify, Spec, Zean, EthLib, Lint)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Lean 4 proof hygiene (zero sorry/admit/axiom/native_decide)
+      - name: Lean 4 proof hygiene (zero sorry/admit/axiom/native_decide/bv_decide/unscoped-options)
         run: |
           python3 scripts/check-lean-hygiene.py --stats
-          python3 -m unittest scripts/test_check_lean_hygiene.py
+          python3 -m unittest -v scripts/test_check_lean_hygiene.py
       - name: Install elan & pinned Lean 4 toolchain
         run: |
           curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
@@ -102,10 +108,11 @@ jobs:
           path: |
             ~/.elan/toolchains
             verify/lean/.lake
-          key: ${{ runner.os }}-lean-${{ hashFiles('verify/lean/lean-toolchain', 'verify/lean/lakefile.toml', 'verify/lean/lake-manifest.json', 'verify/lean/**/*.lean') }}
+          key: ${{ runner.os }}-lean-${{ hashFiles('verify/lean/lean-toolchain', 'verify/lean/lakefile.toml', 'verify/lean/**/*.lean') }}
           restore-keys: |
-            ${{ runner.os }}-lean-${{ hashFiles('verify/lean/lean-toolchain', 'verify/lean/lakefile.toml', 'verify/lean/lake-manifest.json') }}-
+            ${{ runner.os }}-lean-${{ hashFiles('verify/lean/lean-toolchain', 'verify/lean/lakefile.toml') }}-
             ${{ runner.os }}-lean-
-      - name: Build and kernel-check GuillotineVerify, GuillotineSpec, GuillotineZean & GuillotineEthLib
-        working-directory: verify/lean
-        run: lake build GuillotineVerify GuillotineSpec GuillotineZean GuillotineEthLib
+      - name: Build, kernel-audit (GuillotineLint), and 23-linter check all Lean 4 libraries
+        run: bash scripts/verify-lean.sh --all --style-lint
+      - name: Prove Lean 4 soundness & linter gates fail on deliberate violations
+        run: python3 -m unittest -v scripts/test_lean_gates.py

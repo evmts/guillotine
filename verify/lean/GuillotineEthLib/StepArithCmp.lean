@@ -30,8 +30,6 @@ open GuillotineEthLib.StepPureOpsB
 open EthLib.Base (U256 byteAt)
 open EthLib.Execution.Evm
 
-set_option maxHeartbeats 2400000
-
 /-! ## Additional scalar `MemoryAir.Prim.eval` helpers -/
 
 theorem prim_inRanges_u8_eval {args : List Value} {env : MemoryAir.Env} {st : State}
@@ -124,7 +122,7 @@ theorem ethlib_chargeGas_nat (e : Evm .fusaka Nat) (cost : Nat) :
   · have hnotlt : ¬ e.gas < cost := by omega
     simp [hle, hnotlt, bind, Except.bind, pure, Except.pure]
   · have hlt : e.gas < cost := by omega
-    simp [hle, hlt, bind, Except.bind, pure, Except.pure]
+    simp [hle, hlt, bind, Except.bind]
 
 theorem ethlib_unaryOp_lt1 (cost : Nat) (f : U256 → U256) (e : Evm .fusaka Nat)
     (hsp : e.stack.val.length < 1) :
@@ -162,7 +160,7 @@ theorem ethlib_unaryOp_ge1 (cost : Nat) (f : U256 → U256) (e : Evm .fusaka Nat
         simp [List.length_cons, STACK_LIMIT] at hlen ⊢; omega
       have hne : rest.length ≠ STACK_LIMIT := by
         simp [List.length_cons, STACK_LIMIT] at hlen ⊢; omega
-      simp [hlt, hne, bind, Except.bind, pure, Except.pure]
+      simp [hne]
     · simp [hle]
 
 theorem ethlib_binaryOp_lt2 (cost : Nat) (f : U256 → U256 → U256) (e : Evm .fusaka Nat)
@@ -204,7 +202,7 @@ theorem ethlib_binaryOp_ge2 (cost : Nat) (f : U256 → U256 → U256) (e : Evm .
           simp [List.length_cons, STACK_LIMIT] at hlen ⊢; omega
         have hne : rest.length ≠ STACK_LIMIT := by
           simp [List.length_cons, STACK_LIMIT] at hlen ⊢; omega
-        simp [hlt, hne, bind, Except.bind, pure, Except.pure]
+        simp [hne]
       · simp [hle]
 
 theorem ethlib_expStep_lt2 (e : Evm .fusaka Nat) (hsp : e.stack.val.length < 2) :
@@ -247,7 +245,7 @@ theorem ethlib_expStep_ge2 (e : Evm .fusaka Nat) (hsp : 2 ≤ e.stack.val.length
           simp [List.length_cons, STACK_LIMIT] at hlen ⊢; omega
         have hne : rest.length ≠ STACK_LIMIT := by
           simp [List.length_cons, STACK_LIMIT] at hlen ⊢; omega
-        simp [hle, hlt, hne, bind, Except.bind, pure, Except.pure]
+        simp [hle, hne]
       · simp [hle]
 
 theorem ethlib_ternaryOp_lt3 (cost : Nat) (f : U256 → U256 → U256 → U256) (e : Evm .fusaka Nat)
@@ -296,7 +294,7 @@ theorem ethlib_ternaryOp_ge3 (cost : Nat) (f : U256 → U256 → U256 → U256) 
             simp [List.length_cons, STACK_LIMIT] at hlen ⊢; omega
           have hne : rest.length ≠ STACK_LIMIT := by
             simp [List.length_cons, STACK_LIMIT] at hlen ⊢; omega
-          simp [hlt, hne, bind, Except.bind, pure, Except.pure]
+          simp [hne]
         · simp [hle]
 
 /-! ## `StepOutcomeRel` & `FrameRel` builders -/
@@ -556,13 +554,13 @@ theorem mc_twoPtr_prologue_seg {prog : Program} {retTy : Ty} {st : State} {b : F
   apply mc_bind (prim_arg_eval (i := 2) (args := args) rfl) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_alloc_eval ha1) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env2 3 _) (ptr_val_valid _ _ _ _))
-    (ref_local_eval (by simp [env3, env2, env1, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs1) unit_val_hasType
-  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env4, env3, pSlotR, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast1) (ptr_val_hasType _ _ _ _)
+    (ref_local_eval (by simp [env2, env1, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs1) unit_val_hasType
+  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast1) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_alloc_eval ha2) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_store_eval (ref_local_eval (env_set_self env5 6 _) (ptr_val_valid _ _ _ _))
-    (ref_local_eval (by simp [env6, env5, env4, env3, env2, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs2) unit_val_hasType
-  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env7, env6, pSlotS, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast2) (ptr_val_hasType _ _ _ _)
-  apply mc_bind (prim_load_eval (ref_local_eval (by simp [env8, env7, env6, env5, pSlotRc, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlr1_S2) (ptr_val_hasType _ _ _ _)
+    (ref_local_eval (by simp [env5, env4, env3, env2, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hs2) unit_val_hasType
+  apply mc_bind (StepBase.prim_pointerCast_eval (ref_local_eval (by simp [env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hcast2) (ptr_val_hasType _ _ _ _)
+  apply mc_bind (prim_load_eval (ref_local_eval (by simp [env5, pSlotRc, env_set_ne, env_set_self]) (ptr_val_valid _ _ _ _)) hlr1_S2) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_elementPointer_eval (ref_local_eval (env_set_self env8 9 _) (ptr_val_valid _ _ _ _))
     (ref_const_eval (u64_val_valid (by decide : 1 < 2 ^ 64))) help_sp) (ptr_val_hasType _ _ _ _)
   apply mc_bind (prim_load_eval (ref_local_eval (env_set_self env9 10 _) (ptr_val_valid _ _ _ _)) hsp_S2) (u64_val_hasType hsp_lt)
@@ -983,8 +981,7 @@ theorem call_stepArithBasic (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat
     apply mc_branch_true (ref_local_eval (env_set_self env11 13 _) (bool_val_valid true))
     apply mc_call (cargs := [.pointer regsPtrTy b.regsAddr, u8Val statusStackUnderflow])
       (by simp only [List.mapM_cons, List.mapM_nil, bind, Except.bind, pure, Except.pure,
-        ref_local_eval he1_13 (ptr_val_valid _ _ _ _),
-        ref_const_eval (u8_val_valid (by decide : 5 < 256))]; rfl)
+        ref_local_eval he1_13 (ptr_val_valid _ _ _ _)]; rfl)
       hhalt (u8_val_hasType (by decide))
     exact mc_ret_top (ref_local_eval (env_set_self env13 14 _) (u8_val_valid (by decide))) (u8_val_hasType (by decide))
   · -- `sp ≥ 2`: read top two words `x`, `y`, compute gas cost, charge gas, compute result, commit
@@ -1289,8 +1286,8 @@ theorem call_stepArithBasic (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat
           apply mc_bind (by simpa using hinR e1 2 (by simp [e1, env_set_ne, h38_0])) (bool_val_hasType true)
           apply mc_branch_true (ref_local_eval (env_set_self e1 21028 _) (bool_val_valid true))
           apply mc_bind (prim_u256_mul_wrap_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType _)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e1, env_set_ne, h38_22])) (u256_scalar_valid x))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType _)
           apply mc_jump_hit (ref_local_eval (env_set_self e2 50 _) (u256_val_valid _)) (u256_val_hasType _)
           exact Steps.refl _
         · -- SUB (3)
@@ -1312,8 +1309,8 @@ theorem call_stepArithBasic (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat
           apply mc_bind (by simpa using hinR e2 3 (by simp [e2, e1, env_set_ne, h38_0])) (bool_val_hasType true)
           apply mc_branch_true (ref_local_eval (env_set_self e2 21029 _) (bool_val_valid true))
           apply mc_bind (prim_u256_sub_wrap_eval
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e3, e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType _)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType _)
           apply mc_jump_hit (ref_local_eval (env_set_self e3 54 _) (u256_val_valid _)) (u256_val_hasType _)
           exact Steps.refl _
         · -- DIV (4)
@@ -1356,7 +1353,7 @@ theorem call_stepArithBasic (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat
               unfold EthLib.Execution.Evm.div; simp only [hy0, ↓reduceIte]
               apply BitVec.eq_of_toNat_eq
               have hlt : x.toNat / y.toNat < 2 ^ 256 := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) x.isLt
-              simp [q, BitVec.toNat_udiv, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
+              simp [q, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt]
             let e5 := e4.set 59 (.scalar (.bool false))
             let e6 := e5.set 58 (.scalar .unit)
             let e7 := e6.set 63 (u256Val q)
@@ -1379,14 +1376,14 @@ theorem call_stepArithBasic (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat
             apply mc_branch_true (ref_local_eval (env_set_self e3 21030 _) (bool_val_valid true))
             apply mc_block; apply mc_block
             apply mc_bind (prim_cmp_u_eval
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))
               (scalar_ref_const_eval (u256_scalar_valid 0))
               (by simp only [Scalar.Comparison.eval]; exact decide_eq_false (by exact_mod_cast hy_nz))) (bool_val_hasType false)
             apply mc_branch_false (ref_local_eval (env_set_self e4 59 _) (bool_val_valid false))
             apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
             apply mc_bind (prim_u256_udiv_eval hy_nz
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType q)
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e4, e3, e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType q)
             apply mc_jump_hit (ref_local_eval (env_set_self e6 63 _) (u256_val_valid q)) (u256_val_hasType q)
             apply mc_jump_hit (ref_local_eval (env_set_self e7 57 _) (u256_val_valid q)) (u256_val_hasType q)
             exact Steps.refl _
@@ -1477,7 +1474,7 @@ theorem call_stepArithBasic (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat
               have hrem_nat : x.toNat - x.toNat / y.toNat * y.toNat = x.toNat % y.toNat := by
                 have := Nat.div_add_mod x.toNat y.toNat; rw [Nat.mul_comm] at this; omega
               have hrem_lt : x.toNat % y.toNat < 2 ^ 256 := Nat.lt_of_le_of_lt (Nat.mod_le _ _) x.isLt
-              simp only [rem, q, BitVec.toNat_sub, BitVec.toNat_mul, BitVec.toNat_ofNat, BitVec.toNat_umod,
+              simp only [rem, q, BitVec.toNat_sub, BitVec.toNat_mul, BitVec.toNat_ofNat, 
                 Nat.mod_eq_of_lt hq_lt, Nat.mod_eq_of_lt hprod_lt]
               rw [show 2 ^ 256 - x.toNat / y.toNat * y.toNat + x.toNat =
                 (x.toNat - x.toNat / y.toNat * y.toNat) + 2 ^ 256 by omega,
@@ -1510,19 +1507,19 @@ theorem call_stepArithBasic (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat
             apply mc_branch_true (ref_local_eval (env_set_self e5 21032 _) (bool_val_valid true))
             apply mc_block; apply mc_block
             apply mc_bind (prim_cmp_u_eval
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e5, e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))
               (scalar_ref_const_eval (u256_scalar_valid 0))
               (by simp only [Scalar.Comparison.eval]; exact decide_eq_false (by exact_mod_cast hy_nz))) (bool_val_hasType false)
             apply mc_branch_false (ref_local_eval (env_set_self e6 70 _) (bool_val_valid false))
             apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
             apply mc_bind (prim_u256_udiv_eval hy_nz
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType q)
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e6, e5, e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType q)
             apply mc_bind (prim_u256_mul_wrap_eval
               (scalar_ref_local_eval (scalarEnv_of_env (env_set_self e8 74 _)) (u256_scalar_valid q))
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType _)
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h38_27])) (u256_scalar_valid y))) (u256_val_hasType _)
             apply mc_bind (prim_u256_sub_wrap_eval
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [e9, e8, e7, e6, e5, e4, e3, e2, e1, env_set_ne, h38_22])) (u256_scalar_valid x))
               (scalar_ref_local_eval (scalarEnv_of_env (env_set_self e9 75 _)) (u256_scalar_valid _))) (u256_val_hasType rem)
             apply mc_jump_hit (ref_local_eval (env_set_self e10 76 _) (u256_val_valid rem)) (u256_val_hasType rem)
             apply mc_jump_hit (ref_local_eval (env_set_self e11 68 _) (u256_val_valid rem)) (u256_val_hasType rem)
@@ -2637,11 +2634,11 @@ theorem call_stepArithExt (st : State) (b : FrameBuffers) (e : Evm .fusaka Nat) 
             heb (u64_val_hasType heb_lt)
           apply mc_bind (prim_arith_unchecked_eval (op := .mul) (w := 64) (a := (50 : Nat)) (b := (eb : Nat)) (c := ((50 * eb : Nat) : Int))
             (scalar_ref_const_eval (u64_scalar_valid (by decide)))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e88, eb, u64Val, env_set_self])) (u64_scalar_valid heb_lt))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [eb, u64Val, env_set_self])) (u64_scalar_valid heb_lt))
             (by simp only [Scalar.Arithmetic.eval]; push_cast; rfl) (by omega) (by exact_mod_cast h50_lt)) (u64_val_hasType h50_lt)
           apply mc_bind (prim_arith_unchecked_eval (op := .add) (w := 64) (a := (10 : Nat)) (b := (50 * eb : Nat)) (c := ((10 + 50 * eb : Nat) : Int))
             (scalar_ref_const_eval (u64_scalar_valid (by decide)))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [e89, u64Val, env_set_self])) (u64_scalar_valid h50_lt))
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [u64Val, env_set_self])) (u64_scalar_valid h50_lt))
             (by simp only [Scalar.Arithmetic.eval]; omega) (by omega) (by exact_mod_cast h10_lt)) (u64_val_hasType h10_lt)
           apply mc_jump_hit (ref_local_eval (env_set_self e89 90 _) (u64_val_valid h10_lt)) (u64_val_hasType h10_lt)
           exact Steps.refl _

@@ -17,10 +17,10 @@ suite.
 
 | Layer | What it verifies | Recorded result (`v0.1.1`) | Command | CI / schedule |
 | --- | --- | --- | --- | --- |
-| **Fast static hygiene** | `zig ast-check`, `zig fmt --check`, TigerStyle checks, unit-test inventory, C ABI parity (`66` + `2` symbols), Lean proof hygiene (`71` files, 0 `sorry`), solver-free SMT pin checks (`286` pins) | 100% passing (under 5 s) | `zig build check` | Every push & PR (`ci.yml`) |
+| **Fast static hygiene** | `zig ast-check`, `zig fmt --check`, TigerStyle checks, unit-test inventory, C ABI parity (`66` + `2` symbols), Lean proof hygiene ([`75` files](https://github.com/evmts/guillotine/blob/main/scripts/check-lean-hygiene.py), 0 `sorry`/`bv_decide`/`native_decide`/unscoped `set_option`), solver-free SMT pin checks (`286` pins) | 100% passing (under 5 s) | `zig build check` | Every push & PR (`ci.yml`) |
 | **Official EEST state tests** | Full Ethereum mainnet compliance (Frontier → Osaka), post-state MPT root & RLP logs hash, fusions ON & OFF | **66,652 / 66,652** (100.00%, 0 crashes) | `zig build state-tests -Doptimize=ReleaseSafe` | Every push & PR (`ci.yml`) |
-| **Zean direct Zig AIR → Lean `4.35.0`** | Machine-checked Lean 4 proofs directly over compiler-captured Zig `0.17.1` AIR (`GuillotineZean` over `src/core/verified_ops.zig` + `GuillotineEthLib` refining `src/core/verified_evm*.zig` to canonical `ethereum/EthLib` Fusaka), with `#audit_proof` axiom audits | **219 audited theorems** (`55` Zean + `164` EthLib, 0 `sorry`) | `zig build verify-zean` / `zig build verify-ethlib` | Formal verification CI (`verify.yml`) & `zig build verify` |
-| **Lean `4.35.0` models & differential fuzzer** | Hand-authored Lean 4 proofs (`GuillotineVerify`, 286 public / 330 total theorems across 19 modules) + Guillotine vs. executable Lean `4.35.0` spec (`GuillotineSpec`, 9 modules) across words, gas, bytecode, EVM, OP Stack/Base, RLP | **286 public theorems** + **116,384 / 116,384** (0 mismatches) | `zig build verify-lean` / `FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` | Formal verification CI (`verify.yml`) & release gate |
+| **Zean direct Zig AIR → Lean `4.35.0`** | Machine-checked Lean 4 proofs directly over compiler-captured Zig `0.17.1` AIR ([`GuillotineZean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean.lean) over `src/core/verified_ops.zig` + [`GuillotineEthLib`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean) refining `src/core/verified_evm*.zig` to canonical `ethereum/EthLib` Fusaka), with `#audit_proof` axiom audits | **219 audited theorems** (`55` Zean + `164` EthLib, 0 `sorry`) | `zig build verify-zean` / `zig build verify-ethlib` | Formal verification CI (`verify.yml`) & `zig build verify` |
+| **Lean `4.35.0` models, lint gates & differential fuzzer** | Hand-authored Lean 4 proofs ([`GuillotineVerify`](https://github.com/evmts/guillotine/tree/main/verify/lean/GuillotineVerify), `20` modules / `315` public / `365` total theorems), repository-wide pure-kernel axiom & env linter ([`GuillotineLint`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineLint/AxiomCheck.lean), 0 warnings across 23 linters), + Guillotine vs. executable Lean `4.35.0` spec ([`GuillotineSpec`](https://github.com/evmts/guillotine/tree/main/verify/lean/GuillotineSpec), `9` modules) | **315 public theorems** + **116,384 / 116,384** (0 mismatches) | `zig build verify-lean` / `zig build verify-lean-lint` / `FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` | Formal verification CI (`verify.yml`) & release gate |
 | **SMT bitvector proofs** | Bit-precise equivalence & overflow-freedom of fast paths, fusions, jump tables, storage, precompiles, L2, memory audit, and JIT models (`28` `jit_*` theorems) via Bitwuzla + Z3 (`286` source-pinned functions) | **176 / 176** theorems (+ opcode-table audit) | `zig build verify-smt` | Formal verification CI (`verify.yml`) & `zig build verify` |
 | **LLVM 20 IR equivalence & UB** | Direct `ReleaseFast` LLVM 20 SSA IR equivalence & poison/UB-freedom for `<op>_ref` vs `<op>_fast` | **44 / 44** exported pairs proved | `zig build verify-ir` | Formal verification CI (`verify.yml`) & `zig build verify` |
 | **Core Zig test suites** | Unit, opcode differential (vs `MinimalEvm`), fusions, ModExp, precompiles, Layer 2 (OP Stack, Base Bedrock–Denim, Arbitrum), multi-chain (`src/chains/`), integration, JIT (AArch64 + x86_64), bench harness | 100% passing | `zig build test` / `zig build test-chains` | Every push & PR (`ci.yml`) |
@@ -120,13 +120,13 @@ and provide an executable Lean 4 differential oracle.
 ### 2.1 Direct Zig `0.17.1` AIR → Lean `4.35.0` proofs via Zean (`zig build verify-zean`)
 
 Powered by [`okcontract/zean`](https://github.com/okcontract/zean) (pinned by
-git revision in `verify/lean/lakefile.toml` and configured at repo root in
-`zean.json`), Zean captures compiler-emitted Zig `0.17.1` AIR directly from
-real Guillotine kernels in `src/core/verified_ops.zig` across all three Zean
+git revision in [`verify/lean/lakefile.toml`](https://github.com/evmts/guillotine/blob/main/verify/lean/lakefile.toml) and configured at repo root in
+[`zean.json`](https://github.com/evmts/guillotine/blob/main/zean.json)), Zean captures compiler-emitted Zig `0.17.1` AIR directly from
+real Guillotine kernels in [`src/core/verified_ops.zig`](https://github.com/evmts/guillotine/blob/main/src/core/verified_ops.zig) across all three Zean
 profiles (`scalar`, `memory` with native `u256`, and `loops`), emits Lean 4
 definitions + raw AIR correspondence certificates under
-`verify/lean/GuillotineZean/`, and audits every theorem in
-`verify/lean/GuillotineZean.lean` with `#audit_proof` (verifying zero `sorryAx`
+[`verify/lean/GuillotineZean/`](https://github.com/evmts/guillotine/tree/main/verify/lean/GuillotineZean), and audits every theorem in
+[`verify/lean/GuillotineZean.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean.lean) with `#audit_proof` (verifying zero `sorryAx`
 and only Lean's standard logical axioms `propext`, `Classical.choice`,
 `Quot.sound`).
 
@@ -134,24 +134,24 @@ All **24 captured Zig `0.17.1` functions** (**55 `#audit_proof`-audited
 theorems**: 24 kernel-checked `*_correspondence` certificates + 31 correctness,
 equivalence, memory-safety, and heap-framing theorems):
 
-- **`GuillotineZean.ScalarOps`** (5 functions, 7 proofs — `scalar` profile):
-  - `alignUp32` (`align_up_32_correct`), `memoryWordCountFast` (`memory_word_count_fast_correct`), `memoryGasCost` (`memory_gas_cost_correct`, `memory_gas_cost_monotone`), `blockStackGuardRefCode` & `blockStackGuardFastCode` (`block_stack_guard_ref_correct`, `block_stack_guard_fast_correct`, direct AIR equivalence `block_stack_guard_fast_eq_ref`).
-- **`GuillotineZean.Word256Ops`** (10 functions, 12 proofs — `memory` profile, native `u256`):
+- **[`GuillotineZean.ScalarOps`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/ScalarOps/Proofs.lean)** (5 functions, 7 proofs — `scalar` profile):
+  - `alignUp32` ([`align_up_32_correct`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/ScalarOps/Proofs.lean#L157)), `memoryWordCountFast` (`memory_word_count_fast_correct`), `memoryGasCost` (`memory_gas_cost_correct`, [`memory_gas_cost_monotone`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/ScalarOps/Proofs.lean#L297)), `blockStackGuardRefCode` & `blockStackGuardFastCode` (`block_stack_guard_ref_correct`, `block_stack_guard_fast_correct`, direct AIR equivalence [`block_stack_guard_fast_eq_ref`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/ScalarOps/Proofs.lean#L689)).
+- **[`GuillotineZean.Word256Ops`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/Word256Ops/Proofs.lean)** (10 functions, 12 proofs — `memory` profile, native `u256`):
   - Dynamic/32-byte/1-byte memory bounds fast paths (`check_memory_bounds_fast_correct`, `check_memory_bounds_word32_fast_correct`, `check_memory_bounds_byte1_fast_correct`).
-  - Dense jump-table bounds fast vs. reference equivalence (`dense_jump_bounds_fast_correct`, `dense_jump_bounds_u16_ref_correct`, `dense_jump_bounds_fast_eq_u16_ref`, `dense_jump_bounds_u32_ref_correct`, `dense_jump_bounds_fast_eq_u32_ref`).
-  - 256-bit signed/bitwise primitives (`abs_two_comp_correct`, `sdiv_sign_apply_correct`, `smod_sign_apply_correct`, `byte_ref_correct`).
-- **`GuillotineZean.StackOps`** (6 functions, 6 proofs — `memory` profile, in-place `u256` stack ops):
-  - In-place fused stack arithmetic/bitwise kernels and `SWAP1` (`stack_push_add_top_correct`, `stack_push_sub_top_correct`, `stack_push_mul_top_correct`, `stack_push_and_top_correct`, `stack_push_xor_top_correct`, `stack_swap1_top_correct`).
-- **`GuillotineZean.JumpBsearch`** (1 loop kernel, 2 proofs — `loops` profile):
-  - `bsearchJumpTableU32`: memory safety, overflow-free midpoint `lo + ((hi - lo) >> 1)`, exact binary-search soundness & completeness (`result = true ↔ ∃ k < len, pcs k = target`) on strictly sorted `u32` jump tables, read-only heap framing, and `Verify.Observes` soundness across all fuel budgets (`bsearch_jump_table_u32_contract`, `bsearch_jump_table_u32_safe`).
-- **`GuillotineZean.BytecodeJumpdest`** (1 loop kernel, 2 proofs — `loops` profile):
-  - `isValidJumpdestBytes`: exact equivalence to the Yellow Paper Section 9.4.3 `validJumpdestSpec` across arbitrary bytecodes (including truncated trailing `PUSH1`–`PUSH32` opcodes with zero buffer over-read and zero `pc + step` overflow), read-only heap framing, and `Verify.Observes` soundness (`is_valid_jumpdest_bytes_contract`, `is_valid_jumpdest_bytes_safe`).
-- **`GuillotineZean.MemoryCopy`** (1 loop kernel, 2 proofs — `loops` profile):
-  - `copyEvmBytes`: memory safety across disjoint byte slices, exact byte-for-byte postcondition (`ByteArray.Represents`), source preservation, non-overlapping heap framing (`ByteArray.HeapFrame`), and `Verify.Observes` soundness (`copy_evm_bytes_contract`, `copy_evm_bytes_safe`).
+  - Dense jump-table bounds fast vs. reference equivalence (`dense_jump_bounds_fast_correct`, `dense_jump_bounds_u16_ref_correct`, `dense_jump_bounds_fast_eq_u16_ref`, `dense_jump_bounds_u32_ref_correct`, [`dense_jump_bounds_fast_eq_u32_ref`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/Word256Ops/Proofs.lean#L414)).
+  - 256-bit signed/bitwise primitives ([`abs_two_comp_correct`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/Word256Ops/Proofs.lean#L427), `sdiv_sign_apply_correct`, `smod_sign_apply_correct`, `byte_ref_correct`).
+- **[`GuillotineZean.StackOps`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/StackOps/Proofs.lean)** (6 functions, 6 proofs — `memory` profile, in-place `u256` stack ops):
+  - In-place fused stack arithmetic/bitwise kernels and `SWAP1` ([`stack_push_add_top_correct`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/StackOps/Proofs.lean#L78), `stack_push_sub_top_correct`, `stack_push_mul_top_correct`, `stack_push_and_top_correct`, `stack_push_xor_top_correct`, [`stack_swap1_top_correct`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/StackOps/Proofs.lean#L193)).
+- **[`GuillotineZean.JumpBsearch`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/JumpBsearch/Proofs.lean)** (1 loop kernel, 2 proofs — `loops` profile):
+  - `bsearchJumpTableU32`: memory safety, overflow-free midpoint `lo + ((hi - lo) >> 1)`, exact binary-search soundness & completeness (`result = true ↔ ∃ k < len, pcs k = target`) on strictly sorted `u32` jump tables, read-only heap framing, and `Verify.Observes` soundness across all fuel budgets ([`bsearch_jump_table_u32_contract`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/JumpBsearch/Proofs.lean#L125-L139), [`bsearch_jump_table_u32_safe`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/JumpBsearch/Proofs.lean#L396-L408)).
+- **[`GuillotineZean.BytecodeJumpdest`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/BytecodeJumpdest/Proofs.lean)** (1 loop kernel, 2 proofs — `loops` profile):
+  - `isValidJumpdestBytes`: exact equivalence to the Yellow Paper Section 9.4.3 `validJumpdestSpec` across arbitrary bytecodes (including truncated trailing `PUSH1`–`PUSH32` opcodes with zero buffer over-read and zero `pc + step` overflow), read-only heap framing, and `Verify.Observes` soundness ([`is_valid_jumpdest_bytes_contract`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/BytecodeJumpdest/Proofs.lean#L143), [`is_valid_jumpdest_bytes_safe`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/BytecodeJumpdest/Proofs.lean#L497)).
+- **[`GuillotineZean.MemoryCopy`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/MemoryCopy/Proofs.lean)** (1 loop kernel, 2 proofs — `loops` profile):
+  - `copyEvmBytes`: memory safety across disjoint byte slices, exact byte-for-byte postcondition (`ByteArray.Represents`), source preservation, non-overlapping heap framing (`ByteArray.HeapFrame`), and `Verify.Observes` soundness ([`copy_evm_bytes_contract`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/MemoryCopy/Proofs.lean#L298), [`copy_evm_bytes_safe`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/MemoryCopy/Proofs.lean#L478)).
 
-**Canonical `ethereum/EthLib` Fusaka refinement (`verify/lean/GuillotineEthLib/`, `164` `#audit_proof` theorems):**
-- Refines the 28-function Zig `0.17.1` AIR core in `src/core/verified_evm*.zig` plus `markJumpDests` directly to upstream canonical `ethereum/EthLib` Fusaka (`MainTheorem.lean`).
-- Decomposes host operations into 6 explicit contract categories, proves recursive multi-frame `processMessage` and `processCreateMessage` call trees, and includes machine-checked vacuity witnesses in `NonVacuity.lean` (`verify/lean/GuillotineEthLib/AUDIT.md`).
+**Canonical `ethereum/EthLib` Fusaka refinement ([`verify/lean/GuillotineEthLib/`](https://github.com/evmts/guillotine/tree/main/verify/lean/GuillotineEthLib), [`164` `#audit_proof` theorems](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib.lean)):**
+- Refines the 28-function Zig `0.17.1` AIR core in `src/core/verified_evm*.zig` plus `markJumpDests` directly to upstream canonical `ethereum/EthLib` Fusaka — start with the 2-minute reviewer entrypoint in [`MainTheorem.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean) and connecting invariant [`RefinementSpec.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/RefinementSpec.lean#L143-L288).
+- Proves single-frame refinement ([`frame_mainnet_refines_ethlib_runFrame`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean#L139-L157)), recursive multi-frame `processMessage` / `processCreateMessage` refinement ([`processMessage_mainnet_refines_ethlib`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean#L287)), exact 256-byte Fusaka opcode partitioning ([`fusaka_256_opcode_accounting`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean#L185)), quadratic memory-cap OOG equivalence ([`MemCapAnalysis.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MemCapAnalysis.lean#L319)), and constructive non-vacuity witnesses ([`NonVacuity.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/NonVacuity.lean#L611), [`AUDIT.md`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/AUDIT.md)).
 
 ```bash
 # Build and #audit_proof-check all 219 Zean + GuillotineEthLib Lean 4.35.0 theorems
@@ -202,19 +202,130 @@ zig build verify-ir
 
 ### 2.4 Hand-authored Lean `4.35.0` proofs & differential oracle (`zig build verify-lean`)
 
-Under `verify/lean/` (pinned to `leanprover/lean4:v4.35.0`, checked across **71** Lean files with `0` `sorry`/`admit`/`axiom`/`native_decide`/`implemented_by` by `scripts/check-lean-hygiene.py`), complementing the direct Zig AIR proofs in `GuillotineZean` and `GuillotineEthLib`:
+Under [`verify/lean/`](https://github.com/evmts/guillotine/tree/main/verify/lean) (pinned to `leanprover/lean4:v4.35.0`, **75** Lean files / **879** public / **1,350** total theorems across all packages, checked with `0` `sorry`/`admit`/`axiom`/`native_decide`/`bv_decide`/`implemented_by` and `0` unscoped resource overrides by [`scripts/check-lean-hygiene.py`](https://github.com/evmts/guillotine/blob/main/scripts/check-lean-hygiene.py) and [`GuillotineLint`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineLint/AxiomCheck.lean)), complementing the direct Zig AIR proofs in `GuillotineZean` and `GuillotineEthLib`:
 
-1. **Kernel-checked specification & interpreter proofs (`verify/lean/GuillotineVerify/` — 19 modules, 286 public / 330 total theorems/lemmas):**
-   - Core interpreter & arithmetic: `Arithmetic.lean`, `BasicBlock.lean`, `Bitwise.lean`, `Fusions.lean`, `FusionsComplete.lean`, `Gas.lean`, `JumpTable.lean`, `Memory.lean`, `MemorySafety.lean`, `Storage.lean`, `Superinstructions.lean`, `WarmSlotAndBlockSchedule.lean`.
-   - Memory audit, host, parallelism, JIT & FFI: `MemoryAudit.lean` (13 theorems covering `SlabPool`, `GrowingArenaAllocator`, `FrameStackPool`, `DispatchCache`, C-ABI `HandleBox`, `KeccakCache`, `logSlabLayout`, `StackPool`, Base `b20` buffers, `CallTracer`, `MVMemory`, and `BoundedAllocatingWriter`), `StatefulHost.lean` (UndoLog, SelfDestruct & EIP-2929 AccessList multi-step revert atomicity, EIP-2200/3529 SSTORE gas & refund invariants, EIP-6780 balance conservation), `BlockSTM.lean` (conflict-serializability & deadlock-freedom), `JitVStack.lean`, `JitLower.lean`, `JitRuntime.lean`, and `PrecompilesL2FFI.lean` (ModExp/Blake2f/MSM guards, Base L2 wei conservation, Arbitrum address aliasing bijection, EVMC/C-ABI slice safety).
-2. **Executable reference specification (`verify/lean/GuillotineSpec/`):**
-   - Complete executable Lean 4 oracle (`lake exe guillotine-lean-ref`) covering `Word256`, `Gas`, `Bytecode`, `Evm`, `Keccak`, `Rlp`, and `Layer2` (Base / OP Stack).
-3. **Zig ↔ Lean 4 differential fuzzer (`test/fuzz/lean_differential_fuzz.zig`):**
+1. **Kernel-checked specification & interpreter proofs ([`verify/lean/GuillotineVerify/`](https://github.com/evmts/guillotine/tree/main/verify/lean/GuillotineVerify) — 20 modules, 315 public / 365 total theorems):**
+   - Core interpreter & arithmetic: [`Arithmetic.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/Arithmetic.lean), [`BasicBlock.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/BasicBlock.lean), [`Bitwise.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/Bitwise.lean), [`Fusions.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/Fusions.lean), [`FusionsComplete.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/FusionsComplete.lean), [`Gas.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/Gas.lean), [`JumpTable.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/JumpTable.lean), [`Memory.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/Memory.lean), [`MemorySafety.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/MemorySafety.lean), [`PerfOptimizations.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/PerfOptimizations.lean), [`Storage.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/Storage.lean), [`Superinstructions.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/Superinstructions.lean), [`WarmSlotAndBlockSchedule.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/WarmSlotAndBlockSchedule.lean).
+   - Memory audit, host, parallelism, JIT & FFI: [`MemoryAudit.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/MemoryAudit.lean) (13 theorems covering `SlabPool`, `GrowingArenaAllocator`, `FrameStackPool`, `DispatchCache`, C-ABI `HandleBox`, `KeccakCache`, `logSlabLayout`, `StackPool`, Base `b20` buffers, `CallTracer`, `MVMemory`, and `BoundedAllocatingWriter`), [`StatefulHost.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/StatefulHost.lean) (UndoLog, SelfDestruct & EIP-2929 AccessList multi-step revert atomicity, EIP-2200/3529 SSTORE gas & refund invariants, EIP-6780 balance conservation), [`BlockSTM.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/BlockSTM.lean) (conflict-serializability & deadlock-freedom), [`JitVStack.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/JitVStack.lean), [`JitLower.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/JitLower.lean), [`JitRuntime.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/JitRuntime.lean), and [`PrecompilesL2FFI.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/PrecompilesL2FFI.lean) (ModExp/Blake2f/MSM guards, Base L2 wei conservation, Arbitrum address aliasing bijection, EVMC/C-ABI slice safety).
+2. **Executable reference specification ([`verify/lean/GuillotineSpec/`](https://github.com/evmts/guillotine/tree/main/verify/lean/GuillotineSpec)):**
+   - Complete executable Lean 4 oracle (`lake exe guillotine-lean-ref`) covering [`Word256`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineSpec/Word256.lean), [`Gas`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineSpec/Gas.lean), [`Bytecode`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineSpec/Bytecode.lean), [`Evm`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineSpec/Evm.lean), [`Keccak`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineSpec/Keccak.lean), [`Rlp`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineSpec/Rlp.lean), and [`Layer2`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineSpec/Layer2.lean) (Base / OP Stack).
+3. **Zig ↔ Lean 4 differential fuzzer ([`test/fuzz/lean_differential_fuzz.zig`](https://github.com/evmts/guillotine/blob/main/test/fuzz/lean_differential_fuzz.zig)):**
    - Streams randomized and adversarial inputs through both Guillotine and `guillotine-lean-ref`, asserting identical results (**116,384 / 116,384** verified at `FUZZ_ITERS=2000`, 0 mismatches).
 
 ```bash
 zig build verify-lean
+zig build verify-lean-lint
 FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe
+```
+
+### 2.5 Concrete Lean 4 proof examples in the codebase
+
+Every claim above corresponds directly to machine-checked Lean 4 code in `verify/lean/`. Below is a guided tour of six representative theorems across all four proof libraries, linked directly to their source definitions:
+
+#### 1. Zig AIR → canonical `ethereum/EthLib` Fusaka single-frame refinement
+Source: [`verify/lean/GuillotineEthLib/MainTheorem.lean#L139-L157`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean#L139-L157) (plus the constructive mixed Host + Zig concrete execution witness at [`MainTheorem.lean#L374-L387`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean#L374-L387) and recursive multi-frame `processMessage` theorem at [`MainTheorem.lean#L287`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineEthLib/MainTheorem.lean#L287)).
+
+```lean
+theorem frame_mainnet_refines_ethlib_runFrame {H : Type} {bound : Nat}
+    (WorldRel : H → Evm .fusaka Nat → Prop)
+    (runChild : MessageRunner .fusaka Nat bound)
+    (hostStep : ConcreteHostStep H)
+    (hlocal : WorldRelLocal WorldRel)
+    (hhost : HostRefinesEthLibFixedCap maxAlignedMemCap mainnetMaxGas WorldRel runChild hostStep)
+    (st : State) (b : FrameBuffers) (h : H) (e : Evm .fusaka Nat)
+    (hrel : FrameRel st b e 4096)
+    (hcap : b.memCap = maxAlignedMemCap)
+    (hbudget : e.gas + memoryGasCost e.memory.size ≤ mainnetMaxGas)
+    (hworld : WorldRel h e)
+    (hwithin : GasMeter.gasHeld e.gas ≤ bound) :
+    ∃ out,
+      GuillotineFrameExec hostStep fixedCapOogMemGrower st b h out ∧
+      OutcomeRefinesEthLib WorldRel out
+        (EthLib.Execution.Evm.runFrame (EthLib.Execution.Evm.step .fusaka)
+          (EthLib.Execution.Evm.step_decreases .fusaka) bound runChild e hwithin)
+```
+
+#### 2. Direct Zig `0.17.1` AIR loop proof for `bsearchJumpTableU32`
+Source: [`verify/lean/GuillotineZean/JumpBsearch/Proofs.lean#L396-L408`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/JumpBsearch/Proofs.lean#L396-L408) (discharging the WP contract at [`JumpBsearch/Proofs.lean#L125-L139`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/JumpBsearch/Proofs.lean#L125-L139) over the compiler-captured Zig AIR in [`JumpBsearch/Generated.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineZean/JumpBsearch/Generated.lean)).
+
+```lean
+theorem bsearch_jump_table_u32_safe
+    (initial : State) (address : Address) (len : Nat)
+    (pcs : Nat → BitVec 32) (target : BitVec 32)
+    (valid : initial.valid = true)
+    (cap : ReadView.Represents initial (u32View address len) (fun i => u32Val (pcs i)))
+    (hsorted : StrictlySorted pcs len)
+    (hwidth : len < addressLimit)
+    (fuel : Nat) :
+    Verify.Observes (Completed initial pcs len target) (Exhausted initial)
+      (Generated.fn_bsearch_jump_table_u32.runFuel fuel (arguments address len target) initial)
+```
+
+#### 3. Complete 47-tag superinstruction fusion equivalence
+Source: [`verify/lean/GuillotineVerify/FusionsComplete.lean#L1152-L1175`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/FusionsComplete.lean#L1152-L1175) — proves every fused synthetic opcode produces the exact same `(stack, memory, gas, pc)` state as its unfused EVM sequence, with an exhaustive 47-tag completeness certificate `every_synthetic_tag_verified`.
+
+```lean
+theorem execSynthetic_eq_execFullSeq (instr : SyntheticInstr) (s : FullState)
+    (hpre : dispatchPrecond instr s) :
+    execSynthetic instr s = execFullSeq instr.unfused s
+```
+
+#### 4. Unbounded Barrett `MULMOD` correctness
+Source: [`verify/lean/GuillotineVerify/PerfOptimizations.lean#L259-L289`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/PerfOptimizations.lean#L259-L289) — proves that three conditional subtractions after Barrett quotient estimation recover `(a * b) % M` exactly and stay strictly below `2^320` for all `a, b < M < 2^256`.
+
+```lean
+theorem barrett_mulmod_correct
+    (M pow2s a b mu_lo : Nat) (hM : 0 < M) (hPow : 0 < pow2s)
+    (hMn_lo : 2 ^ 255 < M * pow2s) (hMn_hi : M * pow2s < B256)
+    (hMu_lo : (B256 + mu_lo) * (M * pow2s) ≤ B512)
+    (hMu_hi : B512 < (B256 + mu_lo + 1) * (M * pow2s))
+    (ha : a < M) (hb : b < M) :
+    let X := a * b
+    let q_hi := (X * pow2s) / B256
+    let q_hat := q_hi + (q_hi * mu_lo) / B256
+    threeSub M (X - q_hat * M) = (a * b) % M ∧ X - q_hat * M < 2 ^ 320
+```
+
+#### 5. Memory safety, ABA protection & disjoint slab layout
+Source: [`verify/lean/GuillotineVerify/MemoryAudit.lean#L271-L323`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/MemoryAudit.lean#L271-L323) — proves C ABI `HandleBox` prevents use-after-free and token ABA reuse, and `CallResult.logSlabLayout` produces a 32-byte-aligned disjoint partition of `(logs, topics, data)`.
+
+```lean
+theorem handleBox_temporal_and_aba_safe (h : HandleBoxState) (reqToken : Nat) :
+    (h.inFlight > 0 → h.freed = false) ∧
+    (h.retired = true → handleBorrow h reqToken = none) ∧
+    (reqToken ≠ h.token → handleBorrow h reqToken = none)
+
+theorem logSlabLayout_disjoint_partition (logsBytes totalTopics totalData : Nat) :
+    let topicsOff := ((logsBytes + 31) / 32) * 32
+    let dataOff := topicsOff + totalTopics * 32
+    let totalBytes := dataOff + totalData
+    logsBytes ≤ topicsOff ∧ topicsOff % 32 = 0 ∧ topicsOff ≤ dataOff ∧ dataOff ≤ totalBytes
+```
+
+#### 6. Block-STM parallel execution conflict-serializability
+Source: [`verify/lean/GuillotineVerify/BlockSTM.lean#L193-L198`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/BlockSTM.lean#L193-L198) — proves every validated parallel Block-STM schedule produces identical per-transaction reads, writes, receipts, and post-state to sequential execution `0..n-1`.
+
+```lean
+theorem block_stm_serializable {base : State} {txs : Nat → Tx} {n : Nat}
+    (sched : ValidatedSchedule base txs n) :
+    (∀ i < n, (sched.rs i, sched.ws i, sched.out i) = seqExec base txs i) ∧
+    (∀ k, mvVisibleState base sched.ws n k = seqState base txs n k)
+```
+
+### 2.6 Mechanical Lean 4 proof quality & trust-base enforcement
+
+Guillotine ships the Trail of Bits [`writing-lean-proofs`](https://github.com/evmts/guillotine/blob/main/.agents/skills/writing-lean-proofs/SKILL.md) skill and enforces its soundness, linter, and vacuity rules mechanically across every Lean 4 file:
+
+- **Pure-kernel axioms only (zero SAT / native compiler trust):** [`verify/lean/GuillotineLint/AxiomCheck.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineLint/AxiomCheck.lean#L57-L176) runs `Lean.collectAxioms` across **every** declaration in all four libraries (`GuillotineVerify`, `GuillotineSpec`, `GuillotineZean`, `GuillotineEthLib`) with explicit module, flagship-theorem, and declaration-count vacuity anchors, asserting strictly `[propext, Classical.choice, Quot.sound]` (zero `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, or `_native.bv_decide.*`).
+- **Batteries environment linters + 23 core & Mathlib linters at zero warnings:** [`verify/lean/GuillotineLint/EnvLint.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineLint/EnvLint.lean#L24-L55) runs `simpNF`, `simpComm`, `synTaut`, `impossibleInstance`, and `nonClassInstance` across all project declarations; [`verify/lean/lakefile.toml`](https://github.com/evmts/guillotine/blob/main/verify/lean/lakefile.toml#L8-L31) and [`scripts/verify-lean.sh`](https://github.com/evmts/guillotine/blob/main/scripts/verify-lean.sh) enforce all 23 linters (`unusedSimpArgs`, `unusedVariables`, `deprecated`, `unreachableTactic`, `loopingSimpArgs`, `multiGoal`, `show`, `setOption`, `maxHeartbeats`, `nativeDecide`, etc.) with **0 warnings** and **0 `maxHeartbeats` / `maxRecDepth` overrides** across all 66 hand-authored files.
+- **Prove-it-can-fail negative gate tests:** [`scripts/test_lean_gates.py`](https://github.com/evmts/guillotine/blob/main/scripts/test_lean_gates.py) runs 12 live Lean 4.35 kernel + linter tests confirming that deliberate direct/transitive `sorry`, `native_decide`, `bv_decide`, unfocused `multiGoal`, dishonest `show`, unscoped/undocumented `maxHeartbeats`, deprecated `if_pos`, unused simp arguments, and unreachable tactics all fail the gates while a clean near-miss kernel proof passes.
+
+```bash
+# Run full static hygiene, all 5 Lean libraries (incl. GuillotineLint), and 23-linter sweep
+zig build verify-lean-lint
+
+# Verify the Lean soundness & linter gates actually reject deliberate violations
+python3 -m unittest -v scripts/test_lean_gates.py
 ```
 
 ---
@@ -364,4 +475,4 @@ reproduction commands, and measured numbers.
 3. **`build-test` (`macos-latest` arm64 & `ubuntu-latest` x86_64)** — runs Foundry link regression tests, `cargo test --locked`, `zig build`, `test-unit`, `test-opcodes`, `test-modexp`, `test-precompiles`, `test-layer2`, `test-chains`, `test-bench`, `test-fusions`, `shared static -Doptimize=ReleaseFast`, C SDK tests, and TypeScript SDK tests (`bun test`). Linux additionally runs `test-integration` and a 5-second `fuzz-campaign`; macOS arm64 additionally runs `test-jit`.
 4. **`release-fast` (`ubuntu-latest` x86_64)** — runs `test-opcodes`, `test-fusions` and `test-fuzz` with `-Doptimize=ReleaseFast`, the optimization mode of the released libraries, where a failed assertion is not checked and a failed `@intCast` is undefined behavior.
 5. **`state-tests` (`ReleaseSafe` & `ReleaseFast`, each with fusion ON & fusion OFF)** — fetches pinned EEST `tests@v21.0.3`, runs `zig build state-tests -Doptimize=<mode>` in all four combinations, and fails unless exactly `66,652 / 66,652` cases pass with `0` failures.
-6. **`verify.yml` (Formal Verification CI)** — runs `zig build verify-smt` (`176 / 176`), `zig build verify-ir` (`44 / 44`), `zig build verify-lean` (`GuillotineVerify` + `GuillotineSpec`), and `zig build verify-zean` (`GuillotineZean` + `GuillotineEthLib`, `219` `#audit_proof` theorems).
+6. **`verify.yml` (Formal Verification CI)** — runs `zig build verify-smt` (`176 / 176`), `zig build verify-ir` (`44 / 44`), `scripts/verify-lean.sh --all --style-lint` (`GuillotineVerify`, `GuillotineSpec`, `GuillotineZean`, `GuillotineEthLib` `219` `#audit_proof` theorems, and `GuillotineLint` exhaustive `Lean.collectAxioms` + Batteries env linters + 23-linter sweep), and `scripts/test_lean_gates.py` (12 prove-it-can-fail gate tests).

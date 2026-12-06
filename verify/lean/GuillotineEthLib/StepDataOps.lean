@@ -389,7 +389,7 @@ private theorem stepDataOps_size_core (st stP : State) (b : FrameBuffers) (e : E
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
       apply mc_block
       apply mc_bind (prim_cmp_u_eval (op := .ge)
-        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, sp, u64Val])) (u64_scalar_valid hsp_lt64))
+        (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, u64Val])) (u64_scalar_valid hsp_lt64))
         (scalar_ref_const_eval (u64_scalar_valid (by omega : 1024 < 2 ^ 64)))
         (by simp only [Scalar.Comparison.eval, decide_eq_true_eq]; omega)) (bool_val_hasType true)
       apply mc_branch_true (ref_local_eval (env_set_self _ 35 _) (bool_val_valid true))
@@ -543,13 +543,13 @@ private theorem stepDataOps_size_core (st stP : State) (b : FrameBuffers) (e : E
         apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
         apply mc_block
         apply mc_bind (prim_cmp_u_eval (op := .ge)
-          (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, sp, u64Val])) (u64_scalar_valid hsp_lt64))
+          (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, u64Val])) (u64_scalar_valid hsp_lt64))
           (scalar_ref_const_eval (u64_scalar_valid (by omega : 1024 < 2 ^ 64)))
           (by simp only [Scalar.Comparison.eval, decide_eq_false_iff_not]; omega)) (bool_val_hasType false)
         apply mc_branch_false (ref_local_eval (env_set_self _ 35 _) (bool_val_valid false))
         apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
         apply mc_bind (prim_cast_u64_id_eval
-          (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, sp, u64Val])) (u64_scalar_valid hsp_lt64)) hsp_lt64)
+          (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, u64Val])) (u64_scalar_valid hsp_lt64)) hsp_lt64)
           (u64_val_hasType hsp_lt64)
         apply mc_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, he12]) (ptr_val_valid _ _ _ _)) hload2_G) (ptr_val_hasType _ _ _ _)
         apply mc_bind (StepBase.prim_elementPointer_eval (ref_local_eval (env_set_self _ 41 _) (ptr_val_valid _ _ _ _))
@@ -886,7 +886,7 @@ private theorem stepDataOps_calldataload_core (st stP : State) (b : FrameBuffers
                 rw [hunchL _ (by have := hpbG.1; omega), hothIdG _ (by omega) (Ne.symm hrel.regsStackDisj), hpres0P _ hstack_lt]
               rw [hidx, hothSlotS _ (by omega), load_eq_of_lookup' hluS_0]
               have hget : newStack.val[k + 1]'hi = e.stack.val[k + 1]'hk1 := by
-                simp [newStack, List.getElem_drop, Nat.add_comm]
+                simp [newStack]
               rw [hget]; simpa [stackPtr, hsoff, sp] using hrel.stackEq (k + 1) hk1
           · intro i hi
             have hluM_F : stF.heap.lookup b.memAddr.allocation = st.heap.lookup b.memAddr.allocation := by
@@ -944,9 +944,9 @@ private theorem stepDataOps_calldataload_core (st stP : State) (b : FrameBuffers
         apply mc_bind (prim_booleanNot_eval (ref_local_eval (env_set_self _ 82 _) (bool_val_valid true))) (bool_val_hasType false)
         apply mc_branch_false (ref_local_eval (env_set_self _ 83 _) (bool_val_valid false))
         apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
-        apply mc_bind (prim_sub_nat_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, sp, u64Val])) (u64_scalar_valid hsp_lt64))
+        apply mc_bind (prim_sub_nat_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, u64Val])) (u64_scalar_valid hsp_lt64))
           (scalar_ref_const_eval (u64_scalar_valid (by omega : 1 < 2 ^ 64))) (by omega) hsp1_lt64) (u64_val_hasType hsp1_lt64)
-        apply mc_bind (prim_cast_u64_id_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val, sp])) (u64_scalar_valid hsp1_lt64)) hsp1_lt64) (u64_val_hasType hsp1_lt64)
+        apply mc_bind (prim_cast_u64_id_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, sp])) (u64_scalar_valid hsp1_lt64)) hsp1_lt64) (u64_val_hasType hsp1_lt64)
         apply mc_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, he12]) (ptr_val_valid _ _ _ _)) hload2_G) (ptr_val_hasType _ _ _ _)
         apply mc_bind (StepBase.prim_elementPointer_eval (ref_local_eval (env_set_self _ 89 _) (ptr_val_valid _ _ _ _))
           (ref_local_eval (by simp [env_set_ne, env_set_self, u64Val, sp]) (u64_val_valid hsp1_lt64)) hepOffG) (ptr_val_hasType _ _ _ _)
@@ -1023,9 +1023,9 @@ private theorem stepDataOps_calldataload_core (st stP : State) (b : FrameBuffers
         apply mc_bind (prim_booleanNot_eval (ref_local_eval (env_set_self _ 82 _) (bool_val_valid true))) (bool_val_hasType false)
         apply mc_branch_false (ref_local_eval (env_set_self _ 83 _) (bool_val_valid false))
         apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
-        apply mc_bind (prim_sub_nat_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, sp, u64Val])) (u64_scalar_valid hsp_lt64))
+        apply mc_bind (prim_sub_nat_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, u64Val])) (u64_scalar_valid hsp_lt64))
           (scalar_ref_const_eval (u64_scalar_valid (by omega : 1 < 2 ^ 64))) (by omega) hsp1_lt64) (u64_val_hasType hsp1_lt64)
-        apply mc_bind (prim_cast_u64_id_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val, sp])) (u64_scalar_valid hsp1_lt64)) hsp1_lt64) (u64_val_hasType hsp1_lt64)
+        apply mc_bind (prim_cast_u64_id_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, sp])) (u64_scalar_valid hsp1_lt64)) hsp1_lt64) (u64_val_hasType hsp1_lt64)
         apply mc_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, he12]) (ptr_val_valid _ _ _ _)) hload2_G) (ptr_val_hasType _ _ _ _)
         apply mc_bind (StepBase.prim_elementPointer_eval (ref_local_eval (env_set_self _ 89 _) (ptr_val_valid _ _ _ _))
           (ref_local_eval (by simp [env_set_ne, env_set_self, u64Val, sp]) (u64_val_valid hsp1_lt64)) hepOffG) (ptr_val_hasType _ _ _ _)
@@ -1095,7 +1095,6 @@ private theorem stepDataOps_calldataload_core (st stP : State) (b : FrameBuffers
 
 /-! ## Subcase 3: `CALLDATACOPY` (55), `CODECOPY` (57), `RETURNDATACOPY` (62) -/
 
-set_option maxHeartbeats 2400000 in
 private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : Evm .fusaka Nat) (op : Nat)
     (args : List Value) (env : MemoryAir.Env) (alloc1 alloc2 : Nat)
     (hrel : FrameRel st b e 3072)
@@ -1420,9 +1419,9 @@ private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : E
         (by simp only [Scalar.Comparison.eval, decide_eq_false_iff_not]; omega)) (bool_val_hasType false)
       apply mc_branch_false (ref_local_eval (env_set_self _ 117 _) (bool_val_valid false))
       apply mc_jump_hit (ref_const_eval unit_val_valid) unit_val_hasType
-      apply mc_bind (prim_sub_nat_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, sp, u64Val])) (u64_scalar_valid hsp_lt64))
+      apply mc_bind (prim_sub_nat_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_ne, he15, u64Val])) (u64_scalar_valid hsp_lt64))
         (scalar_ref_const_eval (u64_scalar_valid (by omega : 1 < 2 ^ 64))) (by omega) hsp1_lt64) (u64_val_hasType hsp1_lt64)
-      apply mc_bind (prim_cast_u64_id_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val, sp])) (u64_scalar_valid hsp1_lt64)) hsp1_lt64) (u64_val_hasType hsp1_lt64)
+      apply mc_bind (prim_cast_u64_id_eval (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, sp])) (u64_scalar_valid hsp1_lt64)) hsp1_lt64) (u64_val_hasType hsp1_lt64)
       apply mc_bind (prim_load_eval (ref_local_eval (by simp [env_set_ne, he12]) (ptr_val_valid _ _ _ _)) hload2_P) (ptr_val_hasType _ _ _ _)
       apply mc_bind (StepBase.prim_elementPointer_eval (ref_local_eval (env_set_self _ 124 _) (ptr_val_valid _ _ _ _))
         (ref_local_eval (by simp [env_set_ne, env_set_self, u64Val, sp]) (u64_val_valid hsp1_lt64)) hepS1) (ptr_val_hasType _ _ _ _)
@@ -1766,10 +1765,10 @@ private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : E
           apply mc_bind (prim_mul_nat_eval (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64)))
             (scalar_ref_local_eval (scalarEnv_of_env (by simp [h137_val, u64Val])) (u64_scalar_valid hwords_lt64)) h3w_lt64) (u64_val_hasType h3w_lt64)
           apply mc_bind (prim_add_nat_eval (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64)))
-            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid h3w_lt64)) hbase_lt64) (u64_val_hasType hbase_lt64)
+            (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid h3w_lt64)) hbase_lt64) (u64_val_hasType hbase_lt64)
           apply mc_call (mapM_eval5 (ref_local_eval (by simp [env_set_ne, h1]) (ptr_val_valid _ _ _ _))
             (ref_local_eval (by simp [env_set_ne, h3]) (ptr_val_valid _ _ _ _))
-            (ref_local_eval (by simp [env_set_self, u64Val, baseCost]) (u64_val_valid hbase_lt64))
+            (ref_local_eval (by simp [env_set_self, u64Val]) (u64_val_valid hbase_lt64))
             (ref_local_eval (by simp [env_set_ne, h126]) (u256_val_valid dst))
             (ref_local_eval (by simp [env_set_ne, h136]) (u256_val_valid sz))) hstepsC (u8_val_hasType (by decide))
           apply mc_block
@@ -1801,10 +1800,10 @@ private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : E
             apply mc_bind (prim_mul_nat_eval (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64)))
               (scalar_ref_local_eval (scalarEnv_of_env (by simp [h137_val, u64Val])) (u64_scalar_valid hwords_lt64)) h3w_lt64) (u64_val_hasType h3w_lt64)
             apply mc_bind (prim_add_nat_eval (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64)))
-              (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid h3w_lt64)) hbase_lt64) (u64_val_hasType hbase_lt64)
+              (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid h3w_lt64)) hbase_lt64) (u64_val_hasType hbase_lt64)
             apply mc_call (mapM_eval5 (ref_local_eval (by simp [env_set_ne, h1]) (ptr_val_valid _ _ _ _))
               (ref_local_eval (by simp [env_set_ne, h3]) (ptr_val_valid _ _ _ _))
-              (ref_local_eval (by simp [env_set_self, u64Val, baseCost]) (u64_val_valid hbase_lt64))
+              (ref_local_eval (by simp [env_set_self, u64Val]) (u64_val_valid hbase_lt64))
               (ref_local_eval (by simp [env_set_ne, h126]) (u256_val_valid dst))
               (ref_local_eval (by simp [env_set_ne, h136]) (u256_val_valid sz))) hstepsC (u8_val_hasType (by decide))
             apply mc_block
@@ -1869,10 +1868,10 @@ private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : E
               apply mc_bind (prim_mul_nat_eval (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64)))
                 (scalar_ref_local_eval (scalarEnv_of_env (by simp [h137_val, u64Val])) (u64_scalar_valid hwords_lt64)) h3w_lt64) (u64_val_hasType h3w_lt64)
               apply mc_bind (prim_add_nat_eval (scalar_ref_const_eval (u64_scalar_valid (by omega : 3 < 2 ^ 64)))
-                (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self, u64Val])) (u64_scalar_valid h3w_lt64)) hbase_lt64) (u64_val_hasType hbase_lt64)
+                (scalar_ref_local_eval (scalarEnv_of_env (by simp [env_set_self])) (u64_scalar_valid h3w_lt64)) hbase_lt64) (u64_val_hasType hbase_lt64)
               apply mc_call (mapM_eval5 (ref_local_eval (by simp [env_set_ne, h1]) (ptr_val_valid _ _ _ _))
                 (ref_local_eval (by simp [env_set_ne, h3]) (ptr_val_valid _ _ _ _))
-                (ref_local_eval (by simp [env_set_self, u64Val, baseCost]) (u64_val_valid hbase_lt64))
+                (ref_local_eval (by simp [env_set_self, u64Val]) (u64_val_valid hbase_lt64))
                 (ref_local_eval (by simp [env_set_ne, h126]) (u256_val_valid dst))
                 (ref_local_eval (by simp [env_set_ne, h136]) (u256_val_valid sz))) hstepsC (u8_val_hasType (by decide))
               apply mc_block
@@ -2009,7 +2008,7 @@ private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : E
                     rw [hslice_sz, hext_sz]; exact extendMemory_single_covers e.memory.size dst sz hrel.memAligned h0
                   rw [byteAt_memoryWrite extMem dst.toNat writtenSlice hcov i (by rw [hext_sz]; exact hi), hslice_sz]
                   by_cases hin : dst.toNat ≤ i ∧ i < dst.toNat + sz.toNat
-                  · simp only [hin, ↓reduceIte]; exact hslice_byte (i - dst.toNat) (by omega)
+                  · simp only [hin]; exact hslice_byte (i - dst.toNat) (by omega)
                   · simp only [hin, ↓reduceIte]
               -- Helper: finish binds 222..230 + ret 0 from any state `stM` matching `finalMem`
               have finish_from_stM : ∀ (stM : State) (e188 : MemoryAir.Env),
@@ -2248,7 +2247,7 @@ private theorem stepDataOps_copy_core (st stP : State) (b : FrameBuffers) (e : E
                   have hmemEqM : ∀ i < newLen, Memory.load stM (memBytePtr b i) = .ok (u8Val (byteAt finalMem i).toNat) := by
                     intro i hi; rw [hfinal_byte i hi]
                     by_cases hin : dst.toNat ≤ i ∧ i < dst.toNat + sz.toNat
-                    · simp only [hin, ↓reduceIte]
+                    · simp only [hin]
                       have heqi : dst.toNat + (i - dst.toNat) = i := by omega
                       simpa [memBytePtr, heqi] using hwrM (i - dst.toNat) (by omega)
                     · simp only [hin, ↓reduceIte]

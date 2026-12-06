@@ -569,7 +569,6 @@ theorem stack_push_xor_eq_ethlib (state after : State) (topPtr immPtr : Value) (
 
 /-! ## 4. Bytecode JUMPDEST Scanner Loop vs `EthLib.Execution.Evm.validJumpDestinations` -/
 
-set_option maxRecDepth 8192 in
 private theorem decode_step_all_bytes :
     (List.range 256).all (fun v =>
       (match EthLib.Execution.Evm.Op.decode (UInt8.ofNat v) with

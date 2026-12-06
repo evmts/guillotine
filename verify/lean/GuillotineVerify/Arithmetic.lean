@@ -1,10 +1,6 @@
-import Std.Tactic.BVDecide
+import Std
 
 namespace GuillotineVerify.Arithmetic
-
--- The Boolean simp sets below are deliberately broad so the proofs do not depend on
--- the exact normal form of `BitVec.getLsbD_not` in a given Lean release.
-set_option linter.unusedSimpArgs false
 
 abbrev Word := BitVec 256
 
@@ -18,7 +14,7 @@ private theorem expByteLoop_le_iff (x n : Nat) : expByteLoop x ≤ n ↔ x < 256
   induction n generalizing x with
   | zero =>
     rw [expByteLoop]
-    split <;> simp_all <;> omega
+    split <;> simp_all
   | succ n ih =>
     rw [expByteLoop]
     split
@@ -145,27 +141,27 @@ private theorem signextendShift (value : Word) (b : Nat) (hb : b < 256) :
     simp only [show 255 - b + i < 256 by omega, show ¬ 255 - b + i < 255 - b by omega,
       decide_true, decide_false, Bool.not_false, Bool.true_and, Nat.add_sub_cancel_left]
   by_cases low : i ≤ b
-  · rw [if_pos (show 255 - b + i < 256 by omega), shifted low]
+  · rw [ite_eq_left (show 255 - b + i < 256 by omega), shifted low]
     by_cases eq : i = b
     · rw [eq]
-      cases hv : value.getLsbD b <;>
-        simp only [hv, eq_self, Bool.false_eq_true, if_true, if_false, BitVec.getLsbD_and,
-          BitVec.getLsbD_or, BitVec.getLsbD_not, maskBit, hb, Nat.lt_irrefl, decide_true,
-          decide_false, Bool.and_true, Bool.true_and, Bool.and_false, Bool.false_and,
-          Bool.or_true, Bool.true_or, Bool.or_false, Bool.false_or, Bool.not_true, Bool.not_false]
+      cases hv : value.getLsbD b
+      · simp only [hv, Bool.false_eq_true, ite_false, BitVec.getLsbD_and, maskBit,
+          Nat.lt_irrefl, decide_false, Bool.false_and]
+      · simp only [hv, ite_true, BitVec.getLsbD_or, BitVec.getLsbD_not, maskBit,
+          hb, decide_true, Nat.lt_irrefl, decide_false, Bool.not_false, Bool.true_or]
     · have below : i < b := by omega
-      cases hv : value.getLsbD b <;>
-        simp only [hv, eq_self, Bool.false_eq_true, if_true, if_false, BitVec.getLsbD_and,
-          BitVec.getLsbD_or, BitVec.getLsbD_not, maskBit, hi, below, decide_true,
-          decide_false, Bool.and_true, Bool.true_and, Bool.and_false, Bool.false_and,
-          Bool.or_true, Bool.true_or, Bool.or_false, Bool.false_or, Bool.not_true, Bool.not_false]
-  · rw [if_neg (show ¬ 255 - b + i < 256 by omega)]
+      cases hv : value.getLsbD b
+      · simp only [Bool.false_eq_true, ite_false, BitVec.getLsbD_and, maskBit,
+          below, decide_true, Bool.and_true]
+      · simp only [ite_true, BitVec.getLsbD_or, BitVec.getLsbD_not, maskBit,
+          hi, below, decide_true, Bool.not_true, Bool.and_false, Bool.or_false]
+  · rw [ite_eq_right (show ¬ 255 - b + i < 256 by omega)]
     have above : ¬ i < b := by omega
-    cases hv : value.getLsbD b <;>
-      simp only [hv, eq_self, Bool.false_eq_true, if_true, if_false, BitVec.getLsbD_and,
-        BitVec.getLsbD_or, BitVec.getLsbD_not, maskBit, hi, above, decide_true,
-        decide_false, Bool.and_true, Bool.true_and, Bool.and_false, Bool.false_and,
-        Bool.or_true, Bool.true_or, Bool.or_false, Bool.false_or, Bool.not_true, Bool.not_false]
+    cases hv : value.getLsbD b
+    · simp only [Bool.false_eq_true, ite_false, BitVec.getLsbD_and, maskBit,
+        above, decide_false, Bool.and_false]
+    · simp only [ite_true, BitVec.getLsbD_or, BitVec.getLsbD_not, maskBit,
+        hi, above, decide_true, decide_false, Bool.not_false, Bool.and_true, Bool.or_true]
 
 theorem signextendFast_eq_ref (ext value : Word) : signextendFast ext value = signextendRef ext value := by
   unfold signextendFast signextendRef
@@ -196,18 +192,35 @@ def sarFast (shift value : Word) : Word :=
 
 private theorem sar_at_sign (v : BitVec 256) :
     v.sshiftRight 255 = if v.msb then BitVec.allOnes 256 else 0 := by
-  bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_sshiftRight]
+  have hout : ¬ (256 ≤ i) := by omega
+  simp only [hout, decide_false, Bool.not_false, Bool.true_and]
+  by_cases h0 : i = 0
+  · subst h0
+    have hmsb : v.getLsbD 255 = v.msb := (BitVec.msb_eq_getLsbD_last (x := v)).symm
+    cases hv : v.msb
+    · simp only [hv, Bool.false_eq_true, ite_false, hmsb]
+      simp
+    · simp only [hv, ite_true, hmsb, BitVec.getLsbD_allOnes, hi, decide_true]
+      simp
+  · have hge : ¬ (255 + i < 256) := by omega
+    cases hv : v.msb
+    · simp only [hge, ite_false, Bool.false_eq_true]
+      simp
+    · simp only [hge, ite_false, ite_true, BitVec.getLsbD_allOnes, hi, decide_true]
 
 theorem sarFast_eq_ref (shift value : Word) : sarFast shift value = sarRef shift value := by
   unfold sarFast sarRef
   by_cases big : 256 ≤ shift.toNat
-  · rw [if_pos big, if_pos (show 255 ≤ shift.toNat by omega)]
+  · rw [ite_eq_left big, ite_eq_left (show 255 ≤ shift.toNat by omega)]
     exact sar_at_sign value
-  · rw [if_neg big]
+  · rw [ite_eq_right big]
     by_cases last : 255 ≤ shift.toNat
-    · rw [if_pos last, show shift.toNat = 255 by omega]
+    · rw [ite_eq_left last, show shift.toNat = 255 by omega]
       rfl
-    · rw [if_neg last, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]
+    · rw [ite_eq_right last, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega)]
 
 def byteRef (index value : Word) : Word :=
   if index.toNat ≥ 32 then 0 else (value >>> ((31 - index.toNat) * 8)) &&& 0xFF
@@ -248,11 +261,32 @@ def signedAbs (x : Word) : Word := if x.msb then -x else x
 
 private theorem signWord (x : BitVec 256) :
     x >>> 255 = if x.msb then 1 else 0 := by
-  bv_decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_ushiftRight]
+  by_cases h0 : i = 0
+  · subst h0
+    have hmsb : x.getLsbD 255 = x.msb := (BitVec.msb_eq_getLsbD_last (x := x)).symm
+    cases hx : x.msb
+    · simp only [Nat.add_zero, hmsb, hx, Bool.false_eq_true, ite_false]
+      simp
+    · simp only [Nat.add_zero, hmsb, hx, ite_true]
+      rfl
+  · have hoob : x.getLsbD (255 + i) = false := BitVec.getLsbD_of_ge x (255 + i) (by omega)
+    have h1 : (1 : BitVec 256).getLsbD i = false := by
+      rw [← BitVec.testBit_toNat]
+      change Nat.testBit 1 i = false
+      exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 1 < 2 ^ 1)
+        (Nat.pow_le_pow_right (by decide) (by omega)))
+    cases hx : x.msb
+    · simp only [hoob, Bool.false_eq_true, ite_false]
+      simp
+    · simp only [hoob, ite_true, h1]
 
 private theorem applyNegativeMask (x : BitVec 256) :
     (x ^^^ BitVec.allOnes 256) - BitVec.allOnes 256 = -x := by
-  bv_decide
+  have hall : -(BitVec.allOnes 256) = 1#256 := by decide
+  rw [BitVec.xor_allOnes, BitVec.sub_eq_add_neg, hall, BitVec.neg_eq_not_add]
 
 theorem absTwoComp_eq_abs (x : Word) : absTwoComp x = signedAbs x := by
   unfold absTwoComp signedAbs
@@ -302,8 +336,8 @@ theorem smodFast_eq_ref (top second : Word) : smodFast top second = smodRef top 
       cases second.msb
       · exact hz
       · exact fun hn => hz (BitVec.neg_eq_zero_iff.mp hn)
-    rw [smodFast, smodFromUnsignedRem, wrappingRem, if_neg absNonzero, signWord,
-      absTwoComp_eq_abs, absTwoComp_eq_abs, smodRef, if_neg hz, BitVec.srem_eq]
+    rw [smodFast, smodFromUnsignedRem, wrappingRem, ite_eq_right absNonzero, signWord,
+      absTwoComp_eq_abs, absTwoComp_eq_abs, smodRef, ite_eq_right hz, BitVec.srem_eq]
     unfold signedAbs
     cases top.msb <;> cases second.msb <;> first | rfl | apply applyNegativeMask | simp
 

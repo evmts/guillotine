@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 
 namespace GuillotineVerify.Bitwise
 
@@ -30,14 +30,24 @@ def evmGt (a b : Word) : Word := if b < a then 1#256 else 0#256
 def mask160Limbs (x : Word) : Word :=
   (x.extractLsb' 0 160).zeroExtend 256
 
+@[simp]
+theorem getLsbD_mask160 (i : Nat) : mask160.getLsbD i = decide (i < 160) := by
+  have hnat : mask160.toNat = 2 ^ 160 - 1 := by decide
+  rw [← BitVec.testBit_toNat, hnat]
+  exact Nat.testBit_two_pow_sub_one 160 i
+
 theorem mask160Limbs_eq_and (x : Word) :
     mask160Limbs x = x &&& mask160 := by
-  unfold mask160Limbs mask160
-  bv_decide
+  unfold mask160Limbs
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.zeroExtend, BitVec.getLsbD_setWidth, BitVec.getLsbD_extractLsb',
+    BitVec.getLsbD_and, getLsbD_mask160, hi, decide_true, Bool.true_and, Nat.zero_add]
+  by_cases h160 : i < 160 <;> simp [h160]
 
 theorem and_mask160_idempotent (x : Word) :
     (x &&& mask160) &&& mask160 = x &&& mask160 := by
-  unfold mask160; bv_decide
+  rw [BitVec.and_assoc, BitVec.and_self]
 
 theorem evmShl_zero_shift (val : Word) : evmShl 0#256 val = val := by
   unfold evmShl; simp
@@ -69,25 +79,34 @@ theorem push1_shr_fast_eq_spec (s : BitVec 8) (val : Word) :
   have hge : ¬ (256 ≤ s.toNat) := by omega
   simp [BitVec.zeroExtend, BitVec.toNat_setWidth, Nat.mod_eq_of_lt (show s.toNat < 2^256 by omega), hge]
 
-theorem xor_self_zero (x : Word) : x ^^^ x = 0#256 := by bv_decide
-theorem xor_involution (x y : Word) : (x ^^^ y) ^^^ y = x := by bv_decide
-theorem not_not_eq (x : Word) : ~~~(~~~x) = x := by bv_decide
-theorem de_morgan_and (x y : Word) : ~~~(x &&& y) = ~~~x ||| ~~~y := by bv_decide
-theorem de_morgan_or (x y : Word) : ~~~(x ||| y) = ~~~x &&& ~~~y := by bv_decide
-theorem add_sub_cancel (x y : Word) : (x + y) - y = x := by bv_decide
-theorem sub_add_cancel (x y : Word) : (x - y) + y = x := by bv_decide
-theorem neg_eq_not_add_one (x : Word) : -x = ~~~x + 1#256 := by bv_decide
+theorem xor_self_zero (x : Word) : x ^^^ x = 0#256 := BitVec.xor_self
+theorem xor_involution (x y : Word) : (x ^^^ y) ^^^ y = x := by
+  rw [BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+theorem not_not_eq (x : Word) : ~~~(~~~x) = x := BitVec.not_not
+theorem de_morgan_and (x y : Word) : ~~~(x &&& y) = ~~~x ||| ~~~y := BitVec.not_and
+theorem de_morgan_or (x y : Word) : ~~~(x ||| y) = ~~~x &&& ~~~y := BitVec.not_or
+theorem add_sub_cancel (x y : Word) : (x + y) - y = x := BitVec.add_sub_cancel x y
+theorem sub_add_cancel (x y : Word) : (x - y) + y = x := BitVec.sub_add_cancel x y
+theorem neg_eq_not_add_one (x : Word) : -x = ~~~x + 1#256 := BitVec.neg_eq_not_add x
 
 theorem evmEq_symm (a b : Word) : evmEq a b = evmEq b a := by
-  unfold evmEq; bv_decide
+  unfold evmEq
+  by_cases h : a = b
+  · subst h; simp
+  · have hne : b ≠ a := Ne.symm h
+    simp [h, hne]
 
 theorem evmEq_refl (a : Word) : evmEq a a = 1#256 := by
-  unfold evmEq; bv_decide
+  unfold evmEq; simp
 
 theorem evmGt_eq_lt_swap (a b : Word) : evmGt a b = evmLt b a := rfl
 
 theorem evmLt_irrefl (a : Word) : evmLt a a = 0#256 := by
-  unfold evmLt; bv_decide
+  unfold evmLt
+  have h : ¬ (a < a) := by
+    change ¬ (a.toNat < a.toNat)
+    omega
+  simp [h]
 
 theorem evmLt_gt_exclusive (a b : Word) :
     evmLt a b = 0#256 ∨ evmGt a b = 0#256 := by
@@ -105,21 +124,34 @@ theorem evmLt_gt_exclusive (a b : Word) :
 /-- Fused `EQ; ISZERO` equivalence with `a != b`. -/
 theorem evmIsZero_eq_iff_ne (a b : Word) :
     (evmIsZero (evmEq a b) != 0#256) = (a != b) := by
-  unfold evmIsZero evmEq; bv_decide
+  unfold evmIsZero evmEq
+  by_cases h : a = b <;> simp [h]
 
 /-- Fused `ISZERO; ISZERO` normalizes any word to `{0, 1}`. -/
 theorem evmIsZero_double (x : Word) :
     evmIsZero (evmIsZero x) = if x == 0#256 then 0#256 else 1#256 := by
-  unfold evmIsZero; bv_decide
+  unfold evmIsZero
+  by_cases h : x = 0#256 <;> simp [h]
 
 /-- `ISZERO` on an `LT` result equals `b ≤ a` (unsigned). -/
 theorem evmIsZero_lt_eq_ge (a b : Word) :
     (evmIsZero (evmLt a b) != 0#256) = (b ≤ a) := by
-  unfold evmIsZero evmLt; bv_decide
+  unfold evmIsZero evmLt
+  by_cases h : a < b
+  · have hle : ¬ (b ≤ a) := by
+      change ¬ (b.toNat ≤ a.toNat)
+      have h1 : a.toNat < b.toNat := h
+      omega
+    simp [h, hle]
+  · have hle : b ≤ a := by
+      change b.toNat ≤ a.toNat
+      have h1 : ¬ (a.toNat < b.toNat) := h
+      omega
+    simp [h, hle]
 
 /-- `ISZERO` on a `GT` result equals `a ≤ b` (unsigned). -/
 theorem evmIsZero_gt_eq_le (a b : Word) :
-    (evmIsZero (evmGt a b) != 0#256) = (a ≤ b) := by
-  unfold evmIsZero evmGt; bv_decide
+    (evmIsZero (evmGt a b) != 0#256) = (a ≤ b) :=
+  evmIsZero_lt_eq_ge b a
 
 end GuillotineVerify.Bitwise

@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Std
 import GuillotineVerify.Fusions
 
 namespace GuillotineVerify.Superinstructions
