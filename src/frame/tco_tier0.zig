@@ -21,8 +21,9 @@ const keccak_fast = @import("crypto").keccak_fast;
 const keccak_cache = @import("../instructions/keccak_cache.zig");
 
 /// Build the `preserve_none` TCO Tier 0 interpreter specialized for `Baseline`.
-/// When `single_block` is true, yields at basic-block boundaries back to
-/// `executeWithSchedule` instead of running whole frames or promoting.
+/// When `single_block` is true, it runs blocks on their first visit and yields to
+/// `executeWithSchedule` at the first block visited before, instead of running
+/// whole frames or promoting.
 pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime single_block: bool) type {
     return struct {
         const Word = FrameType.WordType;
@@ -62,6 +63,8 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             jd_bits: ?[*]const u8 = null,
             shared_jd: if (single_block) void else ?*baseline_mod.JumpDests = if (single_block) {} else null,
             schedule_jd: if (single_block) *baseline_mod.JumpDests else void = if (single_block) undefined else {},
+            /// The schedule whose blocks this frame visits (`single_block` only).
+            blocks: if (single_block) *Baseline.Blocks else void = if (single_block) undefined else {},
             scratch: std.mem.Allocator,
             allow_promote: bool = false,
             promoted: bool = false,
@@ -111,10 +114,33 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             return .stop;
         }
 
+        /// Leave the current block for the one entered at `next_off` (`single_block` only).
+        /// A block on its first visit runs on in this handler chain, with no return to
+        /// the driver; any other block yields to the driver, which publishes it or
+        /// runs it in Tier 1. The caller validated `next_off`
+        /// as a jump target when it is one.
+        inline fn enterBlock(ctx: *Context, next_off: usize, sp: [*]Word, gas: Gas, tos: Word) ExitCode {
+            if (next_off < ctx.code_len and ctx.blocks.noteFirstVisit(next_off)) {
+                var target = ctx.code_ptr + next_off;
+                var gas_after = gas;
+                if (target[0] == 0x5B) {
+                    gas_after -= jumpdest_gas;
+                    if (gas_after < 0) {
+                        @branchHint(.cold);
+                        flush(ctx, sp, 0, tos);
+                        return .out_of_gas;
+                    }
+                    target += 1;
+                }
+                return next(ctx, target, sp, gas_after, tos);
+            }
+            return yieldBlock(ctx, next_off, sp, gas, tos);
+        }
+
         inline fn nextAfterBlockOp(ctx: *Context, pc: [*]const u8, sp: [*]Word, gas: Gas, tos: Word) ExitCode {
             if (comptime single_block) {
                 const next_off = @intFromPtr(pc + 1) - @intFromPtr(ctx.code_ptr);
-                return yieldBlock(ctx, next_off, sp, gas, tos);
+                return enterBlock(ctx, next_off, sp, gas, tos);
             }
             return next(ctx, pc + 1, sp, gas, tos);
         }
@@ -217,7 +243,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             if (comptime single_block) {
                 if (op_table[op].ends_block) {
                     const next_off = @intFromPtr(pc + 1) - @intFromPtr(ctx.code_ptr);
-                    return yieldBlock(ctx, next_off, cur_sp, cur_gas, cur_sp[0]);
+                    return enterBlock(ctx, next_off, cur_sp, cur_gas, cur_sp[0]);
                 }
             }
             return next(ctx, pc + 1, cur_sp, cur_gas, cur_sp[0]);
@@ -282,7 +308,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             if (comptime single_block) {
                 if (info.ends_block) {
                     const next_off = @intFromPtr(pc + 1) - @intFromPtr(ctx.code_ptr);
-                    return yieldBlock(ctx, next_off, cur_sp, cur_gas, cur_sp[0]);
+                    return enterBlock(ctx, next_off, cur_sp, cur_gas, cur_sp[0]);
                 }
             }
             return next(ctx, pc + 1, cur_sp, cur_gas, cur_sp[0]);
@@ -1768,7 +1794,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                             flush(ctx, new_sp, gas, new_tos);
                             return .invalid_jump;
                         }
-                        return yieldBlock(ctx, target, new_sp, gas, new_tos);
+                        return enterBlock(ctx, target, new_sp, gas, new_tos);
                     }
                     const cur_pc = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
                     var looping = false;
@@ -1836,7 +1862,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 if ((t1 | t2 | t3) == 0 and t0 < ctx.code_len) {
                     const target: usize = @intCast(t0);
                     if (ctx.schedule_jd.contains(ctx.code_ptr[0..ctx.code_len], target)) {
-                        return yieldBlock(ctx, target, new_sp, gas, new_sp[0]);
+                        return enterBlock(ctx, target, new_sp, gas, new_sp[0]);
                     }
                 }
                 flush(ctx, new_sp, gas, new_sp[0]);
@@ -1984,7 +2010,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             const val: u64 = @intCast(gas);
             if (comptime single_block) {
                 const next_off = @intFromPtr(pc + 1) - @intFromPtr(ctx.code_ptr);
-                return yieldBlock(ctx, next_off, sp - 1, gas, val);
+                return enterBlock(ctx, next_off, sp - 1, gas, val);
             }
             return nextLimbs(ctx, pc + 1, sp - 1, gas, val, 0, 0, 0);
         }
@@ -2001,7 +2027,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
         ) callconv(handler_abi.handler_cc) ExitCode {
             if (comptime single_block) {
                 const cur_off = @intFromPtr(pc) - @intFromPtr(ctx.code_ptr);
-                return yieldBlock(ctx, cur_off, sp, gas_in, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
+                return enterBlock(ctx, cur_off, sp, gas_in, handler_abi.fromLimbs(Word, t0, t1, t2, t3));
             }
             const gas = gas_in - jumpdest_gas;
             if (gas < 0) {
@@ -2602,7 +2628,8 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             );
         }
 
-        /// Execute one Visit #1 basic block starting at `start_pc` in `single_block` mode.
+        /// Execute the Visit #1 basic block starting at `start_pc` in `single_block`
+        /// mode, and every block after it that is on its first visit too.
         pub fn runBlock(ctx: *Context, start_pc: usize) ExitCode {
             ctx.yielded = false;
             var pc_off = start_pc;
@@ -2717,4 +2744,95 @@ test "TcoTier0 exact 1024 stack boundary, underflow, invalid jump, and OOG match
         try testing.expectEqual(r1.gas_left, r0.gas_left);
         try testing.expectEqualSlices(u8, r1.output, r0.output);
     }
+}
+
+test "Tier 0 call admission and block continuation match Tier 1 on every call" {
+    const allocator = std.testing.allocator;
+    const testing = std.testing;
+    const primitives = @import("voltaire");
+    const Database = @import("../storage/database.zig").Database;
+    const BlockInfo = @import("../block/block_info.zig").BlockInfo(.{});
+    const TransactionContext = @import("../block/transaction_context.zig").TransactionContext;
+
+    const T0Evm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = true, .enable_fusion = true });
+    const T1Evm = @import("../evm.zig").Evm(.{ .enable_cold_tier0 = false, .enable_fusion = false });
+
+    const caller = primitives.Address{ .bytes = [_]u8{0x10} ++ @as([19]u8, @splat(0)) };
+    const contract = primitives.Address{ .bytes = [_]u8{0x20} ++ @as([19]u8, @splat(0)) };
+
+    // Branchy code without a loop: calldata word 0 picks the path. Blocks end at
+    // JUMPI (both ways), GAS, SSTORE, a fall into a JUMPDEST and a dynamic JUMP.
+    const code = [_]u8{
+        0x5f, 0x35, // PUSH0; CALLDATALOAD
+        0x80, 0x60, 0x0e, 0x57, // DUP1; PUSH1 14; JUMPI
+        0x5a, 0x50, // GAS; POP
+        0x60, 0x01, 0x5f, 0x55, // PUSH1 1; PUSH0; SSTORE
+        0x60, 0x14, // PUSH1 20
+        0x5b, // JUMPDEST (PC 14): from the JUMPI with x on top, by falling with 20 on top
+        0x60, 0x18, 0x56, // PUSH1 24; JUMP
+        0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, // unreachable
+        0x5b, // JUMPDEST (PC 24)
+        0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, // MSTORE(0, top); RETURN(0, 32)
+    };
+
+    const block_info = BlockInfo{
+        .chain_id = 1,
+        .number = 1,
+        .timestamp = 1_800_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 0,
+        .prev_randao = @splat(0),
+    };
+    const tx_ctx = TransactionContext{
+        .gas_limit = 100_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var db0 = Database.init(allocator);
+    defer db0.deinit();
+    var db1 = Database.init(allocator);
+    defer db1.deinit();
+    for ([_]*Database{ &db0, &db1 }) |db| {
+        const h = try db.set_code(&code);
+        try db.set_account(
+            contract.bytes,
+            .{ .balance = 0, .nonce = 1, .code_hash = h, .storage_root = @splat(0) },
+        );
+        try db.set_account(
+            caller.bytes,
+            .{ .balance = 1_000_000, .nonce = 0, .code_hash = @splat(0), .storage_root = @splat(0) },
+        );
+    }
+    var vm0 = try T0Evm.init(allocator, &db0, block_info, tx_ctx, 0, caller);
+    defer vm0.deinit();
+    var vm1 = try T1Evm.init(allocator, &db1, block_info, tx_ctx, 0, caller);
+    defer vm1.deinit();
+
+    const admit = T0Evm.Baseline.Blocks.tier0_admit_calls;
+    try testing.expect(admit > 0);
+    // Two uncached calls, `admit` calls in pure Tier 0 on the cached schedule, a
+    // call that visits every block once, and calls that publish and run Tier 1.
+    const calls = 2 + @as(usize, admit) + 6;
+    var published_at: ?usize = null;
+    for (0..calls) |call| {
+        // Alternate the path; gas 2_300 runs out inside the SSTORE path.
+        var input: [32]u8 = @splat(0);
+        input[31] = @intCast(call % 2);
+        const gas: u64 = if (call % 5 == 4) 2_300 else 90_000;
+        var r0 = vm0.call(.{ .call = .{ .caller = caller, .to = contract, .value = 0, .input = &input, .gas = gas } });
+        defer r0.deinit(allocator);
+        var r1 = vm1.call(.{ .call = .{ .caller = caller, .to = contract, .value = 0, .input = &input, .gas = gas } });
+        defer r1.deinit(allocator);
+        try testing.expectEqual(r1.success, r0.success);
+        try testing.expectEqual(r1.gas_left, r0.gas_left);
+        try testing.expectEqualSlices(u8, r1.output, r0.output);
+        if (published_at == null and vm0.dispatch_cache.blockStats().ready_blocks != 0) published_at = call;
+    }
+    // No block is published while the code's first calls stay in pure Tier 0.
+    try testing.expect(published_at != null);
+    try testing.expect(published_at.? >= 1 + @as(usize, admit));
 }

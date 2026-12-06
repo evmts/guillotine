@@ -196,6 +196,17 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         published_items: usize = 0,
         /// Bytes of bitmaps, table and chunks the schedule holds.
         retained: usize,
+        /// Calls `admitTier0Call` kept in pure Tier 0 so far.
+        tier0_calls: u8 = 0,
+
+        /// Calls of a cached code that run in pure Tier 0, sharing the schedule's
+        /// JUMPDEST bitmap, before a call may visit and publish blocks. Deriving a
+        /// block costs about as much as interpreting it twenty times, so code a
+        /// transaction calls a few times is cheaper left unpublished; a loop that
+        /// repeats inside one call still promotes at once. Zero where the EVM's
+        /// dispatch cache already defers Tier 1 itself (`tier1_admit_calls` there).
+        pub const tier0_admit_calls: u8 = if (@hasDecl(FrameType.Evm, "DispatchCache") and
+            FrameType.Evm.DispatchCache.max_entries >= 1024) 0 else 8;
 
         pub fn init(allocator: std.mem.Allocator, code_len: usize) Error!Self {
             if (code_len >= empty_pc) return error.AnalysisInvariant;
@@ -354,6 +365,28 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
                 return null;
             }
             return self.revisit(scratch, code, pc);
+        }
+
+        /// True when this call of the code should stay in pure Tier 0: nothing is
+        /// published yet and fewer than `tier0_admit_calls` calls have. Counts the call.
+        pub inline fn admitTier0Call(self: *Self) bool {
+            if (self.ready != 0 or self.tier0_calls >= tier0_admit_calls) return false;
+            self.tier0_calls += 1;
+            return true;
+        }
+
+        /// Record the first visit of the block entered at `pc` for a caller that
+        /// interprets it in Tier 0 without `visit`. True when this visit is the
+        /// block's first, so the block is not published and Tier 0 runs it. False
+        /// when the block was visited before, or the visit bitmap is not allocated
+        /// yet: `visit` then decides.
+        pub inline fn noteFirstVisit(self: *Self, pc: usize) bool {
+            if (self.seen.len == 0) return false;
+            const byte = &self.seen[pc >> 3];
+            const mask = @as(u8, 1) << @as(u3, @intCast(pc & 7));
+            if (byte.* & mask != 0) return false;
+            byte.* |= mask;
+            return true;
         }
 
         /// Publish `pc` immediately (used after OSR promotion from a loop already hot in Tier 0).
@@ -858,6 +891,64 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             return .other;
         }
     };
+}
+
+test "BlockSchedule keeps the first calls of a code in Tier 0 until a block is published" {
+    const allocator = std.testing.allocator;
+    const EvmType = @import("../evm.zig").Evm(.{});
+    const Schedule = EvmType.Baseline.Blocks;
+
+    // Bytecode: PUSH1 0x04 JUMP INVALID JUMPDEST STOP
+    const code = [_]u8{ 0x60, 0x04, 0x56, 0xfe, 0x5b, 0x00 };
+    var sched = try Schedule.init(allocator, code.len);
+    defer sched.deinit();
+    var scratch = Schedule.Scratch.init(allocator);
+    defer scratch.deinit();
+
+    // The default EVM has a small dispatch cache, which does not defer Tier 1 itself.
+    try std.testing.expect(Schedule.tier0_admit_calls > 0);
+    var admitted: usize = 0;
+    while (sched.admitTier0Call()) admitted += 1;
+    try std.testing.expectEqual(@as(usize, Schedule.tier0_admit_calls), admitted);
+    try std.testing.expect(!sched.admitTier0Call());
+    try std.testing.expectEqual(@as(u32, 0), sched.readyCount());
+
+    // A schedule with a published block (a loop promoted it) admits no Tier 0 call.
+    var promoted = try Schedule.init(allocator, code.len);
+    defer promoted.deinit();
+    try std.testing.expect(promoted.admitTier0Call());
+    try std.testing.expect(try promoted.visitEager(&scratch, &code, 4) != null);
+    try std.testing.expect(!promoted.admitTier0Call());
+    try std.testing.expectEqual(@as(u8, 1), promoted.tier0_calls);
+}
+
+test "BlockSchedule noteFirstVisit records exactly the visit that visit would" {
+    const allocator = std.testing.allocator;
+    const EvmType = @import("../evm.zig").Evm(.{});
+    const Schedule = EvmType.Baseline.Blocks;
+
+    const code = [_]u8{ 0x60, 0x04, 0x56, 0xfe, 0x5b, 0x00 };
+    var sched = try Schedule.init(allocator, code.len);
+    defer sched.deinit();
+    var scratch = Schedule.Scratch.init(allocator);
+    defer scratch.deinit();
+
+    // Without the visit bitmap nothing is recorded: `visit` allocates it and decides.
+    try std.testing.expect(!sched.noteFirstVisit(4));
+    try std.testing.expectEqual(@as(usize, 0), sched.seenCount());
+    try std.testing.expect(try sched.visit(&scratch, &code, 0) == null);
+
+    // A first visit is recorded once; the block is then due at its next `visit`.
+    try std.testing.expect(sched.noteFirstVisit(4));
+    try std.testing.expectEqual(@as(usize, 2), sched.seenCount());
+    try std.testing.expect(!sched.noteFirstVisit(4));
+    try std.testing.expect(!sched.noteFirstVisit(0));
+    try std.testing.expectEqual(@as(u32, 0), sched.readyCount());
+    const head = try sched.visit(&scratch, &code, 4);
+    try std.testing.expect(head != null);
+    try std.testing.expectEqual(head, sched.readyJumpTarget(4));
+    // A published block is never a first visit.
+    try std.testing.expect(!sched.noteFirstVisit(4));
 }
 
 test "BlockSchedule init, visit, visitEager, jump target lookup, and exit clearing" {

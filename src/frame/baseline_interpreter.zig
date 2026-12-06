@@ -6,9 +6,10 @@
 //!
 //! Unseen cold calls execute in `tco_tier0.zig` — a `preserve_none` tail-call (TCO)
 //! interpreter with top-of-stack cached in registers and lazy JUMPDEST validation —
-//! without allocating a `BlockSchedule`. When a single backward-jump target loops 6+
-//! times (or a contract reaches the cache admission threshold), execution promotes
-//! into `BlockSchedule` (`executeWithSchedule`), which publishes hot blocks into Tier 1.
+//! without allocating a `BlockSchedule`. When one backward jump repeats
+//! (`ColdJumpState.noteBackJump`), or a cached code has been called
+//! `Blocks.tier0_admit_calls` times, execution moves into `BlockSchedule`
+//! (`executeWithSchedule`), which publishes hot blocks into Tier 1.
 const std = @import("std");
 const invariant = @import("../internal/invariant.zig");
 const opcode_data = @import("../opcodes/opcode_data.zig");
@@ -513,17 +514,27 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             scratch: std.mem.Allocator,
             has_sentinel: bool,
         ) Outcome {
-            if (blocks) |schedule| return executeWithSchedule(
-                frame,
-                code,
-                schedule,
-                emit,
-                scratch,
-                null,
-                0,
-                false,
-                has_sentinel,
-            );
+            if (blocks) |schedule| {
+                if (schedule.admitTier0Call()) return executeColdWithSchedule(
+                    frame,
+                    code,
+                    schedule,
+                    emit,
+                    scratch,
+                    has_sentinel,
+                );
+                return executeWithSchedule(
+                    frame,
+                    code,
+                    schedule,
+                    emit,
+                    scratch,
+                    null,
+                    0,
+                    false,
+                    has_sentinel,
+                );
+            }
             return executePureTier0(
                 frame,
                 code,
@@ -714,7 +725,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
         };
 
         /// Execute an unseen cold call in `preserve_none` TCO Tier 0, promoting into
-        /// `executeWithSchedule` only if a single backward-jump target loops 6+ times.
+        /// `executeWithSchedule` only once one backward jump has repeated
+        /// (`ColdJumpState.noteBackJump`).
         fn executePureTier0(
             frame: *FrameType,
             code: []const u8,
@@ -791,7 +803,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
 
         /// Tier 0 + Tier 1 block-schedule driver. Published blocks run in Tier 1;
         /// Visit #1 of any unpublished block runs once in `TcoBlock` (`preserve_none`
-        /// single-block Tier 0) before Visit #2 publishes and links it into Tier 1.
+        /// Tier 0, which runs on through further first-visit blocks) before Visit #2
+        /// publishes and links it into Tier 1.
         fn executeWithSchedule(
             frame: *FrameType,
             code: []const u8,
@@ -819,6 +832,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                 .code_ptr = safe_code.ptr,
                 .code_len = code_len,
                 .schedule_jd = &schedule.jumpdests,
+                .blocks = schedule,
                 .scratch = scratch,
                 .bridge = .{ .{ .opcode_handler = &landing }, .{ .opcode_handler = &landing } },
             };
