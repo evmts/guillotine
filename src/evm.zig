@@ -48,10 +48,52 @@ const call_result_module = @import("frame/call_result.zig");
 const call_params_module = @import("frame/call_params.zig");
 const handler_abi = @import("preprocessor/handler_abi.zig");
 
-/// Per-thread free list of page-aligned EVM frame stack chunks (`8 × [1025]u256`).
-/// Reusing mapped chunks across short-lived `Evm` instances eliminates repeated
-/// `mmap`/`munmap` syscalls and minor page faults on cold deep call chains while
-/// freeing every cached chunk automatically on thread exit via `pthread_key_create`.
+/// Number of slots in the direct-mapped warm storage slot cache (must be a power of two).
+const evm_warm_slots_bits: u6 = 8;
+const evm_warm_slots_len: usize = 1 << evm_warm_slots_bits;
+
+/// Entry in the per-EVM direct-mapped cache of warm storage slots (used by `SLOAD`/`SSTORE`).
+///
+/// Packed to exactly 128 bytes (2 cache lines, power-of-2 indexing stride) with database
+/// pointer identity tracked once on `Evm.warm_slots_db_ptr`. Entries are validated in O(1)
+/// against live `journal.version`, `access_list.version`, and non-zero `database.storage_epoch`
+/// so rollbacks or map rehashes never require clearing the cache table.
+pub const EvmWarmSlotEntry = struct {
+    /// 256-bit storage slot key.
+    slot: u256 = 0,
+    /// Transaction-start value of the slot (valid when `has_original` is true).
+    original_value: u256 = 0,
+    /// Journal version when this entry was populated (invalidated on revert/new tx).
+    journal_ver: u64 = 0,
+    /// Access-list version when this entry was populated (invalidated on frame revert).
+    access_ver: u64 = 0,
+    /// Database `storage_epoch` when `slot_ptr` was captured (`0` = invalid sentinel).
+    db_epoch: u64 = 0,
+    /// Database undo-snapshot version when this slot was last logged for rollback dedup.
+    undo_snapshot_ver: u64 = 0,
+    /// Direct pointer into `Database` storage cell, or `null` for an unallocated zero slot.
+    slot_ptr: ?*u256 = null,
+    /// Contract address owning this storage slot.
+    address: [20]u8 = @splat(0),
+    /// True if `original_value` holds the transaction-start value for EIP-2200/3529 gas rules.
+    has_original: bool = false,
+    /// True if this slot's original value has already been recorded in the journal.
+    original_recorded: bool = false,
+    /// True when `slot_ptr` lives in the active write layer and may be overwritten in place.
+    /// False for read-only base-layer pointers shadowed by an active ephemeral overlay.
+    writable: bool = false,
+    _pad: u8 = 0,
+
+    comptime {
+        if (@sizeOf(@This()) != 128) @compileError("WarmSlotEntry must stay 128 bytes (2 cache lines)");
+    }
+};
+
+/// Per-thread free list of page-aligned EVM frame stack chunks (`8 × [1025]u256`) and a
+/// single reusable 256-entry `EvmWarmSlotEntry` table (`32 KiB`). Reusing mapped buffers
+/// across short-lived `Evm` instances eliminates repeated `mmap`/`munmap` syscalls, minor
+/// page faults, and 256-line scrub loops on cold calls while freeing every cached buffer
+/// automatically on thread exit via `pthread_key_create`.
 const TlsStackCache = struct {
     const is_wasm = builtin.target.cpu.arch.isWasm();
     const supported = !is_wasm and builtin.target.os.tag != .freestanding;
@@ -76,9 +118,18 @@ const TlsStackCache = struct {
     };
     pub const Chunk = *align(64) [chunk_len]Entry;
 
+    pub const WarmSlotsTable = *[evm_warm_slots_len]EvmWarmSlotEntry;
+
+    pub const PoppedWarmSlots = struct {
+        table: WarmSlotsTable,
+        min_journal_ver: u64,
+    };
+
     const Bucket = struct {
         chunks: [max_chunks]Chunk = undefined,
         count: usize = 0,
+        warm_slots: ?WarmSlotsTable = null,
+        warm_slots_min_journal_ver: u64 = 1,
     };
 
     var cleanup_key_state: std.atomic.Value(u8) = .init(0);
@@ -89,6 +140,10 @@ const TlsStackCache = struct {
         const ptr = raw orelse return;
         const bucket: *Bucket = @ptrCast(@alignCast(ptr));
         if (thread_bucket == bucket) thread_bucket = null;
+        if (bucket.warm_slots) |ws| {
+            std.heap.page_allocator.destroy(ws);
+            bucket.warm_slots = null;
+        }
         for (bucket.chunks[0..bucket.count]) |chunk| {
             std.heap.page_allocator.free(chunk);
         }
@@ -149,6 +204,37 @@ const TlsStackCache = struct {
         std.heap.page_allocator.free(chunk);
     }
 
+    pub fn acquireWarmSlots() error{OutOfMemory}!PoppedWarmSlots {
+        if (thread_bucket) |bucket| {
+            if (bucket.warm_slots) |ws| {
+                bucket.warm_slots = null;
+                return .{ .table = ws, .min_journal_ver = bucket.warm_slots_min_journal_ver };
+            }
+        }
+        const ws = try std.heap.page_allocator.create([evm_warm_slots_len]EvmWarmSlotEntry);
+        for (ws) |*entry| entry.db_epoch = 0;
+        return .{ .table = ws, .min_journal_ver = 1 };
+    }
+
+    /// Return a TLS-owned warm-slot table for O(1) reuse by the next `Evm` on this thread.
+    /// Every entry written during the finished `Evm`'s lifetime had `journal_ver <= end_journal_ver`
+    /// unless `journal.version` wrapped `u64`, in which case we scrub `db_epoch = 0` once.
+    pub fn releaseWarmSlots(ws: WarmSlotsTable, start_journal_ver: u64, end_journal_ver: u64) void {
+        if (getOrCreateBucket()) |bucket| {
+            if (bucket.warm_slots == null) {
+                if (end_journal_ver >= start_journal_ver and end_journal_ver < std.math.maxInt(u64)) {
+                    bucket.warm_slots_min_journal_ver = end_journal_ver + 1;
+                } else {
+                    for (ws) |*entry| entry.db_epoch = 0;
+                    bucket.warm_slots_min_journal_ver = 1;
+                }
+                bucket.warm_slots = ws;
+                return;
+            }
+        }
+        std.heap.page_allocator.destroy(ws);
+    }
+
     pub fn deinitThread() void {
         const bucket = thread_bucket orelse return;
         thread_bucket = null;
@@ -156,6 +242,10 @@ const TlsStackCache = struct {
             if (cleanup_key_state.load(.acquire) == 2) {
                 _ = pthread_setspecific(cleanup_key, null);
             }
+        }
+        if (bucket.warm_slots) |ws| {
+            std.heap.page_allocator.destroy(ws);
+            bucket.warm_slots = null;
         }
         for (bucket.chunks[0..bucket.count]) |chunk| {
             std.heap.page_allocator.free(chunk);
@@ -174,39 +264,24 @@ pub fn Evm(config: EvmConfig) type {
     return struct {
         const Self = @This();
         /// Number of slots in the direct-mapped warm storage slot cache (must be a power of two).
-        pub const warm_slots_len = 64;
+        pub const warm_slots_bits: u6 = evm_warm_slots_bits;
+        pub const warm_slots_len: usize = evm_warm_slots_len;
+        pub const WarmSlotEntry = EvmWarmSlotEntry;
 
-        /// Entry in the per-EVM direct-mapped cache of warm storage slots (used by `SLOAD`/`SSTORE`).
-        ///
-        /// Entries are validated in O(1) against the live `journal.version`, `access_list.version`,
-        /// `database.storage_epoch`, and database pointer so rollbacks or map rehashes never require
-        /// clearing the cache table.
-        pub const WarmSlotEntry = struct {
-            /// Journal version when this entry was populated (invalidated on revert/new tx).
-            journal_ver: u64 = 0,
-            /// Access-list version when this entry was populated (invalidated on frame revert).
-            access_ver: u64 = 0,
-            /// Database `storage_epoch` when `slot_ptr` was captured (invalidated on slot-store rehash).
-            db_epoch: u64 = 0,
-            /// Pointer identity of the backing database that owns `slot_ptr`.
-            db_ptr: usize = 0,
-            /// Precomputed slot hash of `(address, slot)`.
-            hash: u64 = 0,
-            /// Contract address owning this storage slot.
-            address: [20]u8 = @splat(0),
-            /// True if `original_value` holds the transaction-start value for EIP-2200/3529 gas rules.
-            has_original: bool = false,
-            /// True if this slot's original value has already been recorded in the journal.
-            original_recorded: bool = false,
-            /// Database undo-snapshot version when this slot was last logged for rollback dedup.
-            undo_snapshot_ver: u64 = 0,
-            /// 256-bit storage slot key.
-            slot: u256 = 0,
-            /// Transaction-start value of the slot (valid when `has_original` is true).
-            original_value: u256 = 0,
-            /// Direct pointer into `Database` storage cell, or `null` for an unallocated zero slot.
-            slot_ptr: ?*u256 = null,
-        };
+        /// Fast 1-multiply Fibonacci bucket index for the per-EVM direct-mapped `warm_slots` cache.
+        /// Full `(address, slot)` equality is verified on every hit; `slot_hash.hash` is only needed on misses.
+        pub inline fn warmSlotIndex(address: [20]u8, slot: u256) usize {
+            const a0 = std.mem.readInt(u64, address[0..8], .little);
+            const a1 = std.mem.readInt(u64, address[8..16], .little);
+            const a2: u64 = std.mem.readInt(u32, address[16..20], .little);
+            const k0: u64 = @truncate(slot);
+            const k1: u64 = @truncate(slot >> 64);
+            const k2: u64 = @truncate(slot >> 128);
+            const k3: u64 = @truncate(slot >> 192);
+            const mix = ((k0 +% (k1 << 1) +% (k2 << 2) +% (k3 << 3)) ^ a0 ^ a1 ^ a2) *% 0x9e3779b97f4a7c15;
+            const shift: u6 = @intCast(64 - @as(u7, warm_slots_bits));
+            return @as(usize, @intCast(mix >> shift));
+        }
         pub const Db = config.DatabaseType;
         pub const Inspector = config.InspectorType;
         pub const RuntimePrecompileOverride = @import("evm_config.zig").RuntimePrecompileOverride;
@@ -373,7 +448,12 @@ pub fn Evm(config: EvmConfig) type {
         /// Gas refund counter for SSTORE operations
         gas_refund_counter: u64,
         warm_slots: ?*[warm_slots_len]WarmSlotEntry = null,
-        // 8 bytes
+        /// Pointer identity of the database that owns live pointers in `warm_slots`.
+        warm_slots_db_ptr: usize = 0,
+        /// `journal.version` when `warm_slots` was acquired (detects u64 wrap before TLS reuse).
+        warm_slots_start_journal_ver: u64 = 0,
+        /// True when `warm_slots` is borrowed from `TlsStackCache` (page_allocator-owned).
+        warm_slots_from_tls: bool = false,
 
         // Cache line 3+ - STATE TRACKING: Transaction-level state changes
         /// Journal for tracking state changes and snapshots
@@ -563,6 +643,9 @@ pub fn Evm(config: EvmConfig) type {
             self.tx_sender_nonce_incremented = false;
             self.gas_refund_counter = 0;
             self.warm_slots = null;
+            self.warm_slots_db_ptr = 0;
+            self.warm_slots_start_journal_ver = 0;
+            self.warm_slots_from_tls = false;
             self.journal = journal;
             self.logs = .empty;
             self.log_topics = .empty;
@@ -888,15 +971,55 @@ pub fn Evm(config: EvmConfig) type {
         /// MUST be called to prevent memory leaks. The EVM instance
         /// is invalid after calling deinit and must not be used.
         pub fn getOrCreateWarmSlots(self: *Self) error{OutOfMemory}!*[warm_slots_len]WarmSlotEntry {
-            if (self.warm_slots) |ws| return ws;
+            return self.getWarmSlotsFor(@intFromPtr(self.database));
+        }
+
+        inline fn useTlsWarmSlots(self: *const Self) bool {
+            if (comptime !TlsStackCache.supported) return false;
+            return self.allocator.vtable == std.heap.smp_allocator.vtable or
+                self.allocator.vtable == std.heap.page_allocator.vtable;
+        }
+
+        pub fn getWarmSlotsFor(self: *Self, db_ptr: usize) error{OutOfMemory}!*[warm_slots_len]WarmSlotEntry {
+            if (self.warm_slots) |ws| {
+                if (self.warm_slots_db_ptr != db_ptr) {
+                    @branchHint(.cold);
+                    for (ws) |*entry| entry.db_epoch = 0;
+                    self.warm_slots_db_ptr = db_ptr;
+                    self.warm_slots_start_journal_ver = self.journal.version;
+                }
+                return ws;
+            }
+            if (self.useTlsWarmSlots()) {
+                const popped = try TlsStackCache.acquireWarmSlots();
+                if (self.journal.version < popped.min_journal_ver) {
+                    self.journal.version = popped.min_journal_ver;
+                }
+                self.warm_slots = popped.table;
+                self.warm_slots_db_ptr = db_ptr;
+                self.warm_slots_start_journal_ver = self.journal.version;
+                self.warm_slots_from_tls = true;
+                return popped.table;
+            }
             const ws = try self.allocator.create([warm_slots_len]WarmSlotEntry);
-            for (ws) |*entry| entry.db_ptr = 0;
+            for (ws) |*entry| entry.db_epoch = 0;
             self.warm_slots = ws;
+            self.warm_slots_db_ptr = db_ptr;
+            self.warm_slots_start_journal_ver = self.journal.version;
+            self.warm_slots_from_tls = false;
             return ws;
         }
 
         pub fn deinit(self: *Self) void {
-            if (self.warm_slots) |ws| self.allocator.destroy(ws);
+            if (self.warm_slots) |ws| {
+                if (self.warm_slots_from_tls) {
+                    TlsStackCache.releaseWarmSlots(ws, self.warm_slots_start_journal_ver, self.journal.version);
+                } else {
+                    self.allocator.destroy(ws);
+                }
+                self.warm_slots = null;
+                self.warm_slots_from_tls = false;
+            }
             if (self.large_stack_worker) |worker| {
                 worker.destroy();
                 self.large_stack_worker = null;
@@ -11086,4 +11209,37 @@ test "Flat StoredLog emit, O(1) rollbackLogs, and clearLogs preserve exact state
     try testing.expectEqual(@as(usize, 0), evm.logs.items.len);
     try testing.expectEqual(@as(usize, 0), evm.log_topics.items.len);
     try testing.expectEqual(@as(usize, 0), evm.log_data.items.len);
+}
+
+test "TlsStackCache warm_slots reuse invalidates prior journal versions and scrubs on wrap" {
+    const testing = std.testing;
+    deinitThreadStackCache();
+    defer deinitThreadStackCache();
+
+    // First acquire allocates fresh zeroed table with min_journal_ver = 1.
+    const first = try TlsStackCache.acquireWarmSlots();
+    try testing.expectEqual(@as(u64, 1), first.min_journal_ver);
+    for (first.table) |entry| try testing.expectEqual(@as(u64, 0), entry.db_epoch);
+
+    // Populate a slot at journal_ver = 5, release with end_journal_ver = 7.
+    first.table[3].db_epoch = 1;
+    first.table[3].journal_ver = 5;
+    TlsStackCache.releaseWarmSlots(first.table, 1, 7);
+
+    // Re-acquiring returns the same table in O(1) with min_journal_ver = 8 > 5.
+    const second = try TlsStackCache.acquireWarmSlots();
+    try testing.expectEqual(first.table, second.table);
+    try testing.expectEqual(@as(u64, 8), second.min_journal_ver);
+    try testing.expect(second.min_journal_ver > second.table[3].journal_ver);
+
+    // Simulate u64 wraparound (end < start) -> release must scrub db_epoch = 0 and reset min_journal_ver = 1.
+    TlsStackCache.releaseWarmSlots(second.table, 8, 2);
+    const third = try TlsStackCache.acquireWarmSlots();
+    try testing.expectEqual(first.table, third.table);
+    try testing.expectEqual(@as(u64, 1), third.min_journal_ver);
+    for (third.table) |entry| try testing.expectEqual(@as(u64, 0), entry.db_epoch);
+
+    TlsStackCache.releaseWarmSlots(third.table, 1, 1);
+    deinitThreadStackCache();
+    try testing.expect(TlsStackCache.thread_bucket == null);
 }

@@ -973,14 +973,14 @@ pub fn fuzzWarmSlotsAndTransient(_: void, input: []const u8) anyerror!void {
     if (input.len < 6) return;
     const allocator = fuzz_alloc.get();
 
-    // Find two slots on HELPER whose slot_hash collides modulo 64 (direct-mapped WarmSlotEntry index).
+    // Find two slots on HELPER whose warmSlotIndex collides modulo 256 (direct-mapped WarmSlotEntry index).
     const slot_a: u8 = input[0] & 0x0f;
-    const hash_a = evm.slot_hash.hash(HELPER.bytes, @as(u256, slot_a)) & 63;
+    const idx_a = CancunFused.warmSlotIndex(HELPER.bytes, @as(u256, slot_a));
     var slot_b: u8 = slot_a +% 1;
     var probe: u16 = 0;
     while (probe < 256) : (probe += 1) {
         const cand: u8 = @truncate(slot_a +% 1 +% probe);
-        if (cand != slot_a and (evm.slot_hash.hash(HELPER.bytes, @as(u256, cand)) & 63) == hash_a) {
+        if (cand != slot_a and CancunFused.warmSlotIndex(HELPER.bytes, @as(u256, cand)) == idx_a) {
             slot_b = cand;
             break;
         }
@@ -1085,6 +1085,47 @@ pub fn fuzzWarmSlotsAndTransient(_: void, input: []const u8) anyerror!void {
     try std.testing.expectEqual(r1.success, r3.success);
     try std.testing.expectEqual(r1.gas_left, r3.gas_left);
     try std.testing.expectEqualSlices(u8, r1.output, r3.output);
+
+    // 7b. `simulate()` (overlay_active = true) with pre-populated non-zero base storage:
+    // base slots cache as read-only (`writable = false`), SSTORE isolates into overlay,
+    // and base storage remains untouched after simulate().
+    {
+        var db_sim = Database.init(allocator);
+        defer db_sim.deinit();
+        try db_sim.set_account(TARGET.bytes, .{ .balance = 0, .nonce = 1, .code_hash = try db_sim.set_code(parent.items), .storage_root = @splat(0) });
+        try db_sim.set_account(HELPER.bytes, .{ .balance = 0, .nonce = 1, .code_hash = try db_sim.set_code(child.items), .storage_root = @splat(0) });
+        const base_a: u256 = @as(u256, val1) + 1;
+        const base_b: u256 = @as(u256, val2) + 1;
+        try db_sim.set_storage(TARGET.bytes, slot_a, base_a);
+        try db_sim.set_storage(HELPER.bytes, slot_a, base_a);
+        try db_sim.set_storage(HELPER.bytes, slot_b, base_b);
+
+        var db_ref = Database.init(allocator);
+        defer db_ref.deinit();
+        try db_ref.set_account(TARGET.bytes, .{ .balance = 0, .nonce = 1, .code_hash = try db_ref.set_code(parent.items), .storage_root = @splat(0) });
+        try db_ref.set_account(HELPER.bytes, .{ .balance = 0, .nonce = 1, .code_hash = try db_ref.set_code(child.items), .storage_root = @splat(0) });
+        try db_ref.set_storage(TARGET.bytes, slot_a, base_a);
+        try db_ref.set_storage(HELPER.bytes, slot_a, base_a);
+        try db_ref.set_storage(HELPER.bytes, slot_b, base_b);
+
+        var vm_sim = try CancunFused.init(allocator, &db_sim, makeBlockInfo(), makeTxContext(gas), 0, CALLER);
+        defer vm_sim.deinit();
+        var r_sim = vm_sim.simulate(.{ .call = .{ .caller = CALLER, .to = TARGET, .value = 0, .input = &.{}, .gas = gas } });
+        defer r_sim.deinit(allocator);
+
+        var vm_ref = try CancunPlain.init(allocator, &db_ref, makeBlockInfo(), makeTxContext(gas), 0, CALLER);
+        defer vm_ref.deinit();
+        var r_ref = vm_ref.call(.{ .call = .{ .caller = CALLER, .to = TARGET, .value = 0, .input = &.{}, .gas = gas } });
+        defer r_ref.deinit(allocator);
+
+        try std.testing.expectEqual(r_ref.success, r_sim.success);
+        try std.testing.expectEqual(r_ref.gas_left, r_sim.gas_left);
+        try std.testing.expectEqualSlices(u8, r_ref.output, r_sim.output);
+        // Base database must be 100% untouched after simulate().
+        try std.testing.expectEqual(base_a, db_sim.read_storage(TARGET.bytes, slot_a));
+        try std.testing.expectEqual(base_a, db_sim.read_storage(HELPER.bytes, slot_a));
+        try std.testing.expectEqual(base_b, db_sim.read_storage(HELPER.bytes, slot_b));
+    }
 }
 
 // ============================================================================

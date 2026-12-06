@@ -8,7 +8,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/instructions/keccak_cache.zig:187 (keccak256Word)
+;; --- src/instructions/keccak_cache.zig:179 (keccak256Word)
 ;;   | pub inline fn keccak256Word(input: []const u8) u256 {
 ;;   |     const len = input.len;
 ;;   |     if (len == 0) return keccak_fast.EMPTY_HASH_WORD;

@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
-;; --- src/instructions/handlers_storage.zig:264 (sstore_miss)
+;; --- src/instructions/handlers_storage.zig:280 (sstore_miss)
 ;;   |         fn sstore_miss(
 ;;   |             self: *FrameType,
 ;;   |             cursor: [*]const Dispatch.Item,
@@ -30,19 +30,18 @@
 ;;   |             const database = self.getDatabase();
 ;;   |             const hash = slot_hash.hash(contract_addr.bytes, slot);
 ;;   |             if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
-;;   |                 const ws = evm.getOrCreateWarmSlots() catch {
+;;   |                 const ws = evm.getWarmSlotsFor(@intFromPtr(database)) catch {
 ;;   |                     @branchHint(.cold);
 ;;   |                     return N.exit(self, .SSTORE, s, gas, .allocation_error);
 ;;   |                 };
 ;;   |                 const jv = evm.journal.version;
 ;;   |                 const av = evm.access_list.version;
 ;;   |                 const de = database.storage_epoch;
-;;   |                 const dp = @intFromPtr(database);
-;;   |                 const entry = &ws[@as(usize, @intCast(hash & (FrameType.Evm.warm_slots_len - 1)))];
-;;   |                 if (entry.db_ptr == dp and entry.hash == hash and entry.has_original and
+;;   |                 const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+;;   |                 if (entry.has_original and
 ;;   |                     entry.journal_ver == jv and entry.access_ver == av and
 ;;   |                     entry.db_epoch == de and entry.slot == slot and
-;;   |                     std.mem.eql(u8, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
+;;   |                     slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
 ;;   |                 {
 ;;   |                     const current_value: u256 = if (entry.slot_ptr) |p| p.* else 0;
 ;;   |                     const cost = fork_gas.sstoreCostFor(hardfork, .{
@@ -67,29 +66,31 @@
 ;;   |                             entry.original_recorded = true;
 ;;   |                         }
 ;;   |                         const snap_ep = database.snapshot_epoch;
-;;   |                         if (entry.slot_ptr) |slot_ptr| {
-;;   |                             const fast_ok = if (entry.undo_snapshot_ver == snap_ep and (current_value == 0) == (value == 0)) blk: {
-;;   |                                 @branchHint(.likely);
-;;   |                                 slot_ptr.* = value;
-;;   |                                 break :blk true;
-;;   |                             } else blk: {
-;;   |                                 const ok = database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
-;;   |                                 if (ok) entry.undo_snapshot_ver = snap_ep;
-;;   |                                 break :blk ok;
-;;   |                             };
-;;   |                             if (fast_ok) {
-;;   |                                 @branchHint(.likely);
-;;   |                                 if (cost.refund > 0) {
-;;   |                                     evm.add_gas_refund(@intCast(cost.refund));
-;;   |                                 } else if (cost.refund < 0) {
-;;   |                                     const taken_back: u64 = @intCast(-cost.refund);
-;;   |                                     if (taken_back > evm.gas_refund_counter) {
-;;   |                                         @branchHint(.cold);
-;;   |                                         return N.exit(self, .SSTORE, s, gas_after, .gas_overflow);
+;;   |                         if (entry.writable) {
+;;   |                             if (entry.slot_ptr) |slot_ptr| {
+;;   |                                 const fast_ok = if (entry.undo_snapshot_ver == snap_ep and (current_value == 0) == (value == 0)) blk: {
+;;   |                                     @branchHint(.likely);
+;;   |                                     slot_ptr.* = value;
+;;   |                                     break :blk true;
+;;   |                                 } else blk: {
+;;   |                                     const ok = database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
+;;   |                                     if (ok) entry.undo_snapshot_ver = snap_ep;
+;;   |                                     break :blk ok;
+;;   |                                 };
+;;   |                                 if (fast_ok) {
+;;   |                                     @branchHint(.likely);
+;;   |                                     if (cost.refund > 0) {
+;;   |                                         evm.add_gas_refund(@intCast(cost.refund));
+;;   |                                     } else if (cost.refund < 0) {
+;;   |                                         const taken_back: u64 = @intCast(-cost.refund);
+;;   |                                         if (taken_back > evm.gas_refund_counter) {
+;;   |                                             @branchHint(.cold);
+;;   |                                             return N.exit(self, .SSTORE, s, gas_after, .gas_overflow);
+;;   |                                         }
+;;   |                                         evm.gas_refund_counter -= taken_back;
 ;;   |                                     }
-;;   |                                     evm.gas_refund_counter -= taken_back;
+;;   |                                     return N.next(self, .SSTORE, cursor, s, gas_after);
 ;;   |                                 }
-;;   |                                 return N.next(self, .SSTORE, cursor, s, gas_after);
 ;;   |                             }
 ;;   |                         }
 ;;   |                         const new_ptr = database.set_storage_hashed_ptr(contract_addr.bytes, slot, hash, value) catch |err| {
@@ -99,6 +100,7 @@
 ;;   |                         entry.db_epoch = database.storage_epoch;
 ;;   |                         entry.undo_snapshot_ver = snap_ep;
 ;;   |                         entry.slot_ptr = new_ptr;
+;;   |                         entry.writable = true;
 ;;   |                     }
 ;;   |                     if (cost.refund > 0) {
 ;;   |                         evm.add_gas_refund(@intCast(cost.refund));
@@ -122,9 +124,10 @@
 ;;   |                         return N.exit(self, .SSTORE, s, gas, .allocation_error);
 ;;   |                     },
 ;;   |                     .slot_ptr = @as(?*u256, null),
+;;   |                     .writable = false,
 ;;   |                 }
 ;;   |             else
-;;   |                 .{ .value = database.read_storage_hashed(contract_addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
+;;   |                 .{ .value = database.read_storage_hashed(contract_addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null), .writable = false };
 ;;   |             const current_value = read_entry.value;
 ;;   |             const access_cost = evm.access_storage_slot_hashed(contract_addr, slot, hash) catch {
 ;;   |                 @branchHint(.cold);
@@ -158,10 +161,13 @@
 ;;   |                 };
 ;;   |             }
 ;;   |             var final_slot_ptr: ?*u256 = read_entry.slot_ptr;
+;;   |             var final_writable: bool = read_entry.writable;
 ;;   |             if (value != current_value) {
 ;;   |                 const updated_fast = if (comptime has_fast_slot_update) blk: {
-;;   |                     if (read_entry.slot_ptr) |slot_ptr| {
-;;   |                         break :blk database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
+;;   |                     if (read_entry.writable) {
+;;   |                         if (read_entry.slot_ptr) |slot_ptr| {
+;;   |                             break :blk database.try_update_slot_fast(contract_addr.bytes, slot, slot_ptr, current_value, value);
+;;   |                         }
 ;;   |                     }
 ;;   |                     break :blk false;
 ;;   |                 } else false;
@@ -171,34 +177,36 @@
 ;;   |                             @branchHint(.cold);
 ;;   |                             return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
 ;;   |                         };
+;;   |                         final_writable = true;
 ;;   |                     } else {
 ;;   |                         database.set_storage_hashed(contract_addr.bytes, slot, hash, value) catch |err| {
 ;;   |                             @branchHint(.cold);
 ;;   |                             return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
 ;;   |                         };
+;;   |                         final_slot_ptr = null;
+;;   |                         final_writable = false;
 ;;   |                     }
 ;;   |                 }
 ;;   |             }
 ;;   |             if (comptime has_fast_slot_update and @hasField(FrameType.config.DatabaseType, "storage_epoch")) {
 ;;   |                 if (final_slot_ptr != null or value == 0) {
-;;   |                     const ws = evm.getOrCreateWarmSlots() catch {
+;;   |                     const ws = evm.getWarmSlotsFor(@intFromPtr(database)) catch {
 ;;   |                         @branchHint(.cold);
 ;;   |                         return N.exit(self, .SSTORE, s, gas_after, .allocation_error);
 ;;   |                     };
-;;   |                     const entry = &ws[@as(usize, @intCast(hash & (FrameType.Evm.warm_slots_len - 1)))];
+;;   |                     const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
 ;;   |                     entry.* = .{
+;;   |                         .slot = slot,
+;;   |                         .original_value = original_value,
 ;;   |                         .journal_ver = evm.journal.version,
 ;;   |                         .access_ver = evm.access_list.version,
 ;;   |                         .db_epoch = database.storage_epoch,
-;;   |                         .db_ptr = @intFromPtr(database),
-;;   |                         .hash = hash,
+;;   |                         .undo_snapshot_ver = if (value != current_value) database.snapshot_epoch else 0,
+;;   |                         .slot_ptr = final_slot_ptr,
 ;;   |                         .address = contract_addr.bytes,
 ;;   |                         .has_original = true,
 ;;   |                         .original_recorded = true,
-;;   |                         .undo_snapshot_ver = if (value != current_value) database.snapshot_epoch else 0,
-;;   |                         .slot = slot,
-;;   |                         .original_value = original_value,
-;;   |                         .slot_ptr = final_slot_ptr,
+;;   |                         .writable = final_writable,
 ;;   |                     };
 ;;   |                 }
 ;;   |             }
@@ -214,18 +222,18 @@
 ;;   |             }
 ;;   |             return N.next(self, .SSTORE, cursor, s, gas_after);
 ;;   |         }
-;; --- src/jit/evm_bridge.zig:783 (sstoreMiss)
+;; --- src/jit/evm_bridge.zig:787 (sstoreMiss)
 ;;   |         noinline fn sstoreMiss(
 ;;   |             ctx: *JitContext,
 ;;   |             state: *State,
 ;;   |             addr: primitives.Address,
 ;;   |             slot: u256,
 ;;   |             value: u256,
-;;   |             hash: u64,
 ;;   |         ) u32 {
 ;;   |             const frame = state.frame;
 ;;   |             const evm = frame.getEvm();
 ;;   |             const db = frame.getDatabase();
+;;   |             const hash = slot_hash.hash(addr.bytes, slot);
 ;;   |             const read_entry = if (comptime has_fast_slot_update)
 ;;   |                 db.read_storage_entry_hashed(addr.bytes, slot, hash)
 ;;   |             else if (comptime read_can_fail)
@@ -236,9 +244,10 @@
 ;;   |                         return haltCode(.allocation_error);
 ;;   |                     },
 ;;   |                     .slot_ptr = @as(?*u256, null),
+;;   |                     .writable = false,
 ;;   |                 }
 ;;   |             else
-;;   |                 .{ .value = db.read_storage_hashed(addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
+;;   |                 .{ .value = db.read_storage_hashed(addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null), .writable = false };
 ;;   |             const current = read_entry.value;
 ;;   |             const access_cost = evm.access_storage_slot_hashed(addr, slot, hash) catch {
 ;;   |                 @branchHint(.cold);
@@ -268,10 +277,13 @@
 ;;   |                 };
 ;;   |             }
 ;;   |             var final_slot_ptr: ?*u256 = read_entry.slot_ptr;
+;;   |             var final_writable: bool = read_entry.writable;
 ;;   |             if (value != current) {
 ;;   |                 const updated_fast = if (comptime has_fast_slot_update) blk: {
-;;   |                     if (read_entry.slot_ptr) |slot_ptr| {
-;;   |                         break :blk db.try_update_slot_fast(addr.bytes, slot, slot_ptr, current, value);
+;;   |                     if (read_entry.writable) {
+;;   |                         if (read_entry.slot_ptr) |slot_ptr| {
+;;   |                             break :blk db.try_update_slot_fast(addr.bytes, slot, slot_ptr, current, value);
+;;   |                         }
 ;;   |                     }
 ;;   |                     break :blk false;
 ;;   |                 } else false;
@@ -282,12 +294,15 @@
 ;;   |                             state.exit = if (err == error.WriteProtection) .write_protection else .allocation_error;
 ;;   |                             return haltCode(state.exit.?);
 ;;   |                         };
+;;   |                         final_writable = true;
 ;;   |                     } else {
 ;;   |                         db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
 ;;   |                             @branchHint(.cold);
 ;;   |                             state.exit = if (err == error.WriteProtection) .write_protection else .allocation_error;
 ;;   |                             return haltCode(state.exit.?);
 ;;   |                         };
+;;   |                         final_slot_ptr = null;
+;;   |                         final_writable = false;
 ;;   |                     }
 ;;   |                 }
 ;;   |             }
@@ -299,9 +314,9 @@
 ;;   |                         state,
 ;;   |                         addr,
 ;;   |                         slot,
-;;   |                         hash,
 ;;   |                         true,
 ;;   |                         true,
+;;   |                         final_writable,
 ;;   |                         if (value != current) db.snapshot_epoch else 0,
 ;;   |                         original,
 ;;   |                         final_slot_ptr,

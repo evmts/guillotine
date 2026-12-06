@@ -257,6 +257,13 @@ pub fn Native(comptime FrameType: type) type {
                 return value;
             }
 
+            /// Drop `count` items from the top of the stack and reload the new top once
+            /// (avoiding dead intermediate 32-byte stack reloads).
+            pub inline fn drop_unsafe(self: *StackView, comptime count: usize) void {
+                self.sp += count;
+                self.tos = self.sp[0];
+            }
+
             pub inline fn peek_unsafe(self: *const StackView) Word {
                 return self.tos;
             }

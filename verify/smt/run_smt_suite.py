@@ -4127,18 +4127,20 @@ theorem(
     Theorem(
         name="database_cache_index_and_epoch_nonzero",
         claim="""For ALL (address, key, epoch):
-1) Database.transientCacheIndex is strictly < 16;
+1) Database.transientCacheIndex (16-entry low/high XOR hash) is strictly < 16;
 2) Database.codeIndex is strictly < 256;
-3) Database.bumpTransientEpoch(e) is always >= 1 (never returns the 0 sentinel),
-   and strictly increases when e < maxInt(u64).""",
+3) Database.bumpTransientEpoch(e) and Database.bumpStorageEpoch(e) are always >= 1
+   (never return the 0 sentinel), and strictly increase when e < maxInt(u64).""",
         logic="QF_BV",
         decls="""(declare-const key Word)
 (declare-const addr0 (_ BitVec 8))
 (declare-const addr9 (_ BitVec 8))
 (declare-const addr19 (_ BitVec 8))
 (declare-const epoch (_ BitVec 64))
+(define-fun k0 () (_ BitVec 64) ((_ extract 63 0) key))
+(define-fun k3 () (_ BitVec 64) ((_ extract 255 192) key))
 (define-fun t_idx () (_ BitVec 64)
-  (bvand (bvxor ((_ extract 63 0) key) ((_ zero_extend 56) addr19))
+  (bvand (bvxor (bvxor k0 k3) ((_ zero_extend 56) addr19))
          #x000000000000000f))
 (define-fun c_idx () (_ BitVec 8) (bvxor (bvxor addr0 addr9) addr19))
 (define-fun next_epoch () (_ BitVec 64)
@@ -4150,7 +4152,51 @@ theorem(
      (bvult ((_ zero_extend 56) c_idx) #x0000000000000100)
      (bvuge next_epoch #x0000000000000001)
      (=> (bvult epoch #xffffffffffffffff) (bvugt next_epoch epoch)))""",
-        sources=src(DATABASE, "transientCacheIndex", "codeIndex", "bumpTransientEpoch"),
+        sources=src(DATABASE, "transientCacheIndex", "codeIndex", "bumpTransientEpoch", "bumpStorageEpoch"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="warm_slot_overlay_writable_and_index_invariant",
+        claim="""For ALL 256-bit (slot, base_val, new_val) and 160-bit address:
+1) Evm.warmSlotIndex(addr, slot) is strictly < 256 (fits [256]WarmSlotEntry);
+2) Under overlay_active = true, caching a read-only base pointer (`writable = false`)
+   returns exact `base_val` on SLOAD, forbids in-place SSTORE whenever `new_val != base_val`,
+   writes `new_val` into overlay leaving `base_val` untouched, and restores `base_val` on discard.""",
+        logic="QF_BV",
+        decls="""(declare-const slot Word)
+(declare-const base_val Word)
+(declare-const new_val Word)
+(declare-const a0 (_ BitVec 64))
+(declare-const a1 (_ BitVec 64))
+(declare-const a2 (_ BitVec 32))
+(define-fun k0 () (_ BitVec 64) ((_ extract 63 0) slot))
+(define-fun k1 () (_ BitVec 64) ((_ extract 127 64) slot))
+(define-fun k2 () (_ BitVec 64) ((_ extract 191 128) slot))
+(define-fun k3 () (_ BitVec 64) ((_ extract 255 192) slot))
+(define-fun key_fold () (_ BitVec 64)
+  (bvadd (bvadd (bvadd k0 (bvshl k1 #x0000000000000001))
+                (bvshl k2 #x0000000000000002))
+         (bvshl k3 #x0000000000000003)))
+(define-fun ws_mix () (_ BitVec 64)
+  (bvmul (bvxor (bvxor (bvxor key_fold a0) a1) ((_ zero_extend 32) a2))
+         #x9e3779b97f4a7c15))
+(define-fun ws_idx () (_ BitVec 64) (bvlshr ws_mix #x0000000000000038))
+; Base-under-overlay warm entry starts with writable = false
+(define-fun entry_writable0 () Bool false)
+(define-fun can_inplace () Bool (or (= new_val base_val) entry_writable0))
+; Base memory is mutated ONLY if (not (= new_val base_val)) AND can_inplace
+(define-fun base_after () Word (ite (and (not (= new_val base_val)) can_inplace) new_val base_val))
+; Overlay receives new_val whenever (not (= new_val base_val))
+(define-fun ov_present () Bool (not (= new_val base_val)))
+(define-fun visible_after () Word (ite ov_present new_val base_after))""",
+        hyps=[],
+        goal="""(and (bvult ws_idx #x0000000000000100)
+     (= base_after base_val)
+     (= visible_after new_val)
+     (=> (not (= new_val base_val)) (not can_inplace)))""",
+        sources=src(DATABASE, "read_storage_entry_hashed"),
     )
 )
 

@@ -29,6 +29,7 @@ const wide_arith = @import("../core/wide_arith.zig");
 const verified_ops = @import("../core/verified_ops.zig");
 const memory_mod = @import("../memory/memory.zig");
 const slot_hash = @import("../storage/slot_hash.zig");
+const slot_key = @import("../storage/slot_key.zig");
 const keccak_fast = @import("crypto").keccak_fast;
 const keccak_cache = @import("../instructions/keccak_cache.zig");
 const primitives = @import("voltaire");
@@ -614,25 +615,25 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             const sp = ctx.stack_ptr;
             const slot = sp[0];
             const addr = frame.contract_address;
-            const hash = slot_hash.hash(addr.bytes, slot);
             if (comptime has_warm_slots) {
                 if (evm.warm_slots) |ws| {
                     const db = frame.getDatabase();
-                    const entry = &ws[@as(usize, @intCast(hash & (EvmType.warm_slots_len - 1)))];
-                    if (entry.db_ptr == @intFromPtr(db) and entry.hash == hash and
-                        entry.journal_ver == evm.journal.version and
-                        entry.access_ver == evm.access_list.version and
-                        entry.db_epoch == db.storage_epoch and entry.slot == slot and
-                        std.mem.eql(u8, &entry.address, &addr.bytes))
-                    {
-                        @branchHint(.likely);
-                        ctx.gas_remaining -= @intCast(base_gas);
-                        sp[0] = if (entry.slot_ptr) |ptr| ptr.* else 0;
-                        return 0;
+                    if (evm.warm_slots_db_ptr == @intFromPtr(db)) {
+                        const entry = &ws[EvmType.warmSlotIndex(addr.bytes, slot)];
+                        if (entry.journal_ver == evm.journal.version and
+                            entry.access_ver == evm.access_list.version and
+                            entry.db_epoch == db.storage_epoch and entry.slot == slot and
+                            slot_key.bytesEqual(20, &entry.address, &addr.bytes))
+                        {
+                            @branchHint(.likely);
+                            ctx.gas_remaining -= @intCast(base_gas);
+                            sp[0] = if (entry.slot_ptr) |ptr| ptr.* else 0;
+                            return 0;
+                        }
                     }
                 }
             }
-            return sloadMiss(ctx, state, addr, slot, hash, base_gas);
+            return sloadMiss(ctx, state, addr, slot, base_gas);
         }
 
         inline fn populateWarmSlot(
@@ -641,32 +642,31 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             state: *State,
             addr: primitives.Address,
             slot: u256,
-            hash: u64,
             has_original: bool,
             original_recorded: bool,
+            writable: bool,
             undo_snapshot_ver: u64,
             original_value: u256,
             slot_ptr: ?*u256,
         ) bool {
-            const ws = evm.getOrCreateWarmSlots() catch {
+            const ws = evm.getWarmSlotsFor(@intFromPtr(db)) catch {
                 @branchHint(.cold);
                 state.exit = .allocation_error;
                 return false;
             };
-            const entry = &ws[@as(usize, @intCast(hash & (EvmType.warm_slots_len - 1)))];
+            const entry = &ws[EvmType.warmSlotIndex(addr.bytes, slot)];
             entry.* = .{
+                .slot = slot,
+                .original_value = original_value,
                 .journal_ver = evm.journal.version,
                 .access_ver = evm.access_list.version,
                 .db_epoch = db.storage_epoch,
-                .db_ptr = @intFromPtr(db),
-                .hash = hash,
+                .undo_snapshot_ver = undo_snapshot_ver,
+                .slot_ptr = slot_ptr,
                 .address = addr.bytes,
                 .has_original = has_original,
                 .original_recorded = original_recorded,
-                .undo_snapshot_ver = undo_snapshot_ver,
-                .slot = slot,
-                .original_value = original_value,
-                .slot_ptr = slot_ptr,
+                .writable = writable,
             };
             return true;
         }
@@ -676,11 +676,11 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             state: *State,
             addr: primitives.Address,
             slot: u256,
-            hash: u64,
             base_gas: u64,
         ) u32 {
             const frame = state.frame;
             const evm = frame.getEvm();
+            const hash = slot_hash.hash(addr.bytes, slot);
             const access_cost = evm.access_storage_slot_hashed(addr, slot, hash) catch {
                 @branchHint(.cold);
                 state.exit = .allocation_error;
@@ -708,9 +708,9 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         state,
                         addr,
                         slot,
-                        hash,
                         known_original,
                         false,
+                        read_entry.writable,
                         0,
                         if (known_original) read_entry.value else 0,
                         read_entry.slot_ptr,
@@ -742,45 +742,46 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             const slot = sp[0];
             const value = sp[1];
             const addr = frame.contract_address;
-            const hash = slot_hash.hash(addr.bytes, slot);
             if (comptime has_warm_slots) {
                 if (evm.warm_slots) |ws| {
                     const db = frame.getDatabase();
-                    const entry = &ws[@as(usize, @intCast(hash & (EvmType.warm_slots_len - 1)))];
-                    if (entry.db_ptr == @intFromPtr(db) and entry.hash == hash and entry.has_original and
-                        entry.journal_ver == evm.journal.version and
-                        entry.access_ver == evm.access_list.version and
-                        entry.db_epoch == db.storage_epoch and entry.slot == slot and
-                        std.mem.eql(u8, &entry.address, &addr.bytes))
-                    {
-                        const current: u256 = if (entry.slot_ptr) |p| p.* else 0;
-                        const can_inplace = (value == current) or
-                            (entry.original_recorded and entry.slot_ptr != null and
-                                entry.undo_snapshot_ver == db.snapshot_epoch and
-                                (current == 0) == (value == 0));
-                        if (can_inplace) {
-                            @branchHint(.likely);
-                            const cost = fork_gas.sstoreCostFor(hardfork, .{
-                                .original = entry.original_value,
-                                .current = current,
-                                .new = value,
-                                .is_cold = false,
-                            });
-                            if (!hasGas(ctx.gas_remaining, cost.gas)) {
-                                @branchHint(.cold);
-                                state.exit = .out_of_gas;
-                                return exitCode(.out_of_gas);
+                    if (evm.warm_slots_db_ptr == @intFromPtr(db)) {
+                        const entry = &ws[EvmType.warmSlotIndex(addr.bytes, slot)];
+                        if (entry.has_original and
+                            entry.journal_ver == evm.journal.version and
+                            entry.access_ver == evm.access_list.version and
+                            entry.db_epoch == db.storage_epoch and entry.slot == slot and
+                            slot_key.bytesEqual(20, &entry.address, &addr.bytes))
+                        {
+                            const current: u256 = if (entry.slot_ptr) |p| p.* else 0;
+                            const can_inplace = (value == current) or
+                                (entry.writable and entry.original_recorded and entry.slot_ptr != null and
+                                    entry.undo_snapshot_ver == db.snapshot_epoch and
+                                    (current == 0) == (value == 0));
+                            if (can_inplace) {
+                                @branchHint(.likely);
+                                const cost = fork_gas.sstoreCostFor(hardfork, .{
+                                    .original = entry.original_value,
+                                    .current = current,
+                                    .new = value,
+                                    .is_cold = false,
+                                });
+                                if (!hasGas(ctx.gas_remaining, cost.gas)) {
+                                    @branchHint(.cold);
+                                    state.exit = .out_of_gas;
+                                    return exitCode(.out_of_gas);
+                                }
+                                ctx.gas_remaining -= @intCast(cost.gas);
+                                if (value != current) entry.slot_ptr.?.* = value;
+                                if (!applySstoreRefund(evm, state, cost.refund)) return exitCode(.out_of_gas);
+                                ctx.stack_ptr = sp + 2;
+                                return 0;
                             }
-                            ctx.gas_remaining -= @intCast(cost.gas);
-                            if (value != current) entry.slot_ptr.?.* = value;
-                            if (!applySstoreRefund(evm, state, cost.refund)) return exitCode(.out_of_gas);
-                            ctx.stack_ptr = sp + 2;
-                            return 0;
                         }
                     }
                 }
             }
-            return sstoreMiss(ctx, state, addr, slot, value, hash);
+            return sstoreMiss(ctx, state, addr, slot, value);
         }
 
         noinline fn sstoreMiss(
@@ -789,11 +790,11 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
             addr: primitives.Address,
             slot: u256,
             value: u256,
-            hash: u64,
         ) u32 {
             const frame = state.frame;
             const evm = frame.getEvm();
             const db = frame.getDatabase();
+            const hash = slot_hash.hash(addr.bytes, slot);
             const read_entry = if (comptime has_fast_slot_update)
                 db.read_storage_entry_hashed(addr.bytes, slot, hash)
             else if (comptime read_can_fail)
@@ -804,9 +805,10 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         return haltCode(.allocation_error);
                     },
                     .slot_ptr = @as(?*u256, null),
+                    .writable = false,
                 }
             else
-                .{ .value = db.read_storage_hashed(addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null) };
+                .{ .value = db.read_storage_hashed(addr.bytes, slot, hash), .slot_ptr = @as(?*u256, null), .writable = false };
             const current = read_entry.value;
             const access_cost = evm.access_storage_slot_hashed(addr, slot, hash) catch {
                 @branchHint(.cold);
@@ -836,10 +838,13 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                 };
             }
             var final_slot_ptr: ?*u256 = read_entry.slot_ptr;
+            var final_writable: bool = read_entry.writable;
             if (value != current) {
                 const updated_fast = if (comptime has_fast_slot_update) blk: {
-                    if (read_entry.slot_ptr) |slot_ptr| {
-                        break :blk db.try_update_slot_fast(addr.bytes, slot, slot_ptr, current, value);
+                    if (read_entry.writable) {
+                        if (read_entry.slot_ptr) |slot_ptr| {
+                            break :blk db.try_update_slot_fast(addr.bytes, slot, slot_ptr, current, value);
+                        }
                     }
                     break :blk false;
                 } else false;
@@ -850,12 +855,15 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                             state.exit = if (err == error.WriteProtection) .write_protection else .allocation_error;
                             return haltCode(state.exit.?);
                         };
+                        final_writable = true;
                     } else {
                         db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
                             @branchHint(.cold);
                             state.exit = if (err == error.WriteProtection) .write_protection else .allocation_error;
                             return haltCode(state.exit.?);
                         };
+                        final_slot_ptr = null;
+                        final_writable = false;
                     }
                 }
             }
@@ -867,9 +875,9 @@ pub fn JitBridge(comptime EvmType: type, comptime policy: TierPolicy) type {
                         state,
                         addr,
                         slot,
-                        hash,
                         true,
                         true,
+                        final_writable,
                         if (value != current) db.snapshot_epoch else 0,
                         original,
                         final_slot_ptr,

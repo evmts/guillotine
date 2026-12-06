@@ -14,6 +14,7 @@ const verified_ops = @import("../core/verified_ops.zig");
 const memory_mod = @import("../memory/memory.zig");
 const fork_gas = @import("fork_gas.zig");
 const slot_hash = @import("../storage/slot_hash.zig");
+const slot_key = @import("../storage/slot_key.zig");
 const baseline_mod = @import("baseline_interpreter.zig");
 const GasConstants = @import("voltaire").GasConstants;
 const keccak_fast = @import("crypto").keccak_fast;
@@ -1386,7 +1387,7 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 const evm = ctx.evm;
                 const database = ctx.frame.getDatabase();
                 const hash = slot_hash.hash(contract_addr.bytes, slot);
-                const ws = evm.getOrCreateWarmSlots() catch {
+                const ws = evm.getWarmSlotsFor(@intFromPtr(database)) catch {
                     flush(ctx, sp, gas, slot);
                     return .allocation_error;
                 };
@@ -1407,20 +1408,19 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 const read_entry = database.read_storage_entry_hashed(contract_addr.bytes, slot, hash);
                 if (read_entry.slot_ptr != null or read_entry.value == 0) {
                     const known_original = (surcharge > 0) or !evm.journal.original_storage_dirty;
-                    const entry = &ws[@as(usize, @intCast(hash & (FrameType.Evm.warm_slots_len - 1)))];
+                    const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
                     entry.* = .{
+                        .slot = slot,
+                        .original_value = if (known_original) read_entry.value else 0,
                         .journal_ver = evm.journal.version,
                         .access_ver = evm.access_list.version,
                         .db_epoch = database.storage_epoch,
-                        .db_ptr = @intFromPtr(database),
-                        .hash = hash,
+                        .undo_snapshot_ver = 0,
+                        .slot_ptr = read_entry.slot_ptr,
                         .address = contract_addr.bytes,
                         .has_original = known_original,
                         .original_recorded = false,
-                        .undo_snapshot_ver = 0,
-                        .slot = slot,
-                        .original_value = if (known_original) read_entry.value else 0,
-                        .slot_ptr = read_entry.slot_ptr,
+                        .writable = read_entry.writable,
                     };
                 }
                 return next(ctx, pc + 1, sp, gas, read_entry.value);
@@ -1454,18 +1454,18 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             if (comptime has_warm_slots) {
                 const evm = ctx.evm;
                 if (evm.warm_slots) |ws| {
-                    const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
-                    const contract_addr = ctx.frame.contract_address;
                     const database = ctx.frame.getDatabase();
-                    const hash = slot_hash.hash(contract_addr.bytes, slot);
-                    const entry = &ws[@as(usize, @intCast(hash & (FrameType.Evm.warm_slots_len - 1)))];
-                    if (entry.db_ptr == @intFromPtr(database) and entry.hash == hash and
-                        entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
-                        entry.db_epoch == database.storage_epoch and entry.slot == slot and
-                        std.mem.eql(u8, &entry.address, &contract_addr.bytes))
-                    {
-                        @branchHint(.likely);
-                        return next(ctx, pc + 1, sp, gas, if (entry.slot_ptr) |ptr| ptr.* else 0);
+                    if (evm.warm_slots_db_ptr == @intFromPtr(database)) {
+                        const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                        const contract_addr = ctx.frame.contract_address;
+                        const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+                        if (entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
+                            entry.db_epoch == database.storage_epoch and entry.slot == slot and
+                            slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes))
+                        {
+                            @branchHint(.likely);
+                            return next(ctx, pc + 1, sp, gas, if (entry.slot_ptr) |ptr| ptr.* else 0);
+                        }
                     }
                 }
                 return @call(handler_abi.tail_mod, outlined(&opSloadMiss), .{ ctx, pc, sp, gas, t0, t1, t2, t3 });
@@ -1493,11 +1493,17 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
             const addr = ctx.frame.contract_address;
             const db = ctx.frame.getDatabase();
             const hash = slot_hash.hash(addr.bytes, slot);
-            const loaded = db.read_storage_hashed(addr.bytes, slot, hash);
-            const current = if (comptime Baseline.read_can_fail) loaded catch {
-                flush(ctx, new_sp, gas_in, new_sp[0]);
-                return .allocation_error;
-            } else loaded;
+            const read_entry = if (comptime has_warm_slots)
+                db.read_storage_entry_hashed(addr.bytes, slot, hash)
+            else blk: {
+                const loaded = db.read_storage_hashed(addr.bytes, slot, hash);
+                const cur = if (comptime Baseline.read_can_fail) loaded catch {
+                    flush(ctx, new_sp, gas_in, new_sp[0]);
+                    return .allocation_error;
+                } else loaded;
+                break :blk .{ .value = cur, .slot_ptr = @as(?*u256, null), .writable = false };
+            };
+            const current = read_entry.value;
             const access_cost = ctx.evm.access_storage_slot_hashed(addr, slot, hash) catch {
                 flush(ctx, new_sp, gas_in, new_sp[0]);
                 return .allocation_error;
@@ -1525,11 +1531,55 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                     return .allocation_error;
                 };
             }
+            var final_slot_ptr: ?*u256 = read_entry.slot_ptr;
+            var final_writable: bool = read_entry.writable;
             if (value != current) {
-                db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
-                    flush(ctx, new_sp, gas_after, new_sp[0]);
-                    return if (err == error.WriteProtection) .write_protection else .allocation_error;
-                };
+                const updated_fast = if (comptime has_warm_slots) blk: {
+                    if (read_entry.writable) {
+                        if (read_entry.slot_ptr) |slot_ptr| {
+                            break :blk db.try_update_slot_fast(addr.bytes, slot, slot_ptr, current, value);
+                        }
+                    }
+                    break :blk false;
+                } else false;
+                if (!updated_fast) {
+                    if (comptime has_warm_slots and @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed_ptr")) {
+                        final_slot_ptr = db.set_storage_hashed_ptr(addr.bytes, slot, hash, value) catch |err| {
+                            flush(ctx, new_sp, gas_after, new_sp[0]);
+                            return if (err == error.WriteProtection) .write_protection else .allocation_error;
+                        };
+                        final_writable = true;
+                    } else {
+                        db.set_storage_hashed(addr.bytes, slot, hash, value) catch |err| {
+                            flush(ctx, new_sp, gas_after, new_sp[0]);
+                            return if (err == error.WriteProtection) .write_protection else .allocation_error;
+                        };
+                        final_slot_ptr = null;
+                        final_writable = false;
+                    }
+                }
+            }
+            if (comptime has_warm_slots) {
+                if (final_slot_ptr != null or value == 0) {
+                    const ws = ctx.evm.getWarmSlotsFor(@intFromPtr(db)) catch {
+                        flush(ctx, new_sp, gas_after, new_sp[0]);
+                        return .allocation_error;
+                    };
+                    const entry = &ws[FrameType.Evm.warmSlotIndex(addr.bytes, slot)];
+                    entry.* = .{
+                        .slot = slot,
+                        .original_value = original,
+                        .journal_ver = ctx.evm.journal.version,
+                        .access_ver = ctx.evm.access_list.version,
+                        .db_epoch = db.storage_epoch,
+                        .undo_snapshot_ver = if (value != current) db.snapshot_epoch else 0,
+                        .slot_ptr = final_slot_ptr,
+                        .address = addr.bytes,
+                        .has_original = true,
+                        .original_recorded = true,
+                        .writable = final_writable,
+                    };
+                }
             }
             if (cost.refund > 0) {
                 ctx.evm.add_gas_refund(@intCast(cost.refund));
@@ -1570,51 +1620,52 @@ pub fn TcoTier0(comptime FrameType: type, comptime Baseline: type, comptime sing
                 if (comptime has_warm_slots) {
                     const evm = ctx.evm;
                     if (evm.warm_slots) |ws| {
-                        const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
-                        const value = sp[1];
-                        const contract_addr = ctx.frame.contract_address;
                         const database = ctx.frame.getDatabase();
-                        const hash = slot_hash.hash(contract_addr.bytes, slot);
-                        const entry = &ws[@as(usize, @intCast(hash & (FrameType.Evm.warm_slots_len - 1)))];
-                        if (entry.db_ptr == @intFromPtr(database) and entry.hash == hash and entry.has_original and
-                            entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
-                            entry.db_epoch == database.storage_epoch and entry.slot == slot and
-                            std.mem.eql(u8, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
-                        {
-                            const current_value: u256 = if (entry.slot_ptr) |p| p.* else 0;
-                            const can_inplace = (value == current_value) or
-                                (entry.original_recorded and entry.slot_ptr != null and
-                                    entry.undo_snapshot_ver == database.snapshot_epoch and
-                                    (current_value == 0) == (value == 0));
-                            if (can_inplace) {
-                                @branchHint(.likely);
-                                const new_sp = sp + 2;
-                                const cost = fork_gas.sstoreCostFor(hardfork, .{
-                                    .original = entry.original_value,
-                                    .current = current_value,
-                                    .new = value,
-                                    .is_cold = false,
-                                });
-                                const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
-                                    @branchHint(.cold);
-                                    flush(ctx, new_sp, 0, new_sp[0]);
-                                    return .out_of_gas;
-                                };
-                                if (value != current_value) {
-                                    entry.slot_ptr.?.* = value;
-                                }
-                                if (cost.refund > 0) {
-                                    evm.gas_refund_counter += @intCast(cost.refund);
-                                } else if (cost.refund < 0) {
-                                    const taken: u64 = @intCast(-cost.refund);
-                                    if (taken > evm.gas_refund_counter) {
+                        if (evm.warm_slots_db_ptr == @intFromPtr(database)) {
+                            const slot = handler_abi.fromLimbs(Word, t0, t1, t2, t3);
+                            const value = sp[1];
+                            const contract_addr = ctx.frame.contract_address;
+                            const entry = &ws[FrameType.Evm.warmSlotIndex(contract_addr.bytes, slot)];
+                            if (entry.has_original and
+                                entry.journal_ver == evm.journal.version and entry.access_ver == evm.access_list.version and
+                                entry.db_epoch == database.storage_epoch and entry.slot == slot and
+                                slot_key.bytesEqual(20, &entry.address, &contract_addr.bytes) and !evm.is_static_context())
+                            {
+                                const current_value: u256 = if (entry.slot_ptr) |p| p.* else 0;
+                                const can_inplace = (value == current_value) or
+                                    (entry.writable and entry.original_recorded and entry.slot_ptr != null and
+                                        entry.undo_snapshot_ver == database.snapshot_epoch and
+                                        (current_value == 0) == (value == 0));
+                                if (can_inplace) {
+                                    @branchHint(.likely);
+                                    const new_sp = sp + 2;
+                                    const cost = fork_gas.sstoreCostFor(hardfork, .{
+                                        .original = entry.original_value,
+                                        .current = current_value,
+                                        .new = value,
+                                        .is_cold = false,
+                                    });
+                                    const gas_after = verified_ops.chargeGasChecked(Gas, gas_in, cost.gas) orelse {
                                         @branchHint(.cold);
-                                        flush(ctx, new_sp, gas_after, new_sp[0]);
-                                        return .gas_overflow;
+                                        flush(ctx, new_sp, 0, new_sp[0]);
+                                        return .out_of_gas;
+                                    };
+                                    if (value != current_value) {
+                                        entry.slot_ptr.?.* = value;
                                     }
-                                    evm.gas_refund_counter -= taken;
+                                    if (cost.refund > 0) {
+                                        evm.gas_refund_counter += @intCast(cost.refund);
+                                    } else if (cost.refund < 0) {
+                                        const taken: u64 = @intCast(-cost.refund);
+                                        if (taken > evm.gas_refund_counter) {
+                                            @branchHint(.cold);
+                                            flush(ctx, new_sp, gas_after, new_sp[0]);
+                                            return .gas_overflow;
+                                        }
+                                        evm.gas_refund_counter -= taken;
+                                    }
+                                    return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
                                 }
-                                return nextAfterBlockOp(ctx, pc, new_sp, gas_after, new_sp[0]);
                             }
                         }
                     }

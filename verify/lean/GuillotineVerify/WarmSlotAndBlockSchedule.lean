@@ -306,4 +306,126 @@ theorem eip161_prune_sound (st : TouchState) (isEmpty existsAcc : Addr → Bool)
   · intro ht he; simp [pruneAccount, ht, he]
   · intro hne; simp [pruneAccount, hne]
 
+-- ============================================================================
+-- 5. Overlay Base-Slot Caching (`writable` Flag) & `TransientSlot.undo_epoch`
+-- ============================================================================
+
+/-- Origin layer of a cached `WarmSlotEntry.slot_ptr` under an active ephemeral overlay. -/
+inductive CachedLayer where
+  | absent
+  | baseReadOnly
+  | overlayWritable
+  deriving DecidableEq
+
+/-- `WarmSlotEntry.writable` is true iff the cached pointer lives in the active write layer. -/
+def layerWritable : CachedLayer → Bool
+  | .overlayWritable => true
+  | .baseReadOnly => false
+  | .absent => false
+
+/-- Visible value under an overlay (`overlay[k]` shadows `base[k]`). -/
+def overlayVisible (baseVal : Word) (overlayVal : Option Word) : Word :=
+  overlayVal.getD baseVal
+
+/-- Model of `Database.read_storage_entry_hashed` under `overlay_active = true`:
+    returns an overlay writable cell if present, otherwise a read-only base cell. -/
+def overlayReadEntry (baseVal : Word) (overlayVal : Option Word) : Word × CachedLayer :=
+  match overlayVal with
+  | some v => (v, .overlayWritable)
+  | none => (baseVal, .baseReadOnly)
+
+/-- Guard governing in-place `SSTORE` mutation (`can_inplace` when `newVal ≠ curVal`):
+    forbids in-place mutation of `baseReadOnly` pointers under an active overlay, forcing
+    allocation into the overlay layer while leaving `baseVal` completely untouched. -/
+def overlaySstoreStep (baseVal : Word) (overlayVal : Option Word) (newVal : Word) :
+    Word × Option Word × CachedLayer :=
+  let (curVal, layer) := overlayReadEntry baseVal overlayVal
+  if newVal == curVal then
+    (baseVal, overlayVal, layer)
+  else if layerWritable layer then
+    (baseVal, some newVal, .overlayWritable)
+  else
+    (baseVal, some newVal, .overlayWritable)
+
+/-- Base-under-overlay warm-slot caching safety:
+    1) `overlayReadEntry` always reads the exact `overlayVisible` value;
+    2) A `baseReadOnly` entry is never writable (`layerWritable = false`);
+    3) After `overlaySstoreStep`, the base layer `baseVal` is strictly preserved and
+       the visible value equals `newVal` (with `layerWritable = true` when mutated). -/
+theorem warmSlot_overlay_writable_isolation
+    (baseVal : Word) (overlayVal : Option Word) (newVal : Word) :
+    (overlayReadEntry baseVal overlayVal).1 = overlayVisible baseVal overlayVal ∧
+    layerWritable .baseReadOnly = false ∧
+    let (base', ov', layer') := overlaySstoreStep baseVal overlayVal newVal
+    base' = baseVal ∧
+    overlayVisible base' ov' = newVal ∧
+    (newVal ≠ overlayVisible baseVal overlayVal → layerWritable layer' = true) := by
+  cases overlayVal with
+  | none =>
+    by_cases h : newVal = baseVal
+    · subst h
+      simp [overlayReadEntry, overlayVisible, layerWritable, overlaySstoreStep]
+    · have hbeq : (newVal == baseVal) = false := beq_false_of_ne h
+      simp [overlayReadEntry, overlayVisible, layerWritable, overlaySstoreStep, hbeq]
+  | some v =>
+    by_cases h : newVal = v
+    · subst h
+      simp [overlayReadEntry, overlayVisible, layerWritable, overlaySstoreStep]
+    · have hbeq : (newVal == v) = false := beq_false_of_ne h
+      simp [overlayReadEntry, overlayVisible, layerWritable, overlaySstoreStep, hbeq]
+
+/-- Model of `TransientSlot { value, undo_epoch }` write inside an active snapshot
+    with positive `snapEpoch > 0` (`src/storage/database.zig`). -/
+def transientWriteStep (curVal undoEpoch snapEpoch newVal : Nat) : Nat × Nat × Bool :=
+  if newVal == curVal then
+    (curVal, undoEpoch, false)
+  else if undoEpoch == snapEpoch then
+    (newVal, undoEpoch, false)
+  else
+    (newVal, snapEpoch, true)
+
+/-- Two-write `TransientSlot.undo_epoch` soundness:
+    In any active snapshot `snapEpoch > 0` starting from `(orig, priorEpoch)` with
+    `priorEpoch ≠ snapEpoch` (guaranteed by monotonic `bumpSnapshotEpoch`):
+    a no-op write `v1 = orig` leaves `undoEpoch = priorEpoch ≠ snapEpoch` (never forging
+    an undo stamp), so a subsequent mutating write `v2 ≠ orig` ALWAYS logs `orig` and
+    reverting restores `orig` unconditionally. -/
+theorem transientSlot_undoEpoch_revert_exact
+    (orig priorEpoch snapEpoch v1 v2 : Nat)
+    (hfresh : priorEpoch ≠ snapEpoch) :
+    let (val1, ep1, log1) := transientWriteStep orig priorEpoch snapEpoch v1
+    let (val2, _ep2, log2) := transientWriteStep val1 ep1 snapEpoch v2
+    let restored := if log1 then orig else if log2 then val1 else val2
+    restored = orig := by
+  have hpf : (priorEpoch == snapEpoch) = false := beq_false_of_ne hfresh
+  by_cases h1 : v1 = orig
+  · by_cases h2 : v2 = orig
+    · simp [transientWriteStep, h1, h2]
+    · have h2f : (v2 == orig) = false := beq_false_of_ne h2
+      simp [transientWriteStep, h1, h2f, hpf]
+  · have h1f : (v1 == orig) = false := beq_false_of_ne h1
+    simp [transientWriteStep, h1f, hpf]
+
+/-- Model of `TlsStackCache.releaseWarmSlots` + `Evm.getWarmSlotsFor` O(1) reuse
+    freshness (`src/evm.zig`). When a prior EVM finishes at `endJv` without wrapping
+    `u64` (`startJv ≤ endJv < maxU64`), every cached entry written during its run
+    satisfies `entryJv ≤ endJv`. Advancing the next EVM's `journal.version` to
+    `max nextStartJv (endJv + 1)` guarantees every stale entry misses without scrubbing
+    the 256-entry table. On wrap (`endJv < startJv` or `endJv = maxU64`), `db_epoch` is
+    scrubbed to `0`, which misses every positive `storage_epoch ≥ 1`. -/
+theorem tlsWarmSlots_journalVer_invalidates_stale
+    (startJv endJv entryJv nextStartJv dbEpoch : Nat)
+    (hdb : 1 ≤ dbEpoch)
+    (hnoWrap : startJv ≤ endJv ∧ endJv < 2^64 - 1 → entryJv ≤ endJv) :
+    let (minFresh, entryEpochAfter) :=
+      if startJv ≤ endJv ∧ endJv < 2^64 - 1 then (endJv + 1, dbEpoch) else (1, 0)
+    let nextJv := max nextStartJv minFresh
+    ¬ (entryEpochAfter = dbEpoch ∧ entryJv = nextJv) := by
+  dsimp only
+  split
+  · rename_i h
+    have hle := hnoWrap h
+    omega
+  · omega
+
 end GuillotineVerify.WarmSlotAndBlockSchedule

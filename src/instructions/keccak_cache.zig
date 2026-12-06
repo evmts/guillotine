@@ -137,19 +137,13 @@ inline fn getTable() ?[*]Entry {
     };
 }
 
-inline fn fold(a: u64, b: u64) u64 {
-    const prod = @as(u128, a) *% @as(u128, b);
-    return @as(u64, @truncate(prod)) ^ @as(u64, @truncate(prod >> 64));
-}
-
 inline fn hashKey32(ptr: [*]const u8) u64 {
     const w0 = std.mem.readInt(u64, ptr[0..8], .little);
     const w1 = std.mem.readInt(u64, ptr[8..16], .little);
     const w2 = std.mem.readInt(u64, ptr[16..24], .little);
     const w3 = std.mem.readInt(u64, ptr[24..32], .little);
-    var h = fold(w0 ^ 0xa0761d6478bd642f, w1 ^ 0xe7037ed1a0b428db) +%
-        fold(w2 ^ 0x8ebc6af09c88c6e3, w3 ^ 0x589965cc75374cc3) +% 32;
-    h = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9;
+    const mixed = w0 ^ std.math.rotr(u64, w1, 51) ^ std.math.rotr(u64, w2, 35) ^ std.math.rotr(u64, w3, 23);
+    const h = (mixed +% 32) *% 0x9e3779b97f4a7c15;
     return h ^ (h >> 31);
 }
 
@@ -162,11 +156,9 @@ inline fn hashKey64(ptr: [*]const u8) u64 {
     const w5 = std.mem.readInt(u64, ptr[40..48], .little);
     const w6 = std.mem.readInt(u64, ptr[48..56], .little);
     const w7 = std.mem.readInt(u64, ptr[56..64], .little);
-    var h = fold(w0 ^ 0xa0761d6478bd642f, w4 ^ 0xe7037ed1a0b428db) +%
-        fold(w1 ^ 0x8ebc6af09c88c6e3, w5 ^ 0x589965cc75374cc3) +%
-        fold(w2 ^ 0x1d8e4e27c47d124f, w6 ^ 0x2d358dccaa6c78a5) +%
-        fold(w3 ^ 0x9e3779b97f4a7c15, w7 ^ 0x94d049bb133111eb) +% 64;
-    h = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9;
+    const mixed = w0 ^ std.math.rotr(u64, w1, 51) ^ std.math.rotr(u64, w2, 35) ^ std.math.rotr(u64, w3, 23) ^
+        std.math.rotr(u64, w4, 7) ^ std.math.rotr(u64, w5, 43) ^ std.math.rotr(u64, w6, 17) ^ std.math.rotr(u64, w7, 59);
+    const h = (mixed +% 64) *% 0x9e3779b97f4a7c15;
     return h ^ (h >> 31);
 }
 
