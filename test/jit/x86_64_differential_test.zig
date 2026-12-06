@@ -9,6 +9,7 @@ const jit = @import("jit_evm.zig").jit;
 const support = @import("support.zig").Support(jit);
 const engines = @import("engines.zig");
 const sim = @import("x86_64_sim.zig");
+const call_programs = @import("call_programs.zig");
 
 const testing = std.testing;
 const Status = engines.Status;
@@ -65,7 +66,19 @@ fn expectAgreement(
     gas: u64,
     calldata: []const u8,
 ) !Status {
-    var loaded = (try Loaded.init(allocator, code, engines.optionsFor(fork))) orelse return error.NotCompiled;
+    return expectAgreementWith(fork, allocator, code, gas, calldata, engines.optionsFor(fork));
+}
+
+/// `expectAgreement` with the x86-64 JIT compiled under `options`.
+fn expectAgreementWith(
+    comptime fork: engines.Hardfork,
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    gas: u64,
+    calldata: []const u8,
+    options: jit.Options,
+) !Status {
+    var loaded = (try Loaded.init(allocator, code, options)) orelse return error.NotCompiled;
     defer loaded.deinit();
     var frame_result = try engines.runFrame(fork, allocator, code, gas, calldata);
     defer frame_result.deinit(allocator);
@@ -605,5 +618,66 @@ test "x86_64 differential: deep register pressure, DUP/SWAP, spills and carry ch
         for ([_]u64{ 50, 200, 1_000_000 }) |gas| {
             _ = try expectAgreement(fork, allocator, code, gas, &calldata);
         }
+    }
+}
+
+test "x86_64 differential: internal calls mix static jumps with a polymorphic return" {
+    const allocator = testing.allocator;
+    inline for (.{ false, true }) |open_entry| {
+        var builder = call_programs.Builder{ .allocator = allocator };
+        defer builder.deinit();
+        _ = try call_programs.fixed(&builder, open_entry);
+        const code = try builder.finish();
+        const kinds = jit.analysis.kindTable(engines.optionsFor(.OSAKA));
+        const mode = try call_programs.modeOf(jit.analysis, allocator, code, &kinds);
+        try testing.expectEqual(if (open_entry) call_programs.Mode.any else call_programs.Mode.mixed, mode);
+        inline for (engines.forks) |fork| {
+            var options = engines.optionsFor(fork);
+            options.call_scan = true;
+            for ([_]u256{ 0, 4, code.len, max_u256 }) |target| {
+                for ([_]u256{ 0, 7, max_u256 }) |x| {
+                    const calldata = calldataOf(.{ x, target & 1, target });
+                    for ([_]u64{ 0, 40, 90, 130, 180, 250, 100_000 }) |gas| {
+                        _ = try expectAgreementWith(fork, allocator, code, gas, &calldata, options);
+                    }
+                }
+            }
+            const calldata = calldataOf(.{ 5, 1, 4 });
+            const status = try expectAgreementWith(fork, allocator, code, 100_000, &calldata, options);
+            try testing.expectEqual(Status.success, status);
+        }
+    }
+}
+
+test "x86_64 differential: seeded random internal-call programs agree in every jump mode" {
+    const allocator = testing.allocator;
+    inline for (engines.forks, 0..) |fork, fork_index| {
+        var prng = std.Random.DefaultPrng.init(0xCA11_8600 + fork_index);
+        const random = prng.random();
+        const kinds = jit.analysis.kindTable(engines.optionsFor(fork));
+        var modes = [_]usize{ 0, 0, 0 };
+        var successes: usize = 0;
+        for (0..48) |_| {
+            var builder = call_programs.Builder{ .allocator = allocator };
+            defer builder.deinit();
+            var generator = call_programs.Random{ .builder = &builder, .random = random };
+            try generator.build();
+            const code = try builder.finish();
+            modes[@backingInt(try call_programs.modeOf(jit.analysis, allocator, code, &kinds))] += 1;
+            var calldata: [64]u8 = undefined;
+            random.bytes(&calldata);
+            if (random.boolean()) @memset(calldata[32..64], 0);
+            const gas: u64 = if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(u64, 3000) else 400_000;
+            // With the scan, and without it: every JUMPDEST a jump-table destination.
+            inline for (.{ true, false }) |call_scan| {
+                var options = engines.optionsFor(fork);
+                options.call_scan = call_scan;
+                const status = try expectAgreementWith(fork, allocator, code, gas, &calldata, options);
+                successes += @intFromBool(call_scan and status == .success);
+            }
+        }
+        try testing.expect(modes[@backingInt(call_programs.Mode.mixed)] >= 8);
+        try testing.expect(modes[@backingInt(call_programs.Mode.any)] >= 2);
+        try testing.expect(successes >= 16);
     }
 }

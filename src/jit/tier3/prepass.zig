@@ -63,6 +63,15 @@ pub const Plan = struct {
     /// numbers); the emitter tests each before the dispatch. See `guess.zig`.
     guesses: [guess.max_guesses]u32 = undefined,
     guess_count: u8 = 0,
+    /// Every destination of the dynamic JUMP that ends the block, when
+    /// `analysis.zig` proved them all: a run of `Plans.cases`. The emitter
+    /// switches over them and uses no dispatch. See `Plans.proven`.
+    case_start: u32 = 0,
+    case_count: u32 = 0,
+    /// The pc of the JUMP or JUMPI that ends the block.
+    jump_pc: u16 = 0,
+    /// Some dynamic jump that uses the dispatch can land here.
+    dispatched: bool = false,
 
     pub fn guessed(self: *const Plan) []const u32 {
         return self.guesses[0..self.guess_count];
@@ -71,13 +80,34 @@ pub const Plan = struct {
 
 pub const Plans = struct {
     items: []Plan = &.{},
+    /// Block numbers; see `Plan.case_start`.
+    cases: []u32 = &.{},
+    /// Some reachable dynamic jump uses the dispatch.
     has_dynamic_jump: bool = false,
+    /// A jump with unknown destinations made every dynamic destination of
+    /// the analysis a dispatch target.
+    dispatch_all: bool = false,
 
     pub fn deinit(self: *Plans, allocator: std.mem.Allocator) void {
         allocator.free(self.items);
+        allocator.free(self.cases);
         self.items = &.{};
+        self.cases = &.{};
+    }
+
+    /// The proven destinations (block numbers) of the dynamic JUMP that ends
+    /// block `index`; empty when it has to use the dispatch.
+    pub fn proven(self: *const Plans, index: usize) []const u32 {
+        const item = self.items[index];
+        return self.cases[item.case_start..][0..item.case_count];
     }
 };
+
+/// Most destinations one JUMP switches over, and most over all JUMPs of a
+/// contract. Each is an edge with its own phi operands; past these a JUMP
+/// uses the shared dispatch instead.
+const max_cases_per_jump = 64;
+const max_cases = 2048;
 
 const Sym = union(enum) {
     /// The entry item at this depth, never touched.
@@ -249,9 +279,12 @@ const Successors = struct {
     list: [2 + guess.max_guesses]u32 = undefined,
     len: u8 = 0,
     at: u8 = 0,
+    /// Proven destinations, returned after `list`.
+    cases: []const u32 = &.{},
 
-    fn of(blocks: []const analysis.Block, plans: []const Plan, index: usize) Successors {
-        var out = Successors{};
+    fn of(blocks: []const analysis.Block, all: *const Plans, index: usize) Successors {
+        const plans = all.items;
+        var out = Successors{ .cases = all.proven(index) };
         switch (plans[index].term) {
             .jump, .jumpi => |target| switch (target) {
                 .block => |to| out.push(to),
@@ -270,9 +303,14 @@ const Successors = struct {
     }
 
     fn next(self: *Successors) ?u32 {
-        if (self.at == self.len) return null;
-        self.at += 1;
-        return self.list[self.at - 1];
+        if (self.at < self.len) {
+            self.at += 1;
+            return self.list[self.at - 1];
+        }
+        if (self.cases.len == 0) return null;
+        const to = self.cases[0];
+        self.cases = self.cases[1..];
+        return to;
     }
 };
 
@@ -281,22 +319,23 @@ const Successors = struct {
 fn guessJumps(
     allocator: std.mem.Allocator,
     blocks: []const analysis.Block,
-    plans: []Plan,
+    all: *Plans,
     summaries: []const guess.Summary,
 ) error{OutOfMemory}!void {
+    const plans = all.items;
     var flow = try guess.Flow.init(allocator, summaries);
     defer flow.deinit();
     for (0..blocks.len) |index| {
         if (plans[index].reachable) try flow.enqueue(@intCast(index));
     }
     while (flow.next()) |index| {
-        if (plans[index].term == .jump_dynamic) {
+        if (plans[index].term == .jump_dynamic and plans[index].case_count == 0) {
             const found = flow.guesses(index);
             const targets = found.slice();
             @memcpy(plans[index].guesses[0..targets.len], targets);
             plans[index].guess_count = @intCast(targets.len);
         }
-        var successors = Successors.of(blocks, plans, index);
+        var successors = Successors.of(blocks, all, index);
         while (successors.next()) |to| try flow.propagate(index, to);
     }
 }
@@ -313,7 +352,8 @@ fn shifted(carry: u32, delta: i32) u32 {
 /// value live around a loop stays in SSA through blocks that do not use it.
 /// Only depths inside the block's own checked window qualify, so the load a
 /// dynamic entry performs for them is always inside the stack.
-fn passThrough(blocks: []const analysis.Block, plans: []Plan) void {
+fn passThrough(blocks: []const analysis.Block, all: *Plans) void {
+    const plans = all.items;
     var changed = true;
     while (changed) {
         changed = false;
@@ -323,7 +363,7 @@ fn passThrough(blocks: []const analysis.Block, plans: []Plan) void {
             const here = &plans[index];
             if (!here.reachable) continue;
             var wanted: u32 = 0;
-            var successors = Successors.of(blocks, plans, index);
+            var successors = Successors.of(blocks, all, index);
             while (successors.next()) |to| wanted |= shifted(plans[to].carry, here.delta);
             const grown = here.carry | (wanted & here.alive);
             if (grown == here.carry) continue;
@@ -352,12 +392,14 @@ fn resolvedOf(an: *const analysis.Analysis, pc: u16) ?Target {
 }
 
 /// Marks the blocks reachable from block 0 and sets `has_dynamic_jump` when
-/// a reachable block jumps dynamically, which reaches every JUMPDEST block.
+/// a reachable block jumps dynamically, which reaches every block the
+/// analysis lists as a dynamic destination.
 fn markReachable(
     allocator: std.mem.Allocator,
-    blocks: []const analysis.Block,
+    an: *const analysis.Analysis,
     out: *Plans,
 ) error{ OutOfMemory, Layout }!void {
+    const blocks = an.blocks.items;
     const plans = out.items;
     if (blocks.len == 0) return;
     var work: std.ArrayList(u32) = .empty;
@@ -371,11 +413,10 @@ fn markReachable(
                 .block => |to| try reach(allocator, plans, &work, to),
                 .invalid => {},
             },
-            .jump_dynamic, .jumpi_dynamic => if (!out.has_dynamic_jump) {
-                out.has_dynamic_jump = true;
-                for (blocks, 0..) |other, to| {
-                    if (other.is_dest) try reach(allocator, plans, &work, @intCast(to));
-                }
+            .jump_dynamic, .jumpi_dynamic => {
+                const cases = out.proven(index);
+                for (cases) |to| try reach(allocator, plans, &work, to);
+                if (cases.len == 0) try dispatchFrom(allocator, an, out, &work, index);
             },
             .none => {},
         }
@@ -383,6 +424,55 @@ fn markReachable(
         if (blocks[index + 1].start_pc != block.end_pc) return error.Layout;
         try reach(allocator, plans, &work, index + 1);
     }
+}
+
+/// Block `index` ends in a dynamic jump that uses the dispatch: marks the
+/// blocks it can land on. With a proven destination set those are its
+/// members, else every dynamic destination of the analysis.
+fn dispatchFrom(
+    allocator: std.mem.Allocator,
+    an: *const analysis.Analysis,
+    out: *Plans,
+    work: *std.ArrayList(u32),
+    index: u32,
+) error{ OutOfMemory, Layout }!void {
+    const plans = out.items;
+    out.has_dynamic_jump = true;
+    if (an.jump_sets.of(plans[index].jump_pc)) |pcs| {
+        for (pcs) |pc| {
+            const to = an.destBlock(pc) orelse return error.Layout;
+            plans[to].dispatched = true;
+            try reach(allocator, plans, work, to);
+        }
+        return;
+    }
+    if (out.dispatch_all) return;
+    out.dispatch_all = true;
+    for (an.blocks.items, 0..) |other, to| {
+        if (!an.dynamicDest(other)) continue;
+        plans[to].dispatched = true;
+        try reach(allocator, plans, work, @intCast(to));
+    }
+}
+
+/// Gives every dynamic JUMP whose destinations are all proven its run of
+/// `Plans.cases`, within the per-jump and per-contract limits.
+fn proveJumps(
+    allocator: std.mem.Allocator,
+    an: *const analysis.Analysis,
+    out: *Plans,
+) error{ OutOfMemory, Layout }!void {
+    var cases: std.ArrayList(u32) = .empty;
+    defer cases.deinit(allocator);
+    for (out.items) |*item| {
+        if (item.term != .jump_dynamic) continue;
+        const pcs = an.jump_sets.of(item.jump_pc) orelse continue;
+        if (pcs.len > max_cases_per_jump or cases.items.len + pcs.len > max_cases) continue;
+        item.case_start = @intCast(cases.items.len);
+        item.case_count = @intCast(pcs.len);
+        for (pcs) |pc| try cases.append(allocator, an.destBlock(pc) orelse return error.Layout);
+    }
+    out.cases = try cases.toOwnedSlice(allocator);
 }
 
 fn reach(allocator: std.mem.Allocator, plans: []Plan, work: *std.ArrayList(u32), to: u32) error{OutOfMemory}!void {
@@ -409,9 +499,9 @@ pub fn plan(
 ) error{ OutOfMemory, Layout }!Plans {
     const blocks = an.blocks.items;
     const plans = try allocator.alloc(Plan, blocks.len);
-    errdefer allocator.free(plans);
     @memset(plans, .{});
     var out = Plans{ .items = plans };
+    errdefer out.deinit(allocator);
     var walk = Walk{ .allocator = allocator, .limit = @min(options.carry_depth, max_carry_depth) };
     defer walk.syms.deinit(allocator);
     defer walk.from.deinit(allocator);
@@ -428,6 +518,7 @@ pub fn plan(
             const instr = Instr.decode(code, kinds, pc);
             pc = instr.next();
             if (instr.kind == .jump or instr.kind == .jumpi) {
+                plans[index].jump_pc = instr.pc;
                 try walk.need(if (instr.kind == .jump) 1 else 2);
                 const dest = walk.syms.items[walk.syms.items.len - 1];
                 const target = targetOf(an, code, kinds, dest) orelse resolvedOf(an, instr.pc);
@@ -448,18 +539,16 @@ pub fn plan(
         summaries[index].jump = jump_origin;
     }
 
-    try markReachable(allocator, blocks, &out);
-    if (options.guess_jumps) try guessJumps(allocator, blocks, plans, summaries);
+    try proveJumps(allocator, an, &out);
+    try markReachable(allocator, an, &out);
+    if (options.guess_jumps) try guessJumps(allocator, blocks, &out, summaries);
     for (0..blocks.len) |index| {
         if (!plans[index].reachable) continue;
-        var successors = Successors.of(blocks, plans, index);
+        var successors = Successors.of(blocks, &out, index);
         while (successors.next()) |to| link(blocks, plans, index, to, plans[index].delta);
     }
-    passThrough(blocks, plans);
-    for (blocks, 0..) |block, index| {
-        plans[index].dynamic_entry = plans[index].reachable and
-            (index == 0 or (block.is_dest and out.has_dynamic_jump));
-    }
+    passThrough(blocks, &out);
+    for (plans, 0..) |*item, index| item.dynamic_entry = item.reachable and (index == 0 or item.dispatched);
     return out;
 }
 
@@ -546,7 +635,7 @@ test "return addresses pushed by two callers become the guesses of the callee's 
     //  9: JUMPDEST, PUSH1 15, PUSH1 17, JUMP  caller 2: return to 15, call 17
     // 15: JUMPDEST, STOP
     // 17: JUMPDEST, JUMP                      the callee returns to its entry top
-    // Two destinations reach the JUMP at 18, so `analysis.zig` leaves it dynamic.
+    // Two destinations reach the JUMP at 18, so it stays dynamic.
     const program = [_]u8{
         0x60, 0x09, 0x60, 0x11, 0x56, 0x00, 0x00, 0x00, 0x00, 0x5B,
         0x60, 0x0F, 0x60, 0x11, 0x56, 0x5B, 0x00, 0x5B, 0x56,
@@ -559,4 +648,53 @@ test "return addresses pushed by two callers become the guesses of the callee's 
     try testing.expectEqual(Term.jump_dynamic, plans.items[callee].term);
     try testing.expectEqual(@as(usize, 2), plans.items[callee].guessed().len);
     for (plans.items[callee].guessed()) |to| try testing.expect(plans.items[to].static_entry);
+    try testing.expectEqual(@as(usize, 0), plans.proven(callee).len);
+    try testing.expect(plans.has_dynamic_jump);
+}
+
+test "a return jump with proven destinations switches over them and needs no dispatch" {
+    // The program of the test above, analyzed with `call_scan`.
+    const program = [_]u8{
+        0x60, 0x09, 0x60, 0x11, 0x56, 0x00, 0x00, 0x00, 0x00, 0x5B,
+        0x60, 0x0F, 0x60, 0x11, 0x56, 0x5B, 0x00, 0x5B, 0x56,
+    };
+    var an: analysis.Analysis = .{ .call_scan = true };
+    defer an.deinit(testing.allocator);
+    var plans = try planOf(&program, &an);
+    defer plans.deinit(testing.allocator);
+    const callee = an.destBlock(17).?;
+    try testing.expectEqual(Term.jump_dynamic, plans.items[callee].term);
+    try testing.expectEqualSlices(u32, &.{ an.destBlock(9).?, an.destBlock(15).? }, plans.proven(callee));
+    try testing.expectEqual(@as(usize, 0), plans.items[callee].guessed().len);
+    try testing.expect(!plans.has_dynamic_jump);
+    for (plans.items, 0..) |item, index| {
+        try testing.expect(item.reachable);
+        try testing.expect(item.static_entry or index == 0);
+        try testing.expectEqual(index == 0, item.dynamic_entry);
+    }
+}
+
+test "a polymorphic JUMPI keeps the dispatch, for its own destinations only" {
+    //  0: PUSH1 9, PUSH1 17, JUMP               call 17, return to 9
+    //  5: STOP (four bytes of dead code)
+    //  9: JUMPDEST, PUSH1 15, PUSH1 17, JUMP    call 17, return to 15
+    // 15: JUMPDEST, STOP
+    // 17: JUMPDEST, PUSH0, CALLDATALOAD, SWAP1, JUMPI, STOP   return when calldata word 0 is set
+    const program = [_]u8{
+        0x60, 0x09, 0x60, 0x11, 0x56, 0x00, 0x00, 0x00, 0x00, 0x5B, 0x60, 0x0F,
+        0x60, 0x11, 0x56, 0x5B, 0x00, 0x5B, 0x5F, 0x35, 0x90, 0x57, 0x00,
+    };
+    var an: analysis.Analysis = .{ .call_scan = true };
+    defer an.deinit(testing.allocator);
+    var plans = try planOf(&program, &an);
+    defer plans.deinit(testing.allocator);
+    const callee = an.destBlock(17).?;
+    try testing.expectEqual(Term.jumpi_dynamic, plans.items[callee].term);
+    try testing.expectEqual(@as(usize, 0), plans.proven(callee).len);
+    try testing.expect(plans.has_dynamic_jump);
+    try testing.expect(!plans.dispatch_all);
+    try testing.expect(plans.items[an.destBlock(9).?].dynamic_entry);
+    try testing.expect(plans.items[an.destBlock(15).?].dynamic_entry);
+    try testing.expect(!plans.items[callee].dynamic_entry);
+    try testing.expect(plans.items[callee].static_entry);
 }

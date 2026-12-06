@@ -11,6 +11,7 @@ const root = @import("root.zig");
 const options_mod = @import("options.zig");
 const host_trampolines = @import("host_trampolines.zig");
 const template = @import("template.zig");
+const jump_scan = @import("jump_scan.zig");
 
 const Options = options_mod.Options;
 
@@ -432,11 +433,22 @@ pub const Analysis = struct {
     /// Optional O(1) `pc -> block index` map (`no_block` for non-JUMPDEST),
     /// populated for branch-heavy contracts (`dest_count >= 16`).
     dest_map: []u16 = &.{},
-    /// When no reachable dynamic jump exists, maps a JUMP/JUMPI instruction's `pc`
-    /// to its statically resolved constant destination (`invalid_jump_pc` if always invalid).
+    /// Input, set before `analyze`: when the joining scan finds a jump with
+    /// several destinations, separate it from the static jumps with the
+    /// per-site scan of `jump_scan.zig` instead of giving up on all of them.
+    call_scan: bool = false,
+    /// Maps the `pc` of a JUMP/JUMPI that has one destination on every path to that
+    /// destination (`invalid_jump_pc` if always invalid). With `call_scan`,
+    /// jumps with several destinations in the same code do not empty it.
     resolved_jumps: std.AutoHashMapUnmanaged(u16, u16) = .empty,
-    /// The code holds a JUMP or JUMPI whose destination is not a constant.
+    /// The code holds a JUMP or JUMPI that goes through the jump table.
     has_dynamic_jump: bool = false,
+    /// JUMPDEST pcs a jump-table dispatch can land on: none without a dynamic
+    /// jump, the proven destinations of the polymorphic jumps when `call_scan`
+    /// proved every jump operand a pushed JUMPDEST pc, else every JUMPDEST.
+    dynamic_dests: jump_scan.Bits = @splat(0),
+    /// With `call_scan`: every destination of each jump proven to have several.
+    jump_sets: jump_scan.SiteSets = .{},
     uses_keccak: bool = false,
     /// True when live code executes ADDRESS, CALLER, or CALLVALUE.
     uses_frame_env: bool = false,
@@ -461,6 +473,7 @@ pub const Analysis = struct {
         if (self.dest_map.len > 0) allocator.free(self.dest_map);
         self.dest_map = &.{};
         self.resolved_jumps.deinit(allocator);
+        self.jump_sets.deinit(allocator);
     }
 
     /// Returns the statically resolved jump target for a JUMP/JUMPI at `pc`, if known.
@@ -468,6 +481,11 @@ pub const Analysis = struct {
     pub fn resolvedTarget(self: *const Analysis, pc: u16) ?u256 {
         const target = self.resolved_jumps.get(pc) orelse return null;
         return if (target == invalid_jump_pc) std.math.maxInt(u256) else target;
+    }
+
+    /// A jump whose destination is not resolved can land on `block`.
+    pub fn dynamicDest(self: *const Analysis, block: Block) bool {
+        return block.is_dest and jump_scan.isSet(&self.dynamic_dests, block.start_pc);
     }
 
     /// Index of the block that starts at the JUMPDEST at `target`.
@@ -777,6 +795,47 @@ fn scanJumpTargets(
     return false;
 }
 
+/// Resolves the jumps of `code` into `out.resolved_jumps`, `static_targets`
+/// (JUMPDESTs that need a block) and `out.dynamic_dests`. Returns true when
+/// some jump operand is not a pushed JUMPDEST pc, so every JUMPDEST is a
+/// destination and no jump is resolved.
+///
+/// The joining scan runs first: it is the cheapest and settles code without
+/// internal calls. With `out.call_scan`, the per-site scan then separates
+/// polymorphic return jumps from the static jumps around them.
+fn resolveJumps(
+    allocator: std.mem.Allocator,
+    code: []const u8,
+    kinds: *const KindTable,
+    static_targets: *jump_scan.Bits,
+    out: *Analysis,
+    param_pushes: ?*const template.ParamMask,
+) error{OutOfMemory}!bool {
+    if (code.len == 0) return false;
+    const resolved = &out.resolved_jumps;
+    if (!try scanJumpTargets(allocator, code, kinds, static_targets, resolved, param_pushes)) return false;
+    const valid_jd = buildValidJumpdests(code);
+    @memset(static_targets, 0);
+    out.has_dynamic_jump = true;
+    if (!out.call_scan) {
+        out.dynamic_dests = valid_jd;
+        return true;
+    }
+    const scan_out = jump_scan.Out{
+        .targets = static_targets,
+        .dynamic = &out.dynamic_dests,
+        .resolved = resolved,
+        .sets = &out.jump_sets,
+    };
+    const outcome = try jump_scan.scan(allocator, code, kinds, &valid_jd, param_pushes, .{}, scan_out);
+    out.has_dynamic_jump = outcome != .static;
+    if (outcome != .unknown) return false;
+    resolved.clearRetainingCapacity();
+    out.jump_sets.clear();
+    out.dynamic_dests = valid_jd;
+    return true;
+}
+
 /// Splits `code` (at most `max_code_size` bytes) into blocks. Returns false
 /// when live code contains an unsupported opcode.
 pub fn analyze(
@@ -798,14 +857,13 @@ pub fn analyzeWithParams(
     param_pushes: ?*const template.ParamMask,
 ) error{OutOfMemory}!bool {
     if (code.len > max_code_size) return false;
-    // Pass 1: discover whether any dynamic JUMP/JUMPI exists and record all
-    // static jump targets (including hoisted DUPk targets). When there are no
-    // dynamic jumps, non-target JUMPDESTs can only be entered by fallthrough
-    // (or are dead code) and do not need to split basic blocks or emit
-    // per-JUMPDEST gas checks/stack flushes.
-    var static_targets: [(max_code_size + 7) / 8]u8 = @splat(0);
-    const has_dynamic_jump = try scanJumpTargets(allocator, code, kinds, &static_targets, &out.resolved_jumps, param_pushes);
-    out.has_dynamic_jump = has_dynamic_jump;
+    // Pass 1: record every JUMPDEST a jump can reach (including hoisted DUPk
+    // targets and the return addresses of internal calls). Unless some jump
+    // operand is unknown, a JUMPDEST outside that set can only be entered by
+    // fallthrough (or is dead code) and does not need to split basic blocks
+    // or emit per-JUMPDEST gas checks/stack flushes.
+    var static_targets: jump_scan.Bits = @splat(0);
+    const any_dest = try resolveJumps(allocator, code, kinds, &static_targets, out, param_pushes);
 
     var live = true;
     var open: ?Open = null;
@@ -823,7 +881,7 @@ pub fn analyzeWithParams(
 
         var opens_dest = false;
         if (instr.kind == .jumpdest) {
-            const is_target = has_dynamic_jump or
+            const is_target = any_dest or
                 ((static_targets[instr.pc >> 3] & (@as(u8, 1) << @intCast(instr.pc & 7))) != 0);
             if (is_target) {
                 if (open) |block| try closeBlock(allocator, out, block, &seg, instr.pc, true, false);
@@ -1113,4 +1171,70 @@ test "scanJumpTargets resolves hoisted DUP loop targets, ignores dead metadata, 
     defer an_fwd.deinit(allocator);
     try std.testing.expect(try analyze(allocator, &fwd, &kinds, &an_fwd));
     for (an_fwd.blocks.items) |block| try std.testing.expectEqual(@as(u8, 0), block.carry);
+}
+
+test "a polymorphic return jump leaves static jumps resolved and unreached JUMPDESTs merged" {
+    const allocator = std.testing.allocator;
+    const kinds = kindTable(.{});
+    //  0: PUSH1 9 PUSH1 23 JUMP                    call f, return to 9
+    //  5: JUMPDEST INVALID INVALID INVALID         dead
+    //  9: JUMPDEST JUMPDEST PUSH1 17 PUSH1 23 JUMP call f, return to 17
+    // 16: INVALID
+    // 17: JUMPDEST PUSH1 21 JUMP                   static jump
+    // 21: JUMPDEST STOP
+    // 23: JUMPDEST JUMP                            f returns to 9 or 17
+    const code = [_]u8{
+        0x60, 0x09, 0x60, 0x17, 0x56, 0x5B, 0xFE, 0xFE, 0xFE, 0x5B, 0x5B, 0x60, 0x11,
+        0x60, 0x17, 0x56, 0xFE, 0x5B, 0x60, 0x15, 0x56, 0x5B, 0x00, 0x5B, 0x56,
+    };
+    var an: Analysis = .{ .call_scan = true };
+    defer an.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &code, &kinds, &an));
+    try std.testing.expect(an.has_dynamic_jump);
+    try std.testing.expectEqual(@as(?u256, 23), an.resolvedTarget(4));
+    try std.testing.expectEqual(@as(?u256, 23), an.resolvedTarget(15));
+    try std.testing.expectEqual(@as(?u256, 21), an.resolvedTarget(20));
+    try std.testing.expectEqual(@as(?u256, null), an.resolvedTarget(24));
+    // The dead JUMPDEST at 5 and the fallthrough JUMPDEST at 10 start no block.
+    try std.testing.expectEqual(@as(usize, 5), an.blocks.items.len);
+    try std.testing.expectEqual(@as(?u32, null), an.destBlock(5));
+    try std.testing.expectEqual(@as(?u32, null), an.destBlock(10));
+    try std.testing.expectEqual(@as(u16, 5), an.blocks.items[1].count);
+    try std.testing.expectEqualSlices(u16, &.{ 9, 17 }, an.jump_sets.of(24).?);
+    // Only the two return addresses are jump-table destinations.
+    for ([_]u16{ 9, 17 }) |pc| try std.testing.expect(an.dynamicDest(an.blocks.items[an.destBlock(pc).?]));
+    for ([_]u16{ 21, 23 }) |pc| try std.testing.expect(!an.dynamicDest(an.blocks.items[an.destBlock(pc).?]));
+    try std.testing.expect(!an.dynamicDest(an.blocks.items[0]));
+
+    // One computed destination makes every JUMPDEST a destination and resolves nothing.
+    const open = [_]u8{ 0x5F, 0x35, 0x56 } ++ code;
+    var an_open: Analysis = .{ .call_scan = true };
+    defer an_open.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &open, &kinds, &an_open));
+    try std.testing.expect(an_open.has_dynamic_jump);
+    try std.testing.expectEqual(@as(usize, 0), an_open.resolved_jumps.count());
+    try std.testing.expectEqual(@as(usize, 0), an_open.jump_sets.runs.count());
+    for ([_]u16{ 8, 12, 13, 20, 24, 26 }) |pc| {
+        try std.testing.expect(an_open.dynamicDest(an_open.blocks.items[an_open.destBlock(pc).?]));
+    }
+
+    // Without a second call site the return jump is static and nothing is dynamic.
+    const single = [_]u8{ 0x60, 0x05, 0x60, 0x07, 0x56, 0x5B, 0x00, 0x5B, 0x56 };
+    var an_single: Analysis = .{ .call_scan = true };
+    defer an_single.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &single, &kinds, &an_single));
+    try std.testing.expect(!an_single.has_dynamic_jump);
+    try std.testing.expectEqual(@as(?u256, 5), an_single.resolvedTarget(8));
+    for (an_single.blocks.items) |block| try std.testing.expect(!an_single.dynamicDest(block));
+
+    // Without `call_scan` the polymorphic return keeps every JUMPDEST a destination.
+    var an_off: Analysis = .{};
+    defer an_off.deinit(allocator);
+    try std.testing.expect(try analyze(allocator, &code, &kinds, &an_off));
+    try std.testing.expect(an_off.has_dynamic_jump);
+    try std.testing.expectEqual(@as(usize, 0), an_off.resolved_jumps.count());
+    try std.testing.expectEqual(@as(usize, 7), an_off.blocks.items.len);
+    for ([_]u16{ 5, 9, 10, 17, 21, 23 }) |pc| {
+        try std.testing.expect(an_off.dynamicDest(an_off.blocks.items[an_off.destBlock(pc).?]));
+    }
 }

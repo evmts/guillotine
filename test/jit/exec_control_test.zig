@@ -1,6 +1,7 @@
 const std = @import("std");
 const jit = @import("jit");
 const support = @import("support.zig").Support(jit);
+const call_programs = @import("call_programs.zig");
 
 const testing = std.testing;
 const ExitCode = jit.ExitCode;
@@ -243,5 +244,36 @@ test "stack bounds are exact at 1024 items and at block boundaries" {
         var out = try support.expectSame(allocator, code.items, 1000, &.{}, .{});
         defer out.deinit(allocator);
         try testing.expectEqual(if (pops == 3) ExitCode.stop else ExitCode.stack_underflow, out.code);
+    }
+}
+
+test "internal calls: static jumps and a polymorphic return match the reference" {
+    const allocator = testing.allocator;
+    inline for (.{ false, true }) |open_entry| {
+        var builder = call_programs.Builder{ .allocator = allocator };
+        defer builder.deinit();
+        const layout = try call_programs.fixed(&builder, open_entry);
+        const code = try builder.finish();
+        const kinds = jit.analysis.kindTable(.{});
+        const mode = try call_programs.modeOf(jit.analysis, allocator, code, &kinds);
+        try testing.expectEqual(if (open_entry) call_programs.Mode.any else call_programs.Mode.mixed, mode);
+        // With the open entry, jump to the start, into both functions and to a return address.
+        const entries = if (open_entry) [_]u256{ 4, layout.double, layout.add3, layout.returns[1], 5 } else [_]u256{0};
+        for (entries) |entry| {
+            for ([_]u256{ 0, 1 }) |twice| {
+                var calldata: [96]u8 = undefined;
+                std.mem.writeInt(u256, calldata[0..32], 21, .big);
+                std.mem.writeInt(u256, calldata[32..64], twice, .big);
+                std.mem.writeInt(u256, calldata[64..96], entry, .big);
+                for ([_]i64{ 30, 120, 100_000 }) |gas| {
+                    var out = try support.expectSame(allocator, code, gas, &calldata, .{ .call_scan = true });
+                    defer out.deinit(allocator);
+                    if (gas != 100_000 or (open_entry and entry != 4)) continue;
+                    try testing.expectEqual(ExitCode.return_ok, out.code);
+                    const want: u256 = if (twice != 0) 21 * 8 + 3 else 21 * 4 + 3;
+                    try testing.expectEqual(want, std.mem.readInt(u256, out.output[0..32], .big));
+                }
+            }
+        }
     }
 }

@@ -37,6 +37,15 @@ pub const exp_byte_gas_frontier = 10;
 pub const exp_byte_gas_eip160 = 50;
 
 pub const Options = struct {
+    /// Resolve jump destinations through internal calls (`jump_scan.zig`), so
+    /// a return JUMP with several destinations no longer makes every JUMPDEST
+    /// a jump-table destination. Off by default: on 15,136 mainnet contracts
+    /// the scan added about 60% to Tier 2 compile time for 1.8% less native
+    /// code and no measurable run time. Tier 3 always scans
+    /// (`tier3.engine.Config.call_scan`). First field, so `bits` of an
+    /// option set without it are what they were before the field existed and
+    /// `JitCache` places every program in the same slot.
+    call_scan: bool = false,
     /// PUSH0 (Shanghai). When false, 0x5F is an undefined opcode.
     push0: bool = true,
     /// MCOPY (Cancun). When false, 0x5E is an undefined opcode.

@@ -6,6 +6,7 @@ const std = @import("std");
 const jit = @import("jit_evm.zig").jit;
 const support = @import("support.zig").Support(jit);
 const engines = @import("engines.zig");
+const call_programs = @import("call_programs.zig");
 
 const testing = std.testing;
 const Status = engines.Status;
@@ -332,5 +333,112 @@ test "differential: a fallback hands the call to the interpreters unchanged" {
 
         // Without the budget cut the JIT reaches the same answer by itself.
         try testing.expectEqual(Status.success, try engines.expectAgreement(fork, allocator, &loaded, &fibonacci, gas, &calldata));
+    }
+}
+
+test "differential: internal calls mix static jumps with a polymorphic return at every gas value" {
+    const allocator = testing.allocator;
+    var builder = call_programs.Builder{ .allocator = allocator };
+    defer builder.deinit();
+    const layout = try call_programs.fixed(&builder, false);
+    const code = try builder.finish();
+
+    const kinds = jit.analysis.kindTable(engines.optionsFor(.OSAKA));
+    var an: jit.analysis.Analysis = .{ .call_scan = true };
+    defer an.deinit(allocator);
+    try testing.expect(try jit.analysis.analyze(allocator, code, &kinds, &an));
+    try testing.expect(an.has_dynamic_jump);
+    try testing.expect(an.resolved_jumps.count() >= 5);
+    for (layout.returns) |pc| try testing.expect(an.dynamicDest(an.blocks.items[an.destBlock(pc).?]));
+    for ([_]u16{ layout.skip, layout.double, layout.add3 }) |pc| {
+        try testing.expect(!an.dynamicDest(an.blocks.items[an.destBlock(pc).?]));
+    }
+
+    inline for (engines.forks) |fork| {
+        var options = engines.optionsFor(fork);
+        options.call_scan = true;
+        var loaded = (try support.Loaded.init(allocator, code, options)).?;
+        defer loaded.deinit();
+        for ([_]u256{ 0, 5, sign_bit + 1, max_u256 }) |x| {
+            for ([_]u256{ 0, 1, max_u256 }) |twice| {
+                var calldata: [64]u8 = undefined;
+                std.mem.writeInt(u256, calldata[0..32], x, .big);
+                std.mem.writeInt(u256, calldata[32..64], twice, .big);
+                var full = try engines.runJit(allocator, &loaded, 100_000, &calldata);
+                defer full.deinit(allocator);
+                try testing.expectEqual(Status.success, full.status);
+                const doubled = if (twice != 0) x *% 4 else x *% 2;
+                try testing.expectEqual(doubled *% 2 +% 3, std.mem.readInt(u256, full.output[0..32], .big));
+                const cost = 100_000 - full.gas_left;
+                for (0..cost + 2) |gas| {
+                    const status = try engines.expectAgreement(fork, allocator, &loaded, code, gas, &calldata);
+                    try testing.expectEqual(if (gas >= cost) Status.success else Status.halt, status);
+                }
+            }
+        }
+    }
+}
+
+test "differential: a computed jump beside internal calls can enter every JUMPDEST" {
+    const allocator = testing.allocator;
+    var builder = call_programs.Builder{ .allocator = allocator };
+    defer builder.deinit();
+    _ = try call_programs.fixed(&builder, true);
+    const code = try builder.finish();
+
+    const kinds = jit.analysis.kindTable(engines.optionsFor(.OSAKA));
+    try testing.expectEqual(call_programs.Mode.any, try call_programs.modeOf(jit.analysis, allocator, code, &kinds));
+
+    inline for (engines.forks) |fork| {
+        var options = engines.optionsFor(fork);
+        options.call_scan = true;
+        var loaded = (try support.Loaded.init(allocator, code, options)).?;
+        defer loaded.deinit();
+        var successes: usize = 0;
+        for (0..code.len + 2) |target| {
+            var calldata: [96]u8 = undefined;
+            std.mem.writeInt(u256, calldata[0..32], 3, .big);
+            std.mem.writeInt(u256, calldata[32..64], target & 1, .big);
+            std.mem.writeInt(u256, calldata[64..96], target, .big);
+            const status = try engines.expectAgreement(fork, allocator, &loaded, code, 100_000, &calldata);
+            successes += @intFromBool(status == .success);
+        }
+        // Only the JUMPDEST after the computed jump runs the program with a sound stack.
+        try testing.expectEqual(@as(usize, 1), successes);
+    }
+}
+
+test "differential: seeded random internal-call programs agree in every jump mode" {
+    const allocator = testing.allocator;
+    inline for (engines.forks, 0..) |fork, fork_index| {
+        var prng = std.Random.DefaultPrng.init(0xCA11_0000 + fork_index);
+        const random = prng.random();
+        const kinds = jit.analysis.kindTable(engines.optionsFor(fork));
+        var modes = [_]usize{ 0, 0, 0 };
+        var successes: usize = 0;
+        for (0..48) |_| {
+            var builder = call_programs.Builder{ .allocator = allocator };
+            defer builder.deinit();
+            var generator = call_programs.Random{ .builder = &builder, .random = random };
+            try generator.build();
+            const code = try builder.finish();
+            modes[@backingInt(try call_programs.modeOf(jit.analysis, allocator, code, &kinds))] += 1;
+            var calldata: [64]u8 = undefined;
+            random.bytes(&calldata);
+            if (random.boolean()) @memset(calldata[32..64], 0);
+            const gas: u64 = if (random.uintLessThan(u8, 4) == 0) random.uintLessThan(u64, 3000) else 400_000;
+            // With the scan, and without it: every JUMPDEST a jump-table destination.
+            inline for (.{ true, false }) |call_scan| {
+                var options = engines.optionsFor(fork);
+                options.call_scan = call_scan;
+                var loaded = (try support.Loaded.init(allocator, code, options)) orelse return error.NotCompiled;
+                defer loaded.deinit();
+                const status = try engines.expectAgreement(fork, allocator, &loaded, code, gas, &calldata);
+                successes += @intFromBool(call_scan and status == .success);
+            }
+        }
+        try testing.expect(modes[@backingInt(call_programs.Mode.mixed)] >= 8);
+        try testing.expect(modes[@backingInt(call_programs.Mode.any)] >= 2);
+        try testing.expect(successes >= 16);
     }
 }

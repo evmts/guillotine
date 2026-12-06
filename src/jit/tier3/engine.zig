@@ -46,6 +46,10 @@ pub const Config = struct {
     /// time for no measurable run time, because their hot internal functions
     /// have more callers than a compare chain covers.
     guess_jumps: bool = false,
+    /// Resolve jumps per site through internal calls (`jump_scan.zig`): only
+    /// the proven destinations of polymorphic jumps get a dispatch entry. The
+    /// scan costs about a millisecond on SnailTracer.
+    call_scan: bool = true,
 };
 
 pub const Error = error{ OutOfMemory, LlvmSetup, InvalidIr, PassFailure, LinkFailure, UnsupportedOpcode };
@@ -341,7 +345,7 @@ pub const Engine = struct {
     /// Analyzes `code` and emits its IR. Null when the code is ineligible.
     fn lower(self: *Engine, code: []const u8, options: options_mod.Options) Error!?Lowered {
         const kinds = analysis.kindTable(options);
-        var an: analysis.Analysis = .{};
+        var an: analysis.Analysis = .{ .call_scan = self.config.call_scan };
         defer an.deinit(self.allocator);
         if (!try analysis.analyze(self.allocator, code, &kinds, &an)) return null;
         var plans = prepass.plan(self.allocator, code, &kinds, &an, .{

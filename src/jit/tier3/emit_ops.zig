@@ -303,6 +303,26 @@ fn guessedEdges(e: *Emitter, dest: Value) Error!void {
     }
 }
 
+/// Ends the block with a switch over the proven destinations of its JUMP:
+/// one static edge per destination, each carrying stack items as SSA values.
+/// `analysis.zig` proved that the operand is always one of them, so any
+/// other value leaves through the invalid-jump exit and no dispatch exists.
+fn provenEdges(e: *Emitter, dest: Value, cases: []const u32) Error!void {
+    const ir = &e.ir;
+    const invalid = e.exitBlock(.invalid_jump);
+    e.guard(c.LLVMBuildNot(ir.b, ir.icmp(.ult, dest, ir.word(e.an.table_len)), ""), invalid);
+    const pc = c.LLVMBuildTrunc(ir.b, dest, ir.i64, "");
+    const choice = c.LLVMBuildSwitch(ir.b, pc, invalid, @intCast(cases.len));
+    const tracked = try e.st.snapshot(&e.saved);
+    for (cases) |to| {
+        const hit = ir.block("");
+        c.LLVMAddCase(choice, ir.int(ir.i64, e.an.blocks.items[to].start_pc), hit);
+        ir.at(hit);
+        try e.edge(to);
+        try e.st.restore(e.saved.items, tracked);
+    }
+}
+
 fn jump(e: *Emitter) Error!void {
     switch (e.plans.items[e.index].term) {
         .jump => |target| {
@@ -311,9 +331,14 @@ fn jump(e: *Emitter) Error!void {
         },
         .jump_dynamic => {
             const dest = try e.st.pop();
-            try guessedEdges(e, dest);
-            e.st.flushAll();
-            try e.toDispatch(dest);
+            const cases = e.plans.proven(e.index);
+            if (cases.len > 0) {
+                try provenEdges(e, dest, cases);
+            } else {
+                try guessedEdges(e, dest);
+                e.st.flushAll();
+                try e.toDispatch(dest);
+            }
         },
         else => return error.Layout,
     }

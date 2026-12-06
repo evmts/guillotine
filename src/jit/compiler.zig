@@ -246,7 +246,7 @@ pub fn assembleWithKinds(
     options: Options,
     kinds: *const analysis.KindTable,
 ) AssembleError!?Assembly {
-    var an: analysis.Analysis = .{};
+    var an: analysis.Analysis = .{ .call_scan = options.call_scan };
     defer an.deinit(allocator);
     var cg = codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
@@ -326,7 +326,7 @@ pub fn assembleX86_64WithKinds(
     options: Options,
     kinds: *const analysis.KindTable,
 ) AssembleError!?X86_64Assembly {
-    var an: analysis.Analysis = .{};
+    var an: analysis.Analysis = .{ .call_scan = options.call_scan };
     defer an.deinit(allocator);
     var cg = x86_64_codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
@@ -396,7 +396,7 @@ fn assembleNativeAarch64(
     is_template: bool,
 ) AssembleError!?NativeBytes {
     const kinds = analysis.kindTable(options);
-    var an: analysis.Analysis = .{};
+    var an: analysis.Analysis = .{ .call_scan = options.call_scan };
     defer an.deinit(scratch);
     var cg = codegen.Codegen.init(scratch, code, &kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
@@ -417,7 +417,7 @@ fn assembleNativeX86_64(
     is_template: bool,
 ) AssembleError!?NativeBytes {
     const kinds = analysis.kindTable(options);
-    var an: analysis.Analysis = .{};
+    var an: analysis.Analysis = .{ .call_scan = options.call_scan };
     defer an.deinit(scratch);
     var cg = x86_64_codegen.Codegen.init(scratch, code, &kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
@@ -438,7 +438,7 @@ fn compileAarch64(
     param_pushes: ?*const template.ParamMask,
     is_template: bool,
 ) CompileError!?Program {
-    var an: analysis.Analysis = .{};
+    var an: analysis.Analysis = .{ .call_scan = options.call_scan };
     defer an.deinit(allocator);
     var cg = codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();
@@ -459,7 +459,7 @@ fn compileX86_64(
     param_pushes: ?*const template.ParamMask,
     is_template: bool,
 ) CompileError!?Program {
-    var an: analysis.Analysis = .{};
+    var an: analysis.Analysis = .{ .call_scan = options.call_scan };
     defer an.deinit(allocator);
     var cg = x86_64_codegen.Codegen.init(allocator, code, kinds, &an, options.exp_byte_gas);
     defer cg.deinit();

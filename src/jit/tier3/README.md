@@ -61,7 +61,8 @@ B.main  phis(sp, carried items); charge gas; check bounds; block body
 - **Virtual stack.** PUSH, POP, DUP and SWAP emit nothing. An item reaches the in-memory stack only when something reads it there: a helper's operands, the dynamic dispatch, or a successor that does not carry it. Nothing is written at a frame exit (`preserve_stack = false`), because nobody reads the stack of a finished frame. Tests set `preserve_stack = true` to compare stacks.
 - **Values cross blocks in registers.** A static edge passes the entry items its target reads as phi operands, and a block that leaves an item untouched for a successor that reads it carries it too. Loop variables kept on the EVM stack are SSA phis to LLVM. An item the target only POPs is not written at all.
 - **Gas checks are deferred on straight-line code.** A block that only its predecessor falls into subtracts its gas without a branch. The next checked point (a jump target's entry, a helper call, GAS, a normal exit) tests the sign; nothing observable runs in between.
-- **Dynamic jumps** share one dispatch block: a constant `u16` table maps the destination pc to a dense block number and a `switch` on it becomes a jump table.
+- **Returns from internal calls are switches.** `jump_scan.zig` (`Config.call_scan`, on by default) proves the destinations of a JUMP whose operand is a pushed return address. Such a JUMP ends in a `switch` over its own return sites, each a static edge that carries stack items as SSA values (`prepass.Plans.proven`, at most 64 per JUMP and 2,048 per contract).
+- **Other dynamic jumps** share one dispatch block: a constant `u16` table maps the destination pc to a dense block number and a `switch` on it becomes a jump table. Only blocks such a jump can reach get a dispatch entry; a contract whose jumps are all proven has no dispatch block.
 - **Memory.** A fast path is one unaligned `i256` access plus `llvm.bswap.i256` when the access is inside `memory_len`; everything else calls the Tier 2 helper. Memory never shrinks inside a frame and block 0 always runs first, so the bound block 0 establishes (`MSTORE(0x40, 0x80)` in every Solidity contract) holds everywhere: accesses at constant offsets below it have no check and no slow path, and LLVM forwards such stores to later loads.
 - **DIV, MOD, SDIV, SMOD** divide inline when both operands fit 64 bits (unsigned for DIV and MOD, signed for SDIV and SMOD) and call the wide-arithmetic helper otherwise. ADDMOD and MULMOD always call it.
 - **Memory slow paths** are one shared `noinline cold` function per kind; a site is one call that returns the gas left or the complement of the exit code.
@@ -114,14 +115,16 @@ Contract microbenchmarks (`zig build bench-tier3`), median call:
 
 | Workload | Tier 2 | Tier 3 | Tier 3 vs Tier 2 | Tier 3 compile |
 | --- | ---: | ---: | ---: | ---: |
-| SnailTracer | 16.0 to 16.5 ms | 14.1 ms | 1.14x to 1.16x | 2,300 to 2,500 ms |
+| SnailTracer | 16.6 ms | 13.4 ms | 1.23x | 2,440 ms |
 | BubbleSort | 1.4 µs | 1.4 µs | 1.05x | 70 ms |
-| ERC20 mint | 1.885 ms | 1.827 ms | 1.03x | 137 ms |
-| ERC20 transfer | 4.279 ms | 4.197 ms | 1.02x | 165 ms |
+| ERC20 mint | 1.960 ms | 1.877 ms | 1.04x | 119 ms |
+| ERC20 transfer | 4.411 ms | 4.383 ms | 1.01x | 136 ms |
 | Uniswap-like swap, Fibonacci, Factorial, Keccak loop | | | 0.97x to 1.02x | 3 to 75 ms |
 | ten-thousand-hashes | 0.322 ms | 0.353 ms | 0.91x | 8 ms |
 
-`default<O2>` instead of the custom pipeline brings SnailTracer to 1.20x for 14 times the optimization time.
+`default<O2>` instead of the custom pipeline leaves SnailTracer at 1.23x for 2.4 times the compile time.
+
+The SnailTracer and ERC20 rows include `call_scan` (per-site jump resolution, `jump_scan.zig`). Against the same build with `--no-call-scan`, 14 interleaved runs each: SnailTracer runs about 5% faster (14.1 to 13.45 ms) from a 12.4% smaller object (603,024 to 528,512 bytes) with no dispatch block; ERC20 mint and transfer run within 1% and compile 16% and 21% faster from objects 21% and 24% smaller. Resolving every return did not close the gap to alloy-rs/evm2 on SnailTracer (1.52x over its own baseline): the dispatch was not the main cost.
 
 1,000 mainnet blocks (26,498,000 to 26,498,999; 298,346 transactions; every configuration matches 298,346 of 298,346 receipts on status and gas). Tier 2 admits at 256 calls; the Tier 3 threshold counts recent runs:
 
@@ -134,6 +137,8 @@ Contract microbenchmarks (`zig build bench-tier3`), median call:
 | + Tier 3 background, 4 workers, 16,384 runs | 4 | 10.7 s | 5.2 s | 9.86 s (9.77) |
 | + Tier 3 background, 4 workers, 256 runs | 203 | 10.9 s | 5.4 s | 9.90 s (9.86) |
 
+The table predates `call_scan`. In 4 interleaved pairs of the sync 2,048-run configuration (with `--keccak-cache`), `call_scan` cut the cold run 3.9% (26.6 to 25.6 s) and blocks 500 to 999 by 1.0%; the 23 contracts' object code shrank 14.8% (4.17 to 3.55 MB) and their LLVM time 6.3% (16.3 to 15.3 s).
+
 Why: the replay runs 7.0 million native frames in 10 s, so a frame lasts 1.4 µs including its storage and call work. There is little straight-line 256-bit arithmetic for LLVM to improve. LLVM takes about 1 s per contract (88 ms per KiB of bytecode) against well under a millisecond for Tier 2, and emits 22 bytes of object code per byte of bytecode. An earlier build that put every hot contract (769) on LLVM replayed 4% slower than Tier 2.
 
 Decision: keep `tier_policy.llvm_threshold = 0`. Use Tier 3 by explicit choice for a long-running, compute-bound contract, with `mode = .background`. Revisit when both hold on this bundle: LLVM compiles under 20 ms per KiB, and the fully cached replay beats Tier 2 by 5%.
@@ -141,6 +146,6 @@ Decision: keep `tier_policy.llvm_threshold = 0`. Use Tier 3 by explicit choice f
 ## Limits
 
 - One LLVM function per contract, and LLVM is slow on it: about 55 ms per KiB of bytecode for a 3 KiB contract and 135 ms per KiB for a 17 KiB one (EPYC 7443P), against under a millisecond per contract for Tier 2. `bytes_per_hit` and `mode = .background` exist for that. `GUILLOTINE_LLVM_ARGS` appends LLVM options and `GUILLOTINE_LLVM_DUMP` writes the optimized IR, for tuning.
-- Dynamic jumps are not resolved by proof: every JUMPDEST is a possible target of the dispatch block when any dynamic jump exists. `guess_jumps` adds guarded direct branches for the return addresses that reach a JUMP, but a function with more than four callers gets none, and measured contracts gain nothing from it, so it is off by default. alloy-rs/evm2 resolves these jumps by abstract interpretation; that is the main reason its JIT is faster on call-heavy code such as SnailTracer.
+- A jump whose operand is computed, loaded from memory or storage, or deeper than the scan tracks is not resolved: the scan gives up on the whole contract, every JUMPDEST becomes a dispatch target, and `guess_jumps` (off by default) is the only help. On 15,136 mainnet contracts the scan resolves 89%.
 - Each cache has its own service. Block-STM worker `Evm`s do not share compiled code.
 - There is no on-stack replacement: a frame finishes in the tier it started in.

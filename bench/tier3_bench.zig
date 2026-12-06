@@ -8,6 +8,7 @@
 //!
 //!   zig build bench-tier3 -Dllvm-jit=true -Dllvm-prefix=<LLVM 23> -- [--iterations N]
 //!       [--filter text] [--variants tier1,tier2,fast,o1,o2,o3] [--codegen less|default|aggressive]
+//!       [--no-call-scan]
 //!
 //! Every tier must return the interpreter's gas and output for a workload,
 //! or the run fails.
@@ -28,6 +29,7 @@ const Options = struct {
     carry: u8 = 32,
     pipeline: ?[]const u8 = null,
     guess: bool = false,
+    call_scan: bool = true,
 };
 
 const Measured = struct {
@@ -149,6 +151,7 @@ fn Runner(comptime profile: workloads.Profile) type {
                 .preserve_stack = false,
                 .carry_depth = options.carry,
                 .guess_jumps = options.guess,
+                .call_scan = options.call_scan,
             } };
         }
 
@@ -301,6 +304,8 @@ fn parse(args: []const []const u8) !Options {
             options.codegen = args[index];
         } else if (std.mem.eql(u8, arg, "--guess")) {
             options.guess = true;
+        } else if (std.mem.eql(u8, arg, "--no-call-scan")) {
+            options.call_scan = false;
         } else if (std.mem.eql(u8, arg, "--carry") and has_value) {
             index += 1;
             options.carry = try std.fmt.parseInt(u8, args[index], 10);
