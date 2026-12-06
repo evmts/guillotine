@@ -1,0 +1,39 @@
+name: Full-Chain Historical Replay in revm (Manual-Only)
+
+# STRICTLY MANUAL-ONLY: Never add push, pull_request, or schedule triggers!
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_expensive_run:
+        description: "Type YES_RUN_FULL_CHAIN to confirm this extremely expensive manual-only run"
+        required: true
+        default: "NO"
+      blocks_jsonl_path:
+        description: "Absolute path on self-hosted bare-metal runner to NDJSON chain stream"
+        required: true
+        default: "/data/ethereum-archive/mainnet-0-tip.jsonl"
+      start_block:
+        description: "Start block number"
+        required: true
+        default: "0"
+      end_block:
+        description: "End block number"
+        required: true
+        default: "26600000"
+
+jobs:
+  full-chain-revm-manual:
+    if: github.event.inputs.confirm_expensive_run == 'YES_RUN_FULL_CHAIN'
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 2880
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify manual gate and run full-chain revm replay
+        env:
+          CONFIRM_FULL_CHAIN_REPLAY: "1"
+        run: |
+          chmod +x bench/full-chain-revm/run-manual.sh
+          ./bench/full-chain-revm/run-manual.sh \
+            --blocks-jsonl "${{ github.event.inputs.blocks_jsonl_path }}" \
+            --start-block "${{ github.event.inputs.start_block }}" \
+            --end-block "${{ github.event.inputs.end_block }}"

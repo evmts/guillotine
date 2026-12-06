@@ -1,0 +1,56 @@
+{
+  "name": "hf_08_petersburg",
+  "category": "hardfork",
+  "source": "guillotine:bench/diversified/hardfork#hf_08_petersburg",
+  "description": "Petersburg (EIP-145/1014/1052/1716): SHL/SHR/SAR, CREATE2, EXTCODEHASH without EIP-1283",
+  "hardfork": "PETERSBURG",
+  "jit_eligible": true,
+  "fork_era": "historical",
+  "activation_block": 7280000,
+  "key_eips": [
+    "EIP-145",
+    "EIP-1014",
+    "EIP-1052",
+    "EIP-1716"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x75600a600c600039600a6000f3602a60005260206000f360501b600052600c67123456789abcdef05b8060031b8160051c188160021d181881601660006000f53f1880600155600154189060019003908161002857905060005260206000f3",
+      "storage": [
+        [
+          "0x0000000000000000000000000000000000000000000000000000000000000001",
+          "0x000000000000000000000000000000000000000000000000000000000000002a"
+        ]
+      ]
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

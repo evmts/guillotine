@@ -106,3 +106,21 @@ zig build bench-blocks -Doptimize=ReleaseFast -- --bundle .cache/mainnet-blocks/
 ### 4. Ultra-Realistic Regime (Pre-Compiled Canonical Mainnet Contracts)
 
 **Intent (Production Node with AOT/Pre-JIT Hot Contract Cache):** Identical to **Cold / Realistic Warm** (cold state, cold Keccak cache, zero peeking at timed blocks, strict 0-diff parity), except every participating EVM is given the exact same public list of **32 canonical high-traffic Ethereum mainnet contracts** (`bench/blocks/ultrarealistic_contracts.json` — e.g., USDT, USDC Proxy + Impl, WETH9, Uniswap Universal Router / V2 / V3 / V4 / Permit2, ERC-4337 EntryPoint v0.6/v0.7, CoW GPv2Settlement, 1inch, 0x, Multicall3, Aave V3, Lido stETH/wstETH, WBTC, DAI, Ethena USDe/sUSDe, Seaport 1.6, Curve 3pool, Morpho Blue) derived strictly out-of-sample from historical mainnet traffic (verified on prior blocks `26,497,900..26,497,999`, where USDT + USDC alone are 44.2% of contract-target transactions). Before the timer starts, every engine is allowed to pre-analyze, pre-JIT, or AOT-compile ONLY contracts matching that list (including shared bytecode hashes like Uniswap V2/V3 pools). All other contracts compile on demand during the timed run.
+
+---
+
+## 9. Benchmark Hierarchy & Anti-Overfitting Protocol (2026-12-06)
+
+To guard against **benchmark maxing and overfitting** to a narrow set of microbenchmarks or one static 1,000-block window, all benchmarks are organized into an explicit **three-tier hierarchy** (`bench/HIERARCHY.md`, `bench/hierarchy.json`):
+
+1. **Tier 1 — Production North Star (Primary Objective):**
+   - Latest-hardfork Ethereum Mainnet blocks (pinned 1,000-block Osaka **plus** freshly randomized out-of-sample mainnet windows).
+   - Latest-hardfork Multi-Chain real blocks (**Tempo**, **Robinhood**, **Arbitrum One**, **Base**, and top-20 EVM chains).
+   - End-to-end production host integrations in **Foundry (`forge test`)** and **Reth** (full state-root & receipts-root parity).
+2. **Tier 2 — Generalization & Anti-Overfitting Breadth:**
+   - **All 21 Ethereum Hardforks (`FRONTIER` → `OSAKA`) + Synthetic Future Hardforks (`AMSTERDAM` / Glamsterdam & `BOGOTA` / Hegotá)** executed head-to-head across every peer EVM (`bench/diversified/hardforks/`).
+   - **Probabilistic / Randomized Block Reruns (`bench/blocks/fetch-chain-blocks.mjs --random/--sometimes-random`, `bench/blocks/generate-random-blocks.mjs`)**: benchmark reruns probabilistically sample fresh random mainnet/L2 blocks and PRNG-seeded synthetic blocks with recorded seeds so neither JIT heuristics nor caches can overfit to static windows.
+   - **Manual-Only Full-Chain Historical Replay in `revm` (`bench/full-chain-revm/`)**: Genesis-to-tip historical validation gated behind dual manual confirmation (`CONFIRM_FULL_CHAIN_REPLAY=1` + `--i-know-full-chain-is-expensive`) and never triggered automatically.
+3. **Tier 3 — Diagnostic, Fusion Discovery & Micro-Optimization Microscopes:**
+   - **Fusion vs. Candidate-Fusion Discovery Matrix (`bench/diversified/fusions/`)**: Benchmarks all **21 implemented Guillotine fusions** alongside **76 unfused candidate fusions & common Solidity/Vyper/Yul/Solady idioms** (3.62× more candidates than actual fusions) across all peer EVMs, exposing both implemented-fusion speedups and unfused blind spots.
+   - **Serverless Cold-Start & Creative One-Off Diagnostics (`bench/diversified/diagnostics/`)**: Benchmarks from-scratch EVM initialization (`--mode init`), serverless cold-boot + 1 tx (`--mode cold`), full OS process spawn cold-start, plus 30 single-subsystem diagnostics (24KB JUMPDEST/PUSH32 analysis, linear/quadratic memory & overlapping MCOPY, 64-deep dirty revert & TSTORE rollback, 512-deep recursion, 200× Multicall fanout, CREATE2 clones, LOG0–LOG4 bloom burst, unique vs repeated Keccak, cold/warm SLOAD, SSTORE refund cap, DUP16/SWAP16 churn, 8-hop DELEGATECALL diamond, caught subcall OOG).

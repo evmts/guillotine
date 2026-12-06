@@ -1,0 +1,47 @@
+{
+  "name": "diag_19_create2_deploy_and_call_32",
+  "category": "diagnostic_calls",
+  "source": "guillotine:bench/diversified/diagnostic_calls#diag_19_create2_deploy_and_call_32",
+  "description": "Contract creation diagnostic: 32x CREATE2 deployments + immediate cold STATICCALL",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "diag_group": "creation",
+  "measure_modes": [
+    "warm"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x716008600a5f3960085ff3602a5f5260205ff360701b5f52602060005b8160125f5ff5602060405f5f845afa5050604051019060019003908161001c5790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

@@ -94,15 +94,24 @@ evmc::bytes32 parse_b32(const std::string& s)
     return *opt;
 }
 
-evmc_revision parse_rev(const std::string& s)
+std::optional<evmc_revision> parse_rev(const std::string& s)
 {
-    if (s == "OSAKA")
-        return EVMC_OSAKA;
-    if (s == "PRAGUE")
-        return EVMC_PRAGUE;
-    if (s == "CANCUN")
-        return EVMC_CANCUN;
-    throw std::runtime_error("unsupported hardfork: " + s);
+    if (s == "FRONTIER") return EVMC_FRONTIER;
+    if (s == "HOMESTEAD" || s == "DAO") return EVMC_HOMESTEAD;
+    if (s == "TANGERINE_WHISTLE" || s == "TANGERINE") return EVMC_TANGERINE_WHISTLE;
+    if (s == "SPURIOUS_DRAGON") return EVMC_SPURIOUS_DRAGON;
+    if (s == "BYZANTIUM") return EVMC_BYZANTIUM;
+    if (s == "PETERSBURG") return EVMC_PETERSBURG;
+    if (s == "ISTANBUL" || s == "MUIR_GLACIER") return EVMC_ISTANBUL;
+    if (s == "BERLIN") return EVMC_BERLIN;
+    if (s == "LONDON" || s == "ARROW_GLACIER" || s == "GRAY_GLACIER") return EVMC_LONDON;
+    if (s == "MERGE" || s == "PARIS") return EVMC_PARIS;
+    if (s == "SHANGHAI") return EVMC_SHANGHAI;
+    if (s == "CANCUN") return EVMC_CANCUN;
+    if (s == "PRAGUE") return EVMC_PRAGUE;
+    if (s == "OSAKA") return EVMC_OSAKA;
+    if (s == "AMSTERDAM" || s == "GLAMSTERDAM") return EVMC_AMSTERDAM;
+    return std::nullopt;
 }
 
 class MemStateView final : public StateView
@@ -306,7 +315,72 @@ int main(int argc, char** argv)
 
         const std::string name = w.at("name").get<std::string>();
         const std::string hardfork = w.at("hardfork").get<std::string>();
-        const auto rev = parse_rev(hardfork);
+        const auto rev_opt = parse_rev(hardfork);
+        if (!rev_opt.has_value())
+        {
+            std::cout << "{\"engine\":\"" << engine << "\",\"workload\":\"" << name << "\",\"mode\":\"" << mode
+                      << "\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"" << hardfork
+                      << "\",\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}\n";
+            return 0;
+        }
+        const auto rev = *rev_opt;
+
+        if (mode == "init")
+        {
+            const size_t w_runs = std::min<size_t>(warmup, 20);
+            for (size_t i = 0; i < w_runs; ++i)
+            {
+                auto vm = make_vm(engine, false);
+                (void)vm;
+            }
+            std::vector<uint64_t> samples;
+            samples.reserve(max_samples);
+            const uint64_t target_ns = target_ms * 1000000ULL;
+            uint64_t elapsed_ns = 0;
+            while (samples.size() < max_samples)
+            {
+                if (samples.size() >= min_samples && elapsed_ns >= target_ns)
+                    break;
+                const auto t0 = std::chrono::steady_clock::now();
+                auto vm = make_vm(engine, false);
+                const auto t1 = std::chrono::steady_clock::now();
+                (void)vm;
+                const auto dt = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+                samples.push_back(dt);
+                elapsed_ns += dt;
+            }
+            auto sorted = samples;
+            std::sort(sorted.begin(), sorted.end());
+            const size_t n = sorted.size();
+            const double median = (n % 2 == 1) ? static_cast<double>(sorted[n / 2])
+                                               : (static_cast<double>(sorted[n / 2 - 1]) + static_cast<double>(sorted[n / 2])) / 2.0;
+            double sum = 0.0;
+            for (auto v : sorted) sum += static_cast<double>(v);
+            const double mean = sum / static_cast<double>(n);
+            const double p25 = static_cast<double>(sorted[n / 4]);
+            const double p75 = static_cast<double>(sorted[(n * 3) / 4]);
+            const size_t p95_idx = std::min(n - 1, ((n * 95 + 99) / 100) - 1);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "{\"engine\":\"" << engine << "\",\"workload\":\"" << name << "\",\"mode\":\"" << mode
+                      << "\",\"status\":\"ok\",\"hardfork\":\"" << hardfork
+                      << "\",\"success\":true,\"gas_used\":0,\"output_hex\":\"0x\",\"jit_compiled\":false,\"compile_ns\":null"
+                      << ",\"warmup_runs\":" << w_runs << ",\"sample_count\":" << n
+                      << ",\"median_ns\":" << median << ",\"mean_ns\":" << mean
+                      << ",\"min_ns\":" << static_cast<double>(sorted.front())
+                      << ",\"max_ns\":" << static_cast<double>(sorted.back())
+                      << ",\"p25_ns\":" << p25 << ",\"p75_ns\":" << p75
+                      << ",\"iqr_ns\":" << (p75 - p25)
+                      << ",\"p95_ns\":" << static_cast<double>(sorted[p95_idx])
+                      << ",\"mgas_per_sec\":0.00,\"samples_ns\":[";
+            for (size_t i = 0; i < samples.size(); ++i)
+            {
+                if (i) std::cout << ",";
+                std::cout << samples[i];
+            }
+            std::cout << "]}\n";
+            return 0;
+        }
 
         MemStateView state_view;
         for (const auto& acc : w.at("accounts"))

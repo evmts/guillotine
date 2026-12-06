@@ -1,0 +1,49 @@
+{
+  "name": "diag_02_serverless_eth_transfer",
+  "category": "diagnostic_serverless",
+  "source": "guillotine:bench/diversified/diagnostic_serverless#diag_02_serverless_eth_transfer",
+  "description": "Serverless cold-boot + single plain 21,000-gas ETH transfer (empty target code)",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "diag_group": "serverless_cold_start",
+  "measure_modes": [
+    "cold",
+    "warm"
+  ],
+  "process_spawn": true,
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x1",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

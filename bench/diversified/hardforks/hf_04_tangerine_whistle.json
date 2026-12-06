@@ -1,0 +1,55 @@
+{
+  "name": "hf_04_tangerine_whistle",
+  "category": "hardfork",
+  "source": "guillotine:bench/diversified/hardfork#hf_04_tangerine_whistle",
+  "description": "Tangerine Whistle (EIP-150): 63/64 CALL forwarding + repriced EXTCODESIZE & BALANCE",
+  "hardfork": "TANGERINE_WHISTLE",
+  "jit_eligible": true,
+  "fork_era": "historical",
+  "activation_block": 2463000,
+  "key_eips": [
+    "EIP-150"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x602060015b7322222222222222222222222222222222222222223b01732222222222222222222222222222222222222222310181600052602060006020600060007322222222222222222222222222222222222222225af150600051019060019003908161000457905060005260206000f3",
+      "storage": []
+    },
+    {
+      "address": "0x2222222222222222222222222222222222222222",
+      "balance": "0x1000",
+      "nonce": 1,
+      "code": "0x60003560070160005260206000f3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

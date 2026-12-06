@@ -1,7 +1,7 @@
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use evm2::{
-    BaseEvmTypes, Evm, Precompiles, SpecId,
+    BaseEvmTypes, Evm, ExecutionConfig, Precompiles, SpecId, Version,
     bytecode::Bytecode,
     env::{BlockEnv, BlockEnvExt},
     ethereum::{RecoveredTxEnvelope, TxEnvelope, ethereum_tx_registry},
@@ -135,13 +135,25 @@ fn parse_bytes(s: &str) -> Bytes {
     if h.is_empty() { Bytes::new() } else { Bytes::from(hex::decode(h).unwrap()) }
 }
 
-fn parse_spec(s: &str) -> SpecId {
-    match s {
-        "OSAKA" => SpecId::OSAKA,
-        "PRAGUE" => SpecId::PRAGUE,
+fn parse_spec(s: &str) -> Option<SpecId> {
+    Some(match s {
+        "FRONTIER" => SpecId::FRONTIER,
+        "HOMESTEAD" | "DAO" => SpecId::HOMESTEAD,
+        "TANGERINE_WHISTLE" | "TANGERINE" => SpecId::TANGERINE,
+        "SPURIOUS_DRAGON" => SpecId::SPURIOUS_DRAGON,
+        "BYZANTIUM" => SpecId::BYZANTIUM,
+        "PETERSBURG" => SpecId::PETERSBURG,
+        "ISTANBUL" | "MUIR_GLACIER" => SpecId::ISTANBUL,
+        "BERLIN" => SpecId::BERLIN,
+        "LONDON" | "ARROW_GLACIER" | "GRAY_GLACIER" => SpecId::LONDON,
+        "MERGE" | "PARIS" => SpecId::MERGE,
+        "SHANGHAI" => SpecId::SHANGHAI,
         "CANCUN" => SpecId::CANCUN,
-        other => panic!("unsupported hardfork: {other}"),
-    }
+        "PRAGUE" => SpecId::PRAGUE,
+        "OSAKA" => SpecId::OSAKA,
+        "AMSTERDAM" | "GLAMSTERDAM" => SpecId::AMSTERDAM,
+        _ => return None,
+    })
 }
 
 fn build_db(w: &JsonWorkload, preanalyze: bool) -> InMemoryDB {
@@ -283,11 +295,48 @@ fn main() {
     let opts = parse_args();
     let content = fs::read_to_string(&opts.workload).expect("read workload json");
     let w: JsonWorkload = serde_json::from_str(&content).expect("parse workload json");
-    let spec = parse_spec(&w.hardfork);
+    let spec = match parse_spec(&w.hardfork) {
+        Some(s) => s,
+        None => {
+            println!(
+                "{{\"engine\":\"{}\",\"workload\":\"{}\",\"mode\":\"{}\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"{}\",\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}}",
+                opts.engine, w.name, opts.mode, w.hardfork
+            );
+            return;
+        }
+    };
+    let mut version = Version::new(spec);
+    version.chain_id = parse_u64(&w.block.chain_id);
+    let exec_cfg = ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(spec, version);
     let block = build_block(&w);
     let tx = build_tx(&w);
     let is_cold = opts.mode == "cold";
+    let is_init = opts.mode == "init";
     let is_jit = opts.engine == "evm2-jit" || opts.mode == "jit";
+
+    if is_init {
+        let warmups = opts.warmup.min(20);
+        for _ in 0..warmups {
+            let db = build_db(&w, false);
+            let evm = Evm::<BaseEvmTypes>::new_with_execution_config(exec_cfg.clone(), spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
+            black_box(evm);
+        }
+        let mut samples = Vec::with_capacity(opts.max_samples);
+        let target_ns = opts.target_ms * 1_000_000;
+        let mut elapsed_ns: u64 = 0;
+        while samples.len() < opts.max_samples {
+            if samples.len() >= opts.min_samples && elapsed_ns >= target_ns { break; }
+            let db = build_db(&w, false);
+            let t0 = Instant::now();
+            let evm = Evm::<BaseEvmTypes>::new_with_execution_config(exec_cfg.clone(), spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
+            let dt = t0.elapsed().as_nanos() as u64;
+            black_box(evm);
+            samples.push(dt);
+            elapsed_ns += dt;
+        }
+        emit_success(&opts, &w, 0, &[], warmups, &samples, None, false);
+        return;
+    }
 
     let warm_db = build_db(&w, !is_cold);
 
@@ -340,7 +389,8 @@ fn main() {
         if cold {
             let db = build_db(&w, false);
             let t0 = Instant::now();
-            let mut evm = Evm::<BaseEvmTypes>::new(
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                exec_cfg.clone(),
                 spec,
                 block,
                 ethereum_tx_registry(spec),
@@ -352,7 +402,8 @@ fn main() {
             let dt = t0.elapsed().as_nanos() as u64;
             Ok((res.is_success(), res.tx_gas_used(), res.output.to_vec(), dt))
         } else {
-            let mut evm = Evm::<BaseEvmTypes>::new(
+            let mut evm = Evm::<BaseEvmTypes>::new_with_execution_config(
+                exec_cfg.clone(),
                 spec,
                 block,
                 ethereum_tx_registry(spec),

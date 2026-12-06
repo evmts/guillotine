@@ -198,33 +198,98 @@ fn run(init: std.process.Init) !void {
     const is_default = std.mem.eql(u8, opts.engine, "guillotine");
     if (!is_jit and !is_nofusion and !is_default) return error.UnknownEngine;
 
-    if (std.mem.eql(u8, w.hardfork, "OSAKA")) {
-        if (is_jit) {
-            try executeWith(init.io, .OSAKA, true, true, w, opts);
-        } else if (is_nofusion) {
-            try executeWith(init.io, .OSAKA, false, false, w, opts);
+    const fork = parseHardfork(w.hardfork) orelse {
+        try emitUnsupported(init.io, opts, w, "unsupported hardfork");
+        return;
+    };
+
+    switch (fork) {
+        .FRONTIER => try dispatchEngine(init.io, .FRONTIER, is_jit, is_nofusion, false, w, opts),
+        .HOMESTEAD, .DAO => try dispatchEngine(init.io, .HOMESTEAD, is_jit, is_nofusion, false, w, opts),
+        .TANGERINE_WHISTLE => try dispatchEngine(init.io, .TANGERINE_WHISTLE, is_jit, is_nofusion, false, w, opts),
+        .SPURIOUS_DRAGON => try dispatchEngine(init.io, .SPURIOUS_DRAGON, is_jit, is_nofusion, false, w, opts),
+        .BYZANTIUM => try dispatchEngine(init.io, .BYZANTIUM, is_jit, is_nofusion, false, w, opts),
+        .CONSTANTINOPLE => try dispatchEngine(init.io, .CONSTANTINOPLE, is_jit, is_nofusion, false, w, opts),
+        .PETERSBURG => try dispatchEngine(init.io, .PETERSBURG, is_jit, is_nofusion, false, w, opts),
+        .ISTANBUL, .MUIR_GLACIER => try dispatchEngine(init.io, .ISTANBUL, is_jit, is_nofusion, false, w, opts),
+        .BERLIN => try dispatchEngine(init.io, .BERLIN, is_jit, is_nofusion, false, w, opts),
+        .LONDON, .ARROW_GLACIER, .GRAY_GLACIER => try dispatchEngine(init.io, .LONDON, is_jit, is_nofusion, false, w, opts),
+        .MERGE => try dispatchEngine(init.io, .MERGE, is_jit, is_nofusion, false, w, opts),
+        .SHANGHAI => try dispatchEngine(init.io, .SHANGHAI, is_jit, is_nofusion, false, w, opts),
+        .CANCUN => try dispatchEngine(init.io, .CANCUN, is_jit, is_nofusion, true, w, opts),
+        .PRAGUE => try dispatchEngine(init.io, .PRAGUE, is_jit, is_nofusion, true, w, opts),
+        .OSAKA => try dispatchEngine(init.io, .OSAKA, is_jit, is_nofusion, true, w, opts),
+        .AMSTERDAM => try dispatchEngine(init.io, .AMSTERDAM, is_jit, is_nofusion, true, w, opts),
+        .BOGOTA => try dispatchEngine(init.io, .BOGOTA, is_jit, is_nofusion, true, w, opts),
+    }
+}
+
+fn parseHardfork(name: []const u8) ?evm.Hardfork {
+    const map = std.StaticStringMap(evm.Hardfork).initComptime(.{
+        .{ "FRONTIER", .FRONTIER },
+        .{ "HOMESTEAD", .HOMESTEAD },
+        .{ "DAO", .DAO },
+        .{ "TANGERINE_WHISTLE", .TANGERINE_WHISTLE },
+        .{ "TANGERINE", .TANGERINE_WHISTLE },
+        .{ "SPURIOUS_DRAGON", .SPURIOUS_DRAGON },
+        .{ "BYZANTIUM", .BYZANTIUM },
+        .{ "CONSTANTINOPLE", .CONSTANTINOPLE },
+        .{ "PETERSBURG", .PETERSBURG },
+        .{ "ISTANBUL", .ISTANBUL },
+        .{ "MUIR_GLACIER", .MUIR_GLACIER },
+        .{ "BERLIN", .BERLIN },
+        .{ "LONDON", .LONDON },
+        .{ "ARROW_GLACIER", .ARROW_GLACIER },
+        .{ "GRAY_GLACIER", .GRAY_GLACIER },
+        .{ "MERGE", .MERGE },
+        .{ "PARIS", .MERGE },
+        .{ "SHANGHAI", .SHANGHAI },
+        .{ "CANCUN", .CANCUN },
+        .{ "PRAGUE", .PRAGUE },
+        .{ "OSAKA", .OSAKA },
+        .{ "AMSTERDAM", .AMSTERDAM },
+        .{ "GLAMSTERDAM", .AMSTERDAM },
+        .{ "BOGOTA", .BOGOTA },
+        .{ "HEGOTA", .BOGOTA },
+    });
+    return map.get(name);
+}
+
+fn dispatchEngine(
+    io: std.Io,
+    comptime hardfork: evm.Hardfork,
+    is_jit: bool,
+    is_nofusion: bool,
+    comptime allow_modern_variants: bool,
+    w: JsonWorkload,
+    opts: CliOptions,
+) !void {
+    if (is_jit) {
+        if (comptime allow_modern_variants and (hardfork == .CANCUN or hardfork == .PRAGUE or hardfork == .OSAKA)) {
+            try executeWith(io, hardfork, true, true, w, opts);
         } else {
-            try executeWith(init.io, .OSAKA, true, false, w, opts);
+            try executeWith(io, hardfork, true, false, w, opts);
         }
-    } else if (std.mem.eql(u8, w.hardfork, "PRAGUE")) {
-        if (is_jit) {
-            try executeWith(init.io, .PRAGUE, true, true, w, opts);
-        } else if (is_nofusion) {
-            try executeWith(init.io, .PRAGUE, false, false, w, opts);
+    } else if (is_nofusion) {
+        if (comptime allow_modern_variants) {
+            try executeWith(io, hardfork, false, false, w, opts);
         } else {
-            try executeWith(init.io, .PRAGUE, true, false, w, opts);
-        }
-    } else if (std.mem.eql(u8, w.hardfork, "CANCUN")) {
-        if (is_jit) {
-            try executeWith(init.io, .CANCUN, true, true, w, opts);
-        } else if (is_nofusion) {
-            try executeWith(init.io, .CANCUN, false, false, w, opts);
-        } else {
-            try executeWith(init.io, .CANCUN, true, false, w, opts);
+            try executeWith(io, hardfork, true, false, w, opts);
         }
     } else {
-        return error.UnsupportedHardfork;
+        try executeWith(io, hardfork, true, false, w, opts);
     }
+}
+
+fn emitUnsupported(io: std.Io, opts: CliOptions, w: JsonWorkload, reason: []const u8) !void {
+    var buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(io, &buf);
+    const out = &stdout.interface;
+    try out.print(
+        "{{\"engine\":\"{s}\",\"workload\":\"{s}\",\"mode\":\"{s}\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"{s}\",\"success\":false,\"gas_used\":0,\"reason\":\"{s}\"}}\n",
+        .{ opts.engine, w.name, opts.mode, w.hardfork, reason },
+    );
+    try out.flush();
 }
 
 fn executeWith(
@@ -338,6 +403,35 @@ fn executeWith(
     } };
 
     const is_cold = std.mem.eql(u8, opts.mode, "cold");
+    const is_init = std.mem.eql(u8, opts.mode, "init");
+
+    if (is_init) {
+        // Pure from-scratch EVM initialization + teardown benchmark (serverless cold-boot).
+        for (0..@min(opts.warmup, 20)) |_| {
+            const m = try allocator.create(EvmType);
+            try m.initInPlace(allocator, database, block, tx_ctx, tx_gas_price, caller);
+            m.deinit();
+            allocator.destroy(m);
+        }
+        var init_samples: std.ArrayList(u64) = .empty;
+        defer init_samples.deinit(allocator);
+        try init_samples.ensureTotalCapacity(allocator, opts.max_samples);
+        const init_target_ns: u64 = opts.target_ms * 1_000_000;
+        var init_elapsed_ns: u64 = 0;
+        while (init_samples.items.len < opts.max_samples) {
+            if (init_samples.items.len >= opts.min_samples and init_elapsed_ns >= init_target_ns) break;
+            const m = try allocator.create(EvmType);
+            const t0 = std.Io.Clock.awake.now(io);
+            try m.initInPlace(allocator, database, block, tx_ctx, tx_gas_price, caller);
+            const dt: u64 = @intCast(@max(0, t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
+            m.deinit();
+            allocator.destroy(m);
+            try init_samples.append(allocator, dt);
+            init_elapsed_ns += dt;
+        }
+        try emitSuccess(io, allocator, opts, w, 0, &.{}, @min(opts.warmup, 20), init_samples.items, null, false, .{});
+        return;
+    }
 
     const machine = try allocator.create(EvmType);
     defer allocator.destroy(machine);

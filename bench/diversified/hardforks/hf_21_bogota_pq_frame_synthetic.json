@@ -1,0 +1,57 @@
+{
+  "name": "hf_21_bogota_pq_frame_synthetic",
+  "category": "hardfork",
+  "source": "guillotine:bench/diversified/hardfork#hf_21_bogota_pq_frame_synthetic",
+  "description": "Bogotá / Hegotá (FUTURE, synthetic tx): PQ modular verify loop + transient approval + multi-frame execution",
+  "hardfork": "BOGOTA",
+  "jit_eligible": true,
+  "fork_era": "future_synthetic",
+  "activation_block": null,
+  "key_eips": [
+    "EIP-8141",
+    "EIP-8250",
+    "EIP-8288"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x604063012345675b7f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd479063abcdef01097f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47908208801e18805f5260205f20189060019003908161000757905060015f5d6008905b5f5c156100ac57805f526020602060205f7322222222222222222222222222222222222222225afa506020510190600190039081610073575b90505f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x2222222222222222222222222222222222222222",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60003560070160005260206000f3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

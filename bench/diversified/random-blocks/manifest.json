@@ -1,0 +1,191 @@
+{
+  "schema_version": 1,
+  "suite": "random-blocks",
+  "tier": 2,
+  "seed": 2574941353,
+  "generated_at": "2026-12-06T20:27:05.284Z",
+  "blocks": 5,
+  "txs_per_block": 4,
+  "workloads": [
+    {
+      "name": "rand_b00_tx00_log_emitter",
+      "hardfork": "OSAKA",
+      "block_index": 0,
+      "tx_index": 0,
+      "archetype": "log_emitter",
+      "description": "Randomized synthetic block #0 tx #0 (seed=2574941353, archetype=log_emitter, iters=209)",
+      "file": "rand_b00_tx00_log_emitter.json"
+    },
+    {
+      "name": "rand_b00_tx01_keccak_memory",
+      "hardfork": "OSAKA",
+      "block_index": 0,
+      "tx_index": 1,
+      "archetype": "keccak_memory",
+      "description": "Randomized synthetic block #0 tx #1 (seed=2574941353, archetype=keccak_memory, iters=200)",
+      "file": "rand_b00_tx01_keccak_memory.json"
+    },
+    {
+      "name": "rand_b00_tx02_mapping_storage",
+      "hardfork": "OSAKA",
+      "block_index": 0,
+      "tx_index": 2,
+      "archetype": "mapping_storage",
+      "description": "Randomized synthetic block #0 tx #2 (seed=2574941353, archetype=mapping_storage, iters=239)",
+      "file": "rand_b00_tx02_mapping_storage.json"
+    },
+    {
+      "name": "rand_b00_tx03_mapping_storage",
+      "hardfork": "OSAKA",
+      "block_index": 0,
+      "tx_index": 3,
+      "archetype": "mapping_storage",
+      "description": "Randomized synthetic block #0 tx #3 (seed=2574941353, archetype=mapping_storage, iters=79)",
+      "file": "rand_b00_tx03_mapping_storage.json"
+    },
+    {
+      "name": "rand_b01_tx00_log_emitter",
+      "hardfork": "OSAKA",
+      "block_index": 1,
+      "tx_index": 0,
+      "archetype": "log_emitter",
+      "description": "Randomized synthetic block #1 tx #0 (seed=2574941353, archetype=log_emitter, iters=157)",
+      "file": "rand_b01_tx00_log_emitter.json"
+    },
+    {
+      "name": "rand_b01_tx01_defi_math",
+      "hardfork": "OSAKA",
+      "block_index": 1,
+      "tx_index": 1,
+      "archetype": "defi_math",
+      "description": "Randomized synthetic block #1 tx #1 (seed=2574941353, archetype=defi_math, iters=102)",
+      "file": "rand_b01_tx01_defi_math.json"
+    },
+    {
+      "name": "rand_b01_tx02_bitpack_clz",
+      "hardfork": "OSAKA",
+      "block_index": 1,
+      "tx_index": 2,
+      "archetype": "bitpack_clz",
+      "description": "Randomized synthetic block #1 tx #2 (seed=2574941353, archetype=bitpack_clz, iters=72)",
+      "file": "rand_b01_tx02_bitpack_clz.json"
+    },
+    {
+      "name": "rand_b01_tx03_transient_guard",
+      "hardfork": "OSAKA",
+      "block_index": 1,
+      "tx_index": 3,
+      "archetype": "transient_guard",
+      "description": "Randomized synthetic block #1 tx #3 (seed=2574941353, archetype=transient_guard, iters=242)",
+      "file": "rand_b01_tx03_transient_guard.json"
+    },
+    {
+      "name": "rand_b02_tx00_bitpack_clz",
+      "hardfork": "OSAKA",
+      "block_index": 2,
+      "tx_index": 0,
+      "archetype": "bitpack_clz",
+      "description": "Randomized synthetic block #2 tx #0 (seed=2574941353, archetype=bitpack_clz, iters=128)",
+      "file": "rand_b02_tx00_bitpack_clz.json"
+    },
+    {
+      "name": "rand_b02_tx01_log_emitter",
+      "hardfork": "OSAKA",
+      "block_index": 2,
+      "tx_index": 1,
+      "archetype": "log_emitter",
+      "description": "Randomized synthetic block #2 tx #1 (seed=2574941353, archetype=log_emitter, iters=160)",
+      "file": "rand_b02_tx01_log_emitter.json"
+    },
+    {
+      "name": "rand_b02_tx02_transient_guard",
+      "hardfork": "OSAKA",
+      "block_index": 2,
+      "tx_index": 2,
+      "archetype": "transient_guard",
+      "description": "Randomized synthetic block #2 tx #2 (seed=2574941353, archetype=transient_guard, iters=160)",
+      "file": "rand_b02_tx02_transient_guard.json"
+    },
+    {
+      "name": "rand_b02_tx03_bitpack_clz",
+      "hardfork": "OSAKA",
+      "block_index": 2,
+      "tx_index": 3,
+      "archetype": "bitpack_clz",
+      "description": "Randomized synthetic block #2 tx #3 (seed=2574941353, archetype=bitpack_clz, iters=209)",
+      "file": "rand_b02_tx03_bitpack_clz.json"
+    },
+    {
+      "name": "rand_b03_tx00_subcall_fanout",
+      "hardfork": "OSAKA",
+      "block_index": 3,
+      "tx_index": 0,
+      "archetype": "subcall_fanout",
+      "description": "Randomized synthetic block #3 tx #0 (seed=2574941353, archetype=subcall_fanout, iters=141)",
+      "file": "rand_b03_tx00_subcall_fanout.json"
+    },
+    {
+      "name": "rand_b03_tx01_transient_guard",
+      "hardfork": "OSAKA",
+      "block_index": 3,
+      "tx_index": 1,
+      "archetype": "transient_guard",
+      "description": "Randomized synthetic block #3 tx #1 (seed=2574941353, archetype=transient_guard, iters=124)",
+      "file": "rand_b03_tx01_transient_guard.json"
+    },
+    {
+      "name": "rand_b03_tx02_log_emitter",
+      "hardfork": "OSAKA",
+      "block_index": 3,
+      "tx_index": 2,
+      "archetype": "log_emitter",
+      "description": "Randomized synthetic block #3 tx #2 (seed=2574941353, archetype=log_emitter, iters=138)",
+      "file": "rand_b03_tx02_log_emitter.json"
+    },
+    {
+      "name": "rand_b03_tx03_transient_guard",
+      "hardfork": "OSAKA",
+      "block_index": 3,
+      "tx_index": 3,
+      "archetype": "transient_guard",
+      "description": "Randomized synthetic block #3 tx #3 (seed=2574941353, archetype=transient_guard, iters=213)",
+      "file": "rand_b03_tx03_transient_guard.json"
+    },
+    {
+      "name": "rand_b04_tx00_subcall_fanout",
+      "hardfork": "OSAKA",
+      "block_index": 4,
+      "tx_index": 0,
+      "archetype": "subcall_fanout",
+      "description": "Randomized synthetic block #4 tx #0 (seed=2574941353, archetype=subcall_fanout, iters=243)",
+      "file": "rand_b04_tx00_subcall_fanout.json"
+    },
+    {
+      "name": "rand_b04_tx01_defi_math",
+      "hardfork": "OSAKA",
+      "block_index": 4,
+      "tx_index": 1,
+      "archetype": "defi_math",
+      "description": "Randomized synthetic block #4 tx #1 (seed=2574941353, archetype=defi_math, iters=72)",
+      "file": "rand_b04_tx01_defi_math.json"
+    },
+    {
+      "name": "rand_b04_tx02_defi_math",
+      "hardfork": "OSAKA",
+      "block_index": 4,
+      "tx_index": 2,
+      "archetype": "defi_math",
+      "description": "Randomized synthetic block #4 tx #2 (seed=2574941353, archetype=defi_math, iters=170)",
+      "file": "rand_b04_tx02_defi_math.json"
+    },
+    {
+      "name": "rand_b04_tx03_keccak_memory",
+      "hardfork": "OSAKA",
+      "block_index": 4,
+      "tx_index": 3,
+      "archetype": "keccak_memory",
+      "description": "Randomized synthetic block #4 tx #3 (seed=2574941353, archetype=keccak_memory, iters=145)",
+      "file": "rand_b04_tx03_keccak_memory.json"
+    }
+  ]
+}

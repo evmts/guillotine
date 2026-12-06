@@ -1,0 +1,54 @@
+{
+  "name": "diag_14_tstore_revert_64_deep",
+  "category": "diagnostic_state_journal",
+  "source": "guillotine:bench/diversified/diagnostic_state_journal#diag_14_tstore_revert_64_deep",
+  "description": "Transient journal rollback: 4x 64-deep nested TSTORE frames reverting cleanly",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "diag_group": "state_journal",
+  "measure_modes": [
+    "warm"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x60045b60405f526020602060205f5f7322222222222222222222222222222222222222225af150600190038061000257506020516001015f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x2222222222222222222222222222222222222222",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x5f3580609901815d8060011461002a57600190035f526020602060205f5f305af15f5c015f5260205ffd5b5f5260205ffd",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

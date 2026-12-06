@@ -1,0 +1,381 @@
+{
+  "schema_version": 1,
+  "suite": "diagnostics",
+  "tier": 3,
+  "generated_at": "2026-12-06T20:28:14.405Z",
+  "count": 30,
+  "workloads": [
+    {
+      "name": "diag_01_serverless_empty_init",
+      "category": "diagnostic_serverless",
+      "diag_group": "serverless_cold_start",
+      "measure_modes": [
+        "init",
+        "cold",
+        "warm"
+      ],
+      "process_spawn": true,
+      "description": "Serverless cold-boot: from-scratch EVM initialization & teardown (zero contract work)",
+      "hardfork": "OSAKA",
+      "file": "diag_01_serverless_empty_init.json"
+    },
+    {
+      "name": "diag_02_serverless_eth_transfer",
+      "category": "diagnostic_serverless",
+      "diag_group": "serverless_cold_start",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": true,
+      "description": "Serverless cold-boot + single plain 21,000-gas ETH transfer (empty target code)",
+      "hardfork": "OSAKA",
+      "file": "diag_02_serverless_eth_transfer.json"
+    },
+    {
+      "name": "diag_03_serverless_tiny_contract",
+      "category": "diagnostic_serverless",
+      "diag_group": "serverless_cold_start",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": true,
+      "description": "Serverless cold-boot + single 8-byte contract execution (startup + dispatch floor)",
+      "hardfork": "OSAKA",
+      "file": "diag_03_serverless_tiny_contract.json"
+    },
+    {
+      "name": "diag_04_serverless_cold_erc20_tx",
+      "category": "diagnostic_serverless",
+      "diag_group": "serverless_cold_start",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": true,
+      "description": "Serverless cold-boot + 1 cold ERC-20 transfer (2x mapping keccak, 2x SLOAD/SSTORE, LOG3)",
+      "hardfork": "OSAKA",
+      "file": "diag_04_serverless_cold_erc20_tx.json"
+    },
+    {
+      "name": "diag_05_serverless_cold_24kb_scan",
+      "category": "diagnostic_analysis",
+      "diag_group": "bytecode_analysis",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Cold bytecode analysis latency: 24KB EIP-170 max-size contract that returns on instruction 1",
+      "hardfork": "OSAKA",
+      "file": "diag_05_serverless_cold_24kb_scan.json"
+    },
+    {
+      "name": "diag_06_jumpdest_dense_24kb",
+      "category": "diagnostic_analysis",
+      "diag_group": "bytecode_analysis",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Bytecode analyzer stress: 24KB wall of 0x5B JUMPDESTs (worst-case jump-table insertion)",
+      "hardfork": "OSAKA",
+      "file": "diag_06_jumpdest_dense_24kb.json"
+    },
+    {
+      "name": "diag_07_push32_fake_jumpdest_24kb",
+      "category": "diagnostic_analysis",
+      "diag_group": "bytecode_analysis",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Bytecode analyzer stress: 24KB of PUSH32 immediates filled with fake 0x5B JUMPDEST bytes",
+      "hardfork": "OSAKA",
+      "file": "diag_07_push32_fake_jumpdest_24kb.json"
+    },
+    {
+      "name": "diag_08_memory_linear_64kb",
+      "category": "diagnostic_memory",
+      "diag_group": "memory",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Memory expansion diagnostic: linear word-by-word MSTORE/MLOAD growth from 0 to 64 KiB",
+      "hardfork": "OSAKA",
+      "file": "diag_08_memory_linear_64kb.json"
+    },
+    {
+      "name": "diag_09_memory_quadratic_512kb",
+      "category": "diagnostic_memory",
+      "diag_group": "memory",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Memory expansion diagnostic: single cold jump to 512 KiB (quadratic gas + zero-page alloc)",
+      "hardfork": "OSAKA",
+      "file": "diag_09_memory_quadratic_512kb.json"
+    },
+    {
+      "name": "diag_10_mcopy_overlapping_16kb",
+      "category": "diagnostic_memory",
+      "diag_group": "memory",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Memory copy diagnostic: 64x 16 KiB MCOPY including overlapping memmove offsets",
+      "hardfork": "OSAKA",
+      "file": "diag_10_mcopy_overlapping_16kb.json"
+    },
+    {
+      "name": "diag_11_calldatacopy_16kb",
+      "category": "diagnostic_memory",
+      "diag_group": "memory",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Calldata diagnostic: 32x 16 KiB CALLDATACOPY + full-buffer Keccak256",
+      "hardfork": "OSAKA",
+      "file": "diag_11_calldatacopy_16kb.json"
+    },
+    {
+      "name": "diag_12_revert_100_dirty_sstores",
+      "category": "diagnostic_state_journal",
+      "diag_group": "state_journal",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "State journal rollback: 6x subcalls each dirtying 100 storage slots then REVERTing",
+      "hardfork": "OSAKA",
+      "file": "diag_12_revert_100_dirty_sstores.json"
+    },
+    {
+      "name": "diag_13_revert_64_nested_frames",
+      "category": "diagnostic_state_journal",
+      "diag_group": "state_journal",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "State journal rollback: 64-deep nested CALL chain each dirtying storage then unwinding via REVERT",
+      "hardfork": "OSAKA",
+      "file": "diag_13_revert_64_nested_frames.json"
+    },
+    {
+      "name": "diag_14_tstore_revert_64_deep",
+      "category": "diagnostic_state_journal",
+      "diag_group": "state_journal",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Transient journal rollback: 4x 64-deep nested TSTORE frames reverting cleanly",
+      "hardfork": "OSAKA",
+      "file": "diag_14_tstore_revert_64_deep.json"
+    },
+    {
+      "name": "diag_15_oog_subcall_catch",
+      "category": "diagnostic_state_journal",
+      "diag_group": "state_journal",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "OOG rollback diagnostic: 32x subcalls dirtying storage then hitting Out-Of-Gas and unwinding",
+      "hardfork": "OSAKA",
+      "file": "diag_15_oog_subcall_catch.json"
+    },
+    {
+      "name": "diag_16_call_depth_512",
+      "category": "diagnostic_calls",
+      "diag_group": "call_frames",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Call-frame stack stress: 512-deep recursive STATICCALL chain",
+      "hardfork": "OSAKA",
+      "file": "diag_16_call_depth_512.json"
+    },
+    {
+      "name": "diag_17_multicall_fanout_200",
+      "category": "diagnostic_calls",
+      "diag_group": "call_frames",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "High-fanout dispatch: 200x sequential shallow STATICCALLs (Multicall3 frame overhead)",
+      "hardfork": "OSAKA",
+      "file": "diag_17_multicall_fanout_200.json"
+    },
+    {
+      "name": "diag_18_delegatecall_8hop_diamond",
+      "category": "diagnostic_calls",
+      "diag_group": "call_frames",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Proxy dispatch diagnostic: 32x invocations through an 8-hop DELEGATECALL diamond chain",
+      "hardfork": "OSAKA",
+      "file": "diag_18_delegatecall_8hop_diamond.json"
+    },
+    {
+      "name": "diag_19_create2_deploy_and_call_32",
+      "category": "diagnostic_calls",
+      "diag_group": "creation",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Contract creation diagnostic: 32x CREATE2 deployments + immediate cold STATICCALL",
+      "hardfork": "OSAKA",
+      "file": "diag_19_create2_deploy_and_call_32.json"
+    },
+    {
+      "name": "diag_20_keccak_64b_unique_2000",
+      "category": "diagnostic_crypto",
+      "diag_group": "crypto",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Keccak cache-defeating diagnostic: 2,000 strictly unique 64-byte preimages (0% cache hits)",
+      "hardfork": "OSAKA",
+      "file": "diag_20_keccak_64b_unique_2000.json"
+    },
+    {
+      "name": "diag_21_keccak_64b_repeated_2000",
+      "category": "diagnostic_crypto",
+      "diag_group": "crypto",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Keccak cache-hit diagnostic: 2,000 identical 64-byte preimages (isolates Keccak cache impact)",
+      "hardfork": "OSAKA",
+      "file": "diag_21_keccak_64b_repeated_2000.json"
+    },
+    {
+      "name": "diag_22_keccak_4kb_large_64",
+      "category": "diagnostic_crypto",
+      "diag_group": "crypto",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Keccak sponge diagnostic: 64x 4 KiB multi-block Keccak256 hashes (bypasses small-input caches)",
+      "hardfork": "OSAKA",
+      "file": "diag_22_keccak_4kb_large_64.json"
+    },
+    {
+      "name": "diag_23_logs_bloom_burst_200",
+      "category": "diagnostic_logs",
+      "diag_group": "logs",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Log emission diagnostic: 200x mixed LOG0/LOG1/LOG2/LOG4 with 64-byte payloads",
+      "hardfork": "OSAKA",
+      "file": "diag_23_logs_bloom_burst_200.json"
+    },
+    {
+      "name": "diag_24_sload_cold_256",
+      "category": "diagnostic_storage",
+      "diag_group": "storage",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Storage access-list diagnostic: 256 distinct cold SLOADs (EIP-2929 cold table + DB lookup)",
+      "hardfork": "OSAKA",
+      "file": "diag_24_sload_cold_256.json"
+    },
+    {
+      "name": "diag_25_sload_warm_2048",
+      "category": "diagnostic_storage",
+      "diag_group": "storage",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Storage fast-path diagnostic: 2,048 warm SLOAD hits across 8 hot slots",
+      "hardfork": "OSAKA",
+      "file": "diag_25_sload_warm_2048.json"
+    },
+    {
+      "name": "diag_26_sstore_refund_cycle_64",
+      "category": "diagnostic_storage",
+      "diag_group": "storage",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Gas refund diagnostic: 64x SSTORE (0 -> X -> 0) dirty refund + EIP-3529 cap accounting",
+      "hardfork": "OSAKA",
+      "file": "diag_26_sstore_refund_cycle_64.json"
+    },
+    {
+      "name": "diag_27_stack_churn_dup16_swap16",
+      "category": "diagnostic_stack",
+      "diag_group": "stack",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Stack-window stress: deep DUP13..DUP16 / SWAP12..SWAP15 register pressure loop",
+      "hardfork": "OSAKA",
+      "file": "diag_27_stack_churn_dup16_swap16.json"
+    },
+    {
+      "name": "diag_28_precompile_identity_16kb",
+      "category": "diagnostic_precompile",
+      "diag_group": "precompile",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Precompile dispatch diagnostic: 64x 0x04 IDENTITY precompile copying 16 KiB buffers",
+      "hardfork": "OSAKA",
+      "file": "diag_28_precompile_identity_16kb.json"
+    },
+    {
+      "name": "diag_29_cold_account_metadata_64",
+      "category": "diagnostic_state",
+      "diag_group": "state_access",
+      "measure_modes": [
+        "cold",
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Cold account lookup diagnostic: BALANCE + EXTCODESIZE + EXTCODEHASH across 64 distinct cold contracts",
+      "hardfork": "OSAKA",
+      "file": "diag_29_cold_account_metadata_64.json"
+    },
+    {
+      "name": "diag_30_codecopy_4kb_self_hash",
+      "category": "diagnostic_memory",
+      "diag_group": "memory",
+      "measure_modes": [
+        "warm"
+      ],
+      "process_spawn": false,
+      "description": "Code-copy diagnostic: 64x 4 KiB CODECOPY self-introspection + Keccak256",
+      "hardfork": "OSAKA",
+      "file": "diag_30_codecopy_4kb_self_hash.json"
+    }
+  ]
+}

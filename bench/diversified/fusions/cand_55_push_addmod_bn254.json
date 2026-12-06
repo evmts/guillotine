@@ -1,0 +1,47 @@
+{
+  "name": "cand_55_push_addmod_bn254",
+  "category": "fusion_candidate",
+  "source": "guillotine:bench/diversified/fusion_candidate#cand_55_push_addmod_bn254",
+  "description": "Candidate fusion: ZK/elliptic field modular addition ADDMOD(a, b, BN254_P)",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "candidate",
+  "fusion_group": "arithmetic_candidate",
+  "pattern": "PUSH32 p + ADDMOD",
+  "synthetic_op": null,
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61010067123456789abcdef15b7f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd479062012345087f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd479062012346087f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd479062012347087f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd479062012348087f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd479062012349087f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47906201234a087f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47906201234b087f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47906201234c089060019003908161000c5790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

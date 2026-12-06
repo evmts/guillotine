@@ -1,0 +1,47 @@
+{
+  "name": "cand_64_reentrancy_guard_tstore",
+  "category": "fusion_candidate",
+  "source": "guillotine:bench/diversified/fusion_candidate#cand_64_reentrancy_guard_tstore",
+  "description": "Candidate fusion: EIP-1153 OpenZeppelin/Solady transient reentrancy guard",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "candidate",
+  "fusion_group": "solidity_idiom",
+  "pattern": "PUSH0 TLOAD JUMPI + PUSH1 1 PUSH0 TSTORE ... PUSH0 PUSH0 TSTORE",
+  "synthetic_op": null,
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61020060015b5f5c61001a5760015f5d6007015f5f5d61001c565bfe5b5f5c6100315760015f5d6007015f5f5d610033565bfe5b5f5c6100485760015f5d6007015f5f5d61004a565bfe5b5f5c61005f5760015f5d6007015f5f5d610061565bfe5b906001900390816100055790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

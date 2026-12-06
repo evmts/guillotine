@@ -1,12 +1,15 @@
 # Guillotine benchmarks
 
-Guillotine ships **five complementary benchmark suites** under `bench/`:
+Guillotine ships **eight complementary benchmark suites** under `bench/`, organized into an explicit **3-tier anti-overfitting hierarchy** ([`bench/HIERARCHY.md`](HIERARCHY.md)):
 
 1. **In-repo ReleaseFast runner (`zig build bench`, this directory)** — native, self-contained micro- and contract-benchmark runner for the public `src/root.zig` EVM.
 2. **Component microbenchmarks (`zig build bench-micro`)** — isolates hot internal subsystems (bytecode analysis, storage, dispatch, pools) without full transaction harness overhead.
 3. **Cross-EVM apples-to-apples suite (`bench/compare/README.md`) & `evm2` Criterion bridge** — in-process differentially verified comparison against `evm2`, `revm`, `evmone`, `ethrex`, `gevm`, `geth`, and Tier 2 JITs (`node bench/compare/run.mjs`), plus direct `alloy-rs/evm2` v1.0.0 Criterion integration ([`bench/compare/EVM2_CRITERION.md`](compare/EVM2_CRITERION.md)).
-4. **Mainnet block replay & JIT audit (`bench/blocks/README.md`, `bench/site/METHODOLOGY.md`)** — offline replay of 100 contiguous Osaka mainnet blocks (`26,498,000`–`26,498,099`, `29,560` txs, `2.973B` gas, `zig build bench-blocks`), 3-regime Ultra-Realistic 1000-block benchmark methodology (`bench/site/`), and mainnet JIT false-hit/oracle auditor (`zig build bench-jit-audit`).
+4. **Mainnet & Multi-Chain Real-Block Replay + Randomized Sampling (`bench/blocks/README.md`, `bench/blocks/fetch-chain-blocks.mjs`, `bench/blocks/generate-random-blocks.mjs`, `bench/blocks/replay-chain-blocks.mjs`)** — Tier 1 North Star offline replay of pinned Osaka mainnet blocks **plus** fresh randomly sampled live blocks across **Tempo, Robinhood Chain, Arbitrum One, Base, and out-of-sample Ethereum Mainnet** (`--random` / `--sometimes-random`), plus offline PRNG-seeded synthetic random blocks so reruns never overfit.
 5. **Multi-chain & L2/SDK suites (`bench/chains/README.md`, `bench/{rust,cli,l2}-suite/`)** — 7-profile comptime sweeps + cross-EVM comparators per chain (`zig build bench-chains`, `zig build bench-chain-polygon`), plus Rust in-process, multi-language CLI, and OP Stack / Base / Arbitrum L2 benchmarks.
+6. **All-Hardfork & Future-Fork Synthetic Suite (`bench/diversified/hardforks/`)** — Tier 2 cross-EVM suite covering all 21 Ethereum hardforks (`FRONTIER` → `OSAKA`) plus synthetic future-hardfork transactions (`AMSTERDAM` / Glamsterdam & `BOGOTA` / Hegotá).
+7. **Fusion vs. Candidate-Fusion & Serverless/Diagnostic Suites (`bench/diversified/fusions/`, `bench/diversified/diagnostics/`)** — Tier 3 microscopes testing all 21 implemented Guillotine fusions alongside 76 unfused candidate fusions & Solidity/Yul idioms (3.62× ratio) vs all EVMs, plus serverless from-scratch cold initialization (`--mode init`, `--mode cold`, OS process cold-boot) and 30 single-subsystem one-off diagnostics.
+8. **Manual-Only Full-Chain Historical Replay in `revm` (`bench/full-chain-revm/`)** — rare ultra-macro Genesis-to-Tip historical replay harness gated behind dual manual confirmation (`CONFIRM_FULL_CHAIN_REPLAY=1` + `--i-know-full-chain-is-expensive`); never executed automatically.
 
 No external `evmts/evm-benchmarks` checkout, runtime compiler, zbench, or RPC is needed for `zig build bench`.
 Run all commands from the repository root with Zig 0.17.1:

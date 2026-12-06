@@ -1,0 +1,496 @@
+{
+  "name": "diag_29_cold_account_metadata_64",
+  "category": "diagnostic_state",
+  "source": "guillotine:bench/diversified/diagnostic_state#diag_29_cold_account_metadata_64",
+  "description": "Cold account lookup diagnostic: BALANCE + EXTCODESIZE + EXTCODEHASH across 64 distinct cold contracts",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "diag_group": "state_access",
+  "measure_modes": [
+    "cold",
+    "warm"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x604060005b81735554ffffffffffffffffffffffffffffffffffff018031813b01903f1818906001900390816100045790505f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000000",
+      "balance": "0x3e8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000001",
+      "balance": "0x7d0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000002",
+      "balance": "0xbb8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000003",
+      "balance": "0xfa0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000004",
+      "balance": "0x1388",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000005",
+      "balance": "0x1770",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000006",
+      "balance": "0x1b58",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000007",
+      "balance": "0x1f40",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000008",
+      "balance": "0x2328",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000009",
+      "balance": "0x2710",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000000a",
+      "balance": "0x2af8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000000b",
+      "balance": "0x2ee0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000000c",
+      "balance": "0x32c8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000000d",
+      "balance": "0x36b0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000000e",
+      "balance": "0x3a98",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000000f",
+      "balance": "0x3e80",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000010",
+      "balance": "0x4268",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000011",
+      "balance": "0x4650",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000012",
+      "balance": "0x4a38",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000013",
+      "balance": "0x4e20",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000014",
+      "balance": "0x5208",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000015",
+      "balance": "0x55f0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000016",
+      "balance": "0x59d8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000017",
+      "balance": "0x5dc0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000018",
+      "balance": "0x61a8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000019",
+      "balance": "0x6590",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000001a",
+      "balance": "0x6978",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000001b",
+      "balance": "0x6d60",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000001c",
+      "balance": "0x7148",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000001d",
+      "balance": "0x7530",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000001e",
+      "balance": "0x7918",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000001f",
+      "balance": "0x7d00",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000020",
+      "balance": "0x80e8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000021",
+      "balance": "0x84d0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000022",
+      "balance": "0x88b8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000023",
+      "balance": "0x8ca0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000024",
+      "balance": "0x9088",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000025",
+      "balance": "0x9470",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000026",
+      "balance": "0x9858",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000027",
+      "balance": "0x9c40",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000028",
+      "balance": "0xa028",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000029",
+      "balance": "0xa410",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000002a",
+      "balance": "0xa7f8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000002b",
+      "balance": "0xabe0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000002c",
+      "balance": "0xafc8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000002d",
+      "balance": "0xb3b0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000002e",
+      "balance": "0xb798",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000002f",
+      "balance": "0xbb80",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000030",
+      "balance": "0xbf68",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000031",
+      "balance": "0xc350",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000032",
+      "balance": "0xc738",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000033",
+      "balance": "0xcb20",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000034",
+      "balance": "0xcf08",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000035",
+      "balance": "0xd2f0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000036",
+      "balance": "0xd6d8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000037",
+      "balance": "0xdac0",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000038",
+      "balance": "0xdea8",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x5555000000000000000000000000000000000039",
+      "balance": "0xe290",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000003a",
+      "balance": "0xe678",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000003b",
+      "balance": "0xea60",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000003c",
+      "balance": "0xee48",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000003d",
+      "balance": "0xf230",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000003e",
+      "balance": "0xf618",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x555500000000000000000000000000000000003f",
+      "balance": "0xfa00",
+      "nonce": 1,
+      "code": "0x602a5f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

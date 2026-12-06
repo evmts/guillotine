@@ -1,0 +1,67 @@
+{
+  "name": "hf_06_byzantium",
+  "category": "hardfork",
+  "source": "guillotine:bench/diversified/hardfork#hf_06_byzantium",
+  "description": "Byzantium (EIP-140/211/214): STATICCALL + REVERT catch + RETURNDATASIZE/RETURNDATACOPY",
+  "hardfork": "BYZANTIUM",
+  "jit_eligible": true,
+  "fork_era": "historical",
+  "activation_block": 4370000,
+  "key_eips": [
+    "EIP-140",
+    "EIP-196",
+    "EIP-197",
+    "EIP-198",
+    "EIP-211",
+    "EIP-214"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x602060015b8160005260206000602060007322222222222222222222222222222222222222225afa503d600060403e6040510160006000600060007333333333333333333333333333333333333333335afa15013d600060603e606051019060019003908161000457905060005260206000f3",
+      "storage": []
+    },
+    {
+      "address": "0x2222222222222222222222222222222222222222",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60003560070160005260206000f3",
+      "storage": []
+    },
+    {
+      "address": "0x3333333333333333333333333333333333333333",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x63deadbeef60005260206000fd",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

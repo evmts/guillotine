@@ -1,0 +1,50 @@
+{
+  "name": "hf_20b_amsterdam_state_creation",
+  "category": "hardfork",
+  "source": "guillotine:bench/diversified/hardfork#hf_20b_amsterdam_state_creation",
+  "description": "Amsterdam / Glamsterdam (FUTURE, synthetic tx): EIP-8037 state-creation repricing stress (CREATE2 + STATICCALL + fresh SSTORE)",
+  "hardfork": "AMSTERDAM",
+  "jit_eligible": true,
+  "fork_era": "future_synthetic",
+  "activation_block": null,
+  "key_eips": [
+    "EIP-2780",
+    "EIP-7928",
+    "EIP-8037"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x75600a600c600039600a6000f3602a60005260206000f360501b5f52600860015b8160165f5ff5803f602060405f5f855afa50604051019050808360c8015518906001900390816100205790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

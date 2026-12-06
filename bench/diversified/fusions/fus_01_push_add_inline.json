@@ -1,0 +1,47 @@
+{
+  "name": "fus_01_push_add_inline",
+  "category": "fusion_implemented",
+  "source": "guillotine:bench/diversified/fusion_implemented#fus_01_push_add_inline",
+  "description": "Implemented fusion: inline 64-bit PUSH + ADD chain",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "implemented",
+  "fusion_group": "arithmetic",
+  "pattern": "PUSH1 imm + ADD",
+  "synthetic_op": "PUSH_ADD_INLINE",
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61020067123456789abcdef15b61135701611358016113590161135a0161135b0161135c0161135d0161135e0161135f01611360016113610161136201611363016113640161136501611366019060019003908161000c5790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

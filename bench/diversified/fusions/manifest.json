@@ -1,0 +1,982 @@
+{
+  "schema_version": 1,
+  "suite": "fusions",
+  "tier": 3,
+  "generated_at": "2026-12-06T20:27:01.111Z",
+  "count": 97,
+  "implemented_count": 21,
+  "candidate_count": 76,
+  "candidate_to_implemented_ratio": 3.62,
+  "workloads": [
+    {
+      "name": "fus_01_push_add_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "arithmetic",
+      "pattern": "PUSH1 imm + ADD",
+      "synthetic_op": "PUSH_ADD_INLINE",
+      "description": "Implemented fusion: inline 64-bit PUSH + ADD chain",
+      "hardfork": "OSAKA",
+      "file": "fus_01_push_add_inline.json"
+    },
+    {
+      "name": "fus_02_push_add_wide256",
+      "fusion_status": "implemented",
+      "fusion_group": "arithmetic",
+      "pattern": "PUSH32 imm + ADD",
+      "synthetic_op": "PUSH_ADD_LIMBS4",
+      "description": "Implemented fusion: 4-limb 256-bit PUSH32 + ADD chain",
+      "hardfork": "OSAKA",
+      "file": "fus_02_push_add_wide256.json"
+    },
+    {
+      "name": "fus_03_push_sub_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "arithmetic",
+      "pattern": "PUSH1 imm + SUB",
+      "synthetic_op": "PUSH_SUB_INLINE",
+      "description": "Implemented fusion: inline PUSH + SUB chain",
+      "hardfork": "OSAKA",
+      "file": "fus_03_push_sub_inline.json"
+    },
+    {
+      "name": "fus_04_push_mul_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "arithmetic",
+      "pattern": "PUSH1 imm + MUL",
+      "synthetic_op": "PUSH_MUL_INLINE",
+      "description": "Implemented fusion: inline PUSH + MUL chain",
+      "hardfork": "OSAKA",
+      "file": "fus_04_push_mul_inline.json"
+    },
+    {
+      "name": "fus_05_push_div_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "arithmetic",
+      "pattern": "PUSH1 imm + DIV",
+      "synthetic_op": "PUSH_DIV_INLINE",
+      "description": "Implemented fusion: inline PUSH + DIV (with re-seeding)",
+      "hardfork": "OSAKA",
+      "file": "fus_05_push_div_inline.json"
+    },
+    {
+      "name": "fus_06_push_and_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "bitwise",
+      "pattern": "PUSH8 imm + AND",
+      "synthetic_op": "PUSH_AND_INLINE",
+      "description": "Implemented fusion: inline PUSH + AND masking",
+      "hardfork": "OSAKA",
+      "file": "fus_06_push_and_inline.json"
+    },
+    {
+      "name": "fus_07_push_or_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "bitwise",
+      "pattern": "PUSH4 imm + OR",
+      "synthetic_op": "PUSH_OR_INLINE",
+      "description": "Implemented fusion: inline PUSH + OR flag setting",
+      "hardfork": "OSAKA",
+      "file": "fus_07_push_or_inline.json"
+    },
+    {
+      "name": "fus_08_push_xor_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "bitwise",
+      "pattern": "PUSH8 imm + XOR",
+      "synthetic_op": "PUSH_XOR_INLINE",
+      "description": "Implemented fusion: inline PUSH + XOR mixing",
+      "hardfork": "OSAKA",
+      "file": "fus_08_push_xor_inline.json"
+    },
+    {
+      "name": "fus_09_and_mask160",
+      "fusion_status": "implemented",
+      "fusion_group": "solidity_address",
+      "pattern": "PUSH20 (2^160-1) + AND",
+      "synthetic_op": "AND_MASK160",
+      "description": "Implemented fusion: Solidity address masking PUSH20(0xff..ff) + AND",
+      "hardfork": "OSAKA",
+      "file": "fus_09_and_mask160.json"
+    },
+    {
+      "name": "fus_10_push_shl_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "bitwise",
+      "pattern": "PUSH1 shift + SHL",
+      "synthetic_op": "PUSH_SHL_INLINE",
+      "description": "Implemented fusion: constant shift left PUSH1 + SHL",
+      "hardfork": "OSAKA",
+      "file": "fus_10_push_shl_inline.json"
+    },
+    {
+      "name": "fus_11_push_shr_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "bitwise",
+      "pattern": "PUSH1 shift + SHR",
+      "synthetic_op": "PUSH_SHR_INLINE",
+      "description": "Implemented fusion: constant shift right PUSH1 + SHR",
+      "hardfork": "OSAKA",
+      "file": "fus_11_push_shr_inline.json"
+    },
+    {
+      "name": "fus_12_push_mload_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "memory",
+      "pattern": "PUSH1 off + MLOAD",
+      "synthetic_op": "PUSH_MLOAD_INLINE",
+      "description": "Implemented fusion: constant offset PUSH + MLOAD",
+      "hardfork": "OSAKA",
+      "file": "fus_12_push_mload_inline.json"
+    },
+    {
+      "name": "fus_13_push_mstore_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "memory",
+      "pattern": "PUSH1 off + MSTORE",
+      "synthetic_op": "PUSH_MSTORE_INLINE",
+      "description": "Implemented fusion: constant offset PUSH + MSTORE",
+      "hardfork": "OSAKA",
+      "file": "fus_13_push_mstore_inline.json"
+    },
+    {
+      "name": "fus_14_push_mstore8_inline",
+      "fusion_status": "implemented",
+      "fusion_group": "memory",
+      "pattern": "PUSH1 off + MSTORE8",
+      "synthetic_op": "PUSH_MSTORE8_INLINE",
+      "description": "Implemented fusion: constant offset PUSH + MSTORE8",
+      "hardfork": "OSAKA",
+      "file": "fus_14_push_mstore8_inline.json"
+    },
+    {
+      "name": "fus_15_static_jump",
+      "fusion_status": "implemented",
+      "fusion_group": "control_flow",
+      "pattern": "PUSH2 target + JUMP",
+      "synthetic_op": "JUMP_TO_STATIC_LOCATION",
+      "description": "Implemented fusion: direct static JUMP chain",
+      "hardfork": "OSAKA",
+      "file": "fus_15_static_jump.json"
+    },
+    {
+      "name": "fus_16_static_jumpi",
+      "fusion_status": "implemented",
+      "fusion_group": "control_flow",
+      "pattern": "cond + PUSH2 target + JUMPI",
+      "synthetic_op": "JUMPI_TO_STATIC_LOCATION",
+      "description": "Implemented fusion: direct static JUMPI alternating taken/not-taken",
+      "hardfork": "OSAKA",
+      "file": "fus_16_static_jumpi.json"
+    },
+    {
+      "name": "fus_17_iszero_jumpi",
+      "fusion_status": "implemented",
+      "fusion_group": "control_flow",
+      "pattern": "ISZERO + PUSH2 target + JUMPI",
+      "synthetic_op": "ISZERO_JUMPI",
+      "description": "Implemented fusion: ISZERO + PUSH + JUMPI branch pattern",
+      "hardfork": "OSAKA",
+      "file": "fus_17_iszero_jumpi.json"
+    },
+    {
+      "name": "fus_18_eq_jumpi",
+      "fusion_status": "implemented",
+      "fusion_group": "control_flow",
+      "pattern": "EQ + PUSH2 target + JUMPI",
+      "synthetic_op": "EQ_JUMPI",
+      "description": "Implemented fusion: EQ + PUSH + JUMPI selector-style branch",
+      "hardfork": "OSAKA",
+      "file": "fus_18_eq_jumpi.json"
+    },
+    {
+      "name": "fus_19_lt_jumpi",
+      "fusion_status": "implemented",
+      "fusion_group": "control_flow",
+      "pattern": "LT + PUSH2 target + JUMPI",
+      "synthetic_op": "LT_JUMPI",
+      "description": "Implemented fusion: LT + PUSH + JUMPI bounds check",
+      "hardfork": "OSAKA",
+      "file": "fus_19_lt_jumpi.json"
+    },
+    {
+      "name": "fus_20_gt_jumpi",
+      "fusion_status": "implemented",
+      "fusion_group": "control_flow",
+      "pattern": "GT + PUSH2 target + JUMPI",
+      "synthetic_op": "GT_JUMPI",
+      "description": "Implemented fusion: GT + PUSH + JUMPI bounds check",
+      "hardfork": "OSAKA",
+      "file": "fus_20_gt_jumpi.json"
+    },
+    {
+      "name": "fus_21_push_add_dup1",
+      "fusion_status": "implemented",
+      "fusion_group": "arithmetic",
+      "pattern": "PUSH1 imm + ADD + DUP1",
+      "synthetic_op": "PUSH_ADD_DUP1_INLINE",
+      "description": "Implemented fusion: PUSH + ADD + DUP1 increment-and-use",
+      "hardfork": "OSAKA",
+      "file": "fus_21_push_add_dup1.json"
+    },
+    {
+      "name": "cand_01_selector_extract",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_dispatch",
+      "pattern": "PUSH0 CALLDATALOAD PUSH1 0xE0 SHR",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity 4-byte function selector extraction",
+      "hardfork": "OSAKA",
+      "file": "cand_01_selector_extract.json"
+    },
+    {
+      "name": "cand_02_selector_match_branch",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_dispatch",
+      "pattern": "DUP1 PUSH4 sel EQ PUSH2 dst JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity dispatcher DUP1 + PUSH4 + EQ + PUSH2 + JUMPI",
+      "hardfork": "OSAKA",
+      "file": "cand_02_selector_match_branch.json"
+    },
+    {
+      "name": "cand_03_calldatasize_lt_guard",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_dispatch",
+      "pattern": "PUSH1 4 CALLDATASIZE LT PUSH2 dst JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity short-calldata length check",
+      "hardfork": "OSAKA",
+      "file": "cand_03_calldatasize_lt_guard.json"
+    },
+    {
+      "name": "cand_04_nonpayable_guard",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_dispatch",
+      "pattern": "CALLVALUE DUP1 ISZERO PUSH2 ok JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity non-payable guard CALLVALUE + DUP1 + ISZERO + JUMPI",
+      "hardfork": "OSAKA",
+      "file": "cand_04_nonpayable_guard.json"
+    },
+    {
+      "name": "cand_05_push_calldataload",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_dispatch",
+      "pattern": "PUSH1 off + CALLDATALOAD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: ABI argument fetch PUSH1 + CALLDATALOAD",
+      "hardfork": "OSAKA",
+      "file": "cand_05_push_calldataload.json"
+    },
+    {
+      "name": "cand_06_abi_decode_address",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_abi",
+      "pattern": "PUSH1 off CALLDATALOAD DUP1 PUSH20 mask AND EQ",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity ABI address dirty-bits validation",
+      "hardfork": "OSAKA",
+      "file": "cand_06_abi_decode_address.json"
+    },
+    {
+      "name": "cand_07_abi_word_roundup",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_abi",
+      "pattern": "PUSH1 0x1F ADD PUSH1 0x1F NOT AND",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity 32-byte word alignment round-up",
+      "hardfork": "OSAKA",
+      "file": "cand_07_abi_word_roundup.json"
+    },
+    {
+      "name": "cand_08_mptr_alloc_32",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_memory",
+      "pattern": "PUSH1 0x40 MLOAD DUP1 PUSH1 0x20 ADD PUSH1 0x40 MSTORE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity free-memory pointer bump allocation (reset per loop)",
+      "hardfork": "OSAKA",
+      "file": "cand_08_mptr_alloc_32.json"
+    },
+    {
+      "name": "cand_09_scratch_keccak_64",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_mapping",
+      "pattern": "PUSH0 MSTORE PUSH1 0x20 MSTORE PUSH1 0x40 PUSH0 KECCAK256",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity mapping(k => v) slot derivation keccak256(k || slot)",
+      "hardfork": "OSAKA",
+      "file": "cand_09_scratch_keccak_64.json"
+    },
+    {
+      "name": "cand_10_mapping_keccak_sload",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_mapping",
+      "pattern": "MSTORE + MSTORE + KECCAK256 + SLOAD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity balanceOf[user] mapping slot hash + SLOAD",
+      "hardfork": "OSAKA",
+      "file": "cand_10_mapping_keccak_sload.json"
+    },
+    {
+      "name": "cand_11_nested_mapping_keccak",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_mapping",
+      "pattern": "2x (MSTORE + MSTORE + KECCAK256)",
+      "synthetic_op": null,
+      "description": "Candidate fusion: ERC-20 nested mapping allowance[owner][spender] double Keccak",
+      "hardfork": "OSAKA",
+      "file": "cand_11_nested_mapping_keccak.json"
+    },
+    {
+      "name": "cand_12_abi_return_pack",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_abi",
+      "pattern": "PUSH1 0x40 MLOAD SWAP1 DUP2 MSTORE PUSH1 0x20 ADD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity ABI return buffer packing epilogue",
+      "hardfork": "OSAKA",
+      "file": "cand_12_abi_return_pack.json"
+    },
+    {
+      "name": "cand_13_dup1_mstore",
+      "fusion_status": "candidate",
+      "fusion_group": "memory",
+      "pattern": "DUP1 + MSTORE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: store-value-at-offset DUP1 + MSTORE",
+      "hardfork": "OSAKA",
+      "file": "cand_13_dup1_mstore.json"
+    },
+    {
+      "name": "cand_14_swap1_mstore",
+      "fusion_status": "candidate",
+      "fusion_group": "memory",
+      "pattern": "SWAP1 + MSTORE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity memory write SWAP1 + MSTORE",
+      "hardfork": "OSAKA",
+      "file": "cand_14_swap1_mstore.json"
+    },
+    {
+      "name": "cand_15_array_stride32_mload",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_memory",
+      "pattern": "PUSH1 5 SHL + ADD + MLOAD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity dynamic array indexing arr[i] = mload(base + (i << 5))",
+      "hardfork": "OSAKA",
+      "file": "cand_15_array_stride32_mload.json"
+    },
+    {
+      "name": "cand_16_mcopy_then_keccak",
+      "fusion_status": "candidate",
+      "fusion_group": "memory",
+      "pattern": "MCOPY + KECCAK256",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Cancun MCOPY into scratch buffer + KECCAK256",
+      "hardfork": "OSAKA",
+      "file": "cand_16_mcopy_then_keccak.json"
+    },
+    {
+      "name": "cand_17_checked_add_u256",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_checked_math",
+      "pattern": "DUP2 DUP2 ADD DUP2 LT ISZERO",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity 0.8+ checked uint256 addition overflow test",
+      "hardfork": "OSAKA",
+      "file": "cand_17_checked_add_u256.json"
+    },
+    {
+      "name": "cand_18_checked_sub_u256",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_checked_math",
+      "pattern": "DUP2 DUP2 GT JUMPI + SUB",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity 0.8+ checked subtraction underflow guard",
+      "hardfork": "OSAKA",
+      "file": "cand_18_checked_sub_u256.json"
+    },
+    {
+      "name": "cand_19_checked_mul_u256",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_checked_math",
+      "pattern": "DUP2 DUP2 MUL SWAP1 DUP3 DUP3 DIV EQ",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity 0.8+ checked multiplication overflow verification",
+      "hardfork": "OSAKA",
+      "file": "cand_19_checked_mul_u256.json"
+    },
+    {
+      "name": "cand_20_checked_div_nonzero",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_checked_math",
+      "pattern": "DUP1 ISZERO PUSH2 rev JUMPI + DIV",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity 0.8+ division-by-zero guard + DIV",
+      "hardfork": "OSAKA",
+      "file": "cand_20_checked_div_nonzero.json"
+    },
+    {
+      "name": "cand_21_not_eq_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "EQ + ISZERO + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: inequality branch EQ + ISZERO + JUMPI (!=)",
+      "hardfork": "OSAKA",
+      "file": "cand_21_not_eq_jumpi.json"
+    },
+    {
+      "name": "cand_22_lt_iszero_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "LT + ISZERO + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity >= branch (LT + ISZERO + JUMPI)",
+      "hardfork": "OSAKA",
+      "file": "cand_22_lt_iszero_jumpi.json"
+    },
+    {
+      "name": "cand_23_gt_iszero_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "GT + ISZERO + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity <= branch (GT + ISZERO + JUMPI)",
+      "hardfork": "OSAKA",
+      "file": "cand_23_gt_iszero_jumpi.json"
+    },
+    {
+      "name": "cand_24_slt_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "SLT + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: signed less-than branch SLT + JUMPI (int256 math)",
+      "hardfork": "OSAKA",
+      "file": "cand_24_slt_jumpi.json"
+    },
+    {
+      "name": "cand_25_sgt_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "SGT + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: signed greater-than branch SGT + JUMPI (Uniswap tick math)",
+      "hardfork": "OSAKA",
+      "file": "cand_25_sgt_jumpi.json"
+    },
+    {
+      "name": "cand_26_dup1_iszero_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "DUP1 + ISZERO + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: preserve-and-branch-if-zero DUP1 + ISZERO + JUMPI",
+      "hardfork": "OSAKA",
+      "file": "cand_26_dup1_iszero_jumpi.json"
+    },
+    {
+      "name": "cand_27_dup2_eq_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "DUP2 + EQ + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: loop-limit compare DUP2 + EQ + JUMPI",
+      "hardfork": "OSAKA",
+      "file": "cand_27_dup2_eq_jumpi.json"
+    },
+    {
+      "name": "cand_28_dup2_lt_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "DUP2 + LT + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity for-loop header DUP2 + LT + JUMPI",
+      "hardfork": "OSAKA",
+      "file": "cand_28_dup2_lt_jumpi.json"
+    },
+    {
+      "name": "cand_29_dup2_gt_jumpi",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "DUP2 + GT + PUSH2 dst + JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: reverse-bound guard DUP2 + GT + JUMPI",
+      "hardfork": "OSAKA",
+      "file": "cand_29_dup2_gt_jumpi.json"
+    },
+    {
+      "name": "cand_30_for_loop_inc_lt",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "PUSH1 1 ADD DUP1 DUP3 LT PUSH2 loop JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: canonical Solidity unchecked { ++i } for-loop tail",
+      "hardfork": "OSAKA",
+      "file": "cand_30_for_loop_inc_lt.json"
+    },
+    {
+      "name": "cand_31_dec_jnz_loop",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "PUSH1 1 SWAP1 SUB DUP1 PUSH2 loop JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: countdown decrement-and-branch-if-nonzero loop",
+      "hardfork": "OSAKA",
+      "file": "cand_31_dec_jnz_loop.json"
+    },
+    {
+      "name": "cand_32_unpack_u128",
+      "fusion_status": "candidate",
+      "fusion_group": "bit_packing",
+      "pattern": "PUSH1 0x80 SHR PUSH16 mask AND",
+      "synthetic_op": null,
+      "description": "Candidate fusion: packed struct uint128 high-half unpack",
+      "hardfork": "OSAKA",
+      "file": "cand_32_unpack_u128.json"
+    },
+    {
+      "name": "cand_33_unpack_u64",
+      "fusion_status": "candidate",
+      "fusion_group": "bit_packing",
+      "pattern": "PUSH1 0x40 SHR PUSH8 mask AND",
+      "synthetic_op": null,
+      "description": "Candidate fusion: packed struct uint64 field unpack",
+      "hardfork": "OSAKA",
+      "file": "cand_33_unpack_u64.json"
+    },
+    {
+      "name": "cand_34_unpack_u32",
+      "fusion_status": "candidate",
+      "fusion_group": "bit_packing",
+      "pattern": "PUSH1 0x20 SHR PUSH4 mask AND",
+      "synthetic_op": null,
+      "description": "Candidate fusion: packed struct uint32 timestamp/block unpack",
+      "hardfork": "OSAKA",
+      "file": "cand_34_unpack_u32.json"
+    },
+    {
+      "name": "cand_35_unpack_u8",
+      "fusion_status": "candidate",
+      "fusion_group": "bit_packing",
+      "pattern": "PUSH1 0x08 SHR PUSH1 0xFF AND",
+      "synthetic_op": null,
+      "description": "Candidate fusion: packed struct uint8/enum byte unpack",
+      "hardfork": "OSAKA",
+      "file": "cand_35_unpack_u8.json"
+    },
+    {
+      "name": "cand_36_pack_clear_or_update",
+      "fusion_status": "candidate",
+      "fusion_group": "bit_packing",
+      "pattern": "NOT AND SWAP1 SHL OR",
+      "synthetic_op": null,
+      "description": "Candidate fusion: packed storage struct bit-field clear & merge update",
+      "hardfork": "OSAKA",
+      "file": "cand_36_pack_clear_or_update.json"
+    },
+    {
+      "name": "cand_37_signextend_i128",
+      "fusion_status": "candidate",
+      "fusion_group": "bit_packing",
+      "pattern": "PUSH1 0x0F + SIGNEXTEND",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity int128 sign extension (Uniswap V3 liquidity delta)",
+      "hardfork": "OSAKA",
+      "file": "cand_37_signextend_i128.json"
+    },
+    {
+      "name": "cand_38_signextend_i64",
+      "fusion_status": "candidate",
+      "fusion_group": "bit_packing",
+      "pattern": "PUSH1 0x07 + SIGNEXTEND",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity int64 / int24 tick sign extension",
+      "hardfork": "OSAKA",
+      "file": "cand_38_signextend_i64.json"
+    },
+    {
+      "name": "cand_39_push_byte_extract",
+      "fusion_status": "candidate",
+      "fusion_group": "bit_packing",
+      "pattern": "PUSH1 idx + BYTE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: constant byte extraction PUSH1 + BYTE",
+      "hardfork": "OSAKA",
+      "file": "cand_39_push_byte_extract.json"
+    },
+    {
+      "name": "cand_40_iszero_iszero_bool",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_idiom",
+      "pattern": "ISZERO + ISZERO",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity boolean normalization !!x (ISZERO + ISZERO)",
+      "hardfork": "OSAKA",
+      "file": "cand_40_iszero_iszero_bool.json"
+    },
+    {
+      "name": "cand_41_twos_complement_neg",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_idiom",
+      "pattern": "PUSH0 + SUB (or NOT + PUSH1 1 + ADD)",
+      "synthetic_op": null,
+      "description": "Candidate fusion: unary negation PUSH0 + SUB",
+      "hardfork": "OSAKA",
+      "file": "cand_41_twos_complement_neg.json"
+    },
+    {
+      "name": "cand_42_swap1_sub",
+      "fusion_status": "candidate",
+      "fusion_group": "stack_op",
+      "pattern": "SWAP1 + SUB",
+      "synthetic_op": null,
+      "description": "Candidate fusion: reverse subtraction SWAP1 + SUB (one of top-5 EVM bigrams!)",
+      "hardfork": "OSAKA",
+      "file": "cand_42_swap1_sub.json"
+    },
+    {
+      "name": "cand_43_swap1_div",
+      "fusion_status": "candidate",
+      "fusion_group": "stack_op",
+      "pattern": "SWAP1 + DIV",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity x / c compiled as PUSH c + SWAP1 + DIV",
+      "hardfork": "OSAKA",
+      "file": "cand_43_swap1_div.json"
+    },
+    {
+      "name": "cand_44_swap1_shl",
+      "fusion_status": "candidate",
+      "fusion_group": "stack_op",
+      "pattern": "SWAP1 + SHL",
+      "synthetic_op": null,
+      "description": "Candidate fusion: dynamic shift left SWAP1 + SHL",
+      "hardfork": "OSAKA",
+      "file": "cand_44_swap1_shl.json"
+    },
+    {
+      "name": "cand_45_swap1_shr",
+      "fusion_status": "candidate",
+      "fusion_group": "stack_op",
+      "pattern": "SWAP1 + SHR",
+      "synthetic_op": null,
+      "description": "Candidate fusion: dynamic shift right SWAP1 + SHR",
+      "hardfork": "OSAKA",
+      "file": "cand_45_swap1_shr.json"
+    },
+    {
+      "name": "cand_46_swap1_pop",
+      "fusion_status": "candidate",
+      "fusion_group": "stack_op",
+      "pattern": "SWAP1 + POP",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity function epilogue return-value hoist SWAP1 + POP",
+      "hardfork": "OSAKA",
+      "file": "cand_46_swap1_pop.json"
+    },
+    {
+      "name": "cand_47_pop_pop_pop",
+      "fusion_status": "candidate",
+      "fusion_group": "stack_op",
+      "pattern": "POP + POP + POP (multi-pop)",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity block-exit multi-POP stack cleanup",
+      "hardfork": "OSAKA",
+      "file": "cand_47_pop_pop_pop.json"
+    },
+    {
+      "name": "cand_48_push0_dup1_dup1",
+      "fusion_status": "candidate",
+      "fusion_group": "stack_op",
+      "pattern": "PUSH0 + DUP1 + DUP1 + DUP1",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity zero-arg CALL/RETURN stack setup",
+      "hardfork": "OSAKA",
+      "file": "cand_48_push0_dup1_dup1.json"
+    },
+    {
+      "name": "cand_49_dup_swap_yul_ir",
+      "fusion_status": "candidate",
+      "fusion_group": "stack_op",
+      "pattern": "DUP3 SWAP2 DUP4 SWAP1 (Yul --via-ir stack scheduling)",
+      "synthetic_op": null,
+      "description": "Candidate fusion: deep DUP/SWAP stack shuffling emitted by solc --via-ir",
+      "hardfork": "OSAKA",
+      "file": "cand_49_dup_swap_yul_ir.json"
+    },
+    {
+      "name": "cand_50_push_sar",
+      "fusion_status": "candidate",
+      "fusion_group": "bitwise_candidate",
+      "pattern": "PUSH1 shift + SAR",
+      "synthetic_op": null,
+      "description": "Candidate fusion: constant arithmetic right shift PUSH1 + SAR (unfused!)",
+      "hardfork": "OSAKA",
+      "file": "cand_50_push_sar.json"
+    },
+    {
+      "name": "cand_51_push_mod",
+      "fusion_status": "candidate",
+      "fusion_group": "arithmetic_candidate",
+      "pattern": "PUSH1 m + MOD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: constant modulo PUSH + MOD (unfused!)",
+      "hardfork": "OSAKA",
+      "file": "cand_51_push_mod.json"
+    },
+    {
+      "name": "cand_52_push_sdiv",
+      "fusion_status": "candidate",
+      "fusion_group": "arithmetic_candidate",
+      "pattern": "PUSH1 d + SDIV",
+      "synthetic_op": null,
+      "description": "Candidate fusion: signed division SDIV (unfused!)",
+      "hardfork": "OSAKA",
+      "file": "cand_52_push_sdiv.json"
+    },
+    {
+      "name": "cand_53_push_smod",
+      "fusion_status": "candidate",
+      "fusion_group": "arithmetic_candidate",
+      "pattern": "PUSH1 m + SMOD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: signed modulo SMOD (unfused!)",
+      "hardfork": "OSAKA",
+      "file": "cand_53_push_smod.json"
+    },
+    {
+      "name": "cand_54_push_exp_10",
+      "fusion_status": "candidate",
+      "fusion_group": "arithmetic_candidate",
+      "pattern": "PUSH1 10 + EXP",
+      "synthetic_op": null,
+      "description": "Candidate fusion: ERC-20 decimals scaling 10**d (PUSH1 10 + EXP)",
+      "hardfork": "OSAKA",
+      "file": "cand_54_push_exp_10.json"
+    },
+    {
+      "name": "cand_55_push_addmod_bn254",
+      "fusion_status": "candidate",
+      "fusion_group": "arithmetic_candidate",
+      "pattern": "PUSH32 p + ADDMOD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: ZK/elliptic field modular addition ADDMOD(a, b, BN254_P)",
+      "hardfork": "OSAKA",
+      "file": "cand_55_push_addmod_bn254.json"
+    },
+    {
+      "name": "cand_56_push_mulmod_bn254",
+      "fusion_status": "candidate",
+      "fusion_group": "arithmetic_candidate",
+      "pattern": "PUSH32 p + MULMOD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: ZK/elliptic field modular multiplication MULMOD(a, b, BN254_P)",
+      "hardfork": "OSAKA",
+      "file": "cand_56_push_mulmod_bn254.json"
+    },
+    {
+      "name": "cand_57_push_sload_warm",
+      "fusion_status": "candidate",
+      "fusion_group": "storage_candidate",
+      "pattern": "PUSH1 slot + SLOAD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: constant storage slot read PUSH1 + SLOAD (warm)",
+      "hardfork": "OSAKA",
+      "file": "cand_57_push_sload_warm.json"
+    },
+    {
+      "name": "cand_58_push_sstore_warm",
+      "fusion_status": "candidate",
+      "fusion_group": "storage_candidate",
+      "pattern": "PUSH1 slot + SSTORE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: constant storage slot write PUSH1 + SSTORE (warm dirty)",
+      "hardfork": "OSAKA",
+      "file": "cand_58_push_sstore_warm.json"
+    },
+    {
+      "name": "cand_59_swap1_sstore",
+      "fusion_status": "candidate",
+      "fusion_group": "storage_candidate",
+      "pattern": "SWAP1 + SSTORE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity storage write SWAP1 + SSTORE",
+      "hardfork": "OSAKA",
+      "file": "cand_59_swap1_sstore.json"
+    },
+    {
+      "name": "cand_60_dup1_sload",
+      "fusion_status": "candidate",
+      "fusion_group": "storage_candidate",
+      "pattern": "DUP1 + SLOAD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: load-and-keep-slot DUP1 + SLOAD (for RMW)",
+      "hardfork": "OSAKA",
+      "file": "cand_60_dup1_sload.json"
+    },
+    {
+      "name": "cand_61_erc20_balance_rmw",
+      "fusion_status": "candidate",
+      "fusion_group": "storage_candidate",
+      "pattern": "DUP1 SLOAD DUP3 ADD SWAP1 SSTORE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: ERC-20 balance read-modify-write update",
+      "hardfork": "OSAKA",
+      "file": "cand_61_erc20_balance_rmw.json"
+    },
+    {
+      "name": "cand_62_push_tload",
+      "fusion_status": "candidate",
+      "fusion_group": "transient_candidate",
+      "pattern": "PUSH1 slot + TLOAD",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Cancun constant transient read PUSH1 + TLOAD",
+      "hardfork": "OSAKA",
+      "file": "cand_62_push_tload.json"
+    },
+    {
+      "name": "cand_63_push_tstore",
+      "fusion_status": "candidate",
+      "fusion_group": "transient_candidate",
+      "pattern": "PUSH1 slot + TSTORE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Cancun constant transient write PUSH1 + TSTORE",
+      "hardfork": "OSAKA",
+      "file": "cand_63_push_tstore.json"
+    },
+    {
+      "name": "cand_64_reentrancy_guard_tstore",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_idiom",
+      "pattern": "PUSH0 TLOAD JUMPI + PUSH1 1 PUSH0 TSTORE ... PUSH0 PUSH0 TSTORE",
+      "synthetic_op": null,
+      "description": "Candidate fusion: EIP-1153 OpenZeppelin/Solady transient reentrancy guard",
+      "hardfork": "OSAKA",
+      "file": "cand_64_reentrancy_guard_tstore.json"
+    },
+    {
+      "name": "cand_65_reentrancy_guard_sstore",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_idiom",
+      "pattern": "SLOAD EQ JUMPI + SSTORE(2) ... SSTORE(1)",
+      "synthetic_op": null,
+      "description": "Candidate fusion: classic non-zero SSTORE reentrancy guard (1 -> 2 -> 1)",
+      "hardfork": "OSAKA",
+      "file": "cand_65_reentrancy_guard_sstore.json"
+    },
+    {
+      "name": "cand_66_fixedpoint_wad_mul",
+      "fusion_status": "candidate",
+      "fusion_group": "defi_math",
+      "pattern": "MUL + PUSH8 1e18 + SWAP1 + DIV",
+      "synthetic_op": null,
+      "description": "Candidate fusion: WAD 18-decimal fixed-point mulWad (x * y / 1e18)",
+      "hardfork": "OSAKA",
+      "file": "cand_66_fixedpoint_wad_mul.json"
+    },
+    {
+      "name": "cand_67_fixedpoint_q96_mul",
+      "fusion_status": "candidate",
+      "fusion_group": "defi_math",
+      "pattern": "MUL + PUSH1 96 + SHR",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Uniswap V3 Q96 fixed-point multiply-shift ((a * b) >> 96)",
+      "hardfork": "OSAKA",
+      "file": "cand_67_fixedpoint_q96_mul.json"
+    },
+    {
+      "name": "cand_68_solady_branchless_min",
+      "fusion_status": "candidate",
+      "fusion_group": "defi_math",
+      "pattern": "DUP2 DUP2 XOR DUP3 DUP3 LT MUL XOR",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solady branchless min(a, b) = b ^ ((a ^ b) * (a < b))",
+      "hardfork": "OSAKA",
+      "file": "cand_68_solady_branchless_min.json"
+    },
+    {
+      "name": "cand_69_solady_clz_log2",
+      "fusion_status": "candidate",
+      "fusion_group": "defi_math",
+      "pattern": "CLZ + PUSH1 255 + SUB (Osaka bit-width)",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Osaka EIP-7939 integer log2 = 255 - CLZ(x)",
+      "hardfork": "OSAKA",
+      "file": "cand_69_solady_clz_log2.json"
+    },
+    {
+      "name": "cand_70_only_owner_modifier",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_idiom",
+      "pattern": "CALLER PUSH0 SLOAD EQ ISZERO PUSH2 rev JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity onlyOwner access-control check",
+      "hardfork": "OSAKA",
+      "file": "cand_70_only_owner_modifier.json"
+    },
+    {
+      "name": "cand_71_deadline_timestamp_guard",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_idiom",
+      "pattern": "TIMESTAMP GT PUSH2 rev JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Uniswap/DEX deadline check (block.timestamp > deadline)",
+      "hardfork": "OSAKA",
+      "file": "cand_71_deadline_timestamp_guard.json"
+    },
+    {
+      "name": "cand_72_addr_zero_guard",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_idiom",
+      "pattern": "PUSH20 mask AND ISZERO PUSH2 rev JUMPI",
+      "synthetic_op": null,
+      "description": "Candidate fusion: ERC-20 non-zero recipient guard (to == address(0))",
+      "hardfork": "OSAKA",
+      "file": "cand_72_addr_zero_guard.json"
+    },
+    {
+      "name": "cand_73_dynamic_jump_ret",
+      "fusion_status": "candidate",
+      "fusion_group": "control_flow_candidate",
+      "pattern": "PUSH2 ret_pc + PUSH2 fn + JUMP ... SWAP1 JUMP",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity internal function call & dynamic return JUMP",
+      "hardfork": "OSAKA",
+      "file": "cand_73_dynamic_jump_ret.json"
+    },
+    {
+      "name": "cand_74_calldatacopy_mptr",
+      "fusion_status": "candidate",
+      "fusion_group": "memory",
+      "pattern": "CALLDATASIZE PUSH0 PUSH1 0x40 MLOAD CALLDATACOPY",
+      "synthetic_op": null,
+      "description": "Candidate fusion: Solidity bytes calldata-to-memory copy",
+      "hardfork": "OSAKA",
+      "file": "cand_74_calldatacopy_mptr.json"
+    },
+    {
+      "name": "cand_75_merkle_proof_step",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_idiom",
+      "pattern": "DUP2 DUP2 LT JUMPI + MSTORE(0) MSTORE(32) KECCAK256",
+      "synthetic_op": null,
+      "description": "Candidate fusion: OpenZeppelin MerkleProof commutative hash pair step",
+      "hardfork": "OSAKA",
+      "file": "cand_75_merkle_proof_step.json"
+    },
+    {
+      "name": "cand_76_selector_bsearch_16",
+      "fusion_status": "candidate",
+      "fusion_group": "solidity_dispatch",
+      "pattern": "16-way Solidity binary-search selector tree (DUP1 PUSH4 GT JUMPI)",
+      "synthetic_op": null,
+      "description": "Candidate fusion: 16-function Solidity dispatcher binary-search walk",
+      "hardfork": "OSAKA",
+      "file": "cand_76_selector_bsearch_16.json"
+    }
+  ]
+}

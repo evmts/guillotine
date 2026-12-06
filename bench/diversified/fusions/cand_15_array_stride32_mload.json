@@ -1,0 +1,47 @@
+{
+  "name": "cand_15_array_stride32_mload",
+  "category": "fusion_candidate",
+  "source": "guillotine:bench/diversified/fusion_candidate#cand_15_array_stride32_mload",
+  "description": "Candidate fusion: Solidity dynamic array indexing arr[i] = mload(base + (i << 5))",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "candidate",
+  "fusion_group": "solidity_memory",
+  "pattern": "PUSH1 5 SHL + ADD + MLOAD",
+  "synthetic_op": null,
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61111160805261117260a0526111d360c05261123460e052611295610100526112f661012052611357610140526113b8610160526114196101805261147a6101a0526114db6101c05261153c6101e05261159d610200526115fe6102205261165f610240526116c06102605261020067123456789abcdef15b80600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b608001510180600f1660051b6080015101906001900390816100785790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

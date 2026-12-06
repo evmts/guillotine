@@ -1,0 +1,47 @@
+{
+  "name": "cand_27_dup2_eq_jumpi",
+  "category": "fusion_candidate",
+  "source": "guillotine:bench/diversified/fusion_candidate#cand_27_dup2_eq_jumpi",
+  "description": "Candidate fusion: loop-limit compare DUP2 + EQ + JUMPI",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "candidate",
+  "fusion_group": "control_flow_candidate",
+  "pattern": "DUP2 + EQ + PUSH2 dst + JUMPI",
+  "synthetic_op": null,
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61020060015b6000811461000e575b6001016001811461001a575b60010160028114610026575b60010160038114610032575b6001016004811461003e575b6001016005811461004a575b60010160068114610056575b60010160078114610062575b600101906001900390816100055790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "name": "fus_12_push_mload_inline",
+  "category": "fusion_implemented",
+  "source": "guillotine:bench/diversified/fusion_implemented#fus_12_push_mload_inline",
+  "description": "Implemented fusion: constant offset PUSH + MLOAD",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "implemented",
+  "fusion_group": "memory",
+  "pattern": "PUSH1 off + MLOAD",
+  "synthetic_op": "PUSH_MLOAD_INLINE",
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61010060005261012560205261014a60405261016f6060526101946080526101b960a0526101de60c05261020360e0526102286101005261024d6101205261027261014052610297610160526102bc610180526102e16101a0526103066101c05261032b6101e05261020067123456789abcdef15b600051016020510160405101606051016080510160a0510160c0510160e05101610100510161012051016101405101610160510161018051016101a051016101c051016101e05101906001900390816100745790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

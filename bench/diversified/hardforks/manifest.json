@@ -1,0 +1,325 @@
+{
+  "schema_version": 1,
+  "suite": "hardforks",
+  "tier": 2,
+  "generated_at": "2026-12-06T20:28:14.229Z",
+  "count": 22,
+  "workloads": [
+    {
+      "name": "hf_01_frontier",
+      "category": "hardfork",
+      "hardfork": "FRONTIER",
+      "fork_era": "historical",
+      "activation_block": 0,
+      "key_eips": [
+        "Frontier launch"
+      ],
+      "description": "Frontier (2015, block 0): pre-EIP-150 arithmetic, Keccak256, and SLOAD loop",
+      "file": "hf_01_frontier.json"
+    },
+    {
+      "name": "hf_02_homestead",
+      "category": "hardfork",
+      "hardfork": "HOMESTEAD",
+      "fork_era": "historical",
+      "activation_block": 1150000,
+      "key_eips": [
+        "EIP-2",
+        "EIP-7",
+        "EIP-8"
+      ],
+      "description": "Homestead (EIP-7): repeated DELEGATECALL into library mutating caller storage",
+      "file": "hf_02_homestead.json"
+    },
+    {
+      "name": "hf_03_dao",
+      "category": "hardfork",
+      "hardfork": "DAO",
+      "fork_era": "historical",
+      "activation_block": 1920000,
+      "key_eips": [
+        "EIP-779"
+      ],
+      "description": "DAO Fork (block 1,920,000): CALL + BALANCE accounting loop under Homestead/DAO rules",
+      "file": "hf_03_dao.json"
+    },
+    {
+      "name": "hf_04_tangerine_whistle",
+      "category": "hardfork",
+      "hardfork": "TANGERINE_WHISTLE",
+      "fork_era": "historical",
+      "activation_block": 2463000,
+      "key_eips": [
+        "EIP-150"
+      ],
+      "description": "Tangerine Whistle (EIP-150): 63/64 CALL forwarding + repriced EXTCODESIZE & BALANCE",
+      "file": "hf_04_tangerine_whistle.json"
+    },
+    {
+      "name": "hf_05_spurious_dragon",
+      "category": "hardfork",
+      "hardfork": "SPURIOUS_DRAGON",
+      "fork_era": "historical",
+      "activation_block": 2675000,
+      "key_eips": [
+        "EIP-155",
+        "EIP-160",
+        "EIP-161",
+        "EIP-170"
+      ],
+      "description": "Spurious Dragon (EIP-160/161/170): repriced multi-byte EXP loop",
+      "file": "hf_05_spurious_dragon.json"
+    },
+    {
+      "name": "hf_06_byzantium",
+      "category": "hardfork",
+      "hardfork": "BYZANTIUM",
+      "fork_era": "historical",
+      "activation_block": 4370000,
+      "key_eips": [
+        "EIP-140",
+        "EIP-196",
+        "EIP-197",
+        "EIP-198",
+        "EIP-211",
+        "EIP-214"
+      ],
+      "description": "Byzantium (EIP-140/211/214): STATICCALL + REVERT catch + RETURNDATASIZE/RETURNDATACOPY",
+      "file": "hf_06_byzantium.json"
+    },
+    {
+      "name": "hf_07_constantinople",
+      "category": "hardfork",
+      "hardfork": "CONSTANTINOPLE",
+      "fork_era": "historical",
+      "activation_block": 7280000,
+      "key_eips": [
+        "EIP-145",
+        "EIP-1014",
+        "EIP-1052",
+        "EIP-1283"
+      ],
+      "description": "Constantinople (EIP-145/1014/1052/1283): SHL/SHR/SAR, CREATE2, EXTCODEHASH & EIP-1283 SSTORE",
+      "file": "hf_07_constantinople.json"
+    },
+    {
+      "name": "hf_08_petersburg",
+      "category": "hardfork",
+      "hardfork": "PETERSBURG",
+      "fork_era": "historical",
+      "activation_block": 7280000,
+      "key_eips": [
+        "EIP-145",
+        "EIP-1014",
+        "EIP-1052",
+        "EIP-1716"
+      ],
+      "description": "Petersburg (EIP-145/1014/1052/1716): SHL/SHR/SAR, CREATE2, EXTCODEHASH without EIP-1283",
+      "file": "hf_08_petersburg.json"
+    },
+    {
+      "name": "hf_09_istanbul",
+      "category": "hardfork",
+      "hardfork": "ISTANBUL",
+      "fork_era": "historical",
+      "activation_block": 9069000,
+      "key_eips": [
+        "EIP-152",
+        "EIP-1108",
+        "EIP-1344",
+        "EIP-1884",
+        "EIP-2028",
+        "EIP-2200"
+      ],
+      "description": "Istanbul (EIP-1344/1884/2200): CHAINID, SELFBALANCE, and EIP-2200 SSTORE net metering",
+      "file": "hf_09_istanbul.json"
+    },
+    {
+      "name": "hf_10_muir_glacier",
+      "category": "hardfork",
+      "hardfork": "MUIR_GLACIER",
+      "fork_era": "historical",
+      "activation_block": 9200000,
+      "key_eips": [
+        "EIP-2384"
+      ],
+      "description": "Muir Glacier (EIP-2384): CHAINID, SELFBALANCE, and SSTORE workload at Muir Glacier",
+      "file": "hf_10_muir_glacier.json"
+    },
+    {
+      "name": "hf_11_berlin",
+      "category": "hardfork",
+      "hardfork": "BERLIN",
+      "fork_era": "historical",
+      "activation_block": 12244000,
+      "key_eips": [
+        "EIP-2565",
+        "EIP-2718",
+        "EIP-2929",
+        "EIP-2930"
+      ],
+      "description": "Berlin (EIP-2929/2930): cold vs warm SLOAD access-list state accounting",
+      "file": "hf_11_berlin.json"
+    },
+    {
+      "name": "hf_12_london",
+      "category": "hardfork",
+      "hardfork": "LONDON",
+      "fork_era": "historical",
+      "activation_block": 12965000,
+      "key_eips": [
+        "EIP-1559",
+        "EIP-3198",
+        "EIP-3529",
+        "EIP-3541"
+      ],
+      "description": "London (EIP-1559/3198/3529): BASEFEE opcode + 0->X->0 SSTORE refund-cap accounting",
+      "file": "hf_12_london.json"
+    },
+    {
+      "name": "hf_13_arrow_glacier",
+      "category": "hardfork",
+      "hardfork": "ARROW_GLACIER",
+      "fork_era": "historical",
+      "activation_block": 13773000,
+      "key_eips": [
+        "EIP-4345"
+      ],
+      "description": "Arrow Glacier (EIP-4345): BASEFEE + EIP-3529 refund workload",
+      "file": "hf_13_arrow_glacier.json"
+    },
+    {
+      "name": "hf_14_gray_glacier",
+      "category": "hardfork",
+      "hardfork": "GRAY_GLACIER",
+      "fork_era": "historical",
+      "activation_block": 15050000,
+      "key_eips": [
+        "EIP-5133"
+      ],
+      "description": "Gray Glacier (EIP-5133): BASEFEE + EIP-3529 refund workload",
+      "file": "hf_14_gray_glacier.json"
+    },
+    {
+      "name": "hf_15_merge",
+      "category": "hardfork",
+      "hardfork": "MERGE",
+      "fork_era": "historical",
+      "activation_block": 15537394,
+      "key_eips": [
+        "EIP-3675",
+        "EIP-4399"
+      ],
+      "description": "The Merge / Paris (EIP-3675/4399): PREVRANDAO entropy mixing loop",
+      "file": "hf_15_merge.json"
+    },
+    {
+      "name": "hf_16_shanghai",
+      "category": "hardfork",
+      "hardfork": "SHANGHAI",
+      "fork_era": "historical",
+      "activation_block": 17034870,
+      "key_eips": [
+        "EIP-3651",
+        "EIP-3855",
+        "EIP-3860",
+        "EIP-4895"
+      ],
+      "description": "Shanghai (EIP-3651/3855/3860): PUSH0-dense loop + warm COINBASE balance queries",
+      "file": "hf_16_shanghai.json"
+    },
+    {
+      "name": "hf_17_cancun",
+      "category": "hardfork",
+      "hardfork": "CANCUN",
+      "fork_era": "historical",
+      "activation_block": 19426587,
+      "key_eips": [
+        "EIP-1153",
+        "EIP-4788",
+        "EIP-4844",
+        "EIP-5656",
+        "EIP-6780",
+        "EIP-7516"
+      ],
+      "description": "Cancun (EIP-1153/5656/7516): TSTORE/TLOAD transient storage + MCOPY + BLOBBASEFEE",
+      "file": "hf_17_cancun.json"
+    },
+    {
+      "name": "hf_18_prague",
+      "category": "hardfork",
+      "hardfork": "PRAGUE",
+      "fork_era": "historical",
+      "activation_block": 22431084,
+      "key_eips": [
+        "EIP-2537",
+        "EIP-2935",
+        "EIP-7002",
+        "EIP-7251",
+        "EIP-7623",
+        "EIP-7702"
+      ],
+      "description": "Prague / Pectra (EIP-2537/7623/7702): BLS12-381 G1ADD precompile + 512B calldata floor",
+      "file": "hf_18_prague.json"
+    },
+    {
+      "name": "hf_19_osaka",
+      "category": "hardfork",
+      "hardfork": "OSAKA",
+      "fork_era": "current",
+      "activation_block": 23935694,
+      "key_eips": [
+        "EIP-7823",
+        "EIP-7825",
+        "EIP-7883",
+        "EIP-7939",
+        "EIP-7951"
+      ],
+      "description": "Osaka / Fusaka (Current Mainnet, EIP-7939/7825/7883/7951): CLZ opcode bit-scan stress",
+      "file": "hf_19_osaka.json"
+    },
+    {
+      "name": "hf_20_amsterdam_bal_synthetic",
+      "category": "hardfork",
+      "hardfork": "AMSTERDAM",
+      "fork_era": "future_synthetic",
+      "activation_block": null,
+      "key_eips": [
+        "EIP-2780",
+        "EIP-7843",
+        "EIP-7928",
+        "EIP-8037"
+      ],
+      "description": "Amsterdam / Glamsterdam (FUTURE, synthetic tx): BAL-style multi-slot state fanout + CLZ + TSTORE + MCOPY + Keccak",
+      "file": "hf_20_amsterdam_bal_synthetic.json"
+    },
+    {
+      "name": "hf_20b_amsterdam_state_creation",
+      "category": "hardfork",
+      "hardfork": "AMSTERDAM",
+      "fork_era": "future_synthetic",
+      "activation_block": null,
+      "key_eips": [
+        "EIP-2780",
+        "EIP-7928",
+        "EIP-8037"
+      ],
+      "description": "Amsterdam / Glamsterdam (FUTURE, synthetic tx): EIP-8037 state-creation repricing stress (CREATE2 + STATICCALL + fresh SSTORE)",
+      "file": "hf_20b_amsterdam_state_creation.json"
+    },
+    {
+      "name": "hf_21_bogota_pq_frame_synthetic",
+      "category": "hardfork",
+      "hardfork": "BOGOTA",
+      "fork_era": "future_synthetic",
+      "activation_block": null,
+      "key_eips": [
+        "EIP-8141",
+        "EIP-8250",
+        "EIP-8288"
+      ],
+      "description": "Bogotá / Hegotá (FUTURE, synthetic tx): PQ modular verify loop + transient approval + multi-frame execution",
+      "file": "hf_21_bogota_pq_frame_synthetic.json"
+    }
+  ]
+}

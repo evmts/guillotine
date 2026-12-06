@@ -1,0 +1,47 @@
+{
+  "name": "fus_20_gt_jumpi",
+  "category": "fusion_implemented",
+  "source": "guillotine:bench/diversified/fusion_implemented#fus_20_gt_jumpi",
+  "description": "Implemented fusion: GT + PUSH + JUMPI bounds check",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "implemented",
+  "fusion_group": "control_flow",
+  "pattern": "GT + PUSH2 target + JUMPI",
+  "synthetic_op": "GT_JUMPI",
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61020060015b60038160071611610014576007015b60010160038160071611610026576007015b60010160038160071611610038576007015b6001016003816007161161004a576007015b6001016003816007161161005c576007015b6001016003816007161161006e576007015b60010160038160071611610080576007015b60010160038160071611610092576007015b600101906001900390816100055790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

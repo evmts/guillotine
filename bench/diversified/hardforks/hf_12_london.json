@@ -1,0 +1,51 @@
+{
+  "name": "hf_12_london",
+  "category": "hardfork",
+  "source": "guillotine:bench/diversified/hardfork#hf_12_london",
+  "description": "London (EIP-1559/3198/3529): BASEFEE opcode + 0->X->0 SSTORE refund-cap accounting",
+  "hardfork": "LONDON",
+  "jit_eligible": true,
+  "fork_era": "historical",
+  "activation_block": 12965000,
+  "key_eips": [
+    "EIP-1559",
+    "EIP-3198",
+    "EIP-3529",
+    "EIP-3541"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x602060015b486007010162abcdef8260640155600082606401559060019003908161000457905060005260206000f3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

@@ -124,13 +124,31 @@ fn parse_bytes(s: &str) -> Bytes {
     let h = trim_hex(s);
     if h.is_empty() { Bytes::new() } else { Bytes::from(hex::decode(h).unwrap()) }
 }
-fn parse_fork(s: &str) -> Fork {
-    match s {
-        "OSAKA" => Fork::Osaka,
-        "PRAGUE" => Fork::Prague,
+fn parse_fork(s: &str) -> Option<Fork> {
+    Some(match s {
+        "FRONTIER" => Fork::Frontier,
+        "HOMESTEAD" => Fork::Homestead,
+        "DAO" => Fork::DaoFork,
+        "TANGERINE_WHISTLE" | "TANGERINE" => Fork::Tangerine,
+        "SPURIOUS_DRAGON" => Fork::SpuriousDragon,
+        "BYZANTIUM" => Fork::Byzantium,
+        "CONSTANTINOPLE" => Fork::Constantinople,
+        "PETERSBURG" => Fork::Petersburg,
+        "ISTANBUL" => Fork::Istanbul,
+        "MUIR_GLACIER" => Fork::MuirGlacier,
+        "BERLIN" => Fork::Berlin,
+        "LONDON" => Fork::London,
+        "ARROW_GLACIER" => Fork::ArrowGlacier,
+        "GRAY_GLACIER" => Fork::GrayGlacier,
+        "MERGE" | "PARIS" => Fork::Paris,
+        "SHANGHAI" => Fork::Shanghai,
         "CANCUN" => Fork::Cancun,
-        other => panic!("unsupported hardfork: {other}"),
-    }
+        "PRAGUE" => Fork::Prague,
+        "OSAKA" => Fork::Osaka,
+        "AMSTERDAM" | "GLAMSTERDAM" => Fork::Amsterdam,
+        "BOGOTA" | "HEGOTA" => Fork::Hegota,
+        _ => return None,
+    })
 }
 
 struct EmptyStore {
@@ -206,8 +224,18 @@ fn main() {
     let opts = parse_args();
     let content = fs::read_to_string(&opts.workload).expect("read workload json");
     let w: JsonWorkload = serde_json::from_str(&content).expect("parse workload json");
-    let fork = parse_fork(&w.hardfork);
+    let fork = match parse_fork(&w.hardfork) {
+        Some(f) => f,
+        None => {
+            println!(
+                "{{\"engine\":\"{}\",\"workload\":\"{}\",\"mode\":\"{}\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"{}\",\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}}",
+                opts.engine, w.name, opts.mode, w.hardfork
+            );
+            return;
+        }
+    };
     let is_cold = opts.mode == "cold";
+    let is_init = opts.mode == "init";
 
     let chain_id = parse_u64(&w.block.chain_id);
     let store: Arc<dyn Database> = Arc::new(EmptyStore { chain_id });
@@ -238,6 +266,30 @@ fn main() {
     });
 
     let mut warm_db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&w));
+
+    if is_init {
+        let warmups = opts.warmup.min(20);
+        for _ in 0..warmups {
+            let mut db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&w));
+            let vm = VM::new(env.clone(), &mut db, &tx, LevmCallTracer::disabled(), VMType::L1, &NativeCrypto, None).unwrap();
+            black_box(vm);
+        }
+        let mut samples = Vec::with_capacity(opts.max_samples);
+        let target_ns = opts.target_ms * 1_000_000;
+        let mut elapsed_ns: u64 = 0;
+        while samples.len() < opts.max_samples {
+            if samples.len() >= opts.min_samples && elapsed_ns >= target_ns { break; }
+            let mut db = GeneralizedDatabase::new_with_account_state(Arc::clone(&store), build_cache(&w));
+            let t0 = Instant::now();
+            let vm = VM::new(env.clone(), &mut db, &tx, LevmCallTracer::disabled(), VMType::L1, &NativeCrypto, None).unwrap();
+            let dt = t0.elapsed().as_nanos() as u64;
+            black_box(vm);
+            samples.push(dt);
+            elapsed_ns += dt;
+        }
+        emit_success(&opts, &w, 0, &[], warmups, &samples);
+        return;
+    }
 
     let mut run_once = |cold: bool| -> Result<(bool, u64, Vec<u8>, u64), String> {
         if cold {

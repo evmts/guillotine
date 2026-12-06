@@ -166,3 +166,20 @@ Every one of the 20 top EVM chains provides both a 7-profile ReleaseFast sweep (
 | Gnosis Chain | `100` | `bench-chain-gnosis` | `bench-chain-gnosis-bridge` | `bench/chains/gnosis/compare/` |
 | Cronos | `25` | `bench-chain-cronos` | `bench-chain-cronos-bridge` | `bench/chains/cronos/compare/` |
 | World Chain | `480` | `bench-chain-worldchain` | `bench-chain-worldchain-bridge` | `bench/chains/worldchain/compare/` |
+
+## Live Multi-Chain Real-Block & Randomized Block Replay (Tempo, Robinhood, Arbitrum, Base, Ethereum)
+
+In addition to the 7-profile synthetic sweeps above, real live blocks (with full `prestateTracer` state and receipts) can be sampled — deterministically or freshly randomized on reruns (`--random` / `--sometimes-random`) — and replayed across all peer EVMs:
+
+```sh
+# Fetch fresh random live blocks with prestate + receipts (non-overfitting)
+node bench/blocks/fetch-chain-blocks.mjs --chain tempo --count 40 --random
+node bench/blocks/fetch-chain-blocks.mjs --chain robinhood --count 40 --random
+node bench/blocks/fetch-chain-blocks.mjs --chain arbitrum --count 30 --random
+node bench/blocks/fetch-chain-blocks.mjs --chain base --count 40 --random
+node bench/blocks/fetch-chain-blocks.mjs --chain ethereum --count 15 --random
+
+# Replay captured blocks across all EVMs with 0-diff gas & output parity
+# Add --sometimes-random to probabilistically resample fresh blocks on reruns
+node bench/blocks/replay-chain-blocks.mjs --sometimes-random
+```

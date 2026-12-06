@@ -1,0 +1,47 @@
+{
+  "name": "cand_17_checked_add_u256",
+  "category": "fusion_candidate",
+  "source": "guillotine:bench/diversified/fusion_candidate#cand_17_checked_add_u256",
+  "description": "Candidate fusion: Solidity 0.8+ checked uint256 addition overflow test",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "candidate",
+  "fusion_group": "solidity_checked_math",
+  "pattern": "DUP2 DUP2 ADD DUP2 LT ISZERO",
+  "synthetic_op": null,
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61020067123456789abcdef15b61100081810181101501016110018181018110150101611002818101811015010161100381810181101501016110048181018110150101611005818101811015010161100681810181101501016110078181018110150101611008818101811015010161100981810181101501019060019003908161000c5790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

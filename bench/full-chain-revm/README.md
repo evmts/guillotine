@@ -1,0 +1,32 @@
+# Full-Chain Historical Ethereum Replay in `revm` (MANUAL-ONLY)
+
+> **DO NOT RUN AUTOMATICALLY.** Replaying the entire Ethereum mainnet history from block `0` (Frontier, July 2015) through tip (Osaka, 26.5M+ blocks, >2.7B transactions) is a rare, ultra-expensive macro benchmark intended to be triggered **strictly manually** on dedicated bare-metal hardware (`nyc-01` / `nyc-02` with local archive/Reth data).
+
+## Safety Gates
+
+1. **Dual Runtime Gate:** The binary refuses to execute unless **both** `CONFIRM_FULL_CHAIN_REPLAY=1` and `--i-know-full-chain-is-expensive` are explicitly set.
+2. **Zero Automated Triggers:** Excluded from root `Cargo.toml`, `build.zig`, and all scheduled/push CI workflows. The GitHub Actions workflow [`.github/workflows/full-chain-revm-manual.yml`](../../.github/workflows/full-chain-revm-manual.yml) uses `on: workflow_dispatch` only with an explicit text confirmation input (`YES_RUN_FULL_CHAIN`).
+3. **Resumable Checkpointing:** Writes atomic JSON checkpoints every `--checkpoint-every` blocks (default `1000`) with per-hardfork block count, tx count, gas, execution time, and parity mismatch counters so multi-day runs survive restarts.
+
+## Hardfork Schedule Covered
+
+Automatically transitions `revm::primitives::hardfork::SpecId` at canonical Ethereum mainnet activation blocks/timestamps:
+
+`FRONTIER (0)` → `HOMESTEAD (1,150,000)` → `TANGERINE_WHISTLE (2,463,000)` → `SPURIOUS_DRAGON (2,675,000)` → `BYZANTIUM (4,370,000)` → `PETERSBURG (7,280,000)` → `ISTANBUL (9,069,000)` → `BERLIN (12,244,000)` → `LONDON (12,965,000)` → `MERGE (15,537,394)` → `SHANGHAI (ts 1681338455)` → `CANCUN (ts 1710338135)` → `PRAGUE (ts 1746612311)` → `OSAKA (ts 1764798551)` → optional `AMSTERDAM` (`--amsterdam-time`).
+
+## Safe Verification (Does NOT Run Full Chain)
+
+```bash
+cargo test --manifest-path bench/full-chain-revm/Cargo.toml
+cargo run --release --manifest-path bench/full-chain-revm/Cargo.toml -- --dry-run
+```
+
+## Manual Invocation (When Ready)
+
+```bash
+CONFIRM_FULL_CHAIN_REPLAY=1 ./bench/full-chain-revm/run-manual.sh \
+  --blocks-jsonl /data/ethereum-archive/mainnet-0-tip.jsonl \
+  --start-block 0 \
+  --end-block 26600000 \
+  --checkpoint bench/full-chain-revm/checkpoint.json
+```

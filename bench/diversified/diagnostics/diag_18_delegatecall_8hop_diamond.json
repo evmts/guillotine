@@ -1,0 +1,103 @@
+{
+  "name": "diag_18_delegatecall_8hop_diamond",
+  "category": "diagnostic_calls",
+  "source": "guillotine:bench/diversified/diagnostic_calls#diag_18_delegatecall_8hop_diamond",
+  "description": "Proxy dispatch diagnostic: 32x invocations through an 8-hop DELEGATECALL diamond chain",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "diag_group": "call_frames",
+  "measure_modes": [
+    "warm"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x602060005b60205f5f5f7344444444444444444444444444444444444400005af4505f5101906001900390816100045790505f5260205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x4444444444444444444444444444444444440000",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60205f5f5f7344444444444444444444444444444444444400015af45060205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x4444444444444444444444444444444444440001",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60205f5f5f7344444444444444444444444444444444444400025af45060205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x4444444444444444444444444444444444440002",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60205f5f5f7344444444444444444444444444444444444400035af45060205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x4444444444444444444444444444444444440003",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60205f5f5f7344444444444444444444444444444444444400045af45060205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x4444444444444444444444444444444444440004",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60205f5f5f7344444444444444444444444444444444444400055af45060205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x4444444444444444444444444444444444440005",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60205f5f5f7344444444444444444444444444444444444400065af45060205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x4444444444444444444444444444444444440006",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x60205f5f5f7344444444444444444444444444444444444400075af45060205ff3",
+      "storage": []
+    },
+    {
+      "address": "0x4444444444444444444444444444444444440007",
+      "balance": "0x0",
+      "nonce": 1,
+      "code": "0x5f54600101805f555f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

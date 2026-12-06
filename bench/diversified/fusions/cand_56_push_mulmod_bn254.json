@@ -1,0 +1,47 @@
+{
+  "name": "cand_56_push_mulmod_bn254",
+  "category": "fusion_candidate",
+  "source": "guillotine:bench/diversified/fusion_candidate#cand_56_push_mulmod_bn254",
+  "description": "Candidate fusion: ZK/elliptic field modular multiplication MULMOD(a, b, BN254_P)",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "candidate",
+  "fusion_group": "arithmetic_candidate",
+  "pattern": "PUSH32 p + MULMOD",
+  "synthetic_op": null,
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x61010067123456789abcdef15b7f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd4790639e3779b9097f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd4790639e3779ba097f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd4790639e3779bb097f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd4790639e3779bc097f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd4790639e3779bd097f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd4790639e3779be097f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd4790639e3779bf097f30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd4790639e3779c0099060019003908161000c5790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

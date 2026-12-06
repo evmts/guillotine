@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-06",
+  "anti_overfitting_policy": {
+    "primary_objective": "Tier 1 Production North Star (Latest Hardfork Ethereum & Multi-Chain Real Blocks + Foundry + Reth)",
+    "randomized_rerun_policy": "Block replay benchmarks support --random and --probabilistic-refresh to sample fresh out-of-sample mainnet/L2 blocks and PRNG-seeded synthetic blocks on reruns so caches, PGO/BOLT, and JIT thresholds cannot overfit to pinned windows.",
+    "candidate_fusion_ratio_target": ">= 3.0x unfused candidate patterns vs implemented fusions, tested head-to-head against all peer EVMs.",
+    "manual_only_suites": ["full-chain-revm"]
+  },
+  "tiers": [
+    {
+      "tier": 1,
+      "id": "tier1-north-star",
+      "name": "Tier 1 — Production North Star",
+      "weight": "primary",
+      "summary": "What matters most: latest-hardfork Ethereum mainnet & multi-chain real blocks (including fresh randomized windows), plus end-to-end Foundry and Reth host integration.",
+      "chapters": [
+        { "id": "blocks-1000", "label": "Latest Hardfork Ethereum Mainnet Blocks (1,000-Block Osaka + Randomized Windows)" },
+        { "id": "chain-blocks", "label": "Multi-Chain Real Blocks (Tempo, Robinhood, Arbitrum, Base, Randomized Mainnet)" },
+        { "id": "foundry", "label": "Foundry (`forge test`) End-to-End Integration" },
+        { "id": "reth", "label": "Reth Execution Client Integration (Full State Root)" },
+        { "id": "chains", "label": "Top-20 EVM Chains Production Matrix" }
+      ]
+    },
+    {
+      "tier": 2,
+      "id": "tier2-generalization",
+      "name": "Tier 2 — Generalization & Anti-Overfitting Breadth",
+      "weight": "secondary",
+      "summary": "Prevents overfitting to one hardfork, static block window, architecture, or workload family. Includes every historical & future hardfork, synthetic random blocks, cross-EVM application suites, and the manual-only full-chain revm replay harness.",
+      "chapters": [
+        { "id": "hardforks", "label": "All 21 Ethereum Hardforks + Future Synthetic Txs (Amsterdam / Bogota)" },
+        { "id": "suite-45", "label": "45-Workload Cross-EVM & JIT Suite" },
+        { "id": "criterion", "label": "Upstream Alloy evm2 Criterion Suite" },
+        { "id": "multicore", "label": "16-Thread Multicore & Block-STM" },
+        { "id": "arm64", "label": "Apple Silicon ARM64" },
+        { "id": "wasm", "label": "Browser / Edge WASM" },
+        { "id": "tevm-bun", "label": "Tevm / Bun JS Runtime" },
+        { "id": "l2-remade", "label": "L2 & OP Stack" },
+        { "id": "third-party", "label": "Third-Party Suites" },
+        { "id": "ecosystem", "label": "Adversarial & DoS Workloads" },
+        { "id": "mini-size", "label": "Binary & Wire Size" },
+        { "id": "full-chain-revm", "label": "Full-Chain Historical Replay in revm (Manual-Only)" }
+      ]
+    },
+    {
+      "tier": 3,
+      "id": "tier3-diagnostic",
+      "name": "Tier 3 — Diagnostic, Fusion Discovery & Micro-Optimization",
+      "weight": "diagnostic",
+      "summary": "Microscopes for finding bottlenecks and future optimization candidates without benchmark maxing: 21 implemented fusions vs 75+ unfused Solidity/Yul candidate fusions across all EVMs, serverless from-scratch cold initialization, and 27+ one-off single-subsystem diagnostics.",
+      "chapters": [
+        { "id": "fusions", "label": "Fusion vs. Candidate-Fusion Discovery Matrix (vs. All EVMs)" },
+        { "id": "diagnostics", "label": "Serverless Cold-Init & One-Off Subsystem Diagnostics (vs. All EVMs)" },
+        { "id": "debug-lab", "label": "Debug Observatory, Bytecode Diff & AI Why" }
+      ]
+    }
+  ]
+}

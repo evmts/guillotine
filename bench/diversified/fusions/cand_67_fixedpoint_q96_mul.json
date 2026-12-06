@@ -1,0 +1,47 @@
+{
+  "name": "cand_67_fixedpoint_q96_mul",
+  "category": "fusion_candidate",
+  "source": "guillotine:bench/diversified/fusion_candidate#cand_67_fixedpoint_q96_mul",
+  "description": "Candidate fusion: Uniswap V3 Q96 fixed-point multiply-shift ((a * b) >> 96)",
+  "hardfork": "OSAKA",
+  "jit_eligible": true,
+  "fusion_status": "candidate",
+  "fusion_group": "defi_math",
+  "pattern": "MUL + PUSH1 96 + SHR",
+  "synthetic_op": null,
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x6102006c010000000000000000000000005b6c010000000000000000000000110260601c6c01000000000000000000000000176c010000000000000000000000110260601c6c01000000000000000000000000176c010000000000000000000000110260601c6c01000000000000000000000000176c010000000000000000000000110260601c6c01000000000000000000000000176c010000000000000000000000110260601c6c01000000000000000000000000176c010000000000000000000000110260601c6c01000000000000000000000000176c010000000000000000000000110260601c6c01000000000000000000000000176c010000000000000000000000110260601c6c0100000000000000000000000017906001900390816100115790505f5260205ff3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "name": "hf_05_spurious_dragon",
+  "category": "hardfork",
+  "source": "guillotine:bench/diversified/hardfork#hf_05_spurious_dragon",
+  "description": "Spurious Dragon (EIP-160/161/170): repriced multi-byte EXP loop",
+  "hardfork": "SPURIOUS_DRAGON",
+  "jit_eligible": true,
+  "fork_era": "historical",
+  "activation_block": 2675000,
+  "key_eips": [
+    "EIP-155",
+    "EIP-160",
+    "EIP-161",
+    "EIP-170"
+  ],
+  "block": {
+    "number": "0x1945000",
+    "timestamp": "0x69345000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "basefee": "0x0",
+    "prevrandao": "0x0000000000000000000000000000000000000000000000000000000000000042",
+    "gas_limit": "0x7fffffffffffffff",
+    "chain_id": "0x1"
+  },
+  "accounts": [
+    {
+      "address": "0x1111111111111111111111111111111111111111",
+      "balance": "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": 0,
+      "code": "0x",
+      "storage": []
+    },
+    {
+      "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+      "balance": "0x1000000000000000000",
+      "nonce": 1,
+      "code": "0x604060015b81620100010160030a189060019003908161000457905060005260206000f3",
+      "storage": []
+    }
+  ],
+  "tx": {
+    "caller": "0x1111111111111111111111111111111111111111",
+    "to": "0xcccccccccccccccccccccccccccccccccccccccc",
+    "value": "0x0",
+    "input": "0x",
+    "gas_limit": "0x1000000",
+    "gas_price": "0x0",
+    "nonce": 0,
+    "access_list": []
+  }
+}

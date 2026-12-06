@@ -81,16 +81,50 @@ func (db *gevmMemDB) HasStorage(addr types.Address) (bool, error) {
 }
 func (db *gevmMemDB) BlockHash(number uint64) (types.B256, error) { return types.B256{}, nil }
 
-func gevmFork(s string) spec.ForkID {
+func gevmFork(s string) (spec.ForkID, bool) {
 	switch s {
-	case "OSAKA":
-		return spec.Osaka
-	case "PRAGUE":
-		return spec.Prague
+	case "FRONTIER":
+		return spec.Frontier, true
+	case "HOMESTEAD":
+		return spec.Homestead, true
+	case "DAO":
+		return spec.DaoFork, true
+	case "TANGERINE_WHISTLE", "TANGERINE":
+		return spec.Tangerine, true
+	case "SPURIOUS_DRAGON":
+		return spec.SpuriousDragon, true
+	case "BYZANTIUM":
+		return spec.Byzantium, true
+	case "CONSTANTINOPLE":
+		return spec.Constantinople, true
+	case "PETERSBURG":
+		return spec.Petersburg, true
+	case "ISTANBUL":
+		return spec.Istanbul, true
+	case "MUIR_GLACIER":
+		return spec.MuirGlacier, true
+	case "BERLIN":
+		return spec.Berlin, true
+	case "LONDON":
+		return spec.London, true
+	case "ARROW_GLACIER":
+		return spec.ArrowGlacier, true
+	case "GRAY_GLACIER":
+		return spec.GrayGlacier, true
+	case "MERGE", "PARIS":
+		return spec.Merge, true
+	case "SHANGHAI":
+		return spec.Shanghai, true
 	case "CANCUN":
-		return spec.Cancun
+		return spec.Cancun, true
+	case "PRAGUE":
+		return spec.Prague, true
+	case "OSAKA":
+		return spec.Osaka, true
+	case "AMSTERDAM", "GLAMSTERDAM":
+		return spec.Amsterdam, true
 	default:
-		panic("unsupported fork: " + s)
+		return 0, false
 	}
 }
 
@@ -105,7 +139,11 @@ func main() {
 	flag.Parse()
 
 	w := common.LoadWorkload(*workloadPath)
-	fork := gevmFork(w.Hardfork)
+	fork, ok := gevmFork(w.Hardfork)
+	if !ok {
+		fmt.Printf("{\"engine\":\"gevm\",\"workload\":\"%s\",\"mode\":\"%s\",\"status\":\"unsupported_hardfork\",\"hardfork\":\"%s\",\"success\":false,\"gas_used\":0,\"reason\":\"unsupported hardfork\"}\n", w.Name, *mode, w.Hardfork)
+		return
+	}
 	prev := common.ParseHexU256(w.Block.Prevrandao)
 	block := host.BlockEnv{
 		Beneficiary: parseGevmAddr(w.Block.Coinbase),
@@ -129,11 +167,19 @@ func main() {
 	}
 	warmDB := newGevmMemDB(w)
 	isCold := *mode == "cold"
+	isInit := *mode == "init"
 
 	runOnce := func() (bool, uint64, []byte, int64, string) {
 		db := warmDB
-		if isCold {
+		if isCold || isInit {
 			db = newGevmMemDB(w)
+		}
+		if isInit {
+			start := time.Now()
+			evm := host.NewEvm(db, fork, block, cfg)
+			dt := time.Since(start).Nanoseconds()
+			evm.ReleaseEvm()
+			return true, 0, nil, dt, ""
 		}
 		var start time.Time
 		if isCold {
