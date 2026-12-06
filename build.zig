@@ -1114,6 +1114,12 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .evm = modules.evm_mod,
             .optimize = .fast,
+            .blocks = .{
+                .emit_relocs = b.option(bool, "bench-emit-relocs", "Link guillotine-bench-blocks with --emit-relocs (llvm-bolt input)") orelse false,
+                .object = if (b.option([]const u8, "bench-blocks-object", "Link guillotine-bench-blocks from this prebuilt object instead of Zig sources")) |path| .{ .cwd_relative = path } else null,
+                .profile_runtime = if (b.option([]const u8, "bench-profile-runtime", "libclang_rt.profile.a for a -fprofile-generate bench-blocks object")) |path| .{ .cwd_relative = path } else null,
+                .keccak_cache = b.option(bool, "bench-keccak-cache", "Enable EvmConfig.enable_keccak_cache in guillotine-bench-blocks") orelse false,
+            },
         });
     }
 

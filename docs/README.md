@@ -98,6 +98,7 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Deep dive into native JIT architecture (ARM64 + x86_64) | [performance/JIT-ARCHITECTURE.md](./performance/JIT-ARCHITECTURE.md) |
 | Deep dive into opt-in parallel block execution (Block-STM) | [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
 | Deep dive into dispatch | [performance/DISPATCH.md](./performance/DISPATCH.md) |
+| Build with LLVM PGO and BOLT | [performance/PGO-BOLT.md](./performance/PGO-BOLT.md) |
 | Understand opcode fusion | [performance/SYNTHETIC-OPCODES.md](./performance/SYNTHETIC-OPCODES.md) |
 | Read the standalone reference EVM | [evmts/guillotine-mini](https://github.com/evmts/guillotine-mini) (separate repository) |
 

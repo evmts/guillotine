@@ -11,6 +11,23 @@ pub const Options = struct {
     gas_limit: ?u64 = null,
     directory: ?std.Build.LazyPath = null,
     repository: ?std.Build.LazyPath = null,
+    /// PGO/BOLT hooks for `guillotine-bench-blocks` (`scripts/build-pgo-bolt.sh`).
+    blocks: BlocksOptions = .{},
+};
+
+/// Hooks that let an external LLVM toolchain rebuild `guillotine-bench-blocks`
+/// with profile-guided optimization and BOLT. Zig has no `-fprofile-use`, so
+/// the pipeline compiles Zig's unoptimized LLVM bitcode with `clang` and hands
+/// the object back for Zig to link against the same native libraries.
+pub const BlocksOptions = struct {
+    /// Link with `--emit-relocs`, which `llvm-bolt` needs to move functions.
+    emit_relocs: bool = false,
+    /// Link this object instead of compiling the Zig sources.
+    object: ?std.Build.LazyPath = null,
+    /// `libclang_rt.profile.a` for an object built with `-fprofile-generate`.
+    profile_runtime: ?std.Build.LazyPath = null,
+    /// Build the replay with `EvmConfig.enable_keccak_cache`.
+    keccak_cache: bool = false,
 };
 
 pub const Steps = struct {
@@ -105,9 +122,20 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (evm.import_table.get("voltaire")) |voltaire_mod| {
         blocks_mod.addImport("voltaire", voltaire_mod);
     }
-    const blocks_exe = b.addExecutable(.{ .name = "guillotine-bench-blocks", .root_module = blocks_mod, .use_llvm = true });
+    const blocks_config = b.addOptions();
+    blocks_config.addOption(bool, "keccak_cache", options.blocks.keccak_cache);
+    blocks_mod.addImport("blocks_options", blocks_config.createModule());
+    const blocks_exe = b.addExecutable(.{
+        .name = "guillotine-bench-blocks",
+        .root_module = if (options.blocks.object) |object| objectModule(b, blocks_mod, object, options.blocks.profile_runtime) else blocks_mod,
+        .use_llvm = true,
+    });
     blocks_exe.root_module.link_libc = true;
     if (options.target.result.os.tag == .linux) blocks_exe.root_module.linkSystemLibrary("unwind", .{});
+    blocks_exe.link_emit_relocs = options.blocks.emit_relocs;
+    // Clang's driver forces this symbol so the linker keeps the runtime's
+    // constructor, which registers the at-exit profile writer.
+    if (options.blocks.profile_runtime != null) blocks_exe.forceUndefinedSymbol("__llvm_profile_runtime");
     const blocks_run = b.addRunArtifact(blocks_exe);
     blocks_run.setCwd(repository);
     blocks_run.has_side_effects = true;
@@ -684,6 +712,23 @@ fn optimized(b: *std.Build, source: *std.Build.Module, mode: std.builtin.Optimiz
     var imports = source.import_table.iterator();
     while (imports.next()) |entry| copy.addImport(entry.key_ptr.*, optimized(b, entry.value_ptr.*, mode, archive, copies));
     return copy;
+}
+
+/// A module with no Zig source: `object` plus every native library that the
+/// module graph of `source` links. Compiled Zig code lives in `object`; C and
+/// Rust dependencies still come from the build graph, so the link line cannot
+/// drift from the stock build.
+fn objectModule(b: *std.Build, source: *std.Build.Module, object: std.Build.LazyPath, profile_runtime: ?std.Build.LazyPath) *std.Build.Module {
+    const module = b.createModule(.{ .target = source.resolved_target, .optimize = source.optimize });
+    module.addObjectFile(object);
+    if (profile_runtime) |runtime| module.addObjectFile(runtime);
+    for (source.getGraph().modules) |dependency| {
+        for (dependency.link_objects.items) |link| switch (link) {
+            .static_path, .other_step, .system_lib => module.link_objects.append(b.allocator, link) catch @panic("out of memory copying benchmark links"),
+            .assembly_file, .c_source_file, .c_source_files, .win32_resource_file => @panic("bench-blocks object link does not rebuild C sources attached to modules"),
+        };
+    }
+    return module;
 }
 
 /// Own the crypto producer here so the three-line root integration does not

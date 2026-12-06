@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### PGO and BOLT build pipeline
+
+- **`scripts/build-pgo-bolt.sh` (Linux):** rebuilds `guillotine-bench-blocks` with LLVM `-O3 -fprofile-use` and `llvm-bolt`, trained out of sample. Zig 0.17.1 has no `-fprofile-use`, so the script compiles Zig's unoptimized LLVM bitcode with an external `clang` and Zig links the object. It fails unless every binary reproduces every training-bundle receipt with and without `--jit`.
+- **Measured (AMD EPYC 7443P, one core, 1,000 mainnet blocks `26,498,000`–`26,498,999`, `298,346 / 298,346` receipt parity, profile from the 100 preceding blocks):** interpreter cold replay `12,330 ms` → `11,496 ms` (`-6.8%`), fully cached `11,785 ms` → `11,063 ms` (`-6.1%`); Tier 2 JIT cold `11,407 ms` → `10,995 ms` (`-3.6%`), fully cached `10,656 ms` → `9,946 ms` (`-6.7%`). With `-Dbench-keccak-cache=true` the interpreter cold replay is `10,607 ms` (`-14.0%`). See [docs/performance/PGO-BOLT.md](docs/performance/PGO-BOLT.md) for method and noise.
+- **New `guillotine-bench-blocks` build options (all off by default):** `-Dbench-emit-relocs`, `-Dbench-blocks-object=<file.o>`, `-Dbench-profile-runtime=<libclang_rt.profile.a>`, `-Dbench-keccak-cache`.
+- **`scripts/bolt-sanitize-symbols.py`:** rewrites `.cold` / `.warm` inside Zig symbol names so `llvm-bolt` does not mistake them for split-function fragments.
+
 ### Performance & Architecture (Three-Tier Adaptive Execution)
 
 Measured at commit `e2a19f64` (`ReleaseFast`, 3 interleaved alternating rounds, 0-tolerance gas + byte-for-byte output differential parity, `66,652 / 66,652` EEST across all 14 forks with fusions on and off, and `29,560 / 29,560` 100-block receipt parity — beating every competing EVM by `>= 5%` across all `129 / 129` comparable rows on Apple M3 Max and Linux x86_64):

@@ -436,6 +436,7 @@ Detailed documentation is available in `docs/` and repo root:
   - [PRECOMPILES-AND-STATE.md](docs/performance/PRECOMPILES-AND-STATE.md) - Fast native precompiles, `STATICCALL`, 21k transfers & account→schedule cache
   - [JIT-ARCHITECTURE.md](docs/performance/JIT-ARCHITECTURE.md) - Register-allocated AArch64 + x86_64 JIT compiler, Ski-Rental admission & `Evm` integration
   - [PARALLEL-BLOCK-EXECUTION.md](docs/performance/PARALLEL-BLOCK-EXECUTION.md) - Opt-in deterministic Block-STM parallel block replay
+  - [PGO-BOLT.md](docs/performance/PGO-BOLT.md) - Out-of-sample LLVM PGO + BOLT build of `guillotine-bench-blocks` (`scripts/build-pgo-bolt.sh`)
 - **[bench/site/METHODOLOGY.md](bench/site/METHODOLOGY.md)** - 3-regime 1000-block & Ultra-Realistic benchmark methodology
 - **[verify/lean/GuillotineEthLib/AUDIT.md](verify/lean/GuillotineEthLib/AUDIT.md)** - Reviewer guide for the Zean → `ethereum/EthLib` refinement proofs
 - **[evmts/guillotine-mini](https://github.com/evmts/guillotine-mini)** - Standalone reference EVM (the in-repo differential oracle lives in [src/tracer/minimal_evm.zig](src/tracer/minimal_evm.zig))

@@ -91,3 +91,7 @@ $ ./zig-out/bin/guillotine-bench-tier3 --iterations 15
 `guillotine-bench-tier3` runs the contract workloads on Tier 1, Tier 2 and Tier 3 at each pipeline and prints the first call, the median call and the compile cost. Results and the adoption decision are in [src/jit/tier3/README.md](../../src/jit/tier3/README.md).
 
 A default `node bench/blocks/run-all.mjs` reports a missing evm2 variant as unavailable, like any other engine. `node bench/blocks/run-all.mjs --engines evm2,evm2-nightly` runs the evm2 pair only and exits 1 unless both variants pass. It verifies the bundle SHA-256 and both runners verify each receipt's transaction status and gas. Each variant uses a separately built executable in `bench/blocks/bin/` with its own compiler and dispatch receipt. The command writes the leaderboard and adjacent evm2 time columns to Markdown, HTML and JSON under `bench/blocks/results/`. Use `--output-dir` to save a separate run.
+
+## PGO and BOLT build
+
+`scripts/build-pgo-bolt.sh --train <bundle.json> --llvm <LLVM bin dir>` rebuilds `guillotine-bench-blocks` with LLVM profile-guided optimization and BOLT on Linux. Train on blocks you do not time, for example `--start 26497900 --count 100`. [docs/performance/PGO-BOLT.md](../../docs/performance/PGO-BOLT.md) has the pipeline, the measured gain and the build options (`-Dbench-emit-relocs`, `-Dbench-blocks-object`, `-Dbench-profile-runtime`, `-Dbench-keccak-cache`).

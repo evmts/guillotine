@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const evm = @import("guillotine");
 const voltaire = @import("voltaire");
+const blocks_options = @import("blocks_options");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -18,6 +19,7 @@ pub const EvmConfig = evm.EvmConfig{
     .eips = .{ .hardfork = .OSAKA },
     .enable_fusion = true,
     .fusion_profile = evm.getBuildConfig().fusion_profile,
+    .enable_keccak_cache = blocks_options.keccak_cache,
     .track_state_dump = false,
     .dispatch_cache_entries = 24576,
     .dispatch_cache_bytes = 1024 * 1024 * 1024,
