@@ -215,6 +215,9 @@ pub const ARB_AGGREGATOR_ADDRESS: Address = Address.fromU256(0x6d);
 pub const ARB_RETRYABLE_TX_ADDRESS: Address = Address.fromU256(0x6e);
 pub const ARB_STATISTICS_ADDRESS: Address = Address.fromU256(0x6f);
 
+/// Nitro RPC intercepts calls to this virtual address before on-chain EVM execution.
+pub const NODE_INTERFACE_RPC_ADDRESS: Address = Address.fromU256(0xc8);
+
 /// Nitro default batch poster / sequencer aggregator address (`0xA4B0...sequencer`).
 pub const BATCH_POSTER_ADDRESS: Address =
     Address.fromU256(0xA4B000000000000000000073657175656e636572);

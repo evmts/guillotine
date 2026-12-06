@@ -1115,6 +1115,7 @@ Every single production Zig allocation, reallocation, container growth, OS virtu
 | `src/chains/flare/host.zig` | `FlareHost.native` | `alloc:1, dupe:1` | [TEST] `src/chains/flare/host.zig`; [ARG] | Gateway and asset outputs lives in the VM call arena until copied into a receipt or reclaimed during reset. |
 | `src/chains/flare/host.zig` | `FlareHost.executeWithPredicates` | `ArenaAllocator:1, alloc:2, deinit:2` | [TEST] `src/chains/flare/host.zig`; [FUZZ] `test/fuzz/chains/flare_fuzz.zig`; [ARG] | The transaction arena releases predicates and keys after dispatcher removal. Errors release the receipt before rollback. |
 
+| `lib/nitro-brotli/encoder.zig` | `compressedSize` | `alloc:1, free:1` | [TEST] `src/chains/robinhood/fees.zig`; [ARG] | Checks the output bound before allocating scratch. The caller’s allocator frees scratch on every exit. Brotli owns its internal allocations and destroys them with the encoder, including on compression failure. Only the byte count escapes. |
 <!-- MEMORY_AUDIT_REGISTRY_END -->
 
 ---

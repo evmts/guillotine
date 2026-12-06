@@ -442,6 +442,51 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     const tempo_bridge_step = b.step("bench-chain-tempo-bridge", "Build libguillotine_tempo_bench shared library for cross-EVM comparison");
     tempo_bridge_step.dependOn(&b.addInstallArtifact(tempo_bridge_lib, .{}).step);
 
+    const rh_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/robinhood/bench_robinhood.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    rh_bench_mod.addImport("evm", evm);
+    rh_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        rh_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const rh_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-robinhood",
+        .root_module = rh_bench_mod,
+        .use_llvm = true,
+    });
+    rh_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) rh_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const rh_bench_run = b.addRunArtifact(rh_bench_exe);
+    rh_bench_run.setCwd(repository);
+    rh_bench_run.has_side_effects = true;
+    rh_bench_run.addPassthruArgs();
+    const rh_bench_step = b.step("bench-chain-robinhood", "Run Robinhood Chain multi-config benchmark (ReleaseFast)");
+    rh_bench_step.dependOn(&rh_bench_run.step);
+    chains_bench_step.dependOn(&rh_bench_run.step);
+
+    const rh_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/robinhood/guillotine_robinhood_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    rh_bridge_mod.addImport("evm", evm);
+    rh_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        rh_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const rh_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_robinhood_bench",
+        .linkage = .dynamic,
+        .root_module = rh_bridge_mod,
+        .use_llvm = true,
+    });
+    rh_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) rh_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const rh_bridge_step = b.step("bench-chain-robinhood-bridge", "Build libguillotine_robinhood_bench shared library for cross-EVM comparison");
+    rh_bridge_step.dependOn(&b.addInstallArtifact(rh_bridge_lib, .{}).step);
     const hyper_bench_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/hyperevm/bench_hyperevm.zig"),
         .target = options.target,

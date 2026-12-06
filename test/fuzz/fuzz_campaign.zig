@@ -253,6 +253,15 @@ const chain_targets = blk: {
             .{ .name = "chain_mantle_differential", .weight = 5, .max_len = 64, .func = chains_fuzz.mantle.differential },
         });
     }
+    if (chainEnabled("robinhood")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_robinhood_arbsys", .weight = 7, .max_len = 12, .func = chains_fuzz.robinhood.fuzzArbSys },
+            .{ .name = "chain_robinhood_envelope", .weight = 4, .max_len = 512, .func = chains_fuzz.robinhood.fuzzEnvelope },
+            .{ .name = "chain_robinhood_poster", .weight = 5, .max_len = 72, .func = chains_fuzz.robinhood.fuzzPosterGas },
+            .{ .name = "chain_robinhood_constraints", .weight = 5, .max_len = 128, .func = chains_fuzz.robinhood.fuzzPricingConstraints },
+            .{ .name = "chain_robinhood_credits", .weight = 5, .max_len = 81, .func = chains_fuzz.robinhood.fuzzFeeCredits },
+        });
+    }
     if (chainEnabled("polygon")) {
         add(&buf, &n, &.{
             .{ .name = "chain_polygon_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHardforksAndBurntContract },

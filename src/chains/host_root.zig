@@ -6,6 +6,7 @@ pub const host_common = @import("host_common.zig");
 pub const gnosis = @import("gnosis/host.zig");
 pub const cronos = @import("cronos/host.zig");
 pub const mantle = @import("mantle/host.zig");
+pub const robinhood = @import("robinhood/host.zig");
 pub const polygon = @import("polygon/host.zig");
 pub const hyperevm = @import("hyperevm/host.zig");
 const hyperevm_e2e = @import("hyperevm/host_e2e.zig");
@@ -27,6 +28,7 @@ test {
     _ = tx_types;
     _ = host_common;
     _ = mantle;
+    _ = robinhood;
     _ = polygon;
     _ = hyperevm;
     _ = hyperevm_e2e;

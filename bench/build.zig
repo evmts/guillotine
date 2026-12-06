@@ -21,6 +21,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    evm.addImport("nitro_brotli", root.module("nitro_brotli"));
     evm.addImport("build_options", flags.createModule());
     evm.addImport("voltaire", voltaire.module("voltaire"));
     evm.addImport("crypto", voltaire.module("crypto"));

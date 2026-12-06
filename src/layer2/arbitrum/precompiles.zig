@@ -225,3 +225,9 @@ test "buildRuntimeOverrides routes every precompile through RuntimePrecompileOve
     try testing.expectEqual(@as(usize, 1), staticOverrides(MockStaticOverride, .arbos_31_bianca).len);
     try testing.expectEqual(@as(usize, 1), staticOverrides(MockStaticOverride, .arbos_40_callisto).len);
 }
+
+test "Robinhood Chain NodeInterface is reachable exclusively through Nitro RPC" {
+    const rpc = chain_config.NODE_INTERFACE_RPC_ADDRESS;
+    try std.testing.expectEqual(@as(u256, 0xc8), rpc.toU256());
+    try std.testing.expect(!isArbitrumPrecompile(rpc));
+}

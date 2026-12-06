@@ -206,13 +206,43 @@ const ONE_IN_BIPS: u64 = 10_000;
 /// Taylor polynomial of `e^(value / 10000)` in basis points, evaluated by Horner's rule.
 pub fn approxExpBasisPoints(value: u64, accuracy: u64) u64 {
     if (accuracy == 0) return ONE_IN_BIPS;
-    var res: u128 = @as(u128, ONE_IN_BIPS) + @as(u128, value / accuracy);
+    var res: u64 = ONE_IN_BIPS +| (value / accuracy);
     var i: u64 = accuracy - 1;
     while (i > 0) : (i -= 1) {
-        const denom: u128 = @as(u128, i) * ONE_IN_BIPS;
-        res = @as(u128, ONE_IN_BIPS) +| (res *| value) / denom;
+        const denom = @as(u128, i) * ONE_IN_BIPS;
+        res = ONE_IN_BIPS + @as(u64, @intCast((res *| value) / denom));
     }
-    return std.math.cast(u64, res) orelse std.math.maxInt(u64);
+    return @min(res, std.math.maxInt(i64));
+}
+
+/// One owner-configured single-resource gas constraint (ArbOS 50+).
+pub const GasConstraint = struct {
+    target: u64,
+    window: u64,
+    backlog: u64,
+
+    /// Backlog after Nitro pays off elapsed whole seconds at startBlock.
+    pub fn drained(self: GasConstraint, elapsed: u64) u64 {
+        return self.backlog -| (self.target *| elapsed);
+    }
+};
+
+/// Nitro's single-resource constraint pricer. Each constraint rounds its own exponent
+/// to signed basis points before summation. A nonempty constraint set selects this model.
+pub fn constrainedBaseFee(constraints: []const GasConstraint, elapsed: u64, minimum: u256) !u256 {
+    if (constraints.len == 0) return error.EmptyGasConstraints;
+    const limit: u64 = std.math.maxInt(i64);
+    var exponent: u64 = 0;
+    for (constraints) |constraint| {
+        const divisor = @min(limit, constraint.target *| constraint.window);
+        if (divisor == 0) return error.InvalidGasConstraint;
+        const numerator = @min(limit, constraint.drained(elapsed) *| ONE_IN_BIPS);
+        exponent = @min(limit, exponent +| (numerator / divisor));
+    }
+    const factor = approxExpBasisPoints(exponent, 4);
+    const fee = @as(u512, minimum) * factor / ONE_IN_BIPS;
+    // Nitro SetBaseFeeWei stores a saturated unsigned 256-bit value.
+    return @intCast(@min(fee, std.math.maxInt(u256)));
 }
 
 /// Record compute gas a transaction used (Nitro `AddToGasPool(-gas)`): it joins the backlog.
@@ -324,4 +354,27 @@ test "updatePricingModel matches Nitro's exponential backlog formula" {
     updatePricingModel(&state, 1_000_000);
     try testing.expectEqual(@as(u64, 0), state.gas_backlog);
     try testing.expectEqual(@as(u64, 10_000), approxExpBasisPoints(0, 4));
+}
+
+test "Robinhood Chain Nitro single-resource constraints match consecutive mainnet prices" {
+    // End state of 131353396. startBlock in 131353397 has zero elapsed seconds;
+    // the resulting next price is the header baseFeePerGas of 131353398.
+    const limits = [_]GasConstraint{
+        .{ .target = 60_000_000, .window = 15, .backlog = 1_043_323 },
+        .{ .target = 15_000_000, .window = 86_400, .backlog = 1_043_323 },
+    };
+    try testing.expectEqual(@as(u256, 20_022_000), try constrainedBaseFee(&limits, 0, 20_000_000));
+    try testing.expectEqual(@as(u256, 20_000_000), try constrainedBaseFee(&limits, 1, 20_000_000));
+    try testing.expectError(error.EmptyGasConstraints, constrainedBaseFee(&.{}, 1, 1));
+    try testing.expectError(error.InvalidGasConstraint, constrainedBaseFee(&.{
+        .{ .target = 0, .window = 1, .backlog = 5 },
+    }, 1, 1));
+}
+
+test "Robinhood Chain Nitro exponent saturates the multiplication before division" {
+    const limit = std.math.maxInt(i64);
+    try testing.expectEqual(@as(u64, 10_000 + std.math.maxInt(u64) / 10_000), approxExpBasisPoints(limit, 4));
+    try testing.expectEqual(@as(u256, std.math.maxInt(u256)), try constrainedBaseFee(&.{
+        .{ .target = 1, .window = 1, .backlog = limit },
+    }, 0, std.math.maxInt(u256)));
 }

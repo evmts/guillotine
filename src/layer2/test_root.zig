@@ -29,6 +29,7 @@ comptime {
     _ = @import("arbitrum/chain_config.zig");
     _ = @import("arbitrum/abi.zig");
     _ = @import("arbitrum/arbos_state.zig");
+    _ = @import("arbitrum/storage_layout.zig");
     _ = @import("arbitrum/gas_model.zig");
     _ = @import("arbitrum/precompiles.zig");
     _ = @import("arbitrum/precompiles_sys.zig");

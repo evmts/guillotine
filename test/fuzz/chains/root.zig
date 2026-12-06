@@ -4,6 +4,7 @@ pub const gnosis = @import("gnosis_fuzz.zig");
 pub const cronos_fuzz = @import("cronos_fuzz.zig");
 pub const mantle = @import("mantle_fuzz.zig");
 pub const polygon_fuzz = @import("polygon_fuzz.zig");
+pub const robinhood = @import("robinhood_fuzz.zig");
 pub const hyperevm_fuzz = @import("hyperevm_fuzz.zig");
 pub const avalanche_fuzz = @import("avalanche_fuzz.zig");
 pub const flare_fuzz = @import("flare_fuzz.zig");
@@ -18,6 +19,7 @@ pub const op_mainnet_fuzz = @import("op_mainnet_fuzz.zig");
 test {
     _ = mantle;
     _ = polygon_fuzz;
+    _ = robinhood;
     _ = hyperevm_fuzz;
     _ = avalanche_fuzz;
     _ = flare_fuzz;

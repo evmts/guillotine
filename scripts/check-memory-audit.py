@@ -60,6 +60,7 @@ ZIG_SCAN_DIRS = (
 )
 ZIG_SCAN_FILES = (
     "lib/foundry-compilers/compiler.zig",
+    "lib/nitro-brotli/encoder.zig",
 )
 
 # Rust FFI files whose `extern "C" fn` exports must be audited in MEMORY.md.

@@ -27,6 +27,10 @@ comptime {
     _ = @import("flare/fees.zig");
     _ = @import("flare/eip1559.zig");
     _ = @import("flare/precompiles.zig");
+    _ = @import("robinhood/config.zig");
+    _ = @import("robinhood/mod.zig");
+    _ = @import("robinhood/fees.zig");
+    _ = @import("robinhood/hardforks.zig");
     _ = @import("avalanche/mod.zig");
     _ = @import("avalanche/hardforks.zig");
     _ = @import("avalanche/acp176.zig");

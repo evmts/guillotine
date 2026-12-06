@@ -2,6 +2,7 @@
 pub const chain_config = @import("chain_config.zig");
 pub const abi = @import("abi.zig");
 pub const arbos_state = @import("arbos_state.zig");
+pub const storage_layout = @import("storage_layout.zig");
 pub const gas_model = @import("gas_model.zig");
 pub const precompiles = @import("precompiles.zig");
 pub const precompiles_sys = @import("precompiles_sys.zig");

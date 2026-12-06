@@ -75,6 +75,9 @@ pub fn build(b: *std.Build) void {
     if (strip_debug) |strip| {
         modules.exe_mod.strip = strip;
     }
+    const encoder = @import("lib/nitro-brotli/build.zig").module(b, target, optimize);
+    modules.evm_mod.addImport("nitro_brotli", encoder);
+    modules.lib_mod.addImport("nitro_brotli", encoder);
     if (llvm_link) |link| link.apply(modules.evm_mod);
 
     // Test configuration options
@@ -244,6 +247,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .strip = strip_debug,
     });
+    unit_tests_mod.addImport("nitro_brotli", encoder);
     unit_tests_mod.addImport("voltaire", modules.primitives_mod);
     unit_tests_mod.addImport("crypto", modules.crypto_mod);
     unit_tests_mod.addImport("precompiles", modules.precompiles_mod);
@@ -1037,6 +1041,7 @@ pub fn build(b: *std.Build) void {
         }),
         .use_llvm = true,
     });
+    layer2_tests.root_module.addImport("nitro_brotli", encoder);
     layer2_tests.root_module.addImport("voltaire", modules.primitives_mod);
     layer2_tests.root_module.addImport("crypto", modules.crypto_mod);
     layer2_tests.root_module.addImport("precompiles", modules.precompiles_mod);
@@ -1077,6 +1082,7 @@ pub fn build(b: *std.Build) void {
         }),
         .use_llvm = true,
     });
+    chains_tests.root_module.addImport("nitro_brotli", encoder);
     chains_tests.root_module.addImport("voltaire", modules.primitives_mod);
     chains_tests.root_module.addImport("crypto", modules.crypto_mod);
     chains_tests.root_module.addImport("precompiles", modules.precompiles_mod);

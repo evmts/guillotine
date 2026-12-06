@@ -140,6 +140,37 @@ pub fn executeArbSys(
     return executeArbSysView(ctx, allocator, sel, args, gas_limit);
 }
 
+/// Opening ArbOS state reads its format version at the EIP-2200 SLOAD price.
+pub const STATE_OPEN_GAS: u64 = 800;
+
+fn identityResult(allocator: std.mem.Allocator, value: u256, args: usize, gas: u64) !Result {
+    const words = args / 32 + @intFromBool(args % 32 != 0);
+    const cost = STATE_OPEN_GAS + GAS_COPY_WORD * (1 + @as(u64, @intCast(words)));
+    if (cost > gas) return Result.fail(gas);
+    return Result.ok(try abi.encodeU256(allocator, value), cost);
+}
+
+/// Shared implementation of the three ArbSys identity queries for legacy and Orbit hosts.
+pub const Identity = struct {
+    chain: u64,
+    block: u64,
+    version: u64,
+
+    pub fn valueFor(self: Identity, sel: [4]u8) !?u64 {
+        return if (std.mem.eql(u8, &sel, &SEL_ARB_BLOCK_NUMBER))
+            self.block
+        else if (std.mem.eql(u8, &sel, &SEL_ARB_CHAIN_ID))
+            self.chain
+        else if (std.mem.eql(u8, &sel, &SEL_ARBOS_VERSION))
+            std.math.add(u64, self.version, chain_config.ArbOsVersion.ARBSYS_VERSION_OFFSET) catch
+                return error.InvalidArbOSVersion
+        else
+            null;
+    }
+
+    pub const encode = identityResult;
+};
+
 fn executeArbSysView(
     ctx: *PrecompileContext,
     allocator: std.mem.Allocator,
@@ -151,19 +182,16 @@ fn executeArbSysView(
     const frame = ctx.currentFrame();
     const arbos = ctx.arbos;
 
-    if (std.mem.eql(u8, &sel, &SEL_ARB_BLOCK_NUMBER)) {
-        return Result.ok(try abi.encodeU256(allocator, arbos.l2_block_number), GAS_SIMPLE_VIEW);
-    }
+    const identity = Identity{
+        .chain = arbos.config.chainId(),
+        .block = arbos.l2_block_number,
+        .version = arbos.config.arbos_version.versionNumber(),
+    };
+    if (try identity.valueFor(sel)) |value| return identityResult(allocator, value, args.len, gas_limit);
     if (std.mem.eql(u8, &sel, &SEL_ARB_BLOCK_HASH)) {
         const num = abi.readU64(args, 0) orelse return Result.fail(gas_limit);
         const hash = arbos.getBlockHash(num) orelse return Result.fail(gas_limit);
         return Result.ok(try abi.encodeBytes32(allocator, hash), GAS_SIMPLE_VIEW);
-    }
-    if (std.mem.eql(u8, &sel, &SEL_ARB_CHAIN_ID)) {
-        return Result.ok(try abi.encodeU256(allocator, arbos.config.chainId()), GAS_SIMPLE_VIEW);
-    }
-    if (std.mem.eql(u8, &sel, &SEL_ARBOS_VERSION)) {
-        return Result.ok(try abi.encodeU256(allocator, arbos.config.arbos_version.arbSysVersion()), GAS_SIMPLE_VIEW);
     }
     if (std.mem.eql(u8, &sel, &SEL_GET_STORAGE_GAS_AVAILABLE)) {
         return Result.ok(try abi.encodeU256(allocator, arbos.storage_gas_available), GAS_SIMPLE_VIEW);
@@ -420,4 +448,26 @@ test "ArbInfo reads balance and code; ArbosTest burns gas; ArbStatistics reports
     try testing.expectEqual(@as(u256, 12), abi.readWord(stats.output, 1).?);
     try testing.expectEqual(@as(u256, 900_000), abi.readWord(stats.output, 3).?);
     try testing.expectEqual(@as(u256, 7), abi.readWord(stats.output, 4).?);
+}
+
+test "Robinhood Chain traced ArbSys identity reads charge storage and ABI copy gas" {
+    var arbos = ArbOsState.init(testing.allocator, chain_config.ArbitrumConfig.ARBITRUM_ONE);
+    defer arbos.deinit();
+    var mock = MockHost{};
+    var ctx = PrecompileContext{ .arbos = &arbos, .host = mock.callbacks() };
+    for ([_][4]u8{ SEL_ARBOS_VERSION, SEL_ARB_CHAIN_ID, SEL_ARB_BLOCK_NUMBER }) |selector| {
+        const short = try executeArbSys(&ctx, testing.allocator, &selector, 802);
+        try testing.expect(!short.success);
+        try testing.expectEqual(@as(u64, 802), short.gas_used);
+        const exact = try executeArbSys(&ctx, testing.allocator, &selector, 803);
+        defer testing.allocator.free(exact.output);
+        try testing.expect(exact.success);
+        try testing.expectEqual(@as(u64, 803), exact.gas_used);
+        const padded = selector ++ @as([33]u8, @splat(0));
+        const extra = try executeArbSys(&ctx, testing.allocator, &padded, 809);
+        defer testing.allocator.free(extra.output);
+        try testing.expect(extra.success);
+        try testing.expectEqual(@as(u64, 809), extra.gas_used);
+        try testing.expectEqualSlices(u8, exact.output, extra.output);
+    }
 }

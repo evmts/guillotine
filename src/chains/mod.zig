@@ -6,6 +6,7 @@ pub const gnosis = @import("gnosis/mod.zig");
 pub const cronos = @import("cronos/mod.zig");
 pub const mantle = @import("mantle/mod.zig");
 pub const polygon = @import("polygon/mod.zig");
+pub const robinhood = @import("robinhood/mod.zig");
 pub const hyperevm = @import("hyperevm/mod.zig");
 pub const avalanche = @import("avalanche/mod.zig");
 pub const flare = @import("flare/mod.zig");
