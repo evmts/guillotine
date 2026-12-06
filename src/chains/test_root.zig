@@ -101,6 +101,27 @@ comptime {
     _ = @import("arc/system_accounting.zig");
     _ = @import("arc/precompiles.zig");
     _ = @import("arc/config.zig");
+    _ = @import("tempo/mod.zig");
+    _ = @import("tempo/hardforks.zig");
+    _ = @import("tempo/system_contracts.zig");
+    _ = @import("tempo/eip1559.zig");
+    _ = @import("tempo/fees.zig");
+    _ = @import("tempo/storage.zig");
+    _ = @import("tempo/mem_state_test.zig");
+    _ = @import("tempo/abi.zig");
+    _ = @import("tempo/tip20.zig");
+    _ = @import("tempo/tip20_test.zig");
+    _ = @import("tempo/fee_manager.zig");
+    _ = @import("tempo/fee_manager_test.zig");
+    _ = @import("tempo/fee_amm.zig");
+    _ = @import("tempo/nonce.zig");
+    _ = @import("tempo/rlp_hash.zig");
+    _ = @import("tempo/signature.zig");
+    _ = @import("tempo/signature_test.zig");
+    _ = @import("tempo/tx.zig");
+    _ = @import("tempo/tx_test.zig");
+    _ = @import("tempo/precompiles.zig");
+    _ = @import("tempo/config.zig");
 }
 
 test {

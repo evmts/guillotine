@@ -11,6 +11,7 @@ pub const bsc = @import("bsc/mod.zig");
 pub const monad = @import("monad/mod.zig");
 pub const plasma = @import("plasma/mod.zig");
 pub const arc = @import("arc/mod.zig");
+pub const tempo = @import("tempo/mod.zig");
 
 pub const ChainId = registry.ChainId;
 pub const ChainSpec = chain_spec.ChainSpec;
@@ -49,4 +50,11 @@ test "chains mod exports registry and arc" {
     try std.testing.expectEqual(@as(u64, 5_042), arc.MAINNET_SPEC.chain_id);
     try std.testing.expectEqual(ChainId.arc, ChainId.fromNumericId(5_042).?);
     try std.testing.expectEqual(ChainId.arc_testnet, ChainId.fromNumericId(5_042_002).?);
+}
+
+test "chains mod exports registry and tempo" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u64, 4_217), tempo.MAINNET_SPEC.chain_id);
+    try std.testing.expectEqual(ChainId.tempo, ChainId.fromNumericId(4_217).?);
+    try std.testing.expectEqual(ChainId.tempo_moderato, ChainId.fromNumericId(42_431).?);
 }

@@ -396,6 +396,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) poly_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const poly_bridge_step = b.step("bench-chain-polygon-bridge", "Build libguillotine_polygon_bench shared library for cross-EVM comparison");
     poly_bridge_step.dependOn(&b.addInstallArtifact(poly_bridge_lib, .{}).step);
+    const tempo_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/tempo/bench_tempo.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    tempo_bench_mod.addImport("evm", evm);
+    tempo_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        tempo_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const tempo_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-tempo",
+        .root_module = tempo_bench_mod,
+        .use_llvm = true,
+    });
+    tempo_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) tempo_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const tempo_bench_run = b.addRunArtifact(tempo_bench_exe);
+    tempo_bench_run.setCwd(repository);
+    tempo_bench_run.has_side_effects = true;
+    tempo_bench_run.addPassthruArgs();
+    const tempo_bench_step = b.step("bench-chain-tempo", "Run Tempo multi-config benchmark (ReleaseFast)");
+    tempo_bench_step.dependOn(&tempo_bench_run.step);
+    chains_bench_step.dependOn(&tempo_bench_run.step);
+
+    const tempo_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/tempo/guillotine_tempo_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    tempo_bridge_mod.addImport("evm", evm);
+    tempo_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        tempo_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const tempo_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_tempo_bench",
+        .linkage = .dynamic,
+        .root_module = tempo_bridge_mod,
+        .use_llvm = true,
+    });
+    tempo_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) tempo_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const tempo_bridge_step = b.step("bench-chain-tempo-bridge", "Build libguillotine_tempo_bench shared library for cross-EVM comparison");
+    tempo_bridge_step.dependOn(&b.addInstallArtifact(tempo_bridge_lib, .{}).step);
+
     const hyper_bench_mod = b.createModule(.{
         .root_source_file = directory.path(b, "chains/hyperevm/bench_hyperevm.zig"),
         .target = options.target,

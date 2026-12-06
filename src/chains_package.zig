@@ -19,6 +19,7 @@ pub const bsc = chains.bsc;
 pub const monad = chains.monad;
 pub const plasma = chains.plasma;
 pub const arc = chains.arc;
+pub const tempo = chains.tempo;
 pub const ChainId = chains.ChainId;
 pub const ChainSpec = chains.ChainSpec;
 pub const ChainFamily = chains.ChainFamily;
@@ -37,6 +38,7 @@ pub const BscHost = hosts.bsc.BscHost;
 pub const MonadHost = hosts.monad.MonadHost;
 pub const PlasmaHost = hosts.plasma.PlasmaHost;
 pub const ArcHost = hosts.arc.ArcHost;
+pub const TempoHost = hosts.tempo.TempoHost;
 
 test {
     _ = hosts;
@@ -76,4 +78,12 @@ test "chains_package re-exports arc and ArcHost" {
     try std.testing.expectEqual(@as(u64, 30_000_000), cfg.block_gas_limit);
     try std.testing.expectEqual(@as(usize, 0), cfg.disabled_precompiles.len);
     try std.testing.expectEqual(@as(u64, 5_042), ArcHost(.mainnet, .ZERO8, .optimized).Spec.chain_id);
+}
+
+test "chains_package re-exports tempo and TempoHost" {
+    const std = @import("std");
+    const cfg = comptime evm_profiles.buildEvmConfig(tempo.MAINNET_SPEC, .optimized);
+    try std.testing.expectEqual(@as(u64, 500_000_000), cfg.block_gas_limit);
+    try std.testing.expectEqual(@as(usize, 1), cfg.precompile_overrides.len);
+    try std.testing.expectEqual(@as(u64, 4_217), TempoHost(.mainnet, .T0, .optimized).Spec.chain_id);
 }

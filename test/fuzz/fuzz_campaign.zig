@@ -276,6 +276,15 @@ const CHAIN_TARGETS = blk: {
             .{ .name = "chain_arc_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.arc_fuzz.fuzzArcHostAndProfileDifferential },
         });
     }
+    if (chainEnabled("tempo")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_tempo_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.tempo_fuzz.fuzzTempoHardforkSchedule },
+            .{ .name = "chain_tempo_base_fee", .weight = 5, .max_len = 32, .func = chains_fuzz.tempo_fuzz.fuzzTempoBaseFeeInvariants },
+            .{ .name = "chain_tempo_fees_amm", .weight = 5, .max_len = 96, .func = chains_fuzz.tempo_fuzz.fuzzTempoFeeAndAmmConservation },
+            .{ .name = "chain_tempo_tx_rules", .weight = 6, .max_len = 256, .func = chains_fuzz.tempo_fuzz.fuzzTempoTxRules },
+            .{ .name = "chain_tempo_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.tempo_fuzz.fuzzTempoHostAndProfileDifferential },
+        });
+    }
     break :blk buf[0..n].*;
 };
 

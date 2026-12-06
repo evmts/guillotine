@@ -9,6 +9,7 @@ pub const bsc_fuzz = @import("bsc_fuzz.zig");
 pub const monad_fuzz = @import("monad_fuzz.zig");
 pub const plasma_fuzz = @import("plasma_fuzz.zig");
 pub const arc_fuzz = @import("arc_fuzz.zig");
+pub const tempo_fuzz = @import("tempo_fuzz.zig");
 
 test {
     _ = polygon_fuzz;
@@ -20,4 +21,5 @@ test {
     _ = cronos_fuzz;
     _ = plasma_fuzz;
     _ = arc_fuzz;
+    _ = tempo_fuzz;
 }

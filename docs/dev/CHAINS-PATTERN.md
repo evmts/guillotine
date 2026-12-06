@@ -57,7 +57,7 @@ bench/chains/<chain>/
 | 13 | **OP Mainnet** | `10` | `op_stack` | Branch `chain-op-mainnet` | Extends `src/layer2/optimism/`: explicit OP Mainnet (`10`) & Sepolia (`11155420`) hardfork timestamps, EIP-1559 constants, multi-config benchmark. |
 | 14 | **Mantle** | `5000` | `op_stack` | Branch `chain-mantle` | Extends `src/layer2/optimism/`: MNT native gas token, Mantle token-ratio L1 DA fee scaling, OP Succinct/EigenDA parameters. |
 | 15 | **X Layer** | `196` | `op_stack` | Branch `chain-xlayer` | Extends `src/layer2/optimism/`: OKX OP Stack L2, OKB gas token, 1s blocks, chain ID `196`. |
-| 16 | **Tempo** | `4217` | `custom_l1` | Branch `chain-tempo` | 500M block gas (`safeMemoryLimit() = 64 MiB`), Simplex BFT (0.5s), no native gas token, TIP-20 6-decimal stablecoin gas + Fee AMM, type `0x76` batched/sponsored tx. |
+| 16 | **Tempo** | `4217` | `custom_l1` | Branch `chain-tempo` | `tempoxyz/tempo`: host executes **T0** (schedule data T0–T14); 500M block gas, 16.77M tx cap, Simplex BFT (0.5s), no native gas token, TIP-20 6-decimal stablecoin gas + Fee AMM (`0.9970`), type `0x76` batched/sponsored tx with 2D nonces, P256/WebAuthn signers. T1+ needs TIP-1000 gas knobs `EvmConfig` lacks. |
 | 17 | **Flare** | `14` | `custom_l1` | Branch `chain-flare` | Avalanche C-Chain derived EVM, FLR gas, enshrined `ContractRegistry` (`0xaD67...`), FTSO/FDC/FAssets system interfaces. |
 | 18 | **Gnosis Chain** | `100` | `custom_l1` | Branch `chain-gnosis` | xDAI gas, 5s blocks, 17M block gas, EIP-1559 fee collector (`0x1559000000000000000000000000000000000000`), Pectra/Osaka + blobs. |
 | 19 | **Cronos** | `25` | `custom_l1` | Branch `chain-cronos` | Ethermint/Cosmos EVM, CRO gas, 40M–80M block gas, Cosmos/IBC precompile hooks (`0x64..0x66`). |

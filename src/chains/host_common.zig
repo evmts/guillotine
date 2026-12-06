@@ -262,7 +262,7 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             return std.math.cast(u64, applied.refund) orelse error.AuthorizationRefundOutOfRange;
         }
 
-        fn warmTransactionAccess(self: *Self, tx: Transaction) !void {
+        pub fn warmTransactionAccess(self: *Self, tx: Transaction) !void {
             try config.eips.pre_warm_transaction_addresses(
                 &self.vm.access_list,
                 tx.sender,
@@ -294,7 +294,7 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             }
         }
 
-        fn runFrameChecked(self: *Self, params: evm.CallParams, gas_budget: u64) !evm.CallResult {
+        pub fn runFrameChecked(self: *Self, params: evm.CallParams, gas_budget: u64) !evm.CallResult {
             self.database.failure = null;
             const depth = self.database.snapshot_depth();
             const res = self.vm.runInnerWithRoots(params);
