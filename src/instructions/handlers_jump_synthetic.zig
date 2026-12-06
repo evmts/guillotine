@@ -382,7 +382,9 @@ test "jumpi_to_static_location - conditional jump not taken" {
 }
 
 test "jump_to_static_location - loop of static jumps matches dynamic jumps" {
-    // PUSH1 100; loop: JUMPDEST, PUSH1 1, SWAP1, SUB, DUP1, PUSH2 loop, JUMPI; return the counter.
+    // PUSH1 100; loop: JUMPDEST, PUSH1 1, SWAP1, SUB, DUP1, PUSH1 0, ADD, PUSH2 loop, JUMPI; return the counter.
+    // The trailing `PUSH1 0, ADD` keeps `PUSH2 loop, JUMPI` scheduled as `JUMPI_TO_STATIC_LOCATION`
+    // rather than fusing the whole decrement-branch idiom into `COUNTDOWN_JUMPI`.
     var program = TestProgram{};
     try program.push1(100);
     const loop: u16 = @intCast(program.len);
@@ -391,6 +393,8 @@ test "jump_to_static_location - loop of static jumps matches dynamic jumps" {
     try program.op(.SWAP1);
     try program.op(.SUB);
     try program.op(.DUP1);
+    try program.push1(0);
+    try program.op(.ADD);
     try program.push2(loop);
     try program.op(.JUMPI);
     try program.returnTop(1);
@@ -399,9 +403,9 @@ test "jump_to_static_location - loop of static jumps matches dynamic jumps" {
     const outcome = try program.run(1_000_000);
     try testing.expect(outcome.success);
     try testing.expectEqual(@as(u256, 0), try outcome.word(0));
-    // PUSH1 (3), then 100 loop blocks of JUMPDEST (1) + 3 * 5 (PUSH1, SWAP1, SUB, DUP1, PUSH2) + JUMPI (10).
+    // PUSH1 (3), then 100 loop blocks of JUMPDEST (1) + 3 * 7 (PUSH1, SWAP1, SUB, DUP1, PUSH1, ADD, PUSH2) + JUMPI (10).
     // The return code costs PUSH2 (3) + MSTORE (3 + 3 memory) + PUSH2 (3) + PUSH1 (3) + RETURN (0) = 15.
-    try testing.expectEqual(@as(u64, 21000 + 3 + 100 * 26 + 15), outcome.gas_used);
+    try testing.expectEqual(@as(u64, 21000 + 3 + 100 * 32 + 15), outcome.gas_used);
 }
 
 test "jump_to_static_location - a target that is not a JUMPDEST halts" {

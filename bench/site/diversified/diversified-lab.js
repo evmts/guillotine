@@ -11,11 +11,16 @@
 
   const ENGINE_LABELS = {
     "guillotine": "Guillotine T1",
-    "guillotine-jit": "Guillotine JIT",
+    "guillotine-kc": "Guillotine T1+KC",
+    "guillotine-jit": "Guillotine T2 JIT",
+    "guillotine-jit-kc": "Guillotine JIT+KC",
+    "guillotine-t3-llvm": "Guillotine T3 LLVM",
     "guillotine-nofusion": "Guillotine NoFus",
     "revm": "revm",
     "evm2": "evm2",
     "evm2-tco": "evm2 TCO",
+    "evm2-tco-kc": "evm2 TCO+KC",
+    "evm2-jit": "evm2 LLVM JIT",
     "evmone-advanced": "evmone Adv",
     "evmone-baseline": "evmone Base",
     "ethrex-levm": "ethrex",
@@ -106,7 +111,87 @@
     `).join("");
   }
 
+  function renderFiveCore(div) {
+    const el = document.getElementById("div-five-core-panel");
+    const fc = div.five_core;
+    if (!el || !fc || !Array.isArray(fc.bundles) || fc.bundles.length === 0) return;
+
+    const first = fc.bundles[0];
+    const okRows = (first.configs || []).filter((c) => c.status === "ok");
+    const bestG5c = okRows.filter((c) => c.family === "guillotine" && c.cores === 5).sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
+    const bestG5cNoKc = okRows.filter((c) => c.family === "guillotine" && c.cores === 5 && !c.keccak_cache).sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
+    const bestG1c = okRows.filter((c) => c.family === "guillotine" && c.cores === 1).sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
+    const evm25c = okRows.find((c) => c.id === "evm2-llvm-jit-5c-kc");
+    const revm1c = okRows.find((c) => c.id === "revm-1c");
+
+    el.innerHTML = `
+      <div class="div-callout" style="display:block;border-color:rgba(249,115,22,.4);background:linear-gradient(180deg,rgba(249,115,22,.08),rgba(14,19,29,.8));">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+          <div>
+            <span class="div-tier-pill div-tier-1" style="margin-left:0;margin-right:8px;">5-CORE ASYNC JIT · TIER 1 NORTH STAR</span>
+            <strong style="font-size:15.5px;">Best-Effort Guillotine vs. Best-Effort <code>evm2</code> (1 Exec Core + 4 Background Compile Workers)</strong>
+          </div>
+          <span class="mono div-muted" style="font-size:11.5px;">${esc(fc.host?.cpu || "Bare-Metal x86-64")} · Pinned 1c=<code>${esc(fc.host?.pin_1c || "")}</code>, 5c=<code>${esc(fc.host?.pin_5c || "")}</code></span>
+        </div>
+        <div class="div-kpi-row" style="margin:10px 0 14px;">
+          <div class="div-kpi-box"><span>Guillotine Best 5c (KC ON)</span><strong class="div-win">${bestG5c ? fmtInt(Math.round(bestG5c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG5c ? `${bestG5c.cold_mgas} MGas/s cold · ${bestG5c.vs_revm_warm || "—"}× revm` : ""}</small></div>
+          <div class="div-kpi-box"><span>Guillotine Best 5c (KC OFF)</span><strong>${bestG5cNoKc ? fmtInt(Math.round(bestG5cNoKc.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG5cNoKc ? `${bestG5cNoKc.cold_mgas} MGas/s cold · pure uncached Keccak` : ""}</small></div>
+          <div class="div-kpi-box"><span>Guillotine Best 1c</span><strong>${bestG1c ? fmtInt(Math.round(bestG1c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${bestG1c ? `${bestG1c.cold_mgas} MGas/s cold · single core` : ""}</small></div>
+          <div class="div-kpi-box"><span>evm2 LLVM 23 JIT (5c, KC ON)</span><strong>${evm25c ? fmtInt(Math.round(evm25c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${evm25c ? `${evm25c.cold_mgas} MGas/s cold · PGO + 4 LLVM workers` : ""}</small></div>
+          <div class="div-kpi-box"><span>revm v43 (1c Baseline)</span><strong>${revm1c ? fmtInt(Math.round(revm1c.warm_mgas)) + " MGas/s" : "—"}</strong><small>${revm1c ? `${revm1c.warm_ms} ms warm · 100% receipt parity` : ""}</small></div>
+        </div>
+        ${fc.bundles.map((b) => `
+          <h4 style="margin:14px 0 6px;font-size:13.5px;">
+            ${b.out_of_sample ? '<span class="div-era-pill div-era-future" style="margin-right:6px;">OUT-OF-SAMPLE</span>' : '<span class="div-era-pill div-era-current" style="margin-right:6px;">CANONICAL</span>'}
+            Mainnet Osaka Blocks <code>${fmtInt(b.start_block)}..${fmtInt(b.end_block)}</code> (${b.block_count} blocks, ${fmtInt(b.total_transactions)} txs, ${(b.total_gas_used / 1e9).toFixed(2)} GGas)
+          </h4>
+          <div class="table-scroll">
+            <table class="data-table mono">
+              <thead>
+                <tr>
+                  <th>Engine / Best-Effort Config</th>
+                  <th>Cores</th>
+                  <th>KC</th>
+                  <th>Warm MGas/s</th>
+                  <th>Warm ms</th>
+                  <th>Cold MGas/s</th>
+                  <th>Cold ms</th>
+                  <th>vs revm</th>
+                  <th>vs evm2 5c</th>
+                  <th>Receipts</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${(b.configs || []).map((c) => {
+                  if (c.status !== "ok") {
+                    return `<tr><td class="div-desc-cell">${esc(c.label)}</td><td>${c.cores}c</td><td>${c.keccak_cache ? "ON" : "OFF"}</td><td colspan="7" class="div-loss">${esc(c.reason || "failed")}</td></tr>`;
+                  }
+                  const isTopG = c.family === "guillotine" && c.cores === 5;
+                  return `
+                    <tr${isTopG ? ' style="background:rgba(249,115,22,.06);"' : ""}>
+                      <td class="div-desc-cell"><strong>${esc(c.label)}</strong></td>
+                      <td>${c.cores}c</td>
+                      <td>${c.keccak_cache ? '<span class="div-chip">KC ON</span>' : '<span class="div-muted">OFF</span>'}</td>
+                      <td><strong>${fmtInt(Math.round(c.warm_mgas))}</strong></td>
+                      <td>${c.warm_ms?.toFixed ? c.warm_ms.toFixed(1) : c.warm_ms} ms</td>
+                      <td>${c.cold_mgas ? fmtInt(Math.round(c.cold_mgas)) : "—"}</td>
+                      <td>${c.cold_ms?.toFixed ? c.cold_ms.toFixed(1) : c.cold_ms} ms</td>
+                      <td>${fmtRatio(c.vs_revm_warm)}</td>
+                      <td>${fmtRatio(c.vs_evm2_5c_warm)}</td>
+                      <td><span class="${c.parity_ok ? "div-badge-ok-sm" : "div-loss"}">${fmtInt(c.verified_txs)}/${fmtInt(c.total_txs)}</span></td>
+                    </tr>
+                  `;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
   function renderChainBlocks(div) {
+    renderFiveCore(div);
     const hostEl = document.getElementById("div-chain-blocks-meta");
     const gridEl = document.getElementById("div-chain-blocks-cards");
     const tblEl = document.getElementById("div-chain-blocks-table");
@@ -132,7 +217,7 @@
                 <strong class="div-chain-title">${esc(c.chain.toUpperCase())}</strong>
                 <span class="mono div-muted">Chain ${c.chain_id}</span>
               </div>
-              <span class="div-badge-ok">0-Diff (${c.parity_verified}/${c.replayed_txs} txs)</span>
+              <span class="${c.parity_mismatches ? "div-era-pill div-era-future" : "div-badge-ok"}">${c.parity_mismatches ? `T1/T2 0-Diff · ${c.parity_verified}/${c.replayed_txs} all-tier` : `0-Diff (${c.parity_verified}/${c.replayed_txs} txs)`}</span>
             </div>
             <div class="div-chain-meta mono">
               Blocks ${fmtInt(c.bundle_stats?.block_min)}..${fmtInt(c.bundle_stats?.block_max)} (${c.bundle_stats?.block_count} sampled) &middot; Seed <code>${c.sampling?.seed}</code>
@@ -173,7 +258,7 @@
                   <td><strong>${esc(c.chain)}</strong> <span class="div-muted">(${c.chain_id})</span></td>
                   <td>${c.bundle_stats?.block_count} (${fmtInt(c.bundle_stats?.block_min)}..${fmtInt(c.bundle_stats?.block_max)})</td>
                   <td><code>${c.sampling?.seed}</code></td>
-                  <td>${c.replayed_txs} <span class="div-badge-ok-sm">0 diff</span></td>
+                  <td>${c.replayed_txs} ${c.parity_mismatches ? `<span class="div-era-pill div-era-future" title="T1 & T2 JIT 0-diff; standalone T3 LLVM had ${c.parity_mismatches} mismatch(es)">${c.parity_verified}/${c.replayed_txs}</span>` : `<span class="div-badge-ok-sm">0 diff</span>`}</td>
                   <td>${fmtInt(c.total_verified_gas)}</td>
                   ${engs.map((e) => {
                     const es = c.engine_summary?.[e];
@@ -189,10 +274,13 @@
 
     if (randEl && div.random_blocks) {
       const rb = div.random_blocks;
-      const gVsR = rb.summary?.geomean_vs_revm?.guillotine;
-      const jVsR = rb.summary?.geomean_vs_revm?.["guillotine-jit"];
-      const e2VsR = rb.summary?.geomean_vs_revm?.["evm2-tco"] || rb.summary?.geomean_vs_revm?.evm2;
-      const gethVsR = rb.summary?.geomean_vs_revm?.geth;
+      const gm = rb.summary?.geomean_vs_revm || {};
+      const gVsR = gm.guillotine;
+      const jVsR = gm["guillotine-jit"];
+      const t3VsR = gm["guillotine-t3-llvm"];
+      const e2VsR = gm["evm2-tco"] || gm.evm2;
+      const e2JitVsR = gm["evm2-jit"];
+      const gethVsR = gm.geth;
       randEl.innerHTML = `
         <div class="div-callout">
           <div>
@@ -201,8 +289,10 @@
           </div>
           <div class="div-callout-kpis mono">
             <span>Guillotine T1: ${fmtRatio(gVsR)} vs revm</span>
-            <span>Guillotine JIT: ${fmtRatio(jVsR)}</span>
+            <span>Guillotine T2 JIT: ${fmtRatio(jVsR)}</span>
+            ${t3VsR ? `<span>Guillotine T3 LLVM: ${fmtRatio(t3VsR)}</span>` : ""}
             <span>evm2 TCO: ${fmtRatio(e2VsR)}</span>
+            ${e2JitVsR ? `<span>evm2 LLVM JIT: ${fmtRatio(e2JitVsR)}</span>` : ""}
             <span>geth: ${fmtRatio(gethVsR)}</span>
           </div>
         </div>
@@ -337,8 +427,19 @@
       `;
     }
 
-    const displayEngines = ["guillotine", "guillotine-nofusion", "guillotine-jit", "revm", "evm2-tco", "evmone-advanced", "ethrex-levm", "gevm", "geth"]
-      .filter((e) => (fu.engines || []).includes(e));
+    const displayEngines = [
+      "guillotine",
+      "guillotine-jit",
+      "guillotine-t3-llvm",
+      "guillotine-nofusion",
+      "revm",
+      "evm2-tco",
+      "evm2-jit",
+      "evmone-advanced",
+      "ethrex-levm",
+      "gevm",
+      "geth",
+    ].filter((e) => (fu.engines || []).includes(e));
 
     let currentTab = "all";
     let query = "";

@@ -692,9 +692,9 @@ test "Dispatch - DispatchSchedule frees what it owns" {
         try testing.expectError(error.OutOfMemory, result);
     }
 
-    // Plain pushes of every width store inline limbs.
+    // Plain pushes of every width store inline limbs (separated by POP so PUSH1+PUSH8 don't fuse).
     {
-        const code = [_]u8{ @backingInt(Opcode.PUSH1), 42, @backingInt(Opcode.PUSH8), 1, 2, 3, 4, 5, 6, 7, 8 } ++
+        const code = [_]u8{ @backingInt(Opcode.PUSH1), 42, @backingInt(Opcode.POP), @backingInt(Opcode.PUSH8), 1, 2, 3, 4, 5, 6, 7, 8, @backingInt(Opcode.POP) } ++
             [_]u8{@backingInt(Opcode.PUSH16)} ++ @as([16]u8, @splat(0xFF));
         var bytecode = try Bytecode.init(allocator, &code);
         defer bytecode.deinit();
@@ -703,9 +703,11 @@ test "Dispatch - DispatchSchedule frees what it owns" {
 
         const push1 = firstInstruction(&schedule);
         try testing.expectEqual(@as(u64, 42), push1.getOpData(.PUSH1).metadata.value);
-        const push8 = push1.getOpData(.PUSH1).next_cursor;
+        const pop1 = push1.getOpData(.PUSH1).next_cursor;
+        const push8 = pop1.getOpData(.POP).next_cursor;
         try testing.expectEqual(@as(u64, 0x0102030405060708), push8.getOpData(.PUSH8).metadata.value);
-        const push16 = push8.getOpData(.PUSH8).next_cursor;
+        const pop2 = push8.getOpData(.PUSH8).next_cursor;
+        const push16 = pop2.getOpData(.POP).next_cursor;
         try testing.expectEqual(@as(u256, std.math.maxInt(u128)), limbValue(push16.getOpData(.PUSH16).limbs, 2));
         try testing.expect(schedule.validate());
     }

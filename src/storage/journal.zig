@@ -159,12 +159,18 @@ pub fn Journal(comptime config: JournalConfig) type {
         /// Drop the original-storage records made by entries at `new_len` and above.
         fn forgetOriginalStorageFrom(self: *Self, new_len: usize) void {
             invariant.assert(new_len <= self.entries.items.len, "Journal.forgetOriginalStorageFrom: new_len > len");
+            if (!self.original_storage_dirty) return;
+            if (new_len == 0) {
+                self.original_storage.clearRetainingCapacity();
+                self.original_storage_dirty = false;
+                return;
+            }
             for (self.entries.items[new_len..]) |entry| {
                 switch (entry.data) {
                     .storage_change => |sc| {
                         const key = SlotKey.init(sc.address.bytes, sc.key);
-                        const original = self.original_storage.get(key) orelse continue;
-                        if (original.entry_index >= new_len) _ = self.original_storage.remove(key);
+                        const kv = self.original_storage.getEntry(key) orelse continue;
+                        if (kv.value_ptr.entry_index >= new_len) self.original_storage.removeByPtr(kv.key_ptr);
                     },
                     else => {},
                 }

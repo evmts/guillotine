@@ -64,13 +64,20 @@ function discoverEngines() {
   const nightlyBin = fs.existsSync(nightlySpec.bin)
     ? nightlySpec.bin
     : path.join(COMPARE_BIN, "compare-evm2-tco");
+  const gLlvmBin = fs.existsSync(path.join(REPO_ROOT, "zig-out/bin/guillotine-compare-llvm"))
+    ? path.join(REPO_ROOT, "zig-out/bin/guillotine-compare-llvm")
+    : gBin;
   const candidates = [
     { id: "guillotine", bin: gBin, engineArg: "guillotine", defaultMode: "warm" },
+    { id: "guillotine-kc", bin: gBin, engineArg: "guillotine-kc", defaultMode: "warm" },
     { id: "guillotine-nofusion", bin: gBin, engineArg: "guillotine-nofusion", defaultMode: "warm" },
     { id: "guillotine-jit", bin: gBin, engineArg: "guillotine-jit", defaultMode: "jit" },
+    { id: "guillotine-jit-kc", bin: gBin, engineArg: "guillotine-jit-kc", defaultMode: "jit" },
+    { id: "guillotine-t3-llvm", bin: gLlvmBin, engineArg: "guillotine-t3-llvm", defaultMode: "jit" },
     { id: "revm", bin: path.join(COMPARE_BIN, "compare-revm"), engineArg: "revm", defaultMode: "warm" },
     { id: "evm2", bin: stableBin, engineArg: "evm2", defaultMode: "warm" },
     { id: "evm2-tco", bin: nightlyBin, engineArg: "evm2-nightly", defaultMode: "warm" },
+    { id: "evm2-tco-kc", bin: path.join(COMPARE_BIN, "compare-evm2-tco-kc"), engineArg: "evm2-tco-kc", defaultMode: "warm" },
     { id: "evm2-jit", bin: path.join(COMPARE_BIN, "compare-evm2-jit"), engineArg: "evm2-jit", defaultMode: "jit" },
     { id: "evmone-advanced", bin: path.join(COMPARE_BIN, "compare-evmone"), engineArg: "evmone-advanced", defaultMode: "warm" },
     { id: "evmone-baseline", bin: path.join(COMPARE_BIN, "compare-evmone"), engineArg: "evmone-baseline", defaultMode: "warm" },
@@ -90,16 +97,16 @@ function discoverEngines() {
   return avail;
 }
 
-function runEngineOnWorkload(engine, workloadPath, mode) {
+function runEngineOnWorkload(engine, workloadPath, mode, overrides = {}) {
   const effectiveMode = mode === "auto" ? engine.defaultMode : mode;
   const args = [
     "--workload", workloadPath,
     "--engine", engine.engineArg,
     "--mode", effectiveMode,
-    "--warmup", String(opts.warmup),
-    "--min-samples", String(opts.minSamples),
-    "--max-samples", String(opts.maxSamples),
-    "--target-ms", String(opts.targetMs),
+    "--warmup", String(overrides.warmup ?? opts.warmup),
+    "--min-samples", String(overrides.minSamples ?? opts.minSamples),
+    "--max-samples", String(overrides.maxSamples ?? opts.maxSamples),
+    "--target-ms", String(overrides.targetMs ?? opts.targetMs),
   ];
   const proc = spawnSync(engine.bin, args, {
     cwd: REPO_ROOT,
@@ -200,10 +207,17 @@ function runSuite(suiteName, engines) {
     for (const mode of modesToRun) {
       const modeRes = {};
       for (const eng of engines) {
-        // JIT engines don't make sense in --mode init
-        if (mode === "init" && eng.id.includes("jit")) continue;
-        if (mode === "cold" && eng.id.includes("jit")) continue;
-        const r = runEngineOnWorkload(eng, wPath, mode);
+        // JIT/LLVM/KC-only variants don't make sense in --mode init; LLVM JIT cold is too heavy for 30-sample loops
+        const isLlvmJit = eng.id === "guillotine-t3-llvm" || eng.id === "evm2-jit";
+        const isAnyJit = eng.id.includes("jit") || eng.id.includes("llvm");
+        if (mode === "init" && (isAnyJit || eng.id.endsWith("-kc"))) continue;
+        if (mode === "cold" && (eng.id === "guillotine-jit-kc" || eng.id.endsWith("-kc"))) continue;
+        const r = runEngineOnWorkload(
+          eng,
+          wPath,
+          mode,
+          mode === "cold" && isLlvmJit ? { warmup: 1, minSamples: 3, maxSamples: 5, targetMs: 150 } : {},
+        );
         modeRes[eng.id] = r;
 
         if (mode !== "init" && r.status === "ok" && r.success) {
@@ -241,7 +255,7 @@ function runSuite(suiteName, engines) {
     if (suiteName === "diagnostics" && entry.process_spawn) {
       const sp = {};
       for (const eng of engines) {
-        if (eng.id.includes("jit") || eng.id.includes("nofusion")) continue;
+        if (eng.id.includes("jit") || eng.id.includes("llvm") || eng.id.includes("nofusion") || eng.id.endsWith("-kc")) continue;
         sp[eng.id] = measureProcessColdStart(eng, wPath, opts.spawnSamples);
       }
       row.process_spawn = sp;

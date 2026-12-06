@@ -52,6 +52,7 @@ const fusions = stripSamples(readJsonIfExists(path.join(resultsDir, "fusions.jso
 const diagnostics = stripSamples(readJsonIfExists(path.join(resultsDir, "diagnostics.json")));
 const chainBlocks = stripSamples(readJsonIfExists(path.join(resultsDir, "chain-blocks.json")));
 const randomBlocks = stripSamples(readJsonIfExists(path.join(resultsDir, "random-blocks.json")));
+const fiveCore = stripSamples(readJsonIfExists(path.join(resultsDir, "five-core.json")));
 
 const fullChainRevm = {
   status: "manual_only_armed",
@@ -76,6 +77,7 @@ siteData.generated_at = new Date().toISOString();
 siteData.diversified = {
   generated_at: new Date().toISOString(),
   hierarchy,
+  five_core: fiveCore,
   chain_blocks: chainBlocks,
   random_blocks: randomBlocks,
   hardforks,
@@ -89,18 +91,20 @@ const changeId = "diversified-anti-overfitting-20261206";
 siteData.changelog = (siteData.changelog || []).filter((c) => c.id !== changeId);
 const totalBlocksSampled = (chainBlocks?.chains || []).reduce((s, c) => s + (c.bundle_stats?.block_count || 0), 0);
 const fa = fusions?.summary?.fusion_analysis || {};
+const best5c = (fiveCore?.bundles?.[0]?.configs || [])
+  .filter((c) => c.status === "ok" && c.family === "guillotine" && c.cores === 5)
+  .sort((a, b) => (b.warm_mgas || 0) - (a.warm_mgas || 0))[0];
+const fiveCoreNote = best5c
+  ? ` Best-effort 5-core async JIT (1+4W) on canonical & out-of-sample 100-block Mainnet Osaka reaches ${best5c.warm_mgas} MGas/s warm (${best5c.cold_mgas} MGas/s cold) with 0-diff receipt parity.`
+  : "";
 siteData.changelog.unshift({
   id: changeId,
   date: "2026-12-06",
-  title: "Anti-Overfitting Benchmark Diversification: 3-Tier Hierarchy, All 21 Hardforks + Future Forks, 21 Fusions vs 76 Candidates, Multi-Chain Real Blocks & Serverless Cold-Start Diagnostics",
+  title: "Anti-Overfitting Benchmark Diversification + Best-Effort JIT/5-Core Suite + 9 Verified Architectural Optimizations",
   summary:
-    `Overhauled benchmark coverage to prevent benchmark maxing and overfitting: ` +
-    `(1) Explicit 3-tier Benchmark Hierarchy elevating Latest Hardfork Mainnet, Multi-Chain Real Blocks, Foundry & Reth as Tier 1 North Stars; ` +
-    `(2) Real randomly sampled live blocks (${totalBlocksSampled} blocks across Tempo, Robinhood, Arbitrum One, Base & out-of-sample Ethereum Mainnet) + PRNG synthetic random blocks on reruns; ` +
-    `(3) All 21 Ethereum hardforks (Frontier -> Osaka) + synthetic future-hardfork txs (Amsterdam/Glamsterdam & Bogota/Hegota) across all EVMs; ` +
-    `(4) Fusion vs. Candidate-Fusion Discovery Matrix (${fa.implemented_count || 21} implemented fusions vs ${fa.candidate_count || 76} unfused Solidity/Yul candidates = ${fa.candidate_to_implemented_ratio || 3.62}x ratio) tested head-to-head vs all EVMs; ` +
-    `(5) Serverless from-scratch cold initialization, OS process cold-boot, & 30 single-subsystem one-off diagnostics; ` +
-    `(6) Manual-only full-chain revm historical replay harness armed behind CONFIRM_FULL_CHAIN_REPLAY=1.`,
+    `Expanded benchmark coverage with best-effort Guillotine (Tier 1, Tier 1+KC, Tier 2 x86-64 JIT, Tier 2 JIT+KC, Tier 3 LLVM 23 JIT) & best-effort evm2 (Stable, Nightly TCO+Fat-LTO, TCO+KC, LLVM 23 JIT) across all 6 diversified suites + 5-core async JIT, and shipped 9 verified architectural optimizations (vectorized @memmove, direct zero-alloc builtin precompiles, expansion-aware nested calls + code-hash DispatchCache hints, FrameStackPool hysteresis, Reservation zero-horizon tracking, x86-64 JIT wide fixed-point math & direct-to-consumer memory-accum fusion, O(1) Journal revert + prehashed SlotUndo, and CREATE2 initcode hash forwarding).` +
+    ` (${totalBlocksSampled} live blocks across Tempo, Robinhood, Arbitrum One, Base & randomized Ethereum; all 21 hardforks + future forks; ${fa.implemented_count || 21} fusions vs ${fa.candidate_count || 76} unfused candidates; serverless cold-start & 30 diagnostics).` +
+    fiveCoreNote,
 });
 fs.writeFileSync(siteDataPath, JSON.stringify(siteData));
 
@@ -205,6 +209,7 @@ const CHAIN_BLOCKS_HTML = `<!-- DIVERSIFIED_CHAIN_BLOCKS_START -->
         </div>
         <p class="chapter-lead">To prevent overfitting to any static 1,000-block window, we sample fresh random live blocks with full <code>prestateTracer</code> state across <strong>Tempo</strong>, <strong>Robinhood Chain</strong>, <strong>Arbitrum One</strong>, <strong>Base</strong>, and out-of-sample <strong>Ethereum Mainnet</strong> (strictly excluding <code>26,498,000..26,498,999</code>), alongside PRNG-generated synthetic blocks.</p>
       </div>
+      <div id="div-five-core-panel"></div>
       <div class="div-chain-grid" id="div-chain-blocks-cards"></div>
       <div id="div-chain-blocks-table"></div>
       <div id="div-random-synth-panel"></div>

@@ -62,13 +62,20 @@ function discoverEngines() {
   const nightlyBin = fs.existsSync(nightlySpec.bin)
     ? nightlySpec.bin
     : path.join(COMPARE_BIN, "compare-evm2-tco");
+  const gLlvmBin = fs.existsSync(path.join(REPO_ROOT, "zig-out/bin/guillotine-compare-llvm"))
+    ? path.join(REPO_ROOT, "zig-out/bin/guillotine-compare-llvm")
+    : gBin;
   const candidates = [
     { id: "guillotine", bin: gBin, engineArg: "guillotine", mode: "warm" },
+    { id: "guillotine-kc", bin: gBin, engineArg: "guillotine-kc", mode: "warm" },
     { id: "guillotine-nofusion", bin: gBin, engineArg: "guillotine-nofusion", mode: "warm" },
     { id: "guillotine-jit", bin: gBin, engineArg: "guillotine-jit", mode: "jit" },
+    { id: "guillotine-jit-kc", bin: gBin, engineArg: "guillotine-jit-kc", mode: "jit" },
+    { id: "guillotine-t3-llvm", bin: gLlvmBin, engineArg: "guillotine-t3-llvm", mode: "jit" },
     { id: "revm", bin: path.join(COMPARE_BIN, "compare-revm"), engineArg: "revm", mode: "warm" },
     { id: "evm2", bin: stableBin, engineArg: "evm2", mode: "warm" },
     { id: "evm2-tco", bin: nightlyBin, engineArg: "evm2-nightly", mode: "warm" },
+    { id: "evm2-tco-kc", bin: path.join(COMPARE_BIN, "compare-evm2-tco-kc"), engineArg: "evm2-tco-kc", mode: "warm" },
     { id: "evm2-jit", bin: path.join(COMPARE_BIN, "compare-evm2-jit"), engineArg: "evm2-jit", mode: "jit" },
     { id: "evmone-advanced", bin: path.join(COMPARE_BIN, "compare-evmone"), engineArg: "evmone-advanced", mode: "warm" },
     { id: "ethrex-levm", bin: path.join(COMPARE_BIN, "compare-ethrex"), engineArg: "ethrex-levm", mode: "warm" },

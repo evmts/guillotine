@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const evm = @import("guillotine");
+const compare_options = @import("compare_options");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
@@ -192,35 +193,61 @@ fn run(init: std.process.Init) !void {
     defer parsed.deinit();
     const w = parsed.value;
 
-    // `--mode jit` and the `guillotine-jit` engine both run Tier 2 native code.
-    const is_jit = std.mem.eql(u8, opts.engine, "guillotine-jit") or std.mem.eql(u8, opts.mode, "jit");
-    const is_nofusion = std.mem.eql(u8, opts.engine, "guillotine-nofusion");
-    const is_default = std.mem.eql(u8, opts.engine, "guillotine");
-    if (!is_jit and !is_nofusion and !is_default) return error.UnknownEngine;
+    // Engine variants:
+    //   guillotine          — Tier 1 fused interpreter (Keccak cache OFF)
+    //   guillotine-kc       — Tier 1 fused interpreter (Keccak cache ON)
+    //   guillotine-nofusion — Tier 1 interpreter without opcode fusion
+    //   guillotine-jit      — Tier 2 zero-LLVM native x86_64/ARM64 JIT (Keccak cache OFF)
+    //   guillotine-jit-kc   — Tier 2 zero-LLVM native JIT (Keccak cache ON)
+    //   guillotine-t3-llvm  — Tier 3 LLVM 23 JIT (-O2, requires -Dllvm-jit=true)
+    const EngineKind = enum { default, kc, nofusion, jit, jit_kc, t3_llvm };
+    const engine_kind: EngineKind = if (std.mem.eql(u8, opts.engine, "guillotine-t3-llvm"))
+        .t3_llvm
+    else if (std.mem.eql(u8, opts.engine, "guillotine-jit-kc"))
+        .jit_kc
+    else if (std.mem.eql(u8, opts.engine, "guillotine-jit") or std.mem.eql(u8, opts.mode, "jit"))
+        .jit
+    else if (std.mem.eql(u8, opts.engine, "guillotine-kc"))
+        .kc
+    else if (std.mem.eql(u8, opts.engine, "guillotine-nofusion"))
+        .nofusion
+    else if (std.mem.eql(u8, opts.engine, "guillotine"))
+        .default
+    else
+        return error.UnknownEngine;
 
     const fork = parseHardfork(w.hardfork) orelse {
         try emitUnsupported(init.io, opts, w, "unsupported hardfork");
         return;
     };
 
+    if (comptime compare_options.osaka_only) {
+        if (fork != .OSAKA) {
+            try emitUnsupported(init.io, opts, w, "osaka-only fast runner");
+            return;
+        }
+        try dispatchEngine(init.io, .OSAKA, engine_kind, true, w, opts);
+        return;
+    }
+
     switch (fork) {
-        .FRONTIER => try dispatchEngine(init.io, .FRONTIER, is_jit, is_nofusion, false, w, opts),
-        .HOMESTEAD, .DAO => try dispatchEngine(init.io, .HOMESTEAD, is_jit, is_nofusion, false, w, opts),
-        .TANGERINE_WHISTLE => try dispatchEngine(init.io, .TANGERINE_WHISTLE, is_jit, is_nofusion, false, w, opts),
-        .SPURIOUS_DRAGON => try dispatchEngine(init.io, .SPURIOUS_DRAGON, is_jit, is_nofusion, false, w, opts),
-        .BYZANTIUM => try dispatchEngine(init.io, .BYZANTIUM, is_jit, is_nofusion, false, w, opts),
-        .CONSTANTINOPLE => try dispatchEngine(init.io, .CONSTANTINOPLE, is_jit, is_nofusion, false, w, opts),
-        .PETERSBURG => try dispatchEngine(init.io, .PETERSBURG, is_jit, is_nofusion, false, w, opts),
-        .ISTANBUL, .MUIR_GLACIER => try dispatchEngine(init.io, .ISTANBUL, is_jit, is_nofusion, false, w, opts),
-        .BERLIN => try dispatchEngine(init.io, .BERLIN, is_jit, is_nofusion, false, w, opts),
-        .LONDON, .ARROW_GLACIER, .GRAY_GLACIER => try dispatchEngine(init.io, .LONDON, is_jit, is_nofusion, false, w, opts),
-        .MERGE => try dispatchEngine(init.io, .MERGE, is_jit, is_nofusion, false, w, opts),
-        .SHANGHAI => try dispatchEngine(init.io, .SHANGHAI, is_jit, is_nofusion, false, w, opts),
-        .CANCUN => try dispatchEngine(init.io, .CANCUN, is_jit, is_nofusion, true, w, opts),
-        .PRAGUE => try dispatchEngine(init.io, .PRAGUE, is_jit, is_nofusion, true, w, opts),
-        .OSAKA => try dispatchEngine(init.io, .OSAKA, is_jit, is_nofusion, true, w, opts),
-        .AMSTERDAM => try dispatchEngine(init.io, .AMSTERDAM, is_jit, is_nofusion, true, w, opts),
-        .BOGOTA => try dispatchEngine(init.io, .BOGOTA, is_jit, is_nofusion, true, w, opts),
+        .FRONTIER => try dispatchEngine(init.io, .FRONTIER, engine_kind, false, w, opts),
+        .HOMESTEAD, .DAO => try dispatchEngine(init.io, .HOMESTEAD, engine_kind, false, w, opts),
+        .TANGERINE_WHISTLE => try dispatchEngine(init.io, .TANGERINE_WHISTLE, engine_kind, false, w, opts),
+        .SPURIOUS_DRAGON => try dispatchEngine(init.io, .SPURIOUS_DRAGON, engine_kind, false, w, opts),
+        .BYZANTIUM => try dispatchEngine(init.io, .BYZANTIUM, engine_kind, false, w, opts),
+        .CONSTANTINOPLE => try dispatchEngine(init.io, .CONSTANTINOPLE, engine_kind, false, w, opts),
+        .PETERSBURG => try dispatchEngine(init.io, .PETERSBURG, engine_kind, false, w, opts),
+        .ISTANBUL, .MUIR_GLACIER => try dispatchEngine(init.io, .ISTANBUL, engine_kind, false, w, opts),
+        .BERLIN => try dispatchEngine(init.io, .BERLIN, engine_kind, false, w, opts),
+        .LONDON, .ARROW_GLACIER, .GRAY_GLACIER => try dispatchEngine(init.io, .LONDON, engine_kind, false, w, opts),
+        .MERGE => try dispatchEngine(init.io, .MERGE, engine_kind, false, w, opts),
+        .SHANGHAI => try dispatchEngine(init.io, .SHANGHAI, engine_kind, false, w, opts),
+        .CANCUN => try dispatchEngine(init.io, .CANCUN, engine_kind, true, w, opts),
+        .PRAGUE => try dispatchEngine(init.io, .PRAGUE, engine_kind, true, w, opts),
+        .OSAKA => try dispatchEngine(init.io, .OSAKA, engine_kind, true, w, opts),
+        .AMSTERDAM => try dispatchEngine(init.io, .AMSTERDAM, engine_kind, true, w, opts),
+        .BOGOTA => try dispatchEngine(init.io, .BOGOTA, engine_kind, true, w, opts),
     }
 }
 
@@ -258,26 +285,52 @@ fn parseHardfork(name: []const u8) ?evm.Hardfork {
 fn dispatchEngine(
     io: std.Io,
     comptime hardfork: evm.Hardfork,
-    is_jit: bool,
-    is_nofusion: bool,
+    engine_kind: anytype,
     comptime allow_modern_variants: bool,
     w: JsonWorkload,
     opts: CliOptions,
 ) !void {
-    if (is_jit) {
-        if (comptime allow_modern_variants and (hardfork == .CANCUN or hardfork == .PRAGUE or hardfork == .OSAKA)) {
-            try executeWith(io, hardfork, true, true, w, opts);
-        } else {
-            try executeWith(io, hardfork, true, false, w, opts);
-        }
-    } else if (is_nofusion) {
-        if (comptime allow_modern_variants) {
-            try executeWith(io, hardfork, false, false, w, opts);
-        } else {
-            try executeWith(io, hardfork, true, false, w, opts);
-        }
-    } else {
-        try executeWith(io, hardfork, true, false, w, opts);
+    switch (engine_kind) {
+        .jit => {
+            if (comptime allow_modern_variants or hardfork == .FRONTIER or hardfork == .LONDON or hardfork == .SHANGHAI) {
+                try executeWith(io, hardfork, true, true, false, false, w, opts);
+            } else {
+                try executeWith(io, hardfork, true, false, false, false, w, opts);
+            }
+        },
+        .jit_kc => {
+            if (comptime hardfork == .OSAKA) {
+                try executeWith(io, hardfork, true, true, true, false, w, opts);
+            } else if (comptime allow_modern_variants) {
+                try executeWith(io, hardfork, true, true, false, false, w, opts);
+            } else {
+                try executeWith(io, hardfork, true, false, false, false, w, opts);
+            }
+        },
+        .t3_llvm => {
+            if (comptime allow_modern_variants or hardfork == .FRONTIER or hardfork == .LONDON or hardfork == .SHANGHAI) {
+                try executeWith(io, hardfork, true, true, false, true, w, opts);
+            } else {
+                try emitUnsupported(io, opts, w, "tier3 llvm enabled on modern & milestone forks");
+            }
+        },
+        .kc => {
+            if (comptime hardfork == .OSAKA) {
+                try executeWith(io, hardfork, true, false, true, false, w, opts);
+            } else {
+                try executeWith(io, hardfork, true, false, false, false, w, opts);
+            }
+        },
+        .nofusion => {
+            if (comptime hardfork == .OSAKA) {
+                try executeWith(io, hardfork, false, false, false, false, w, opts);
+            } else {
+                try executeWith(io, hardfork, true, false, false, false, w, opts);
+            }
+        },
+        .default => {
+            try executeWith(io, hardfork, true, false, false, false, w, opts);
+        },
     }
 }
 
@@ -297,6 +350,8 @@ fn executeWith(
     comptime hardfork: evm.Hardfork,
     comptime enable_fusion: bool,
     comptime enable_native_jit: bool,
+    comptime enable_keccak_cache: bool,
+    enable_tier3_llvm: bool,
     w: JsonWorkload,
     opts: CliOptions,
 ) !void {
@@ -304,6 +359,7 @@ fn executeWith(
     const EvmType = evm.Evm(.{
         .eips = .{ .hardfork = hardfork },
         .enable_fusion = enable_fusion,
+        .enable_keccak_cache = enable_keccak_cache,
         .track_state_dump = false,
         .loop_quota = instruction_limit,
         .tracer_config = .disabled,
@@ -312,6 +368,12 @@ fn executeWith(
         .enable_jit = enable_native_jit,
         .tier_policy = .eager,
     });
+    if (comptime enable_native_jit) {
+        if (enable_tier3_llvm and !EvmType.JitBridge.jit.llvm.enabled) {
+            try emitUnsupported(io, opts, w, "tier3 llvm not compiled into binary (build with -Dllvm-jit=true)");
+            return;
+        }
+    }
     const Address = evm.Primitives.Address;
 
     const database = try allocator.create(evm.Database);
@@ -437,6 +499,25 @@ fn executeWith(
     defer allocator.destroy(machine);
     machine.* = try EvmType.init(allocator, database, block, tx_ctx, tx_gas_price, caller);
     defer machine.deinit();
+    if (comptime enable_native_jit) {
+        if (enable_tier3_llvm) {
+            const Bridge = EvmType.JitBridge;
+            machine.jit_bridge.deinit();
+            machine.jit_bridge.cache = try Bridge.jit.JitCache.init(allocator, .{
+                .capacity = 64,
+                .hot_threshold = 1,
+                .options = Bridge.options,
+                .content_addressed = true,
+                .tier3 = .{ .standalone = true, .engine = .{
+                    .opt = .o2,
+                    .codegen = .default,
+                    .preserve_stack = false,
+                    .carry_depth = 32,
+                    .call_scan = true,
+                } },
+            });
+        }
+    }
 
     // Preflight verification
     const preflight_start = std.Io.Clock.awake.now(io);
@@ -462,7 +543,15 @@ fn executeWith(
         // transaction was compiled: none fell back to the interpreter.
         const stats = machine.jit_bridge.stats;
         jit_compiled = stats.native_frames > 0 and stats.interpreted_frames == 0 and stats.compile_failures == 0;
-        if (jit_compiled and target_code_bytes.len > 0) {
+        if (enable_tier3_llvm) {
+            if (machine.jit_bridge.cache) |*cache| {
+                if (cache.tier3) |service| {
+                    const t3 = service.stats();
+                    const total = t3.emit_ns + t3.opt_ns + t3.codegen_ns;
+                    if (total > 0) compile_times = .{ .median_ns = total, .cold_ns = total };
+                }
+            }
+        } else if (jit_compiled and target_code_bytes.len > 0) {
             compile_times = try measureCompile(io, allocator, Bridge, target_code_bytes);
         }
     }
@@ -479,6 +568,25 @@ fn executeWith(
             defer allocator.destroy(cold_m);
             try cold_m.initInPlace(allocator, database, block, tx_ctx, tx_gas_price, caller);
             defer cold_m.deinit();
+            if (comptime enable_native_jit) {
+                if (enable_tier3_llvm) {
+                    const Bridge = EvmType.JitBridge;
+                    cold_m.jit_bridge.deinit();
+                    cold_m.jit_bridge.cache = try Bridge.jit.JitCache.init(allocator, .{
+                        .capacity = 64,
+                        .hot_threshold = 1,
+                        .options = Bridge.options,
+                        .content_addressed = true,
+                        .tier3 = .{ .standalone = true, .engine = .{
+                            .opt = .o2,
+                            .codegen = .default,
+                            .preserve_stack = false,
+                            .carry_depth = 32,
+                            .call_scan = true,
+                        } },
+                    });
+                }
+            }
             var res = cold_m.simulate(call_params);
             defer res.deinit(allocator);
             if (!res.success or (tx_gas_limit - res.gas_left) != ref_gas_used or !std.mem.eql(u8, res.output, ref_output)) {
@@ -512,6 +620,25 @@ fn executeWith(
             defer allocator.destroy(cold_m);
             const t0 = std.Io.Clock.awake.now(io);
             try cold_m.initInPlace(allocator, database, block, tx_ctx, tx_gas_price, caller);
+            if (comptime enable_native_jit) {
+                if (enable_tier3_llvm) {
+                    const Bridge = EvmType.JitBridge;
+                    cold_m.jit_bridge.deinit();
+                    cold_m.jit_bridge.cache = try Bridge.jit.JitCache.init(allocator, .{
+                        .capacity = 64,
+                        .hot_threshold = 1,
+                        .options = Bridge.options,
+                        .content_addressed = true,
+                        .tier3 = .{ .standalone = true, .engine = .{
+                            .opt = .o2,
+                            .codegen = .default,
+                            .preserve_stack = false,
+                            .carry_depth = 32,
+                            .call_scan = true,
+                        } },
+                    });
+                }
+            }
             var res = cold_m.simulate(call_params);
             sample_ns = @intCast(@max(0, t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
             defer cold_m.deinit();

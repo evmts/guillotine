@@ -387,10 +387,8 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             const gas_after = verified_ops.chargeGasChecked(Gas, gas.*, words * 3) orelse return false;
             gas.* = gas_after;
             const data = frame.memory.flat.data;
-            if (d <= s) {
-                std.mem.copyForwards(u8, data[d .. d + l], data[s .. s + l]);
-            } else {
-                std.mem.copyBackwards(u8, data[d .. d + l], data[s .. s + l]);
+            if (d != s) {
+                @memmove(data[d .. d + l], data[s .. s + l]);
             }
             return true;
         }
@@ -504,6 +502,17 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             emit: *Blocks.Scratch,
             scratch: std.mem.Allocator,
         ) Outcome {
+            return executeWithSentinel(frame, code, blocks, emit, scratch, db_has_sentinel);
+        }
+
+        pub fn executeWithSentinel(
+            frame: *FrameType,
+            code: []const u8,
+            blocks: ?*Blocks,
+            emit: *Blocks.Scratch,
+            scratch: std.mem.Allocator,
+            has_sentinel: bool,
+        ) Outcome {
             if (blocks) |schedule| return executeWithSchedule(
                 frame,
                 code,
@@ -513,7 +522,7 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
                 null,
                 0,
                 false,
-                db_has_sentinel,
+                has_sentinel,
             );
             return executePureTier0(
                 frame,
@@ -549,9 +558,10 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             schedule: *Blocks,
             emit: *Blocks.Scratch,
             scratch: std.mem.Allocator,
+            has_sentinel: bool,
         ) Outcome {
             comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
-            const safe_code = ensureSentinel(code, db_has_sentinel, scratch) catch |err| return .{ .fault = err };
+            const safe_code = ensureSentinel(code, has_sentinel, scratch) catch |err| return .{ .fault = err };
             const evm = frame.getEvm();
             (&evm.tracer).assert(
                 safe_code.len == schedule.code_len,
@@ -595,6 +605,18 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             left: Blocks.Exit,
         ) Outcome {
             return executeWithSchedule(frame, code, blocks, emit, scratch, left, 0, false, db_has_sentinel);
+        }
+
+        pub fn executeFromWithSentinel(
+            frame: *FrameType,
+            code: []const u8,
+            blocks: *Blocks,
+            emit: *Blocks.Scratch,
+            scratch: std.mem.Allocator,
+            left: Blocks.Exit,
+            has_sentinel: bool,
+        ) Outcome {
+            return executeWithSchedule(frame, code, blocks, emit, scratch, left, 0, false, has_sentinel);
         }
 
         /// Lazy JUMPDEST cache + per-edge `(pc, target)` backward-jump loop detector for pure Tier 0.

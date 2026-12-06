@@ -20,7 +20,6 @@ const Reservation = @import("reservation.zig").Reservation;
 const WORD_SIZE = 32;
 const WORD_SHIFT = 5; // log2(32)
 const WORD_MASK = 31; // 32 - 1
-const FAST_PATH_THRESHOLD = 32;
 
 pub const MemoryError = error{
     OutOfMemory,
@@ -280,6 +279,15 @@ pub fn Memory(config: MemoryConfig) type {
             invariant.assert(self.size_internal() <= MEMORY_LIMIT, "Memory.ensure_capacity: size > limit");
         }
 
+        /// Upper bound on bytes that may hold non-zero values from prior use of the
+        /// backing buffer. For an OS-backed `Reservation`, bytes at offset `>= dirty`
+        /// (and `>= old_len`) are guaranteed zero by the kernel and need neither
+        /// `@memset` nor page faults.
+        inline fn zeroHorizon(self: *const Self, limit: usize) usize {
+            if (self.reserved) return @min(limit, Reservation.of(self.buffer_ptr).dirty);
+            return limit;
+        }
+
         /// Fast-path growth inside already-available capacity (the 4 KiB inline
         /// backing or a committed reservation) for a 32-byte word write at `offset`.
         /// Zeroes only bytes outside `[offset, offset + 32)`. Returns false when the
@@ -296,17 +304,19 @@ pub fn Memory(config: MemoryConfig) type {
             const old_len = self.flat.len;
             if (new_len > old_len) {
                 const data = self.flat.data;
-                if (offset > old_len) {
-                    const gap = offset - old_len;
+                const hz = self.zeroHorizon(new_len);
+                const gap_end = @min(offset, hz);
+                if (gap_end > old_len) {
+                    const gap = gap_end - old_len;
                     if (gap == 32) {
                         @memset(data[old_len..][0..32], 0);
                     } else if (gap == 64) {
                         @memset(data[old_len..][0..64], 0);
                     } else {
-                        @memset(data[old_len..offset], 0);
+                        @memset(data[old_len..gap_end], 0);
                     }
                 }
-                if (end < new_len) @memset(data[end..new_len], 0);
+                if (end < hz) @memset(data[end..hz], 0);
                 self.buffer_ptr.items.len = new_len;
                 self.flat.len = new_len;
             }
@@ -328,7 +338,8 @@ pub fn Memory(config: MemoryConfig) type {
             if (new_len > MEMORY_LIMIT or new_len > self.buffer_ptr.capacity) return false;
             const old_len = self.flat.len;
             if (new_len > old_len) {
-                @memset(self.flat.data[old_len..new_len], 0);
+                const hz = self.zeroHorizon(new_len);
+                if (old_len < hz) @memset(self.flat.data[old_len..hz], 0);
                 self.buffer_ptr.items.len = new_len;
                 self.flat.len = new_len;
             }
@@ -351,88 +362,19 @@ pub fn Memory(config: MemoryConfig) type {
                 return MemoryError.MemoryOverflow;
             }
 
-            const current_len = self.buffer_ptr.*.items.len;
-            if (required_total <= current_len) return;
+            const old_len = self.buffer_ptr.*.items.len;
+            if (required_total <= old_len) return;
 
-            // Fast path for small growth (common for single word operations)
-            const growth = required_total - current_len;
-            if (growth <= FAST_PATH_THRESHOLD) {
-                @branchHint(.likely);
-                // For small growth, try to use existing capacity first
-                if (required_total <= self.buffer_ptr.*.capacity) {
-                    @branchHint(.likely);
-                    // We have capacity, just extend length and zero
-                    const old_len = current_len;
-                    self.buffer_ptr.*.items.len = required_total;
-
-                    // Use SIMD for zeroing if vector_length > 1 and data is large enough
-                    if (config.vector_length > 1) {
-                        const slice = self.buffer_ptr.*.items[old_len..required_total];
-                        // Only use SIMD if we have enough data AND proper alignment
-                        const ptr_addr = @intFromPtr(slice.ptr);
-                        const alignment_ok = (ptr_addr % @alignOf(@Vector(config.vector_length, u8))) == 0;
-
-                        if (slice.len >= config.vector_length and alignment_ok and config.vector_length > 1) {
-                            const VectorType = @Vector(config.vector_length, u8);
-                            const zero_vec: VectorType = @splat(0);
-
-                            // SIMD-aligned chunks
-                            var i: usize = 0;
-                            while (i + config.vector_length <= slice.len) : (i += config.vector_length) {
-                                const ptr: *VectorType = @ptrCast(@alignCast(slice.ptr + i));
-                                ptr.* = zero_vec;
-                            }
-                            // Handle remainder
-                            if (i < slice.len) {
-                                @memset(slice[i..], 0);
-                            }
-                        } else {
-                            @memset(slice, 0);
-                        }
-                    } else {
-                        @memset(self.buffer_ptr.*.items[old_len..required_total], 0);
-                    }
-                    return;
-                }
+            if (required_total > self.buffer_ptr.*.capacity) {
+                try self.reserveTotal(allocator, required_total);
             }
-
-            // Standard path for larger growth
-            const old_len = current_len;
-            // Use ensureTotalCapacity + manual growth to control zeroing
-            try self.reserveTotal(allocator, required_total);
             self.buffer_ptr.*.items.len = required_total;
 
-            // Zero only the new portion with SIMD if applicable
-            if (config.vector_length > 1) {
-                const slice = self.buffer_ptr.*.items[old_len..required_total];
-                if (slice.len >= config.vector_length * 4) { // Only use SIMD for larger buffers
-                    // Check alignment before attempting SIMD
-                    const ptr_addr = @intFromPtr(slice.ptr);
-                    const alignment_ok = (ptr_addr % @alignOf(@Vector(config.vector_length, u8))) == 0;
-
-                    if (alignment_ok) {
-                        const VectorType = @Vector(config.vector_length, u8);
-                        const zero_vec: VectorType = @splat(0);
-
-                        // SIMD-aligned chunks
-                        var i: usize = 0;
-                        while (i + config.vector_length <= slice.len) : (i += config.vector_length) {
-                            const ptr: *VectorType = @ptrCast(@alignCast(slice.ptr + i));
-                            ptr.* = zero_vec;
-                        }
-                        // Handle remainder
-                        if (i < slice.len) {
-                            @memset(slice[i..], 0);
-                        }
-                    } else {
-                        // Fallback to scalar if not aligned
-                        @memset(slice, 0);
-                    }
-                } else {
-                    @memset(slice, 0);
-                }
-            } else {
-                @memset(self.buffer_ptr.*.items[old_len..required_total], 0);
+            // Zero only bytes that may contain non-zero data from prior use; untouched
+            // pages above a reservation's `dirty` horizon are already kernel-zeroed.
+            const zero_end = self.zeroHorizon(required_total);
+            if (old_len < zero_end) {
+                @memset(self.buffer_ptr.*.items[old_len..zero_end], 0);
             }
         }
 
@@ -491,12 +433,15 @@ pub fn Memory(config: MemoryConfig) type {
             if (try self.extendUninit(allocator, end)) |old_len| {
                 self.sync();
                 // Zero what the copy below does not write: the gap before the range
-                // and the padding up to the new word-aligned end.
+                // and the padding up to the new word-aligned end, clamped to the
+                // reservation's dirty horizon so virgin OS pages are never faulted.
                 const items = self.buffer_ptr.*.items;
+                const hz = self.zeroHorizon(items.len);
                 const start = @as(usize, self.checkpoint) + dest;
                 const tail = @max(start + length, old_len);
-                if (start > old_len) @memset(items[old_len..start], 0);
-                if (tail < items.len) @memset(items[tail..], 0);
+                const gap_end = @min(start, hz);
+                if (gap_end > old_len) @memset(items[old_len..gap_end], 0);
+                if (tail < hz) @memset(items[tail..hz], 0);
             }
             // `extendUninit` bounded checkpoint + round_up(end) by MEMORY_LIMIT.
             const target = self.buffer_ptr.*.items[@as(usize, self.checkpoint) + dest ..][0..length];
@@ -710,6 +655,10 @@ pub fn Memory(config: MemoryConfig) type {
         /// moves the checkpoint to the end of the buffer and leaves the owner's
         /// bytes alone.
         pub fn clear(self: *Self) void {
+            if (self.reserved) {
+                const res = Reservation.of(self.buffer_ptr);
+                res.dirty = @max(res.dirty, self.buffer_ptr.*.items.len);
+            }
             if (self.ownsBuffer()) {
                 self.buffer_ptr.*.items.len = 0;
                 self.checkpoint = 0;

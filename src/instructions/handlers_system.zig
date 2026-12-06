@@ -369,9 +369,62 @@ pub fn Handlers(FrameType: type) type {
             return callFamily(self, cursor, .call);
         }
 
+        const FastCallMem = struct {
+            in_end: usize,
+            out_end: usize,
+            max_end: usize,
+            mem_cost: u64,
+        };
+
+        /// Bounds-check CALL/DELEGATECALL/STATICCALL input & output slices against the
+        /// frame's already-available flat memory capacity (inline 4 KiB buffer or
+        /// committed reservation), computing expansion gas without mutating memory.
+        inline fn prepareFastCallMemory(
+            self: *FrameType,
+            in_off: WordType,
+            in_size: WordType,
+            out_off: WordType,
+            out_size: WordType,
+        ) ?FastCallMem {
+            const mem_len = self.memory.flat.len;
+            const cap = if (self.memory.checkpoint == 0)
+                @min(self.memory.buffer_ptr.capacity, FrameType.Memory.MEMORY_LIMIT)
+            else
+                mem_len;
+            const in_end: usize = if (in_size == 0) 0 else blk: {
+                if (in_off > cap or in_size > cap) return null;
+                const o: usize = @intCast(in_off);
+                const s: usize = @intCast(in_size);
+                if (s > cap - o) return null;
+                break :blk o + s;
+            };
+            const out_end: usize = if (out_size == 0) 0 else blk: {
+                if (out_off > cap or out_size > cap) return null;
+                const o: usize = @intCast(out_off);
+                const s: usize = @intCast(out_size);
+                if (s > cap - o) return null;
+                break :blk o + s;
+            };
+            const max_end = @max(in_end, out_end);
+            if (max_end <= mem_len) {
+                return .{ .in_end = in_end, .out_end = out_end, .max_end = max_end, .mem_cost = 0 };
+            }
+            const rounded, const ov = @addWithOverflow(max_end, 31);
+            if (ov != 0) return null;
+            const rounded_end = rounded & ~@as(usize, 31);
+            if (rounded_end > cap) return null;
+            return .{
+                .in_end = in_end,
+                .out_end = out_end,
+                .max_end = max_end,
+                .mem_cost = self.memory.get_expansion_cost(max_end),
+            };
+        }
+
         /// CALL opcode (0xf1) - Message-call into an account.
         /// Stack: [gas, address, value, input_offset, input_size, output_offset, output_size] → [success]
-        /// Native register-ABI fast path for warm zero-value in-bounds calls to cached contracts.
+        /// Native register-ABI fast path for zero-value calls to cached contracts (including
+        /// in-capacity memory expansion such as fresh proxy/diamond frames).
         pub fn call(
             self: *FrameType,
             cursor: [*]const Dispatch.Item,
@@ -393,34 +446,48 @@ pub fn Handlers(FrameType: type) type {
                 const evm = self.getEvm();
                 if (!evm.canSkipStaticSnapshot() or evm.host_failure != null or
                     evm.depth > FrameType.Evm.max_call_depth_const) break :fast;
-                const mem_len = self.memory.flat.len;
                 const in_off = sp[3];
                 const in_size = sp[4];
                 const out_off = sp[5];
                 const out_size = sp[6];
-                const in_end = if (in_size == 0) 0 else blk: {
-                    if (in_off > mem_len or in_size > mem_len) break :fast;
-                    const o: usize = @intCast(in_off);
-                    const s: usize = @intCast(in_size);
-                    if (s > mem_len - o) break :fast;
-                    break :blk o + s;
-                };
-                const out_end = if (out_size == 0) 0 else blk: {
-                    if (out_off > mem_len or out_size > mem_len) break :fast;
-                    const o: usize = @intCast(out_off);
-                    const s: usize = @intCast(out_size);
-                    if (s > mem_len - o) break :fast;
-                    break :blk o + s;
-                };
+                const fm = prepareFastCallMemory(self, in_off, in_size, out_off, out_size) orelse break :fast;
                 const addr = address_utils.fromWord(WordType, sp[1]);
-                if (isZeroHighAddressBytes(addr)) break :fast;
+                if (isZeroHighAddressBytes(addr)) {
+                    if (comptime @hasDecl(FrameType.Evm, "isFastBuiltinPrecompile")) {
+                        if (evm.depth < FrameType.Evm.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
+                            var rem_gas = gas;
+                            if (fm.mem_cost > 0) {
+                                rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, fm.mem_cost) orelse {
+                                    @branchHint(.cold);
+                                    const s = N.StackView.init(sp, t0, t1, t2, t3);
+                                    return N.exit(self, .CALL, s, gas, .out_of_gas);
+                                };
+                                _ = self.memory.growWithinCapacityZeroed(fm.max_end);
+                            }
+                            const available: u64 = @intCast(rem_gas);
+                            const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
+                            const forwarded = @min(requested, available - available / 64);
+                            const in_buf: []const u8 = if (fm.in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..fm.in_end];
+                            const out_buf: []u8 = if (fm.out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..fm.out_end];
+                            const outcome = evm.executeFastBuiltinPrecompile(addr, in_buf, forwarded, out_buf);
+                            rem_gas = rem_gas - @as(FrameType.GasType, @intCast(forwarded)) + @as(FrameType.GasType, @intCast(outcome.gas_left));
+                            const next = cursor + 1;
+                            return @call(
+                                handler_abi.tail_mod,
+                                next[0].opcode_handler,
+                                .{ self, next, sp + 6, rem_gas, @as(u64, @intFromBool(outcome.success)), 0, 0, 0 },
+                            );
+                        }
+                    }
+                    break :fast;
+                }
                 const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
                 const access_cost = evm.accessNonPrecompileAddress(addr) catch {
                     @branchHint(.cold);
                     const s = N.StackView.init(sp, t0, t1, t2, t3);
                     return N.exit(self, .CALL, s, gas, .allocation_error);
                 };
-                const extra_gas = access_cost -| fork_gas.warm_access_cost;
+                const extra_gas = verified_ops.saturatingGasSum(access_cost -| fork_gas.warm_access_cost, fm.mem_cost);
                 var rem_gas = gas;
                 if (extra_gas > 0) {
                     rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, extra_gas) orelse {
@@ -429,12 +496,15 @@ pub fn Handlers(FrameType: type) type {
                         return N.exit(self, .CALL, s, gas, .out_of_gas);
                     };
                 }
+                if (fm.max_end > self.memory.flat.len) {
+                    _ = self.memory.growWithinCapacityZeroed(fm.max_end);
+                }
                 const available: u64 = @intCast(rem_gas);
                 const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
                 const forwarded = @min(requested, available - available / 64);
                 rem_gas -= @intCast(forwarded);
-                const in_buf: []const u8 = if (in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..in_end];
-                const out_buf: []u8 = if (out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..out_end];
+                const in_buf: []const u8 = if (fm.in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..fm.in_end];
+                const out_buf: []u8 = if (fm.out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..fm.out_end];
                 const outcome = evm.executeNestedCallCode(
                     self.contract_address,
                     addr,
@@ -476,7 +546,8 @@ pub fn Handlers(FrameType: type) type {
 
         /// DELEGATECALL opcode (0xf4) - Message-call with alternative account's code, keeping sender and value.
         /// Stack: [gas, address, input_offset, input_size, output_offset, output_size] → [success]
-        /// Native register-ABI fast path for warm cached contracts and empty non-precompile targets.
+        /// Native register-ABI fast path for warm cached contracts (including in-capacity memory
+        /// expansion) and empty non-precompile targets.
         pub fn delegatecall(
             self: *FrameType,
             cursor: [*]const Dispatch.Item,
@@ -496,35 +567,49 @@ pub fn Handlers(FrameType: type) type {
                 const evm = self.getEvm();
                 if (!evm.canSkipStaticSnapshot() or evm.host_failure != null or
                     evm.depth > FrameType.Evm.max_call_depth_const) break :fast;
+                const in_off = sp[2];
+                const in_size = sp[3];
+                const out_off = sp[4];
+                const out_size = sp[5];
+                const fm = prepareFastCallMemory(self, in_off, in_size, out_off, out_size) orelse break :fast;
                 const addr = address_utils.fromWord(WordType, sp[1]);
-                if (isZeroHighAddressBytes(addr)) break :fast;
+                if (isZeroHighAddressBytes(addr)) {
+                    if (comptime @hasDecl(FrameType.Evm, "isFastBuiltinPrecompile")) {
+                        if (evm.depth < FrameType.Evm.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
+                            var rem_gas = gas;
+                            if (fm.mem_cost > 0) {
+                                rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, fm.mem_cost) orelse {
+                                    @branchHint(.cold);
+                                    const s = N.StackView.init(sp, t0, t1, t2, t3);
+                                    return N.exit(self, .DELEGATECALL, s, gas, .out_of_gas);
+                                };
+                                _ = self.memory.growWithinCapacityZeroed(fm.max_end);
+                            }
+                            const available: u64 = @intCast(rem_gas);
+                            const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
+                            const forwarded = @min(requested, available - available / 64);
+                            const in_buf: []const u8 = if (fm.in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..fm.in_end];
+                            const out_buf: []u8 = if (fm.out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..fm.out_end];
+                            const outcome = evm.executeFastBuiltinPrecompile(addr, in_buf, forwarded, out_buf);
+                            rem_gas = rem_gas - @as(FrameType.GasType, @intCast(forwarded)) + @as(FrameType.GasType, @intCast(outcome.gas_left));
+                            const next = cursor + 1;
+                            return @call(
+                                handler_abi.tail_mod,
+                                next[0].opcode_handler,
+                                .{ self, next, sp + 5, rem_gas, @as(u64, @intFromBool(outcome.success)), 0, 0, 0 },
+                            );
+                        }
+                    }
+                    break :fast;
+                }
                 if (comptime @hasDecl(FrameType.Evm, "executeNestedDelegateCode")) {
                     if (evm.database.cachedCode(addr.bytes)) |hit| {
-                        const mem_len = self.memory.flat.len;
-                        const in_off = sp[2];
-                        const in_size = sp[3];
-                        const out_off = sp[4];
-                        const out_size = sp[5];
-                        const in_end = if (in_size == 0) 0 else blk: {
-                            if (in_off > mem_len or in_size > mem_len) break :fast;
-                            const o: usize = @intCast(in_off);
-                            const s: usize = @intCast(in_size);
-                            if (s > mem_len - o) break :fast;
-                            break :blk o + s;
-                        };
-                        const out_end = if (out_size == 0) 0 else blk: {
-                            if (out_off > mem_len or out_size > mem_len) break :fast;
-                            const o: usize = @intCast(out_off);
-                            const s: usize = @intCast(out_size);
-                            if (s > mem_len - o) break :fast;
-                            break :blk o + s;
-                        };
                         const access_cost = evm.accessNonPrecompileAddress(addr) catch {
                             @branchHint(.cold);
                             const s = N.StackView.init(sp, t0, t1, t2, t3);
                             return N.exit(self, .DELEGATECALL, s, gas, .allocation_error);
                         };
-                        const extra_gas = access_cost -| fork_gas.warm_access_cost;
+                        const extra_gas = verified_ops.saturatingGasSum(access_cost -| fork_gas.warm_access_cost, fm.mem_cost);
                         var rem_gas = gas;
                         if (extra_gas > 0) {
                             rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, extra_gas) orelse {
@@ -533,12 +618,15 @@ pub fn Handlers(FrameType: type) type {
                                 return N.exit(self, .DELEGATECALL, s, gas, .out_of_gas);
                             };
                         }
+                        if (fm.max_end > self.memory.flat.len) {
+                            _ = self.memory.growWithinCapacityZeroed(fm.max_end);
+                        }
                         const available: u64 = @intCast(rem_gas);
                         const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
                         const forwarded = @min(requested, available - available / 64);
                         rem_gas -= @intCast(forwarded);
-                        const in_buf: []const u8 = if (in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..in_end];
-                        const out_buf: []u8 = if (out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..out_end];
+                        const in_buf: []const u8 = if (fm.in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..fm.in_end];
+                        const out_buf: []u8 = if (fm.out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..fm.out_end];
                         const outcome = evm.executeNestedDelegateCode(
                             self.caller,
                             self.contract_address,
@@ -600,7 +688,8 @@ pub fn Handlers(FrameType: type) type {
 
         /// STATICCALL opcode (0xfa) - Static message-call into an account.
         /// Stack: [gas, address, input_offset, input_size, output_offset, output_size] → [success]
-        /// Native register-ABI fast path for warm in-bounds calls to cached contracts.
+        /// Native register-ABI fast path for calls to cached contracts (including in-capacity
+        /// memory expansion such as fresh proxy/diamond frames).
         pub fn staticcall(
             self: *FrameType,
             cursor: [*]const Dispatch.Item,
@@ -621,34 +710,48 @@ pub fn Handlers(FrameType: type) type {
                 const evm = self.getEvm();
                 if (!evm.canSkipStaticSnapshot() or evm.host_failure != null or
                     evm.depth > FrameType.Evm.max_call_depth_const) break :fast;
-                const mem_len = self.memory.flat.len;
                 const in_off = sp[2];
                 const in_size = sp[3];
                 const out_off = sp[4];
                 const out_size = sp[5];
-                const in_end = if (in_size == 0) 0 else blk: {
-                    if (in_off > mem_len or in_size > mem_len) break :fast;
-                    const o: usize = @intCast(in_off);
-                    const s: usize = @intCast(in_size);
-                    if (s > mem_len - o) break :fast;
-                    break :blk o + s;
-                };
-                const out_end = if (out_size == 0) 0 else blk: {
-                    if (out_off > mem_len or out_size > mem_len) break :fast;
-                    const o: usize = @intCast(out_off);
-                    const s: usize = @intCast(out_size);
-                    if (s > mem_len - o) break :fast;
-                    break :blk o + s;
-                };
+                const fm = prepareFastCallMemory(self, in_off, in_size, out_off, out_size) orelse break :fast;
                 const addr = address_utils.fromWord(WordType, sp[1]);
-                if (isZeroHighAddressBytes(addr)) break :fast;
+                if (isZeroHighAddressBytes(addr)) {
+                    if (comptime @hasDecl(FrameType.Evm, "isFastBuiltinPrecompile")) {
+                        if (evm.depth < FrameType.Evm.max_call_depth_const and evm.isFastBuiltinPrecompile(addr)) {
+                            var rem_gas = gas;
+                            if (fm.mem_cost > 0) {
+                                rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, fm.mem_cost) orelse {
+                                    @branchHint(.cold);
+                                    const s = N.StackView.init(sp, t0, t1, t2, t3);
+                                    return N.exit(self, .STATICCALL, s, gas, .out_of_gas);
+                                };
+                                _ = self.memory.growWithinCapacityZeroed(fm.max_end);
+                            }
+                            const available: u64 = @intCast(rem_gas);
+                            const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
+                            const forwarded = @min(requested, available - available / 64);
+                            const in_buf: []const u8 = if (fm.in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..fm.in_end];
+                            const out_buf: []u8 = if (fm.out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..fm.out_end];
+                            const outcome = evm.executeFastBuiltinPrecompile(addr, in_buf, forwarded, out_buf);
+                            rem_gas = rem_gas - @as(FrameType.GasType, @intCast(forwarded)) + @as(FrameType.GasType, @intCast(outcome.gas_left));
+                            const next = cursor + 1;
+                            return @call(
+                                handler_abi.tail_mod,
+                                next[0].opcode_handler,
+                                .{ self, next, sp + 5, rem_gas, @as(u64, @intFromBool(outcome.success)), 0, 0, 0 },
+                            );
+                        }
+                    }
+                    break :fast;
+                }
                 const hit = evm.database.cachedCode(addr.bytes) orelse break :fast;
                 const access_cost = evm.accessNonPrecompileAddress(addr) catch {
                     @branchHint(.cold);
                     const s = N.StackView.init(sp, t0, t1, t2, t3);
                     return N.exit(self, .STATICCALL, s, gas, .allocation_error);
                 };
-                const extra_gas = access_cost -| fork_gas.warm_access_cost;
+                const extra_gas = verified_ops.saturatingGasSum(access_cost -| fork_gas.warm_access_cost, fm.mem_cost);
                 var rem_gas = gas;
                 if (extra_gas > 0) {
                     rem_gas = verified_ops.chargeGasChecked(FrameType.GasType, rem_gas, extra_gas) orelse {
@@ -657,12 +760,15 @@ pub fn Handlers(FrameType: type) type {
                         return N.exit(self, .STATICCALL, s, gas, .out_of_gas);
                     };
                 }
+                if (fm.max_end > self.memory.flat.len) {
+                    _ = self.memory.growWithinCapacityZeroed(fm.max_end);
+                }
                 const available: u64 = @intCast(rem_gas);
                 const requested: u64 = if ((t1 | t2 | t3) != 0) std.math.maxInt(u64) else t0;
                 const forwarded = @min(requested, available - available / 64);
                 rem_gas -= @intCast(forwarded);
-                const in_buf: []const u8 = if (in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..in_end];
-                const out_buf: []u8 = if (out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..out_end];
+                const in_buf: []const u8 = if (fm.in_end == 0) &.{} else self.memory.flat.data[@intCast(in_off)..fm.in_end];
+                const out_buf: []u8 = if (fm.out_end == 0) &.{} else self.memory.flat.data[@intCast(out_off)..fm.out_end];
                 const outcome = evm.executeNestedStaticCode(
                     self.contract_address,
                     addr,

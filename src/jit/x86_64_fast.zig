@@ -55,6 +55,102 @@ pub fn tryShiftReg256WholeLimbs(st: *lower.Stack, op: u8, shift: u256) Error!boo
     return true;
 }
 
+/// Register-resident constant `SHL`/`SHR` on `.reg256` for non-multiple-of-64
+/// shifts (e.g. Q96 `SHR 96`, bit-packing `SHR 8`/`SHL 8`). Reuses uniquely-owned
+/// source limb registers in place without spilling the 256-bit word to memory.
+pub fn tryShiftReg256General(st: *lower.Stack, op: u8, shift: u256) Error!bool {
+    if (op != 0x1B and op != 0x1C) return false;
+    if (shift == 0 or shift >= 256 or (shift % 64) == 0) return false;
+    if (st.slots.items.len < 2 or st.slots.items[st.slots.items.len - 2] != .reg256) return false;
+    const src_peek = st.slots.items[st.slots.items.len - 2].reg256;
+    const w: usize = @intCast(shift / 64);
+    const b: u6 = @intCast(shift % 64);
+    const inv_b: u6 = @intCast(64 - @as(u7, b));
+
+    var fresh_needed: usize = 0;
+    if (op == 0x1C) {
+        for (0..4) |d| {
+            const lo_reg: ?Reg = if (d + w < 4) src_peek[d + w] else null;
+            const hi_reg: ?Reg = if (d + w + 1 < 4) src_peek[d + w + 1] else null;
+            if (lo_reg == null and hi_reg == null) continue;
+            if (lo_reg == null or st.refs[@backingInt(lo_reg.?)] != 1) fresh_needed += 1;
+        }
+    } else {
+        for (w..4) |d| {
+            const hi_reg: ?Reg = src_peek[d - w];
+            const lo_reg: ?Reg = if (d > w) src_peek[d - w - 1] else null;
+            if (hi_reg == null and lo_reg == null) continue;
+            if (hi_reg == null or st.refs[@backingInt(hi_reg.?)] != 1) fresh_needed += 1;
+        }
+    }
+    if (fresh_needed > @popCount(st.free_mask)) return false;
+
+    const e = st.e;
+    const top = try st.popRaw();
+    const val = try st.popRaw();
+    const src = val.reg256;
+    var out: lower.RegLimbs = .{ null, null, null, null };
+
+    if (op == 0x1C) {
+        for (0..4) |d| {
+            const lo_reg: ?Reg = if (d + w < 4) src[d + w] else null;
+            const hi_reg: ?Reg = if (d + w + 1 < 4) src[d + w + 1] else null;
+            if (lo_reg == null and hi_reg == null) continue;
+            const dst: Reg = if (lo_reg != null and st.refs[@backingInt(lo_reg.?)] == 1) blk: {
+                st.retainReg(lo_reg.?);
+                break :blk lo_reg.?;
+            } else st.tryAllocFreeReg().?;
+            if (lo_reg != null and hi_reg != null) {
+                if (dst != lo_reg.?) try e.movRR(dst, lo_reg.?);
+                try e.shrdImm(dst, hi_reg.?, b);
+            } else if (lo_reg != null) {
+                if (dst != lo_reg.?) try e.movRR(dst, lo_reg.?);
+                try e.shrImm(dst, b);
+            } else {
+                try e.movRR(dst, hi_reg.?);
+                try e.shlImm(dst, inv_b);
+            }
+            out[d] = dst;
+        }
+    } else {
+        var d: usize = 4;
+        while (d > w) {
+            d -= 1;
+            const hi_reg: ?Reg = src[d - w];
+            const lo_reg: ?Reg = if (d > w) src[d - w - 1] else null;
+            if (hi_reg == null and lo_reg == null) continue;
+            const dst: Reg = if (hi_reg != null and st.refs[@backingInt(hi_reg.?)] == 1) blk: {
+                st.retainReg(hi_reg.?);
+                break :blk hi_reg.?;
+            } else st.tryAllocFreeReg().?;
+            if (hi_reg != null and lo_reg != null) {
+                if (dst != hi_reg.?) try e.movRR(dst, hi_reg.?);
+                try e.shldImm(dst, lo_reg.?, b);
+            } else if (hi_reg != null) {
+                if (dst != hi_reg.?) try e.movRR(dst, hi_reg.?);
+                try e.shlImm(dst, b);
+            } else {
+                try e.movRR(dst, lo_reg.?);
+                try e.shrImm(dst, inv_b);
+            }
+            out[d] = dst;
+        }
+    }
+
+    st.releaseSlot(top);
+    st.releaseSlot(val);
+    if (out[1] == null and out[2] == null and out[3] == null) {
+        if (out[0]) |r| {
+            try st.pushSlotOwned(.{ .reg64 = r });
+        } else {
+            try st.pushConst(0);
+        }
+        return true;
+    }
+    try st.pushSlotOwned(.{ .reg256 = out });
+    return true;
+}
+
 /// Register-resident, branchless dynamic `SHR`/`SAR` when the shifted value is
 /// known 64-bit (`.reg64`, so bit 255 is 0 and `SAR == SHR`).
 /// Avoids `spillAllRegs()` and branches via `CMOVcc`, keeping the result in `.reg64`.
@@ -160,6 +256,77 @@ pub fn loadWordMasked(cg: *Codegen, which: lower.WordLoad, helper: u16, mask: u6
     }
     try st.pushMemAt(dest);
     if (mask == 1) st.markTopBit();
+}
+
+/// Fuses `MLOAD/CALLDATALOAD; ADD/AND/OR/XOR` directly into a uniquely-owned
+/// 4-limb `.reg256` accumulator sitting below the offset on the virtual stack.
+/// Eliminates all stack stores/reloads even when `carry = 2` leaves zero free GPRs.
+pub fn tryLoadWordFusedAccum(
+    cg: *Codegen,
+    which: lower.WordLoad,
+    helper: u16,
+    op: codegen.AccumOp,
+) Error!bool {
+    const st = &cg.st;
+    if (st.slots.items.len < 2) return false;
+    const acc_slot = st.slots.items[st.slots.items.len - 2];
+    if (acc_slot != .reg256) return false;
+    var acc_regs: [4]Reg = undefined;
+    for (acc_slot.reg256, 0..) |mr, i| {
+        const r = mr orelse return false;
+        if (st.refs[@backingInt(r)] != 1) return false;
+        acc_regs[i] = r;
+    }
+
+    const e = &cg.e;
+    const memory = which == .mload;
+    const off_op = try st.operand(0);
+    const checked = memory and off_op == .constant and off_op.constant <= std.math.maxInt(u32) and
+        @as(u64, @intCast(off_op.constant)) + 32 <= cg.known_mem_bound;
+    const slow: ?codegen.Label = if (checked) null else try cg.newLabel();
+    const done: ?codegen.Label = if (checked) null else try cg.newLabel();
+    const do_load: ?codegen.Label = if (!checked and memory) try cg.newLabel() else null;
+    if (slow) |s| {
+        const len_f = if (memory) lower.ctxOffset("memory_len") else lower.ctxOffset("calldata_len");
+        try lower.boundRange(cg, off_op, 32, s, len_f);
+    }
+    if (do_load) |lbl| cg.bind(lbl);
+    const ptr_f = if (memory) lower.ctxOffset("memory_ptr") else lower.ctxOffset("calldata_ptr");
+    const disp = try lower.addressForMem(cg, off_op, 32, ptr_f, slow != null and do_load == null and off_op != .constant);
+    for (0..4) |limb| {
+        const be_offset: i32 = disp + @as(i32, @intCast(8 * (3 - limb)));
+        try e.load(.rcx, .rax, be_offset);
+        try e.bswap(.rcx);
+        switch (op) {
+            .add => try e.aluRR(if (limb == 0) .add else .adc, acc_regs[limb], .rcx),
+            .@"and" => try e.aluRR(.@"and", acc_regs[limb], .rcx),
+            .@"or" => try e.aluRR(.@"or", acc_regs[limb], .rcx),
+            .xor => try e.aluRR(.xor, acc_regs[limb], .rcx),
+        }
+    }
+    if (slow) |s| {
+        cg.bind(done.?);
+        try cg.addMemSlowStub(.{
+            .entry = s,
+            .done = done.?,
+            .kind = if (memory) .mload else .calldataload,
+            .helper = helper,
+            .off_op = off_op,
+            .val_op = .{ .constant = 0 },
+            .dest = 0,
+            .rem_gas = if (memory) cg.seg_remaining_gas else 0,
+            .rejoin_op = do_load,
+            .post_accum = .{ .op = op, .acc_regs = acc_regs },
+        });
+        if (memory and off_op == .constant and off_op.constant <= std.math.maxInt(u32)) {
+            const end32 = (@as(u64, @intCast(off_op.constant)) + 32 + 31) & ~@as(u64, 31);
+            cg.known_mem_bound = @max(cg.known_mem_bound, end32);
+        }
+    }
+    // Pop offset; `acc_slot` stays at the top of the virtual stack updated in place.
+    try st.drop(1);
+    if (op != .@"and") st.setBitAt(st.slots.items.len - 1, false);
+    return true;
 }
 
 fn jumpStaticTarget(cg: *Codegen, target_pc: u256) Error!void {

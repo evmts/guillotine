@@ -439,7 +439,10 @@ pub fn Handlers(FrameType: type) type {
                 } else false;
                 if (!updated_fast) {
                     if (comptime has_fast_slot_update and @hasDecl(FrameType.config.DatabaseType, "set_storage_hashed_ptr")) {
-                        final_slot_ptr = database.set_storage_hashed_ptr(contract_addr.bytes, slot, hash, value) catch |err| {
+                        final_slot_ptr = (if (read_entry.slot_ptr == null and comptime @hasDecl(FrameType.config.DatabaseType, "set_absent_storage_hashed_ptr"))
+                            database.set_absent_storage_hashed_ptr(contract_addr.bytes, slot, hash, value)
+                        else
+                            database.set_storage_hashed_ptr(contract_addr.bytes, slot, hash, value)) catch |err| {
                             @branchHint(.cold);
                             return N.exit(self, .SSTORE, s, gas_after, if (err == error.WriteProtection) .write_protection else .allocation_error);
                         };

@@ -927,6 +927,6 @@ test "BlockSchedule prefetches the bucket of a pushed JUMPDEST PC and of nothing
     try std.testing.expectEqual(@as(u64, 8), head[4].push_inline.value);
     try std.testing.expectEqual(Schedule.ItemKind.other, Schedule.kindOf(head[5].opcode_handler));
     try std.testing.expectEqual(@as(u64, 9), head[6].push_inline.value);
-    // POP POP, PUSH0, POP and the fall-through stub (2 items) follow: no other prefetch.
-    try std.testing.expectEqual(@as(usize, 7 + 4 + 2), sched.published_items);
+    // POP2, PUSH0, POP and the fall-through stub (2 items) follow: no other prefetch.
+    try std.testing.expectEqual(@as(usize, 7 + 3 + 2), sched.published_items);
 }

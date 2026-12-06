@@ -67,6 +67,13 @@ pub const PostMask = struct {
     dest_r0: ?lower.Reg = null,
 };
 
+pub const AccumOp = enum { add, @"and", @"or", xor };
+
+pub const PostAccum = struct {
+    op: AccumOp,
+    acc_regs: [4]x86.Reg,
+};
+
 pub const MemSlowStub = struct {
     entry: Label,
     done: Label,
@@ -80,6 +87,7 @@ pub const MemSlowStub = struct {
     rejoin_op: ?Label = null,
     post_shift: ?PostShift = null,
     post_mask: ?PostMask = null,
+    post_accum: ?PostAccum = null,
 };
 
 pub const BinarySlowStub = struct {
@@ -807,6 +815,11 @@ pub const Codegen = struct {
                     try x86_64_fast.loadWordMasked(self, .calldataload, helper, proj.mask);
                     return proj.next_pc;
                 }
+                if (self.peekFusedAccum(instr, end_pc)) |acc| {
+                    if (try x86_64_fast.tryLoadWordFusedAccum(self, .calldataload, helper, acc.op)) {
+                        return acc.next_pc;
+                    }
+                }
                 try lower.loadWord(self, .calldataload, helper);
             },
             .mload => {
@@ -817,6 +830,11 @@ pub const Codegen = struct {
                 if (self.peekProjectedMask(instr, end_pc)) |proj| {
                     try x86_64_fast.loadWordMasked(self, .mload, helper, proj.mask);
                     return proj.next_pc;
+                }
+                if (self.peekFusedAccum(instr, end_pc)) |acc| {
+                    if (try x86_64_fast.tryLoadWordFusedAccum(self, .mload, helper, acc.op)) {
+                        return acc.next_pc;
+                    }
                 }
                 try lower.loadWord(self, .mload, helper);
             },
@@ -885,6 +903,26 @@ pub const Codegen = struct {
         const mask_val = push_instr.immediate(self.code);
         if (mask_val == 0 or mask_val > std.math.maxInt(u64)) return null;
         return .{ .mask = @intCast(mask_val), .next_pc = and_instr.next() };
+    }
+
+    const FusedAccum = struct {
+        op: AccumOp,
+        next_pc: u32,
+    };
+
+    /// Matches `MLOAD/CALLDATALOAD; ADD/AND/OR/XOR` within the current block.
+    fn peekFusedAccum(self: *const Codegen, instr: Instr, end_pc: u32) ?FusedAccum {
+        const p1 = instr.next();
+        if (p1 >= end_pc) return null;
+        const next_instr = Instr.decode(self.code, self.kinds, p1);
+        const op: AccumOp = switch (next_instr.kind) {
+            .add => .add,
+            .and_ => .@"and",
+            .or_ => .@"or",
+            .xor => .xor,
+            else => return null,
+        };
+        return .{ .op = op, .next_pc = next_instr.next() };
     }
 
     fn expByteLen(e: u256) u64 {
@@ -1341,6 +1379,16 @@ pub const Codegen = struct {
                     } else {
                         try e.store(R.sp, stub.dest, .rax);
                         for (1..4) |limb| try e.storeImm32(R.sp, stub.dest + @as(i32, @intCast(8 * limb)), 0);
+                    }
+                } else if (stub.post_accum) |pa| {
+                    for (pa.acc_regs, 0..) |r, limb| {
+                        const disp: i32 = @intCast(8 * limb);
+                        switch (pa.op) {
+                            .add => try e.aluRM(if (limb == 0) .add else .adc, r, .rsp, disp),
+                            .@"and" => try e.aluRM(.@"and", r, .rsp, disp),
+                            .@"or" => try e.aluRM(.@"or", r, .rsp, disp),
+                            .xor => try e.aluRM(.xor, r, .rsp, disp),
+                        }
                     }
                 } else if (stub.dest_regs) |regs| {
                     for (regs, 0..) |r, limb| try e.load(r, .rsp, @intCast(8 * limb));

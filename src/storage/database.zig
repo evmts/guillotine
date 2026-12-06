@@ -151,6 +151,11 @@ pub const Database = struct {
     transient_epoch: u64 = 1,
     /// 16-entry direct-mapped cache for hot EIP-1153 transient storage slots.
     transient_cache: [transient_cache_len]TransientCacheEntry = @splat(.{}),
+    /// Conservative presence mask for built-in precompile addresses (`0x00..0x1f`,
+    /// plus `0x0100` for EIP-7951 P256VERIFY). When a bit is 0, no account exists at
+    /// that address in base or overlay (neither EIP-7702 delegated nor prunable).
+    precompile_accounts_mask: u32 = 0,
+    precompile_p256_account_present: bool = false,
     allocator: std.mem.Allocator,
     // Ephemeral overlay state (active only during simulate)
     overlay_active: bool = false,
@@ -325,6 +330,33 @@ pub const Database = struct {
     pub fn cachedCode(self: *const Database, address: [20]u8) ?CachedCode {
         const entry = self.hot_code[codeIndex(address)] orelse return null;
         return if (slot_key.bytesEqual(20, &entry.address, &address)) entry else null;
+    }
+
+    /// Returns true if `address` (known to have upper 18 bytes zero) might exist in
+    /// `accounts` or the ephemeral overlay. Conservative: a false result guarantees
+    /// `get_account(address) == null`.
+    pub inline fn hasPrecompileAccount(self: *const Database, address: [20]u8) bool {
+        if (address[18] == 0) {
+            if (address[19] < 32) {
+                return (self.precompile_accounts_mask & (@as(u32, 1) << @intCast(address[19]))) != 0;
+            }
+            return true;
+        }
+        if (address[18] == 0x01 and address[19] == 0x00) {
+            return self.precompile_p256_account_present;
+        }
+        return true;
+    }
+
+    inline fn notePrecompileAccount(self: *Database, address: [20]u8) void {
+        const hi = std.mem.readInt(u128, address[0..16], .big) |
+            @as(u128, std.mem.readInt(u16, address[16..18], .big));
+        if (hi != 0) return;
+        if (address[18] == 0 and address[19] < 32) {
+            self.precompile_accounts_mask |= @as(u32, 1) << @intCast(address[19]);
+        } else if (address[18] == 0x01 and address[19] == 0x00) {
+            self.precompile_p256_account_present = true;
+        }
     }
 
     inline fn getOverlayAccount(self: *const Database, address: [20]u8) ??Account {
@@ -632,7 +664,7 @@ pub const Database = struct {
         if (layer == .overlay) self.overlay_dirty.storage = true;
         const previous = try store.putHashed(key, hash, value);
         self.bumpStorageEpoch();
-        if (should_record) self.undo_log.pushSlot(.storage, layer, key, previous);
+        if (should_record) self.undo_log.pushSlotHashed(.storage, layer, key, hash, previous);
     }
 
     fn writeSlotPtr(
@@ -642,9 +674,12 @@ pub const Database = struct {
         key: StorageKey,
         hash: u64,
         value: u256,
+        known_absent: bool,
     ) Error!*u256 {
         const should_record = if (self.snapshots.items.len == 0)
             false
+        else if (known_absent)
+            true
         else
             !self.undo_log.isTopLiveSlot(
                 self.snapshots.items[self.snapshots.items.len - 1].undo_len,
@@ -654,9 +689,12 @@ pub const Database = struct {
             );
         if (should_record) try self.undo_log.reserve(self.allocator, .storage);
         if (layer == .overlay) self.overlay_dirty.storage = true;
-        const put = try store.putHashedWithPtr(key, hash, value);
+        const put = if (known_absent)
+            try store.putAbsentHashedWithPtr(key, hash, value)
+        else
+            try store.putHashedWithPtr(key, hash, value);
         if (put.reallocated or self.partition_storage) self.bumpStorageEpoch();
-        if (should_record) self.undo_log.pushSlot(.storage, layer, key, put.previous);
+        if (should_record) self.undo_log.pushSlotHashed(.storage, layer, key, hash, put.previous);
         return put.ptr;
     }
 
@@ -882,8 +920,8 @@ pub const Database = struct {
                 },
             },
             .storage => |e| switch (e.layer) {
-                .base => self.storage.restore(e.key, e.previous),
-                .overlay => self.overlay_storage.restore(e.key, e.previous),
+                .base => self.storage.restoreHashed(e.key, e.hash, e.previous),
+                .overlay => self.overlay_storage.restoreHashed(e.key, e.hash, e.previous),
             },
             .transient => |e| {
                 self.bumpTransientEpoch();
@@ -952,6 +990,7 @@ pub const Database = struct {
     /// normalized EIP-7702 form (see `normalizeDelegation`).
     pub fn set_account(self: *Database, address: [20]u8, value: Account) Error!void {
         errdefer self.noteAllocationFailure();
+        self.notePrecompileAccount(address);
         const account = self.normalizeDelegation(value);
         if (self.overlay_active) {
             self.hot_code[codeIndex(address)] = null;
@@ -1157,14 +1196,37 @@ pub const Database = struct {
         hint: u64,
         value: u256,
     ) Error!*u256 {
+        return self.setStorageHashedPtrInner(address, raw, hint, value, false);
+    }
+
+    /// Like `set_storage_hashed_ptr` when `read_storage_entry_hashed` just observed
+    /// `slot_ptr == null` (the key is absent in the target layer).
+    pub fn set_absent_storage_hashed_ptr(
+        self: *Database,
+        address: [20]u8,
+        raw: u256,
+        hint: u64,
+        value: u256,
+    ) Error!*u256 {
+        return self.setStorageHashedPtrInner(address, raw, hint, value, !self.overlay_active);
+    }
+
+    inline fn setStorageHashedPtrInner(
+        self: *Database,
+        address: [20]u8,
+        raw: u256,
+        hint: u64,
+        value: u256,
+        known_absent_base: bool,
+    ) Error!*u256 {
         const key = self.contractKey(raw);
         const hash = if (key == raw) hint else slot_hash.hash(address, key);
         errdefer self.noteAllocationFailure();
         const storage_key = StorageKey{ .address = address, .key = key };
         if (self.overlay_active) {
-            return self.writeSlotPtr(&self.overlay_storage, .overlay, storage_key, hash, value);
+            return self.writeSlotPtr(&self.overlay_storage, .overlay, storage_key, hash, value, false);
         }
-        return self.writeSlotPtr(&self.storage, .base, storage_key, hash, value);
+        return self.writeSlotPtr(&self.storage, .base, storage_key, hash, value, known_absent_base);
     }
 
     /// Set every storage slot of `address` to zero in the state a read sees.

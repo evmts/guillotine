@@ -85,17 +85,36 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     compile.dependOn(&b.addInstallArtifact(exe, .{}).step);
 
     // Cross-EVM comparison runner (bench/compare/runners/guillotine/main.zig)
+    const compare_full_opts = b.addOptions();
+    compare_full_opts.addOption(bool, "osaka_only", false);
     const compare_mod = b.createModule(.{
         .root_source_file = directory.path(b, "compare/runners/guillotine/main.zig"),
         .target = options.target,
         .optimize = options.optimize,
     });
     compare_mod.addImport("guillotine", evm);
+    compare_mod.addImport("compare_options", compare_full_opts.createModule());
     const compare_exe = b.addExecutable(.{ .name = "guillotine-compare", .root_module = compare_mod, .use_llvm = true });
     compare_exe.root_module.link_libc = true;
     if (options.target.result.os.tag == .linux) compare_exe.root_module.linkSystemLibrary("unwind", .{});
     const compare_build = b.step("bench-compare-build", "Build the Guillotine cross-EVM comparison runner (ReleaseFast)");
     compare_build.dependOn(&b.addInstallArtifact(compare_exe, .{}).step);
+
+    // Fast OSAKA-only comparison runner for rapid 1-by-1 optimization benchmarking (~15s build)
+    const compare_fast_opts = b.addOptions();
+    compare_fast_opts.addOption(bool, "osaka_only", true);
+    const compare_fast_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "compare/runners/guillotine/main.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    compare_fast_mod.addImport("guillotine", evm);
+    compare_fast_mod.addImport("compare_options", compare_fast_opts.createModule());
+    const compare_fast_exe = b.addExecutable(.{ .name = "guillotine-compare-fast", .root_module = compare_fast_mod, .use_llvm = true });
+    compare_fast_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) compare_fast_exe.root_module.linkSystemLibrary("unwind", .{});
+    const compare_fast_build = b.step("bench-compare-fast-build", "Build the OSAKA-only Guillotine comparison runner for rapid benchmarking");
+    compare_fast_build.dependOn(&b.addInstallArtifact(compare_fast_exe, .{}).step);
 
     // Tier 2 versus Tier 3 (LLVM) microbenchmark (bench/tier3_bench.zig).
     const tier3_mod = b.createModule(.{

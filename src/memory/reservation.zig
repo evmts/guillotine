@@ -32,6 +32,10 @@ pub const Reservation = struct {
     list: std.ArrayList(u8),
     /// Bytes of address space mapped at `list.items.ptr`. Zero when unmapped.
     reserved: usize,
+    /// High-water mark of bytes exposed/written by previous uses of this reservation
+    /// since it was mapped or decommitted. Every byte at offset `>= max(list.items.len, dirty)`
+    /// is guaranteed zero by the OS kernel and needs neither `@memset` nor page faults.
+    dirty: usize = 0,
 
     /// True when the target can reserve address space at all: a 64-bit address
     /// space and an `mmap`.
@@ -67,6 +71,7 @@ pub const Reservation = struct {
         return .{
             .list = .initBuffer(mapping[0..if (demand_commit) 0 else size]),
             .reserved = size,
+            .dirty = 0,
         };
     }
 
@@ -78,6 +83,7 @@ pub const Reservation = struct {
         std.posix.munmap(self.base()[0..self.reserved]);
         self.list = .empty;
         self.reserved = 0;
+        self.dirty = 0;
     }
 
     /// The reservation `list` is the buffer of.
@@ -133,6 +139,7 @@ pub const Reservation = struct {
         ) catch return false;
         self.list.capacity = keep;
         self.list.items.len = @min(self.list.items.len, keep);
+        self.dirty = @min(self.dirty, keep);
         invariant.assert(self.list.items.len <= self.list.capacity, "Reservation.decommit: len > capacity");
         return true;
     }

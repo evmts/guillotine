@@ -766,6 +766,12 @@ pub fn Evm(config: EvmConfig) type {
             /// when no native-stack root buffers are installed).
             stacks: std.ArrayList(Buffer) = .empty,
             in_use: usize = 0,
+            /// Peak heap stack count reached during the current transaction.
+            /// Mirrors `FrameMemoryPool`'s two-transaction hysteresis: a workload that
+            /// repeatedly needs deep call chains reuses its pages without `mmap`/`munmap`
+            /// and minor-fault churn, while a one-off spike is reclaimed on the next
+            /// smaller transaction.
+            recent_peak: usize = 0,
             /// Optional caller-owned stack buffers for depths `0..inline_depths`,
             /// installed on the native stack of `callImpl` / `runInnerWithRoots` so `Evm`
             /// stays compact and shallow calls perform zero heap allocations or `mmap`s.
@@ -782,6 +788,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.chunks = .empty;
                 self.stacks = .empty;
                 self.in_use = 0;
+                self.recent_peak = 0;
                 self.roots = null;
             }
 
@@ -794,6 +801,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.chunks.deinit(self.allocator);
                 self.stacks.deinit(self.allocator);
                 self.in_use = 0;
+                self.recent_peak = 0;
                 self.roots = null;
             }
 
@@ -825,6 +833,7 @@ pub fn Evm(config: EvmConfig) type {
                     self.stacks.appendAssumeCapacity(&self.chunks.items[chunk_idx][slot_in_chunk].words);
                 }
                 invariant.assert(heap_index < self.stacks.items.len, "FrameStackPool: acquired index has no stack");
+                if (heap_index + 1 > self.recent_peak) self.recent_peak = heap_index + 1;
                 const buffer = self.stacks.items[heap_index];
                 self.in_use = depth + 1;
                 return buffer;
@@ -837,11 +846,15 @@ pub fn Evm(config: EvmConfig) type {
                 self.in_use -|= 1;
             }
 
-            /// Free the heap stacks and chunks beyond `max_retained` that no frame uses.
+            /// Free heap stacks and chunks beyond `max(max_retained, recent_peak)` that no
+            /// frame uses, then reset `recent_peak` for the next transaction. Matches
+            /// `FrameMemoryPool.trim()`: pages a transaction actually used stay resident for
+            /// a matching follow-up transaction and are returned after the next smaller one.
             fn trim(self: *FrameStackPool) void {
                 const live_heap = if (self.roots != null) self.in_use -| inline_depths else self.in_use;
                 invariant.assert(live_heap <= self.stacks.items.len, "FrameStackPool: live heap > stacks");
-                const keep = @max(live_heap, max_retained);
+                const keep = @max(@max(live_heap, max_retained), self.recent_peak);
+                self.recent_peak = live_heap;
                 if (self.stacks.items.len > keep) {
                     self.stacks.items.len = keep;
                 }
@@ -2747,9 +2760,13 @@ pub fn Evm(config: EvmConfig) type {
         /// Code to execute, with the hash it is stored under when it has one.
         const Code = struct {
             bytes: []const u8,
-            /// Code hash of deployed code. Null for code that is not stored under a
-            /// hash (an EIP-7702 delegation designator), which is never cached.
+            /// Code hash of deployed code (or CREATE2 initcode). Null for code that
+            /// is not content-addressed (e.g. an EIP-7702 delegation designator).
             hash: ?[32]u8,
+            /// True when `bytes` is followed by `code_pad.len` trailing zero bytes
+            /// (Database-stored deployed bytecode). False for raw memory slices like
+            /// CREATE/CREATE2 initcode or external pre-funded code buffers.
+            has_sentinel: bool = false,
         };
 
         /// Run a precompile configured in `runtime_precompile_overrides` or
@@ -3010,7 +3027,11 @@ pub fn Evm(config: EvmConfig) type {
                     )) |result| {
                         return .{ .precompile_result = result };
                     }
-                    return .{ .execute_with_code = .{ .hash = hit.hash, .bytes = hit.bytes } };
+                    return .{ .execute_with_code = .{
+                        .hash = hit.hash,
+                        .bytes = hit.bytes,
+                        .has_sentinel = comptime (@hasDecl(Db, "code_has_stop_sentinel") and Db.code_has_stop_sentinel),
+                    } };
                 }
             }
             const account = try self.database.get_account(to.bytes);
@@ -3064,11 +3085,17 @@ pub fn Evm(config: EvmConfig) type {
                 @as(u128, std.mem.readInt(u16, to.bytes[16..18], .big));
             if (hi != 0) return null;
             if (!isBuiltinPrecompileActive(to)) return null;
-            if (try self.database.get_account(to.bytes)) |acc| {
-                if (comptime config.eips.is_eip_active(7702)) {
-                    if (acc.get_effective_code_address() != null) return null;
+            const maybe_exists = if (comptime @hasDecl(Db, "hasPrecompileAccount"))
+                self.database.hasPrecompileAccount(to.bytes)
+            else
+                true;
+            if (maybe_exists) {
+                if (try self.database.get_account(to.bytes)) |acc| {
+                    if (comptime config.eips.is_eip_active(7702)) {
+                        if (acc.get_effective_code_address() != null) return null;
+                    }
+                    try self.touchForPruning(to);
                 }
-                try self.touchForPruning(to);
             }
             const res = self.executePrecompileInline(to, input, gas, false, 0) catch |err| {
                 log.debug("Precompile at {x} failed: {s}", .{ to.bytes, @errorName(err) });
@@ -3735,6 +3762,7 @@ pub fn Evm(config: EvmConfig) type {
                 .caller = params.caller,
                 .value = params.value,
                 .init_code = params.init_code,
+                .init_code_hash = init_code_hash_bytes,
                 .gas_left = forwarded,
                 .contract_address = contract_address,
                 .snapshot_id = snapshot_id,
@@ -3765,6 +3793,7 @@ pub fn Evm(config: EvmConfig) type {
             caller: primitives.Address,
             value: u256,
             init_code: []const u8,
+            init_code_hash: ?[32]u8 = null,
             gas_left: u64,
             contract_address: primitives.Address,
             snapshot_id: Journal.SnapshotIdType,
@@ -3796,6 +3825,7 @@ pub fn Evm(config: EvmConfig) type {
             }
             var result = self.execute_init_code(
                 args.init_code,
+                args.init_code_hash,
                 args.gas_left,
                 args.contract_address,
                 args.caller,
@@ -4642,8 +4672,8 @@ pub fn Evm(config: EvmConfig) type {
                         else => error.AnalysisInvariant,
                     };
                     if (entry) |hit| {
-                        const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
-                        self.activeDispatch().hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
+                        _ = address;
+                        self.activeDispatch().hints[hash[0]] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
                         return .{ .blocks = &hit.blocks, .cached_entry = @ptrCast(hit), .local_owned = false };
                     }
                 }
@@ -5054,7 +5084,7 @@ pub fn Evm(config: EvmConfig) type {
                     if (!fits_pc) break :cached null;
                 }
                 const hash = code.hash orelse break :cached null;
-                const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
+                const index = hash[0];
                 if (self.activeDispatch().hints_initialized) {
                     const hint = self.activeDispatch().hints[index];
                     if (hint != DispatchCache.no_hint) {
@@ -5102,13 +5132,14 @@ pub fn Evm(config: EvmConfig) type {
                         const code_exit = handler_abi.enter(Frame, &frame, head);
                         if (entry.blocks.takeExit()) |left| {
                             @branchHint(.cold);
-                            switch (Baseline.executeFrom(
+                            switch (Baseline.executeFromWithSentinel(
                                 &frame,
                                 code.bytes,
                                 &entry.blocks,
                                 &self.block_scratch,
                                 arena_allocator,
                                 left,
+                                code.has_sentinel,
                             )) {
                                 .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
                                 .fault => |err| return err,
@@ -5125,13 +5156,14 @@ pub fn Evm(config: EvmConfig) type {
                                 &entry.blocks,
                                 &self.block_scratch,
                                 arena_allocator,
+                                code.has_sentinel,
                             )) {
                                 .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
                                 .fault => |err| return err,
                             }
                         }
                     }
-                    switch (Baseline.execute(&frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator)) {
+                    switch (Baseline.executeWithSentinel(&frame, code.bytes, &entry.blocks, &self.block_scratch, arena_allocator, code.has_sentinel)) {
                         .exit => |exit| break :blocks handler_abi.errorFromExit(Frame.Error, exit),
                         .fault => |err| return err,
                     }
@@ -5145,7 +5177,7 @@ pub fn Evm(config: EvmConfig) type {
                         .address = address,
                         .code_hash = code.hash,
                         .allow_promote = fits_pc and !tracing_enabled,
-                        .has_sentinel = code.hash != null and comptime (@hasDecl(Db, "code_has_stop_sentinel") and Db.code_has_stop_sentinel),
+                        .has_sentinel = code.has_sentinel,
                     },
                     &self.block_scratch,
                     arena_allocator,
@@ -5229,24 +5261,35 @@ pub fn Evm(config: EvmConfig) type {
             if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
         }
 
-        /// Look up a cached `DispatchCache.Entry` via the address hint without
-        /// admitting new entries (returns null on cold miss).
+        /// Look up a cached `DispatchCache.Entry` via the code-hash hint (or map hit)
+        /// without admitting new entries (returns null on cold miss). Indexing hints by
+        /// `code_hash[0]` instead of execution address avoids proxy/diamond DELEGATECALL
+        /// aliasing where multiple facets share the same `context_address`.
         inline fn lookupHintedDispatch(
             self: *Self,
-            address: primitives.Address,
+            _: primitives.Address,
             code_hash: [32]u8,
             code_bytes: []const u8,
         ) ?*DispatchCache.Entry {
-            if (!self.activeDispatch().hints_initialized) return null;
-            const index = address.bytes[19] ^ address.bytes[9] ^ address.bytes[0];
-            const hint = self.activeDispatch().hints[index];
-            if (hint == DispatchCache.no_hint) return null;
-            const entry = self.activeDispatch().slots[hint] orelse return null;
-            if (!std.mem.eql(u8, &entry.hash, &code_hash) or entry.code_len != code_bytes.len) return null;
-            entry.pins += 1;
-            entry.referenced = true;
-            self.activeDispatch().hits += 1;
-            return entry;
+            const dispatch = self.activeDispatch();
+            if (!dispatch.hints_initialized) return null;
+            const index = code_hash[0];
+            const hint = dispatch.hints[index];
+            if (hint != DispatchCache.no_hint) {
+                if (dispatch.slots[hint]) |entry| {
+                    if (std.mem.eql(u8, &entry.hash, &code_hash) and entry.code_len == code_bytes.len) {
+                        entry.pins += 1;
+                        entry.referenced = true;
+                        dispatch.hits += 1;
+                        return entry;
+                    }
+                }
+            }
+            if (dispatch.lookupOnly(code_hash, code_bytes.len)) |hit| {
+                dispatch.hints[index] = if (hit.slot) |slot| @intCast(slot) else DispatchCache.no_hint;
+                return hit;
+            }
+            return null;
         }
 
         /// Fallback helper for `executeNestedStaticCode` when the target is not yet
@@ -5948,6 +5991,7 @@ pub fn Evm(config: EvmConfig) type {
         fn execute_init_code(
             self: *Self,
             code: []const u8,
+            init_code_hash: ?[32]u8,
             gas: u64,
             address: primitives.Address,
             caller: primitives.Address,
@@ -5965,7 +6009,7 @@ pub fn Evm(config: EvmConfig) type {
                 }
             }
             const result = self.execute_frame(
-                .{ .bytes = code, .hash = null },
+                .{ .bytes = code, .hash = init_code_hash, .has_sentinel = false },
                 &.{},
                 gas,
                 address,
@@ -6091,6 +6135,26 @@ pub fn Evm(config: EvmConfig) type {
                 };
             }
 
+            if (address.equals(precompiles.IDENTITY_ADDRESS)) {
+                const words: u64 = (@as(u64, input.len) + 31) >> 5;
+                const gas_cost = precompiles.identity.BASE_GAS + precompiles.identity.PER_WORD_GAS * words;
+                if (gas < gas_cost) return CallResult.failed(0);
+                if (input.len == 0) {
+                    return CallResult{
+                        .success = true,
+                        .gas_left = gas - gas_cost,
+                        .output = &.{},
+                    };
+                }
+                const dest = try self.acquireReturnSlice(input.len);
+                if (input.ptr != dest.ptr) @memmove(dest, input);
+                return CallResult{
+                    .success = true,
+                    .gas_left = gas - gas_cost,
+                    .output = dest,
+                };
+            }
+
             if (comptime config.eips.hardfork.isAtLeast(.OSAKA)) {
                 if (address.equals(precompiles.P256VERIFY_ADDRESS)) {
                     const gas_cost = precompiles.p256verify.GAS_COST_EIP7951;
@@ -6201,7 +6265,11 @@ pub fn Evm(config: EvmConfig) type {
                 self.failHost(err);
                 return err;
             };
-            return .{ .bytes = bytes, .hash = account.code_hash };
+            return .{
+                .bytes = bytes,
+                .hash = account.code_hash,
+                .has_sentinel = comptime (@hasDecl(Db, "code_has_stop_sentinel") and Db.code_has_stop_sentinel),
+            };
         }
 
         /// Get block information
@@ -6655,6 +6723,151 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         /// Set return data from a call. The data is copied into `return_buffer`,
+        /// Ensure the EVM's reusable return buffer (or inline buffer for <=64 B) can
+        /// hold `len` bytes without allocating from `call_arena`.
+        inline fn acquireReturnSlice(self: *Self, len: usize) ![]u8 {
+            if (len <= self.inline_return.len) {
+                const buffer = self.simulation_return orelse &self.inline_return;
+                return buffer[0..len];
+            }
+            if (len > self.return_buffer.len) {
+                const capacity = returnBufferCapacity(len);
+                const new_buf = self.allocator.alloc(u8, capacity) catch return error.AllocationError;
+                self.allocator.free(self.return_buffer);
+                self.return_buffer = new_buf;
+            }
+            return self.return_buffer[0..len];
+        }
+
+        /// True when `address` (already verified to have upper 18 bytes zero) can run on
+        /// the zero-allocation direct builtin precompile fast path from T1/JIT call handlers.
+        pub inline fn isFastBuiltinPrecompile(self: *const Self, address: primitives.Address) bool {
+            if (comptime !config.enable_precompiles or !fast_access_list or
+                config.precompile_overrides.len != 0 or config.InspectorType != void or
+                config.enable_jit_audit or !config.eips.hardfork.isAtLeast(.BERLIN) or
+                !@hasDecl(Db, "hasPrecompileAccount"))
+            {
+                return false;
+            }
+            if (comptime config.enable_jit) {
+                if (self.jit_uncompiled_ancestors > 0) return false;
+            }
+            if (self.runtime_precompile_overrides.len != 0 or self.stateful_precompile_dispatcher != null) {
+                return false;
+            }
+            if (self.database.hasPrecompileAccount(address.bytes)) return false;
+            if (address.bytes[18] == 0) {
+                const b = address.bytes[19];
+                if (b == 1 or b == 2 or b == 4) return isBuiltinPrecompileActive(address);
+                return false;
+            }
+            if (comptime config.eips.hardfork.isAtLeast(.OSAKA)) {
+                if (address.bytes[18] == 0x01 and address.bytes[19] == 0x00) {
+                    return isBuiltinPrecompileActive(address);
+                }
+            }
+            return false;
+        }
+
+        /// Execute a zero-allocation builtin precompile (ECRECOVER, SHA256, IDENTITY, P256VERIFY)
+        /// directly into the EVM's reusable return buffer and caller's output slice.
+        pub fn executeFastBuiltinPrecompile(
+            self: *Self,
+            address: primitives.Address,
+            input: []const u8,
+            forwarded_gas: u64,
+            out_buf: []u8,
+        ) NestedCallOutcome {
+            if (address.bytes[18] == 0) {
+                switch (address.bytes[19]) {
+                    4 => {
+                        const words: u64 = (@as(u64, input.len) + 31) >> 5;
+                        const gas_cost = precompiles.identity.BASE_GAS + precompiles.identity.PER_WORD_GAS * words;
+                        if (forwarded_gas < gas_cost) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        if (input.len == 0) {
+                            self.clear_return_data();
+                            return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+                        }
+                        const dest = self.acquireReturnSlice(input.len) catch |err| {
+                            self.noteHostFailure(err);
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        };
+                        if (input.ptr != dest.ptr) @memmove(dest, input);
+                        self.return_data = dest;
+                        const copy_len = @min(dest.len, out_buf.len);
+                        if (copy_len > 0) @memcpy(out_buf[0..copy_len], dest[0..copy_len]);
+                        return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+                    },
+                    1 => {
+                        if (forwarded_gas < precompiles.ecrecover.GAS) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        const buf = self.simulation_return orelse &self.inline_return;
+                        const out = precompiles.ecrecover.executeInto(input, buf[0..32]);
+                        self.return_data = out;
+                        const copy_len = @min(out.len, out_buf.len);
+                        if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
+                        return .{ .success = true, .gas_left = forwarded_gas - precompiles.ecrecover.GAS };
+                    },
+                    2 => {
+                        const words: u64 = (@as(u64, input.len) + 31) >> 5;
+                        const gas_cost = precompiles.sha256.BASE_GAS + precompiles.sha256.PER_WORD_GAS * words;
+                        if (forwarded_gas < gas_cost) {
+                            self.clear_return_data();
+                            return .{ .success = false, .gas_left = 0 };
+                        }
+                        const buf = self.simulation_return orelse &self.inline_return;
+                        precompiles.sha256.hash(input, buf[0..32]);
+                        const out = buf[0..32];
+                        self.return_data = out;
+                        const copy_len = @min(out.len, out_buf.len);
+                        if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
+                        return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+                    },
+                    else => {
+                        invariant.assert(false, "executeFastBuiltinPrecompile: unexpected low precompile address");
+                        self.clear_return_data();
+                        return .{ .success = false, .gas_left = 0 };
+                    },
+                }
+            }
+            if (comptime config.eips.hardfork.isAtLeast(.OSAKA)) {
+                const gas_cost = precompiles.p256verify.GAS_COST_EIP7951;
+                if (forwarded_gas < gas_cost) {
+                    self.clear_return_data();
+                    return .{ .success = false, .gas_left = 0 };
+                }
+                const valid = input.len == precompiles.p256verify.INPUT_LENGTH and precompiles.p256verify.verify(
+                    input[0..32],
+                    input[32..64],
+                    input[64..96],
+                    input[96..128],
+                    input[128..160],
+                );
+                if (!valid) {
+                    self.clear_return_data();
+                    return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+                }
+                const buf = self.simulation_return orelse &self.inline_return;
+                @memset(buf[0..31], 0);
+                buf[31] = 1;
+                const out = buf[0..32];
+                self.return_data = out;
+                const copy_len = @min(out.len, out_buf.len);
+                if (copy_len > 0) @memcpy(out_buf[0..copy_len], out[0..copy_len]);
+                return .{ .success = true, .gas_left = forwarded_gas - gas_cost };
+            }
+            invariant.assert(false, "executeFastBuiltinPrecompile: unexpected precompile address");
+            self.clear_return_data();
+            return .{ .success = false, .gas_left = 0 };
+        }
+
+        /// Copy data into the reusable return data buffer.
         /// which is reused: once the buffer has grown to fit, a call that returns
         /// data performs no host allocation.
         pub fn set_return_data(self: *Self, data: []const u8) !void {
@@ -6670,14 +6883,13 @@ pub fn Evm(config: EvmConfig) type {
 
             if (data.len <= self.inline_return.len) {
                 const buffer = self.simulation_return orelse &self.inline_return;
-                if (data.ptr != buffer.ptr) std.mem.copyForwards(u8, buffer[0..data.len], data);
+                if (data.ptr != buffer.ptr) @memmove(buffer[0..data.len], data);
                 self.return_data = buffer[0..data.len];
                 return;
             }
             if (data.len <= self.return_buffer.len) {
-                // `data` may be a view of this buffer (the current return data), and
-                // then starts at or after its first byte: a forward move is safe.
-                if (data.ptr != self.return_buffer.ptr) std.mem.copyForwards(u8, self.return_buffer[0..data.len], data);
+                // `data` may overlap this buffer (e.g. a slice of current return data).
+                if (data.ptr != self.return_buffer.ptr) @memmove(self.return_buffer[0..data.len], data);
                 self.return_data = self.return_buffer[0..data.len];
                 return;
             }

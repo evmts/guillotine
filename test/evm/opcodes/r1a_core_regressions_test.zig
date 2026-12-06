@@ -891,7 +891,11 @@ test "R2A R2-03: the frame stack pool returns the stacks of a deep call chain" {
 
     try std.testing.expect(result.success);
     try std.testing.expectEqual(@as(usize, 0), vm.frame_stacks.in_use);
-    // The chain went deeper than max_retained frames, and exactly max_retained free stacks remain.
+    // Two-tx hysteresis keeps the deep chain's stacks across a matching next tx,
+    // then a subsequent smaller transaction reclaims them back to max_retained.
+    try std.testing.expect(vm.frame_stacks.stacks.items.len > @TypeOf(vm.frame_stacks).max_retained);
+    var small = vm.call(.{ .call = .{ .caller = origin, .to = origin, .value = 0, .input = &.{}, .gas = 50_000 } });
+    defer small.deinit(allocator);
     try std.testing.expectEqual(@TypeOf(vm.frame_stacks).max_retained, vm.frame_stacks.stacks.items.len);
 }
 

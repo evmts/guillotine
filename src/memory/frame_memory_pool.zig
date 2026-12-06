@@ -132,6 +132,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
                 owned.unmap();
                 return;
             };
+            owned.dirty = @max(owned.dirty, touched);
             owned.list.items.len = 0;
             slot.* = .{ .reservation = owned, .dirty = touched, .recent = touched };
             self.buffers.appendAssumeCapacity(slot);
@@ -174,6 +175,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
                 self.in_use = last_in_use;
 
                 const touched = buffer.items.len;
+                slot.reservation.dirty = @max(slot.reservation.dirty, touched);
                 buffer.items.len = 0;
                 slot.dirty = @max(slot.dirty, touched);
                 slot.recent = @max(slot.recent, touched);

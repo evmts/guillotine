@@ -117,11 +117,12 @@ test "PUSH+ADD+DUP1 selects the inline or the two-limb handler by operand width"
     try testing.expectEqual(@as(u64, 0x01), schedule.items[7].push_inline.value);
 }
 
-test "consecutive PUSH and POP instructions are not fused" {
+test "consecutive PUSH and POP instructions fuse into PUSH_PUSH_INLINE and POP3" {
     if (!Dispatch.item_tagged) return;
     const allocator = testing.allocator;
 
     // PUSH1 1, PUSH1 2, PUSH1 3, POP, POP, POP, STOP
+    // -> PUSH_PUSH_INLINE(1, 2) [items 1,2,3], PUSH1(3) [items 4,5], POP3 [item 6], STOP [item 7]
     const code = [_]u8{ 0x60, 0x01, 0x60, 0x02, 0x60, 0x03, 0x50, 0x50, 0x50, 0x00 };
     var bytecode = try TestBytecode.init(allocator, &code);
     defer bytecode.deinit();
@@ -129,22 +130,23 @@ test "consecutive PUSH and POP instructions are not fused" {
     defer schedule.deinit();
     try testing.expect(schedule.validate());
 
+    const push_push = frame_handlers.getSyntheticHandler(TestFrame, .PUSH_PUSH_INLINE);
     const push1 = TestFrame.opcode_handlers[0x60];
-    const pop = TestFrame.opcode_handlers[0x50];
+    const pop3 = frame_handlers.getSyntheticHandler(TestFrame, .POP3);
     const stop = TestFrame.opcode_handlers[0x00];
     const expected_handlers = [_]struct { index: usize, handler: TestFrame.OpcodeHandler }{
-        .{ .index = 1, .handler = push1 },
-        .{ .index = 3, .handler = push1 },
-        .{ .index = 5, .handler = push1 },
-        .{ .index = 7, .handler = pop },
-        .{ .index = 8, .handler = pop },
-        .{ .index = 9, .handler = pop },
-        .{ .index = 10, .handler = stop },
+        .{ .index = 1, .handler = push_push },
+        .{ .index = 4, .handler = push1 },
+        .{ .index = 6, .handler = pop3 },
+        .{ .index = 7, .handler = stop },
     };
     for (expected_handlers) |entry| {
         try testing.expect(schedule.items[entry.index] == .opcode_handler);
         try testing.expect(schedule.items[entry.index].opcode_handler == entry.handler);
     }
+    try testing.expectEqual(@as(u64, 1), schedule.items[2].push_inline.value);
+    try testing.expectEqual(@as(u64, 2), schedule.items[3].push_inline.value);
+    try testing.expectEqual(@as(u64, 3), schedule.items[5].push_inline.value);
 }
 
 test "a schedule without first-block metadata starts with a handler" {

@@ -82,7 +82,7 @@ pub const PreviousAccount = union(Previous) {
 };
 
 /// A popped slot record. `previous` is null when the layer had no entry.
-pub const SlotRecord = struct { layer: Layer, key: SlotKey, previous: ?u256 };
+pub const SlotRecord = struct { layer: Layer, key: SlotKey, hash: u64, previous: ?u256 };
 
 /// A popped, live record: everything needed to undo one write.
 pub const Record = union(Kind) {
@@ -97,6 +97,7 @@ pub const UndoLog = struct {
     tags: std.ArrayList(Tag) = .empty,
     accounts: std.ArrayList(AccountUndo) = .empty,
     slots: std.ArrayList(SlotUndo) = .empty,
+    slot_hashes: std.ArrayList(u64) = .empty,
     code: std.ArrayList([32]u8) = .empty,
 
     pub const empty: UndoLog = .{};
@@ -105,6 +106,7 @@ pub const UndoLog = struct {
         self.tags.deinit(allocator);
         self.accounts.deinit(allocator);
         self.slots.deinit(allocator);
+        self.slot_hashes.deinit(allocator);
         self.code.deinit(allocator);
     }
 
@@ -123,7 +125,8 @@ pub const UndoLog = struct {
     pub inline fn reserve(self: *UndoLog, allocator: std.mem.Allocator, kind: Kind) std.mem.Allocator.Error!void {
         const need_grow = self.tags.items.len == self.tags.capacity or switch (kind) {
             .account => self.accounts.items.len == self.accounts.capacity,
-            .storage, .transient => self.slots.items.len == self.slots.capacity,
+            .storage, .transient => self.slots.items.len == self.slots.capacity or
+                self.slot_hashes.items.len == self.slot_hashes.capacity,
             .code => self.code.items.len == self.code.capacity,
         };
         if (need_grow) {
@@ -136,7 +139,10 @@ pub const UndoLog = struct {
         try self.tags.ensureUnusedCapacity(allocator, 1);
         switch (kind) {
             .account => try self.accounts.ensureUnusedCapacity(allocator, 1),
-            .storage, .transient => try self.slots.ensureUnusedCapacity(allocator, 1),
+            .storage, .transient => {
+                try self.slots.ensureUnusedCapacity(allocator, 1);
+                try self.slot_hashes.ensureUnusedCapacity(allocator, 1);
+            },
             .code => try self.code.ensureUnusedCapacity(allocator, 1),
         }
     }
@@ -182,11 +188,19 @@ pub const UndoLog = struct {
     /// Record a slot write in space reserved by `reserve(kind)`. `kind` is
     /// `.storage` or `.transient`; `previous` is null when the layer had no entry.
     pub fn pushSlot(self: *UndoLog, kind: Kind, layer: Layer, key: SlotKey, previous: ?u256) void {
-        invariant.assert(kind == .storage or kind == .transient, "UndoLog.pushSlot: invalid slot kind");
-        invariant.assert(self.slots.items.len < self.slots.capacity, "UndoLog.pushSlot: slots not reserved");
+        self.pushSlotHashed(kind, layer, key, key.hash(), previous);
+    }
+
+    /// Like `pushSlot`, preserving a caller-computed `slot_hash` so rollbacks avoid
+    /// re-hashing 52-byte slot keys during `SlotStore.restoreHashed`.
+    pub inline fn pushSlotHashed(self: *UndoLog, kind: Kind, layer: Layer, key: SlotKey, hash: u64, previous: ?u256) void {
+        invariant.assert(kind == .storage or kind == .transient, "UndoLog.pushSlotHashed: invalid slot kind");
+        invariant.assert(self.slots.items.len < self.slots.capacity, "UndoLog.pushSlotHashed: slots not reserved");
+        invariant.assert(self.slot_hashes.items.len < self.slot_hashes.capacity, "UndoLog.pushSlotHashed: slot_hashes not reserved");
         const entry = self.slots.addOneAssumeCapacity();
         entry.key = key;
         if (previous) |value| entry.previous = value;
+        self.slot_hashes.appendAssumeCapacity(hash);
         const held: Previous = if (previous == null) .absent else .present;
         self.tags.appendAssumeCapacity(.{ .kind = kind, .layer = layer, .previous = held });
     }
@@ -222,10 +236,13 @@ pub const UndoLog = struct {
                 invariant.assert(self.slots.items.len > 0, "UndoLog.pop: missing slot payload");
                 const entry = &self.slots.items[self.slots.items.len - 1];
                 self.slots.items.len -= 1;
+                const hash = self.slot_hashes.items[self.slot_hashes.items.len - 1];
+                self.slot_hashes.items.len -= 1;
                 if (!tag.live) return null;
                 const record = SlotRecord{
                     .layer = tag.layer,
                     .key = entry.key,
+                    .hash = hash,
                     .previous = if (tag.previous == .present) entry.previous else null,
                 };
                 return if (tag.kind == .storage) .{ .storage = record } else .{ .transient = record };
@@ -260,6 +277,7 @@ pub const UndoLog = struct {
         self.tags.clearRetainingCapacity();
         self.accounts.clearRetainingCapacity();
         self.slots.clearRetainingCapacity();
+        self.slot_hashes.clearRetainingCapacity();
         self.code.clearRetainingCapacity();
     }
 };

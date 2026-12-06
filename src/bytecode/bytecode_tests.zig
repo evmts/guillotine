@@ -1787,7 +1787,7 @@ test "Bytecode edge cases - pathological jump patterns" {
 test "Bytecode iterator - basic PUSH opcodes" {
     const allocator = std.testing.allocator;
 
-    // Bytecode: PUSH1 0x42, PUSH2 0x1234, STOP
+    // Bytecode: PUSH1 0x42, PUSH2 0x1234, STOP (consecutive <=8B pushes fuse into push_push_inline)
     const code = [_]u8{ 0x60, 0x42, 0x61, 0x12, 0x34, 0x00 };
 
     var bytecode = try BytecodeDefault.init(allocator, &code);
@@ -1795,33 +1795,21 @@ test "Bytecode iterator - basic PUSH opcodes" {
 
     var iterator = bytecode.createIterator();
 
-    // First opcode should be PUSH1 with value 0x42
+    // First item fuses PUSH1 0x42 + PUSH2 0x1234
     if (try iterator.next()) |opcode_data| {
         switch (opcode_data) {
-            .push => |push_data| {
-                try std.testing.expectEqual(@as(u256, 0x42), push_data.value);
-                try std.testing.expectEqual(@as(u8, 1), push_data.size);
+            .push_push_inline => |pp| {
+                try std.testing.expectEqual(@as(u64, 0x42), pp.first);
+                try std.testing.expectEqual(@as(u64, 0x1234), pp.second);
+                try std.testing.expectEqual(@as(u8, 5), pp.original_length);
             },
-            else => try std.testing.expect(false), // Should be a push
+            else => try std.testing.expect(false), // Should be push_push_inline
         }
     } else {
         try std.testing.expect(false); // Should have data
     }
 
-    // Second opcode should be PUSH2 with value 0x1234
-    if (try iterator.next()) |opcode_data| {
-        switch (opcode_data) {
-            .push => |push_data| {
-                try std.testing.expectEqual(@as(u256, 0x1234), push_data.value);
-                try std.testing.expectEqual(@as(u8, 2), push_data.size);
-            },
-            else => try std.testing.expect(false), // Should be a push
-        }
-    } else {
-        try std.testing.expect(false); // Should have data
-    }
-
-    // Third opcode should be STOP
+    // Second item should be STOP
     if (try iterator.next()) |opcode_data| {
         switch (opcode_data) {
             .stop => {},

@@ -232,6 +232,12 @@ pub const SlotStore = struct {
         return @call(.never_inline, putNewHashedWithPtr, .{ self, key, hash, value });
     }
 
+    /// Insert a slot the caller already proved absent from this store (`read_storage_entry_hashed`
+    /// returned `slot_ptr == null`), avoiding a redundant lookup probe before `getOrPutAdapted`.
+    pub fn putAbsentHashedWithPtr(self: *SlotStore, key: SlotKey, hash: u64, value: u256) std.mem.Allocator.Error!PutResult {
+        return putNewHashedWithPtr(self, key, hash, value);
+    }
+
     fn putNewHashedWithPtr(self: *SlotStore, key: SlotKey, hash: u64, value: u256) std.mem.Allocator.Error!PutResult {
         @branchHint(.cold);
         const prehashed = PrehashedSlot{ .value = hash };
@@ -295,22 +301,33 @@ pub const SlotStore = struct {
     /// Undo a `put` of `key` that returned `previous`. See the module comment
     /// for why this cannot fail.
     pub fn restore(self: *SlotStore, key: SlotKey, previous: ?u256) void {
-        // The `put` being undone created the index entry and nothing removes it.
-        const account = self.findAccountIndex(key.address) orelse return;
+        self.restoreHashed(key, key.hash(), previous);
+    }
+
+    /// Like `restore`, using a precomputed `slot_hash` from the undo log to avoid
+    /// re-hashing 52-byte slot keys during rollbacks.
+    pub fn restoreHashed(self: *SlotStore, key: SlotKey, hash: u64, previous: ?u256) void {
+        const prehashed = PrehashedSlot{ .value = hash };
         const value = previous orelse {
-            const removed = self.slots.fetchRemove(key) orelse return;
+            const removed = self.slots.fetchRemoveAdapted(key, prehashed) orelse return;
+            const account = self.findAccountIndex(key.address) orelse return;
             if (removed.value != 0) account.non_zero -= 1;
             removeKey(&account.keys, key.key);
             return;
         };
-        if (self.slots.getPtr(key)) |current| {
+        if (self.slots.getPtrAdapted(key, prehashed)) |current| {
             const before = current.*;
             current.* = value;
-            if (before == 0 and value != 0) account.non_zero += 1;
-            if (before != 0 and value == 0) account.non_zero -= 1;
+            if ((before == 0) != (value == 0)) {
+                const account = self.findAccountIndex(key.address) orelse return;
+                if (value != 0) account.non_zero += 1 else account.non_zero -= 1;
+            }
             return;
         }
-        self.slots.putAssumeCapacity(key, value);
+        const entry = self.slots.getOrPutAssumeCapacityAdapted(key, prehashed);
+        entry.key_ptr.* = key;
+        entry.value_ptr.* = value;
+        const account = self.findAccountIndex(key.address) orelse return;
         account.keys.appendAssumeCapacity(key.key);
         if (value != 0) account.non_zero += 1;
     }
