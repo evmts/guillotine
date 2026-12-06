@@ -39,8 +39,20 @@ const JitContext = root.JitContext;
 pub const Settings = struct {
     /// Calls of one code hash before it compiles; 0 and 1 compile on first use.
     hot_threshold: u32 = 2,
-    /// Compiled programs kept; the least recently used is evicted.
-    cache_capacity: usize = 64,
+    /// Compiled programs kept; frequency-gated eviction replaces the coldest tail entry.
+    cache_capacity: usize = 256,
+    /// Admission policy governing when cold contracts promote to Tier 2 JIT.
+    admission: root.AdmissionPolicy = .ski_rental_ticks,
+    /// Minimum bytecode length eligible for Tier 2 compilation.
+    min_code_bytes: u32 = 256,
+    /// Minimum cumulative exclusive self-gas before compilation in `.self_gas` mode.
+    gas_min: u64 = 500_000,
+    /// Additional exclusive self-gas required per bytecode byte in `.self_gas` mode.
+    gas_per_byte: u64 = 512,
+    /// Ski-Rental multiplier in tenths for `.ski_rental_ticks` mode.
+    ski_mult_x10: u32 = 30,
+    /// Effective bytecode length floor used for compile-cost estimation.
+    compile_floor_bytes: u32 = 512,
 };
 
 pub const Stats = struct {
@@ -90,6 +102,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
 
         cache: ?root.JitCache = null,
         stats: Stats = .{},
+        last_compile_event: root.audit.CompileEvent = .{},
 
         pub fn deinit(self: *Self) void {
             if (self.cache) |*cache| cache.deinit();
@@ -1429,18 +1442,67 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
 
         fn ensureCache(self: *Self, allocator: std.mem.Allocator) ?*root.JitCache {
             if (self.cache) |*cache| return cache;
+            const eager = comptime settings.hot_threshold <= 1;
             self.cache = root.JitCache.init(allocator, .{
                 .capacity = settings.cache_capacity,
                 .hot_threshold = @max(settings.hot_threshold, 1),
+                .admission = if (eager) .call_count else settings.admission,
+                .min_code_bytes = if (eager) 0 else settings.min_code_bytes,
+                .gas_min = settings.gas_min,
+                .gas_per_byte = settings.gas_per_byte,
+                .ski_mult_x10 = settings.ski_mult_x10,
+                .compile_floor_bytes = settings.compile_floor_bytes,
                 .options = options,
                 // The database stores code under its keccak256.
                 .content_addressed = true,
+                .record_compile_timing = comptime EvmType.jit_audit_enabled,
             }) catch |err| {
                 self.stats.compile_failures += 1;
                 log.warn("JIT cache unavailable ({s}); interpreting", .{@errorName(err)});
                 return null;
             };
             return if (self.cache) |*cache| cache else null;
+        }
+
+        /// True when the active admission policy tracks exclusive interpreted work
+        /// (`self_gas` or `ski_rental_ticks`). False in `.call_count` / eager modes.
+        pub inline fn tracksWork(self: *const Self) bool {
+            if (comptime !supported) return false;
+            if (self.cache) |*cache| return cache.config.admission != .call_count;
+            return comptime (settings.hot_threshold > 1 and settings.admission != .call_count);
+        }
+
+        /// True when an uncompiled contract of `code_len` bytes should accumulate
+        /// exclusive interpreted work under the active admission policy.
+        pub inline fn eligibleForWorkTracking(self: *const Self, code_len: usize) bool {
+            if (comptime !supported) return false;
+            if (code_len == 0 or code_len > root.compiler.max_code_size) return false;
+            if (self.cache) |*cache| {
+                return cache.config.admission != .call_count and code_len >= cache.config.min_code_bytes;
+            }
+            if (comptime !(settings.hot_threshold > 1 and settings.admission != .call_count)) return false;
+            return code_len >= settings.min_code_bytes;
+        }
+
+        /// True when the active admission policy measures exclusive interpreter ticks.
+        pub inline fn tracksTicks(self: *const Self) bool {
+            if (comptime !supported) return false;
+            if (self.cache) |*cache| return cache.config.admission == .ski_rental_ticks;
+            return comptime (settings.hot_threshold > 1 and settings.admission == .ski_rental_ticks);
+        }
+
+        /// Records exclusive interpreted work after an uncompiled frame finishes in Tier 0/1.
+        pub fn recordInterpretedWork(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            code_hash: [32]u8,
+            code_len: usize,
+            self_gas: u64,
+            self_ticks: u64,
+        ) void {
+            if (comptime !supported) return;
+            const cache = self.ensureCache(allocator) orelse return;
+            cache.recordWork(&code_hash, code_len, options, self_gas, self_ticks);
         }
 
         /// The compiled program for `code`, once it is hot and eligible.
@@ -1469,16 +1531,47 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             code_hash: ?[32]u8,
         ) ?*const root.Program {
             if (comptime !supported) return null;
+            if (comptime EvmType.jit_audit_enabled) {
+                self.last_compile_event = .{};
+            }
             if (code.len == 0) return null;
             const hash = code_hash orelse {
                 self.stats.unhashed_frames += 1;
                 return null;
             };
+            const prev_compiles: u64 = if (comptime EvmType.jit_audit_enabled)
+                (if (self.cache) |*c| c.compiles else 0)
+            else
+                0;
+            const prev_evictions: u64 = if (comptime EvmType.jit_audit_enabled)
+                (if (self.cache) |*c| c.evictions else 0)
+            else
+                0;
+            const prev_rejects: u64 = if (comptime EvmType.jit_audit_enabled)
+                (if (self.cache) |*c| c.admission_rejects else 0)
+            else
+                0;
             const compiled = self.program(allocator, code, &hash) orelse {
+                if (comptime EvmType.jit_audit_enabled) {
+                    if (self.cache) |*c| {
+                        self.last_compile_event.rejected = c.admission_rejects != prev_rejects;
+                    }
+                }
                 self.stats.interpreted_frames += 1;
                 return null;
             };
             const cache = if (self.cache) |*cache| cache else return null;
+            if (comptime EvmType.jit_audit_enabled) {
+                const did_compile = cache.compiles != prev_compiles;
+                self.last_compile_event = .{
+                    .compiled = did_compile,
+                    .evicted = cache.evictions != prev_evictions,
+                    .rejected = cache.admission_rejects != prev_rejects,
+                    .compile_ns = if (did_compile) cache.last_compile_ns else 0,
+                    .native_len = if (did_compile) cache.last_native_len else 0,
+                    .mapped_len = if (did_compile) cache.last_mapped_len else 0,
+                };
+            }
             cache.pin(compiled);
             return compiled;
         }

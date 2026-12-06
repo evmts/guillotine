@@ -39,6 +39,7 @@ pub const x86_64_codegen = @import("x86_64_codegen.zig");
 pub const compiler = @import("compiler.zig");
 pub const jit_cache = @import("jit_cache.zig");
 pub const host_trampolines = @import("host_trampolines.zig");
+pub const audit = @import("audit.zig");
 
 pub const Program = compiler.Program;
 pub const Assembly = compiler.Assembly;
@@ -50,6 +51,7 @@ pub const compile = compiler.compile;
 pub const assemble = compiler.assemble;
 pub const assembleX86_64 = compiler.assembleX86_64;
 pub const JitCache = jit_cache.JitCache;
+pub const AdmissionPolicy = jit_cache.AdmissionPolicy;
 
 pub const stack_capacity = 1024;
 pub const instruction_limit = 300_000_000;
@@ -284,4 +286,5 @@ test {
     _ = jit_cache;
     _ = host_trampolines;
     _ = helpers;
+    _ = audit;
 }

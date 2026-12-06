@@ -19,7 +19,8 @@ Compiler from EVM bytecode to AArch64 and x86-64 machine code, with no dependenc
 - **`evm_bridge.zig`**: `JitBridge(Evm)`: the compiled-program cache of one `Evm`, and trampolines that run the interpreter's own opcode handlers on the frame. The only file here that imports the EVM.
 - **`arm64_emitter.zig`** / **`x86_64_emitter.zig`**: instruction encoders. Each backend has its own code generator.
 - **`jit_mem.zig`**: executable pages with W^X (`MAP_JIT` + refcounted 4 KiB-aligned 256 KiB `ExecPool` on macOS, `mprotect` elsewhere).
-- **`jit_cache.zig`**: bounded LRU cache of compiled programs with a dense hash index and a reusable compile arena.
+- **`jit_cache.zig`**: bounded cache of compiled programs with a separate 4-way decaying hotness directory, frequency-gated TinyLFU eviction, reusable compile arena, and Ski-Rental work-budget admission (`ski_rental_ticks`, `self_gas`, `call_count`).
+- **`audit.zig`**: comptime-gated (`EvmConfig.enable_jit_audit`) per-frame exclusive self-time/self-gas recorder and static opcode profiler used by `zig build bench-jit-audit` to measure JIT false hits, false negatives, compile waste, and clairvoyant oracle regret.
 
 ## AArch64 code generation
 
@@ -55,7 +56,7 @@ calls: materialize the window before context helpers and host trampolines
 
 ## `Evm` integration
 
-`EvmConfig.enable_jit` (default `false`) adds `Evm.jit_bridge`. `jit_hot_threshold` (default 2) is the number of calls of one code hash before it compiles; `jit_cache_capacity` (default 64) bounds the cache. The bridge runs on AArch64 and x86-64 hosts with 256-bit words, the 1024-item stack, gas checks on, and no tracer or inspector; every other configuration interprets.
+`EvmConfig.enable_jit` (default `false`) adds `Evm.jit_bridge`. By default (`jit_admission = .ski_rental_ticks`, `jit_ski_mult_x10 = 30`, `jit_min_code_bytes = 256`, `jit_cache_capacity = 256`), the bridge skips tiny stubs/proxies under 256 bytes, tracks exclusive interpreter ticks on uncompiled frames (zero `rdtsc`/`cntvct_el0` overhead on compiled steady-state call trees), self-calibrates compile cost per bytecode byte from live compilations, and promotes a contract once its decayed interpreted time reaches `3.0×` its estimated compile time. Deterministic gas-budget admission (`jit_admission = .self_gas`, default `500k + 512 gas/B`) and legacy invocation counting (`jit_admission = .call_count`) are also available; setting `jit_hot_threshold <= 1` forces eager call-1 compilation. The bridge runs on AArch64 and x86-64 hosts with 256-bit words, the 1024-item stack, gas checks on, and no tracer or inspector; every other configuration interprets.
 
 `Evm.execute_frame` builds its `Frame` and offers it to `JitBridge.tryExecute`. Native code runs on that frame's stack buffer and memory. Each trampoline runs the interpreter's handler for its opcode on the frame, after charging the opcode's static gas, so storage, logs, calls, creates and memory expansion have one implementation and one gas schedule in both tiers. A frame that starts natively finishes natively: no trampoline returns `fallback`, so no side effect runs twice.
 

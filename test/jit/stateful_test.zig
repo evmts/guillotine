@@ -595,6 +595,8 @@ test "stateful: nested CALL and STATICCALL perform exactly one JIT admission che
     const JitEvm = evm.Evm(.{
         .eips = .{ .hardfork = .CANCUN },
         .enable_jit = true,
+        .jit_admission = .call_count,
+        .jit_min_code_bytes = 0,
         .jit_hot_threshold = 4,
         .jit_cache_capacity = 16,
     });
@@ -786,6 +788,8 @@ test "stateful: full Tier 0 -> Tier 1 -> Tier 2 promotion lifecycle matches Warm
         .eips = .{ .hardfork = .OSAKA },
         .enable_cold_tier0 = true,
         .enable_jit = true,
+        .jit_admission = .call_count,
+        .jit_min_code_bytes = 0,
         .jit_hot_threshold = 3,
     });
     const WarmVm = evm.Evm(.{
@@ -1056,9 +1060,11 @@ test "stateful: nested JitCache pinning under capacity=2 eviction with hot_thres
     // Call c1 twice, c2 three times, c3 four times in one tx to trigger frequency-gated eviction
     // while `target` itself is pinned on the call stack!
     const targets = [_]u256{
-        callee_word,      callee_word,
-        0x44 << 152,      0x44 << 152,      0x44 << 152,
-        0x45 << 152,      0x45 << 152,      0x45 << 152,      0x45 << 152,
+        callee_word, callee_word,
+        0x44 << 152, 0x44 << 152,
+        0x44 << 152, 0x45 << 152,
+        0x45 << 152, 0x45 << 152,
+        0x45 << 152,
     };
     try a.push(0); // sum
     for (targets) |addr| {
@@ -1075,6 +1081,8 @@ test "stateful: nested JitCache pinning under capacity=2 eviction with hot_thres
     const TinyHot = evm.Evm(.{
         .eips = .{ .hardfork = .CANCUN },
         .enable_jit = true,
+        .jit_admission = .call_count,
+        .jit_min_code_bytes = 0,
         .jit_hot_threshold = 2,
         .jit_cache_capacity = 2,
     });
@@ -1174,8 +1182,10 @@ test "stateful: cross-tx JitCache persistence: CREATE initcode -> deployed runti
     // PUSH1 32 PUSH1 64 RETURN
     const runtime = [_]u8{
         0x36, 0x5F, 0x5F, 0x37,
-        0x60, 0x20, 0x60, 0x40, 0x36, 0x5F, 0x60, 0x02, 0x5A, 0xFA, 0x50,
-        0x60, 0x20, 0x60, 0x40, 0xF3,
+        0x60, 0x20, 0x60, 0x40,
+        0x36, 0x5F, 0x60, 0x02,
+        0x5A, 0xFA, 0x50, 0x60,
+        0x20, 0x60, 0x40, 0xF3,
     };
     // Initcode: PUSH20 runtime; PUSH0 MSTORE; PUSH1 20 PUSH1 12 RETURN
     var init_code = std.ArrayList(u8).empty;
@@ -1242,4 +1252,142 @@ test "stateful: cross-tx JitCache persistence: CREATE initcode -> deployed runti
     std.crypto.hash.sha2.Sha256.hash(msg, &expected_sha, .{});
     try testing.expectEqualSlices(u8, &expected_sha, r_j.output);
     if (native) try testing.expect(vm_j.jit_bridge.stats.native_frames >= 1);
+}
+
+test "work-budget ski-rental and self_gas admission skip tiny stubs and promote heavy loops with exact parity" {
+    const allocator = testing.allocator;
+
+    // Tiny 10-byte stub (< jit_min_code_bytes = 256): should never compile in work-budget modes.
+    const tiny_stub = [_]u8{ 0x60, 0x2A, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3 };
+
+    // Heavy >= 256-byte contract: runs a 200-iteration arithmetic loop + SHA256 precompile (0x02)
+    // and returns the final accumulator. Padded with dead JUMPDEST/STOP tail so code.len >= 300.
+    var a = support.Asm{ .allocator = allocator };
+    defer a.deinit();
+    // Precompile call to 0x02 (SHA256) with empty input -> output at mem[0..32]
+    try a.op(&.{ 0x60, 0x20, 0x5F, 0x5F, 0x5F, 0x60, 0x02, 0x5A, 0xFA, 0x50 });
+    // Loop: acc = 0, i = 200; while i > 0: acc = acc + i * 3 + 1; i -= 1
+    try a.push(0);
+    try a.push(200);
+    try a.mark(0);
+    try a.op(&.{ 0x80, 0x15 }); // DUP1 ISZERO
+    try a.pushLabel(1);
+    try a.op(&.{0x57}); // JUMPI done
+    // [i, acc] -> acc' = acc + i * 3 + 1 -> [i, acc']
+    try a.op(&.{ 0x80, 0x60, 0x03, 0x02, 0x60, 0x01, 0x01, 0x82, 0x01, 0x91, 0x50 });
+    // i -= 1
+    try a.op(&.{ 0x60, 0x01, 0x90, 0x03 });
+    try a.pushLabel(0);
+    try a.op(&.{0x56}); // JUMP loop
+    try a.mark(1);
+    try a.op(&.{0x50}); // POP i
+    try returnTop(&a);
+    // Pad past 256 bytes after RETURN so code_len >= 300.
+    for (0..280) |_| try a.op(&.{0x00});
+    const heavy_code = try a.finish();
+
+    const PlainEvm = evm.Evm(.{ .eips = .{ .hardfork = .OSAKA } });
+    // Exercises the default production EvmConfig (.ski_rental_ticks, min_code_bytes=256, cap=256)
+    // and reuses the exact same comptime type with a runtime .self_gas JitCache on vm_g.
+    const DefaultJitEvm = evm.Evm(.{
+        .eips = .{ .hardfork = .OSAKA },
+        .enable_jit = true,
+    });
+
+    const block_info = evm.BlockInfo{
+        .chain_id = 1,
+        .number = 1000,
+        .timestamp = 1_700_000_000,
+        .difficulty = 0,
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .base_fee = 7,
+        .prev_randao = @as([32]u8, @splat(0xCD)),
+    };
+    const context = evm.TransactionContext{
+        .gas_limit = 30_000_000,
+        .coinbase = primitives.ZERO_ADDRESS,
+        .chain_id = 1,
+        .allow_gas_price_below_base_fee = true,
+    };
+
+    var db_p = evm.Database.init(allocator);
+    defer db_p.deinit();
+    var db_g = evm.Database.init(allocator);
+    defer db_g.deinit();
+    var db_s = evm.Database.init(allocator);
+    defer db_s.deinit();
+
+    for ([_]*evm.Database{ &db_p, &db_g, &db_s }) |db| {
+        const h_tiny = try db.set_code(&tiny_stub);
+        try db.set_account(callee.bytes, evm.Account{ .balance = 0, .nonce = 1, .code_hash = h_tiny, .storage_root = @as([32]u8, @splat(0)) });
+        const h_heavy = try db.set_code(heavy_code);
+        try db.set_account(target.bytes, evm.Account{ .balance = 0, .nonce = 1, .code_hash = h_heavy, .storage_root = @as([32]u8, @splat(0)) });
+        try db.set_account(sender.bytes, evm.Account{ .balance = 1 << 100, .nonce = 0, .code_hash = @as([32]u8, @splat(0)), .storage_root = @as([32]u8, @splat(0)) });
+    }
+
+    var vm_p = try PlainEvm.init(allocator, &db_p, block_info, context, 0, sender);
+    defer vm_p.deinit();
+    var vm_g = try DefaultJitEvm.init(allocator, &db_g, block_info, context, 0, sender);
+    defer vm_g.deinit();
+    if (native) {
+        vm_g.jit_bridge.cache = try DefaultJitEvm.JitBridge.jit.JitCache.init(allocator, .{
+            .capacity = 256,
+            .hot_threshold = 2,
+            .admission = .self_gas,
+            .min_code_bytes = 256,
+            .gas_min = 5_000,
+            .gas_per_byte = 50,
+            .compile_floor_bytes = 256,
+            .options = DefaultJitEvm.JitBridge.options,
+            .content_addressed = true,
+        });
+    }
+    var vm_s = try DefaultJitEvm.init(allocator, &db_s, block_info, context, 0, sender);
+    defer vm_s.deinit();
+
+    // 1. Call tiny stub 70 times -> never compiles under either work-budget policy.
+    for (0..70) |_| {
+        var rp = vm_p.call(.{ .call = .{ .caller = sender, .to = callee, .value = 0, .input = &.{}, .gas = 100_000 } });
+        defer rp.deinit(allocator);
+        var rg = vm_g.call(.{ .call = .{ .caller = sender, .to = callee, .value = 0, .input = &.{}, .gas = 100_000 } });
+        defer rg.deinit(allocator);
+        var rs = vm_s.call(.{ .call = .{ .caller = sender, .to = callee, .value = 0, .input = &.{}, .gas = 100_000 } });
+        defer rs.deinit(allocator);
+        try testing.expectEqual(rp.success, rg.success);
+        try testing.expectEqual(rp.gas_left, rg.gas_left);
+        try testing.expectEqualSlices(u8, rp.output, rg.output);
+        try testing.expectEqual(rp.success, rs.success);
+        try testing.expectEqual(rp.gas_left, rs.gas_left);
+        try testing.expectEqualSlices(u8, rp.output, rs.output);
+    }
+    if (native) {
+        try testing.expectEqual(@as(u64, 0), vm_g.jit_bridge.stats.native_frames);
+        try testing.expectEqual(@as(u64, 0), vm_s.jit_bridge.stats.native_frames);
+        try testing.expectEqual(@as(u16, 0), vm_g.jit_uncompiled_ancestors);
+        try testing.expectEqual(@as(u16, 0), vm_s.jit_uncompiled_ancestors);
+    }
+
+    // 2. Call heavy loop contract 70 times -> promotes and executes natively under both policies.
+    for (0..70) |_| {
+        var rp = vm_p.call(.{ .call = .{ .caller = sender, .to = target, .value = 0, .input = &.{}, .gas = 500_000 } });
+        defer rp.deinit(allocator);
+        var rg = vm_g.call(.{ .call = .{ .caller = sender, .to = target, .value = 0, .input = &.{}, .gas = 500_000 } });
+        defer rg.deinit(allocator);
+        var rs = vm_s.call(.{ .call = .{ .caller = sender, .to = target, .value = 0, .input = &.{}, .gas = 500_000 } });
+        defer rs.deinit(allocator);
+        try testing.expect(rp.success);
+        try testing.expectEqual(rp.gas_left, rg.gas_left);
+        try testing.expectEqualSlices(u8, rp.output, rg.output);
+        try testing.expectEqual(rp.gas_left, rs.gas_left);
+        try testing.expectEqualSlices(u8, rp.output, rs.output);
+    }
+    if (native) {
+        try testing.expect(vm_g.jit_bridge.stats.native_frames > 0);
+        try testing.expect(vm_s.jit_bridge.stats.native_frames > 0);
+        try testing.expectEqual(@as(u64, 1), vm_g.jit_bridge.cache.?.compiles);
+        try testing.expectEqual(@as(u64, 1), vm_s.jit_bridge.cache.?.compiles);
+        try testing.expectEqual(@as(u16, 0), vm_g.jit_uncompiled_ancestors);
+        try testing.expectEqual(@as(u16, 0), vm_s.jit_uncompiled_ancestors);
+    }
 }

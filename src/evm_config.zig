@@ -240,11 +240,37 @@ pub const EvmConfig = struct {
     /// (matching alloy-primitives/keccak-cache-global). Off by default.
     enable_keccak_cache: bool = false,
 
-    /// Calls of one code hash before it is compiled. 0 compiles on first use.
+    /// Calls of one code hash before it is compiled. 0 or 1 compiles eagerly on
+    /// first use (forcing `.call_count` admission with no minimum code size).
     jit_hot_threshold: u32 = 2,
 
-    /// Compiled programs kept per `Evm`; the least recently used is evicted.
-    jit_cache_capacity: usize = 64,
+    /// Compiled programs kept per `Evm`; frequency-gated eviction replaces the
+    /// coldest unpinned entry from the LRU tail.
+    jit_cache_capacity: usize = 256,
+
+    /// Admission policy governing when cold contracts promote to Tier 2 JIT.
+    jit_admission: @import("jit/jit_cache.zig").AdmissionPolicy = .ski_rental_ticks,
+
+    /// Minimum contract bytecode length eligible for Tier 2 JIT compilation
+    /// (skips tiny forwarding proxies/stubs where Tier 0/1 is already faster).
+    jit_min_code_bytes: u32 = 256,
+
+    /// Minimum cumulative exclusive self-gas before compilation in `.self_gas` mode.
+    jit_gas_min: u64 = 500_000,
+
+    /// Additional exclusive self-gas required per bytecode byte in `.self_gas` mode.
+    jit_gas_per_byte: u64 = 512,
+
+    /// Ski-Rental break-even multiplier in tenths for `.ski_rental_ticks` mode
+    /// (`30` = 3.0x estimated compile ticks, 2-competitive for ~1.5x JIT speedup).
+    jit_ski_mult_x10: u32 = 30,
+
+    /// Effective bytecode length floor used for compile-cost estimation.
+    jit_compile_floor_bytes: u32 = 512,
+
+    /// Comptime-gated per-frame exclusive timing and JIT compilation audit recorder.
+    /// Zero bytes and zero instructions when false (the default).
+    enable_jit_audit: bool = false,
 
     /// Get the effective SIMD vector length for the current target
     /// Automatically detects optimal vector length for CPU if not explicitly set

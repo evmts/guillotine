@@ -14,7 +14,7 @@ const voltaire = @import("voltaire");
 
 pub const std_options: std.Options = .{ .log_level = .err };
 
-const EvmConfig = evm.EvmConfig{
+pub const EvmConfig = evm.EvmConfig{
     .eips = .{ .hardfork = .OSAKA },
     .enable_fusion = true,
     .track_state_dump = false,
@@ -23,19 +23,17 @@ const EvmConfig = evm.EvmConfig{
     .loop_quota = 300_000_000,
     .tracer_config = .disabled,
 };
-const EvmType = evm.Evm(EvmConfig);
+pub const EvmType = evm.Evm(EvmConfig);
 const Executor = evm.block.ParallelExecutor;
 const SpeculativeDb = evm.block.SpeculativeDb;
-/// `EvmConfig` with Tier 2 native execution (`--jit`). The hot threshold set
-/// here is the default of `--jit-threshold`; the replay touches thousands of
-/// contracts, so the compiled-program cache is as large as the dispatch cache.
-const JitEvmConfig = blk: {
+/// `EvmConfig` with Tier 2 native execution (`--jit`). Uses the production
+/// `EvmConfig` JIT admission defaults (`ski_rental_ticks`, `capacity = 256`).
+pub const JitEvmConfig = blk: {
     var config = EvmConfig;
     config.enable_jit = true;
-    config.jit_cache_capacity = EvmConfig.dispatch_cache_entries;
     break :blk config;
 };
-const JitEvmType = evm.Evm(JitEvmConfig);
+pub const JitEvmType = evm.Evm(JitEvmConfig);
 const NoFusionEvmConfig = blk: {
     var config = EvmConfig;
     config.enable_fusion = false;
@@ -61,28 +59,56 @@ fn WorkerEvmOf(comptime base: evm.EvmConfig) type {
         break :blk config;
     });
 }
-const WorkerEvm = WorkerEvmOf(EvmConfig);
-const JitWorkerEvm = WorkerEvmOf(JitEvmConfig);
+pub const WorkerEvm = WorkerEvmOf(EvmConfig);
+pub const JitWorkerEvm = WorkerEvmOf(JitEvmConfig);
 const NoFusionWorkerEvm = WorkerEvmOf(NoFusionEvmConfig);
 const Tier1OnlyWorkerEvm = WorkerEvmOf(Tier1OnlyEvmConfig);
 
-/// Give a JIT-enabled `vm` its compiled-program cache with the hot threshold
-/// chosen on the command line. `Evm` would otherwise create the cache on first
-/// use with the comptime `jit_hot_threshold`. Does nothing for an `Evm` without
-/// the JIT.
-fn configureJit(comptime Vm: type, vm: *Vm, threshold: u32, capacity: usize, cost_weighted: bool) !void {
+pub const JitRuntimeConfig = struct {
+    admission: evm.jit.AdmissionPolicy = JitEvmConfig.jit_admission,
+    threshold: u32 = JitEvmConfig.jit_hot_threshold,
+    capacity: usize = JitEvmConfig.jit_cache_capacity,
+    bytes_per_hit: u32 = 0,
+    min_code_bytes: u32 = JitEvmConfig.jit_min_code_bytes,
+    gas_min: u64 = JitEvmConfig.jit_gas_min,
+    gas_per_byte: u64 = JitEvmConfig.jit_gas_per_byte,
+    ski_mult_x10: u32 = JitEvmConfig.jit_ski_mult_x10,
+    compile_floor_bytes: u32 = JitEvmConfig.jit_compile_floor_bytes,
+};
+
+/// Give a JIT-enabled `vm` its compiled-program cache with the runtime admission
+/// configuration. Does nothing for an `Evm` without the JIT.
+pub fn configureJitEx(comptime Vm: type, vm: *Vm, cfg: JitRuntimeConfig) !void {
     if (comptime Vm.JitBridge == void) return;
     const Bridge = Vm.JitBridge;
     if (comptime !Bridge.supported) return error.JitUnsupported;
+    const eager = cfg.threshold <= 1;
     vm.jit_bridge.deinit();
     vm.jit_bridge.cache = try Bridge.jit.JitCache.init(vm.allocator, .{
-        .capacity = capacity,
-        .hot_threshold = @max(threshold, 1),
-        .bytes_per_hit = if (cost_weighted) 128 else 0,
-        .min_code_bytes = if (cost_weighted) 64 else 0,
+        .capacity = cfg.capacity,
+        .hot_threshold = @max(cfg.threshold, 1),
+        .bytes_per_hit = if (eager) 0 else cfg.bytes_per_hit,
+        .min_code_bytes = if (eager) 0 else cfg.min_code_bytes,
+        .admission = if (eager) .call_count else cfg.admission,
+        .gas_min = cfg.gas_min,
+        .gas_per_byte = cfg.gas_per_byte,
+        .ski_mult_x10 = cfg.ski_mult_x10,
+        .compile_floor_bytes = cfg.compile_floor_bytes,
         .options = Bridge.options,
         // The database stores code under its keccak256.
         .content_addressed = true,
+        .record_compile_timing = comptime Vm.jit_audit_enabled,
+    });
+}
+
+/// Legacy helper configuring call-count or cost-weighted JIT mode.
+pub fn configureJit(comptime Vm: type, vm: *Vm, threshold: u32, capacity: usize, cost_weighted: bool) !void {
+    return configureJitEx(Vm, vm, .{
+        .admission = .call_count,
+        .threshold = threshold,
+        .capacity = capacity,
+        .bytes_per_hit = if (cost_weighted) 128 else 0,
+        .min_code_bytes = if (cost_weighted) 64 else 0,
     });
 }
 
@@ -93,25 +119,24 @@ fn createWorker(
     db: *SpeculativeDb,
     info: evm.BlockInfo,
     context: evm.TransactionContext,
-    jit_threshold: u32,
-    jit_capacity: usize,
+    jit_cfg: JitRuntimeConfig,
 ) !*W {
     const vm = try allocator.create(W);
     errdefer allocator.destroy(vm);
     vm.* = try W.init(allocator, db, info, context, 0, voltaire.ZERO_ADDRESS);
     errdefer vm.deinit();
-    try configureJit(W, vm, jit_threshold, jit_capacity, false);
+    try configureJitEx(W, vm, jit_cfg);
     return vm;
 }
-const Address = voltaire.Address.Address;
-const Account = evm.Account;
-const Authorization = voltaire.Authorization.Authorization;
+pub const Address = voltaire.Address.Address;
+pub const Account = evm.Account;
+pub const Authorization = voltaire.Authorization.Authorization;
 
-const SYSTEM_ADDRESS = Address{ .bytes = .{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe } };
-const BEACON_ROOTS_ADDRESS = Address{ .bytes = .{ 0x00, 0x0f, 0x3d, 0xf6, 0xd7, 0x32, 0x80, 0x7e, 0xf1, 0x31, 0x9f, 0xb7, 0xb8, 0xbb, 0x85, 0x22, 0xd0, 0xbe, 0xac, 0x02 } };
-const HISTORY_STORAGE_ADDRESS = Address{ .bytes = .{ 0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53, 0x20, 0x00, 0x29, 0x35 } };
-const WITHDRAWAL_REQUEST_ADDRESS = Address{ .bytes = .{ 0x00, 0x00, 0x09, 0x61, 0xef, 0x48, 0x0e, 0xb5, 0x5e, 0x80, 0xd1, 0x9a, 0xd8, 0x35, 0x79, 0xa6, 0x4c, 0x00, 0x70, 0x02 } };
-const CONSOLIDATION_REQUEST_ADDRESS = Address{ .bytes = .{ 0x00, 0x00, 0xbb, 0xdd, 0xc7, 0xce, 0x48, 0x86, 0x42, 0xfb, 0x57, 0x9f, 0x8b, 0x00, 0xf3, 0xa5, 0x90, 0x00, 0x72, 0x51 } };
+pub const SYSTEM_ADDRESS = Address{ .bytes = .{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe } };
+pub const BEACON_ROOTS_ADDRESS = Address{ .bytes = .{ 0x00, 0x0f, 0x3d, 0xf6, 0xd7, 0x32, 0x80, 0x7e, 0xf1, 0x31, 0x9f, 0xb7, 0xb8, 0xbb, 0x85, 0x22, 0xd0, 0xbe, 0xac, 0x02 } };
+pub const HISTORY_STORAGE_ADDRESS = Address{ .bytes = .{ 0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53, 0x20, 0x00, 0x29, 0x35 } };
+pub const WITHDRAWAL_REQUEST_ADDRESS = Address{ .bytes = .{ 0x00, 0x00, 0x09, 0x61, 0xef, 0x48, 0x0e, 0xb5, 0x5e, 0x80, 0xd1, 0x9a, 0xd8, 0x35, 0x79, 0xa6, 0x4c, 0x00, 0x70, 0x02 } };
+pub const CONSOLIDATION_REQUEST_ADDRESS = Address{ .bytes = .{ 0x00, 0x00, 0xbb, 0xdd, 0xc7, 0xce, 0x48, 0x86, 0x42, 0xfb, 0x57, 0x9f, 0x8b, 0x00, 0xf3, 0xa5, 0x90, 0x00, 0x72, 0x51 } };
 
 const JsonAccessListEntry = struct {
     address: []const u8,
@@ -258,13 +283,13 @@ const PreAccount = struct {
     exact_pre_start: bool,
 };
 
-const TruePrestate = struct {
+pub const TruePrestate = struct {
     code_hashes: [][32]u8,
     accounts: []PreAccount,
     slots: []StorageSlot,
 };
 
-const Bundle = struct {
+pub const Bundle = struct {
     chain_id: u64,
     start_block: u64,
     end_block: u64,
@@ -277,7 +302,7 @@ const Bundle = struct {
     blocks: []Block,
 };
 
-const CliOpts = struct {
+pub const CliOpts = struct {
     bundle_path: []const u8 = ".cache/mainnet-blocks/26498000-26498099.json",
     iterations: usize = 3,
     threads: usize = 1,
@@ -287,18 +312,17 @@ const CliOpts = struct {
     verbose_mismatches: usize = 15,
     /// Run hot contracts as native code (Tier 2).
     jit: bool = false,
-    /// Calls of one code hash before it compiles; 0 and 1 compile on first use.
-    jit_threshold: u32 = JitEvmConfig.jit_hot_threshold,
-    /// Maximum compiled programs retained per VM JIT cache.
-    jit_capacity: usize = JitEvmConfig.jit_cache_capacity,
-    jit_cost_weighted: bool = false,
+    /// Runtime JIT admission configuration.
+    jit_cfg: JitRuntimeConfig = .{},
+    jit_mode_explicit: bool = false,
+    jit_min_bytes_explicit: bool = false,
     /// Disable bytecode fusion optimizations (interpreter ablation).
     no_fusion: bool = false,
     /// Disable Tier 0 cold baseline interpreter (always compile Tier 1 dispatch).
     no_tier0: bool = false,
 };
 
-fn nowNs(io: std.Io) u64 {
+pub fn nowNs(io: std.Io) u64 {
     const ts = std.Io.Timestamp.now(io, .awake);
     return @intCast(@max(ts.nanoseconds, 0));
 }
@@ -405,18 +429,67 @@ fn parseCli(args: []const []const u8) !CliOpts {
             opts.json_out = args[i];
         } else if (std.mem.eql(u8, a, "--jit")) {
             opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-mode")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            const m = args[i];
+            if (std.mem.eql(u8, m, "call")) {
+                opts.jit_cfg.admission = .call_count;
+                if (!opts.jit_min_bytes_explicit) opts.jit_cfg.min_code_bytes = 0;
+            } else if (std.mem.eql(u8, m, "gas")) {
+                opts.jit_cfg.admission = .self_gas;
+            } else if (std.mem.eql(u8, m, "ski")) {
+                opts.jit_cfg.admission = .ski_rental_ticks;
+            } else {
+                return error.InvalidArgument;
+            }
+            opts.jit_mode_explicit = true;
+            opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-cost-weighted")) {
             opts.jit = true;
-            opts.jit_cost_weighted = true;
+            opts.jit_cfg.admission = .call_count;
+            opts.jit_cfg.bytes_per_hit = 128;
+            if (!opts.jit_min_bytes_explicit) opts.jit_cfg.min_code_bytes = 64;
+            opts.jit_mode_explicit = true;
         } else if (std.mem.eql(u8, a, "--jit-threshold")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_threshold = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit_cfg.threshold = try std.fmt.parseInt(u32, args[i], 10);
+            if (!opts.jit_mode_explicit) {
+                opts.jit_cfg.admission = .call_count;
+                if (!opts.jit_min_bytes_explicit) opts.jit_cfg.min_code_bytes = 0;
+            }
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--jit-capacity")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
-            opts.jit_capacity = try std.fmt.parseInt(usize, args[i], 10);
+            opts.jit_cfg.capacity = try std.fmt.parseInt(usize, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-min-bytes")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.min_code_bytes = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit_min_bytes_explicit = true;
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-gas-min")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.gas_min = try std.fmt.parseInt(u64, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-gas-per-byte")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.gas_per_byte = try std.fmt.parseInt(u64, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-ski-mult")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.ski_mult_x10 = try std.fmt.parseInt(u32, args[i], 10);
+            opts.jit = true;
+        } else if (std.mem.eql(u8, a, "--jit-compile-floor")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.jit_cfg.compile_floor_bytes = try std.fmt.parseInt(u32, args[i], 10);
             opts.jit = true;
         } else if (std.mem.eql(u8, a, "--no-fusion")) {
             opts.no_fusion = true;
@@ -434,7 +507,7 @@ fn parseCli(args: []const []const u8) !CliOpts {
     return opts;
 }
 
-fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
+pub fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
     // Parse the 142 MiB JSON + AST in a temporary arena that is freed immediately
     // after extracting the compact Bundle structs, avoiding ~650 MiB of dead RSS.
     var parse_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -596,7 +669,7 @@ fn insertPreAccount(db: *evm.Database, codes: []const []u8, code_hashes: []const
     try db.set_account(acc.address, acct);
 }
 
-fn populateFromTruePrestate(db: *evm.Database, bundle: *const Bundle, pre: *const TruePrestate) !void {
+pub fn populateFromTruePrestate(db: *evm.Database, bundle: *const Bundle, pre: *const TruePrestate) !void {
     for (bundle.codes[1..], 1..) |code, idx| {
         if (code.len > 0) {
             _ = try db.set_code(code);
@@ -611,7 +684,7 @@ fn populateFromTruePrestate(db: *evm.Database, bundle: *const Bundle, pre: *cons
     }
 }
 
-const ReplayStats = struct {
+pub const ReplayStats = struct {
     elapsed_ns: u64,
     realistic_warm_ns: u64 = 0,
     realistic_warm_gas: u64 = 0,
@@ -625,7 +698,7 @@ const ReplayStats = struct {
     phases: Phases = .{},
 };
 
-fn runSystemCall(vm: anytype, target: Address, input: []const u8) !void {
+pub fn runSystemCall(vm: anytype, target: Address, input: []const u8) !void {
     const acc = (try vm.database.get_account(target.bytes)) orelse return;
     if (std.mem.allEqual(u8, &acc.code_hash, 0) or std.mem.eql(u8, &acc.code_hash, &voltaire.EMPTY_CODE_HASH)) return;
     vm.resetForTx();
@@ -642,7 +715,7 @@ fn runSystemCall(vm: anytype, target: Address, input: []const u8) !void {
     vm.resetForTx();
 }
 
-fn executeOneTx(
+pub fn executeOneTx(
     allocator: std.mem.Allocator,
     db: anytype,
     vm: anytype,
@@ -794,7 +867,7 @@ fn executeOneTx(
 
 /// Untimed pre-pass: separates true pre-start-block accounts/slots from those created
 /// mid-window by earlier transactions in the 100-block range.
-fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle, vm: *EvmType) !TruePrestate {
+pub fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle, vm: *EvmType) !TruePrestate {
     var db = evm.Database.init(allocator);
     defer db.deinit();
 
@@ -932,8 +1005,7 @@ fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle, vm:
 fn ParallelContext(comptime W: type) type {
     return struct {
         workers: []?*W,
-        jit_threshold: u32,
-        jit_capacity: usize,
+        jit_cfg: JitRuntimeConfig,
         block: *const Block,
         info: evm.BlockInfo,
         context: evm.TransactionContext,
@@ -948,7 +1020,7 @@ fn ParallelContext(comptime W: type) type {
 
         pub fn initWorker(self: *@This(), allocator: std.mem.Allocator, db: *SpeculativeDb, idx: usize) !Worker {
             if (self.workers[idx] == null) {
-                self.workers[idx] = try createWorker(W, allocator, db, self.info, self.context, self.jit_threshold, self.jit_capacity);
+                self.workers[idx] = try createWorker(W, allocator, db, self.info, self.context, self.jit_cfg);
             }
             const vm = self.workers[idx].?;
             vm.database = db;
@@ -986,8 +1058,7 @@ fn executeParallel(
     pool: *Executor.WorkerPool,
     allocator: std.mem.Allocator,
     workers: []?*W,
-    jit_threshold: u32,
-    jit_capacity: usize,
+    jit_cfg: JitRuntimeConfig,
     db: *evm.Database,
     vm: anytype,
     blk: *const Block,
@@ -1023,8 +1094,7 @@ fn executeParallel(
     phases.tuples += tuples.items.len;
     var ctx = ParallelContext(W){
         .workers = workers,
-        .jit_threshold = jit_threshold,
-        .jit_capacity = jit_capacity,
+        .jit_cfg = jit_cfg,
         .block = blk,
         .info = vm.block_info,
         .context = vm.context,
@@ -1047,8 +1117,7 @@ fn Prewarm(comptime W: type) type {
         const Self = @This();
         allocator: std.mem.Allocator,
         workers: []?*W,
-        jit_threshold: u32,
-        jit_capacity: usize,
+        jit_cfg: JitRuntimeConfig,
         base: *evm.Database,
         info: evm.BlockInfo,
         context: evm.TransactionContext,
@@ -1073,7 +1142,7 @@ fn Prewarm(comptime W: type) type {
             var db = SpeculativeDb.start(allocator, memory, self.base, 0, self.info.coinbase.bytes);
             defer db.deinit();
             if (self.workers[index] == null) {
-                self.workers[index] = try createWorker(W, allocator, &db, self.info, self.context, self.jit_threshold, self.jit_capacity);
+                self.workers[index] = try createWorker(W, allocator, &db, self.info, self.context, self.jit_cfg);
             }
             const vm = self.workers[index].?;
             vm.database = &db;
@@ -1103,8 +1172,7 @@ fn prewarmWorkers(
     comptime W: type,
     pool: *Executor.WorkerPool,
     workers: []?*W,
-    jit_threshold: u32,
-    jit_capacity: usize,
+    jit_cfg: JitRuntimeConfig,
     bundle: *const Bundle,
     pre: *const TruePrestate,
     vm: anytype,
@@ -1115,8 +1183,7 @@ fn prewarmWorkers(
     var job = Prewarm(W){
         .allocator = pool.allocator,
         .workers = workers,
-        .jit_threshold = jit_threshold,
-        .jit_capacity = jit_capacity,
+        .jit_cfg = jit_cfg,
         .base = &db,
         .info = vm.block_info,
         .context = vm.context,
@@ -1158,7 +1225,7 @@ fn verifyState(expected: *const evm.Database, actual: *const evm.Database) !void
     }
 }
 
-fn replayAllBlocks(
+pub fn replayAllBlocks(
     comptime W: type,
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -1166,8 +1233,7 @@ fn replayAllBlocks(
     vm: anytype,
     bundle: *const Bundle,
     workers: []?*W,
-    jit_threshold: u32,
-    jit_capacity: usize,
+    jit_cfg: JitRuntimeConfig,
     pool: ?*Executor.WorkerPool,
     log_mismatches: usize,
 ) !ReplayStats {
@@ -1192,6 +1258,9 @@ fn replayAllBlocks(
     const t0 = nowNs(io);
 
     for (bundle.blocks, 0..) |blk, bi| {
+        if (comptime @TypeOf(vm.*).jit_audit_enabled) {
+            if (vm.jit_audit) |rec| rec.current_block_idx = @intCast(bi);
+        }
         if (bi == split_idx) t_split = nowNs(io);
         if (bi > 0) {
             std.mem.copyBackwards([32]u8, block_hashes[1..], block_hashes[0..255]);
@@ -1226,7 +1295,7 @@ fn replayAllBlocks(
 
         const receipts = if (pool != null) try allocator.alloc(Executor.Receipt, blk.txs.len) else null;
         defer if (receipts) |rs| allocator.free(rs);
-        if (receipts) |rs| try executeParallel(W, pool.?, allocator, workers, jit_threshold, jit_capacity, db, vm, &blk, rs, &phases);
+        if (receipts) |rs| try executeParallel(W, pool.?, allocator, workers, jit_cfg, db, vm, &blk, rs, &phases);
         for (blk.txs, 0..) |tx, ti| {
             const r = if (receipts) |rs| rs[ti] else try executeOneTx(allocator, db, vm, eips, bundle.chain_id, &blk, &tx, &.{});
 
@@ -1367,7 +1436,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         voltaire.ZERO_ADDRESS,
     );
     defer vm.deinit();
-    try configureJit(Vm, vm, opts.jit_threshold, opts.jit_capacity, opts.jit_cost_weighted);
+    try configureJitEx(Vm, vm, opts.jit_cfg);
 
     var out_buf: [16384]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buf);
@@ -1417,7 +1486,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
             voltaire.ZERO_ADDRESS,
         );
         defer oracle_vm.deinit();
-        const reference = try replayAllBlocks(WorkerEvm, io, allocator, &oracle, oracle_vm, bundle, &.{}, 0, opts.jit_capacity, null, opts.verbose_mismatches);
+        const reference = try replayAllBlocks(WorkerEvm, io, allocator, &oracle, oracle_vm, bundle, &.{}, .{}, null, opts.verbose_mismatches);
         if (reference.exact_matches != bundle.total_txs) return error.SerialOracleMismatch;
     }
 
@@ -1429,7 +1498,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         defer db.deinit();
         try populateFromTruePrestate(&db, bundle, &true_pre);
         vm.database = &db;
-        const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_threshold, opts.jit_capacity, pool, if (w == 0) opts.verbose_mismatches else 0);
+        const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (w == 0) opts.verbose_mismatches else 0);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (workers.len > 1) try verifyState(&oracle, &db);
         if (w == 0) {
@@ -1443,7 +1512,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
     for (workers) |slot| {
         if (slot) |worker| cold_misses += worker.dispatch_cache.misses;
     }
-    if (pool) |p| try prewarmWorkers(W, p, workers, opts.jit_threshold, opts.jit_capacity, bundle, &true_pre, vm);
+    if (pool) |p| try prewarmWorkers(W, p, workers, opts.jit_cfg, bundle, &true_pre, vm);
     var warm_misses: u64 = 0;
     for (workers) |slot| {
         if (slot) |worker| warm_misses += worker.dispatch_cache.misses;
@@ -1458,7 +1527,7 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
         defer db.deinit();
         try populateFromTruePrestate(&db, bundle, &true_pre);
         vm.database = &db;
-        const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_threshold, opts.jit_capacity, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0);
+        const st = try replayAllBlocks(W, io, allocator, &db, vm, bundle, workers, opts.jit_cfg, pool, if (!have_cold and iter == 0) opts.verbose_mismatches else 0);
         if (st.exact_matches != bundle.total_txs or st.actual_gas_total != bundle.total_gas_used) return error.ReceiptMismatch;
         if (workers.len > 1) try verifyState(&oracle, &db);
         times_ns[iter] = st.elapsed_ns;
@@ -1517,9 +1586,11 @@ fn runBenchOnLargeStack(comptime Vm: type, comptime W: type, io: std.Io, opts: C
                 }
             }
         }
-        try out.print("Tier 2 JIT: cap={d} threshold={d} compiled={d} compiles={d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
-            opts.jit_capacity,
-            @max(opts.jit_threshold, 1),
+        try out.print("Tier 2 JIT: mode={s} cap={d} threshold={d} min_bytes={d} compiled={d} compiles={d} evictions={d} rejects={d} native_frames={d} interpreted_frames={d} unhashed_frames={d} compile_failures={d}\n", .{
+            @tagName(if (opts.jit_cfg.threshold <= 1) evm.jit.AdmissionPolicy.call_count else opts.jit_cfg.admission),
+            opts.jit_cfg.capacity,
+            @max(opts.jit_cfg.threshold, 1),
+            if (opts.jit_cfg.threshold <= 1) @as(u32, 0) else opts.jit_cfg.min_code_bytes,
             compiled_count,
             compiles,
             jit_evictions,

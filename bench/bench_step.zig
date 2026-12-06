@@ -96,6 +96,28 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     const blocks_build = b.step("bench-blocks-build", "Build the 100-block Ethereum mainnet replay benchmark");
     blocks_build.dependOn(&b.addInstallArtifact(blocks_exe, .{}).step);
 
+    // Mainnet JIT heuristic false-hit / false-negative / oracle auditor (bench/blocks/jit_audit.zig)
+    const jit_audit_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "blocks/jit_audit.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    jit_audit_mod.addImport("guillotine", evm);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        jit_audit_mod.addImport("voltaire", voltaire_mod);
+    }
+    const jit_audit_exe = b.addExecutable(.{ .name = "guillotine-jit-audit", .root_module = jit_audit_mod, .use_llvm = true });
+    jit_audit_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) jit_audit_exe.root_module.linkSystemLibrary("unwind", .{});
+    const jit_audit_run = b.addRunArtifact(jit_audit_exe);
+    jit_audit_run.setCwd(repository);
+    jit_audit_run.has_side_effects = true;
+    jit_audit_run.addPassthruArgs();
+    const jit_audit_step = b.step("bench-jit-audit", "Audit JIT heuristic false hits, false negatives, and oracle regret on mainnet blocks");
+    jit_audit_step.dependOn(&jit_audit_run.step);
+    const jit_audit_build = b.step("bench-jit-audit-build", "Build the mainnet JIT heuristic auditor");
+    jit_audit_build.dependOn(&b.addInstallArtifact(jit_audit_exe, .{}).step);
+
     // C-ABI shared library for embedding Guillotine into alloy-rs/evm2 Criterion benchmarks
     const evm2_bridge_mod = b.createModule(.{
         .root_source_file = directory.path(b, "evm2_criterion_bridge.zig"),

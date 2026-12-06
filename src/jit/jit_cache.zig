@@ -19,28 +19,84 @@
 //! replace stale ones.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const compiler = @import("compiler.zig");
 const jit_mem = @import("jit_mem.zig");
 const options_mod = @import("options.zig");
+const audit = @import("audit.zig");
 
 const Options = options_mod.Options;
 
 pub const Program = compiler.Program;
 
+/// Low-overhead unprivileged hardware tick counter for online Ski-Rental JIT
+/// admission (no syscall on x86-64 or AArch64).
+pub inline fn readTicks() u64 {
+    return switch (comptime builtin.cpu.arch) {
+        .x86_64 => blk: {
+            var lo: u32 = undefined;
+            var hi: u32 = undefined;
+            asm volatile ("rdtsc"
+                : [lo] "={eax}" (lo),
+                  [hi] "={edx}" (hi),
+            );
+            break :blk (@as(u64, hi) << 32) | lo;
+        },
+        .aarch64 => asm volatile ("mrs %[ret], cntvct_el0"
+            : [ret] "=r" (-> u64),
+        ),
+        else => audit.nowNs(),
+    };
+}
+
+/// Shift applied to raw hardware ticks before storing in 32-bit `HotSlot.hits`.
+/// On x86-64 (~2-5 GHz TSC), shifting by 4 (units of 16 cycles ≈ 5 ns) keeps
+/// `u32` range above 20 seconds while preserving sub-10ns precision. On AArch64
+/// (24-100 MHz `cntvct_el0`), shift 0 avoids truncating short calls.
+pub const tick_shift: u6 = if (builtin.cpu.arch == .x86_64) 4 else 0;
+
+pub const AdmissionPolicy = enum {
+    /// Legacy invocation-count policy: compile on the hit reaching
+    /// `hot_threshold + code.len / bytes_per_hit`.
+    call_count,
+    /// Deterministic exclusive self-gas Ski-Rental policy: accumulate decayed
+    /// exclusive gas executed in Tier 0/1 and compile once
+    /// `decayed_self_gas >= gas_min + gas_per_byte * max(code.len, compile_floor_bytes)`.
+    self_gas,
+    /// Self-calibrating hardware-tick Ski-Rental policy: accumulate decayed
+    /// exclusive interpreter ticks (`rdtsc`/`cntvct_el0`) on uncompiled frames
+    /// and calibrate `ticks_per_byte` from actual compilation timings on this CPU.
+    /// Compiles once `decayed_interp_ticks >= (ski_mult_x10 / 10) * est_compile_ticks(code.len)`.
+    ski_rental_ticks,
+};
+
 pub const Config = struct {
     capacity: usize = 64,
     hot_threshold: u32 = 2,
-    /// Optional bytecode-size cost scaling: when > 0, effective admission threshold is
-    /// `hot_threshold + code.len / bytes_per_hit` so large cold contracts wait until
-    /// reuse amortizes synchronous compile cost, while compact hot loops promote fast.
+    /// Optional bytecode-size cost scaling (call_count mode): when > 0, effective
+    /// admission threshold is `hot_threshold + code.len / bytes_per_hit`.
     bytes_per_hit: u32 = 0,
-    /// Optional minimum bytecode length for JIT admission (skips tiny forwarding stubs).
+    /// Optional minimum bytecode length for JIT admission (skips tiny forwarding stubs/proxies).
     min_code_bytes: u32 = 0,
+    /// Admission policy governing when cold contracts promote to Tier 2 JIT.
+    admission: AdmissionPolicy = .call_count,
+    /// Minimum cumulative exclusive self-gas before compilation in `.self_gas` mode.
+    gas_min: u64 = 500_000,
+    /// Additional exclusive self-gas required per bytecode byte in `.self_gas` mode.
+    gas_per_byte: u64 = 512,
+    /// Break-even Ski-Rental multiplier in tenths for `.ski_rental_ticks` mode
+    /// (e.g. `30` = 3.0× estimated compile ticks, 2-competitive for ~1.5× speedup).
+    ski_mult_x10: u32 = 30,
+    /// Effective bytecode length floor used for compile-cost estimation so tiny
+    /// contracts/system contracts cannot compile on trivial accumulated work.
+    compile_floor_bytes: u32 = 512,
     options: Options = .{},
     /// The caller guarantees that the hash it presents is a collision-resistant
     /// digest of the code (the EVM stores code under its keccak256). A compiled
     /// hit then checks the length only instead of comparing every byte.
     content_addressed: bool = false,
+    /// When true, records `last_compile_ns` around cold compilations (used by JIT audit).
+    record_compile_timing: bool = false,
 };
 
 /// Largest supported `capacity`: entry numbers and slot counts stay in u32.
@@ -86,9 +142,18 @@ const Link = struct { newer: u32, older: u32, slot: u32 };
 const hot_ways = 4;
 const HotSlot = struct {
     tag: u64 = 0,
+    /// In `.call_count`: invocation count.
+    /// In `.self_gas`: decayed exclusive self-gas >> 3.
+    /// In `.ski_rental_ticks`: decayed exclusive interpreter ticks >> tick_shift.
     hits: u32 = 0,
+    /// Completed call count (clamped at maxInt(u16)), used in work-budget modes.
+    calls: u16 = 0,
     ineligible: bool = false,
+    _pad: u8 = 0,
 };
+comptime {
+    if (@sizeOf(HotSlot) != 16) @compileError("HotSlot must remain 16 bytes (4 ways per 64B cache line)");
+}
 const HotSet = [hot_ways]HotSlot;
 /// Number of unpinned entries sampled from the LRU tail during frequency-gated eviction.
 const evict_sample_len: usize = 8;
@@ -129,6 +194,13 @@ pub fn Cache(comptime Backend: type) type {
         compiles: u64 = 0,
         evictions: u64 = 0,
         admission_rejects: u64 = 0,
+        last_compile_ns: u64 = 0,
+        last_native_len: u32 = 0,
+        last_mapped_len: u32 = 0,
+        /// Self-calibrated EMA of `(compile_ticks >> tick_shift) * 256 / max(code_len, 256)`
+        /// for `.ski_rental_ticks` mode (0 until the first native compile completes).
+        ticks_per_byte_q8: u64 = 0,
+        cal_samples: u32 = 0,
 
         const Self = @This();
 
@@ -137,6 +209,9 @@ pub fn Cache(comptime Backend: type) type {
             options_bits: u64,
             hot_tag: u64,
             hits: u32,
+            /// Work credit added to `hits` on each native execution hit so resident
+            /// entries accumulate in the same units as warming `HotSlot` candidates.
+            work_per_hit: u32 = 1,
             program: Backend.Program,
             /// The bytes `program` was compiled from; owned when `!config.content_addressed`,
             /// empty when `config.content_addressed` (only `code_len` is checked).
@@ -301,6 +376,95 @@ pub fn Cache(comptime Backend: type) type {
             return &self.hot_sets[idx];
         }
 
+        /// Looks up an existing slot in the hotness directory without mutating it.
+        fn findHot(self: *Self, htag: u64) ?*HotSlot {
+            const set = self.hotSet(htag);
+            for (set) |*slot| {
+                if (slot.tag == htag) return slot;
+            }
+            return null;
+        }
+
+        /// Records exclusive interpreted work (`self_gas` and `self_ticks`) after an
+        /// uncompiled frame finishes in Tier 0/1. Used by `.self_gas` and `.ski_rental_ticks`.
+        pub fn recordWork(
+            self: *Self,
+            hash: *const [32]u8,
+            code_len: usize,
+            options: Options,
+            self_gas: u64,
+            self_ticks: u64,
+        ) void {
+            if (comptime !Backend.available) return;
+            if (self.config.admission == .call_count) return;
+            if (self.config.min_code_bytes > 0 and code_len < self.config.min_code_bytes) return;
+            if (code_len == 0 or code_len > compiler.max_code_size) return;
+
+            var work_u64: u64 = switch (self.config.admission) {
+                .call_count => return,
+                .self_gas => @max(self_gas >> 3, @intFromBool(self_gas > 0)),
+                .ski_rental_ticks => @max(self_ticks >> tick_shift, @intFromBool(self_ticks > 0)),
+            };
+            if (self.config.admission == .ski_rental_ticks and self.ticks_per_byte_q8 > 0) {
+                // Bound per-call ticks proportionally to self_gas (0.0625x compile_byte_time
+                // per gas ≈ 4-5 ns/gas, above the max ~3 ns/gas of hot mainnet contracts)
+                // so OS preemption or host contention stalls cannot trigger spurious compiles.
+                const gas_cap = (@as(u128, @max(self_gas, 64)) * self.ticks_per_byte_q8) >> 12;
+                work_u64 = @min(work_u64, @as(u64, @intCast(@min(gas_cap, std.math.maxInt(u64)))));
+            }
+            const work_delta: u32 = @intCast(@min(work_u64, std.math.maxInt(u32)));
+
+            const options_bits = options.bits();
+            const htag = makeHotTag(hash, options_bits);
+            const set = self.hotSet(htag);
+            var victim_way: usize = 0;
+            var victim_score: u32 = std.math.maxInt(u32);
+            var have_empty = false;
+            for (set, 0..) |*slot, way| {
+                if (slot.tag == htag) {
+                    if (slot.ineligible) return;
+                    slot.calls +|= 1;
+                    slot.hits +|= work_delta;
+                    if (self.config.admission == .ski_rental_ticks and self.ticks_per_byte_q8 == 0 and self_gas >= 500_000) {
+                        slot.calls = @max(slot.calls, 64);
+                    }
+                    return;
+                }
+                if (slot.tag == 0 and !have_empty) {
+                    victim_way = way;
+                    have_empty = true;
+                } else if (!have_empty) {
+                    const score = slot.hits +| (if (slot.ineligible) @as(u32, 1 << 20) else 0);
+                    if (score < victim_score) {
+                        victim_score = score;
+                        victim_way = way;
+                    }
+                }
+            }
+            const init_calls: u16 = if (self.config.admission == .ski_rental_ticks and self.ticks_per_byte_q8 == 0 and self_gas >= 500_000)
+                64
+            else
+                1;
+            set[victim_way] = .{ .tag = htag, .hits = work_delta, .calls = init_calls, .ineligible = false };
+        }
+
+        fn updateCompileCalibration(self: *Self, code_len: usize, compile_ticks: u64) void {
+            const eff_len: u64 = @max(code_len, self.config.compile_floor_bytes);
+            const scaled_ticks: u64 = compile_ticks >> tick_shift;
+            const raw_q8: u64 = @max((scaled_ticks << 8) / eff_len, 1);
+            if (self.cal_samples == 0) {
+                self.ticks_per_byte_q8 = raw_q8;
+            } else if (self.cal_samples < 4) {
+                // Fast warmup washes out one-time ExecPool mmap latency on the first compile.
+                self.ticks_per_byte_q8 = @max((self.ticks_per_byte_q8 + raw_q8) >> 1, 1);
+            } else {
+                // Clamp extreme single-sample spikes (e.g. OS preemption) once calibrated.
+                const sample_q8 = std.math.clamp(raw_q8, @max(self.ticks_per_byte_q8 >> 1, 1), self.ticks_per_byte_q8 << 1);
+                self.ticks_per_byte_q8 = @max((self.ticks_per_byte_q8 * 7 + sample_q8) >> 3, 1);
+            }
+            self.cal_samples +|= 1;
+        }
+
         /// Records a hit for a non-resident key in the hotness directory and returns
         /// its slot pointer. Never evicts a compiled program.
         fn touchHot(self: *Self, htag: u64) *HotSlot {
@@ -336,6 +500,7 @@ pub fn Cache(comptime Backend: type) type {
             for (set) |*slot| {
                 if (slot.tag == htag) {
                     slot.hits = decayed_hits;
+                    slot.calls = 1;
                     slot.ineligible = false;
                     return;
                 }
@@ -353,7 +518,7 @@ pub fn Cache(comptime Backend: type) type {
                     victim_way = way;
                 }
             }
-            set[victim_way] = .{ .tag = htag, .hits = decayed_hits, .ineligible = false };
+            set[victim_way] = .{ .tag = htag, .hits = decayed_hits, .calls = 1, .ineligible = false };
         }
 
         /// Periodically halves all frequency counters (TinyLFU aging) so workloads
@@ -378,7 +543,7 @@ pub fn Cache(comptime Backend: type) type {
         /// entries, picks the coldest, and rejects admission unless `candidate_hits > victim.hits`.
         fn selectVictim(self: *const Self, candidate_hits: u32) ?u32 {
             var cur = self.oldest;
-            if (self.config.hot_threshold == 1) {
+            if (self.config.admission == .call_count and self.config.hot_threshold == 1) {
                 while (cur != none and self.entries[cur].pins != 0) cur = self.links[cur].newer;
                 return if (cur == none) null else cur;
             }
@@ -465,7 +630,7 @@ pub fn Cache(comptime Backend: type) type {
                 @branchHint(.likely);
                 self.promote(number);
                 const entry = &self.entries[number];
-                entry.hits +|= 1;
+                entry.hits +|= entry.work_per_hit;
                 return if (self.sameCode(entry, code)) &entry.program else null;
             }
             return self.lookupMiss(tag, hash, code, options, options_bits);
@@ -479,20 +644,53 @@ pub fn Cache(comptime Backend: type) type {
             options: Options,
             options_bits: u64,
         ) Backend.Error!?*const Backend.Program {
-            const htag = makeHotTag(hash, options_bits);
-            const hot_slot = self.touchHot(htag);
-            if (hot_slot.ineligible) return null;
             if (self.config.min_code_bytes > 0 and code.len < self.config.min_code_bytes) {
-                hot_slot.ineligible = true;
                 return null;
             }
+            const htag = makeHotTag(hash, options_bits);
+            const hot_slot: *HotSlot = switch (self.config.admission) {
+                .call_count => blk: {
+                    const slot = self.touchHot(htag);
+                    if (slot.ineligible) return null;
+                    const size_penalty: u32 = if (self.config.bytes_per_hit > 0)
+                        @intCast(code.len / self.config.bytes_per_hit)
+                    else
+                        0;
+                    const eff_threshold: u32 = self.config.hot_threshold +| size_penalty;
+                    if (slot.hits < eff_threshold) return null;
+                    break :blk slot;
+                },
+                .self_gas => blk: {
+                    const slot = self.findHot(htag) orelse return null;
+                    if (slot.ineligible) return null;
+                    const min_prior_calls: u32 = self.config.hot_threshold -| 1;
+                    if (slot.calls < min_prior_calls) return null;
+                    const eff_len: u64 = @max(code.len, self.config.compile_floor_bytes);
+                    const req_work_u64: u64 = (self.config.gas_min + self.config.gas_per_byte * eff_len) >> 3;
+                    const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
+                    if (slot.hits < req_work) return null;
+                    break :blk slot;
+                },
+                .ski_rental_ticks => blk: {
+                    const slot = self.findHot(htag) orelse return null;
+                    if (slot.ineligible) return null;
+                    const min_prior_calls: u32 = self.config.hot_threshold -| 1;
+                    if (slot.calls < min_prior_calls) return null;
+                    if (self.ticks_per_byte_q8 == 0) {
+                        // Cold bootstrap before first calibration compile: admit first
+                        // genuinely hot contract (64+ calls or >= 500k single-call gas).
+                        if (slot.calls < 64) return null;
+                    } else {
+                        const eff_len: u64 = @max(code.len, self.config.compile_floor_bytes);
+                        const est_comp_units: u64 = (@as(u64, self.ticks_per_byte_q8) * eff_len) >> 8;
+                        const req_work_u64: u64 = (est_comp_units * self.config.ski_mult_x10) / 10;
+                        const req_work: u32 = @intCast(@min(@max(req_work_u64, 1), std.math.maxInt(u32)));
+                        if (slot.hits < req_work) return null;
+                    }
+                    break :blk slot;
+                },
+            };
             const candidate_hits = hot_slot.hits;
-            const size_penalty: u32 = if (self.config.bytes_per_hit > 0)
-                @intCast(code.len / self.config.bytes_per_hit)
-            else
-                0;
-            const eff_threshold: u32 = self.config.hot_threshold +| size_penalty;
-            if (candidate_hits < eff_threshold) return null;
 
             const is_full = self.count == self.entries.len;
             const victim_idx: u32 = if (is_full) self.selectVictim(candidate_hits) orelse {
@@ -500,14 +698,32 @@ pub fn Cache(comptime Backend: type) type {
                 return null;
             } else self.count;
 
+            const compile_t0: u64 = if (self.config.record_compile_timing) audit.nowNs() else 0;
+            const compile_tick0: u64 = if (self.config.admission == .ski_rental_ticks) readTicks() else 0;
             var program = (try self.compile(code, options)) orelse {
                 hot_slot.ineligible = true;
                 return null;
             };
+            if (self.config.admission == .ski_rental_ticks) {
+                self.updateCompileCalibration(code.len, readTicks() -| compile_tick0);
+            }
+            if (self.config.record_compile_timing) {
+                self.last_compile_ns = audit.nowNs() -| compile_t0;
+                self.last_native_len = @intCast(@min(program.native_len, std.math.maxInt(u32)));
+                self.last_mapped_len = if (comptime Backend == NativeBackend)
+                    @intCast(@min(program.mem.code_len, std.math.maxInt(u32)))
+                else
+                    @intCast(@min(program.words.len * 4, std.math.maxInt(u32)));
+            }
             errdefer Backend.destroy(&program, self.allocator);
             const owned_code = if (self.config.content_addressed) &.{} else try self.allocator.dupe(u8, code);
 
+            const work_per_hit: u32 = if (self.config.admission == .call_count)
+                1
+            else
+                @max(candidate_hits / @max(@as(u32, hot_slot.calls), 1), 1);
             hot_slot.hits = 0;
+            hot_slot.calls = 0;
             if (is_full) {
                 self.evictEntry(victim_idx);
             } else {
@@ -518,6 +734,7 @@ pub fn Cache(comptime Backend: type) type {
                 .options_bits = options_bits,
                 .hot_tag = htag,
                 .hits = candidate_hits,
+                .work_per_hit = work_per_hit,
                 .program = program,
                 .code = owned_code,
                 .code_len = code.len,
@@ -831,4 +1048,81 @@ test "the native cache reports no program where native code cannot run" {
     const hash = @as([32]u8, @splat(1));
     try testing.expect((try cache.lookup(&hash, &.{0x00})) == null);
     try testing.expectEqual(@as(usize, 0), cache.len());
+}
+
+test "self_gas ski-rental policy skips tiny stubs and promotes by gas proportional to code size" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{
+        .capacity = 4,
+        .hot_threshold = 2,
+        .admission = .self_gas,
+        .min_code_bytes = 256,
+        .gas_min = 10_000,
+        .gas_per_byte = 100,
+        .compile_floor_bytes = 256,
+    });
+    defer cache.deinit();
+
+    // Tiny 4-byte stub never compiles even with huge gas.
+    const tiny = [_]u8{ 0x60, 0x01, 0x50, 0x00 };
+    const h_tiny = key(10, 1);
+    for (0..10) |_| {
+        try testing.expect((try cache.lookup(&h_tiny, &tiny)) == null);
+        cache.recordWork(&h_tiny, tiny.len, cache.config.options, 1_000_000, 0);
+    }
+    try testing.expectEqual(@as(u64, 0), cache.compiles);
+
+    // 300-byte contract requires 10_000 + 100*300 = 40_000 self-gas.
+    var med: [300]u8 = @splat(0x00);
+    med[0] = 0x5B;
+    const h_med = key(20, 2);
+    // Call 1: never compiles before any work is recorded.
+    try testing.expect((try cache.lookup(&h_med, &med)) == null);
+    cache.recordWork(&h_med, med.len, cache.config.options, 25_000, 0);
+    // Call 2: 25_000 < 40_000, still interprets.
+    try testing.expect((try cache.lookup(&h_med, &med)) == null);
+    cache.recordWork(&h_med, med.len, cache.config.options, 20_000, 0);
+    // Call 3: 45_000 >= 40_000 -> promotes and compiles!
+    try testing.expect((try cache.lookup(&h_med, &med)) != null);
+    try testing.expectEqual(@as(u64, 1), cache.compiles);
+    try testing.expect(cache.isConsistent());
+}
+
+test "ski_rental_ticks policy calibrates from compiles and promotes heavy work" {
+    const allocator = testing.allocator;
+    var cache = try AssemblyCache.init(allocator, .{
+        .capacity = 4,
+        .hot_threshold = 2,
+        .admission = .ski_rental_ticks,
+        .min_code_bytes = 256,
+        .ski_mult_x10 = 40,
+        .compile_floor_bytes = 256,
+    });
+    defer cache.deinit();
+
+    var code: [300]u8 = @splat(0x00);
+    code[0] = 0x5B;
+    const h1 = key(30, 1);
+    // Single heavy call (>= 500k gas) arms cold bootstrap; call #2 compiles and calibrates.
+    try testing.expect((try cache.lookup(&h1, &code)) == null);
+    cache.recordWork(&h1, code.len, cache.config.options, 600_000, 100_000);
+    try testing.expect((try cache.lookup(&h1, &code)) != null);
+    try testing.expectEqual(@as(u64, 1), cache.compiles);
+    try testing.expect(cache.ticks_per_byte_q8 > 0);
+    try testing.expectEqual(@as(u32, 1), cache.cal_samples);
+
+    // Second contract needs accumulated self ticks >= 4.0 * calibrated compile cost.
+    const h2 = key(31, 2);
+    try testing.expect((try cache.lookup(&h2, &code)) == null);
+    cache.recordWork(&h2, code.len, cache.config.options, 1_000, 1);
+    try testing.expect((try cache.lookup(&h2, &code)) == null);
+    // Preemption spike on tiny gas (100 gas, 1e9 ticks) is clamped by the gas-proportional
+    // cap so OS scheduling stalls cannot trigger spurious compilations.
+    cache.recordWork(&h2, code.len, cache.config.options, 100, 1_000_000_000);
+    try testing.expect((try cache.lookup(&h2, &code)) == null);
+    // Legitimate heavy call (100k gas + high self-ticks) crosses 4.0x threshold cleanly.
+    cache.recordWork(&h2, code.len, cache.config.options, 100_000, 1_000_000_000);
+    try testing.expect((try cache.lookup(&h2, &code)) != null);
+    try testing.expectEqual(@as(u64, 2), cache.compiles);
+    try testing.expect(cache.isConsistent());
 }

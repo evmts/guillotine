@@ -243,6 +243,7 @@ pub const keccak_cache = @import("instructions/keccak_cache.zig");
 pub const slab_pool = @import("internal/slab_pool.zig");
 pub const safety_counter = @import("internal/safety_counter.zig");
 pub const frame_tx_state = @import("frame/frame_tx_state.zig");
+pub const jit = @import("jit/root.zig");
 
 // Unit tests. `zig build test-unit` runs the inline tests of every file imported in
 // the block below. An `@import` in a `test` block is what pins a file: a file that
