@@ -714,6 +714,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) cronos_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const cronos_bridge_step = b.step("bench-chain-cronos-bridge", "Build libguillotine_cronos_bench shared library for cross-EVM comparison");
     cronos_bridge_step.dependOn(&b.addInstallArtifact(cronos_bridge_lib, .{}).step);
+
+    const arc_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/arc/bench_arc.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    arc_bench_mod.addImport("evm", evm);
+    arc_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        arc_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const arc_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-arc",
+        .root_module = arc_bench_mod,
+        .use_llvm = true,
+    });
+    arc_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) arc_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const arc_bench_run = b.addRunArtifact(arc_bench_exe);
+    arc_bench_run.setCwd(repository);
+    arc_bench_run.has_side_effects = true;
+    arc_bench_run.addPassthruArgs();
+    const arc_bench_step = b.step("bench-chain-arc", "Run Arc (Circle) multi-config benchmark (ReleaseFast)");
+    arc_bench_step.dependOn(&arc_bench_run.step);
+    chains_bench_step.dependOn(&arc_bench_run.step);
+
+    const arc_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/arc/guillotine_arc_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    arc_bridge_mod.addImport("evm", evm);
+    arc_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        arc_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const arc_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_arc_bench",
+        .linkage = .dynamic,
+        .root_module = arc_bridge_mod,
+        .use_llvm = true,
+    });
+    arc_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) arc_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const arc_bridge_step = b.step("bench-chain-arc-bridge", "Build libguillotine_arc_bench shared library for cross-EVM comparison");
+    arc_bridge_step.dependOn(&b.addInstallArtifact(arc_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

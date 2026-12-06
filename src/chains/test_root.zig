@@ -86,6 +86,21 @@ comptime {
     _ = @import("plasma/gas_token.zig");
     _ = @import("plasma/precompiles.zig");
     _ = @import("plasma/config.zig");
+    _ = @import("arc/mod.zig");
+    _ = @import("arc/hardforks.zig");
+    _ = @import("arc/system_contracts.zig");
+    _ = @import("arc/eip1559.zig");
+    _ = @import("arc/fees.zig");
+    _ = @import("arc/usdc.zig");
+    _ = @import("arc/abi.zig");
+    _ = @import("arc/genesis.zig");
+    _ = @import("arc/precompile_state.zig");
+    _ = @import("arc/precompile_mock.zig");
+    _ = @import("arc/native_coin_authority.zig");
+    _ = @import("arc/native_coin_control.zig");
+    _ = @import("arc/system_accounting.zig");
+    _ = @import("arc/precompiles.zig");
+    _ = @import("arc/config.zig");
 }
 
 test {

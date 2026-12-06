@@ -15,6 +15,7 @@ const avalanche = @import("avalanche/mod.zig");
 const bsc = @import("bsc/mod.zig");
 const monad = @import("monad/mod.zig");
 const plasma = @import("plasma/mod.zig");
+const arc = @import("arc/mod.zig");
 
 pub const ChainSpec = chain_spec.ChainSpec;
 
@@ -41,6 +42,8 @@ pub const ChainId = enum {
     cronos_testnet,
     plasma,
     plasma_testnet,
+    arc,
+    arc_testnet,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -64,6 +67,8 @@ pub const ChainId = enum {
         .cronos_testnet,
         .plasma,
         .plasma_testnet,
+        .arc,
+        .arc_testnet,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -89,6 +94,8 @@ pub const ChainId = enum {
             .cronos_testnet => 338,
             .plasma => 9_745,
             .plasma_testnet => 9_746,
+            .arc => 5_042,
+            .arc_testnet => 5_042_002,
         };
     }
 
@@ -115,6 +122,8 @@ pub const ChainId = enum {
             338 => .cronos_testnet,
             9_745 => .plasma,
             9_746 => .plasma_testnet,
+            5_042 => .arc,
+            5_042_002 => .arc_testnet,
             else => null,
         };
     }
@@ -142,6 +151,8 @@ pub const ChainId = enum {
             .cronos_testnet => "cronos-testnet",
             .plasma => "plasma",
             .plasma_testnet => "plasma-testnet",
+            .arc => "arc",
+            .arc_testnet => "arc-testnet",
         };
     }
 };
@@ -266,6 +277,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .cronos_testnet => cronos.TESTNET_SPEC,
         .plasma => plasma.MAINNET_SPEC,
         .plasma_testnet => plasma.TESTNET_SPEC,
+        .arc => arc.MAINNET_SPEC,
+        .arc_testnet => arc.TESTNET_SPEC,
     };
 }
 

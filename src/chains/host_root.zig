@@ -13,6 +13,7 @@ pub const bsc = @import("bsc/host.zig");
 pub const monad = @import("monad/host.zig");
 pub const plasma = @import("plasma/host.zig");
 const plasma_e2e = @import("plasma/host_e2e.zig");
+pub const arc = @import("arc/host.zig");
 
 test {
     _ = evm_profiles;
@@ -28,4 +29,5 @@ test {
     _ = cronos;
     _ = plasma;
     _ = plasma_e2e;
+    _ = arc;
 }

@@ -60,3 +60,18 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chain
 ```
 
 `bench_monad.zig` runs 10 workloads (gas-limit-charged transfer, compute, keccak, AMM, 32 cold `SLOAD`s at 8,100 gas, repriced `ECRECOVER`, `P256VERIFY`, staking `getEpoch()`, a 96 KiB contract deployment, a staking system transaction) on all 7 profiles. The comparator runs `revm` at Prague with Monad cold-access prices and code limits set through `GasParams` and `CfgEnv`, then applies Monad's gas-limit settlement before comparing balances.
+
+## Arc (Circle, `5042`)
+
+```sh
+# 1. Run Guillotine multi-config sweep on Arc (ReleaseFast, 11 workloads x 7 profiles):
+#    native 18-decimal USDC transfers and the 6-decimal ERC-20 interface at 0x3600...0000
+#    running the Mainnet genesis FiatToken bytecode over the native-coin precompiles
+zig build bench-chain-arc
+zig build bench-chain-arc -- --json
+
+# 2. Build C-ABI bridge and run head-to-head Guillotine vs Arc-tuned revm 43 (arc-node's
+#    handler and stateful precompiles on both sides; gas, wei, storage, return data and logs)
+zig build bench-chain-arc-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/arc/compare/Cargo.toml
+```

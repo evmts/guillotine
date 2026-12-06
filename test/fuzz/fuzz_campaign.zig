@@ -267,6 +267,15 @@ const CHAIN_TARGETS = blk: {
             .{ .name = "chain_plasma_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.plasma_fuzz.fuzzPlasmaHostAndProfileDifferential },
         });
     }
+    if (chainEnabled("arc")) {
+        add(&buf, &n, &.{
+            .{ .name = "chain_arc_schedule_usdc", .weight = 5, .max_len = 64, .func = chains_fuzz.arc_fuzz.fuzzArcScheduleAndUsdcScaling },
+            .{ .name = "chain_arc_base_fee", .weight = 5, .max_len = 96, .func = chains_fuzz.arc_fuzz.fuzzArcBaseFeeInvariants },
+            .{ .name = "chain_arc_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.arc_fuzz.fuzzArcFeeSettlementConservation },
+            .{ .name = "chain_arc_native_coin", .weight = 8, .max_len = 160, .func = chains_fuzz.arc_fuzz.fuzzArcNativeCoinPrecompiles },
+            .{ .name = "chain_arc_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.arc_fuzz.fuzzArcHostAndProfileDifferential },
+        });
+    }
     break :blk buf[0..n].*;
 };
 

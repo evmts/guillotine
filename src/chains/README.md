@@ -12,6 +12,7 @@ First-class multi-chain EVM specifications, comptime-optimized `EvmConfig` profi
 - **`hyperevm/`** — **HyperEVM / Hyperliquid** (`999` mainnet, `998` testnet): dual small/big blocks, burned base and priority fees, MRB precompile repricing, HyperCore read precompiles, and the CoreWriter system contract, pinned to the Hyperliquid docs, `nanoreth`, and live mainnet measurements.
 - **`bsc/`** — **BNB Smart Chain** (`56` mainnet, `97` Chapel), pinned to `bnb-chain/bsc`: Pascal through Pasteur, BEP-226 zero base fee, `SystemAddress` fee routing with the BEP-95 `BSCValidatorSet.deposit` system transaction, BEP-336/BEP-657 blob rules, and precompiles `0x64`..`0x69`.
 - **`monad/`** — **Monad** (`143` mainnet, `10143` testnet) `MONAD_FOUR`..`MONAD_EIGHT`, pinned to `category-labs/monad` and `category-labs/monad-bft`: gas-limit charging, 128 KiB code, repriced cold access and precompiles, base fee controller, reserve balance, staking precompile `0x1000`.
+- **`arc/`** — **Arc (Circle)** (`5042` mainnet, `5042002` testnet) Zero6..Zero9, pinned to `circlefin/arc-node` v0.9.0: native 18-decimal USDC with the 6-decimal ERC-20 interface at `0x3600...0000` running genesis bytecode over the NativeCoinAuthority/NativeCoinControl/SystemAccounting precompiles, whole fee to the block beneficiary, EMA-smoothed base fee from `ProtocolConfig`, transaction-level blocklist, and two Mainnet transaction replays.
 
 ## Verification
 
