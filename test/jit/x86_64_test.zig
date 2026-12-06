@@ -1317,3 +1317,85 @@ test "x86_64: inline RETURN and REVERT fast paths match reference" {
     const expected_calls: u32 = if (jit.llvm.enabled) 2 else 1;
     try testing.expectEqual(expected_calls, Counter.calls);
 }
+
+test "x86_64: wide MUL unsigned-first, 1x4, 4x1, signed i64, 4x4 and factorial loop match reference" {
+    const allocator = testing.allocator;
+    const max_u64: u256 = std.math.maxInt(u64);
+    const neg_one: u256 = std.math.maxInt(u256);
+    const neg_small: u256 = 0 -% @as(u256, 37);
+    const min_i64_u256: u256 = 0 -% (@as(u256, 1) << 63);
+    const max_i64_u256: u256 = (@as(u256, 1) << 63) - 1;
+    const wide_2limb: u256 = (@as(u256, 0x1234_5678_9ABC_DEF0) << 64) | 0xFEDC_BA98_7654_3211;
+    const wide_4limb: u256 = 0xDEAD_BEEF_CAFE_BABE_1122_3344_5566_7788_99AA_BBCC_DDEE_FF00_0123_4567_89AB_CDEF;
+    const values = [_]u256{
+        0,
+        1,
+        42,
+        max_i64_u256,
+        @as(u256, 1) << 63,
+        max_u64,
+        neg_one,
+        neg_small,
+        min_i64_u256,
+        min_i64_u256 - 1, // -2^63 - 1: fails i64 check
+        wide_2limb,
+        wide_4limb,
+    };
+
+    // Dynamic wide MUL with free registers (exercises dest_regs path) and under register
+    // pressure (loads two extra live words first so free_mask < 4, exercising mem dest path).
+    const code_regs = [_]u8{ 0x60, 32, 0x35, 0x5F, 0x35, 0x02, 0x00 };
+    const code_mem = [_]u8{
+        0x5F, 0x35, // a
+        0x60, 32, 0x35, // b
+        0x81, 0x81, 0x02, // DUP2 DUP2 MUL (under pressure with a, b live below)
+        0x90, 0x50, 0x90, 0x50, // drop a, b leaving product
+        0x00,
+    };
+    const code_dup_sq = [_]u8{ 0x5F, 0x35, 0x80, 0x02, 0x00 }; // a * a (aliased)
+
+    for (values) |a| {
+        var cd_sq: [32]u8 = undefined;
+        std.mem.writeInt(u256, &cd_sq, a, .big);
+        var sq = try expectSame(allocator, &code_dup_sq, 100_000, &cd_sq, .{});
+        defer sq.deinit(allocator);
+        try testing.expectEqualSlices(u256, &.{a *% a}, sq.stack);
+
+        for (values) |b| {
+            var calldata: [64]u8 = undefined;
+            std.mem.writeInt(u256, calldata[0..32], a, .big);
+            std.mem.writeInt(u256, calldata[32..64], b, .big);
+            for ([_][]const u8{ &code_regs, &code_mem }) |code| {
+                var out = try expectSame(allocator, code, 100_000, &calldata, .{});
+                defer out.deinit(allocator);
+                try testing.expectEqual(ExitCode.stop, out.code);
+                try testing.expectEqualSlices(u256, &.{a *% b}, out.stack);
+            }
+        }
+    }
+
+    // Factorial(57) loop: transitions from u64*u64 (1..20!) to wide*u64 (21!..57!).
+    var prog = support.Asm{ .allocator = allocator };
+    defer prog.deinit();
+    const loop: u8 = 0;
+    const done: u8 = 1;
+    // Stack: acc=1, i=57
+    try prog.op(&.{ 0x60, 1, 0x60, 57 });
+    try prog.mark(loop);
+    try prog.op(&.{ 0x80, 0x15 }); // DUP1 ISZERO
+    try prog.pushLabel(done);
+    try prog.op(&.{0x57}); // JUMPI done
+    try prog.op(&.{ 0x90, 0x81, 0x02, 0x90 }); // SWAP1 DUP2 MUL SWAP1 (acc*=i)
+    try prog.op(&.{ 0x60, 1, 0x90, 0x03 }); // PUSH1 1 SWAP1 SUB (i-=1)
+    try prog.pushLabel(loop);
+    try prog.op(&.{0x56}); // JUMP loop
+    try prog.mark(done);
+    try prog.op(&.{ 0x50, 0x00 }); // POP STOP -> leaves 57!
+    const fact_code = try prog.finish();
+    var fact_out = try expectSame(allocator, fact_code, 100_000, &.{}, .{});
+    defer fact_out.deinit(allocator);
+    var expected_fact: u256 = 1;
+    for (1..58) |k| expected_fact *%= k;
+    try testing.expectEqual(ExitCode.stop, fact_out.code);
+    try testing.expectEqualSlices(u256, &.{expected_fact}, fact_out.stack);
+}

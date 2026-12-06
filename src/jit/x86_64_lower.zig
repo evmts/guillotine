@@ -1530,6 +1530,84 @@ fn emitMulConstU64(cg: *Codegen, k: u64) Error!void {
     return st.pushMemAt(dest);
 }
 
+/// Branches to `fail` unless `op` fits in an unsigned 64-bit integer
+/// (limbs 1..3 are all zero). Uses only `rax` and sets flags.
+fn checkFitsU64(cg: *Codegen, op: Operand, fail: codegen.Label) Error!void {
+    const e = &cg.e;
+    switch (op) {
+        .reg256 => |limbs| {
+            var seen: u16 = 0;
+            var count: usize = 0;
+            var only: Reg = .rax;
+            for (limbs[1..4]) |mr| {
+                const r = mr orelse continue;
+                const bit = regBit(r);
+                if ((seen & bit) != 0) continue;
+                seen |= bit;
+                if (count == 0) {
+                    only = r;
+                } else if (count == 1) {
+                    try e.movRR(.rax, only);
+                    try e.aluRR(.@"or", .rax, r);
+                } else {
+                    try e.aluRR(.@"or", .rax, r);
+                }
+                count += 1;
+            }
+            if (count == 0) return;
+            if (count == 1) try e.testRR(only, only);
+            try cg.jcc(.ne, fail);
+        },
+        else => {
+            try loadLimb(e, .rax, op, 1);
+            try aluLimb(e, .@"or", .rax, op, 2);
+            try aluLimb(e, .@"or", .rax, op, 3);
+            try cg.jcc(.ne, fail);
+        },
+    }
+}
+
+/// Multiplies 256-bit `src` by 64-bit `k_op[0]` into four freshly allocated
+/// distinct registers `dst` (disjoint from `src` and `k_op`). Uses `dst[3]`
+/// to hold `k` until the final limb write, requiring zero stack spills.
+fn emitMul4x1ToRegs(e: *Emitter, dst: [4]Reg, src: Operand, k_op: Operand) Error!void {
+    try loadLimb(e, dst[3], k_op, 0);
+    try loadLimb(e, .rax, src, 0);
+    try e.mul(dst[3]);
+    try e.movRR(dst[0], .rax);
+    try e.movRR(.rcx, .rdx);
+    try loadLimb(e, .rax, src, 1);
+    try e.mul(dst[3]);
+    try e.aluRR(.add, .rax, .rcx);
+    try e.aluRI(.adc, .rdx, 0);
+    try e.movRR(dst[1], .rax);
+    try e.movRR(.rcx, .rdx);
+    try loadLimb(e, .rax, src, 2);
+    try e.mul(dst[3]);
+    try e.aluRR(.add, .rax, .rcx);
+    try e.aluRI(.adc, .rdx, 0);
+    try e.movRR(dst[2], .rax);
+    try e.movRR(.rcx, .rdx);
+    try loadLimb(e, .rax, src, 3);
+    try e.imulRR(.rax, dst[3]);
+    try e.aluRR(.add, .rax, .rcx);
+    try e.movRR(dst[3], .rax);
+}
+
+fn emitMul4x1Target(e: *Emitter, dest_regs: ?[4]Reg, dest: i32, wide: Operand, k_op: Operand) Error!void {
+    if (dest_regs) |regs| {
+        return emitMul4x1ToRegs(e, regs, wide, k_op);
+    }
+    if (k_op == .reg256 and k_op.reg256[0] != null) {
+        return emitMul4x1Scratch(e, dest, wide, k_op.reg256[0].?);
+    }
+    const kreg = pickBorrowReg(wide);
+    try e.store(.rsp, 64, kreg);
+    try loadLimb(e, kreg, k_op, 0);
+    try emitMul4x1Scratch(e, dest, wide, kreg);
+    try e.load(kreg, .rsp, 64);
+}
+
 fn emitMulWideFast(cg: *Codegen) Error!void {
     const st = &cg.st;
     const e = &cg.e;
@@ -1548,29 +1626,31 @@ fn emitMulWideFast(cg: *Codegen) Error!void {
         break :blk try st.allocDisp(keep_len, st.disp(-1), null, null);
     };
     const slow = try cg.newLabel();
+    const top_u64 = try cg.newLabel();
     const done = try cg.newLabel();
-    // Hot signed 64x64 -> 128 fast path falls straight through; unsigned u64x64 and 4x4 are out-of-line.
-    try checkFitsI64(cg, top, slow);
-    try checkFitsI64(cg, second, slow);
+    // Hot unsigned u64 x u64 -> u128 fast path falls straight through (also covers
+    // positive i64 x i64 with 3x fewer guard instructions); 1x4, 4x1, signed
+    // i64 x i64, and full 4x4 run out-of-line without bloating hot loop bodies.
+    try checkFitsU64(cg, top, slow);
+    try checkFitsU64(cg, second, top_u64);
     try loadLimb(e, .rax, top, 0);
     try loadLimb(e, .rcx, second, 0);
-    try e.imul1(.rcx);
+    try e.mul(.rcx);
     if (dest_regs) |regs| {
         try e.movRR(regs[0], .rax);
         try e.movRR(regs[1], .rdx);
-        try e.movRR(regs[2], .rdx);
-        try e.sarImm(regs[2], 63);
-        try e.movRR(regs[3], regs[2]);
+        try e.aluRR(.xor, regs[2], regs[2]);
+        try e.aluRR(.xor, regs[3], regs[3]);
     } else {
         try e.store(R.sp, dest, .rax);
         try e.store(R.sp, limbDisp(dest, 1), .rdx);
-        try e.sarImm(.rdx, 63);
-        try e.store(R.sp, limbDisp(dest, 2), .rdx);
-        try e.store(R.sp, limbDisp(dest, 3), .rdx);
+        try e.storeImm32(R.sp, limbDisp(dest, 2), 0);
+        try e.storeImm32(R.sp, limbDisp(dest, 3), 0);
     }
     cg.bind(done);
     try cg.addMulSlowStub(.{
         .entry = slow,
+        .top_u64 = top_u64,
         .done = done,
         .top = top,
         .second = second,
@@ -1583,6 +1663,62 @@ fn emitMulWideFast(cg: *Codegen) Error!void {
         return st.pushSlotOwned(.{ .reg256 = .{ regs[0], regs[1], regs[2], regs[3] } });
     }
     return st.pushMemAt(dest);
+}
+
+/// Out-of-line slow stub for wide `MUL`: handles direct 1x4 and 4x1 without
+/// spilling to `routine_mul4x4`, signed `i64 x i64 -> i128` sign-extended
+/// (for negative fixed-point workloads), and finally `routine_mul4x4`.
+pub fn emitMulSlowStub(cg: *Codegen, stub: codegen.MulSlowStub) Error!void {
+    const e = &cg.e;
+    const try_signed = try cg.newLabel();
+    const call_4x4 = try cg.newLabel();
+
+    // `top` fits in u64, `second` is wide -> direct 4x1 without mul4x4 spill/call.
+    cg.bind(stub.top_u64);
+    try emitMul4x1Target(e, stub.dest_regs, stub.dest, stub.second, stub.top);
+    try cg.jmp(stub.done);
+
+    // `top` is wide; check whether `second` fits in u64 for direct 4x1.
+    cg.bind(stub.entry);
+    try checkFitsU64(cg, stub.second, try_signed);
+    try emitMul4x1Target(e, stub.dest_regs, stub.dest, stub.top, stub.second);
+    try cg.jmp(stub.done);
+
+    // Neither operand fits in u64; try signed i64 x i64 -> 128-bit sign-extended.
+    cg.bind(try_signed);
+    try checkFitsI64(cg, stub.top, call_4x4);
+    try checkFitsI64(cg, stub.second, call_4x4);
+    try loadLimb(e, .rax, stub.top, 0);
+    try loadLimb(e, .rcx, stub.second, 0);
+    try e.imul1(.rcx);
+    if (stub.dest_regs) |regs| {
+        try e.movRR(regs[0], .rax);
+        try e.movRR(regs[1], .rdx);
+        try e.movRR(regs[2], .rdx);
+        try e.sarImm(regs[2], 63);
+        try e.movRR(regs[3], regs[2]);
+    } else {
+        try e.store(R.sp, stub.dest, .rax);
+        try e.store(R.sp, limbDisp(stub.dest, 1), .rdx);
+        try e.sarImm(.rdx, 63);
+        try e.store(R.sp, limbDisp(stub.dest, 2), .rdx);
+        try e.store(R.sp, limbDisp(stub.dest, 3), .rdx);
+    }
+    try cg.jmp(stub.done);
+
+    // Full 256 x 256 fallback.
+    cg.bind(call_4x4);
+    try Stack.storeSlotTo(e, .rsp, 0, stub.top);
+    try Stack.storeSlotTo(e, .rsp, 32, stub.second);
+    if (stub.dest_regs) |regs| {
+        try e.movRR(.rax, .rsp);
+        try cg.callRoutine(.mul4x4);
+        for (regs, 0..) |r, limb| try e.load(r, .rsp, @intCast(8 * limb));
+    } else {
+        try e.lea(.rax, R.sp, stub.dest);
+        try cg.callRoutine(.mul4x4);
+    }
+    try cg.jmp(stub.done);
 }
 
 pub fn mul(cg: *Codegen) Error!void {

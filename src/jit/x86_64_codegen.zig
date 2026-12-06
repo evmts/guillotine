@@ -92,6 +92,7 @@ pub const BinarySlowStub = struct {
 
 pub const MulSlowStub = struct {
     entry: Label,
+    top_u64: Label,
     done: Label,
     top: lower.Operand,
     second: lower.Operand,
@@ -1361,20 +1362,8 @@ pub const Codegen = struct {
     }
 
     fn emitMulSlowStubs(self: *Codegen) Error!void {
-        const e = &self.e;
         for (self.mul_stubs.items) |stub| {
-            self.bind(stub.entry);
-            try lower.Stack.storeSlotTo(e, .rsp, 0, stub.top);
-            try lower.Stack.storeSlotTo(e, .rsp, 32, stub.second);
-            if (stub.dest_regs) |regs| {
-                try e.movRR(.rax, .rsp);
-                try self.callRoutine(.mul4x4);
-                for (regs, 0..) |r, limb| try e.load(r, .rsp, @intCast(8 * limb));
-            } else {
-                try e.lea(.rax, R.sp, stub.dest);
-                try self.callRoutine(.mul4x4);
-            }
-            try self.jmp(stub.done);
+            try lower.emitMulSlowStub(self, stub);
         }
     }
 
