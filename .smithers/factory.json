@@ -1,6 +1,6 @@
 {
   "apiVersion": 1,
-  "summary": "Guillotine EVM: register-passing Zig 0.17.1 EVM, formal proofs, Lighthouse backpressure, and Smithers Cloud CI.",
+  "summary": "Guillotine EVM: register-passing Zig 0.17.1 EVM, formal proofs, VibeLang self-improving factory, evals, and Agent MCP.",
   "flows": [
     {
       "id": "checks/review",
@@ -153,7 +153,7 @@
       "summary": "Score safety, TigerStyle, verification, docs, and factory health in a Lighthouse audit report.",
       "featured": true,
       "kind": "ts",
-      "path": ".smithers/workflows/uphill.ts",
+      "path": ".smithers/workflows/uphill.vibe",
       "capabilities": [],
       "model": null,
       "modelInvocable": true,
@@ -271,7 +271,7 @@
       "summary": "Measure CPU cache pressure (L1d/L2/L3), branch misprediction penalties, I-cache/LLVM-MCA, and observability gates.",
       "featured": true,
       "kind": "ts",
-      "path": ".smithers/workflows/microarch-audit.ts",
+      "path": ".smithers/workflows/microarch-audit.vibe",
       "capabilities": [
         "sandbox:job"
       ],
@@ -317,7 +317,237 @@
       "summary": "Bounded optimization hill-climb loop with statistical A/B microarch gating and cross-arch fan-out.",
       "featured": true,
       "kind": "ts",
-      "path": ".smithers/workflows/opt-loop.ts",
+      "path": ".smithers/workflows/opt-loop.vibe",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "self-improve",
+      "description": "Self-improving factory loop: audits eval baselines, review gates, Uphill opportunities, target graph health, and jj commit history to emit ranked factory upgrades.",
+      "summary": "Self-improving VibeLang factory loop auditing eval baselines, review gates, Uphill scores, target caching, and jj history.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/self-improve.vibe",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "perf-ablation",
+      "description": "Correctness-gated JIT, fusion, preserve_none handler ASM, microarch, and evm2 benchmark evidence ablation workflow for evmts/guillotine.",
+      "summary": "Correctness-gated JIT, fusion, preserve_none handler ASM, ReleaseSmall size, and cross-EVM benchmark ablation.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/perf-ablation.vibe",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "memory-and-fuzz",
+      "description": "Verify 100% MEMORY.md allocation/free proof coverage, TigerStyle invariants, fuzz_alloc discipline, Rust FFI tests, and bounded ReleaseSafe fuzz campaigns.",
+      "summary": "Enforce 100% MEMORY.md allocation/free proof coverage, fuzz_alloc safety, Rust FFI checks, and ReleaseSafe fuzz campaigns.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/memory-and-fuzz.vibe",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "chain-onboard",
+      "description": "Validate Top-20 EVM chain adapters against CHAINS-PATTERN.md, run test-chains and test-layer2, and check Arbitrum/L2 documentation parity.",
+      "summary": "Validate Top-20 EVM chain adapters and L2 hosts against CHAINS-PATTERN.md with fuzzing and multi-profile parity.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/chain-onboard.vibe",
+      "capabilities": [
+        "sandbox:job"
+      ],
+      "model": null,
+      "modelInvocable": true,
+      "inputSchema": {
+        "dialect": "draft-2020-12",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "sha": {
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "repo",
+            "sha",
+            "ref",
+            "event"
+          ],
+          "additionalProperties": true
+        },
+        "definitions": {}
+      },
+      "flows": []
+    },
+    {
+      "id": "panel-review",
+      "description": "Run deterministic consensus, memory, formal-proof, and affected-target preflight checks to build a structured changeset review artifact for multi-AI panel review.",
+      "summary": "Multi-AI review consolidation backed by deterministic preflight gates, affected targets, and formal proof impact.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/panel-review.vibe",
       "capabilities": [
         "sandbox:job"
       ],
@@ -397,11 +627,11 @@
     },
     {
       "id": "ci",
-      "description": "Run Guillotine hygiene, Uphill Lighthouse backpressure audit, Zig EVM suites, and C/EVMC/TypeScript SDK verification.",
+      "description": "Run Guillotine review gates, VibeLang/MCP checks, Uphill Lighthouse audit, Zig EVM/multi-chain suites, and C/EVMC/TypeScript SDK verification.",
       "summary": null,
       "featured": false,
       "kind": "ts",
-      "path": ".smithers/workflows/ci.ts",
+      "path": ".smithers/workflows/ci.vibe",
       "capabilities": [],
       "model": null,
       "modelInvocable": false,
@@ -445,7 +675,7 @@
       "summary": null,
       "featured": false,
       "kind": "ts",
-      "path": ".smithers/workflows/formal-verify.ts",
+      "path": ".smithers/workflows/formal-verify.vibe",
       "capabilities": [
         "sandbox:job"
       ],
@@ -487,11 +717,11 @@
     },
     {
       "id": "gardening",
-      "description": "Daily repository gardening for evmts/guillotine: prompt integrity, factory/wiki/arbitrum checks, unit test inventory, evm2 report freshness, and Zig fmt.",
+      "description": "Daily repository gardening for evmts/guillotine: prompt integrity, VibeLang/MCP/factory/wiki/arbitrum checks, review gates, test inventories, evm2 freshness, and Zig fmt.",
       "summary": null,
       "featured": false,
       "kind": "ts",
-      "path": ".smithers/workflows/gardening.ts",
+      "path": ".smithers/workflows/gardening.vibe",
       "capabilities": [
         "sandbox:job"
       ],
@@ -533,11 +763,11 @@
     },
     {
       "id": "release",
-      "description": "Verify Guillotine release lockstep, Vocs documentation build, FFI + Node-API artifacts, and @tevm/guillotine tarball consumer smoke tests.",
+      "description": "Verify Guillotine release lockstep, VibeLang factory integrity, Vocs documentation build, FFI + Node-API artifacts, and @tevm/guillotine tarball consumer smoke tests.",
       "summary": null,
       "featured": false,
       "kind": "ts",
-      "path": ".smithers/workflows/release.ts",
+      "path": ".smithers/workflows/release.vibe",
       "capabilities": [],
       "model": null,
       "modelInvocable": false,
@@ -581,7 +811,7 @@
       "summary": null,
       "featured": false,
       "kind": "ts",
-      "path": ".smithers/workflows/wiki.ts",
+      "path": ".smithers/workflows/wiki.vibe",
       "capabilities": [],
       "model": null,
       "modelInvocable": true,
@@ -628,8 +858,8 @@
     },
     {
       "event": "change.opened",
-      "flow": "checks/review",
-      "description": "Review every Change across consensus, memory safety, compliance, and performance lenses"
+      "flow": "panel-review",
+      "description": "Run deterministic preflight and multi-lens review consolidation on every opened Change"
     },
     {
       "event": "change.updated",
@@ -652,6 +882,11 @@
       "description": "Run the nightly Uphill Lighthouse backpressure audit on main"
     },
     {
+      "event": "schedule:15 7 * * *",
+      "flow": "self-improve",
+      "description": "Run the daily VibeLang self-improving factory audit and eval baseline check"
+    },
+    {
       "event": "schedule:0 10 * * 1",
       "flow": "release-check",
       "description": "Weekly Monday release lockstep, SDK packaging, and docs audit"
@@ -672,6 +907,10 @@
       ".smithers/FACTORY.ts",
       ".smithers/WORKSPACE.ts",
       ".smithers/PACKAGE.ts",
+      ".smithers/workflows",
+      ".smithers/vibelang",
+      ".smithers/mcp",
+      "evals",
       ".agents/uphill"
     ],
     "maintainers": [
@@ -736,6 +975,30 @@
       "state": "open",
       "labels": [
         "performance"
+      ]
+    },
+    {
+      "id": "chains",
+      "title": "Multi-chain and L2",
+      "state": "open",
+      "labels": [
+        "chains"
+      ]
+    },
+    {
+      "id": "memory-safety",
+      "title": "Memory safety and fuzzing",
+      "state": "open",
+      "labels": [
+        "memory"
+      ]
+    },
+    {
+      "id": "factory",
+      "title": "Factory, CI and MCP",
+      "state": "open",
+      "labels": [
+        "factory"
       ]
     },
     {
@@ -880,6 +1143,49 @@
         "on": "manual",
         "flow": "opt-loop",
         "title": "Run bounded optimization hill-climb & microarch regression gate"
+      },
+      {
+        "on": "cron",
+        "flow": "self-improve",
+        "title": "Daily self-improving VibeLang factory audit and eval baseline check",
+        "cron": "15 7 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "self-improve",
+        "title": "Run self-improving VibeLang factory analyzer"
+      },
+      {
+        "on": "manual",
+        "flow": "perf-ablation",
+        "title": "Run JIT, fusion, handler ASM, and evm2 performance ablation"
+      },
+      {
+        "on": "cron",
+        "flow": "memory-and-fuzz",
+        "title": "Daily MEMORY.md audit, TigerStyle, Rust FFI, and ReleaseSafe fuzz smoke",
+        "cron": "5 5 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none"
+      },
+      {
+        "on": "manual",
+        "flow": "memory-and-fuzz",
+        "title": "Run MEMORY.md safety audit and fuzz campaign smoke"
+      },
+      {
+        "on": "manual",
+        "flow": "chain-onboard",
+        "title": "Validate Top-20 EVM chain adapters and Layer 2 parity"
+      },
+      {
+        "on": "manual",
+        "flow": "panel-review",
+        "title": "Run deterministic preflight and changeset impact artifact for panel review"
       }
     ]
   }

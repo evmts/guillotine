@@ -1,4 +1,4 @@
-// Guillotine primary CI workflow for Smithers Cloud.
+// Guillotine primary CI workflow in VibeLang for Smithers Cloud.
 // Evaluated in the Worker QuickJS realm (only @smthrs/flow, @smthrs/plan,
 // @smthrs/sandbox, and effect are imported). Runs untrusted PRs with zero
 // secrets and read-only cloud cache; main/maintainer runs populate the shared
@@ -10,13 +10,18 @@ import { Schema } from "effect"
 
 const hygiene = CiJob.make("hygiene", {
   steps: [
-    { name: "factory-json-valid", run: "node -e 'for (const f of [\".smithers/factory.json\", \".smithers/home.json\"]) JSON.parse(require(\"fs\").readFileSync(f, \"utf8\"))'" },
-    { name: "unit-test-inventory", run: "python3 scripts/check-unit-test-inventory.py" },
-    { name: "wiki-check", run: "node .smithers/wiki/build-feed.mjs --check" },
-    { name: "factory-tests", run: "node --test .smithers/tests/*.test.mjs", timeoutSeconds: 300 },
+    {
+      name: "factory-json-valid",
+      run: "node -e 'for (const f of [\".smithers/factory.json\", \".smithers/home.json\"]) JSON.parse(require(\"fs\").readFileSync(f, \"utf8\"))'"
+    },
+    { name: "review-gates", run: "python3 scripts/check-review-gates.py --stats && python3 -m unittest scripts/test_check_review_gates.py", timeoutSeconds: 120 },
+    { name: "memory-audit", run: "python3 scripts/check-memory-audit.py --self-test && python3 -m unittest scripts/test_check_memory_audit.py && python3 scripts/check-memory-audit.py --stats", timeoutSeconds: 120 },
+    { name: "unit-and-test-inventory", run: "python3 scripts/check-unit-test-inventory.py && python3 scripts/check-test-inventory.py --stats", timeoutSeconds: 120 },
+    { name: "wiki-check", run: "node .smithers/wiki/build-feed.mjs --check", timeoutSeconds: 120 },
+    { name: "vibelang-and-mcp-tests", run: "node .smithers/vibelang/check-vibe.mjs --check && node --test .smithers/tests/*.test.mjs", timeoutSeconds: 300 },
     { name: "observability-and-evals", run: "python3 scripts/check-observability.py --stats && python3 -m unittest scripts/test_arch_profile.py scripts/test_check_observability.py && node evals/validate-suite.mjs && node evals/runner.mjs --self-check", timeoutSeconds: 180 },
     { name: "evm2-bench-fresh", run: "node --test bench/evm2.test.mjs && node bench/evm2-publish.mjs --check", timeoutSeconds: 120 },
-    { name: "arbitrum-docs", run: "scripts/smthrs target //.smithers:factory-check && scripts/smthrs test //.smithers:arbitrum-docs-check && scripts/smthrs docs //.smithers:arbitrum-status-fresh", timeoutSeconds: 300 }
+    { name: "arbitrum-and-factory-check", run: "scripts/smthrs target //.smithers:factory-check && scripts/smthrs test //.smithers:arbitrum-docs-check && scripts/smthrs docs //.smithers:arbitrum-status-fresh", timeoutSeconds: 300 }
   ]
 })
 
@@ -31,10 +36,11 @@ const backpressure = CiJob.make("backpressure", {
 const core = CiJob.make("core", {
   needs: ["hygiene"],
   steps: [
-    { name: "zig-fmt", run: "zig fmt --check src/" },
+    { name: "zig-fmt", run: "zig fmt --check src/ build.zig bench/" },
     { name: "zig-build", run: "zig build -j1 -Dstrip=true", timeoutSeconds: 600 },
     { name: "zig-unit", run: "zig build test-unit -j1 -Dstrip=true", timeoutSeconds: 600 },
-    { name: "zig-suites", run: "zig build test-modexp -j1 -Dstrip=true && zig build test-precompiles -j1 -Dstrip=true && zig build test-fusions -j1 -Dstrip=true && zig build test-layer2 -j1 -Dstrip=true && zig build test-bench -j1 -Dstrip=true && zig build test-evmc -j1 -Dstrip=true && zig build test-jit -j1 -Dstrip=true", timeoutSeconds: 600 }
+    { name: "zig-chains-and-layer2", run: "zig build test-chains -j1 -Dstrip=true && zig build test-layer2 -j1 -Dstrip=true", timeoutSeconds: 600 },
+    { name: "zig-suites", run: "zig build test-modexp -j1 -Dstrip=true && zig build test-precompiles -j1 -Dstrip=true && zig build test-fusions -j1 -Dstrip=true && zig build test-bench -j1 -Dstrip=true && zig build test-evmc -j1 -Dstrip=true && zig build test-jit -j1 -Dstrip=true", timeoutSeconds: 600 }
   ]
 })
 
@@ -48,7 +54,7 @@ const sdks = CiJob.make("sdks", {
 })
 
 export default Flow.make("ci", {
-  description: "Run Guillotine hygiene, Uphill Lighthouse backpressure audit, Zig EVM suites, and C/EVMC/TypeScript SDK verification.",
+  description: "Run Guillotine review gates, VibeLang/MCP checks, Uphill Lighthouse audit, Zig EVM/multi-chain suites, and C/EVMC/TypeScript SDK verification.",
   modelInvocable: false,
   payload: {
     run: Schema.String,

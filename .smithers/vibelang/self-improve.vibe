@@ -1,0 +1,405 @@
+// Guillotine Self-Improving Factory Analyzer in VibeLang.
+//
+// Collects deterministic telemetry from Uphill Lighthouse, Smithers eval suites,
+// deterministic review gates, Bazel-style target graph definitions, VibeLang
+// workflows, Agent MCP tools, and recent `jj` commit history to compute an
+// objective Factory Health Score (0..100) and ranked, evidence-backed upgrades.
+import * as Host from "./host-fs.ts"
+
+export error FactoryAnalysisError {
+  stage: string
+  detail: string
+}
+
+export schema Proposal {
+  readonly id: string
+  readonly priority: "P0" | "P1" | "P2"
+  readonly area: "review-gate" | "evals" | "ci-caching" | "uphill" | "vibelang-workflow" | "mcp"
+  readonly title: string
+  readonly evidence: string
+  readonly action: string
+  readonly estimatedGain: number
+}
+
+export schema CommitMix {
+  readonly scanned: number
+  readonly fix: number
+  readonly perf: number
+  readonly feat: number
+  readonly docs: number
+  readonly verify: number
+  readonly refactor: number
+  readonly other: number
+}
+
+export schema FactoryMetrics {
+  readonly vibeWorkflowCount: number
+  readonly tsWorkflowCount: number
+  readonly smthrsEvalSuites: number
+  readonly smthrsEvalBaselines: number
+  readonly devxEvalCases: number
+  readonly mcpToolCount: number
+  readonly packageTargetCount: number
+  readonly shardedOpcodeTargets: number
+  readonly reviewGatePassed: boolean
+  readonly reviewGateCount: number
+  readonly reviewGateIssues: number
+  readonly sdkrootCacheBusterFixed: boolean
+  readonly uphillCompositeScore: number
+  readonly uphillWeakestCategory: string
+  readonly uphillWeakestScore: number
+}
+
+export schema SelfImproveReport {
+  readonly schemaVersion: string
+  readonly repository: string
+  readonly factoryHealthScore: number
+  readonly metrics: FactoryMetrics
+  readonly commitMix: CommitMix
+  readonly proposals: ReadonlyArray<Proposal>
+}
+
+interface AuditCategorySummary {
+  readonly name?: string
+  readonly score?: number
+}
+
+interface AuditOpportunitySummary {
+  readonly category?: string
+  readonly metric?: string
+  readonly item?: string | null
+  readonly gain?: number
+  readonly value?: unknown
+  readonly target?: unknown
+}
+
+interface AuditSummaryDoc {
+  readonly compositeScore?: number
+  readonly categories?: ReadonlyArray<AuditCategorySummary>
+  readonly opportunities?: ReadonlyArray<AuditOpportunitySummary>
+}
+
+interface ReviewGateReport {
+  readonly ok?: boolean
+  readonly gate_count?: number
+  readonly total_issues?: number
+  readonly gates?: Readonly<Record<string, ReadonlyArray<string>>>
+}
+
+function classifyCommits(lines: ReadonlyArray<string>): CommitMix {
+  let fix = 0
+  let perf = 0
+  let feat = 0
+  let docs = 0
+  let verify = 0
+  let refactor = 0
+  let other = 0
+  let scanned = 0
+
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (line.length === 0) continue
+    scanned += 1
+    const lower = line.toLowerCase()
+    if (lower.startsWith("fix")) fix += 1
+    else if (lower.startsWith("perf")) perf += 1
+    else if (lower.startsWith("feat")) feat += 1
+    else if (lower.startsWith("docs")) docs += 1
+    else if (lower.startsWith("verify")) verify += 1
+    else if (lower.startsWith("refactor") || lower.startsWith("chore")) refactor += 1
+    else other += 1
+  }
+  return { scanned, fix, perf, feat, docs, verify, refactor, other }
+}
+
+function countPattern(source: string, pattern: RegExp): number {
+  const matches = source.match(pattern)
+  return matches === null ? 0 : matches.length
+}
+
+function scoreFactory(metrics: FactoryMetrics): number {
+  let score = 0
+  // 1. VibeLang workflow adoption (20 pts)
+  if (metrics.vibeWorkflowCount >= 10 && metrics.tsWorkflowCount === 0) score += 20
+  else if (metrics.vibeWorkflowCount >= 5) score += 14
+  else if (metrics.vibeWorkflowCount > 0) score += 8
+
+  // 2. Deterministic review gates passing (20 pts)
+  if (metrics.reviewGatePassed && metrics.reviewGateCount >= 6) score += 20
+  else if (metrics.reviewGatePassed) score += 12
+
+  // 3. Smithers Eval coverage & baseline parity (20 pts)
+  if (metrics.smthrsEvalSuites >= 5 && metrics.smthrsEvalBaselines >= metrics.smthrsEvalSuites) score += 20
+  else if (metrics.smthrsEvalSuites > 0 && metrics.smthrsEvalBaselines === metrics.smthrsEvalSuites) score += 14
+  else if (metrics.devxEvalCases >= 6) score += 6
+
+  // 4. Bazel-like incremental target graph & cache hygiene (20 pts)
+  if (metrics.sdkrootCacheBusterFixed) score += 8
+  if (metrics.packageTargetCount >= 65) score += 6
+  else if (metrics.packageTargetCount >= 45) score += 3
+  if (metrics.shardedOpcodeTargets >= 5) score += 6
+
+  // 5. Agent MCP power (20 pts)
+  if (metrics.mcpToolCount >= 12) score += 20
+  else if (metrics.mcpToolCount >= 6) score += 12
+  else if (metrics.mcpToolCount > 0) score += 6
+
+  return Math.min(100, Math.max(0, score))
+}
+
+function buildProposals(
+  metrics: FactoryMetrics,
+  commits: CommitMix,
+  audit: AuditSummaryDoc | null
+): ReadonlyArray<Proposal> {
+  const proposals: Array<Proposal> = []
+
+  if (!metrics.sdkrootCacheBusterFixed) {
+    proposals.push({
+      id: "fix-sdkroot-cache-buster",
+      priority: "P0",
+      area: "ci-caching",
+      title: "Remove ambient macOS SDKROOT export in scripts/smthrs",
+      evidence: "scripts/smthrs exports xcrun SDKROOT, causing Smithers SdkIdentity to force cacheable: false.",
+      action: "Unset SDKROOT in scripts/smthrs unless SMTHRS_KEEP_SDKROOT=1 to unlock 100% warm cache hits.",
+      estimatedGain: 25
+    })
+  }
+
+  if (!metrics.reviewGatePassed) {
+    proposals.push({
+      id: "fix-failing-review-gates",
+      priority: "P0",
+      area: "review-gate",
+      title: "Resolve failing deterministic review gates",
+      evidence: `scripts/check-review-gates.py reported ${metrics.reviewGateIssues} issue(s) across ${metrics.reviewGateCount} gates.`,
+      action: "Run `python3 scripts/check-review-gates.py --stats` and resolve each reported violation.",
+      estimatedGain: 20
+    })
+  }
+
+  if (metrics.smthrsEvalSuites < 5 || metrics.smthrsEvalBaselines < metrics.smthrsEvalSuites) {
+    proposals.push({
+      id: "complete-smthrs-eval-baselines",
+      priority: "P0",
+      area: "evals",
+      title: "Commit Smithers eval baselines for every workflow, linter, target graph, and MCP surface",
+      evidence: `Found ${metrics.smthrsEvalSuites} Smithers eval suites and ${metrics.smthrsEvalBaselines} committed baselines.`,
+      action: "Run `node evals/run-smthrs-evals.mjs --baseline` and enforce `smthrs eval compare` in CI.",
+      estimatedGain: 18
+    })
+  }
+
+  if (metrics.tsWorkflowCount > 0) {
+    proposals.push({
+      id: "migrate-ts-workflows-to-vibelang",
+      priority: "P1",
+      area: "vibelang-workflow",
+      title: "Migrate remaining TypeScript cloud workflows to VibeLang (.vibe)",
+      evidence: `${metrics.tsWorkflowCount} legacy .ts workflow(s) remain beside ${metrics.vibeWorkflowCount} .vibe workflows.`,
+      action: "Port remaining .smithers/workflows/*.ts to QuickJS-safe .vibe and validate with `vibelang --noEmit`.",
+      estimatedGain: 10
+    })
+  }
+
+  if (metrics.mcpToolCount < 12) {
+    proposals.push({
+      id: "expand-agent-mcp-tools",
+      priority: "P1",
+      area: "mcp",
+      title: "Expand Guillotine Agent MCP tool catalog",
+      evidence: `Detected ${metrics.mcpToolCount} MCP tools in .smithers/mcp/tools.vibe (target >= 12).`,
+      action: "Add structured tools for affected targets, formal proof pin lookup, memory audit, and perf ablation.",
+      estimatedGain: 12
+    })
+  }
+
+  if (metrics.uphillWeakestScore > 0 && metrics.uphillWeakestScore < 90) {
+    const topOpp = audit?.opportunities?.[0]
+    const oppDetail = topOpp
+      ? `Top Uphill opportunity: ${topOpp.category ?? "unknown"}/${topOpp.metric ?? "unknown"} (+${Math.round(topOpp.gain ?? 0)} pts).`
+      : `Weakest Uphill category is ${metrics.uphillWeakestCategory} at ${metrics.uphillWeakestScore}/100.`
+    proposals.push({
+      id: `uphill-improve-${metrics.uphillWeakestCategory}`,
+      priority: "P1",
+      area: "uphill",
+      title: `Raise Uphill ${metrics.uphillWeakestCategory} category from ${metrics.uphillWeakestScore}/100`,
+      evidence: oppDetail,
+      action: `Schedule focused decomposition/hardening pass targeting ${metrics.uphillWeakestCategory} while keeping all EEST and perf baselines green.`,
+      estimatedGain: Math.max(5, Math.min(20, 95 - metrics.uphillWeakestScore))
+    })
+  }
+
+  if (commits.perf >= 4) {
+    proposals.push({
+      id: "automate-perf-ablation-regression-gate",
+      priority: "P2",
+      area: "vibelang-workflow",
+      title: "Run perf-ablation VibeLang workflow on every JIT/storage/crypto PR",
+      evidence: `Recent jj history contains ${commits.perf} perf commits out of ${commits.scanned} scanned commits.`,
+      action: "Keep `.smithers/workflows/perf-ablation.vibe` and `scripts/audit-handler-asm.py` wired into changeset review.",
+      estimatedGain: 8
+    })
+  }
+
+  if (commits.fix >= 3) {
+    proposals.push({
+      id: "graduate-recurring-fixes-to-review-gates",
+      priority: "P2",
+      area: "review-gate",
+      title: "Graduate recurring fix commits into deterministic review gates",
+      evidence: `Recent jj history contains ${commits.fix} fix commits out of ${commits.scanned} scanned commits.`,
+      action: "Inspect recent `fix:` commits with `jj --no-pager log` and encode any repeatable bug class into `scripts/check-review-gates.py` + negative proof test.",
+      estimatedGain: 9
+    })
+  }
+
+  // Always offer at least one constructive next optimization step even at 100/100 factory health.
+  if (proposals.length === 0) {
+    proposals.push({
+      id: "expand-remote-cache-and-sharded-ci",
+      priority: "P2",
+      area: "ci-caching",
+      title: "Expand Bazel-style sharded execution and remote cache hit telemetry",
+      evidence: `Factory health is ${scoreFactory(metrics)}/100 with ${metrics.packageTargetCount} targets and ${metrics.vibeWorkflowCount} VibeLang workflows.`,
+      action: "Capture per-target `--results-file` timings across CI runs to feed duration-weighted LPT sharding.",
+      estimatedGain: 5
+    })
+  }
+
+  return [...proposals].sort((a, b) => {
+    const rank = (p: "P0" | "P1" | "P2"): number =>
+      match (p) {
+        when "P0": 0;
+        when "P1": 1;
+        when "P2": 2;
+      }
+    const diff = rank(a.priority) - rank(b.priority)
+    if (diff !== 0) return diff
+    if (b.estimatedGain !== a.estimatedGain) return b.estimatedGain - a.estimatedGain
+    return a.id.localeCompare(b.id)
+  })
+}
+
+export effect function analyzeFactory(root: string): SelfImproveReport!! {
+  const workflowFiles = Host.listDir(root, ".smithers/workflows") catch () => [] as ReadonlyArray<string>
+  const vibeWorkflowCount = workflowFiles.filter((f) => f.endsWith(".vibe")).length
+  const tsWorkflowCount = workflowFiles.filter(
+    (f) => f.endsWith(".ts") && !f.endsWith(".d.ts") && !f.includes(".test.")
+  ).length
+
+  const evalFiles = Host.listFilesRecursive(root, "evals") catch () => [] as ReadonlyArray<string>
+  const smthrsEvalSuites = evalFiles.filter((f) => f.endsWith(".eval.ts")).length
+  const smthrsEvalBaselines = evalFiles.filter((f) => f.endsWith(".baseline.json")).length
+
+  const suiteJsonl = Host.readText(root, "evals/suite.jsonl") catch () => ""
+  const devxEvalCases = suiteJsonl.split("\n").filter((line) => line.trim().length > 0).length
+
+  const mcpToolsSrc = Host.readText(root, ".smithers/mcp/tools.vibe") catch () => ""
+  const mcpToolCount = countPattern(mcpToolsSrc, /name:\s*"guillotine_[a-z0-9_]+"/g)
+
+  const pkgSrc = Host.readText(root, ".smithers/PACKAGE.ts") catch () => ""
+  const packageTargetCount = countPattern(pkgSrc, /^\s*(?:"[a-z0-9_-]+"|[a-zA-Z0-9_]+)\s*:\s*(?:S\.|step\(|opcodeShard\(|[a-z])/gm)
+  const shardedOpcodeTargets = countPattern(pkgSrc, /opcodeShard\("/g)
+
+  const smthrsScript = Host.readText(root, "scripts/smthrs") catch () => ""
+  const sdkrootCacheBusterFixed =
+    smthrsScript.includes("unset SDKROOT") && !(smthrsScript.includes("xcrun --show-sdk-path") && smthrsScript.includes("export SDKROOT"))
+
+  const gateCmd = try Host.runCommand(root, "python3", [
+    "scripts/check-review-gates.py",
+    "--root",
+    root,
+    "--json-out",
+    "/tmp/guillotine-review-gates-probe.json"
+  ])
+  const gateRaw = Host.readText("/", "tmp/guillotine-review-gates-probe.json") catch () => ""
+  const gateParsed = Host.parseJsonSafe(gateRaw) as ReviewGateReport | undefined
+  const reviewGatePassed = gateCmd.exitCode === 0 && gateParsed?.ok === true
+  const reviewGateCount = gateParsed?.gate_count ?? 0
+  const reviewGateIssues = gateParsed?.total_issues ?? (gateCmd.exitCode === 0 ? 0 : 1)
+
+  const auditRaw = Host.readJson(root, ".smithers/reports/audit-summary.json") catch () => null
+  const auditDoc = (auditRaw && typeof auditRaw === "object" ? auditRaw : null) as AuditSummaryDoc | null
+  const uphillCompositeScore = Math.round(auditDoc?.compositeScore ?? 0)
+
+  let uphillWeakestCategory = "none"
+  let uphillWeakestScore = 100
+  for (const cat of auditDoc?.categories ?? []) {
+    const s = Math.round(cat.score ?? 100)
+    if (s < uphillWeakestScore) {
+      uphillWeakestScore = s
+      uphillWeakestCategory = cat.name ?? "unknown"
+    }
+  }
+  if ((auditDoc?.categories?.length ?? 0) === 0) {
+    uphillWeakestScore = 0
+  }
+
+  const jjOut = try Host.runCommand(root, "jj", [
+    "--no-pager",
+    "log",
+    "-n",
+    "30",
+    "--no-graph",
+    "-T",
+    'description.first_line() ++ "\\n"'
+  ])
+  const commitMix = classifyCommits(jjOut.exitCode === 0 ? jjOut.stdout.split("\n") : [])
+
+  const metrics: FactoryMetrics = {
+    vibeWorkflowCount,
+    tsWorkflowCount,
+    smthrsEvalSuites,
+    smthrsEvalBaselines,
+    devxEvalCases,
+    mcpToolCount,
+    packageTargetCount,
+    shardedOpcodeTargets,
+    reviewGatePassed,
+    reviewGateCount,
+    reviewGateIssues,
+    sdkrootCacheBusterFixed,
+    uphillCompositeScore,
+    uphillWeakestCategory,
+    uphillWeakestScore
+  }
+
+  const factoryHealthScore = scoreFactory(metrics)
+  const proposals = buildProposals(metrics, commitMix, auditDoc)
+
+  return {
+    schemaVersion: "guillotine-factory-self-improve.v1",
+    repository: "evmts/guillotine",
+    factoryHealthScore,
+    metrics,
+    commitMix,
+    proposals
+  }
+}
+
+export function renderMarkdown(report: SelfImproveReport): string {
+  const lines: Array<string> = [
+    "# Guillotine Self-Improving Factory Report",
+    "",
+    `- **Repository**: \`${report.repository}\``,
+    `- **Factory Health Score**: **${report.factoryHealthScore} / 100**`,
+    `- **VibeLang Cloud Workflows**: ${report.metrics.vibeWorkflowCount} (.vibe) / ${report.metrics.tsWorkflowCount} legacy (.ts)`,
+    `- **Smithers Eval Suites**: ${report.metrics.smthrsEvalSuites} suites, ${report.metrics.smthrsEvalBaselines} committed baselines (+ ${report.metrics.devxEvalCases} DevX agent eval cases)`,
+    `- **Guillotine Agent MCP Tools**: ${report.metrics.mcpToolCount}`,
+    `- **Deterministic Review Gates**: ${report.metrics.reviewGatePassed ? "PASS" : "FAIL"} (${report.metrics.reviewGateCount} gates, ${report.metrics.reviewGateIssues} issues)`,
+    `- **Incremental Target Graph**: ${report.metrics.packageTargetCount} targets (${report.metrics.shardedOpcodeTargets} parallel opcode shards, SDKROOT cache buster fixed: ${report.metrics.sdkrootCacheBusterFixed})`,
+    `- **Uphill Lighthouse Composite**: ${report.metrics.uphillCompositeScore} / 100 (weakest: \`${report.metrics.uphillWeakestCategory}\` at ${report.metrics.uphillWeakestScore})`,
+    `- **Recent jj Commit Mix (${report.commitMix.scanned} commits)**: perf=${report.commitMix.perf}, fix=${report.commitMix.fix}, feat=${report.commitMix.feat}, verify=${report.commitMix.verify}, docs=${report.commitMix.docs}`,
+    "",
+    "## Ranked Factory Upgrade Proposals",
+    "",
+    "| Priority | Area | Gain | Proposal | Action |",
+    "| :--- | :--- | ---: | :--- | :--- |"
+  ]
+  for (const p of report.proposals) {
+    lines.push(`| ${p.priority} | \`${p.area}\` | +${p.estimatedGain} | **${p.title}** (${p.evidence}) | ${p.action} |`)
+  }
+  lines.push("")
+  return lines.join("\n")
+}

@@ -1,0 +1,16 @@
+---
+description: Onboard or audit a Top-20 EVM chain or Layer 2 adapter following docs/dev/CHAINS-PATTERN.md with fuzzing and multi-profile verification.
+capabilities: ["fs:read:**", "fs:write:src/chains/**", "fs:write:test/fuzz/chains/**", "proc:spawn:jj --no-pager *", "proc:spawn:zig build *", "proc:spawn:node scripts/chains-fanout.mjs *", "proc:spawn:python3 *"]
+model: sol
+budget:
+  tokens: 100000
+  milliseconds: 3600000
+---
+
+Work from repository root using `jj --no-pager`. Follow `docs/dev/CHAINS-PATTERN.md` and `src/chains/polygon/` strictly.
+
+1. Inspect the chain specification via `node scripts/chains-fanout.mjs --list` and `node scripts/chains-fanout.mjs --prompt <slug>`.
+2. Ensure every `src/chains/<slug>/` directory includes `README.md`, `mod.zig`, `host.zig`, inline `test` blocks, zero `error.NotImplemented`, and zero swallowed `catch {}`.
+3. Keep all exported chain fuzzers in `test/fuzz/chains/<slug>_fuzz.zig` using `fuzz_alloc.get()` (never `std.testing.allocator`).
+4. Run `python3 scripts/check-review-gates.py --stats`, `python3 scripts/check-memory-audit.py --stats`, `zig build test-chains`, `zig build test-layer2`, and `scripts/smthrs docs //.smithers:arbitrum-status-fresh`.
+5. Verify zero consensus or fee regressions before opening a changeset for person-only maintainer merge.

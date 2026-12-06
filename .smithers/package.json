@@ -5,6 +5,12 @@
   "scripts": {
     "factory:write": "../scripts/smthrs target //.smithers:factory-write --write",
     "factory:check": "../scripts/smthrs target //.smithers:factory-check",
+    "vibe:build": "node ./vibelang/check-vibe.mjs --build",
+    "vibe:check": "node ./vibelang/check-vibe.mjs --check",
+    "self-improve": "node ./vibelang/compiled/self-improve-cli.js --write --check",
+    "eval:compare": "node ../evals/run-smthrs-evals.mjs --compare",
+    "eval:baseline": "node ../evals/run-smthrs-evals.mjs --baseline",
+    "mcp:test": "node --test ./tests/mcp-server.test.mjs",
     "wiki:build": "node ./wiki/build-feed.mjs --write",
     "wiki:check": "node ./wiki/build-feed.mjs --check",
     "audit:build": "node ./reports/audit.mjs --write",

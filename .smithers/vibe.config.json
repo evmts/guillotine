@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "vibe": {
+    "sidecarDir": ".vibe-sidecars"
+  },
+  "include": [
+    "workflows/*.vibe",
+    "vibelang/*.vibe",
+    "vibelang/*.ts",
+    "mcp/*.vibe",
+    "mcp/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "cache",
+    ".vibe-sidecars",
+    "mcp/compiled",
+    "vibelang/compiled"
+  ]
+}

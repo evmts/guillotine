@@ -6,11 +6,15 @@ Guillotine runs as a public Smithers Cloud coding factory at [smithers.sh/evmts/
 
 | Surface | Path | Purpose |
 | --- | --- | --- |
-| Workspace & Shared Cache | `.smithers/WORKSPACE.ts` | Wires `https://build.smithers.sh` with split `SMITHERS_CACHE_READ_TOKEN` and `SMITHERS_CACHE_WRITE_TOKEN` |
-| Incremental Build Graph | `.smithers/PACKAGE.ts` | 13 surgical filegroups and 55 content-addressed targets across Zig, Rust, EVMC, C SDK, TS SDK, docs, wiki, and audit |
-| Personalized Factory & Home | `.smithers/FACTORY.ts` | Generates `.smithers/factory.json` and `.smithers/home.json` tailored for Maintainers, Contributors, and Viewers |
-| Cloud Workflows | `.smithers/workflows/*.ts` | QuickJS-safe workflows for CI, Uphill audit, wiki refresh, and release readiness |
-| Agent Flows | `.smithers/flows/**/flow.mdx` | Bounded review, repro, PoC, PR triage, wiki refresh, release check, and playground execution flows |
+| Workspace & Shared Cache | `.smithers/WORKSPACE.ts` | Wires `https://build.smithers.sh` with split `SMITHERS_CACHE_READ_TOKEN` and `SMITHERS_CACHE_WRITE_TOKEN` (unsetting macOS `SDKROOT` in `scripts/smthrs` so 100% of targets stay cacheable) |
+| Incremental Build Graph | `.smithers/PACKAGE.ts` | Surgical filegroups (`rust-crate-sources`, `c-api-sources`, `lean-sources`, `smt-sources`, `memory-audit-sources`, `chains-sources`, `layer2-sources`, `jit-sources`, `vibelang-sources`, `mcp-sources`, `review-gates-sources`), 5-way sharded opcode differential targets, and `fast-check` suite |
+| Personalized Factory & Home | `.smithers/FACTORY.ts` | Projects `.smithers/factory.json` and `.smithers/home.json` across 15 flows, 24 triggers, 8 dispatch rules, and 9 issue views tailored for Maintainers, Contributors, and Viewers |
+| VibeLang Workflow Library | `.smithers/workflows/*.vibe` | 13 QuickJS-safe VibeLang workflows: `ci`, `self-improve`, `perf-ablation`, `memory-and-fuzz`, `chain-onboard`, `panel-review`, `formal-verify`, `microarch-audit`, `opt-loop`, `uphill`, `gardening`, `wiki`, and `release` |
+| Self-Improving Engine | `.smithers/vibelang/*.vibe` | VibeLang factory telemetry analyzer (`self-improve.vibe`) scoring factory health 0–100 and emitting ranked P0/P1/P2 improvement proposals + drift verifier (`check-vibe.mjs`) |
+| Agent Flows | `.smithers/flows/**/flow.{mdx,ts}` | 15 bounded flows covering review, repro, PoC, PR triage, perf ablation, memory/fuzz hardening, Top-20 chain onboarding, multi-AI panel review, self-improvement, microarch audit, opt-loop, wiki refresh, release check, Uphill, and playground execution |
+| Deterministic Review Gates | `scripts/check-review-gates.py` | 6 sub-second deterministic linters with negative proofs (`scripts/test_check_review_gates.py`) preventing fuzz allocator bugs, incomplete chain adapters, workflow/cache regressions, handler drift, and eval/VibeLang drift |
+| Smithers Eval Suites | `evals/*.eval.ts` | 5 deterministic `smthrs eval` suites (`factory-workflows`, `review-gates`, `incremental-graph`, `agent-mcp`, `self-improve`) gated against committed `evals/*.baseline.json` baselines |
+| VibeLang Codebase Agent MCP | `.smithers/mcp/*.vibe`, `scripts/guillotine-mcp` | 14 structured codebase tools, 6 `guillotine://*` resources, and 5 prompts over stdio JSON-RPC 2.0, paired with Smithers local & Cloud MCP |
 | EVM Playground | `.smithers/playground/` | CSP-hardened interactive bytecode analyzer and sandboxed runner |
 | Automated CI Scorecard | `.smithers/reports/audit.mjs` | Renders Uphill backpressure telemetry into `docs/public/audit.html` and `.smithers/reports/lighthouse-audit.html` |
 | Engineering Wiki & History | `.smithers/wiki/` | Obsidian-compatible knowledge base, `Mythical-History.md`, feed validator, and `docs/public/wiki.html` |
@@ -18,19 +22,35 @@ Guillotine runs as a public Smithers Cloud coding factory at [smithers.sh/evmts/
 
 ## Common Commands
 
-Always run from the repository root using the toolchain-aware wrapper (`scripts/smthrs` pins Zig `0.17.1`):
+Always run from the repository root using the toolchain-aware wrapper (`scripts/smthrs` pins Zig `0.17.1` and strips macOS `SDKROOT` cache-busters):
 
 ```bash
 # List all incremental build/test/lint/docs/factory targets
 scripts/smthrs targets
 
-# Validate factory.json and home.json against FACTORY.ts
-scripts/smthrs target //.smithers:factory-check
+# Run the entire Bazel-like cached static gate suite (0.5s warm!)
+scripts/smthrs test //.smithers:fast-check
 
-# Regenerate factory.json and home.json after editing FACTORY.ts
+# Run only targets affected by your current working tree changes
+scripts/smthrs affected
+
+# Validate or regenerate factory.json and home.json from FACTORY.ts
+scripts/smthrs target //.smithers:factory-check
 scripts/smthrs target //.smithers:factory-write --write
 
-# Run fast local factory, wiki, and Lighthouse backpressure checks
+# Typecheck VibeLang workflows/engines and verify zero compiled/ drift
+node .smithers/vibelang/check-vibe.mjs --check
+
+# Run the self-improving factory analyzer and emit ranked proposals
+node .smithers/vibelang/compiled/self-improve-cli.js --write --check
+
+# Run all 5 Smithers eval suites against committed baselines
+node evals/run-smthrs-evals.mjs --compare
+
+# Launch the 14-tool Guillotine Codebase Agent MCP server over stdio
+scripts/guillotine-mcp
+
+# Run fast local factory, MCP, wiki, and Lighthouse backpressure checks
 node .smithers/wiki/build-feed.mjs --write --check
 node .smithers/reports/audit.mjs --write --run-uphill --check
 node --test .smithers/tests/*.test.mjs

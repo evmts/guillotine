@@ -221,9 +221,18 @@ function walkProseStrings(value: unknown, key = "", outList: string[] = []): str
   }
 }
 
-// 5. Workflow & playground security
+// 5. Workflow, VibeLang MCP & playground security
 {
-  const workflows = [...new Glob(".smithers/workflows/*.ts").scanSync(".")].sort();
+  const workflows = [
+    ...new Glob(".smithers/workflows/*.vibe").scanSync("."),
+    ...new Glob(".smithers/workflows/*.ts").scanSync("."),
+  ].sort();
+  check(
+    "workflow-security",
+    ".smithers/workflows",
+    workflows.length >= 10,
+    workflows.length >= 10 ? undefined : `expected >= 10 workflows, found ${workflows.length}`,
+  );
   for (const wf of workflows) {
     const src = readFileSync(wf, "utf8");
     let badImport: string | null = null;
@@ -236,6 +245,15 @@ function walkProseStrings(value: unknown, key = "", outList: string[] = []): str
     }
     check("workflow-security", wf, !badImport, badImport ?? undefined);
   }
+
+  const mcpEntry = ".smithers/mcp/compiled/mcp/server.js";
+  const hasMcpEntry = existsSync(mcpEntry) && readFileSync(mcpEntry, "utf8").length > 500;
+  check(
+    "workflow-security",
+    mcpEntry,
+    hasMcpEntry,
+    hasMcpEntry ? undefined : "run node .smithers/vibelang/check-vibe.mjs --build",
+  );
 
   const flows = [...new Glob(".smithers/flows/**/flow.mdx").scanSync(".")].sort();
   for (const fl of flows) {

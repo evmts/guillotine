@@ -1,0 +1,16 @@
+---
+description: Run correctness-first JIT, fusion, preserve_none handler ASM, ReleaseSmall binary size, and cross-EVM benchmark ablations.
+capabilities: ["fs:read:**", "proc:spawn:jj --no-pager *", "proc:spawn:zig build *", "proc:spawn:python3 *", "proc:spawn:node *", "proc:spawn:scripts/smthrs *"]
+model: sol
+budget:
+  tokens: 80000
+  milliseconds: 2400000
+---
+
+Work from repository root using `jj --no-pager`. Correctness always gates throughput.
+
+1. Run `zig build test-fusions && zig build test-jit && zig build test-bench && zig build test-microarch` before claiming any speedup.
+2. Verify published cross-EVM receipts (`node --test bench/evm2.test.mjs && node bench/evm2-publish.mjs --check`).
+3. Audit `preserve_none` tailcall handlers for accidental stack spills or non-tail calls via `scripts/audit-handler-asm.py` and `scripts/arch-profile.py static`.
+4. For size-sensitive changes, verify ReleaseSmall binary/WASM footprint using `scripts/wasm-analyze.py`.
+5. Measure fresh ReleaseFast runs on the same machine and toolchain with warmup, repetitions, dispersion, and baseline delta. Reject complex changes whose gains are within measurement noise.

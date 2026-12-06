@@ -38,6 +38,7 @@ export const Workspace = S.Workspace("evmts-guillotine", {
       ".smithers/cache",
       ".smithers/reports",
       ".smithers/node_modules",
+      ".smithers/.vibe-sidecars",
       "docs/node_modules",
       "docs/dist",
       "docs/.vocs",

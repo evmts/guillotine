@@ -1,4 +1,5 @@
 import { Smithers as S } from "@smthrs/targets"
+import { Package as SmithersPackage } from "../.smithers/PACKAGE.ts"
 
 const node = S.Host.bin("node")
 const python3 = S.Host.bin("python3")
@@ -10,6 +11,28 @@ const evalSources = S.Filegroup({
     S.file("runner.mjs"),
     S.glob("checkers/*.mjs"),
     S.glob("fixtures/*"),
+  ],
+})
+
+const smthrsEvalSources = S.Filegroup({
+  srcs: [
+    S.file("run-smthrs-evals.mjs"),
+    S.glob("*.eval.ts"),
+    S.glob("*.baseline.json"),
+  ],
+})
+
+const smthrsEvalRepoInputs = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//scripts/smthrs"),
+    S.file("//scripts/guillotine-mcp"),
+    S.file("//scripts/check-review-gates.py"),
+    S.file("//scripts/test_check_review_gates.py"),
+    S.file("//.smithers/PACKAGE.ts"),
+    S.file("//.smithers/FACTORY.ts"),
+    S.file("//.smithers/factory.json"),
+    S.file("//.smithers/vibe.config.json"),
   ],
 })
 
@@ -42,11 +65,28 @@ const selfCheck = S.Shell.Test({
   timeout: "2m",
 })
 
+const smthrsEvals = S.Shell.Test({
+  summary: "Run all 5 Smithers eval suites (factory-workflows, review-gates, incremental-graph, agent-mcp, self-improve) against committed baselines",
+  bin: node,
+  tools: [python3, S.Host.bin("sh")],
+  args: ["evals/run-smthrs-evals.mjs", "--compare"],
+  data: [
+    smthrsEvalSources,
+    smthrsEvalRepoInputs,
+    SmithersPackage["vibelang-sources"],
+    SmithersPackage["factory-sources"],
+  ],
+  sandbox: "none",
+  timeout: "10m",
+})
+
 export const Package = S.Package({
   defaultVisibility: "public",
   targets: {
     "eval-sources": evalSources,
+    "smthrs-eval-sources": smthrsEvalSources,
     "check-suite": checkSuite,
     "self-check": selfCheck,
+    "smthrs-evals": smthrsEvals,
   },
 })

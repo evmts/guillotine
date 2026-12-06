@@ -1,4 +1,4 @@
-// Engineering Wiki and Mythical History validation and feed build workflow.
+// Engineering Wiki and Mythical History validation and feed build workflow in VibeLang.
 import { Flow } from "@smthrs/flow"
 import { Node } from "@smthrs/plan"
 import { CiJob } from "@smthrs/sandbox"

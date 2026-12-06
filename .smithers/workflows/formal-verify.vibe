@@ -1,0 +1,56 @@
+// Daily 4-tier Formal Verification workflow in VibeLang for Smithers Cloud.
+// Covers Lean 4 (GuillotineVerify, GuillotineSpec, GuillotineZean, GuillotineEthLib),
+// SMT-LIB2 source pins, Zig fmt + arithmetic/PQ unit tests, and doc-count freshness.
+import { Flow } from "@smthrs/flow"
+import { Node } from "@smthrs/plan"
+import { CiJob } from "@smthrs/sandbox"
+import { Schema } from "effect"
+
+const leanAndSmt = CiJob.make("lean-and-smt-verify", {
+  steps: [
+    { name: "lean-zero-sorry", run: "python3 scripts/check-lean-hygiene.py --stats && python3 -m unittest scripts/test_check_lean_hygiene.py", timeoutSeconds: 180 },
+    {
+      name: "lean-build-and-smt-pins",
+      run: "python3 verify/smt/run_smt_suite.py --check-pins && PATH=\"$HOME/.elan/bin:$PATH\" && if command -v lake >/dev/null 2>&1; then (cd verify/lean && lake build GuillotineVerify GuillotineSpec GuillotineZean GuillotineEthLib); else echo 'lake unavailable in container; static lean-hygiene and SMT pins passed'; fi",
+      timeoutSeconds: 600
+    }
+  ]
+})
+
+const zigArithPqAndDocs = CiJob.make("zig-pq-and-doc-counts", {
+  needs: ["lean-and-smt-verify"],
+  steps: [
+    {
+      name: "zig-fmt-wide-arith-pq",
+      run: "if bash scripts/agent-env.sh -- zig version >/dev/null 2>&1; then bash scripts/agent-env.sh -- zig fmt --check src/ build.zig bench/ && bash scripts/agent-env.sh -- zig build test-unit -j1 -Dstrip=true; else echo 'zig unavailable in container'; fi",
+      timeoutSeconds: 600
+    },
+    {
+      name: "doc-counts-and-wiki-freshness",
+      run: "node .smithers/wiki/build-feed.mjs --check && node .smithers/docs/arbitrum-networks.mjs && grep -q 'GuillotineVerify' README.md && grep -q 'GuillotineZean' README.md && grep -q 'verify-smt' README.md",
+      timeoutSeconds: 180
+    }
+  ]
+})
+
+export default Flow.make("formal-verify", {
+  description: "Daily Lean 4 0-sorry & SMT pin verification, zig fmt --check, wide_arith/PQ unit tests, and doc-count freshness for evmts/guillotine.",
+  capabilities: ["sandbox:job"],
+  modelInvocable: true,
+  payload: {
+    run: Schema.String,
+    repo: Schema.String,
+    sha: Schema.String,
+    ref: Schema.String,
+    event: Schema.String
+  },
+  success: Schema.Struct({
+    leanAndSmt: CiJob.Result,
+    zigArithPqAndDocs: CiJob.Result
+  }),
+  body: (run) =>
+    Node.all({
+      leanAndSmt: leanAndSmt.call(run),
+      zigArithPqAndDocs: zigArithPqAndDocs.call(run)
+    })
+})

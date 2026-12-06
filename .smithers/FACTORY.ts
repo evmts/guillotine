@@ -70,17 +70,63 @@ export const optLoop = S.Flow({
   summary: "Bounded optimization hill-climb loop with statistical A/B microarch gating and cross-arch fan-out."
 })
 
+export const selfImprove = S.Flow({
+  flow: "self-improve",
+  featured: true,
+  summary: "Self-improving VibeLang factory loop auditing eval baselines, review gates, Uphill scores, target caching, and jj history."
+})
+
+export const perfAblation = S.Flow({
+  flow: "perf-ablation",
+  featured: true,
+  summary: "Correctness-gated JIT, fusion, preserve_none handler ASM, ReleaseSmall size, and cross-EVM benchmark ablation."
+})
+
+export const memoryAndFuzz = S.Flow({
+  flow: "memory-and-fuzz",
+  featured: true,
+  summary: "Enforce 100% MEMORY.md allocation/free proof coverage, fuzz_alloc safety, Rust FFI checks, and ReleaseSafe fuzz campaigns."
+})
+
+export const chainOnboard = S.Flow({
+  flow: "chain-onboard",
+  featured: true,
+  summary: "Validate Top-20 EVM chain adapters and L2 hosts against CHAINS-PATTERN.md with fuzzing and multi-profile parity."
+})
+
+export const panelReview = S.Flow({
+  flow: "panel-review",
+  featured: true,
+  summary: "Multi-AI review consolidation backed by deterministic preflight gates, affected targets, and formal proof impact."
+})
+
 export const factory = S.Factory({
-  summary: "Guillotine EVM: register-passing Zig 0.17.1 EVM, formal proofs, Lighthouse backpressure, and Smithers Cloud CI.",
-  flows: [review, issueRepro, issuePoc, prTriage, uphill, wikiRefresh, releaseCheck, playground, microarchAudit, optLoop],
+  summary: "Guillotine EVM: register-passing Zig 0.17.1 EVM, formal proofs, VibeLang self-improving factory, evals, and Agent MCP.",
+  flows: [
+    review,
+    issueRepro,
+    issuePoc,
+    prTriage,
+    uphill,
+    wikiRefresh,
+    releaseCheck,
+    playground,
+    microarchAudit,
+    optLoop,
+    selfImprove,
+    perfAblation,
+    memoryAndFuzz,
+    chainOnboard,
+    panelReview
+  ],
   on: {
     "issue.labeled:todo": {
       flow: "issue/poc",
       description: "Build a failing regression and bounded PoC for every maintainer-accepted TODO"
     },
     "change.opened": {
-      flow: "checks/review",
-      description: "Review every Change across consensus, memory safety, compliance, and performance lenses"
+      flow: "panel-review",
+      description: "Run deterministic preflight and multi-lens review consolidation on every opened Change"
     },
     "change.updated": {
       flow: "checks/review",
@@ -97,6 +143,10 @@ export const factory = S.Factory({
     "schedule:0 4 * * *": {
       flow: "uphill",
       description: "Run the nightly Uphill Lighthouse backpressure audit on main"
+    },
+    "schedule:15 7 * * *": {
+      flow: "self-improve",
+      description: "Run the daily VibeLang self-improving factory audit and eval baseline check"
     },
     "schedule:0 10 * * 1": {
       flow: "release-check",
@@ -199,6 +249,48 @@ export const factory = S.Factory({
       flow: "opt-loop",
       title: "Run bounded optimization hill-climb & microarch regression gate",
       on: { _tag: "Manual" }
+    },
+    "self-improve-daily": {
+      _tag: "TriggerBinding",
+      flow: "self-improve",
+      title: "Daily self-improving VibeLang factory audit and eval baseline check",
+      on: { _tag: "Cron", cron: "15 7 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" }
+    },
+    "self-improve-manual": {
+      _tag: "TriggerBinding",
+      flow: "self-improve",
+      title: "Run self-improving VibeLang factory analyzer",
+      on: { _tag: "Manual" }
+    },
+    "perf-ablation-manual": {
+      _tag: "TriggerBinding",
+      flow: "perf-ablation",
+      title: "Run JIT, fusion, handler ASM, and evm2 performance ablation",
+      on: { _tag: "Manual" }
+    },
+    "memory-and-fuzz-daily": {
+      _tag: "TriggerBinding",
+      flow: "memory-and-fuzz",
+      title: "Daily MEMORY.md audit, TigerStyle, Rust FFI, and ReleaseSafe fuzz smoke",
+      on: { _tag: "Cron", cron: "5 5 * * *", timezone: "America/Los_Angeles", overlap: "skip", catchUp: "none" }
+    },
+    "memory-and-fuzz-manual": {
+      _tag: "TriggerBinding",
+      flow: "memory-and-fuzz",
+      title: "Run MEMORY.md safety audit and fuzz campaign smoke",
+      on: { _tag: "Manual" }
+    },
+    "chain-onboard-manual": {
+      _tag: "TriggerBinding",
+      flow: "chain-onboard",
+      title: "Validate Top-20 EVM chain adapters and Layer 2 parity",
+      on: { _tag: "Manual" }
+    },
+    "panel-review-manual": {
+      _tag: "TriggerBinding",
+      flow: "panel-review",
+      title: "Run deterministic preflight and changeset impact artifact for panel review",
+      on: { _tag: "Manual" }
     }
   },
   machine: {
@@ -211,6 +303,9 @@ export const factory = S.Factory({
     { id: "consensus", title: "Consensus and EVM", state: "open", labels: ["consensus"] },
     { id: "verification", title: "Formal verification", state: "open", labels: ["verification"] },
     { id: "performance", title: "Performance and JIT", state: "open", labels: ["performance"] },
+    { id: "chains", title: "Multi-chain and L2", state: "open", labels: ["chains"] },
+    { id: "memory-safety", title: "Memory safety and fuzzing", state: "open", labels: ["memory"] },
+    { id: "factory", title: "Factory, CI and MCP", state: "open", labels: ["factory"] },
     { id: "sdks", title: "C and TypeScript SDKs", state: "open", labels: ["sdk"] },
     { id: "needs-repro", title: "Needs reproduction", state: "open", labels: ["needs-repro"] }
   ],
@@ -235,6 +330,10 @@ export const factory = S.Factory({
       ".smithers/FACTORY.ts",
       ".smithers/WORKSPACE.ts",
       ".smithers/PACKAGE.ts",
+      ".smithers/workflows",
+      ".smithers/vibelang",
+      ".smithers/mcp",
+      "evals",
       ".agents/uphill"
     ],
     dailyTokens: 1_000_000_000

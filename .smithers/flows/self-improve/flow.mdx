@@ -1,0 +1,17 @@
+---
+description: Run the self-improving factory meta-loop to audit eval baselines, review gates, Uphill scores, target caching, and jj history and propose high-ROI factory upgrades.
+capabilities: ["fs:read:**", "fs:write:.smithers/reports/**", "proc:spawn:jj --no-pager *", "proc:spawn:node *", "proc:spawn:python3 *", "proc:spawn:scripts/smthrs *"]
+model: sol
+budget:
+  tokens: 64000
+  milliseconds: 1200000
+---
+
+Work strictly from repository root using `jj --no-pager` for version control.
+Never fabricate scores, commit counts, or benchmark numbers.
+
+1. Run `node .smithers/vibelang/compiled/self-improve-cli.js --write --json` to gather current factory telemetry, Uphill Lighthouse opportunities, review-gate status, eval coverage, target graph metrics, and recent `jj` commit taxonomy.
+2. Run `node evals/run-smthrs-evals.mjs --compare` to verify every committed Smithers eval baseline.
+3. Inspect the top P0 and P1 proposals in `.smithers/reports/factory-self-improve.json`.
+4. Propose concrete, minimal, deterministic upgrades (new review gates with negative proof tests, new `evals/*.eval.ts` cases, tighter Bazel-like `Filegroup` closures, or VibeLang workflow improvements).
+5. Never weaken existing tests, lower score thresholds, or bypass person-only merge approval gates.

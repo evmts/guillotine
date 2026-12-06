@@ -24,8 +24,10 @@ We actively encourage non-maintainers and external contributors to run builds, t
 3. `scripts/smithers-auth.mjs sandbox-env --trust untrusted` strips all write credentials and secrets before launching an untrusted agent sandbox.
 4. `FACTORY.ts` lists critical consensus, build, workflow, and Uphill paths in `protectedPaths`, and enforces `approvals: { approve: "person", merge: "person" }`.
 
-## Public Cloud MCP and One-Time-Use Authentication
+## Public Cloud MCP, Local Codebase Agent MCP, and One-Time-Use Authentication
 
+- **Local VibeLang Codebase Agent MCP (`scripts/guillotine-mcp`)**: Compiled from `.smithers/mcp/*.vibe`, exposing 14 structured tools (`guillotine_repo_map`, `guillotine_affected_targets`, `guillotine_run_target`, `guillotine_explain_cache`, `guillotine_preflight_gates`, `guillotine_inspect_bytecode`, `guillotine_memory_audit`, `guillotine_verify_status`, `guillotine_chain_matrix`, `guillotine_perf_audit`, `guillotine_lighthouse_opportunities`, `guillotine_eval_status`, `guillotine_factory_catalog`, `guillotine_self_improve`), 6 `guillotine://*` resources, and 5 prompts over stdio JSON-RPC 2.0. All output passes through secret and host-path redaction (`host-fs.ts`).
+- **Self-Improving VibeLang Factory**: All 13 workflows under `.smithers/workflows/*.vibe` are QuickJS-safe VibeLang flows (including `self-improve`, `perf-ablation`, `memory-and-fuzz`, `chain-onboard`, and `panel-review`), gated by 6 deterministic review linters (`scripts/check-review-gates.py`) and 5 committed Smithers eval suites (`evals/*.eval.ts`).
 - **Public MCP endpoint**: `https://smithers.sh/evmts/guillotine/mcp` (Streamable HTTP + OAuth 2.1 DCR with PKCE `S256`).
 - **One-time BYOA attach**: Maintainers and contributors mint single-use 10-minute attach references (`XXXX-XXXX`), which an agent claims with a PKCE `S256` challenge and 6-digit pairing verification via `scripts/smithers-auth.mjs`. Redeeming yields an attenuated 8-hour `smat_...` bearer token written strictly to a mode-`0600` file (never passed on `argv`, never holding `person_only` authority).
 - **Attribution**: Every MCP write is attributed as `<login> (agent)`. Merging, approving, committing TODOs, and rotating secrets remain strictly person-only.

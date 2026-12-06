@@ -1,8 +1,6 @@
-// Reusable optimization hill-climb & cross-arch verification workflow for Smithers Cloud.
-// Encodes the repeated agent optimization loop:
-//   1. Verify prompt + observability + baseline microarch & static I-cache profile
-//   2. Run incremental Smithers cached test/bench targets
-//   3. Statistically gate candidate vs baseline (reject unconfirmed or regressed deltas)
+// Reusable optimization hill-climb & cross-arch verification workflow in VibeLang.
+// Encodes the bounded optimization loop: preflight -> incremental microarch &
+// static I-cache profile -> statistical gate against per-architecture baselines.
 import { Flow } from "@smthrs/flow"
 import { Node } from "@smthrs/plan"
 import { CiJob } from "@smthrs/sandbox"
@@ -10,19 +8,10 @@ import { Schema } from "effect"
 
 const preflightAndBaseline = CiJob.make("opt-loop-preflight", {
   steps: [
-    {
-      name: "verify-opt-loop-prompt",
-      run: "test -s .smithers/prompts/opt-loop.md && head -n 8 .smithers/prompts/opt-loop.md",
-    },
-    {
-      name: "check-observability-and-evals",
-      run: "python3 scripts/check-observability.py --stats && node evals/validate-suite.mjs && node evals/runner.mjs --self-check",
-    },
-    {
-      name: "dry-run-cross-arch-fanout",
-      run: "node scripts/fanout-bench.mjs --hosts local,best-remote --dry-run",
-    },
-  ],
+    { name: "verify-opt-loop-prompt", run: "test -s .smithers/prompts/opt-loop.md && head -n 8 .smithers/prompts/opt-loop.md" },
+    { name: "check-observability-and-evals", run: "python3 scripts/check-observability.py --stats && node evals/validate-suite.mjs && node evals/runner.mjs --self-check", timeoutSeconds: 180 },
+    { name: "dry-run-cross-arch-fanout", run: "node scripts/fanout-bench.mjs --hosts local,best-remote --dry-run", timeoutSeconds: 60 }
+  ]
 })
 
 const microarchGate = CiJob.make("opt-loop-microarch-gate", {
@@ -41,16 +30,15 @@ const microarchGate = CiJob.make("opt-loop-microarch-gate", {
         "  if [ -f \"$base\" ]; then python3 scripts/arch-profile.py compare \"$base\" /tmp/opt-loop-microarch.json --max-regression-pct 10.0; fi",
         "else",
         "  echo 'zig 0.17.1 unavailable in container'",
-        "fi",
+        "fi"
       ].join("\n"),
-      timeoutSeconds: 600,
-    },
-  ],
+      timeoutSeconds: 600
+    }
+  ]
 })
 
 export default Flow.make("opt-loop", {
-  description:
-    "Bounded optimization hill-climb gate for evmts/guillotine: verifies prompt/observability, runs microarch cache/branch regression checks, and statistically compares against per-architecture baselines.",
+  description: "Bounded optimization hill-climb gate for evmts/guillotine: verifies prompt/observability, runs microarch cache/branch regression checks, and statistically compares against per-architecture baselines.",
   capabilities: ["sandbox:job"],
   modelInvocable: true,
   payload: {
@@ -58,15 +46,15 @@ export default Flow.make("opt-loop", {
     repo: Schema.String,
     sha: Schema.String,
     ref: Schema.String,
-    event: Schema.String,
+    event: Schema.String
   },
   success: Schema.Struct({
     preflightAndBaseline: CiJob.Result,
-    microarchGate: CiJob.Result,
+    microarchGate: CiJob.Result
   }),
-  body: () =>
+  body: (run) =>
     Node.all({
-      preflightAndBaseline: preflightAndBaseline.call(),
-      microarchGate: microarchGate.call(),
-    }),
+      preflightAndBaseline: preflightAndBaseline.call(run),
+      microarchGate: microarchGate.call(run)
+    })
 })

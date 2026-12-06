@@ -1,0 +1,55 @@
+// Self-Improving Factory Meta-Loop in VibeLang for Smithers Cloud.
+// Mines Uphill Lighthouse opportunities, Smithers eval baseline scores,
+// review-gate coverage, incremental target graph health, and recent jj
+// fix/revert/perf history to emit ranked, evidence-backed factory upgrades.
+import { Flow } from "@smthrs/flow"
+import { Node } from "@smthrs/plan"
+import { CiJob } from "@smthrs/sandbox"
+import { Schema } from "effect"
+
+const collectTelemetry = CiJob.make("factory-telemetry-and-evals", {
+  steps: [
+    { name: "review-gates-and-observability", run: "python3 scripts/check-review-gates.py --stats && python3 scripts/check-observability.py --stats", timeoutSeconds: 180 },
+    { name: "vibelang-and-factory-check", run: "node .smithers/vibelang/check-vibe.mjs --check && scripts/smthrs target //.smithers:factory-check", timeoutSeconds: 180 },
+    { name: "devx-eval-self-check", run: "node evals/validate-suite.mjs && node evals/runner.mjs --self-check", timeoutSeconds: 180 },
+    { name: "smthrs-eval-baselines", run: "node evals/run-smthrs-evals.mjs --compare", timeoutSeconds: 300 }
+  ]
+})
+
+const synthesizeImprovements = CiJob.make("factory-self-improve-plan", {
+  needs: ["factory-telemetry-and-evals"],
+  steps: [
+    {
+      name: "analyze-and-rank-upgrades",
+      run: "node .smithers/vibelang/compiled/self-improve-cli.js --write --check",
+      timeoutSeconds: 180
+    },
+    {
+      name: "verify-mcp-self-improve-tool",
+      run: "node --test .smithers/tests/mcp-server.test.mjs",
+      timeoutSeconds: 180
+    }
+  ]
+})
+
+export default Flow.make("self-improve", {
+  description: "Self-improving factory loop: audits eval baselines, review gates, Uphill opportunities, target graph health, and jj commit history to emit ranked factory upgrades.",
+  capabilities: ["sandbox:job"],
+  modelInvocable: true,
+  payload: {
+    run: Schema.String,
+    repo: Schema.String,
+    sha: Schema.String,
+    ref: Schema.String,
+    event: Schema.String
+  },
+  success: Schema.Struct({
+    collectTelemetry: CiJob.Result,
+    synthesizeImprovements: CiJob.Result
+  }),
+  body: (run) =>
+    Node.all({
+      collectTelemetry: collectTelemetry.call(run),
+      synthesizeImprovements: synthesizeImprovements.call(run)
+    })
+})

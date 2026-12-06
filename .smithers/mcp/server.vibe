@@ -1,0 +1,323 @@
+// Guillotine Codebase Agent MCP Server in VibeLang.
+//
+// Speaks standard MCP JSON-RPC 2.0 over stdio (initialize, ping, tools/list,
+// tools/call, resources/list, resources/read, prompts/list, prompts/get) so
+// Claude Code, Codex, Cursor, and Antigravity get instant, structured,
+// token-efficient superpowers across the entire Guillotine EVM repository.
+import * as Host from "../vibelang/host-fs.ts"
+import { analyzeFactory } from "../vibelang/self-improve.vibe"
+import { type JsonRpcRequest, type JsonRpcResponse, serveStdio } from "./stdio-bridge.ts"
+import { executeTool, TOOL_CATALOG } from "./tools.vibe"
+
+export const SERVER_INFO = {
+  name: "guillotine-codebase-mcp",
+  version: "1.0.0"
+} as const
+
+export const PROTOCOL_VERSION = "2024-11-05"
+
+export const RESOURCE_CATALOG = [
+  {
+    uri: "guillotine://architecture",
+    name: "Guillotine Architecture & Core Protocols",
+    description: "Repository overview, Zig 0.17.1 dispatch architecture, build/test commands, and protected paths.",
+    mimeType: "application/json"
+  },
+  {
+    uri: "guillotine://factory",
+    name: "Smithers Factory Projection",
+    description: "Live `.smithers/factory.json` with all VibeLang workflows, triggers, dispatch rules, and trust policies.",
+    mimeType: "application/json"
+  },
+  {
+    uri: "guillotine://lighthouse-summary",
+    name: "Uphill Lighthouse Audit Summary",
+    description: "Live `.smithers/reports/audit-summary.json` backpressure scores and ranked opportunities.",
+    mimeType: "application/json"
+  },
+  {
+    uri: "guillotine://chains",
+    name: "Top-20 Multi-Chain Matrix",
+    description: "Implemented `src/chains/` adapters and `scripts/chains-fanout.mjs` manifest.",
+    mimeType: "text/markdown"
+  },
+  {
+    uri: "guillotine://verify-map",
+    name: "4-Tier Formal Verification Map",
+    description: "Counts and metadata across Zean, EthLib, Lean 4, SMT model_pins.json, and LLVM IR proofs.",
+    mimeType: "application/json"
+  },
+  {
+    uri: "guillotine://self-improve",
+    name: "Self-Improving Factory Report",
+    description: "Live factory health score and ranked P0/P1/P2 upgrade proposals.",
+    mimeType: "application/json"
+  }
+] as const
+
+export const PROMPT_CATALOG = [
+  {
+    name: "perf-ablation-checklist",
+    description: "Structured checklist for same-machine ReleaseFast/ReleaseSmall JIT, fusion, and handler ASM ablations.",
+    arguments: [{ name: "target", description: "Subsystem or opcode under optimization", required: false }]
+  },
+  {
+    name: "chain-onboard-brief",
+    description: "Full production onboarding brief for any Top-20 EVM chain following docs/dev/CHAINS-PATTERN.md.",
+    arguments: [{ name: "chain", description: "Chain slug (e.g. polygon, bsc, monad)", required: true }]
+  },
+  {
+    name: "panel-review-brief",
+    description: "Multi-AI review brief (consensus, memory safety, formal verification, performance) pre-populated with live gate status.",
+    arguments: []
+  },
+  {
+    name: "self-improve-factory-brief",
+    description: "Self-improving factory charter pre-loaded with live FactoryHealthScore and top P0/P1 proposals.",
+    arguments: []
+  },
+  {
+    name: "formal-verify-triage",
+    description: "Formal verification pin-drift and Lean 4/Zean proof triage prompt for a modified Zig source file.",
+    arguments: [{ name: "file", description: "Workspace-relative Zig file path", required: true }]
+  }
+] as const
+
+interface ResourceContent {
+  readonly mimeType: string
+  readonly text: string
+}
+
+interface PromptContent {
+  readonly description: string
+  readonly text: string
+}
+
+effect function readArchResource(root: string): ResourceContent!! {
+  const out = try executeTool(root, "guillotine_repo_map", {})
+  return { mimeType: "application/json", text: Host.stringifyJson(out.data) }
+}
+
+effect function readChainsResource(root: string): ResourceContent!! {
+  const out = try executeTool(root, "guillotine_chain_matrix", {})
+  const data = out.data as { readonly manifestMarkdown?: string }
+  return { mimeType: "text/markdown", text: data.manifestMarkdown ?? "" }
+}
+
+effect function readVerifyResource(root: string): ResourceContent!! {
+  const out = try executeTool(root, "guillotine_verify_status", {})
+  return { mimeType: "application/json", text: Host.stringifyJson(out.data) }
+}
+
+effect function readSelfImproveResource(root: string): ResourceContent!! {
+  const report = try analyzeFactory(root)
+  return { mimeType: "application/json", text: Host.stringifyJson(report) }
+}
+
+effect function readResource(root: string, uri: string): ResourceContent!! {
+  return match (uri) {
+    when "guillotine://architecture": try readArchResource(root);
+    when "guillotine://factory": { mimeType: "application/json", text: Host.readText(root, ".smithers/factory.json") catch () => "{}" };
+    when "guillotine://lighthouse-summary": { mimeType: "application/json", text: Host.readText(root, ".smithers/reports/audit-summary.json") catch () => "{}" };
+    when "guillotine://chains": try readChainsResource(root);
+    when "guillotine://verify-map": try readVerifyResource(root);
+    when "guillotine://self-improve": try readSelfImproveResource(root);
+    default: { mimeType: "application/json", text: Host.stringifyJson({ error: `Unknown resource URI: ${uri}` }) };
+  }
+}
+
+effect function promptPerfAblation(promptArgs: Readonly<Record<string, unknown>>): PromptContent!! {
+  const target = typeof promptArgs["target"] === "string" ? promptArgs["target"] : "EVM hot path"
+  return {
+    description: `Performance ablation checklist for ${target}`,
+    text: [
+      `# Guillotine Performance Ablation Checklist (${target})`,
+      "1. Run correctness gates first: `zig build check && zig build test-fusions && zig build test-jit && zig build test-opcodes`.",
+      "2. Capture a same-machine ReleaseFast baseline (`zig build bench-microarch-build` + `scripts/arch-profile.py static`).",
+      "3. Audit `preserve_none` handler disassembly spills via `scripts/audit-handler-asm.py`.",
+      "4. Verify evm2 evidence receipts (`node bench/evm2-publish.mjs --check`) and reject gains within variance."
+    ].join("\n")
+  }
+}
+
+effect function promptChainOnboard(root: string, promptArgs: Readonly<Record<string, unknown>>): PromptContent!! {
+  const chain = typeof promptArgs["chain"] === "string" ? promptArgs["chain"] : "polygon"
+  const res = try executeTool(root, "guillotine_chain_matrix", { chain })
+  const data = res.data as { readonly chainPrompt?: string }
+  return {
+    description: `Production chain onboarding brief for ${chain}`,
+    text: data.chainPrompt ?? `See docs/dev/CHAINS-PATTERN.md and src/chains/polygon/ for ${chain}.`
+  }
+}
+
+effect function promptPanelReview(root: string): PromptContent!! {
+  const gates = try executeTool(root, "guillotine_preflight_gates", { gates: ["review-gates", "smt-pins", "c-abi-parity"] })
+  return {
+    description: "Multi-AI review consolidation brief with live preflight telemetry",
+    text: [
+      "# Guillotine Multi-AI Panel Review Brief",
+      `Preflight summary: ${gates.summary}`,
+      "Review across four lenses: (1) EVM consensus & dispatch cursor/beforeInstruction sync, (2) Zig/FFI memory ownership & MEMORY.md coverage, (3) 4-tier formal verification & EEST compliance, (4) ReleaseFast perf & preserve_none spill safety."
+    ].join("\n")
+  }
+}
+
+effect function promptSelfImprove(root: string): PromptContent!! {
+  const report = try analyzeFactory(root)
+  return {
+    description: "Self-improving factory charter with live health score and top proposals",
+    text: [
+      `# Guillotine Self-Improving Factory Brief (Score: ${report.factoryHealthScore}/100)`,
+      "Top ranked proposals:",
+      ...report.proposals.slice(0, 5).map((p) => `- [${p.priority}] (${p.area}, +${p.estimatedGain}) ${p.title}: ${p.action}`)
+    ].join("\n")
+  }
+}
+
+effect function promptFormalVerifyTriage(root: string, promptArgs: Readonly<Record<string, unknown>>): PromptContent!! {
+  const file = typeof promptArgs["file"] === "string" ? promptArgs["file"] : "src/core/verified_ops.zig"
+  const status = try executeTool(root, "guillotine_verify_status", { file })
+  return {
+    description: `Formal verification pin triage for ${file}`,
+    text: `${status.summary}\n${Host.stringifyJson(status.data)}`
+  }
+}
+
+effect function getPrompt(
+  root: string,
+  name: string,
+  promptArgs: Readonly<Record<string, unknown>>
+): PromptContent!! {
+  return match (name) {
+    when "perf-ablation-checklist": try promptPerfAblation(promptArgs);
+    when "chain-onboard-brief": try promptChainOnboard(root, promptArgs);
+    when "panel-review-brief": try promptPanelReview(root);
+    when "self-improve-factory-brief": try promptSelfImprove(root);
+    when "formal-verify-triage": try promptFormalVerifyTriage(root, promptArgs);
+    default: { description: "Unknown prompt", text: `Unknown prompt: ${name}` };
+  }
+}
+
+effect function handleToolsCall(
+  root: string,
+  id: string | number | null,
+  params: Readonly<Record<string, unknown>>
+): JsonRpcResponse!! {
+  const toolName = typeof params["name"] === "string" ? params["name"] : ""
+  if (toolName.length === 0) {
+    return { jsonrpc: "2.0", id, error: { code: -32602, message: "Missing required tool name" } }
+  }
+  const exists = TOOL_CATALOG.some((t) => t.name === toolName)
+  if (!exists) {
+    return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${toolName}` } }
+  }
+  const toolArgs = (params["arguments"] && typeof params["arguments"] === "object"
+    ? params["arguments"]
+    : {}) as Readonly<Record<string, unknown>>
+  const out = try executeTool(root, toolName, toolArgs)
+  return {
+    jsonrpc: "2.0",
+    id,
+    result: {
+      content: [{ type: "text", text: `${out.summary}\n\n${Host.stringifyJson(out.data)}` }],
+      structuredContent: out,
+      isError: !out.ok
+    }
+  }
+}
+
+effect function handleResourcesRead(
+  root: string,
+  id: string | number | null,
+  params: Readonly<Record<string, unknown>>
+): JsonRpcResponse!! {
+  const uri = typeof params["uri"] === "string" ? params["uri"] : ""
+  const known = RESOURCE_CATALOG.some((r) => r.uri === uri)
+  if (!known) {
+    return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown resource URI: ${uri}` } }
+  }
+  const res = try readResource(root, uri)
+  return {
+    jsonrpc: "2.0",
+    id,
+    result: {
+      contents: [{ uri, mimeType: res.mimeType, text: res.text }]
+    }
+  }
+}
+
+effect function handlePromptsGet(
+  root: string,
+  id: string | number | null,
+  params: Readonly<Record<string, unknown>>
+): JsonRpcResponse!! {
+  const promptName = typeof params["name"] === "string" ? params["name"] : ""
+  const known = PROMPT_CATALOG.some((p) => p.name === promptName)
+  if (!known) {
+    return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown prompt: ${promptName}` } }
+  }
+  const pArgs = (params["arguments"] && typeof params["arguments"] === "object"
+    ? params["arguments"]
+    : {}) as Readonly<Record<string, unknown>>
+  const prompt = try getPrompt(root, promptName, pArgs)
+  return {
+    jsonrpc: "2.0",
+    id,
+    result: {
+      description: prompt.description,
+      messages: [{ role: "user", content: { type: "text", text: prompt.text } }]
+    }
+  }
+}
+
+export effect function handleRequest(root: string, req: JsonRpcRequest): (JsonRpcResponse | null)!! {
+  const id = req.id === undefined ? null : req.id
+  const method = req.method ?? ""
+  const params = (req.params && typeof req.params === "object" ? req.params : {}) as Readonly<Record<string, unknown>>
+
+  if (method.startsWith("notifications/")) {
+    return null
+  }
+
+  return match (method) {
+    when "initialize": {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {
+          tools: { listChanged: false },
+          resources: { subscribe: false, listChanged: false },
+          prompts: { listChanged: false }
+        },
+        serverInfo: SERVER_INFO
+      }
+    };
+    when "ping": { jsonrpc: "2.0", id, result: {} };
+    when "tools/list": { jsonrpc: "2.0", id, result: { tools: TOOL_CATALOG } };
+    when "tools/call": try handleToolsCall(root, id, params);
+    when "resources/list": { jsonrpc: "2.0", id, result: { resources: RESOURCE_CATALOG } };
+    when "resources/read": try handleResourcesRead(root, id, params);
+    when "prompts/list": { jsonrpc: "2.0", id, result: { prompts: PROMPT_CATALOG } };
+    when "prompts/get": try handlePromptsGet(root, id, params);
+    default: {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` }
+    };
+  }
+}
+
+export effect function main() {
+  const argv = Host.getArgv()
+  let root = Host.defaultRepoRoot()
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--root" && i + 1 < argv.length) {
+      root = argv[i + 1]!
+      i += 1
+    }
+  }
+  try serveStdio((req) => handleRequest(root, req))
+}
+
+await runPromise(main())

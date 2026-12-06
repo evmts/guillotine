@@ -1,4 +1,4 @@
-// Uphill Lighthouse backpressure audit workflow for Smithers Cloud.
+// Uphill Lighthouse backpressure audit workflow in VibeLang for Smithers Cloud.
 import { Flow } from "@smthrs/flow"
 import { Node } from "@smthrs/plan"
 import { CiJob } from "@smthrs/sandbox"

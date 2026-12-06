@@ -65,6 +65,10 @@ jobs:
           python3 -m unittest scripts/test_check_lean_hygiene.py
       - name: SMT model pins & opcode table audit (solver-free)
         run: python3 verify/smt/run_smt_suite.py --check-pins
+      - name: Deterministic review gates (+ negative-proof unit tests)
+        run: |
+          python3 scripts/check-review-gates.py --stats
+          python3 -m unittest scripts/test_check_review_gates.py
 
   smithers-factory:
     name: Smithers Factory, Wiki, Audit & Docs
@@ -99,18 +103,23 @@ jobs:
         run: node .smithers/wiki/build-feed.mjs --check
       - name: Validate Lighthouse backpressure audit report
         run: node .smithers/reports/audit.mjs --check
-      - name: Run Smithers factory, auth, playground, wiki, and audit tests
+      - name: Verify VibeLang workflows, compiled artifacts, and self-improving factory analyzer
+        run: |
+          node .smithers/vibelang/check-vibe.mjs --check
+          node .smithers/vibelang/compiled/self-improve-cli.js --check
+      - name: Run Smithers factory, auth, MCP, playground, wiki, and audit tests
         run: node --test .smithers/tests/*.test.mjs
       - name: Test evm2 and compare benchmark harnesses
         run: node --test bench/evm2.test.mjs bench/compare/run.test.mjs
       - name: Check evm2 report evidence digests and freshness
         run: node bench/evm2-publish.mjs --check
-      - name: Verify Smithers factory projection and Arbitrum documentation freshness
+      - name: Verify Smithers factory projection, eval suites, and Arbitrum documentation freshness
         run: |
           npm install --prefix .smithers --ignore-scripts --no-audit --no-fund
           scripts/smthrs target //.smithers:factory-check
           scripts/smthrs test //.smithers:arbitrum-docs-check
           scripts/smthrs docs //.smithers:arbitrum-status-fresh
+          node evals/run-smthrs-evals.mjs --compare
       - name: Build Vocs documentation site and verify llms.txt + audit + wiki
         working-directory: docs
         run: |
@@ -244,6 +253,9 @@ jobs:
       - name: Layer 2 tests
         if: ${{ !cancelled() }}
         run: zig build test-layer2 $ZIG_CI_FLAGS
+      - name: Multi-chain EVM tests
+        if: ${{ !cancelled() }}
+        run: zig build test-chains $ZIG_CI_FLAGS
       - name: Benchmark harness tests
         if: ${{ !cancelled() }}
         run: zig build test-bench $ZIG_CI_FLAGS

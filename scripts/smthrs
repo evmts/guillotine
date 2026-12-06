@@ -23,14 +23,19 @@ fi
 if [ -d "$HOME/.bun/bin" ]; then
   PATH="$HOME/.bun/bin:$PATH"
 fi
-# Ensure macOS SDKROOT is exported so Smithers can store content-addressed local cache entries.
-if [ -z "${SDKROOT:-}" ] && [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
-  SDKROOT="$(xcrun --show-sdk-path 2>/dev/null || true)"
-  if [ -n "$SDKROOT" ]; then
-    export SDKROOT
-  fi
+if [ -d "$HOME/.local/bin" ]; then
+  PATH="$HOME/.local/bin:$PATH"
 fi
 export PATH
+
+# macOS shells and `xcrun --show-sdk-path` set SDKROOT to the full CommandLineTools
+# MacOSX.sdk tree (>100k headers), which exceeds Smithers SdkIdentity limits and
+# silently forces `cacheable: false` ("cannot identify SDKROOT") across every target.
+# Zig 0.17.1 and host tools resolve the SDK cleanly without ambient SDKROOT.
+# Set SMTHRS_KEEP_SDKROOT=1 to opt out.
+if [ "${SMTHRS_KEEP_SDKROOT:-0}" != "1" ]; then
+  unset SDKROOT
+fi
 
 if [ -n "${SMTHRS_BIN:-}" ] && [ -x "$SMTHRS_BIN" ]; then
   exec "$SMTHRS_BIN" "$@"

@@ -1,0 +1,45 @@
+// Multi-AI Panel Review & Changeset Impact Artifact workflow in VibeLang.
+// Runs deterministic static preflight gates, computes Bazel-affected Smithers
+// targets and formal proof/memory impact, and emits a structured changeset
+// review artifact ready for multi-model panel consolidation (Neon/Fable/Astra).
+import { Flow } from "@smthrs/flow"
+import { Node } from "@smthrs/plan"
+import { CiJob } from "@smthrs/sandbox"
+import { Schema } from "effect"
+
+const deterministicPreflight = CiJob.make("panel-review-preflight", {
+  steps: [
+    { name: "review-gates-json", run: "python3 scripts/check-review-gates.py --stats --json-out .smithers/reports/review-gates-latest.json", timeoutSeconds: 180 },
+    { name: "memory-tigerstyle-cabi-lean-smt", run: "python3 scripts/check-tigerstyle.py --stats && python3 scripts/check-memory-audit.py --stats && python3 scripts/check-c-abi-parity.py --stats && python3 scripts/check-lean-hygiene.py --stats && python3 verify/smt/run_smt_suite.py --check-pins", timeoutSeconds: 240 }
+  ]
+})
+
+const impactAndArtifact = CiJob.make("panel-review-impact-artifact", {
+  needs: ["panel-review-preflight"],
+  steps: [
+    { name: "affected-targets-plan", run: "scripts/smthrs affected test --plan --format json > .smithers/reports/affected-plan.json || true", timeoutSeconds: 180 },
+    { name: "self-improve-and-eval-check", run: "node .smithers/vibelang/compiled/self-improve-cli.js --check && node evals/run-smthrs-evals.mjs --compare", timeoutSeconds: 240 }
+  ]
+})
+
+export default Flow.make("panel-review", {
+  description: "Run deterministic consensus, memory, formal-proof, and affected-target preflight checks to build a structured changeset review artifact for multi-AI panel review.",
+  capabilities: ["sandbox:job"],
+  modelInvocable: true,
+  payload: {
+    run: Schema.String,
+    repo: Schema.String,
+    sha: Schema.String,
+    ref: Schema.String,
+    event: Schema.String
+  },
+  success: Schema.Struct({
+    deterministicPreflight: CiJob.Result,
+    impactAndArtifact: CiJob.Result
+  }),
+  body: (run) =>
+    Node.all({
+      deterministicPreflight: deterministicPreflight.call(run),
+      impactAndArtifact: impactAndArtifact.call(run)
+    })
+})

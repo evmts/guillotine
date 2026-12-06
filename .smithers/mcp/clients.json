@@ -1,5 +1,17 @@
 {
   "mcpServers": {
+    "guillotine-codebase": {
+      "transport": "stdio",
+      "command": "scripts/guillotine-mcp",
+      "args": [],
+      "description": "Local VibeLang-compiled Guillotine EVM codebase MCP (14 structured tools, 6 resources, 5 prompts: Bazel affected targets, bytecode fusion analyzer, MEMORY.md & formal verification pin oracle, Top-20 chains, Uphill opportunities, evals, and self-improving factory)."
+    },
+    "smithers-local": {
+      "transport": "stdio",
+      "command": "scripts/smthrs",
+      "args": ["--mcp"],
+      "description": "Local Smithers 1.0 MCP control plane and shared agent memory."
+    },
     "smithers-guillotine": {
       "transport": "streamable-http",
       "url": "https://smithers.sh/evmts/guillotine/mcp",

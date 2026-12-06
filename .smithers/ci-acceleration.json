@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "repository": "evmts/guillotine",
+  "recordedAt": "2026-12-06",
+  "summary": {
+    "targetCount": 98,
+    "vibelangWorkflows": 13,
+    "evalSuites": 5,
+    "mcpTools": 14,
+    "reviewGates": 6,
+    "factoryHealthScore": 100
+  },
+  "beforeAfter": [
+    {
+      "metric": "Smithers local cacheability on macOS (scripts/smthrs)",
+      "before": "0% (SDKROOT=$(xcrun --show-sdk-path) forced cacheable: false on 100% of targets)",
+      "after": "100% (scripts/smthrs unsets SDKROOT unless SMTHRS_KEEP_SDKROOT=1; 28/28 cacheable targets HIT)",
+      "speedup": "0% -> 100% cache hit rate"
+    },
+    {
+      "metric": "Fast static + hygiene + factory + VibeLang + MCP gate suite (//.smithers:fast-check, 16 suites / 29 DAG nodes)",
+      "before": "40.92s cold wall (uncached every run before SDKROOT fix)",
+      "after": "0.88s warm execution (5.93s warm CLI wall, 28/28 HIT, 0 ran)",
+      "speedup": "36x warm execution / 6.9x CLI wall"
+    },
+    {
+      "metric": "zig-core-sources reverse dependency blast radius",
+      "before": "Leaked into lean-hygiene, c-abi-parity, cargo-test, wiki-check, test-foundry-link, zig-fmt, zig-ast-check",
+      "after": "39 core dependents; lean-hygiene, c-abi-parity, cargo-test, wiki-check, test-foundry-link, zig-fmt, and zig-ast-check cleanly decoupled",
+      "speedup": "Zero spurious invalidations across 7 independent subsystems"
+    },
+    {
+      "metric": "Opcode differential test granularity in Smithers graph",
+      "before": "1 monolithic //.smithers:test-opcodes target",
+      "after": "5 parallel cacheable shards (core, stack_system, forks, gas, regressions) + //.smithers:opcodes-sharded suite",
+      "speedup": "Up to 5x parallel shard wall-time reduction and shard-local cache reuse"
+    },
+    {
+      "metric": "Cross-language Rust crate test isolation",
+      "before": "cargo-test depended on zigCoreSources (invalidated on every Zig edit)",
+      "after": "cargo-test depends strictly on rust-crate-sources (rdeps = 1: only lib/ark and lib/foundry-compilers)",
+      "speedup": "100% skipped on Zig-only changes"
+    }
+  ],
+  "codeReviewIssuesPrevented": [
+    {
+      "id": "fuzz_allocator_safety",
+      "issueClass": "Fuzzers using std.testing.allocator panic or deadlock under multi-threaded fuzz-campaign / LLVM libFuzzer",
+      "repoEvidence": "Recent fuzz-campaign fixes migrating fuzz targets to fuzz_alloc.get() for ReleaseSafe/ReleaseFast multi-threaded campaigns",
+      "gate": "scripts/check-review-gates.py (gate 1/6)",
+      "command": "python3 scripts/check-review-gates.py --stats",
+      "costMs": 80,
+      "negativeProof": "scripts/test_check_review_gates.py::TestReviewGates::test_fuzz_allocator_gate_rejects_testing_allocator",
+      "smithersTarget": "//.smithers:review-gates"
+    },
+    {
+      "id": "chain_pattern_conformance",
+      "issueClass": "Incomplete multi-chain EVM adapters missing README.md, mod.zig, host.zig, inline tests, or shipping error.NotImplemented / catch {} stubs",
+      "repoEvidence": "Top-20 EVM chain onboarding sprint (src/chains/*); caught missing src/chains/avalanche/README.md immediately on first run",
+      "gate": "scripts/check-review-gates.py (gate 2/6)",
+      "command": "python3 scripts/check-review-gates.py --stats",
+      "costMs": 60,
+      "negativeProof": "scripts/test_check_review_gates.py::TestReviewGates::test_chain_pattern_gate_rejects_stub_and_missing_readme",
+      "smithersTarget": "//.smithers:review-gates"
+    },
+    {
+      "id": "workflow_security_and_cache",
+      "issueClass": "CI workflows leaking SMITHERS_CACHE_WRITE_TOKEN to PRs, omitting persist-credentials: false or concurrency:, or re-introducing macOS SDKROOT cache-buster in scripts/smthrs",
+      "repoEvidence": "Trust boundary hardening for build.smithers.sh plus macOS SDKROOT cache poisoning fix in scripts/smthrs",
+      "gate": "scripts/check-review-gates.py (gate 3/6)",
+      "command": "python3 scripts/check-review-gates.py --stats",
+      "costMs": 40,
+      "negativeProof": "scripts/test_check_review_gates.py::TestReviewGates::test_workflow_security_gate_rejects_sdkroot_and_pr_token",
+      "smithersTarget": "//.smithers:review-gates"
+    },
+    {
+      "id": "handler_sync_and_asm_audit",
+      "issueClass": "Hot opcode handlers introducing forbidden std.debug.print, std.debug.assert, or error.NotImplemented stubs, or dropping scripts/audit-handler-asm.py",
+      "repoEvidence": "Hot-path handler assembly optimization sprints and CLAUDE.md zero-tolerance mission-critical rules",
+      "gate": "scripts/check-review-gates.py (gate 4/6)",
+      "command": "python3 scripts/check-review-gates.py --stats",
+      "costMs": 45,
+      "negativeProof": "scripts/test_check_review_gates.py::TestReviewGates::test_handler_gate_rejects_debug_print",
+      "smithersTarget": "//.smithers:review-gates"
+    },
+    {
+      "id": "vibelang_and_factory_quickjs",
+      "issueClass": "VibeLang workflows importing Node-only modules forbidden in QuickJS, mismatched Flow.make tags, missing literal description metadata, or broken FACTORY.ts triggers",
+      "repoEvidence": "13 VibeLang workflow migration (.smithers/workflows/*.vibe) and Smithers 1.0 factory projection constraints",
+      "gate": "scripts/check-review-gates.py (gate 5/6) + .smithers/vibelang/check-vibe.mjs",
+      "command": "node .smithers/vibelang/check-vibe.mjs --check",
+      "costMs": 120,
+      "negativeProof": "scripts/test_check_review_gates.py::TestReviewGates::test_vibelang_gate_rejects_node_import",
+      "smithersTarget": "//.smithers:vibelang-check"
+    },
+    {
+      "id": "eval_baseline_parity",
+      "issueClass": "Adding a Smithers eval suite without a committed baseline or referencing a missing eval checker script",
+      "repoEvidence": "5 native Smithers eval suites (evals/*.eval.ts) + 6 DevX agent eval cases (evals/suite.jsonl)",
+      "gate": "scripts/check-review-gates.py (gate 6/6) + evals/run-smthrs-evals.mjs --compare",
+      "command": "node evals/run-smthrs-evals.mjs --compare",
+      "costMs": 30,
+      "negativeProof": "scripts/test_check_review_gates.py::TestReviewGates::test_eval_parity_gate_rejects_missing_baseline",
+      "smithersTarget": "//evals:smthrs-evals"
+    }
+  ]
+}

@@ -1,4 +1,6 @@
 /cache/
 /node_modules/
+/package-lock.json
 /.auth/
+/.vibe-sidecars/
 /reports/wiki-feed.json

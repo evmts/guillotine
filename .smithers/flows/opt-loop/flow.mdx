@@ -1,0 +1,15 @@
+---
+description: Bounded optimization hill-climb loop with statistical A/B microarch gating and cross-architecture fan-out verification.
+capabilities: ["fs:read:**", "fs:write:src/**", "fs:write:bench/**", "proc:spawn:jj --no-pager *", "proc:spawn:bash scripts/agent-env.sh *", "proc:spawn:python3 *", "proc:spawn:node *"]
+model: sol
+budget:
+  tokens: 100000
+  milliseconds: 3600000
+---
+
+Work from repository root using `jj --no-pager`. Follow `.smithers/prompts/opt-loop.md`.
+
+1. Capture a same-machine baseline before editing (`zig build bench-microarch-build` + `scripts/arch-profile.py static`).
+2. Keep every candidate edit small, single-concern, and verified with `zig build check && zig build && zig build test-opcodes`.
+3. Gate candidate vs baseline with `python3 scripts/arch-profile.py compare` and cross-arch fan-out (`node scripts/fanout-bench.mjs --hosts local,best-remote --dry-run`).
+4. Revert any optimization that introduces consensus divergence, spills, or unconfirmed variance.

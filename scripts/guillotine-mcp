@@ -1,0 +1,11 @@
+#!/bin/sh
+# Launch Guillotine's VibeLang-compiled Codebase Agent MCP server over stdio.
+# Usage:
+#   scripts/guillotine-mcp [--root <repo-root>]
+# Register with Claude Code / Codex / Antigravity / Cursor:
+#   claude mcp add guillotine-codebase -- "$(pwd)/scripts/guillotine-mcp"
+#   codex mcp add guillotine-codebase -- "$(pwd)/scripts/guillotine-mcp"
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec node "$root/.smithers/mcp/compiled/mcp/server.js" --root "$root" "$@"

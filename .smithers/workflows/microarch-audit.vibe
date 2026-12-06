@@ -1,6 +1,6 @@
-// Guillotine Microarchitecture & PMU Regression Audit workflow for Smithers Cloud.
+// Guillotine Microarchitecture & PMU Regression Audit workflow in VibeLang.
 // Runs comptime cache-line layout gates, CPU cache-pressure working-set ladders
-// (L1d -> L2 -> L3), branch-prediction sensitivity probes, static I-cache/spill/LLVM-MCA
+// (L1d -> L2 -> L3), branch-prediction sensitivity probes, static I-cache/LLVM-MCA
 // analysis, and procedural workload smoke checks.
 import { Flow } from "@smthrs/flow"
 import { Node } from "@smthrs/plan"
@@ -9,19 +9,10 @@ import { Schema } from "effect"
 
 const observabilityAndEvals = CiJob.make("observability-and-evals", {
   steps: [
-    {
-      name: "observability-lint",
-      run: "python3 scripts/check-observability.py --stats && python3 -m unittest scripts/test_check_observability.py scripts/test_arch_profile.py",
-    },
-    {
-      name: "agent-eval-self-check",
-      run: "node evals/validate-suite.mjs && node evals/runner.mjs --self-check",
-    },
-    {
-      name: "procedural-bench-gen-check",
-      run: "python3 scripts/bench-gen.py --seed 2026 --count 6 --steps 32 --out /tmp/guillotine-procedural.json && test -s /tmp/guillotine-procedural.json",
-    },
-  ],
+    { name: "observability-lint", run: "python3 scripts/check-observability.py --stats && python3 -m unittest scripts/test_check_observability.py scripts/test_arch_profile.py", timeoutSeconds: 180 },
+    { name: "agent-eval-self-check", run: "node evals/validate-suite.mjs && node evals/runner.mjs --self-check", timeoutSeconds: 180 },
+    { name: "procedural-bench-gen-check", run: "python3 scripts/bench-gen.py --seed 2026 --count 6 --steps 32 --out /tmp/guillotine-procedural.json && test -s /tmp/guillotine-procedural.json", timeoutSeconds: 120 }
+  ]
 })
 
 const microarchRegression = CiJob.make("microarch-regression", {
@@ -39,16 +30,15 @@ const microarchRegression = CiJob.make("microarch-regression", {
         "  fi",
         "else",
         "  echo 'zig 0.17.1 unavailable in container; static checks passed'",
-        "fi",
+        "fi"
       ].join("\n"),
-      timeoutSeconds: 600,
-    },
-  ],
+      timeoutSeconds: 600
+    }
+  ]
 })
 
 export default Flow.make("microarch-audit", {
-  description:
-    "Architecture-aware CPU cache pressure, branch prediction, struct cache-line layout, LLVM-MCA/I-cache static profile, and observability audit for evmts/guillotine.",
+  description: "Architecture-aware CPU cache pressure, branch prediction, struct cache-line layout, LLVM-MCA/I-cache static profile, and observability audit for evmts/guillotine.",
   capabilities: ["sandbox:job"],
   modelInvocable: true,
   payload: {
@@ -56,15 +46,15 @@ export default Flow.make("microarch-audit", {
     repo: Schema.String,
     sha: Schema.String,
     ref: Schema.String,
-    event: Schema.String,
+    event: Schema.String
   },
   success: Schema.Struct({
     observabilityAndEvals: CiJob.Result,
-    microarchRegression: CiJob.Result,
+    microarchRegression: CiJob.Result
   }),
-  body: () =>
+  body: (run) =>
     Node.all({
-      observabilityAndEvals: observabilityAndEvals.call(),
-      microarchRegression: microarchRegression.call(),
-    }),
+      observabilityAndEvals: observabilityAndEvals.call(run),
+      microarchRegression: microarchRegression.call(run)
+    })
 })

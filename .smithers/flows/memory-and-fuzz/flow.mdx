@@ -1,0 +1,16 @@
+---
+description: Audit Zig and Rust FFI memory safety against MEMORY.md, enforce fuzz_alloc discipline, and run bounded ReleaseSafe fuzz campaigns.
+capabilities: ["fs:read:**", "proc:spawn:jj --no-pager *", "proc:spawn:zig build *", "proc:spawn:python3 *", "proc:spawn:cargo test *"]
+model: sol
+budget:
+  tokens: 80000
+  milliseconds: 2400000
+---
+
+Work from repository root using `jj --no-pager`. Crashes are severe security bugs.
+
+1. Run `python3 scripts/check-memory-audit.py --self-test && python3 -m unittest scripts/test_check_memory_audit.py && python3 scripts/check-memory-audit.py --stats`.
+2. Run `python3 scripts/check-tigerstyle.py --stats && python3 scripts/check-review-gates.py --stats`.
+3. Verify Rust FFI crates build and pass with `RUSTFLAGS="-D warnings" cargo test --locked`.
+4. Run `zig build test-fuzz -Doptimize=ReleaseFast` and a bounded `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=15`.
+5. For any crash artifact under `.fuzz-crashes/`, first fix boundary validation so the EVM returns a typed error, then add a permanent unit regression test and update `MEMORY.md` if allocations changed.

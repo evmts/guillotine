@@ -18,6 +18,28 @@ const generated = [
   "**/.lake/**"
 ]
 
+// Exact Zig files checked by `zig fmt --check src/ build.zig bench/` (decoupled from lib/, specs/, fixtures/).
+const zigFmtSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//build.zig"),
+    S.glob("//src/**/*.zig", { exclude: generated }),
+    S.glob("//bench/**/*.zig", { exclude: [...generated, "//bench/compare/engines/**"] })
+  ]
+})
+
+// Exact Zig files parsed by `zig ast-check` across src/, test/, bench/, verify/, and build.zig.
+const zigAstSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//build.zig"),
+    S.glob("//src/**/*.zig", { exclude: generated }),
+    S.glob("//test/**/*.zig", { exclude: generated }),
+    S.glob("//bench/**/*.zig", { exclude: [...generated, "//bench/compare/engines/**"] }),
+    S.glob("//verify/**/*.zig", { exclude: generated })
+  ]
+})
+
 // Core Zig + vendored Voltaire + Rust FFI crates compiled by `zig build`.
 const zigCoreSources = S.Filegroup({
   cwd: "//",
@@ -28,6 +50,109 @@ const zigCoreSources = S.Filegroup({
     S.file("//Cargo.lock"),
     S.glob("//src/**", { exclude: generated }),
     S.glob("//lib/**", { exclude: generated })
+  ]
+})
+
+// Rust workspace crates only (`Cargo.toml` members = lib/ark, lib/foundry-compilers).
+// Editing Zig files never invalidates `cargo-test`.
+const rustCrateSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//Cargo.toml"),
+    S.file("//Cargo.lock"),
+    S.glob("//lib/ark/**", { exclude: generated }),
+    S.glob("//lib/foundry-compilers/**", { exclude: generated })
+  ]
+})
+
+// Exact C ABI & EVMC boundary files audited by `scripts/check-c-abi-parity.py`.
+const cApiSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//src/evm_c_api.zig"),
+    S.file("//src/evm_c_api_block.zig"),
+    S.file("//src/bytecode/bytecode_c.zig"),
+    S.file("//src/evmc_c_api.zig"),
+    S.file("//sdks/c/include/guillotine.h"),
+    S.file("//sdks/c/include/evmc_guillotine.h")
+  ]
+})
+
+// Pure Lean 4 + Zean proof tree (decoupled from Zig/Rust for fast `lean-hygiene`).
+const leanSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//zean.json"),
+    S.file("//zean.outputs.json"),
+    S.glob("//verify/lean/**", { exclude: generated })
+  ]
+})
+
+// SMT-LIB2 suite and pinned Zig source subtrees.
+const smtSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.glob("//verify/smt/**", { exclude: generated }),
+    S.glob("//src/**/*.zig", { exclude: generated }),
+    S.glob("//lib/voltaire/src/crypto/**/*.zig", { exclude: generated }),
+    S.glob("//lib/voltaire/src/precompiles/**/*.zig", { exclude: generated })
+  ]
+})
+
+// Memory safety audit registry + audited Zig/Rust trees.
+const memoryAuditSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//MEMORY.md"),
+    S.file("//scripts/check-memory-audit.py"),
+    S.file("//scripts/test_check_memory_audit.py"),
+    S.glob("//src/**/*.zig", { exclude: generated }),
+    S.glob("//lib/ark/src/**/*.rs", { exclude: generated }),
+    S.glob("//lib/foundry-compilers/src/**/*.rs", { exclude: generated })
+  ]
+})
+
+// Multi-chain EVM subsystem closure (`src/chains/`, fan-out manifest, chain fuzzers).
+const chainsSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//build.zig"),
+    S.file("//src/chains_package.zig"),
+    S.file("//scripts/chains-fanout.mjs"),
+    S.glob("//src/chains/**", { exclude: generated }),
+    S.glob("//test/fuzz/chains/**", { exclude: generated })
+  ]
+})
+
+// Layer 2 (Base, OP Stack, Arbitrum) subsystem closure.
+const layer2Sources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//build.zig"),
+    S.file("//src/layer2_package.zig"),
+    S.glob("//src/layer2/**", { exclude: generated }),
+    S.file("//test/fuzz/layer2_fuzz.zig"),
+    S.file("//test/fuzz/base_native_fuzz.zig")
+  ]
+})
+
+// Native JIT compiler subsystem closure.
+const jitSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//build.zig"),
+    S.glob("//src/jit/**", { exclude: generated }),
+    S.glob("//test/jit/**", { exclude: generated })
+  ]
+})
+
+// Foundry Linux archive linking regression closure (#815).
+const foundryLinkSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//lib/foundry.zig"),
+    S.file("//.smithers/tests/foundry-link.test.mjs"),
+    S.file("//.smithers/tests/foundry-config.zig")
   ]
 })
 
@@ -157,7 +282,43 @@ const uphillSources = S.Filegroup({
 
 // Factory declarations, flows, workflows, playground, and tests (excluding caches/reports).
 const factorySources = S.Filegroup({
-  srcs: [S.glob("**", { exclude: ["cache/**", "reports/**", "node_modules/**"] })]
+  srcs: [S.glob("**", { exclude: ["cache/**", "reports/**", "node_modules/**", ".vibe-sidecars/**"] })]
+})
+
+// Deterministic review-gate linter and negative-proof unit test closure (root-owned inputs).
+// Cross-package .smithers and //evals inputs are wired by target dependency on `reviewGates`.
+const reviewGatesSources = S.Filegroup({
+  cwd: "//",
+  srcs: [
+    S.file("//scripts/check-review-gates.py"),
+    S.file("//scripts/test_check_review_gates.py"),
+    S.file("//scripts/smthrs"),
+    S.file("//scripts/audit-handler-asm.py"),
+    S.file("//.smithers/FACTORY.ts"),
+    S.glob("//.github/workflows/*.yml"),
+    S.glob("//src/instructions/handlers_*.zig", { exclude: generated }),
+    S.glob("//src/chains/**", { exclude: generated }),
+    S.glob("//test/fuzz/**/*.zig", { exclude: generated })
+  ]
+})
+
+// VibeLang workflow, self-improve engine, and compiled artifact drift closure.
+const vibelangSources = S.Filegroup({
+  srcs: [
+    S.file("vibe.config.json"),
+    S.glob("workflows/*.vibe"),
+    S.glob("vibelang/**"),
+    S.glob("mcp/**")
+  ]
+})
+
+// VibeLang Guillotine Codebase Agent MCP server and stdio test closure.
+const mcpSources = S.Filegroup({
+  srcs: [
+    S.file("tests/mcp-server.test.mjs"),
+    S.glob("mcp/**"),
+    S.glob("vibelang/**")
+  ]
 })
 
 const env = {
@@ -215,9 +376,253 @@ const benchBuild = S.Shell.Build({
   outDirs: ["//zig-out/smithers"]
 })
 
+const opcodeShard = (suite: "core" | "stack_system" | "forks" | "gas" | "regressions") =>
+  S.Shell.Test({
+    ...zigCommon,
+    summary: `Opcode differential shard: ${suite}`,
+    args: ["build", "test-opcodes", `-Dopcode-suite=${suite}`],
+    data: [zigTestSources, build]
+  })
+
+const zigFmt = S.Shell.Test({
+  summary: "Canonical Zig formatting (src/, build.zig, bench/)",
+  bin: S.Host.bin("zig"),
+  args: ["fmt", "--check", "src/", "build.zig", "bench/"],
+  env,
+  sandbox: "none",
+  timeout: "5m",
+  data: [zigFmtSources]
+})
+
+const zigAstCheck = S.Shell.Test({
+  summary: "Parallel zig ast-check across src/, test/, bench/, verify/, and build.zig",
+  bin: S.Host.bin("sh"),
+  args: [
+    "-eu",
+    "-c",
+    "jobs=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4); find build.zig src test bench verify -name '*.zig' -not -path '*/.zig-cache/*' -not -path '*/zig-out/*' -not -path '*/zig-pkg/*' -not -path '*/engines/*' -print0 | xargs -0 -P \"$jobs\" -n 1 zig ast-check"
+  ],
+  tools: [S.Host.bin("zig")],
+  env,
+  sandbox: "none",
+  timeout: "5m",
+  data: [zigAstSources]
+})
+
+const tigerstyleCheck = S.Shell.Test({
+  summary: "TigerStyle safety and opcode-handler hook linter",
+  bin: S.Host.bin("sh"),
+  args: ["-eu", "-c", "python3 scripts/check-tigerstyle.py --stats && python3 -m unittest scripts/test_check_tigerstyle.py"],
+  tools: [S.Host.bin("python3")],
+  sandbox: "none",
+  timeout: "5m",
+  data: [
+    S.glob("//src/**/*.zig", { exclude: generated }),
+    S.file("//scripts/check-tigerstyle.py"),
+    S.file("//scripts/test_check_tigerstyle.py")
+  ]
+})
+
+const memoryAudit = S.Shell.Test({
+  summary: "Verify 100% allocation/free coverage and proof tiers in MEMORY.md",
+  bin: S.Host.bin("sh"),
+  args: [
+    "-eu",
+    "-c",
+    "python3 scripts/check-memory-audit.py --self-test && python3 -m unittest scripts/test_check_memory_audit.py && python3 scripts/check-memory-audit.py --stats"
+  ],
+  tools: [S.Host.bin("python3")],
+  sandbox: "none",
+  timeout: "3m",
+  data: [memoryAuditSources]
+})
+
+const cAbiParity = S.Shell.Test({
+  summary: "C ABI header <-> Zig export parity check",
+  bin: S.Host.bin("sh"),
+  args: ["-eu", "-c", "python3 scripts/check-c-abi-parity.py --stats && python3 -m unittest scripts/test_check_c_abi_parity.py"],
+  tools: [S.Host.bin("python3")],
+  sandbox: "none",
+  timeout: "2m",
+  data: [cApiSources, S.file("//scripts/check-c-abi-parity.py"), S.file("//scripts/test_check_c_abi_parity.py")]
+})
+
+const leanHygiene = S.Shell.Test({
+  summary: "Lean 4 proof hygiene (zero sorry/admit/axiom/native_decide)",
+  bin: S.Host.bin("sh"),
+  args: [
+    "-eu",
+    "-c",
+    "python3 scripts/check-lean-hygiene.py --stats && python3 -m unittest scripts/test_check_lean_hygiene.py"
+  ],
+  tools: [S.Host.bin("python3")],
+  sandbox: "none",
+  timeout: "2m",
+  data: [
+    leanSources,
+    S.file("//scripts/check-lean-hygiene.py"),
+    S.file("//scripts/test_check_lean_hygiene.py")
+  ]
+})
+
+const smtPinCheck = S.Shell.Test({
+  summary: "Solver-free SMT model_pins.json and opcode table audit",
+  bin: S.Host.bin("python3"),
+  args: ["verify/smt/run_smt_suite.py", "--check-pins"],
+  sandbox: "none",
+  timeout: "2m",
+  data: [smtSources]
+})
+
+const unitTestInventory = S.Shell.Test({
+  summary: "Verify every src/**/*.zig test file is imported or accounted for",
+  bin: S.Host.bin("sh"),
+  args: [
+    "-eu",
+    "-c",
+    "python3 scripts/check-unit-test-inventory.py --self-test && python3 scripts/check-unit-test-inventory.py"
+  ],
+  tools: [S.Host.bin("python3")],
+  sandbox: "none",
+  timeout: "5m",
+  data: [
+    S.glob("//src/**/*.zig", { exclude: generated }),
+    S.file("//build.zig"),
+    S.file("//scripts/check-unit-test-inventory.py")
+  ]
+})
+
+const testInventory = S.Shell.Test({
+  summary: "Verify zero orphan test/**/*.zig files outside the build graph",
+  bin: S.Host.bin("sh"),
+  args: ["-eu", "-c", "python3 scripts/check-test-inventory.py --stats && python3 -m unittest scripts/test_check_test_inventory.py"],
+  tools: [S.Host.bin("python3")],
+  sandbox: "none",
+  timeout: "2m",
+  data: [
+    S.glob("//test/**/*.zig", { exclude: generated }),
+    S.file("//build.zig"),
+    S.file("//scripts/check-test-inventory.py"),
+    S.file("//scripts/test_check_test_inventory.py")
+  ]
+})
+
+const checkObservability = S.Shell.Test({
+  summary: "Agent DevX, microarch guard, workflow security, and CLAUDE.md command-drift linter",
+  bin: S.Host.bin("python3"),
+  args: ["scripts/check-observability.py", "--stats"],
+  sandbox: "none",
+  timeout: "2m",
+  data: [
+    S.file("//scripts/check-observability.py"),
+    S.file("//bench/microarch_bench.zig"),
+    S.file("//CLAUDE.md"),
+    S.file("//.smithers/WORKSPACE.ts"),
+    S.file("//.smithers/PACKAGE.ts"),
+    S.glob("//.github/workflows/*.yml"),
+    S.glob("//src/**/*.zig", { exclude: generated })
+  ]
+})
+
+const evalParityFiles = [
+  S.file("//evals/suite.jsonl"),
+  S.file("//evals/agent-mcp.eval.ts"),
+  S.file("//evals/agent-mcp.baseline.json"),
+  S.file("//evals/factory-workflows.eval.ts"),
+  S.file("//evals/factory-workflows.baseline.json"),
+  S.file("//evals/incremental-graph.eval.ts"),
+  S.file("//evals/incremental-graph.baseline.json"),
+  S.file("//evals/review-gates.eval.ts"),
+  S.file("//evals/review-gates.baseline.json"),
+  S.file("//evals/self-improve.eval.ts"),
+  S.file("//evals/self-improve.baseline.json")
+]
+
+const reviewGates = S.Shell.Test({
+  summary: "Deterministic review-gate linters (fuzz allocators, chain parity, workflow/cache security, VibeLang & evals) + negative proofs",
+  bin: S.Host.bin("sh"),
+  args: ["-eu", "-c", "python3 scripts/check-review-gates.py --stats && python3 -m unittest scripts/test_check_review_gates.py"],
+  tools: [S.Host.bin("python3")],
+  sandbox: "none",
+  timeout: "2m",
+  data: [reviewGatesSources, vibelangSources, ...evalParityFiles]
+})
+
+const vibelangCheck = S.Shell.Test({
+  summary: "VibeLang typecheck, QuickJS workflow audit, and compiled/ artifact drift check",
+  bin: S.Host.bin("node"),
+  args: [".smithers/vibelang/check-vibe.mjs", "--check"],
+  sandbox: "none",
+  timeout: "3m",
+  data: [vibelangSources]
+})
+
+const testMcp = S.Shell.Test({
+  summary: "VibeLang Guillotine Codebase Agent MCP server stdio protocol and 14-tool smoke tests",
+  bin: S.Host.bin("node"),
+  args: ["--test", ".smithers/tests/mcp-server.test.mjs"],
+  tools: [S.Host.bin("python3"), S.Host.bin("sh")],
+  sandbox: "none",
+  timeout: "2m",
+  data: [mcpSources, S.file("//scripts/guillotine-mcp")]
+})
+
+const selfImproveCheck = S.Shell.Test({
+  summary: "VibeLang self-improving factory analyzer health & telemetry check",
+  bin: S.Host.bin("node"),
+  args: [".smithers/vibelang/compiled/self-improve-cli.js", "--check"],
+  sandbox: "none",
+  timeout: "2m",
+  data: [vibelangSources, reviewGatesSources, ...evalParityFiles]
+})
+
+const wikiCheck = S.Shell.Test({
+  summary: "Validate Engineering Wiki frontmatter, wikilinks, backlinks, and secret-leak guards",
+  bin: S.Host.bin("node"),
+  args: [".smithers/wiki/build-feed.mjs", "--check"],
+  sandbox: "none",
+  timeout: "5m",
+  data: [wikiSources]
+})
+
+const testFactoryFast = S.Shell.Test({
+  summary: "Fast pure-JS Smithers factory, auth, playground, wiki, and audit tests (no Zig spawn)",
+  bin: S.Host.bin("node"),
+  args: [
+    "--test",
+    ".smithers/tests/arbitrum-docs.test.mjs",
+    ".smithers/tests/audit-report.test.mjs",
+    ".smithers/tests/factory-projection.test.mjs",
+    ".smithers/tests/playground.test.mjs",
+    ".smithers/tests/smithers-auth.test.mjs",
+    ".smithers/tests/wiki-feed.test.mjs"
+  ],
+  sandbox: "none",
+  timeout: "2m",
+  data: [factorySources, wikiSources, docsSources]
+})
+
+const testOpcodesCore = opcodeShard("core")
+const testOpcodesStackSystem = opcodeShard("stack_system")
+const testOpcodesForks = opcodeShard("forks")
+const testOpcodesGas = opcodeShard("gas")
+const testOpcodesRegressions = opcodeShard("regressions")
+
 export const Package = S.Package({
+  defaultVisibility: "public",
   targets: {
+    "zig-fmt-sources": zigFmtSources,
+    "zig-ast-sources": zigAstSources,
     "zig-core-sources": zigCoreSources,
+    "rust-crate-sources": rustCrateSources,
+    "c-api-sources": cApiSources,
+    "lean-sources": leanSources,
+    "smt-sources": smtSources,
+    "memory-audit-sources": memoryAuditSources,
+    "chains-sources": chainsSources,
+    "layer2-sources": layer2Sources,
+    "jit-sources": jitSources,
+    "foundry-link-sources": foundryLinkSources,
     "zig-test-sources": zigTestSources,
     "bench-sources": benchSources,
     "evm2-benchmark-sources": evm2BenchmarkSources,
@@ -230,81 +635,48 @@ export const Package = S.Package({
     "wiki-sources": wikiSources,
     "uphill-sources": uphillSources,
     "factory-sources": factorySources,
+    "review-gates-sources": reviewGatesSources,
+    "vibelang-sources": vibelangSources,
+    "mcp-sources": mcpSources,
 
     // Factory projection checks
     "factory-write": S.FactoryProjection({ mode: "write" }),
     "factory-check": S.FactoryProjection({ mode: "check" }),
 
-    // Fast static hygiene checks
-    "zig-fmt": S.Shell.Test({
-      bin: S.Host.bin("zig"),
-      args: ["fmt", "--check", "src/", "build.zig", "bench/"],
-      env,
-      sandbox: "none",
-      timeout: "5m",
-      data: [zigCoreSources, benchSources]
-    }),
-    "zig-ast-check": S.Shell.Test({
-      bin: S.Host.bin("sh"),
-      args: [
-        "-eu",
-        "-c",
-        "find src test -name '*.zig' -print0 | xargs -0 -n 1 zig ast-check"
+    // Fast static hygiene checks (all individually cached on tight closures)
+    "zig-fmt": zigFmt,
+    "zig-ast-check": zigAstCheck,
+    "tigerstyle-check": tigerstyleCheck,
+    "memory-audit": memoryAudit,
+    "c-abi-parity": cAbiParity,
+    "lean-hygiene": leanHygiene,
+    "smt-pin-check": smtPinCheck,
+    "unit-test-inventory": unitTestInventory,
+    "test-inventory": testInventory,
+    "review-gates": reviewGates,
+    "vibelang-check": vibelangCheck,
+    "test-mcp": testMcp,
+    "self-improve-check": selfImproveCheck,
+    "fast-check": S.Suite({
+      tests: [
+        zigFmt,
+        zigAstCheck,
+        tigerstyleCheck,
+        memoryAudit,
+        cAbiParity,
+        leanHygiene,
+        smtPinCheck,
+        unitTestInventory,
+        testInventory,
+        checkObservability,
+        reviewGates,
+        vibelangCheck,
+        testMcp,
+        selfImproveCheck,
+        wikiCheck,
+        testFactoryFast
       ],
-      tools: [S.Host.bin("zig")],
-      env,
-      sandbox: "none",
-      timeout: "10m",
-      data: [zigTestSources]
-    }),
-    "tigerstyle-check": S.Shell.Test({
-      bin: S.Host.bin("python3"),
-      args: ["scripts/check-tigerstyle.py", "--stats"],
-      sandbox: "none",
-      timeout: "5m",
-      data: [zigCoreSources, S.file("//scripts/check-tigerstyle.py")]
-    }),
-    "c-abi-parity": S.Shell.Test({
-      bin: S.Host.bin("python3"),
-      args: ["scripts/check-c-abi-parity.py", "--stats"],
-      sandbox: "none",
-      timeout: "2m",
-      data: [zigCoreSources, cSdkSources, S.file("//scripts/check-c-abi-parity.py")]
-    }),
-    "lean-hygiene": S.Shell.Test({
-      bin: S.Host.bin("sh"),
-      args: [
-        "-eu",
-        "-c",
-        "python3 scripts/check-lean-hygiene.py --stats && python3 -m unittest scripts/test_check_lean_hygiene.py"
-      ],
-      sandbox: "none",
-      timeout: "2m",
-      data: [
-        verifySources,
-        S.file("//scripts/check-lean-hygiene.py"),
-        S.file("//scripts/test_check_lean_hygiene.py")
-      ]
-    }),
-    "smt-pin-check": S.Shell.Test({
-      bin: S.Host.bin("python3"),
-      args: ["verify/smt/run_smt_suite.py", "--check-pins"],
-      sandbox: "none",
-      timeout: "2m",
-      data: [verifySources]
-    }),
-
-    "unit-test-inventory": S.Shell.Test({
-      bin: S.Host.bin("sh"),
-      args: [
-        "-eu",
-        "-c",
-        "python3 scripts/check-unit-test-inventory.py --self-test && python3 scripts/check-unit-test-inventory.py"
-      ],
-      tools: [S.Host.bin("python3")],
-      sandbox: "none",
-      timeout: "5m",
-      data: [zigTestSources, S.file("//scripts/check-unit-test-inventory.py")]
+      exclusive: true
     }),
 
     // Core build and FFI artifacts
@@ -312,24 +684,51 @@ export const Package = S.Package({
     "ffi-shared": ffiShared,
     "evmc-shared": evmcShared,
 
-    // Rust workspace tests
+    // Rust workspace tests (keyed strictly on Rust crate sources, never Zig!)
     "cargo-test": S.Shell.Test({
+      summary: "Rust workspace unit tests (lib/ark, lib/foundry-compilers)",
       bin: S.Host.bin("cargo"),
       args: ["test", "--locked"],
       tools: [S.Host.bin("rustc"), S.Host.bin("cc")],
       env,
       sandbox: "none",
       timeout: "30m",
-      data: [zigCoreSources]
+      data: [rustCrateSources]
     }),
 
-    // Self-contained Zig EVM suites
+    // Self-contained Zig EVM suites + parallel sharded opcode differential targets
     "test-unit": step("test-unit"),
     "test-opcodes": step("test-opcodes"),
+    "test-opcodes-core": testOpcodesCore,
+    "test-opcodes-stack-system": testOpcodesStackSystem,
+    "test-opcodes-forks": testOpcodesForks,
+    "test-opcodes-gas": testOpcodesGas,
+    "test-opcodes-regressions": testOpcodesRegressions,
+    "opcodes-sharded": S.Suite({
+      tests: [
+        testOpcodesCore,
+        testOpcodesStackSystem,
+        testOpcodesForks,
+        testOpcodesGas,
+        testOpcodesRegressions
+      ],
+      exclusive: true
+    }),
     "test-modexp": step("test-modexp"),
     "test-precompiles": step("test-precompiles"),
     "test-fusions": step("test-fusions"),
-    "test-layer2": step("test-layer2"),
+    "test-layer2": S.Shell.Test({
+      ...zigCommon,
+      summary: "Layer 2 (Base Bedrock-Denim, OP Stack, Arbitrum) unit & real-EVM host tests",
+      args: ["build", "test-layer2"],
+      data: [layer2Sources, zigCoreSources, build]
+    }),
+    "test-chains": S.Shell.Test({
+      ...zigCommon,
+      summary: "Multi-chain EVM framework & 20-chain unit and E2E host tests",
+      args: ["build", "test-chains"],
+      data: [chainsSources, zigCoreSources, build]
+    }),
     "test-bench": step("test-bench", benchSources),
     "test-evm2-bench": S.Shell.Test({
       bin: S.Host.bin("node"),
@@ -353,17 +752,24 @@ export const Package = S.Package({
       args: ["build", "test-fuzz", "-j1", "-Doptimize=ReleaseFast", "-Dstrip=true"],
       data: [zigTestSources, build]
     }),
-    "test-jit": step("test-jit", zigCoreSources, true),
+    "test-jit": S.Shell.Test({
+      ...zigCommon,
+      summary: "Native AArch64/x86_64 JIT compiler and Ski-Rental admission tests",
+      args: ["build", "test-jit"],
+      data: [jitSources, zigCoreSources, build],
+      exclusive: true
+    }),
 
     // SDK and FFI link tests
     "test-foundry-link": S.Shell.Test({
+      summary: "Foundry Linux archive regression (#815)",
       bin: S.Host.bin("node"),
       args: ["--test", ".smithers/tests/foundry-link.test.mjs"],
       tools: [S.Host.bin("zig")],
       env,
       sandbox: "none",
       timeout: "10m",
-      data: [zigCoreSources, factorySources]
+      data: [foundryLinkSources]
     }),
     "test-c-sdk": S.Shell.Test({
       bin: S.Host.bin("make"),
@@ -407,6 +813,7 @@ export const Package = S.Package({
     "test-lean-diff": step("test-lean-diff", verifySources, true),
 
     // Factory, wiki, auth, playground, and Lighthouse audit checks
+    "test-factory-fast": testFactoryFast,
     "test-factory": S.Shell.Test({
       bin: S.Host.bin("sh"),
       args: ["-eu", "-c", "node --test .smithers/tests/*.test.mjs"],
@@ -416,13 +823,7 @@ export const Package = S.Package({
       timeout: "10m",
       data: [factorySources, wikiSources, docsSources, uphillSources]
     }),
-    "wiki-check": S.Shell.Test({
-      bin: S.Host.bin("node"),
-      args: [".smithers/wiki/build-feed.mjs", "--check"],
-      sandbox: "none",
-      timeout: "5m",
-      data: [wikiSources, factorySources]
-    }),
+    "wiki-check": wikiCheck,
     "uphill-check": S.Shell.Test({
       bin: S.Host.bin("sh"),
       args: ["-eu", "-c", "PATH=\"$HOME/.uphill/bin:$HOME/.bun/bin:$PATH\" uphill check && PATH=\"$HOME/.uphill/bin:$HOME/.bun/bin:$PATH\" uphill --compact"],
@@ -488,21 +889,7 @@ export const Package = S.Package({
       outDirs: ["//zig-out/smithers"]
     }),
     "test-microarch": step("test-microarch", benchSources),
-    "check-observability": S.Shell.Test({
-      bin: S.Host.bin("python3"),
-      args: ["scripts/check-observability.py", "--stats"],
-      sandbox: "none",
-      timeout: "2m",
-      data: [
-        S.file("//scripts/check-observability.py"),
-        S.file("//bench/microarch_bench.zig"),
-        S.file("//CLAUDE.md"),
-        S.file("//.smithers/WORKSPACE.ts"),
-        S.file("//.smithers/PACKAGE.ts"),
-        S.glob("//.github/workflows/*.yml"),
-        S.glob("//src/**/*.zig", { exclude: generated })
-      ]
-    }),
+    "check-observability": checkObservability,
     "test-devx-scripts": S.Shell.Test({
       bin: S.Host.bin("python3"),
       args: ["-m", "unittest", "scripts/test_arch_profile.py", "scripts/test_check_observability.py"],

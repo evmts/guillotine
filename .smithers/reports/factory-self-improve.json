@@ -1,0 +1,52 @@
+{
+  "schemaVersion": "guillotine-factory-self-improve.v1",
+  "repository": "evmts/guillotine",
+  "factoryHealthScore": 100,
+  "metrics": {
+    "vibeWorkflowCount": 13,
+    "tsWorkflowCount": 0,
+    "smthrsEvalSuites": 5,
+    "smthrsEvalBaselines": 5,
+    "devxEvalCases": 6,
+    "mcpToolCount": 14,
+    "packageTargetCount": 132,
+    "shardedOpcodeTargets": 5,
+    "reviewGatePassed": true,
+    "reviewGateCount": 6,
+    "reviewGateIssues": 0,
+    "sdkrootCacheBusterFixed": true,
+    "uphillCompositeScore": 88,
+    "uphillWeakestCategory": "footprint",
+    "uphillWeakestScore": 48
+  },
+  "commitMix": {
+    "scanned": 17,
+    "fix": 2,
+    "perf": 9,
+    "feat": 3,
+    "docs": 1,
+    "verify": 1,
+    "refactor": 0,
+    "other": 1
+  },
+  "proposals": [
+    {
+      "id": "uphill-improve-footprint",
+      "priority": "P1",
+      "area": "uphill",
+      "title": "Raise Uphill footprint category from 48/100",
+      "evidence": "Top Uphill opportunity: safety/zig-assertion-density (+5 pts).",
+      "action": "Schedule focused decomposition/hardening pass targeting footprint while keeping all EEST and perf baselines green.",
+      "estimatedGain": 20
+    },
+    {
+      "id": "automate-perf-ablation-regression-gate",
+      "priority": "P2",
+      "area": "vibelang-workflow",
+      "title": "Run perf-ablation VibeLang workflow on every JIT/storage/crypto PR",
+      "evidence": "Recent jj history contains 9 perf commits out of 17 scanned commits.",
+      "action": "Keep `.smithers/workflows/perf-ablation.vibe` and `scripts/audit-handler-asm.py` wired into changeset review.",
+      "estimatedGain": 8
+    }
+  ]
+}

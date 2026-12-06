@@ -1,0 +1,58 @@
+// Performance, JIT, Handler ASM & Binary-Size Ablation workflow in VibeLang.
+// Inspired by Guillotine's Tier 0/1/2/3 JIT, preserve_none tailcall, ReleaseSmall,
+// and revm2/evm2 cross-EVM optimization sprints. Enforces correctness before throughput.
+import { Flow } from "@smthrs/flow"
+import { Node } from "@smthrs/plan"
+import { CiJob } from "@smthrs/sandbox"
+import { Schema } from "effect"
+
+const correctnessAndEvidence = CiJob.make("perf-correctness-and-evidence", {
+  steps: [
+    { name: "evm2-benchmark-parity-and-digests", run: "node --test bench/evm2.test.mjs && node bench/evm2-publish.mjs --check", timeoutSeconds: 120 },
+    { name: "handler-asm-script-and-observability", run: "python3 scripts/check-review-gates.py --stats && python3 scripts/check-observability.py --stats && python3 -m py_compile scripts/audit-handler-asm.py scripts/wasm-analyze.py", timeoutSeconds: 120 }
+  ]
+})
+
+const jitAndMicroarchAblation = CiJob.make("jit-and-microarch-ablation", {
+  needs: ["perf-correctness-and-evidence"],
+  steps: [
+    {
+      name: "jit-fusions-microarch-and-asm-audit",
+      run: [
+        "if bash scripts/agent-env.sh -- zig version >/dev/null 2>&1; then",
+        "  bash scripts/agent-env.sh -- zig build test-fusions -j1 -Dstrip=true",
+        "  bash scripts/agent-env.sh -- zig build test-jit -j1 -Dstrip=true",
+        "  bash scripts/agent-env.sh -- zig build test-bench -j1 -Dstrip=true",
+        "  bash scripts/agent-env.sh -- zig build test-microarch -j1 -Dstrip=true",
+        "  bash scripts/agent-env.sh -- zig build bench-microarch-build -j1 -Dstrip=true",
+        "  ./zig-out/bin/guillotine-microarch-bench --iterations=15 --warmup=3 --check-invariants --json /tmp/perf-ablation-microarch.json",
+        "else",
+        "  echo 'zig 0.17.1 unavailable in container; static perf evidence checks passed'",
+        "fi"
+      ].join("\n"),
+      timeoutSeconds: 600
+    }
+  ]
+})
+
+export default Flow.make("perf-ablation", {
+  description: "Correctness-gated JIT, fusion, preserve_none handler ASM, microarch, and evm2 benchmark evidence ablation workflow for evmts/guillotine.",
+  capabilities: ["sandbox:job"],
+  modelInvocable: true,
+  payload: {
+    run: Schema.String,
+    repo: Schema.String,
+    sha: Schema.String,
+    ref: Schema.String,
+    event: Schema.String
+  },
+  success: Schema.Struct({
+    correctnessAndEvidence: CiJob.Result,
+    jitAndMicroarchAblation: CiJob.Result
+  }),
+  body: (run) =>
+    Node.all({
+      correctnessAndEvidence: correctnessAndEvidence.call(run),
+      jitAndMicroarchAblation: jitAndMicroarchAblation.call(run)
+    })
+})

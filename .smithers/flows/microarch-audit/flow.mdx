@@ -1,0 +1,15 @@
+---
+description: Measure CPU cache pressure (L1d/L2/L3), branch misprediction penalties, I-cache/LLVM-MCA spills, and agent observability gates.
+capabilities: ["fs:read:**", "proc:spawn:bash scripts/agent-env.sh *", "proc:spawn:python3 *", "proc:spawn:node *"]
+model: sol
+budget:
+  tokens: 64000
+  milliseconds: 1800000
+---
+
+Work from repository root using `jj --no-pager`.
+
+1. Run `bash scripts/agent-env.sh --doctor` and `python3 scripts/check-observability.py --stats`.
+2. Run `node evals/validate-suite.mjs && node evals/runner.mjs --self-check`.
+3. Build and execute `zig build test-microarch && zig build bench-microarch-build` and compare against `bench/microarch_baselines/<arch>-<os>.json` using `python3 scripts/arch-profile.py compare`.
+4. Report exact cache-knee ratios, branchless invariant status, and static I-cache/spill counts.

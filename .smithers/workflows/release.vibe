@@ -1,4 +1,4 @@
-// Release readiness and docs verification workflow for Smithers Cloud.
+// Release readiness and docs verification workflow in VibeLang for Smithers Cloud.
 import { Flow } from "@smthrs/flow"
 import { Node } from "@smthrs/plan"
 import { CiJob } from "@smthrs/sandbox"
@@ -10,8 +10,8 @@ const readiness = CiJob.make("readiness", {
       name: "version-lockstep",
       run: "node -e 'const fs=require(\"fs\"); const zon=fs.readFileSync(\"build.zig.zon\",\"utf8\").match(/\\.version\\s*=\\s*\"([^\"]+)\"/)?.[1]; const pkg=JSON.parse(fs.readFileSync(\"sdks/typescript/package.json\",\"utf8\")).version; const ch=fs.readFileSync(\"CHANGELOG.md\",\"utf8\"); if(!zon||zon!==pkg||!ch.includes(\"## [\"+zon+\"]\")){console.error({zon,pkg}); process.exit(1)} console.log(\"version lockstep ok:\", zon)'"
     },
-    { name: "factory-and-evm2", run: "scripts/smthrs target //.smithers:factory-check && node bench/evm2-publish.mjs --check" },
-    { name: "wiki-and-audit", run: "node .smithers/wiki/build-feed.mjs --check && node .smithers/reports/audit.mjs --check" },
+    { name: "factory-vibe-review-and-evm2", run: "scripts/smthrs target //.smithers:factory-check && node .smithers/vibelang/check-vibe.mjs --check && python3 scripts/check-review-gates.py --stats && node bench/evm2-publish.mjs --check", timeoutSeconds: 180 },
+    { name: "wiki-and-audit", run: "node .smithers/wiki/build-feed.mjs --check && node .smithers/reports/audit.mjs --check", timeoutSeconds: 180 },
     { name: "docs-build", run: "cd docs && npm ci && npm run build && test -f dist/public/llms.txt && test -f dist/public/audit.html && test -f dist/public/wiki.html", timeoutSeconds: 300 }
   ]
 })
@@ -30,7 +30,7 @@ const packageCheck = CiJob.make("package-check", {
 })
 
 export default Flow.make("release", {
-  description: "Verify Guillotine release lockstep, Vocs documentation build, FFI + Node-API artifacts, and @tevm/guillotine tarball consumer smoke tests.",
+  description: "Verify Guillotine release lockstep, VibeLang factory integrity, Vocs documentation build, FFI + Node-API artifacts, and @tevm/guillotine tarball consumer smoke tests.",
   modelInvocable: false,
   payload: {
     run: Schema.String,

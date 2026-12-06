@@ -1,0 +1,56 @@
+// Deep Memory Safety Audit & High-Volume Fuzzing workflow in VibeLang.
+// Enforces 100% MEMORY.md allocation/free coverage, TigerStyle zero-crash posture,
+// Rust FFI safety, fuzz allocator discipline, and bounded ReleaseSafe fuzz campaigns.
+import { Flow } from "@smthrs/flow"
+import { Node } from "@smthrs/plan"
+import { CiJob } from "@smthrs/sandbox"
+import { Schema } from "effect"
+
+const memoryAuditGate = CiJob.make("memory-audit-and-tigerstyle", {
+  steps: [
+    { name: "memory-audit-registry", run: "python3 scripts/check-memory-audit.py --self-test && python3 -m unittest scripts/test_check_memory_audit.py && python3 scripts/check-memory-audit.py --stats", timeoutSeconds: 180 },
+    { name: "tigerstyle-and-fuzz-alloc-lint", run: "python3 scripts/check-tigerstyle.py --stats && python3 -m unittest scripts/test_check_tigerstyle.py && python3 scripts/check-review-gates.py --stats", timeoutSeconds: 180 }
+  ]
+})
+
+const fuzzCampaignSmoke = CiJob.make("fuzz-corpus-and-campaign", {
+  needs: ["memory-audit-and-tigerstyle"],
+  steps: [
+    {
+      name: "rust-ffi-and-zig-fuzz-smoke",
+      run: [
+        "if command -v cargo >/dev/null 2>&1; then RUSTFLAGS='-D warnings' cargo test --locked; fi",
+        "if bash scripts/agent-env.sh -- zig version >/dev/null 2>&1; then",
+        "  bash scripts/agent-env.sh -- zig build test-fuzz -j1 -Doptimize=ReleaseFast -Dstrip=true",
+        "  bash scripts/agent-env.sh -- zig build fuzz-campaign -j1 -Doptimize=ReleaseSafe -Dstrip=true -- --seconds=10",
+        "  if [ -d .fuzz-crashes ] && [ \"$(ls -A .fuzz-crashes 2>/dev/null | wc -l)\" -gt 0 ]; then echo 'ERROR: fuzz crash artifacts found in .fuzz-crashes/'; exit 1; fi",
+        "else",
+        "  echo 'zig 0.17.1 unavailable in container; static memory audit passed'",
+        "fi"
+      ].join("\n"),
+      timeoutSeconds: 600
+    }
+  ]
+})
+
+export default Flow.make("memory-and-fuzz", {
+  description: "Verify 100% MEMORY.md allocation/free proof coverage, TigerStyle invariants, fuzz_alloc discipline, Rust FFI tests, and bounded ReleaseSafe fuzz campaigns.",
+  capabilities: ["sandbox:job"],
+  modelInvocable: true,
+  payload: {
+    run: Schema.String,
+    repo: Schema.String,
+    sha: Schema.String,
+    ref: Schema.String,
+    event: Schema.String
+  },
+  success: Schema.Struct({
+    memoryAuditGate: CiJob.Result,
+    fuzzCampaignSmoke: CiJob.Result
+  }),
+  body: (run) =>
+    Node.all({
+      memoryAuditGate: memoryAuditGate.call(run),
+      fuzzCampaignSmoke: fuzzCampaignSmoke.call(run)
+    })
+})

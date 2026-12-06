@@ -1,0 +1,45 @@
+// Daily repository gardening workflow in VibeLang for Smithers Cloud.
+import { Flow } from "@smthrs/flow"
+import { Node } from "@smthrs/plan"
+import { CiJob } from "@smthrs/sandbox"
+import { Schema } from "effect"
+
+const promptCheck = CiJob.make("gardening-prompt", {
+  steps: [
+    { name: "verify-prompt", run: "test -s .smithers/prompts/gardening.md && head -n 5 .smithers/prompts/gardening.md" },
+    {
+      name: "verify-factory-vibe-and-wiki",
+      run: "node .smithers/vibelang/check-vibe.mjs --check && node .smithers/wiki/build-feed.mjs --check && node .smithers/docs/arbitrum-networks.mjs && node --test .smithers/tests/factory-projection.test.mjs .smithers/tests/wiki-feed.test.mjs .smithers/tests/arbitrum-docs.test.mjs .smithers/tests/smithers-auth.test.mjs .smithers/tests/mcp-server.test.mjs",
+      timeoutSeconds: 180
+    }
+  ]
+})
+
+const inventoryAndHygiene = CiJob.make("inventory-and-hygiene", {
+  steps: [
+    { name: "inventories-and-review-gates", run: "python3 scripts/check-unit-test-inventory.py && python3 scripts/check-test-inventory.py --stats && python3 scripts/check-review-gates.py --stats", timeoutSeconds: 180 },
+    { name: "evm2-report-and-zig-fmt", run: "node bench/evm2-publish.mjs --check && if bash scripts/agent-env.sh -- zig version >/dev/null 2>&1; then bash scripts/agent-env.sh -- zig fmt --check src/ build.zig bench/; else echo 'zig unavailable in container'; fi", timeoutSeconds: 180 }
+  ]
+})
+
+export default Flow.make("gardening", {
+  description: "Daily repository gardening for evmts/guillotine: prompt integrity, VibeLang/MCP/factory/wiki/arbitrum checks, review gates, test inventories, evm2 freshness, and Zig fmt.",
+  capabilities: ["sandbox:job"],
+  modelInvocable: true,
+  payload: {
+    run: Schema.String,
+    repo: Schema.String,
+    sha: Schema.String,
+    ref: Schema.String,
+    event: Schema.String
+  },
+  success: Schema.Struct({
+    promptCheck: CiJob.Result,
+    inventoryAndHygiene: CiJob.Result
+  }),
+  body: (run) =>
+    Node.all({
+      promptCheck: promptCheck.call(run),
+      inventoryAndHygiene: inventoryAndHygiene.call(run)
+    })
+})

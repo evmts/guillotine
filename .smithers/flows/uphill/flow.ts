@@ -10,6 +10,7 @@ const uphill = CiJob.make("uphill", {
 })
 
 export default Flow.make("uphill", {
+  description: "Score Guillotine safety, TigerStyle, modularity, formal verification, documentation, and factory health into a Lighthouse audit report.",
   payload: {
     run: Schema.String,
     repo: Schema.String,
