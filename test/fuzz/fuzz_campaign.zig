@@ -195,6 +195,11 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "chain_hyperevm_core_writer", .weight = 6, .max_len = 256, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmCoreWriterCodec },
     .{ .name = "chain_hyperevm_read_precompiles", .weight = 6, .max_len = 128, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmReadPrecompiles },
     .{ .name = "chain_hyperevm_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmHostAndProfileDifferential },
+    .{ .name = "chain_bsc_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.bsc_fuzz.fuzzBscHardforksAndSystemContracts },
+    .{ .name = "chain_bsc_header_rules", .weight = 5, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscHeaderRules },
+    .{ .name = "chain_bsc_fees_bep95", .weight = 5, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscFeeSettlementAndBep95 },
+    .{ .name = "chain_bsc_precompiles", .weight = 8, .max_len = 512, .func = chains_fuzz.bsc_fuzz.fuzzBscPrecompiles },
+    .{ .name = "chain_bsc_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.bsc_fuzz.fuzzBscHostAndProfileDifferential },
 };
 
 const MAX_BUF_LEN: usize = 1024;

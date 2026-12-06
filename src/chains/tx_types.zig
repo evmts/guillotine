@@ -35,6 +35,9 @@ pub const Block = struct {
     block_hashes: []const [32]u8 = &.{},
     /// Optional per-block base-fee sink override (e.g. Polygon BurntContract changes by block).
     base_fee_sink_override: ?BaseFeeSink = null,
+    /// Optional priority-fee recipient other than `coinbase` (e.g. BSC credits every
+    /// transaction fee to Parlia's `SystemAddress` while `COINBASE` stays the validator).
+    fee_recipient_override: ?Address = null,
 };
 
 /// Fee fields of a user transaction.

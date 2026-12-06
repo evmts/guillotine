@@ -172,9 +172,40 @@ else
 // Export BLS12-381 from crypto.zig
 pub const bls12_381 = Crypto.bls12_381;
 
+/// Ethereum consensus BLS signatures (min-pk, proof-of-possession) on `blst`.
+/// `wasm32` builds do not link `blst`: every decode there fails closed.
+pub const bls_signature = if (builtin.target.cpu.arch != .wasm32)
+    @import("bls_signature.zig")
+else
+    struct {
+        pub const Error = error{ InvalidPublicKey, InvalidSignature };
+        pub const PUBLIC_KEY_LENGTH = 48;
+        pub const SIGNATURE_LENGTH = 96;
+        pub const PublicKey = struct {
+            pub fn fromBytes(_: *const [PUBLIC_KEY_LENGTH]u8) Error!PublicKey {
+                return error.InvalidPublicKey;
+            }
+        };
+        pub const Signature = struct {
+            pub fn fromBytes(_: *const [SIGNATURE_LENGTH]u8) Error!Signature {
+                return error.InvalidSignature;
+            }
+            pub fn verify(_: *const Signature, _: *const PublicKey, _: []const u8) bool {
+                return false;
+            }
+            pub fn fastAggregateVerify(_: *const Signature, _: []const PublicKey, _: []const u8) bool {
+                return false;
+            }
+        };
+        pub fn aggregateSignatures(_: []const [SIGNATURE_LENGTH]u8) Error![SIGNATURE_LENGTH]u8 {
+            return error.InvalidSignature;
+        }
+    };
+
 test {
     _ = bn254;
     _ = bn254_arkworks;
     _ = kzg_trusted_setup;
     _ = kzg_setup;
+    _ = bls_signature;
 }

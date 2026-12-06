@@ -12,6 +12,7 @@ pub const registry = chains.registry;
 pub const polygon = chains.polygon;
 pub const hyperevm = chains.hyperevm;
 pub const avalanche = chains.avalanche;
+pub const bsc = chains.bsc;
 pub const ChainId = chains.ChainId;
 pub const ChainSpec = chains.ChainSpec;
 pub const ChainFamily = chains.ChainFamily;
@@ -25,6 +26,7 @@ pub const host_common = hosts.host_common;
 pub const PolygonHost = hosts.polygon.PolygonHost;
 pub const HyperEvmHost = hosts.hyperevm.HyperEvmHost;
 pub const AvalancheHost = hosts.avalanche.AvalancheHost;
+pub const BscHost = hosts.bsc.BscHost;
 
 test {
     _ = hosts;
@@ -43,4 +45,11 @@ test "chains_package re-exports HyperEvmHost and the HyperEvm chain spec" {
     try std.testing.expectEqual(@as(u64, 30_000_000), cfg.block_gas_limit);
     try std.testing.expectEqual(@as(usize, 28), cfg.precompile_overrides.len);
     try std.testing.expect(@hasDecl(HyperEvmHost(.mainnet, .V2, .optimized), "Spec"));
+}
+
+test "chains_package re-exports bsc and BscHost" {
+    const std = @import("std");
+    const cfg = comptime evm_profiles.buildEvmConfig(bsc.MAINNET_SPEC, .optimized);
+    try std.testing.expectEqual(@as(u64, 140_000_000), cfg.block_gas_limit);
+    try std.testing.expectEqual(@as(u64, 56), BscHost(.mainnet, .PASTEUR, .optimized).Spec.chain_id);
 }

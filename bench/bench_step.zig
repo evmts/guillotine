@@ -459,6 +459,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) ava_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const ava_bridge_step = b.step("bench-chain-avalanche-bridge", "Build libguillotine_avalanche_bench shared library for cross-EVM comparison");
     ava_bridge_step.dependOn(&b.addInstallArtifact(ava_bridge_lib, .{}).step);
+
+    const bsc_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/bsc/bench_bsc.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    bsc_bench_mod.addImport("evm", evm);
+    bsc_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        bsc_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const bsc_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-bsc",
+        .root_module = bsc_bench_mod,
+        .use_llvm = true,
+    });
+    bsc_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) bsc_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const bsc_bench_run = b.addRunArtifact(bsc_bench_exe);
+    bsc_bench_run.setCwd(repository);
+    bsc_bench_run.has_side_effects = true;
+    bsc_bench_run.addPassthruArgs();
+    const bsc_bench_step = b.step("bench-chain-bsc", "Run BNB Smart Chain multi-config benchmark (ReleaseFast)");
+    bsc_bench_step.dependOn(&bsc_bench_run.step);
+    chains_bench_step.dependOn(&bsc_bench_run.step);
+
+    const bsc_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/bsc/guillotine_bsc_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    bsc_bridge_mod.addImport("evm", evm);
+    bsc_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        bsc_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const bsc_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_bsc_bench",
+        .linkage = .dynamic,
+        .root_module = bsc_bridge_mod,
+        .use_llvm = true,
+    });
+    bsc_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) bsc_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const bsc_bridge_step = b.step("bench-chain-bsc-bridge", "Build libguillotine_bsc_bench shared library for cross-EVM comparison");
+    bsc_bridge_step.dependOn(&b.addInstallArtifact(bsc_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

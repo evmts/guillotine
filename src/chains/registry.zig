@@ -10,6 +10,7 @@ const chain_spec = @import("chain_spec.zig");
 const polygon = @import("polygon/mod.zig");
 const hyperevm = @import("hyperevm/mod.zig");
 const avalanche = @import("avalanche/mod.zig");
+const bsc = @import("bsc/mod.zig");
 
 pub const ChainSpec = chain_spec.ChainSpec;
 
@@ -26,6 +27,8 @@ pub const ChainId = enum {
     hyperevm_testnet,
     avalanche_fuji,
     avalanche,
+    bsc,
+    bsc_chapel,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -39,6 +42,8 @@ pub const ChainId = enum {
         .hyperevm_testnet,
         .avalanche_fuji,
         .avalanche,
+        .bsc,
+        .bsc_chapel,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -54,6 +59,8 @@ pub const ChainId = enum {
             .hyperevm_testnet => 998,
             .avalanche_fuji => 43_113,
             .avalanche => 43_114,
+            .bsc => 56,
+            .bsc_chapel => 97,
         };
     }
 
@@ -70,6 +77,8 @@ pub const ChainId = enum {
             998 => .hyperevm_testnet,
             43_113 => .avalanche_fuji,
             43_114 => .avalanche,
+            56 => .bsc,
+            97 => .bsc_chapel,
             else => null,
         };
     }
@@ -87,6 +96,8 @@ pub const ChainId = enum {
             .hyperevm_testnet => "hyperevm-testnet",
             .avalanche_fuji => "avalanche-fuji",
             .avalanche => "avalanche",
+            .bsc => "bsc",
+            .bsc_chapel => "bsc-chapel",
         };
     }
 };
@@ -201,6 +212,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .hyperevm_testnet => hyperevm.TESTNET_SPEC,
         .avalanche_fuji => avalanche.FUJI_SPEC,
         .avalanche => avalanche.MAINNET_SPEC,
+        .bsc => bsc.MAINNET_SPEC,
+        .bsc_chapel => bsc.CHAPEL_SPEC,
     };
 }
 

@@ -5,6 +5,7 @@ pub const registry = @import("registry.zig");
 pub const polygon = @import("polygon/mod.zig");
 pub const hyperevm = @import("hyperevm/mod.zig");
 pub const avalanche = @import("avalanche/mod.zig");
+pub const bsc = @import("bsc/mod.zig");
 
 pub const ChainId = registry.ChainId;
 pub const ChainSpec = chain_spec.ChainSpec;
@@ -12,6 +13,13 @@ pub const ChainFamily = chain_spec.ChainFamily;
 pub const BaseFeeSink = chain_spec.BaseFeeSink;
 pub const GasAccountingModel = chain_spec.GasAccountingModel;
 pub const EvmProfile = chain_spec.EvmProfile;
+
+test "chains mod exports registry and bsc" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u64, 56), bsc.MAINNET_SPEC.chain_id);
+    try std.testing.expectEqual(ChainId.bsc, ChainId.fromNumericId(56).?);
+    try std.testing.expectEqual(ChainId.bsc_chapel, ChainId.fromNumericId(97).?);
+}
 
 test "chains mod exports registry and polygon" {
     const std = @import("std");

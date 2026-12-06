@@ -274,7 +274,8 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
                 spec.gas_accounting,
             );
             try creditAccount(self.database, tx.sender, settlement.sender_refund);
-            try creditAccount(self.database, self.block.coinbase, settlement.priority_fee_paid);
+            const fee_recipient = self.block.fee_recipient_override orelse self.block.coinbase;
+            try creditAccount(self.database, fee_recipient, settlement.priority_fee_paid);
             const sink = self.block.base_fee_sink_override orelse spec.base_fee_sink;
             switch (sink) {
                 .burn, .sponsored_zero => {},
@@ -376,6 +377,19 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
             input: []const u8,
             gas_limit: u64,
         ) !ExecutionReceipt {
+            return self.executeSystemCallWithValue(system_caller, target, input, gas_limit, 0);
+        }
+
+        /// Execute a zero-gas-price protocol system call that transfers `value` wei from
+        /// `system_caller` to `target` (e.g. Parlia `BSCValidatorSet.deposit`).
+        pub fn executeSystemCallWithValue(
+            self: *Self,
+            system_caller: Address,
+            target: Address,
+            input: []const u8,
+            gas_limit: u64,
+            value: u256,
+        ) !ExecutionReceipt {
             const tx_snap = try self.database.create_snapshot();
             var committed = false;
             errdefer if (!committed) rollbackSnapshot(self.database, tx_snap);
@@ -394,7 +408,7 @@ pub fn ChainHost(comptime spec: ChainSpec, comptime profile: EvmProfile) type {
             var res = try self.runFrameChecked(.{ .call = .{
                 .caller = system_caller,
                 .to = target,
-                .value = 0,
+                .value = value,
                 .input = input,
                 .gas = gas_limit,
             } }, gas_limit);

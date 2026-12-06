@@ -40,3 +40,13 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chain
 ```
 
 The comparator configures `revm` with the HyperEVM rule set (Cancun, zero-address beneficiary, MRB precompile multipliers with Osaka ModExp, HyperCore read precompiles at `1000 + 33 * (input_len + output_len)` gas) and the deployed CoreWriter and HYPE bridge bytecode.
+
+## BNB Smart Chain
+
+```sh
+zig build bench-chain-bsc
+zig build bench-chain-bsc-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/bsc/compare/Cargo.toml
+```
+
+The sweep covers BSC-only paths (`0x66` BLS verify, `0x67` CometBFT light block, the BEP-95 `BSCValidatorSet.deposit` system transaction). The `revm` comparator covers the workloads `revm` can execute and mirrors BSC fee routing by setting the block beneficiary to `SystemAddress` with a zero base fee.
