@@ -111,6 +111,16 @@ pub const SlabPool = struct {
         if (self.slabs) |head| head.prev = slab;
         self.slabs = slab;
         if (!dedicated) {
+            // An empty slab is freed when its last allocation is, unless it is
+            // `current`. Once it stops being `current` nothing would free it
+            // before `deinit`, so release it here.
+            if (self.current) |old| {
+                if (old.live == 0) {
+                    if (old.prev) |prev| prev.next = old.next else self.slabs = old.next;
+                    if (old.next) |next| next.prev = old.prev;
+                    self.backing.free(old.mem);
+                }
+            }
             self.current = slab;
             self.next_slab_size = @min(self.next_slab_size * 2, max_slab_size);
         }
@@ -258,4 +268,31 @@ test "SlabPool in-place tail resize, non-tail shrink/reject, remap, 64B align, a
     var oom_pool = SlabPool.init(failing.allocator());
     defer oom_pool.deinit();
     try std.testing.expectError(error.OutOfMemory, oom_pool.allocator().alloc(u8, 128));
+}
+
+test "SlabPool frees an empty current slab when a larger request replaces it" {
+    var pool = SlabPool.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+
+    // The first slab is 32 KiB. Empty it, then ask for more than it holds.
+    const first = try a.alloc(u8, 1024);
+    const first_slab = pool.current.?;
+    a.free(first);
+    try std.testing.expectEqual(@as(usize, 0), first_slab.live);
+
+    const second = try a.alloc(u8, 48 * 1024);
+    defer a.free(second);
+    @memset(second, 0xCD);
+    // Only the slab that serves `second` is left: the empty one was released
+    // instead of staying linked until `deinit`.
+    try std.testing.expect(pool.current.? == pool.slabs.?);
+    try std.testing.expect(pool.slabs.?.next == null);
+    try std.testing.expectEqual(@as(usize, 1), pool.current.?.live);
+
+    // A current slab that still holds a live allocation is kept when replaced.
+    const third = try a.alloc(u8, 100 * 1024);
+    defer a.free(third);
+    try std.testing.expect(pool.slabs.?.next != null);
+    try std.testing.expectEqual(@as(u8, 0xCD), second[second.len - 1]);
 }

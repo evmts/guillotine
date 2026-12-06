@@ -249,7 +249,7 @@ const JsonTx = struct {
     max_priority_fee_per_gas: []const u8 = "",
     max_fee_per_blob_gas: []const u8 = "",
     value: []const u8 = "0x0",
-    input: []const u8 = "0x",
+    input: HexBytes = .{},
     access_list: []JsonAccessListEntry = &.{},
     blob_versioned_hashes: [][]const u8 = &.{},
     authorization_list: []JsonAuthorization = &.{},
@@ -287,22 +287,85 @@ const JsonAccount = struct {
     first_block: u32 = 0,
     first_tx: u32 = 0,
     exact_pre_start: bool = false,
-    storage: []std.json.Value = &.{},
+    storage: []JsonSlot = &.{},
 };
 
-const JsonBundle = struct {
-    schema: []const u8,
-    chain_id: u64,
-    hardfork: []const u8,
-    start_block: u64,
-    end_block: u64,
-    block_count: usize,
-    total_transactions: usize,
-    total_gas_used: u64,
-    ancestor_hashes: std.json.ArrayHashMap([]const u8),
-    codes: [][]const u8,
-    accounts: []JsonAccount,
-    blocks: []JsonBlock,
+/// Longest JSON string or number the loader accepts: no contract code or
+/// calldata hex string comes near it.
+const max_json_value_len: usize = 256 * 1024 * 1024;
+
+/// A JSON hex string, decoded while it is parsed. The decoded bytes are owned
+/// by the allocator the parse runs with; the hex text is never kept.
+const HexBytes = struct {
+    bytes: []u8 = &.{},
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!HexBytes {
+        if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
+        // A string that spans two reads of the file is assembled here and freed
+        // on return. One that lies whole in the read buffer is decoded in place.
+        var spanning = std.array_list.Managed(u8).init(std.heap.smp_allocator);
+        defer spanning.deinit();
+        const whole = try source.allocNextIntoArrayListMax(&spanning, .alloc_if_needed, options.max_value_len.?);
+        const bytes = parseHexBytes(allocator, whole orelse spanning.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.UnexpectedToken,
+        };
+        return .{ .bytes = bytes };
+    }
+};
+
+/// One pre-state storage slot: `[slot, value]` or
+/// `[slot, value, first_block, first_tx]`, decoded while it is parsed.
+const JsonSlot = struct {
+    slot: u256,
+    val: u256,
+    first_block: ?u32 = null,
+    first_tx: ?u32 = null,
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!JsonSlot {
+        if (try source.next() != .array_begin) return error.UnexpectedToken;
+        var out: JsonSlot = .{
+            .slot = try parseJsonHexWord(allocator, source, options),
+            .val = try parseJsonHexWord(allocator, source, options),
+        };
+        if (try source.peekNextTokenType() == .number) out.first_block = try std.json.innerParse(u32, allocator, source, options);
+        if (try source.peekNextTokenType() == .number) out.first_tx = try std.json.innerParse(u32, allocator, source, options);
+        if (try source.next() != .array_end) return error.UnexpectedToken;
+        return out;
+    }
+};
+
+fn parseJsonHexWord(
+    allocator: std.mem.Allocator,
+    source: anytype,
+    options: std.json.ParseOptions,
+) std.json.ParseError(@TypeOf(source.*))!u256 {
+    const text: []const u8 = switch (try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?)) {
+        inline .string, .allocated_string => |hex| hex,
+        else => return error.UnexpectedToken,
+    };
+    return parseHexU256(text) catch return error.UnexpectedToken;
+}
+
+/// Top-level fields of the bundle the loader reads. Others are skipped.
+const BundleField = enum {
+    chain_id,
+    start_block,
+    end_block,
+    total_transactions,
+    total_gas_used,
+    ancestor_hashes,
+    codes,
+    accounts,
+    blocks,
 };
 
 const AccessEntry = struct {
@@ -665,36 +728,132 @@ fn parseCli(args: []const []const u8) !CliOpts {
     return opts;
 }
 
+/// Read the bundle at `opts.bundle_path` into `arena`.
+///
+/// The file is 0.8 GiB of JSON, most of it hex. It is parsed as a stream and
+/// every value is decoded as it is read: contract code and calldata go straight
+/// from the read buffer into `arena`, and each account and block is converted
+/// and its JSON form dropped before the next one is read. The load therefore
+/// holds the decoded bundle plus one account or block of scratch, never the
+/// file text or a tree of the whole document.
 pub fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
-    // Parse the 142 MiB JSON + AST in a temporary arena that is freed immediately
-    // after extracting the compact Bundle structs, avoiding ~650 MiB of dead RSS.
-    var parse_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer parse_arena_state.deinit();
-    const parse_arena = parse_arena_state.allocator();
+    const gpa = std.heap.smp_allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var header = std.heap.ArenaAllocator.init(gpa);
+    defer header.deinit();
 
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, opts.bundle_path, parse_arena, .limited(4 * 1024 * 1024 * 1024));
-    const parsed = try std.json.parseFromSlice(JsonBundle, parse_arena, raw, .{ .ignore_unknown_fields = true });
-    const jb = parsed.value;
+    var file = try std.Io.Dir.cwd().openFile(io, opts.bundle_path, .{});
+    defer file.close(io);
+    const read_buffer = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(read_buffer);
+    var file_reader = file.reader(io, read_buffer);
+    var json = std.json.Reader.init(gpa, &file_reader.interface);
+    defer json.deinit();
+    const options: std.json.ParseOptions = .{
+        .ignore_unknown_fields = true,
+        .max_value_len = max_json_value_len,
+        .allocate = .alloc_always,
+    };
 
-    var ancestor_hashes: [256][32]u8 = @splat(@as([32]u8, @splat(0)));
-    for (0..256) |idx| {
-        if (jb.start_block < idx + 1) break;
-        const bnum = jb.start_block - 1 - idx;
-        var key_buf: [32]u8 = undefined;
-        const key = std.fmt.bufPrint(&key_buf, "{d}", .{bnum}) catch unreachable;
-        if (jb.ancestor_hashes.map.get(key)) |hex_hash| {
-            ancestor_hashes[idx] = try parseBytes32(hex_hash);
+    var chain_id: ?u64 = null;
+    var start_block: ?u64 = null;
+    var end_block: ?u64 = null;
+    var total_txs: ?usize = null;
+    var total_gas_used: ?u64 = null;
+    var ancestors: ?std.json.ArrayHashMap([]const u8) = null;
+    var codes: ?[][]u8 = null;
+    var accounts: std.ArrayList(PreAccount) = .empty;
+    defer accounts.deinit(gpa);
+    var slots: std.ArrayList(StorageSlot) = .empty;
+    defer slots.deinit(gpa);
+    var blocks: std.ArrayList(Block) = .empty;
+    defer blocks.deinit(gpa);
+    var have_accounts = false;
+    var have_blocks = false;
+
+    if (try json.next() != .object_begin) return error.InvalidBundle;
+    while (true) {
+        _ = scratch.reset(.retain_capacity);
+        const field = switch (try json.nextAllocMax(scratch.allocator(), .alloc_if_needed, 256)) {
+            .object_end => break,
+            inline .string, .allocated_string => |name| std.meta.stringToEnum(BundleField, name),
+            else => return error.InvalidBundle,
+        } orelse {
+            try json.skipValue();
+            continue;
+        };
+        switch (field) {
+            .chain_id => chain_id = try std.json.innerParse(u64, scratch.allocator(), &json, options),
+            .start_block => start_block = try std.json.innerParse(u64, scratch.allocator(), &json, options),
+            .end_block => end_block = try std.json.innerParse(u64, scratch.allocator(), &json, options),
+            .total_transactions => total_txs = try std.json.innerParse(usize, scratch.allocator(), &json, options),
+            .total_gas_used => total_gas_used = try std.json.innerParse(u64, scratch.allocator(), &json, options),
+            .ancestor_hashes => ancestors = try std.json.innerParse(std.json.ArrayHashMap([]const u8), header.allocator(), &json, options),
+            .codes => codes = try loadCodes(arena, &json, options),
+            .accounts => {
+                try loadAccounts(gpa, &scratch, &json, options, &accounts, &slots);
+                have_accounts = true;
+            },
+            .blocks => {
+                try loadBlocks(arena, gpa, &scratch, &json, options, opts, &blocks);
+                have_blocks = true;
+            },
         }
     }
+    if (try json.next() != .end_of_document) return error.InvalidBundle;
+    if (!have_accounts or !have_blocks) return error.InvalidBundle;
 
-    const codes = try arena.alloc([]u8, jb.codes.len);
-    for (jb.codes, 0..) |c, i| codes[i] = try parseHexBytes(arena, c);
+    const first_block = start_block orelse return error.InvalidBundle;
+    const hashes = ancestors orelse return error.InvalidBundle;
+    var ancestor_hashes: [256][32]u8 = @splat(@as([32]u8, @splat(0)));
+    for (0..256) |idx| {
+        if (first_block < idx + 1) break;
+        var key_buf: [32]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{d}", .{first_block - 1 - idx}) catch return error.InvalidBundle;
+        if (hashes.map.get(key)) |hex_hash| ancestor_hashes[idx] = try parseBytes32(hex_hash);
+    }
 
-    const accounts = try arena.alloc(PreAccount, jb.accounts.len);
-    var all_slots: std.ArrayList(StorageSlot) = .empty;
-    for (jb.accounts, 0..) |ja, i| {
+    return .{
+        .chain_id = chain_id orelse return error.InvalidBundle,
+        .start_block = first_block,
+        .end_block = end_block orelse return error.InvalidBundle,
+        .total_txs = total_txs orelse return error.InvalidBundle,
+        .total_gas_used = total_gas_used orelse return error.InvalidBundle,
+        .ancestor_hashes = ancestor_hashes,
+        .codes = codes orelse return error.InvalidBundle,
+        .accounts = try arena.dupe(PreAccount, accounts.items),
+        .slots = try arena.dupe(StorageSlot, slots.items),
+        .blocks = try arena.dupe(Block, blocks.items),
+    };
+}
+
+/// The `codes` array: each hex string is decoded straight into `arena`.
+fn loadCodes(arena: std.mem.Allocator, json: *std.json.Reader, options: std.json.ParseOptions) ![][]u8 {
+    const parsed = try std.json.innerParse([]HexBytes, arena, json, options);
+    // Code id 0 means "no code", so every bundle has at least that entry.
+    if (parsed.len == 0) return error.InvalidBundle;
+    const codes = try arena.alloc([]u8, parsed.len);
+    for (parsed, codes) |code, *out| out.* = code.bytes;
+    return codes;
+}
+
+/// The `accounts` array, one account at a time. `scratch` holds the JSON form
+/// of the account being converted and is reset after each one.
+fn loadAccounts(
+    gpa: std.mem.Allocator,
+    scratch: *std.heap.ArenaAllocator,
+    json: *std.json.Reader,
+    options: std.json.ParseOptions,
+    accounts: *std.ArrayList(PreAccount),
+    slots: *std.ArrayList(StorageSlot),
+) !void {
+    if (try json.next() != .array_begin) return error.InvalidBundle;
+    while (try json.peekNextTokenType() != .array_end) {
+        _ = scratch.reset(.retain_capacity);
+        const ja = try std.json.innerParse(JsonAccount, scratch.allocator(), json, options);
         const addr = try parseAddress(ja.address);
-        accounts[i] = .{
+        try accounts.append(gpa, .{
             .address = addr,
             .balance = try parseHexU256(ja.balance),
             .nonce = ja.nonce,
@@ -702,110 +861,115 @@ pub fn loadBundle(arena: std.mem.Allocator, io: std.Io, opts: CliOpts) !Bundle {
             .first_block = ja.first_block,
             .first_tx = ja.first_tx,
             .exact_pre_start = ja.exact_pre_start,
+        });
+        try slots.ensureUnusedCapacity(gpa, ja.storage.len);
+        for (ja.storage) |slot| slots.appendAssumeCapacity(.{
+            .addr = addr,
+            .slot = slot.slot,
+            .val = slot.val,
+            .first_block = slot.first_block orelse ja.first_block,
+            .first_tx = slot.first_tx orelse ja.first_tx,
+        });
+    }
+    if (try json.next() != .array_end) return error.InvalidBundle;
+}
+
+/// The `blocks` array, one block at a time. Each block is converted into
+/// `arena`; `scratch` holds its JSON form and is reset after each one.
+fn loadBlocks(
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    scratch: *std.heap.ArenaAllocator,
+    json: *std.json.Reader,
+    options: std.json.ParseOptions,
+    opts: CliOpts,
+    blocks: *std.ArrayList(Block),
+) !void {
+    if (try json.next() != .array_begin) return error.InvalidBundle;
+    while (try json.peekNextTokenType() != .array_end) {
+        _ = scratch.reset(.retain_capacity);
+        const jblk = try std.json.innerParse(JsonBlock, scratch.allocator(), json, options);
+        try blocks.append(gpa, try convertBlock(arena, jblk, opts));
+    }
+    if (try json.next() != .array_end) return error.InvalidBundle;
+}
+
+/// The run-time form of one parsed block, with every slice owned by `arena`.
+fn convertBlock(arena: std.mem.Allocator, jblk: JsonBlock, opts: CliOpts) !Block {
+    const withdrawals = try arena.alloc(Withdrawal, jblk.withdrawals.len);
+    for (jblk.withdrawals, 0..) |jw, wi| {
+        withdrawals[wi] = .{
+            .address = .{ .bytes = try parseAddress(jw.address) },
+            .amount_wei = @as(u256, jw.amount_gwei) * 1_000_000_000,
         };
-        for (ja.storage) |sv| {
-            if (sv != .array or sv.array.items.len < 2) continue;
-            const items = sv.array.items;
-            const slot_val = try parseHexU256(items[0].string);
-            const data_val = try parseHexU256(items[1].string);
-            const fb: u32 = if (items.len >= 3) @intCast(items[2].integer) else ja.first_block;
-            const ft: u32 = if (items.len >= 4) @intCast(items[3].integer) else ja.first_tx;
-            try all_slots.append(arena, .{
-                .addr = addr,
-                .slot = slot_val,
-                .val = data_val,
-                .first_block = fb,
-                .first_tx = ft,
-            });
-        }
     }
 
-    const blocks = try arena.alloc(Block, jb.blocks.len);
-    for (jb.blocks, 0..) |jblk, bi| {
-        const withdrawals = try arena.alloc(Withdrawal, jblk.withdrawals.len);
-        for (jblk.withdrawals, 0..) |jw, wi| {
-            withdrawals[wi] = .{
-                .address = .{ .bytes = try parseAddress(jw.address) },
-                .amount_wei = @as(u256, jw.amount_gwei) * 1_000_000_000,
-            };
-        }
+    const txs = try arena.alloc(Tx, jblk.transactions.len);
+    for (jblk.transactions, 0..) |jtx, ti| txs[ti] = try convertTx(arena, jtx);
 
-        const txs = try arena.alloc(Tx, jblk.transactions.len);
-        for (jblk.transactions, 0..) |jtx, ti| {
-            const access_list = try arena.alloc(AccessEntry, jtx.access_list.len);
-            for (jtx.access_list, 0..) |je, ei| {
-                const keys = try arena.alloc(u256, je.storage_keys.len);
-                for (je.storage_keys, 0..) |k, ki| keys[ki] = try parseHexU256(k);
-                access_list[ei] = .{
-                    .address = .{ .bytes = try parseAddress(je.address) },
-                    .keys = keys,
-                };
-            }
+    return .{
+        .number = jblk.number,
+        .hash = try parseBytes32(jblk.hash),
+        .parent_hash = try parseBytes32(jblk.parent_hash),
+        .timestamp = jblk.timestamp,
+        .coinbase = .{ .bytes = try parseAddress(jblk.coinbase) },
+        .gas_limit = jblk.gas_limit,
+        .gas_used = jblk.gas_used,
+        .base_fee = try parseHexU64(jblk.base_fee),
+        .prev_randao = try parseBytes32(jblk.prev_randao),
+        .excess_blob_gas = jblk.excess_blob_gas,
+        .blob_gas_used = jblk.blob_gas_used,
+        .blob_base_fee = fakeExponential(1, jblk.excess_blob_gas, opts.blob_update_fraction),
+        .beacon_root = if (jblk.parent_beacon_block_root.len > 0) try parseBytes32(jblk.parent_beacon_block_root) else null,
+        .withdrawals = withdrawals,
+        .txs = txs,
+    };
+}
 
-            const blob_hashes = try arena.alloc([32]u8, jtx.blob_versioned_hashes.len);
-            for (jtx.blob_versioned_hashes, 0..) |h, hi| blob_hashes[hi] = try parseBytes32(h);
+/// The run-time form of one parsed transaction. Its calldata was decoded into
+/// the block's scratch arena and is copied into `arena` here.
+fn convertTx(arena: std.mem.Allocator, jtx: JsonTx) !Tx {
+    const access_list = try arena.alloc(AccessEntry, jtx.access_list.len);
+    for (jtx.access_list, 0..) |je, ei| {
+        const keys = try arena.alloc(u256, je.storage_keys.len);
+        for (je.storage_keys, 0..) |k, ki| keys[ki] = try parseHexU256(k);
+        access_list[ei] = .{
+            .address = .{ .bytes = try parseAddress(je.address) },
+            .keys = keys,
+        };
+    }
 
-            const auths = try arena.alloc(Authorization, jtx.authorization_list.len);
-            for (jtx.authorization_list, 0..) |ja, ai| {
-                auths[ai] = .{
-                    .chain_id = try parseHexU64(ja.chain_id),
-                    .address = .{ .bytes = try parseAddress(ja.address) },
-                    .nonce = ja.nonce,
-                    .v = ja.y_parity,
-                    .r = try parseBytes32(ja.r),
-                    .s = try parseBytes32(ja.s),
-                };
-            }
+    const blob_hashes = try arena.alloc([32]u8, jtx.blob_versioned_hashes.len);
+    for (jtx.blob_versioned_hashes, 0..) |h, hi| blob_hashes[hi] = try parseBytes32(h);
 
-            txs[ti] = .{
-                .tx_type = jtx.type,
-                .from = .{ .bytes = try parseAddress(jtx.from) },
-                .to = if (jtx.to.len > 0) Address{ .bytes = try parseAddress(jtx.to) } else null,
-                .nonce = jtx.nonce,
-                .gas = jtx.gas,
-                .gas_price = try parseHexU256(jtx.gas_price),
-                .max_fee_per_gas = if (jtx.max_fee_per_gas.len > 0) try parseHexU256(jtx.max_fee_per_gas) else null,
-                .max_priority_fee_per_gas = if (jtx.max_priority_fee_per_gas.len > 0) try parseHexU256(jtx.max_priority_fee_per_gas) else 0,
-                .value = try parseHexU256(jtx.value),
-                .input = try parseHexBytes(arena, jtx.input),
-                .access_list = access_list,
-                .blob_hashes = blob_hashes,
-                .authorizations = auths,
-                .expected_gas_used = jtx.expected_gas_used,
-                .expected_status = jtx.expected_status,
-            };
-        }
-
-        blocks[bi] = .{
-            .number = jblk.number,
-            .hash = try parseBytes32(jblk.hash),
-            .parent_hash = try parseBytes32(jblk.parent_hash),
-            .timestamp = jblk.timestamp,
-            .coinbase = .{ .bytes = try parseAddress(jblk.coinbase) },
-            .gas_limit = jblk.gas_limit,
-            .gas_used = jblk.gas_used,
-            .base_fee = try parseHexU64(jblk.base_fee),
-            .prev_randao = try parseBytes32(jblk.prev_randao),
-            .excess_blob_gas = jblk.excess_blob_gas,
-            .blob_gas_used = jblk.blob_gas_used,
-            .blob_base_fee = fakeExponential(1, jblk.excess_blob_gas, opts.blob_update_fraction),
-            .beacon_root = if (jblk.parent_beacon_block_root.len > 0) try parseBytes32(jblk.parent_beacon_block_root) else null,
-            .withdrawals = withdrawals,
-            .txs = txs,
+    const auths = try arena.alloc(Authorization, jtx.authorization_list.len);
+    for (jtx.authorization_list, 0..) |ja, ai| {
+        auths[ai] = .{
+            .chain_id = try parseHexU64(ja.chain_id),
+            .address = .{ .bytes = try parseAddress(ja.address) },
+            .nonce = ja.nonce,
+            .v = ja.y_parity,
+            .r = try parseBytes32(ja.r),
+            .s = try parseBytes32(ja.s),
         };
     }
 
     return .{
-        .chain_id = jb.chain_id,
-        .start_block = jb.start_block,
-        .end_block = jb.end_block,
-        .total_txs = jb.total_transactions,
-        .total_gas_used = jb.total_gas_used,
-        .ancestor_hashes = ancestor_hashes,
-        .codes = codes,
-        .accounts = accounts,
-        .slots = all_slots.items,
-        .blocks = blocks,
+        .tx_type = jtx.type,
+        .from = .{ .bytes = try parseAddress(jtx.from) },
+        .to = if (jtx.to.len > 0) Address{ .bytes = try parseAddress(jtx.to) } else null,
+        .nonce = jtx.nonce,
+        .gas = jtx.gas,
+        .gas_price = try parseHexU256(jtx.gas_price),
+        .max_fee_per_gas = if (jtx.max_fee_per_gas.len > 0) try parseHexU256(jtx.max_fee_per_gas) else null,
+        .max_priority_fee_per_gas = if (jtx.max_priority_fee_per_gas.len > 0) try parseHexU256(jtx.max_priority_fee_per_gas) else 0,
+        .value = try parseHexU256(jtx.value),
+        .input = try arena.dupe(u8, jtx.input.bytes),
+        .access_list = access_list,
+        .blob_hashes = blob_hashes,
+        .authorizations = auths,
+        .expected_gas_used = jtx.expected_gas_used,
+        .expected_status = jtx.expected_status,
     };
 }
 
@@ -1030,6 +1194,7 @@ pub fn discoverTruePrestate(allocator: std.mem.Allocator, bundle: *const Bundle,
     defer db.deinit();
 
     const code_hashes = try allocator.alloc([32]u8, bundle.codes.len);
+    errdefer allocator.free(code_hashes);
     code_hashes[0] = @splat(0);
     for (bundle.codes[1..], 1..) |code, idx| {
         code_hashes[idx] = if (code.len > 0) try db.set_code(code) else @as([32]u8, @splat(0));

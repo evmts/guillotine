@@ -98,7 +98,7 @@ pub const Config = struct {
     /// Budget on total live logical compiled machine-code bytes (0 = unbounded).
     /// When exceeded, coldest unpinned entries are evicted before admitting new
     /// compiled code. Note: on slab-backed platforms `ExecPool` maps executable
-    /// memory in fixed slab chunks (256 KiB–2 MiB) that unmap once all programs
+    /// memory in fixed 2 MiB slab chunks that unmap once all programs
     /// in a slab are released.
     max_code_bytes: usize = 0,
     /// Background compilation threads (0 = synchronous 1T; 1..8 = async off-thread compile).

@@ -2,7 +2,10 @@
 //!
 //! macOS aarch64: one RWX mapping with MAP_JIT. Writes happen with the
 //! per-thread JIT write protection disabled; execution needs it enabled.
-//! Linux (aarch64, x86_64) and macOS x86_64: map RW, copy, mprotect to RX.
+//! Linux (aarch64, x86_64): `ExecPool` slabs are two mappings of one `memfd`,
+//! RW for writing and RX for running, so no page is ever writable and
+//! executable at once. A program too large for a slab, and macOS x86_64, map
+//! RW, copy, then mprotect to RX.
 //! aarch64 always invalidates the instruction cache after writing.
 
 const std = @import("std");
@@ -89,10 +92,10 @@ pub const ExecSlab = struct {
     }
 };
 
-/// True when `ExecPool` can sub-allocate 4 KiB slots inside 256 KiB slabs.
+/// True when `ExecPool` can sub-allocate 64-byte-aligned slots inside 2 MiB slabs.
 const use_slab_pool = use_map_jit or is_linux;
 
-/// Bump pool of 4 KiB-aligned slots inside 256 KiB slabs (macOS AArch64 `MAP_JIT`
+/// Bump pool of 64-byte-aligned slots inside 2 MiB slabs (macOS AArch64 `MAP_JIT`
 /// or Linux dual-mapped `memfd` W^X). Avoids per-program `mmap`/`mprotect`
 /// syscalls and page-rounding waste; other targets fall back to `ExecMemory.create`.
 pub const ExecPool = struct {
@@ -347,7 +350,7 @@ test "ExecMemory.deinit twice unmaps once" {
     try std.testing.expectEqual(@as(usize, 0), mem.bytes.len);
 }
 
-test "ExecPool sub-allocates 4 KiB-aligned executable slots and releases cleanly" {
+test "ExecPool sub-allocates 64-byte-aligned executable slots and releases cleanly" {
     if (comptime !supported) return;
     var pool = ExecPool.init(std.testing.allocator);
     const code1 = if (is_aarch64) std.mem.sliceAsBytes(&[_]u32{ 0x52800540, 0xD65F03C0 }) else &[_]u8{ 0xB8, 42, 0, 0, 0, 0xC3 };
