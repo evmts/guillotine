@@ -86,14 +86,14 @@ const MatchRange = struct {
     limit: u32,
 };
 
-fn literals(r: u32, size: u32) u32 {
-    const new_size = size + 0x21 * (r / 0x20);
-    const remainder = r % 0x20;
+pub fn literals(r: u32, size: u32) u32 {
+    const chunks: u64 = @as(u64, r / 0x20);
+    const remainder: u64 = @as(u64, r % 0x20);
+    var total: u64 = @as(u64, size) + 0x21 * chunks;
     if (remainder != 0) {
-        return new_size + remainder + 1;
-    } else {
-        return new_size;
+        total += remainder + 1;
     }
+    return @intCast(@min(total, std.math.maxInt(u32)));
 }
 
 /// Compare bytes at two positions and return match length.
@@ -113,14 +113,11 @@ inline fn cmp(input: []const u8, range: MatchRange) u32 {
     return l;
 }
 
-fn flzMatch(l: u32, size: u32) u32 {
-    const adjusted_l = l - 1;
-    const new_size = size + (3 * (adjusted_l / 262));
-    if (adjusted_l % 262 >= 6) {
-        return new_size + 3;
-    } else {
-        return new_size + 2;
-    }
+pub fn flzMatch(l: u32, size: u32) u32 {
+    const adjusted_l: u64 = @as(u64, l - 1);
+    var total: u64 = @as(u64, size) + 3 * (adjusted_l / 262);
+    total += if (adjusted_l % 262 >= 6) 3 else 2;
+    return @intCast(@min(total, std.math.maxInt(u32)));
 }
 
 fn setNextHash(htab: *[8192]u32, input: []const u8, idx: u32) u32 {

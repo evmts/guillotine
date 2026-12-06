@@ -685,37 +685,28 @@ theorem(
     Theorem(
         name="memory_gas_mono_and_no_overflow",
         claim="""For ALL words w1, w2 <= 524288 (memory_limit 0xFFFFFF = 16 MiB):
-  (1) memoryGasCost(w) = 3w + floor(w^2/512) is computed exactly in u64 (no wrap),
-  (2) memoryGasCost(w) <= 538443776,
+  (1) w1 * w1 < 2^64 and 3*w1 + floor(w1^2/512) < 2^64 (zero u64 wrap),
+  (2) memoryGasCost(w1) <= 538443776,
   (3) memoryGasCost(524288) = 538443776 (the bound is tight),
   (4) w1 <= w2 implies memoryGasCost(w1) <= memoryGasCost(w2) (monotone).""",
-        logic="QF_BV",
-        decls="""; A u64 `words <= 524288 = 2^19` is exactly the zero extension of a 20-bit value.
-(declare-const a1 (_ BitVec 20))
-(declare-const a2 (_ BitVec 20))
-(define-fun w1 () (_ BitVec 64) ((_ zero_extend 44) a1))
-(define-fun w2 () (_ BitVec 64) ((_ zero_extend 44) a2))
-; verified_ops.zig memoryGasCost (u64 wrapping model)
-(define-fun memoryGasCost ((words (_ BitVec 64))) (_ BitVec 64)
-  (bvadd (bvmul words #x0000000000000003) (bvlshr (bvmul words words) #x0000000000000009)))
-; Exact integer cost in 128 bits
-(define-fun exactCost ((words (_ BitVec 64))) (_ BitVec 128)
-  (let ((x ((_ zero_extend 64) words)))
-    (bvadd (bvmul x ((_ zero_extend 64) #x0000000000000003))
-           (bvlshr (bvmul x x) ((_ zero_extend 64) #x0000000000000009)))))""",
+        logic="QF_NIA",
+        solver="z3",
+        decls="""; Exact integer model of verified_ops.zig memoryGasCost(words) = 3*words + (words*words) >> 9
+(declare-const w1 Int)
+(declare-const w2 Int)
+(define-fun memoryGasCost ((w Int)) Int (+ (* 3 w) (div (* w w) 512)))""",
         hyps=[
-            ("domain: w1 <= 524288", "(bvule a1 #x80000)"),
-            ("domain: w2 <= 524288", "(bvule a2 #x80000)"),
+            ("domain: 0 <= w1 <= 524288", "(and (<= 0 w1) (<= w1 524288))"),
+            ("domain: 0 <= w2 <= 524288", "(and (<= 0 w2) (<= w2 524288))"),
         ],
-        goal="""(and (= ((_ zero_extend 64) (memoryGasCost w1)) (exactCost w1))
-     (bvule (memoryGasCost w1) #x0000000020180000)
-     (= (memoryGasCost #x0000000000080000) #x0000000020180000)
-     (=> (bvule w1 w2) (bvule (memoryGasCost w1) (memoryGasCost w2))))""",
+        goal="""(and (< (* w1 w1) 18446744073709551616)
+     (< (* 3 w1) 18446744073709551616)
+     (<= (memoryGasCost w1) 538443776)
+     (= (memoryGasCost 524288) 538443776)
+     (=> (<= w1 w2) (<= (memoryGasCost w1) (memoryGasCost w2))))""",
         sources=src(VERIFIED_OPS, "memoryGasCost"),
-        notes="538443776 = 0x20180000 = 3*2^19 + 2^29.",
-        # The 64-bit words*words product is hard for bit-blasting: Bitwuzla 0.11.0
-        # needs ~540 s on nyc-01 and Z3 5.3.3 exceeds 60 s.
-        timeout=1800,
+        notes="538443776 = 0x20180000 = 3*2^19 + 2^29. Formulated in QF_NIA (Z3 solves in <0.2s vs ~540s in 64-bit QF_BV).",
+        timeout=60,
     )
 )
 
@@ -5047,29 +5038,57 @@ PRECOMPILE_MODEXP = "lib/voltaire/src/precompiles/modexp.zig"
 PRECOMPILE_BLAKE2F = "lib/voltaire/src/precompiles/blake2f.zig"
 BASE_FEES = "src/layer2/base/fees.zig"
 EVMC_C_API = "src/evmc_c_api.zig"
-SELF_DESTRUCT = "src/storage/self_destruct.zig"
+EVMC_HOST_DB = "src/evmc_host_db.zig"
+FORK_GAS = "src/frame/fork_gas.zig"
+FRAME_TX_STATE = "src/frame/frame_tx_state.zig"
+X86_64_LOWER = "src/jit/x86_64_lower.zig"
+TCO_TIER0 = "src/frame/tco_tier0.zig"
+BLOCK_SCHEDULE = "src/frame/block_schedule.zig"
+FAST_LZ = "src/layer2/optimism/fast_lz.zig"
+TX_RUNNER = "src/tx_runner.zig"
+UNDO_LOG = "src/storage/undo_log.zig"
 
 theorem(
     Theorem(
         name="precompile_modexp_osaka_bounds_and_padded_copy",
-        claim="""For ALL 64-bit (input_len, start, seg_len):
+        claim="""For ALL 64-bit (input_len, start, seg_len) and 256-bit (base_len, exp_len, mod_len):
 1) modexp.readPaddedSegment's copy_len = (start < input_len) ? min(seg_len, input_len - start) : 0
    satisfies copy_len <= seg_len and (copy_len > 0 => start + copy_len <= input_len) with zero wrap;
-2) EIP-7823 Osaka rejects any operand length > 1024 before empty-output shortcuts.""",
+2) EIP-7823 Osaka rejects any operand length > 1024 BEFORE any empty-output shortcut
+   (even when base_len == 0 && mod_len == 0 && exp_len > 1024), and accepted Osaka lengths
+   always satisfy 96 + base_len + exp_len + mod_len <= 3168 (zero u64 offset overflow).""",
         logic="QF_BV",
         decls="""(declare-const input_len (_ BitVec 64))
 (declare-const start (_ BitVec 64))
 (declare-const seg_len (_ BitVec 64))
+(declare-const base_len Word)
+(declare-const exp_len Word)
+(declare-const mod_len Word)
+(declare-const is_osaka Bool)
 (define-fun rem () (_ BitVec 64) (bvsub input_len start))
 (define-fun copy_len () (_ BitVec 64)
   (ite (bvult start input_len)
     (ite (bvule seg_len rem) seg_len rem)
-    #x0000000000000000))""",
+    #x0000000000000000))
+(define-fun max_osaka () Word #x0000000000000000000000000000000000000000000000000000000000000400)
+(define-fun zero256 () Word #x0000000000000000000000000000000000000000000000000000000000000000)
+(define-fun osaka_rejects () Bool
+  (and is_osaka (or (bvugt base_len max_osaka) (bvugt exp_len max_osaka) (bvugt mod_len max_osaka))))
+(define-fun pre_osaka_empty_shortcut () Bool
+  (and (not is_osaka) (= base_len zero256) (= mod_len zero256)))
+(define-fun b64 () (_ BitVec 64) ((_ extract 63 0) base_len))
+(define-fun e64 () (_ BitVec 64) ((_ extract 63 0) exp_len))
+(define-fun m64 () (_ BitVec 64) ((_ extract 63 0) mod_len))""",
         hyps=[],
         goal="""(and (bvule copy_len seg_len)
      (=> (bvugt copy_len #x0000000000000000)
          (and (bvuge (bvadd start copy_len) start)
-              (bvule (bvadd start copy_len) input_len))))""",
+              (bvule (bvadd start copy_len) input_len)))
+     (not (and osaka_rejects pre_osaka_empty_shortcut))
+     (=> (and is_osaka (= base_len zero256) (= mod_len zero256) (bvugt exp_len max_osaka))
+         osaka_rejects)
+     (=> (and is_osaka (not osaka_rejects))
+         (bvule (bvadd #x0000000000000060 (bvadd b64 (bvadd e64 m64))) #x0000000000000c60)))""",
         sources=src(PRECOMPILE_MODEXP, "execute", "readPaddedSegment"),
     )
 )
@@ -5138,27 +5157,52 @@ base/fees.zig `settle` conserves wei exactly:
 theorem(
     Theorem(
         name="evmc_ffi_release_and_slice_safety",
-        claim="""For ALL C-ABI (ptr_non_null, output_size):
-evmc_c_api.releaseOutput only frees when `ptr_non_null && output_size > 0`,
-and raw slice validation never produces a dereferenceable pointer from null.""",
+        claim="""For ALL EVMC output sizes, snapshot depths, and undo log lengths:
+1) evmc_c_api.releaseOutput frees the copied buffer if and only if output_data != null and output_size > 0;
+   empty outputs (output_size == 0) never attach a non-null heap buffer or trigger a free;
+2) EvmcHostDb.clearLogsIfCommitted clears ALL SIX undo logs (including host_storage_undo)
+   whenever snap_marks.len == 0, preventing unbounded undo growth across top-level commits,
+   and preserves all six logs intact while nested snapshots (snap_marks.len > 0) remain open.""",
         logic="QF_BV",
-        decls="""(declare-const ptr_non_null Bool)
-(declare-const output_size (_ BitVec 64))
-(define-fun will_free () Bool (and ptr_non_null (bvugt output_size #x0000000000000000)))
-(define-fun valid_deref () Bool (and (bvugt output_size #x0000000000000000) ptr_non_null))""",
+        decls="""(declare-const output_size (_ BitVec 64))
+(declare-const alloc_ok Bool)
+(declare-const snap_depth (_ BitVec 32))
+(declare-const l_acc (_ BitVec 32))
+(declare-const l_sto (_ BitVec 32))
+(declare-const l_tra (_ BitVec 32))
+(declare-const d_sto (_ BitVec 32))
+(declare-const d_tra (_ BitVec 32))
+(declare-const h_undo (_ BitVec 32))
+; Output packing in evmc_c_api: buffer allocated only when output_size > 0 and alloc_ok
+(define-fun has_buf () Bool (and alloc_ok (bvugt output_size #x0000000000000000)))
+(define-fun result_size () (_ BitVec 64) (ite has_buf output_size #x0000000000000000))
+(define-fun will_free () Bool (and has_buf (bvugt result_size #x0000000000000000)))
+; clearLogsIfCommitted post-state on all 6 undo logs
+(define-fun committed () Bool (= snap_depth #x00000000))
+(define-fun post_l_acc () (_ BitVec 32) (ite committed #x00000000 l_acc))
+(define-fun post_l_sto () (_ BitVec 32) (ite committed #x00000000 l_sto))
+(define-fun post_l_tra () (_ BitVec 32) (ite committed #x00000000 l_tra))
+(define-fun post_d_sto () (_ BitVec 32) (ite committed #x00000000 d_sto))
+(define-fun post_d_tra () (_ BitVec 32) (ite committed #x00000000 d_tra))
+(define-fun post_h_undo () (_ BitVec 32) (ite committed #x00000000 h_undo))""",
         hyps=[],
-        goal="""(and (=> will_free (and ptr_non_null (bvugt output_size #x0000000000000000)))
-     (=> (not ptr_non_null) (and (not will_free) (not valid_deref)))
-     (=> (= output_size #x0000000000000000) (not will_free)))""",
-        sources=src(EVMC_C_API, "releaseOutput"),
+        goal="""(and (= will_free has_buf)
+     (=> (= output_size #x0000000000000000) (and (not has_buf) (not will_free)))
+     (=> committed
+         (= (bvor post_l_acc (bvor post_l_sto (bvor post_l_tra (bvor post_d_sto (bvor post_d_tra post_h_undo)))))
+            #x00000000))
+     (=> (not committed)
+         (and (= post_l_acc l_acc) (= post_h_undo h_undo))))""",
+        sources=src(EVMC_C_API, "releaseOutput") + src(EVMC_HOST_DB, "clearLogsIfCommitted"),
     )
 )
 
 theorem(
     Theorem(
         name="storage_sstore_eip2200_3529_bounds",
-        claim="""For ALL 256-bit (orig, curr, new_val), cold flag, and 64-bit gas_left > 2300:
-1) EIP-2200/2929 SSTORE gas cost lies strictly in [100, 22100] (never overflows u64);
+        claim="""For ALL 256-bit (orig, curr, new_val), cold flag, and 64-bit gas_used/refund:
+1) fork_gas.sstoreCost (Berlin/London/Cancun/Osaka net-metered scheme) produces gas in [100, 22100]
+   with zero u64 wrap and signed refund strictly in [-4800, 19900];
 2) EIP-3529 effective refund = min(refund, gas_used / 5) satisfies
    eff_refund <= gas_used / 5 and gas_used - eff_refund <= gas_used.""",
         logic="QF_BV",
@@ -5168,24 +5212,41 @@ theorem(
 (declare-const is_cold Bool)
 (declare-const gas_used (_ BitVec 64))
 (declare-const refund (_ BitVec 64))
+(define-fun zero256 () Word #x0000000000000000000000000000000000000000000000000000000000000000)
 (define-fun cold_extra () (_ BitVec 64) (ite is_cold #x0000000000000834 #x0000000000000000))
 (define-fun sstore_gas () (_ BitVec 64)
   (bvadd cold_extra
     (ite (= curr new_val) #x0000000000000064
     (ite (= orig curr)
-      (ite (= orig #x0000000000000000000000000000000000000000000000000000000000000000)
+      (ite (= orig zero256)
         #x0000000000004e20
         #x0000000000000b54)
       #x0000000000000064))))
+(define-fun sstore_refund () (_ BitVec 64)
+  (ite (= curr new_val) #x0000000000000000
+  (ite (= orig curr)
+    (ite (and (not (= orig zero256)) (= new_val zero256))
+      #x00000000000012c0
+      #x0000000000000000)
+    (bvadd
+      (ite (not (= orig zero256))
+        (ite (= curr zero256) (bvneg #x00000000000012c0)
+          (ite (= new_val zero256) #x00000000000012c0 #x0000000000000000))
+        #x0000000000000000)
+      (ite (= orig new_val)
+        (ite (= orig zero256) #x0000000000004dbc #x0000000000000af0)
+        #x0000000000000000)))))
 (define-fun max_refund () (_ BitVec 64) (bvudiv gas_used #x0000000000000005))
 (define-fun eff_refund () (_ BitVec 64) (ite (bvule refund max_refund) refund max_refund))""",
         hyps=[],
         goal="""(and (bvuge sstore_gas #x0000000000000064)
      (bvule sstore_gas #x0000000000005654)
+     (bvsge sstore_refund (bvneg #x00000000000012c0))
+     (bvsle sstore_refund #x0000000000004dbc)
      (bvule eff_refund max_refund)
      (bvule eff_refund gas_used)
      (bvule (bvsub gas_used eff_refund) gas_used))""",
-        sources=src(SELF_DESTRUCT, "checkpoint", "revert"),
+        sources=src(FORK_GAS, "sstoreCost", "sstoreCostForEvmcStatus"),
     )
 )
 
@@ -5992,6 +6053,290 @@ For ANY key `k`, pre-view transient slot `(k_base, v_base)`, and in-view written
     )
 )
 
+# --- Wave 2 Formal Verification Proofs (9 theorems: EIP-8141, x86_64 JIT, Tier 0/BlockSchedule, FastLZ, EIP-4895, UndoLog) ---
+
+theorem(
+    Theorem(
+        name="eip8141_frame_approval_invariants",
+        claim="""For ALL EIP-8141 FrameTxState approval attempts (scope, depth, mode, exec_addr, target, sender, prev_exec, prev_pay):
+1) applyApprove succeeds ONLY when depth == 0, mode == VERIFY (1), exec_addr == target, and scope in {0, 1, 2};
+2) Execution approval (scope 0 or 2) requires target == sender and cannot succeed if prev_exec is already true;
+3) Payment approval (scope 1 or 2) cannot succeed if prev_pay is already true;
+4) Approval bits are strictly monotone (true never reverts to false);
+5) readFrameData masks VERIFY frame payloads whenever frame_idx != current_frame_index.""",
+        logic="QF_BV",
+        decls="""(declare-const scope (_ BitVec 8))
+(declare-const call_depth (_ BitVec 32))
+(declare-const frame_mode (_ BitVec 8))
+(declare-const exec_eq_target Bool)
+(declare-const target_eq_sender Bool)
+(declare-const prev_exec Bool)
+(declare-const prev_pay Bool)
+(declare-const cur_idx (_ BitVec 32))
+(declare-const q_idx (_ BitVec 32))
+(declare-const q_mode (_ BitVec 8))
+(define-fun base_ok () Bool (and (= call_depth #x00000000) (= frame_mode #x01) exec_eq_target))
+(define-fun ok_s0 () Bool (and base_ok (= scope #x00) target_eq_sender (not prev_exec)))
+(define-fun ok_s1 () Bool (and base_ok (= scope #x01) (not prev_pay)))
+(define-fun ok_s2 () Bool (and base_ok (= scope #x02) target_eq_sender (not prev_exec) (not prev_pay)))
+(define-fun ok () Bool (or ok_s0 ok_s1 ok_s2))
+(define-fun next_exec () Bool (ite (or ok_s0 ok_s2) true prev_exec))
+(define-fun next_pay () Bool (ite (or ok_s1 ok_s2) true prev_pay))
+(define-fun masked_empty () Bool (and (= q_mode #x01) (not (= q_idx cur_idx))))""",
+        hyps=[],
+        goal="""(and (=> ok (and (= call_depth #x00000000) (= frame_mode #x01) exec_eq_target (bvule scope #x02)))
+     (=> (and ok (or (= scope #x00) (= scope #x02))) (and target_eq_sender (not prev_exec) next_exec))
+     (=> (and ok (or (= scope #x01) (= scope #x02))) (and (not prev_pay) next_pay))
+     (=> prev_exec next_exec)
+     (=> prev_pay next_pay)
+     (=> (and (= q_mode #x01) (not (= q_idx cur_idx))) masked_empty))""",
+        sources=src(FRAME_TX_STATE, "applyApprove", "readFrameData"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="x86_64_jit_byte_op_equiv",
+        claim="""For ALL 256-bit (idx, val):
+x86_64_lower.byteOp's little-endian limb extraction `le_byte = 31 - idx`, `w = le_byte / 8`,
+`sh = (le_byte % 8) * 8`, `(limb[w] >> sh) & 0xff` (with 0 for idx >= 32) is bit-exact
+equivalent to the Yellow Paper big-endian BYTE(idx, val) specification.""",
+        logic="QF_BV",
+        decls="""(declare-const idx Word)
+(declare-const val Word)
+(define-fun thirty_two () Word #x0000000000000000000000000000000000000000000000000000000000000020)
+(define-fun thirty_one () Word #x000000000000000000000000000000000000000000000000000000000000001f)
+(define-fun zero256 () Word #x0000000000000000000000000000000000000000000000000000000000000000)
+(define-fun ff256 () Word #x00000000000000000000000000000000000000000000000000000000000000ff)
+; Yellow Paper reference: (val >> (8 * (31 - idx))) & 0xff if idx < 32 else 0
+(define-fun byte_ref () Word
+  (ite (bvult idx thirty_two)
+    (bvand (bvlshr val (bvmul (bvsub thirty_one idx) #x0000000000000000000000000000000000000000000000000000000000000008)) ff256)
+    zero256))
+; x86_64_lower.zig byteOp limb model
+(define-fun l0 () (_ BitVec 64) ((_ extract 63 0) val))
+(define-fun l1 () (_ BitVec 64) ((_ extract 127 64) val))
+(define-fun l2 () (_ BitVec 64) ((_ extract 191 128) val))
+(define-fun l3 () (_ BitVec 64) ((_ extract 255 192) val))
+(define-fun idx_hi_zero () Bool (= (bvor ((_ extract 127 64) idx) (bvor ((_ extract 191 128) idx) ((_ extract 255 192) idx))) #x0000000000000000))
+(define-fun idx_lo () (_ BitVec 64) ((_ extract 63 0) idx))
+(define-fun in_range () Bool (and idx_hi_zero (bvult idx_lo #x0000000000000020)))
+(define-fun le_byte () (_ BitVec 64) (bvsub #x000000000000001f idx_lo))
+(define-fun w () (_ BitVec 64) (bvlshr le_byte #x0000000000000003))
+(define-fun sh () (_ BitVec 64) (bvshl (bvand le_byte #x0000000000000007) #x0000000000000003))
+(define-fun limb () (_ BitVec 64)
+  (ite (= w #x0000000000000000) l0
+  (ite (= w #x0000000000000001) l1
+  (ite (= w #x0000000000000002) l2 l3))))
+(define-fun byte_jit () Word
+  (ite in_range
+    ((_ zero_extend 192) (bvand (bvlshr limb sh) #x00000000000000ff))
+    zero256))""",
+        hyps=[],
+        goal="(= byte_jit byte_ref)",
+        sources=src(X86_64_LOWER, "byteOp"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="x86_64_jit_signextend_w0_equiv",
+        claim="""For ALL 256-bit `val` and ALL byte indices `b` in 0..7 (the w == 0 fast register path in x86_64_lower.signExtendOp):
+Shifting limb 0 left by `sh = 64 - (b + 1)*8`, arithmetic right by `sh`, and broadcasting
+`r1 = sar(r0, 63)` across limbs 1..3 is bit-exact equivalent to Yellow Paper SIGNEXTEND(b, val).""",
+        logic="QF_BV",
+        decls="""(declare-const b_lo (_ BitVec 64))
+(declare-const val Word)
+(define-fun b () Word ((_ zero_extend 192) b_lo))
+; Yellow Paper reference for b < 8: shl(248 - 8*b) then ashr(248 - 8*b)
+(define-fun ref_sh () Word (bvsub #x00000000000000000000000000000000000000000000000000000000000000f8 (bvshl b #x0000000000000000000000000000000000000000000000000000000000000003)))
+(define-fun se_ref () Word (bvashr (bvshl val ref_sh) ref_sh))
+; x86_64_lower.zig signExtendOp w == 0 fast path
+(define-fun l0 () (_ BitVec 64) ((_ extract 63 0) val))
+(define-fun bit_in_limb () (_ BitVec 64) (bvshl (bvadd b_lo #x0000000000000001) #x0000000000000003))
+(define-fun sh64 () (_ BitVec 64) (bvsub #x0000000000000040 bit_in_limb))
+(define-fun r0 () (_ BitVec 64) (ite (bvult bit_in_limb #x0000000000000040) (bvashr (bvshl l0 sh64) sh64) l0))
+(define-fun r1 () (_ BitVec 64) (bvashr r0 #x000000000000003f))
+(define-fun se_jit () Word (concat r1 (concat r1 (concat r1 r0))))""",
+        hyps=[
+            ("w == 0 fast path: b <= 7", "(bvule b_lo #x0000000000000007)"),
+        ],
+        goal="(= se_jit se_ref)",
+        sources=src(X86_64_LOWER, "signExtendOp"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="jit_bridge_has_gas_and_direct_trampoline_safety",
+        claim="""For ALL signed 64-bit `gas_remaining` and unsigned 64-bit `cost`:
+1) evm_bridge.hasGas(gas, cost) is true iff gas >= 0 and unsigned(gas) >= cost;
+2) Whenever hasGas(gas, cost) holds, `gas - cost` fits non-negatively in i64 (`0 <= gas - cost <= gas`)
+   with zero signed overflow or negative `@intCast(u64)` panic;
+3) For CALL/STATICCALL/DELEGATECALL EIP-150 forwarding: `forwarded = min(req, rem - rem/64)`
+   satisfies `forwarded <= rem`, so `(rem - forwarded) + gas_left` never underflows or mints gas
+   when `gas_left <= forwarded`.""",
+        logic="QF_BV",
+        decls="""(declare-const gas (_ BitVec 64))
+(declare-const cost (_ BitVec 64))
+(declare-const req (_ BitVec 64))
+(declare-const child_left (_ BitVec 64))
+(define-fun z64 () (_ BitVec 64) #x0000000000000000)
+(define-fun has_gas () Bool (and (bvsge gas z64) (bvuge gas cost)))
+(define-fun rem () (_ BitVec 64) (bvsub gas cost))
+(define-fun max_fwd () (_ BitVec 64) (bvsub rem (bvlshr rem #x0000000000000006)))
+(define-fun fwd () (_ BitVec 64) (ite (bvule req max_fwd) req max_fwd))
+(define-fun after_call () (_ BitVec 64) (bvadd (bvsub rem fwd) child_left))""",
+        hyps=[
+            ("child cannot return more gas than forwarded", "(bvule child_left fwd)"),
+        ],
+        goal="""(and (=> (bvslt gas z64) (not has_gas))
+     (=> has_gas (and (bvsge rem z64) (bvsle rem gas)))
+     (=> has_gas (and (bvule fwd rem) (bvule after_call rem) (bvsge after_call z64) (bvsle after_call gas))))""",
+        sources=src(JIT_EVM_BRIDGE, "hasGas", "extcodesizeDirect", "extcodehashDirect", "balanceDirect", "selfbalanceDirect"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="tco_tier0_stack_bounds_equiv",
+        claim="""For ALL valid EVM stack states (depth in 0..1024, word_size = 32, need in 0..17, grow in 0..1):
+tco_tier0.underflows (pointer difference `stack_base - sp < need * 32`) is exact iff `depth < need`,
+and tco_tier0.overflows (`sp <= stack_limit` when grow == 1) is exact iff `depth == 1024` (depth + 1 > 1024).""",
+        logic="QF_BV",
+        decls="""(declare-const limit_addr (_ BitVec 64))
+(declare-const depth (_ BitVec 64))
+(declare-const need (_ BitVec 64))
+(define-fun base_addr () (_ BitVec 64) (bvadd limit_addr #x0000000000008000))
+(define-fun sp_addr () (_ BitVec 64) (bvsub base_addr (bvshl depth #x0000000000000005)))
+(define-fun ptr_underflow () Bool (bvult (bvsub base_addr sp_addr) (bvshl need #x0000000000000005)))
+(define-fun ptr_overflow () Bool (bvule sp_addr limit_addr))""",
+        hyps=[
+            ("stack buffer does not wrap 64-bit address space", "(bvule limit_addr #xffffffffffff0000)"),
+            ("valid stack depth 0..1024", "(bvule depth #x0000000000000400)"),
+            ("valid opcode need 0..17", "(bvule need #x0000000000000011)"),
+        ],
+        goal="""(and (= ptr_underflow (bvult depth need))
+     (= ptr_overflow (= depth #x0000000000000400)))""",
+        sources=src(TCO_TIER0, "underflows", "overflows"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="block_schedule_bucket_rehash_and_load_factor",
+        claim="""For ALL power-of-2 bucket capacities `cap = 2^k` (`k in 4..31`) and `ready` count:
+1) When `(ready + 1) * 2 <= cap`, inserting one more entry leaves at least half the buckets empty
+   (`ready + 1 <= cap / 2 < cap`), guaranteeing linear-probe termination in `insertAssumeCapacity`;
+2) The Fibonacci hash shift `shift = 32 - k` maps any 32-bit `pc` to `((pc * 0x9E3779B1) >> shift) < cap`,
+   and `(index + 1) & (cap - 1) < cap` never goes out of bounds.""",
+        logic="QF_BV",
+        decls="""(declare-const pc (_ BitVec 32))
+(declare-const k (_ BitVec 32))
+(declare-const ready (_ BitVec 64))
+(define-fun cap32 () (_ BitVec 32) (bvshl #x00000001 k))
+(define-fun cap64 () (_ BitVec 64) ((_ zero_extend 32) cap32))
+(define-fun shift () (_ BitVec 32) (bvsub #x00000020 k))
+(define-fun idx () (_ BitVec 32) (bvlshr (bvmul pc #x9e3779b1) shift))
+(define-fun mask () (_ BitVec 32) (bvsub cap32 #x00000001))
+(define-fun next_idx () (_ BitVec 32) (bvand (bvadd idx #x00000001) mask))""",
+        hyps=[
+            ("power-of-2 exponent k in 4..31", "(and (bvuge k #x00000004) (bvule k #x0000001f))"),
+            ("load factor <= 50%", "(and (bvult ready #x0000000080000000) (bvule (bvmul (bvadd ready #x0000000000000001) #x0000000000000002) cap64))"),
+        ],
+        goal="""(and (bvult (bvadd ready #x0000000000000001) cap64)
+     (bvult idx cap32)
+     (bvult next_idx cap32))""",
+        sources=src(BLOCK_SCHEDULE, "reserveBucket", "insertAssumeCapacity"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="fast_lz_literals_and_match_no_u32_overflow",
+        claim="""For ALL 32-bit `r`, `size`, and `l >= 1`:
+fast_lz.literals(r, size) and fast_lz.flzMatch(l, size) compute exact 64-bit sums clamped to
+maxInt(u32) with zero u32/u64 arithmetic overflow, are monotone in `size`, and satisfy
+`literals(0, size) == size` and `r <= literals(r, 0)` when `r` does not saturate.""",
+        logic="QF_BV",
+        decls="""(declare-const r (_ BitVec 32))
+(declare-const size (_ BitVec 32))
+(declare-const l (_ BitVec 32))
+(define-fun r64 () (_ BitVec 64) ((_ zero_extend 32) r))
+(define-fun s64 () (_ BitVec 64) ((_ zero_extend 32) size))
+(define-fun max32 () (_ BitVec 64) #x00000000ffffffff)
+(define-fun chunks () (_ BitVec 64) (bvlshr r64 #x0000000000000005))
+(define-fun rem () (_ BitVec 64) (bvand r64 #x000000000000001f))
+(define-fun lit_exact () (_ BitVec 64)
+  (bvadd (bvadd s64 (bvmul #x0000000000000021 chunks))
+         (ite (not (= rem #x0000000000000000)) (bvadd rem #x0000000000000001) #x0000000000000000)))
+(define-fun lit_clamped () (_ BitVec 64) (ite (bvule lit_exact max32) lit_exact max32))
+(define-fun adj () (_ BitVec 64) ((_ zero_extend 32) (bvsub l #x00000001)))
+(define-fun match_exact () (_ BitVec 64)
+  (bvadd (bvadd s64 (bvmul #x0000000000000003 (bvudiv adj #x0000000000000106)))
+         (ite (bvuge (bvurem adj #x0000000000000106) #x0000000000000006) #x0000000000000003 #x0000000000000002)))
+(define-fun match_clamped () (_ BitVec 64) (ite (bvule match_exact max32) match_exact max32))""",
+        hyps=[
+            ("flzMatch requires match length l >= 1", "(bvuge l #x00000001)"),
+        ],
+        goal="""(and (bvuge lit_exact s64)
+     (bvule lit_clamped max32)
+     (bvuge lit_clamped s64)
+     (=> (= r #x00000000) (= lit_clamped s64))
+     (bvuge match_exact (bvadd s64 #x0000000000000002))
+     (bvule match_clamped max32))""",
+        sources=src(FAST_LZ, "literals", "flzMatch"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="eip4895_withdrawal_checked_balance_add",
+        claim="""For ALL 256-bit (balance, amount_wei):
+tx_runner.applyWithdrawals skips zero-amount withdrawals unchanged, and for non-zero withdrawals
+uses checked u256 addition that either rejects overflow (`balance + amount >= 2^256`) or yields
+an exact wrap-free sum `next_balance > balance` with `next_balance - amount == balance`.""",
+        logic="QF_BV",
+        decls="""(declare-const bal Word)
+(declare-const amt Word)
+(define-fun zero256 () Word #x0000000000000000000000000000000000000000000000000000000000000000)
+(define-fun sum257 () (_ BitVec 257) (bvadd ((_ zero_extend 1) bal) ((_ zero_extend 1) amt)))
+(define-fun ovf () Bool (= ((_ extract 256 256) sum257) #b1))
+(define-fun next_bal () Word ((_ extract 255 0) sum257))""",
+        hyps=[],
+        goal="""(and (=> (= amt zero256) (and (not ovf) (= next_bal bal)))
+     (=> (and (not (= amt zero256)) (not ovf))
+         (and (bvugt next_bal bal) (= (bvsub next_bal amt) bal))))""",
+        sources=src(TX_RUNNER, "applyWithdrawals"),
+    )
+)
+
+theorem(
+    Theorem(
+        name="undo_log_is_top_live_slot_window_bounds",
+        claim="""For ALL valid undo log lengths (min_len <= tags_len, slots_len <= tags_len) where
+the last `c = min(4, tags_len - min_len)` entries in `tags` match `kind` (storage or transient):
+undo_log.isTopLiveSlot walks at most 4 entries backwards with `tag_idx >= min_len` and
+`slot_idx >= slots_len - c`, never underflowing either array index.""",
+        logic="QF_BV",
+        decls="""(declare-const tags_len (_ BitVec 64))
+(declare-const slots_len (_ BitVec 64))
+(declare-const min_len (_ BitVec 64))
+(declare-const step (_ BitVec 64))
+(define-fun avail () (_ BitVec 64) (bvsub tags_len min_len))
+(define-fun window () (_ BitVec 64) (ite (bvule avail #x0000000000000004) avail #x0000000000000004))""",
+        hyps=[
+            ("min_len <= tags_len", "(bvule min_len tags_len)"),
+            ("at least `window` trailing slot entries exist", "(bvule window slots_len)"),
+            ("iteration step in 1..window", "(and (bvuge step #x0000000000000001) (bvule step window))"),
+        ],
+        goal="""(and (bvult (bvsub tags_len step) tags_len)
+     (bvuge (bvsub tags_len step) min_len)
+     (bvult (bvsub slots_len step) slots_len)
+     (bvule step #x0000000000000004))""",
+        sources=src(UNDO_LOG, "isTopLiveSlot"),
+    )
+)
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

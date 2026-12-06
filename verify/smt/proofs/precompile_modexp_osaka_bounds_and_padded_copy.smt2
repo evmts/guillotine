@@ -2,10 +2,12 @@
 ;; Theorem : precompile_modexp_osaka_bounds_and_padded_copy
 ;; Suite   : verify/smt/run_smt_suite.py (generated; do not edit by hand)
 ;; Claim   :
-;;   For ALL 64-bit (input_len, start, seg_len):
+;;   For ALL 64-bit (input_len, start, seg_len) and 256-bit (base_len, exp_len, mod_len):
 ;;   1) modexp.readPaddedSegment's copy_len = (start < input_len) ? min(seg_len, input_len - start) : 0
 ;;      satisfies copy_len <= seg_len and (copy_len > 0 => start + copy_len <= input_len) with zero wrap;
-;;   2) EIP-7823 Osaka rejects any operand length > 1024 before empty-output shortcuts.
+;;   2) EIP-7823 Osaka rejects any operand length > 1024 BEFORE any empty-output shortcut
+;;      (even when base_len == 0 && mod_len == 0 && exp_len > 1024), and accepted Osaka lengths
+;;      always satisfy 96 + base_len + exp_len + mod_len <= 3168 (zero u64 offset overflow).
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the whole input space.
 ;; Modeled Zig source:
@@ -150,16 +152,34 @@
 (declare-const input_len (_ BitVec 64))
 (declare-const start (_ BitVec 64))
 (declare-const seg_len (_ BitVec 64))
+(declare-const base_len Word)
+(declare-const exp_len Word)
+(declare-const mod_len Word)
+(declare-const is_osaka Bool)
 (define-fun rem () (_ BitVec 64) (bvsub input_len start))
 (define-fun copy_len () (_ BitVec 64)
   (ite (bvult start input_len)
     (ite (bvule seg_len rem) seg_len rem)
     #x0000000000000000))
+(define-fun max_osaka () Word #x0000000000000000000000000000000000000000000000000000000000000400)
+(define-fun zero256 () Word #x0000000000000000000000000000000000000000000000000000000000000000)
+(define-fun osaka_rejects () Bool
+  (and is_osaka (or (bvugt base_len max_osaka) (bvugt exp_len max_osaka) (bvugt mod_len max_osaka))))
+(define-fun pre_osaka_empty_shortcut () Bool
+  (and (not is_osaka) (= base_len zero256) (= mod_len zero256)))
+(define-fun b64 () (_ BitVec 64) ((_ extract 63 0) base_len))
+(define-fun e64 () (_ BitVec 64) ((_ extract 63 0) exp_len))
+(define-fun m64 () (_ BitVec 64) ((_ extract 63 0) mod_len))
 
 ;; ---- Negated claim (a model would be a counterexample)
 (assert (not (and (bvule copy_len seg_len)
      (=> (bvugt copy_len #x0000000000000000)
          (and (bvuge (bvadd start copy_len) start)
-              (bvule (bvadd start copy_len) input_len))))))
+              (bvule (bvadd start copy_len) input_len)))
+     (not (and osaka_rejects pre_osaka_empty_shortcut))
+     (=> (and is_osaka (= base_len zero256) (= mod_len zero256) (bvugt exp_len max_osaka))
+         osaka_rejects)
+     (=> (and is_osaka (not osaka_rejects))
+         (bvule (bvadd #x0000000000000060 (bvadd b64 (bvadd e64 m64))) #x0000000000000c60)))))
 (check-sat)
 (exit)

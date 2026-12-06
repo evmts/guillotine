@@ -224,4 +224,133 @@ theorem lowest_unvalidated_never_blocks (base : State) (mv : Nat → MVSlot)
   rw [mvReadAux_published_eq_visible base mv writes k hpred key]
   rfl
 
+-- ============================================================================
+-- 6. EIP-1153 Transient Storage & `SpeculativeDb.begin_ephemeral_view` Inheritance
+--    (Guards against regression of commit cbf0abf9)
+-- ============================================================================
+
+/-- Transient storage overlay with an ephemeral-view stack:
+    `parent` holds committed transient slots visible to the outer transaction,
+    and `localWrites` holds writes performed inside the current ephemeral view
+    (later writes at the head of the list). -/
+structure EphemeralTransientView where
+  parent : Key → Val
+  localWrites : List (Key × Val)
+
+/-- Read a transient slot from an ephemeral view: consults `localWrites` first,
+    then inherits from `parent` (never defaulting to 0 when `parent k ≠ 0`). -/
+def readTransientView (v : EphemeralTransientView) (k : Key) : Val :=
+  match v.localWrites.find? (fun p => p.1 == k) with
+  | some (_, val) => val
+  | none => v.parent k
+
+/-- Begin an ephemeral view inheriting the outer transaction's transient storage. -/
+def beginEphemeralView (outer : Key → Val) : EphemeralTransientView :=
+  { parent := outer, localWrites := [] }
+
+/-- Write a transient slot inside an ephemeral view (prepends to `localWrites`). -/
+def writeTransientView (v : EphemeralTransientView) (k : Key) (val : Val) :
+    EphemeralTransientView :=
+  { v with localWrites := (k, val) :: v.localWrites }
+
+/-- Discard an ephemeral view, returning the outer transaction's transient map unchanged. -/
+def discardEphemeralView (v : EphemeralTransientView) : Key → Val :=
+  v.parent
+
+/-- Fresh ephemeral view sees every committed transient slot from the parent frame
+    (directly models `SpeculativeDb.begin_ephemeral_view` inheriting transient storage). -/
+theorem ephemeral_view_inherits_parent_transient (outer : Key → Val) (k : Key) :
+    readTransientView (beginEphemeralView outer) k = outer k := by
+  rfl
+
+/-- Writing `k1` inside an ephemeral view updates `k1` while leaving every distinct
+    inherited key `k2 ≠ k1` equal to its prior value. -/
+theorem ephemeral_view_write_preserves_other_keys (v : EphemeralTransientView)
+    (k1 k2 : Key) (val : Val) (hne : k1 ≠ k2) :
+    readTransientView (writeTransientView v k1 val) k2 = readTransientView v k2 := by
+  unfold readTransientView writeTransientView
+  have hbeq : (k1 == k2) = false := beq_false_of_ne hne
+  simp [List.find?, hbeq]
+
+/-- Discarding an ephemeral view after arbitrary local transient writes restores the
+    exact outer transient storage map without mutating or losing any parent slot. -/
+theorem ephemeral_view_discard_restores_outer (outer : Key → Val)
+    (ops : List (Key × Val)) (k : Key) :
+    discardEphemeralView
+      (ops.foldl (fun v kv => writeTransientView v kv.1 kv.2) (beginEphemeralView outer)) k =
+    outer k := by
+  suffices h : ∀ (init : EphemeralTransientView) (l : List (Key × Val)),
+      (l.foldl (fun v kv => writeTransientView v kv.1 kv.2) init).parent = init.parent by
+    unfold discardEphemeralView
+    rw [h]
+    rfl
+  intro init l
+  induction l generalizing init with
+  | nil => rfl
+  | cons kv rest ih => exact ih (writeTransientView init kv.1 kv.2)
+
+-- ============================================================================
+-- 7. Deferred Coinbase Rewards & Storage Wipe (`.cleared`) Semantics
+-- ============================================================================
+
+/-- Sequential coinbase balance right before tx `i`, given initial balance `baseBal`
+    and per-tx coinbase reward `reward j` for each `j < i`. -/
+def seqCoinbase (baseBal : Nat) (reward : Nat → Nat) : Nat → Nat
+  | 0 => baseBal
+  | i + 1 => seqCoinbase baseBal reward i + reward i
+
+/-- Sum of deferred coinbase rewards for `j ∈ [lo, hi)` (models `SpeculativeDb.get_account`
+    summing `.reward` entries from `origin.tx_idx` up to `tx_idx`). -/
+def sumRewards (reward : Nat → Nat) (lo : Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => sumRewards reward lo n + reward (lo + n)
+
+/-- Accumulating deferred rewards starting from any checkpoint `origin ≤ tx_idx`
+    matches exact sequential coinbase balance at `tx_idx`. -/
+theorem deferred_coinbase_eq_sequential (baseBal : Nat) (reward : Nat → Nat)
+    (origin delta : Nat) :
+    seqCoinbase baseBal reward origin + sumRewards reward origin delta =
+    seqCoinbase baseBal reward (origin + delta) := by
+  induction delta with
+  | zero => simp [sumRewards]
+  | succ d ih =>
+    have hsucc : origin + (d + 1) = (origin + d) + 1 := (Nat.add_assoc origin d 1).symm
+    rw [hsucc]
+    simp only [sumRewards, seqCoinbase]
+    omega
+
+/-- Multi-version storage slot history supporting account storage wipes (`.cleared`
+    in `SpeculativeDb` / EIP-6780) alongside regular slot writes. -/
+inductive SlotEvent where
+  | none
+  | write (v : Val)
+  | cleared
+
+/-- Visible storage slot value at `tx_idx` when earlier transactions may emit `.cleared`
+    wipes or `.write v` updates. -/
+def mvSlotVisible (baseVal : Val) (ev : Nat → SlotEvent) : Nat → Val
+  | 0 => baseVal
+  | j + 1 =>
+    match ev j with
+    | .write v => v
+    | .cleared => 0
+    | .none => mvSlotVisible baseVal ev j
+
+/-- Once tx `w < tx_idx` emits `.cleared` and no subsequent tx `m ∈ (w, tx_idx)` writes
+    to the slot, reading the slot at `tx_idx` returns `0` regardless of `baseVal`. -/
+theorem cleared_wipe_masks_base_value (baseVal : Val) (ev : Nat → SlotEvent)
+    (w tx_idx : Nat) (hw : w < tx_idx) (hclr : ev w = .cleared)
+    (hnone : ∀ m, w < m → m < tx_idx → ev m = .none) :
+    mvSlotVisible baseVal ev tx_idx = 0 := by
+  induction tx_idx with
+  | zero => exact absurd hw (Nat.not_lt_zero w)
+  | succ j ih =>
+    by_cases hjeq : j = w
+    · subst hjeq
+      simp [mvSlotVisible, hclr]
+    · have hlt : w < j := by omega
+      have hmj : ev j = .none := hnone j hlt (Nat.lt_succ_self j)
+      simp only [mvSlotVisible, hmj]
+      exact ih hlt (fun m hm1 hm2 => hnone m hm1 (Nat.lt_trans hm2 (Nat.lt_succ_self j)))
+
 end GuillotineVerify.BlockSTM

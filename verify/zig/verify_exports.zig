@@ -8,6 +8,10 @@
 const std = @import("std");
 const ops = @import("verified_ops");
 const fused = @import("fused_limb_ops");
+const fast_lz = @import("fast_lz");
+const fork_gas = @import("fork_gas");
+const arb_chain_config = @import("arb_chain_config");
+const voltaire = @import("voltaire");
 
 /// 256-bit ABI wrapper (passed via `ptr` in aarch64/x86_64 C ABI, loaded as two i128 halves).
 pub const U256Abi = extern struct {
@@ -448,11 +452,11 @@ export fn arb_alias_roundtrip_lo_ref(addr: U256Abi) u128 {
     return @truncate(fromAbi(addr) & mask160);
 }
 export fn arb_alias_roundtrip_lo_fast(addr: U256Abi) u128 {
-    const offset: u160 = 0x1111000000000000000000000000000000001111;
-    const a: u160 = @truncate(fromAbi(addr));
-    const aliased: u160 = a +% offset;
-    const unaliased: u160 = aliased -% offset;
-    return @truncate(unaliased);
+    const raw: u160 = @truncate(fromAbi(addr));
+    var a: voltaire.Address = undefined;
+    std.mem.writeInt(u160, &a.bytes, raw, .big);
+    const roundtrip = arb_chain_config.undoL1ToL2Alias(arb_chain_config.applyL1ToL2Alias(a));
+    return @truncate(std.mem.readInt(u160, &roundtrip.bytes, .big));
 }
 
 export fn eip3529_refund_cap_ref(gas_used: u64, refund: u64) u64 {
@@ -461,4 +465,61 @@ export fn eip3529_refund_cap_ref(gas_used: u64, refund: u64) u64 {
 }
 export fn eip3529_refund_cap_fast(gas_used: u64, refund: u64) u64 {
     return @min(refund, gas_used / 5);
+}
+
+// ============================================================================
+// 11. Real Production Kernels: fork_gas.sstoreCost, fast_lz.literals & flzMatch
+// ============================================================================
+
+export fn fork_gas_sstore_london_gas_ref(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold: bool) u64 {
+    const o = fromAbi(orig);
+    const c = fromAbi(curr);
+    const n = fromAbi(new_val);
+    const cold: u64 = if (is_cold) 2100 else 0;
+    if (c == n) return cold + 100;
+    if (o == c) return cold + (if (o == 0) @as(u64, 20000) else @as(u64, 2900));
+    return cold + 100;
+}
+export fn fork_gas_sstore_london_gas_fast(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold: bool) u64 {
+    return fork_gas.sstoreCost(.OSAKA, fromAbi(orig), fromAbi(curr), fromAbi(new_val), is_cold).gas;
+}
+
+export fn fork_gas_sstore_london_refund_ref(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold: bool) i64 {
+    _ = is_cold;
+    const o = fromAbi(orig);
+    const c = fromAbi(curr);
+    const n = fromAbi(new_val);
+    if (c == n) return 0;
+    if (o == c) return if (o != 0 and n == 0) 4800 else 0;
+    var r: i64 = 0;
+    if (o != 0) {
+        if (c == 0) r -= 4800 else if (n == 0) r += 4800;
+    }
+    if (o == n) r += if (o == 0) 19900 else 2800;
+    return r;
+}
+export fn fork_gas_sstore_london_refund_fast(orig: U256Abi, curr: U256Abi, new_val: U256Abi, is_cold: bool) i64 {
+    return fork_gas.sstoreCost(.OSAKA, fromAbi(orig), fromAbi(curr), fromAbi(new_val), is_cold).refund;
+}
+
+export fn fast_lz_literals_u32_ref(r: u32, size: u32) u32 {
+    const rem: u64 = @as(u64, r) % 32;
+    const add_bytes: u64 = (@as(u64, r) / 32) * 33 + (if (rem != 0) rem + 1 else 0);
+    const sum: u64 = @as(u64, size) + add_bytes;
+    return if (sum > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(sum);
+}
+export fn fast_lz_literals_u32_fast(r: u32, size: u32) u32 {
+    return fast_lz.literals(r, size);
+}
+
+export fn fast_lz_match_u32_ref(l_raw: u32, size: u32) u32 {
+    const l: u32 = if (l_raw == 0) 1 else l_raw;
+    const adj: u64 = @as(u64, l - 1);
+    const extra: u64 = if (adj % 262 >= 6) 3 else 2;
+    const sum: u64 = @as(u64, size) + 3 * (adj / 262) + extra;
+    return if (sum > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(sum);
+}
+export fn fast_lz_match_u32_fast(l_raw: u32, size: u32) u32 {
+    const l: u32 = if (l_raw == 0) 1 else l_raw;
+    return fast_lz.flzMatch(l, size);
 }

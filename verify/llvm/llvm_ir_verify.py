@@ -463,24 +463,29 @@ class SMTBuilder:
                         raise ValueError(f"Unsupported load pointer kind {pinfo[0]} in @{fn.name}")
                     continue
 
-                # 11. Casts
-                cm = re.match(r"^(zext|sext|trunc)\s+(?:nneg\s+|nuw\s+|nsw\s+)*?(i\d+)\s+(\S+)\s+to\s+(i\d+)$", rhs)
+                # 11. Casts (with full LLVM 20 poison flags: zext nneg, trunc nuw/nsw)
+                cm = re.match(r"^(zext|sext|trunc)\s+((?:nneg\s+|nuw\s+|nsw\s+)*)(i\d+)\s+(\S+)\s+to\s+(i\d+)$", rhs)
                 if cm:
-                    op, src_ty, src_v, dst_ty = cm.group(1), cm.group(2), cm.group(3), cm.group(4)
+                    op, flags_s, src_ty, src_v, dst_ty = cm.group(1), cm.group(2), cm.group(3), cm.group(4), cm.group(5)
+                    flags = set(flags_s.split())
                     sw = parse_int_width(src_ty)
                     dw = parse_int_width(dst_ty)
                     sv, sp = eval_val(src_v, sw)
-                    op_p = "false"
+                    op_ps: List[str] = [sp]
                     if op == "zext":
-                        if " nneg " in f" {rhs} ":
-                            op_p = f"(bvslt {sv} {bv_const(0, sw)})"
+                        if "nneg" in flags:
+                            op_ps.append(f"(bvslt {sv} {bv_const(0, sw)})")
                         ex = f"((_ zero_extend {dw - sw}) {sv})"
                     elif op == "sext":
                         ex = f"((_ sign_extend {dw - sw}) {sv})"
                     else:
                         ex = f"((_ extract {dw - 1} 0) {sv})"
+                        if "nuw" in flags and sw > dw:
+                            op_ps.append(f"(not (= ((_ extract {sw - 1} {dw}) {sv}) {bv_const(0, sw - dw)}))")
+                        if "nsw" in flags and sw > dw:
+                            op_ps.append(f"(not (= ((_ sign_extend {sw - dw}) {ex}) {sv}))")
                     sym = self.define(self.fresh(op), f"(_ BitVec {dw})", ex)
-                    env[dst] = ("bv", dw, sym, self.def_bool("cp", smt_or(sp, op_p)))
+                    env[dst] = ("bv", dw, sym, self.def_bool("cp", smt_or(*op_ps)))
                     continue
 
                 # 12. select (Alive2 exact poison masking!)
@@ -556,6 +561,9 @@ class SMTBuilder:
                         if "nuw" in flags:
                             p = f"(bvmul ((_ zero_extend {w}) {lhs}) ((_ zero_extend {w}) {rhs_v}))"
                             op_ps.append(f"(not (= ((_ extract {2*w - 1} {w}) {p}) {bv_const(0, w)}))")
+                        if "nsw" in flags:
+                            p = f"(bvmul ((_ sign_extend {w}) {lhs}) ((_ sign_extend {w}) {rhs_v}))"
+                            op_ps.append(f"(not (= ((_ sign_extend {w}) ((_ extract {w - 1} 0) {p})) {p}))")
                         ex = f"(bvmul {lhs} {rhs_v})"
                     elif op == "udiv":
                         add_ub(reach, f"{fn.name}:{dst}: udiv by zero or poison divisor", smt_or(rp, f"(= {rhs_v} {bv_const(0, w)})"))
@@ -567,6 +575,8 @@ class SMTBuilder:
                         ex = f"(bvurem {lhs} {rhs_v})"
                     elif op == "sdiv":
                         add_ub(reach, f"{fn.name}:{dst}: sdiv by zero or INT_MIN/-1", smt_or(rp, f"(= {rhs_v} {bv_const(0, w)})", f"(and (= {lhs} {bv_const(1 << (w - 1), w)}) (= {rhs_v} {bv_const((1 << w) - 1, w)}))"))
+                        if "exact" in flags:
+                            op_ps.append(f"(not (= (bvsrem {lhs} {rhs_v}) {bv_const(0, w)}))")
                         ex = f"(bvsdiv {lhs} {rhs_v})"
                     elif op == "srem":
                         add_ub(reach, f"{fn.name}:{dst}: srem by zero or INT_MIN/-1", smt_or(rp, f"(= {rhs_v} {bv_const(0, w)})", f"(and (= {lhs} {bv_const(1 << (w - 1), w)}) (= {rhs_v} {bv_const((1 << w) - 1, w)}))"))
@@ -575,6 +585,8 @@ class SMTBuilder:
                         op_ps.append(f"(bvuge {rhs_v} {bv_const(w, w)})")
                         if "nuw" in flags:
                             op_ps.append(f"(not (= (bvlshr (bvshl {lhs} {rhs_v}) {rhs_v}) {lhs}))")
+                        if "nsw" in flags:
+                            op_ps.append(f"(not (= (bvashr (bvshl {lhs} {rhs_v}) {rhs_v}) {lhs}))")
                         ex = f"(bvshl {lhs} {rhs_v})"
                     elif op == "lshr":
                         op_ps.append(f"(bvuge {rhs_v} {bv_const(w, w)})")
@@ -583,6 +595,8 @@ class SMTBuilder:
                         ex = f"(bvlshr {lhs} {rhs_v})"
                     elif op == "ashr":
                         op_ps.append(f"(bvuge {rhs_v} {bv_const(w, w)})")
+                        if "exact" in flags:
+                            op_ps.append(f"(not (= (bvshl (bvashr {lhs} {rhs_v}) {rhs_v}) {lhs}))")
                         ex = f"(bvashr {lhs} {rhs_v})"
                     elif op == "and":
                         ex = f"(bvand {lhs} {rhs_v})"

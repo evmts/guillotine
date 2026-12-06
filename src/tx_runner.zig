@@ -810,7 +810,7 @@ pub fn applyWithdrawals(database: anytype, withdrawals: []const Withdrawal) TxEr
     for (withdrawals) |w| {
         if (w.amount_wei == 0) continue;
         var acc = (database.get_account(w.address.bytes) catch return error.HostFailure) orelse Account.zero();
-        acc.balance += w.amount_wei;
+        acc.balance = std.math.add(u256, acc.balance, w.amount_wei) catch return error.HostFailure;
         database.set_account(w.address.bytes, acc) catch return error.HostFailure;
     }
 }

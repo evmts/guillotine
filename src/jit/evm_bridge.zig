@@ -225,6 +225,9 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             ctx.returndata_len = if (evm.get_return_data()) |rd| rd.len else 0;
         }
 
+        inline fn hasGas(gas: i64, cost: u64) bool {
+            return gas >= 0 and @as(u64, @intCast(gas)) >= cost;
+        }
         /// Runs the interpreter's handler of `op` on the frame behind `ctx`.
         /// Returns 0 when execution continues or the frame ended without a
         /// halt (RETURN, REVERT, SELFDESTRUCT), else the native halt code.
@@ -232,9 +235,16 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
         noinline fn runOp(ctx: *JitContext, op: u8, charge_static: bool) u32 {
             const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
             const frame = state.frame;
+            if (comptime !Frame.gas_checks_disabled) {
+                if (ctx.gas_remaining < 0) {
+                    @branchHint(.cold);
+                    state.exit = .out_of_gas;
+                    return exitCode(.out_of_gas);
+                }
+            }
             syncMemoryFromCtx(frame, ctx);
             frame.stack.stack_ptr = @ptrCast(ctx.stack_ptr);
-            frame.gas_remaining = @intCast(ctx.gas_remaining);
+            frame.gas_remaining = @intCast(@max(ctx.gas_remaining, 0));
             if (charge_static and !frame.chargeDynamicGas(static_gas[op])) {
                 state.exit = .out_of_gas;
                 return exitCode(.out_of_gas);
@@ -657,7 +667,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 return haltCode(.allocation_error);
             };
             const total_gas: u64 = if (comptime fork_gas.hasAccessLists(hardfork)) access_cost else base_gas;
-            if (@as(u64, @intCast(ctx.gas_remaining)) < total_gas) {
+            if (!hasGas(ctx.gas_remaining, total_gas)) {
                 @branchHint(.cold);
                 state.exit = .out_of_gas;
                 return exitCode(.out_of_gas);
@@ -731,7 +741,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                                 .new = value,
                                 .is_cold = false,
                             });
-                            if (@as(u64, @intCast(ctx.gas_remaining)) < cost.gas) {
+                            if (!hasGas(ctx.gas_remaining, cost.gas)) {
                                 @branchHint(.cold);
                                 state.exit = .out_of_gas;
                                 return exitCode(.out_of_gas);
@@ -777,7 +787,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                 .new = value,
                 .is_cold = access_cost == primitives.GasConstants.ColdSloadCost,
             });
-            if (@as(u64, @intCast(ctx.gas_remaining)) < cost.gas) {
+            if (!hasGas(ctx.gas_remaining, cost.gas)) {
                 @branchHint(.cold);
                 state.exit = .out_of_gas;
                 return exitCode(.out_of_gas);
@@ -1131,7 +1141,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                     state.exit = .allocation_error;
                     return haltCode(.allocation_error);
                 };
-                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
                     @branchHint(.cold);
                     state.exit = .out_of_gas;
                     return exitCode(.out_of_gas);
@@ -1173,7 +1183,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                     state.exit = .allocation_error;
                     return haltCode(.allocation_error);
                 };
-                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
                     @branchHint(.cold);
                     state.exit = .out_of_gas;
                     return exitCode(.out_of_gas);
@@ -1210,7 +1220,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                     state.exit = .allocation_error;
                     return haltCode(.allocation_error);
                 };
-                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
                     @branchHint(.cold);
                     state.exit = .out_of_gas;
                     return exitCode(.out_of_gas);
@@ -1232,7 +1242,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
             if (comptime !Frame.gas_checks_disabled and hardfork.isAtLeast(.ISTANBUL)) {
                 const state: *State = @ptrCast(@alignCast(ctx.host_ctx orelse return exitCode(.fallback)));
                 const frame = state.frame;
-                if (@as(u64, @intCast(ctx.gas_remaining)) < 5) {
+                if (!hasGas(ctx.gas_remaining, 5)) {
                     @branchHint(.cold);
                     state.exit = .out_of_gas;
                     return exitCode(.out_of_gas);
@@ -1292,7 +1302,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                     state.exit = .allocation_error;
                     return haltCode(.allocation_error);
                 };
-                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
                     @branchHint(.cold);
                     state.exit = .out_of_gas;
                     return exitCode(.out_of_gas);
@@ -1355,7 +1365,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                     state.exit = .allocation_error;
                     return haltCode(.allocation_error);
                 };
-                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
                     @branchHint(.cold);
                     state.exit = .out_of_gas;
                     return exitCode(.out_of_gas);
@@ -1417,7 +1427,7 @@ pub fn JitBridge(comptime EvmType: type, comptime settings: Settings) type {
                     state.exit = .allocation_error;
                     return haltCode(.allocation_error);
                 };
-                if (@as(u64, @intCast(ctx.gas_remaining)) < access_cost) {
+                if (!hasGas(ctx.gas_remaining, access_cost)) {
                     @branchHint(.cold);
                     state.exit = .out_of_gas;
                     return exitCode(.out_of_gas);

@@ -1,0 +1,88 @@
+name: Formal Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'verify/**'
+      - 'lib/voltaire/src/precompiles/**'
+      - 'build.zig'
+      - 'zean.json'
+      - 'zean.outputs.json'
+      - '.github/workflows/verify.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  smt-and-llvm-ir:
+    name: SMT-LIB2 & LLVM 20 IR Translation Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/global
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/.smithers/cache/tools/zig/local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: Cache Zig
+        uses: actions/cache@v6
+        with:
+          path: |
+            .smithers/cache/tools/zig/global
+            .smithers/cache/tools/zig/local
+          key: ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-verify-${{ hashFiles('src/core/**/*.zig', 'src/frame/fork_gas.zig', 'src/layer2/optimism/fast_lz.zig', 'src/layer2/arbitrum/chain_config.zig', 'verify/zig/**/*.zig', 'build.zig') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-zig-0.17.1-verify-
+      - name: Verify SMT-LIB2 formal proofs, model pins & opcode audit (Z3)
+        run: python3 verify/smt/run_smt_suite.py --solver z3 --strict-audit
+      - name: Verify compiled Zig ReleaseFast LLVM 20 IR equivalence & UB-freedom
+        run: zig build verify-ir -j1
+      - name: Run verified_ops and verified_evm ReleaseSafe unit tests
+        run: |
+          zig test -fllvm -OReleaseSafe src/core/verified_ops.zig
+          zig test -fllvm -OReleaseSafe src/core/verified_evm.zig
+
+  lean-4-proofs:
+    name: Lean 4.35.0 Kernel Proofs (GuillotineVerify, Spec, Zean, EthLib)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Lean 4 proof hygiene (zero sorry/admit/axiom/native_decide)
+        run: |
+          python3 scripts/check-lean-hygiene.py --stats
+          python3 -m unittest scripts/test_check_lean_hygiene.py
+      - name: Install elan & pinned Lean 4 toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Cache Lean 4 .lake build & elan toolchains
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.elan/toolchains
+            verify/lean/.lake
+          key: ${{ runner.os }}-lean-${{ hashFiles('verify/lean/lean-toolchain', 'verify/lean/lakefile.toml', 'verify/lean/lake-manifest.json', 'verify/lean/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-${{ hashFiles('verify/lean/lean-toolchain', 'verify/lean/lakefile.toml', 'verify/lean/lake-manifest.json') }}-
+            ${{ runner.os }}-lean-
+      - name: Build and kernel-check GuillotineVerify, GuillotineSpec, GuillotineZean & GuillotineEthLib
+        working-directory: verify/lean
+        run: lake build GuillotineVerify GuillotineSpec GuillotineZean GuillotineEthLib

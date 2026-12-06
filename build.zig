@@ -1288,6 +1288,23 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = .fast,
         });
+        const fast_lz_verify_mod = b.createModule(.{
+            .root_source_file = b.path("src/layer2/optimism/fast_lz.zig"),
+            .target = target,
+            .optimize = .fast,
+        });
+        const fork_gas_verify_mod = b.createModule(.{
+            .root_source_file = b.path("src/frame/fork_gas.zig"),
+            .target = target,
+            .optimize = .fast,
+        });
+        fork_gas_verify_mod.addImport("voltaire", modules.primitives_mod);
+        const arb_config_verify_mod = b.createModule(.{
+            .root_source_file = b.path("src/layer2/arbitrum/chain_config.zig"),
+            .target = target,
+            .optimize = .fast,
+        });
+        arb_config_verify_mod.addImport("voltaire", modules.primitives_mod);
         const verify_exports_mod = b.createModule(.{
             .root_source_file = b.path("verify/zig/verify_exports.zig"),
             .target = target,
@@ -1295,6 +1312,10 @@ pub fn build(b: *std.Build) void {
         });
         verify_exports_mod.addImport("verified_ops", verified_ops_mod);
         verify_exports_mod.addImport("fused_limb_ops", fused_limb_ops_mod);
+        verify_exports_mod.addImport("fast_lz", fast_lz_verify_mod);
+        verify_exports_mod.addImport("fork_gas", fork_gas_verify_mod);
+        verify_exports_mod.addImport("arb_chain_config", arb_config_verify_mod);
+        verify_exports_mod.addImport("voltaire", modules.primitives_mod);
         const verify_exports_obj = b.addObject(.{
             .name = "guillotine_verify_exports",
             .root_module = verify_exports_mod,

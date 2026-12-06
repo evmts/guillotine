@@ -8,7 +8,7 @@
 //! Sources: execution-specs `vm/gas.py` and `vm/instructions/storage.py` of each
 //! fork, EIP-150, EIP-1283, EIP-1884, EIP-2200, EIP-2929, EIP-3529.
 const std = @import("std");
-const Hardfork = @import("../eips_and_hardforks/eips.zig").Hardfork;
+const Hardfork = @import("voltaire").Hardfork;
 
 pub const sstore_set_gas: u64 = 20000;
 pub const sstore_reset_gas: u64 = 5000;
