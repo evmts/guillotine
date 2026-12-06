@@ -1,0 +1,221 @@
+{
+  "regime": "ultra-realistic",
+  "description": "Canonical high-traffic Ethereum mainnet contracts that any production client (Guillotine, evm2, revm/revmc, Kingfisher, Reth) knows to pre-compile/AOT-optimize ahead of time from historical mainnet traffic. Strictly out-of-sample relative to timed benchmark windows (verified on prior blocks 26,497,900..26,497,999).",
+  "selection_basis": "Historical Ethereum mainnet call & gas volume verified on held-out prior blocks 26,497,900..26,497,999 (zero overlap with timed 26,498,000..26,498,999).",
+  "rules": [
+    "Every participating EVM receives this identical contract list before the benchmark timer starts.",
+    "Engines may pre-analyze, pre-JIT, or AOT-compile ONLY contracts whose address or bytecode matches this list before timing begins.",
+    "All other contracts remain cold at block 0; state, storage, and Keccak caches start cold.",
+    "Strict 0-diff receipt status and gas parity is required across every transaction."
+  ],
+  "contracts": [
+    {
+      "rank": 1,
+      "name": "USDT (Tether)",
+      "category": "Stablecoin",
+      "address": "0xdac17f958d2ee523a2206206994597c13d831ec7",
+      "prior_100blk_tx_share_pct": 31.73,
+      "prior_100blk_gas_share_pct": 10.47
+    },
+    {
+      "rank": 2,
+      "name": "USDC Proxy",
+      "category": "Stablecoin",
+      "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "prior_100blk_tx_share_pct": 12.48,
+      "prior_100blk_gas_share_pct": 4.07
+    },
+    {
+      "rank": 3,
+      "name": "USDC Impl (FiatTokenV2_2)",
+      "category": "Stablecoin",
+      "address": "0x43506849d7c04f9138d1a2050bbf3a0c054402dd",
+      "notes": "DELEGATECALL target of USDC Proxy on every transfer/approve"
+    },
+    {
+      "rank": 4,
+      "name": "WETH9",
+      "category": "Wrapped ETH",
+      "address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      "notes": "Called internally on nearly every DEX swap"
+    },
+    {
+      "rank": 5,
+      "name": "Uniswap Universal Router v2",
+      "category": "DEX Router",
+      "address": "0x66a9893cc07d91d95644aedd05d03f95e1dba8af",
+      "prior_100blk_tx_share_pct": 3.07,
+      "prior_100blk_gas_share_pct": 2.63
+    },
+    {
+      "rank": 6,
+      "name": "Uniswap Universal Router v1",
+      "category": "DEX Router",
+      "address": "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"
+    },
+    {
+      "rank": 7,
+      "name": "Uniswap Permit2",
+      "category": "Approvals",
+      "address": "0x000000000022d473030f116ddee9f6b43ac78ba3"
+    },
+    {
+      "rank": 8,
+      "name": "Uniswap V4 PoolManager",
+      "category": "DEX Core",
+      "address": "0x000000000004444c5dc75cb358380d2e3de08a90"
+    },
+    {
+      "rank": 9,
+      "name": "Uniswap V3 SwapRouter02",
+      "category": "DEX Router",
+      "address": "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
+      "prior_100blk_tx_share_pct": 0.75,
+      "prior_100blk_gas_share_pct": 0.7
+    },
+    {
+      "rank": 10,
+      "name": "Uniswap V2 Router02",
+      "category": "DEX Router",
+      "address": "0x7a250d5630b4cf539739df2c5dacb4c659f2488d"
+    },
+    {
+      "rank": 11,
+      "name": "Uniswap V3 USDC/WETH 0.05% Pool (shared V3 Pool code)",
+      "category": "DEX Pool",
+      "address": "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
+      "notes": "Code hash shared across all Uniswap V3 pools"
+    },
+    {
+      "rank": 12,
+      "name": "Uniswap V2 USDC/WETH Pair (shared V2 Pair code)",
+      "category": "DEX Pool",
+      "address": "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc",
+      "notes": "Code hash shared across all Uniswap V2 pairs"
+    },
+    {
+      "rank": 13,
+      "name": "ERC-4337 EntryPoint v0.7",
+      "category": "Account Abstraction",
+      "address": "0x0000000071727de22e5e9d8baf0edac6f37da032",
+      "prior_100blk_tx_share_pct": 1.37,
+      "prior_100blk_gas_share_pct": 2.03
+    },
+    {
+      "rank": 14,
+      "name": "ERC-4337 EntryPoint v0.6",
+      "category": "Account Abstraction",
+      "address": "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789"
+    },
+    {
+      "rank": 15,
+      "name": "CoW Protocol GPv2Settlement",
+      "category": "DEX Aggregator",
+      "address": "0x9008d19f58aabd9ed0d60971565aa8510560ab41",
+      "prior_100blk_tx_share_pct": 0.82,
+      "prior_100blk_gas_share_pct": 1.57
+    },
+    {
+      "rank": 16,
+      "name": "1inch AggregationRouterV6",
+      "category": "DEX Aggregator",
+      "address": "0x111111125421ca6dc452d289314280a0f8842a65"
+    },
+    {
+      "rank": 17,
+      "name": "0x AllowanceHolder",
+      "category": "DEX Aggregator",
+      "address": "0x0000000000001ff3684f28c67538d4d072c22734"
+    },
+    {
+      "rank": 18,
+      "name": "0x Exchange Proxy",
+      "category": "DEX Aggregator",
+      "address": "0xdef1c0ded9bec7f1a1670819833240f027b25eff"
+    },
+    {
+      "rank": 19,
+      "name": "Multicall3",
+      "category": "Infra",
+      "address": "0xca11bde05977b3631167028862be2a173976ca11"
+    },
+    {
+      "rank": 20,
+      "name": "Aave V3 Pool",
+      "category": "Lending",
+      "address": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2"
+    },
+    {
+      "rank": 21,
+      "name": "Lido stETH",
+      "category": "Liquid Staking",
+      "address": "0xae7ab96520de3a18e5e111b5eaab095312d7fe84"
+    },
+    {
+      "rank": 22,
+      "name": "Lido wstETH",
+      "category": "Liquid Staking",
+      "address": "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0"
+    },
+    {
+      "rank": 23,
+      "name": "WBTC",
+      "category": "Token",
+      "address": "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
+    },
+    {
+      "rank": 24,
+      "name": "DAI",
+      "category": "Stablecoin",
+      "address": "0x6b175474e89094c44da98b954eedeac495271d0f"
+    },
+    {
+      "rank": 25,
+      "name": "Ethena USDe",
+      "category": "Stablecoin",
+      "address": "0x4c9edd5852cd905f86c759e8383e09bff1e68b3"
+    },
+    {
+      "rank": 26,
+      "name": "Ethena sUSDe",
+      "category": "Stablecoin",
+      "address": "0x9d39a5de30e57443bff2a8307a4256c8797a3497"
+    },
+    {
+      "rank": 27,
+      "name": "Seaport 1.6",
+      "category": "NFT",
+      "address": "0x0000000000000068f116a894984e2db1123eb395"
+    },
+    {
+      "rank": 28,
+      "name": "Chainlink LINK",
+      "category": "Token",
+      "address": "0x514910771af9ca656af840dff83e8264ecf986ca"
+    },
+    {
+      "rank": 29,
+      "name": "Curve 3pool",
+      "category": "DEX Pool",
+      "address": "0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7"
+    },
+    {
+      "rank": 30,
+      "name": "Morpho Blue",
+      "category": "Lending",
+      "address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb"
+    },
+    {
+      "rank": 31,
+      "name": "BananaGun Router",
+      "category": "Trading Bot",
+      "address": "0x3328f7f4a1d1c57c35df56bbf0c9dcafca309c49"
+    },
+    {
+      "rank": 32,
+      "name": "Maestro Router 2",
+      "category": "Trading Bot",
+      "address": "0x80a64c6d7f12c47b7c66c5b4e20e72bc1fcd5d9e"
+    }
+  ]
+}

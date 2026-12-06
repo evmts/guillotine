@@ -102,3 +102,7 @@ node bench/compare/run.mjs
 node bench/blocks/fetch.mjs --start 26498000 --count 1000
 zig build bench-blocks -Doptimize=ReleaseFast -- --bundle .cache/mainnet-blocks/26498000-26498999.json
 ```
+
+### 4. Ultra-Realistic Regime (Pre-Compiled Canonical Mainnet Contracts)
+
+**Intent (Production Node with AOT/Pre-JIT Hot Contract Cache):** Identical to **Cold / Realistic Warm** (cold state, cold Keccak cache, zero peeking at timed blocks, strict 0-diff parity), except every participating EVM is given the exact same public list of **32 canonical high-traffic Ethereum mainnet contracts** (`bench/blocks/ultrarealistic_contracts.json` — e.g., USDT, USDC Proxy + Impl, WETH9, Uniswap Universal Router / V2 / V3 / V4 / Permit2, ERC-4337 EntryPoint v0.6/v0.7, CoW GPv2Settlement, 1inch, 0x, Multicall3, Aave V3, Lido stETH/wstETH, WBTC, DAI, Ethena USDe/sUSDe, Seaport 1.6, Curve 3pool, Morpho Blue) derived strictly out-of-sample from historical mainnet traffic (verified on prior blocks `26,497,900..26,497,999`, where USDT + USDC alone are 44.2% of contract-target transactions). Before the timer starts, every engine is allowed to pre-analyze, pre-JIT, or AOT-compile ONLY contracts matching that list (including shared bytecode hashes like Uniswap V2/V3 pools). All other contracts compile on demand during the timed run.
