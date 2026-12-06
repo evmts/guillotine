@@ -33,11 +33,25 @@ for (const file of zigFiles) {
   let debugHit: string | null = null;
   let swallowHit: string | null = null;
 
+  let inTest = false;
+  let testBraceDepth = 0;
+
   for (let i = 0; i < raw.length; i++) {
     const line = raw[i]!;
-    if (/^test\s*(?:"[^"]*")?\s*\{/.test(line)) break;
-    totalProdLines++;
     const code = stripLine(line);
+    if (!inTest && /^\s*test\b(?:\s*(?:"[^"]*"|@"[^"]*"|[A-Za-z_]\w*))?\s*\{/.test(code)) {
+      inTest = true;
+      testBraceDepth = 0;
+    }
+    if (inTest) {
+      for (const ch of code) {
+        if (ch === "{") testBraceDepth++;
+        else if (ch === "}") testBraceDepth--;
+      }
+      if (testBraceDepth <= 0) inTest = false;
+      continue;
+    }
+    totalProdLines++;
 
     if (/\bassert\s*\(/.test(code)) totalAsserts++;
 
@@ -95,6 +109,7 @@ lines.push(`zig-assertion-density ${density.toFixed(2)}`);
 const rustFiles = [
   ...new Glob("lib/ark/src/**/*.rs").scanSync("."),
   ...new Glob("lib/foundry-compilers/src/**/*.rs").scanSync("."),
+  ...new Glob("lib/voltaire/src/**/*.rs").scanSync("."),
 ].sort();
 
 for (const file of rustFiles) {

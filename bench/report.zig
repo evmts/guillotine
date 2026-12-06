@@ -64,8 +64,8 @@ pub fn markdown(writer: *std.Io.Writer, rows: []const Row) !void {
     for (rows) |row| {
         if (row.statistics) |value| {
             try writer.print("| {s} | {s} | {s} | {d:.2} | {d:.2} | {d:.2} | {d} | {d:.2} | {d} | {d:.2} | {s} |\n", .{
-                row.name,      row.mode,          row.hardfork,   row.ns_per_op.?,    value.median_ns, value.mean_ns,
-                value.p95_ns,  value.ops_per_sec, row.gas_used.?, value.mgas_per_sec, row.status,
+                row.name,     row.mode,          row.hardfork,   row.ns_per_op.?,    value.median_ns, value.mean_ns,
+                value.p95_ns, value.ops_per_sec, row.gas_used.?, value.mgas_per_sec, row.status,
             });
         } else {
             try writer.print("| {s} | {s} | {s} | — | — | — | — | — | — | — | {s}: {s} |\n", .{ row.name, row.mode, row.hardfork, row.status, row.reason orelse "unknown failure" });

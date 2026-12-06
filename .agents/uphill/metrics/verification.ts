@@ -72,8 +72,8 @@ for (const file of leanFiles) {
 }
 lines.push(`lean-theorems ${totalTheorems}`);
 
-// 2. SMT-LIB2 proofs in verify/smt/proofs/
-const smtFiles = [...new Glob("verify/smt/**/*.smt2").scanSync(".")].sort();
+// 2. SMT-LIB2 proofs in verify/smt/proofs/ (exclude companion vacuity/*.smt2 queries)
+const smtFiles = [...new Glob("verify/smt/proofs/*.smt2").scanSync(".")].sort();
 lines.push(`smt-proofs ${smtFiles.length}`);
 
 // 3. Inline test coverage across production src/**/*.zig

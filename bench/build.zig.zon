@@ -4,5 +4,5 @@
     .fingerprint = 0xbc167f7a3c1a74a,
     .minimum_zig_version = "0.15.1",
     .dependencies = .{ .guillotine = .{ .path = ".." } },
-    .paths = .{ "" },
+    .paths = .{""},
 }

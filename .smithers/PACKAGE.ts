@@ -238,11 +238,11 @@ export const Package = S.Package({
     // Fast static hygiene checks
     "zig-fmt": S.Shell.Test({
       bin: S.Host.bin("zig"),
-      args: ["fmt", "--check", "src/"],
+      args: ["fmt", "--check", "src/", "build.zig", "bench/"],
       env,
       sandbox: "none",
       timeout: "5m",
-      data: [zigCoreSources]
+      data: [zigCoreSources, benchSources]
     }),
     "zig-ast-check": S.Shell.Test({
       bin: S.Host.bin("sh"),
@@ -259,29 +259,41 @@ export const Package = S.Package({
     }),
     "tigerstyle-check": S.Shell.Test({
       bin: S.Host.bin("python3"),
-      args: [
-        "-c",
-        [
-          "import pathlib, re, sys",
-          "bad = []",
-          "for p in sorted(pathlib.Path('src').rglob('*.zig')):",
-          "    if p.name.endswith(('_test.zig', '_tests.zig', '_bench.zig')) or '/_test_utils/' in str(p): continue",
-          "    for idx, line in enumerate(p.read_text(errors='replace').splitlines(), 1):",
-          "        if re.match(r'^test\\s*(?:\"[^\"]*\")?\\s*\\{', line): break",
-          "        code = line.split('//', 1)[0]",
-          "        if 'std.debug.print(' in code: bad.append(f'{p}:{idx}: forbidden std.debug.print')",
-          "        if re.search(r'\\bcatch\\s*\\{\\s*\\}', code): bad.append(f'{p}:{idx}: forbidden empty catch {{}}')",
-          "if bad: print('\\n'.join(bad), file=sys.stderr); sys.exit(1)"
-        ].join("\n")
-      ],
+      args: ["scripts/check-tigerstyle.py", "--stats"],
       sandbox: "none",
       timeout: "5m",
-      data: [zigCoreSources]
+      data: [zigCoreSources, S.file("//scripts/check-tigerstyle.py")]
+    }),
+    "c-abi-parity": S.Shell.Test({
+      bin: S.Host.bin("python3"),
+      args: ["scripts/check-c-abi-parity.py", "--stats"],
+      sandbox: "none",
+      timeout: "2m",
+      data: [zigCoreSources, cSdkSources, S.file("//scripts/check-c-abi-parity.py")]
+    }),
+    "lean-hygiene": S.Shell.Test({
+      bin: S.Host.bin("python3"),
+      args: ["scripts/check-lean-hygiene.py", "--stats"],
+      sandbox: "none",
+      timeout: "2m",
+      data: [verifySources, S.file("//scripts/check-lean-hygiene.py")]
+    }),
+    "smt-pin-check": S.Shell.Test({
+      bin: S.Host.bin("python3"),
+      args: ["verify/smt/run_smt_suite.py", "--check-pins"],
+      sandbox: "none",
+      timeout: "2m",
+      data: [verifySources]
     }),
 
     "unit-test-inventory": S.Shell.Test({
-      bin: S.Host.bin("python3"),
-      args: ["scripts/check-unit-test-inventory.py"],
+      bin: S.Host.bin("sh"),
+      args: [
+        "-eu",
+        "-c",
+        "python3 scripts/check-unit-test-inventory.py --self-test && python3 scripts/check-unit-test-inventory.py"
+      ],
+      tools: [S.Host.bin("python3")],
       sandbox: "none",
       timeout: "5m",
       data: [zigTestSources, S.file("//scripts/check-unit-test-inventory.py")]

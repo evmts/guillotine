@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
@@ -34,40 +36,31 @@ jobs:
           echo "zig ast-check: $checked tracked files, $failed failed"
           test "$checked" -gt 0
           test "$failed" -eq 0
-      - name: Canonical Zig formatting (zig fmt --check src/)
-        run: zig fmt --check src/
+      - name: Canonical Zig formatting (zig fmt --check src/ build.zig bench/)
+        run: zig fmt --check src/ build.zig bench/
       - name: Unit test inventory (every src test file is imported or accounted for)
-        run: python3 scripts/check-unit-test-inventory.py
+        run: |
+          python3 scripts/check-unit-test-inventory.py --self-test
+          python3 scripts/check-unit-test-inventory.py
       - name: Memory safety audit linter (every allocation/free documented and proved in MEMORY.md)
         run: |
           python3 scripts/check-memory-audit.py --self-test
           python3 -m unittest scripts/test_check_memory_audit.py
           python3 scripts/check-memory-audit.py --stats
-      - name: TigerStyle hygiene check (no prod debug prints or empty catches)
-        shell: bash
+      - name: TigerStyle safety & opcode-handler hook linter
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import pathlib, re, sys
-          root = pathlib.Path("src")
-          bad = []
-          for p in sorted(root.rglob("*.zig")):
-              if p.name.endswith(("_test.zig", "_tests.zig", "_bench.zig")) or "/_test_utils/" in str(p):
-                  continue
-              lines = p.read_text(errors="replace").splitlines()
-              for idx, line in enumerate(lines, 1):
-                  if re.match(r'^test\s*(?:"[^"]*")?\s*\{', line):
-                      break
-                  code = line.split("//", 1)[0]
-                  if "std.debug.print(" in code:
-                      bad.append(f"{p}:{idx}: forbidden std.debug.print in production code")
-                  if re.search(r'\bcatch\s*\{\s*\}', code):
-                      bad.append(f"{p}:{idx}: forbidden empty catch {{}} in production code")
-          if bad:
-              print("\n".join(bad), file=sys.stderr)
-              sys.exit(1)
-          print("TigerStyle hygiene check passed.")
-          PY
+          python3 scripts/check-tigerstyle.py --stats
+          python3 -m unittest scripts/test_check_tigerstyle.py
+      - name: C ABI header <-> Zig export parity check
+        run: |
+          python3 scripts/check-c-abi-parity.py --stats
+          python3 -m unittest scripts/test_check_c_abi_parity.py
+      - name: Lean 4 proof hygiene (zero sorry/admit/axiom/native_decide)
+        run: |
+          python3 scripts/check-lean-hygiene.py --stats
+          python3 -m unittest scripts/test_check_lean_hygiene.py
+      - name: SMT model pins & opcode table audit (solver-free)
+        run: python3 verify/smt/run_smt_suite.py --check-pins
 
   smithers-factory:
     name: Smithers Factory, Wiki, Audit & Docs
@@ -81,6 +74,8 @@ jobs:
       SMITHERS_CACHE_WRITE_TOKEN: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && secrets.SMITHERS_CACHE_WRITE_TOKEN || '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -153,6 +148,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
@@ -221,7 +217,9 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.toolchain.outputs.rust }}-
       - name: Foundry Linux archive regression (#815)
         run: node --test .smithers/tests/foundry-link.test.mjs
-      - name: Rust workspace tests
+      - name: Rust workspace tests (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --locked
       - name: Build
         run: zig build $ZIG_CI_FLAGS
@@ -299,6 +297,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
@@ -376,6 +375,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
@@ -445,6 +445,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:

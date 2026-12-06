@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Fast (<5s) local pre-push check mirroring the static gates in .github/workflows/ci.yml.
+# Usage: scripts/check-fast.sh   (or `zig build check`)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+if ! command -v zig >/dev/null 2>&1; then
+  for cand in "$HOME/.zvm/0.17.1" "$HOME/.zvm/bin"; do
+    if [ -x "$cand/zig" ]; then
+      export PATH="$cand:$PATH"
+      break
+    fi
+  done
+fi
+
+echo "==> [1/8] zig ast-check (src/, test/, bench/, verify/, build.zig)"
+jobs="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+files_tmp="$(mktemp)"
+trap 'rm -f "$files_tmp"' EXIT
+find build.zig src test bench verify -name '*.zig' \
+  -not -path '*/.zig-cache/*' -not -path '*/zig-out/*' -not -path '*/zig-pkg/*' \
+  -not -path '*/engines/*' -print0 > "$files_tmp"
+checked="$(tr -cd '\0' < "$files_tmp" | wc -c | tr -d ' ')"
+test "$checked" -gt 0
+xargs -0 -P "$jobs" -n 1 zig ast-check < "$files_tmp"
+echo "    zig ast-check: $checked files OK"
+
+echo "==> [2/8] zig fmt --check src/ build.zig bench/"
+zig fmt --check src/ build.zig bench/
+
+echo "==> [3/8] TigerStyle safety & opcode-handler hook linter"
+python3 scripts/check-tigerstyle.py --stats
+python3 -m unittest scripts/test_check_tigerstyle.py
+
+echo "==> [4/8] Unit test inventory (+ self-test)"
+python3 scripts/check-unit-test-inventory.py --self-test
+python3 scripts/check-unit-test-inventory.py
+
+echo "==> [5/8] Memory safety audit registry (+ self-test & unit tests)"
+python3 scripts/check-memory-audit.py --self-test
+python3 -m unittest scripts/test_check_memory_audit.py
+python3 scripts/check-memory-audit.py --stats
+
+echo "==> [6/8] C ABI header <-> Zig export parity (+ unit tests)"
+python3 scripts/check-c-abi-parity.py --stats
+python3 -m unittest scripts/test_check_c_abi_parity.py
+
+echo "==> [7/8] Lean 4 proof hygiene (+ unit tests)"
+python3 scripts/check-lean-hygiene.py --stats
+python3 -m unittest scripts/test_check_lean_hygiene.py
+
+echo "==> [8/8] SMT model_pins.json & opcode table audit (solver-free)"
+python3 verify/smt/run_smt_suite.py --check-pins
+
+echo "ALL FAST CHECKS PASSED."

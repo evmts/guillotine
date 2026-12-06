@@ -5467,6 +5467,7 @@ def main() -> int:
     ap.add_argument("--no-vacuity", action="store_true", help="skip hypothesis consistency checks")
     ap.add_argument("--strict-audit", action="store_true", help="treat opcode audit warnings as failures")
     ap.add_argument("--update-pins", action="store_true", help="re-pin modeled Zig sources after review")
+    ap.add_argument("--check-pins", action="store_true", help="verify model_pins.json and opcode table audit without invoking a solver or rewriting files")
     ap.add_argument("--emit-only", action="store_true", help="write .smt2 files without solving")
     ap.add_argument("--list", action="store_true", help="list theorems and exit")
     args = ap.parse_args()
@@ -5480,24 +5481,52 @@ def main() -> int:
     t_start = time.monotonic()
     failures: List[str] = []
 
-    fallback: Optional[str] = None
-    if args.solver == "auto":
-        solvers = ["bitwuzla"] if shutil.which("bitwuzla") else ["z3"] if shutil.which("z3") else []
-        # Neither solver dominates (Bitwuzla: memory gas in minutes; Z3: SDIV/SMOD
-        # in seconds). Retry only non-definitive answers with the other solver.
-        if solvers == ["bitwuzla"] and shutil.which("z3"):
-            fallback = "z3"
-    elif args.solver == "both":
-        solvers = ["bitwuzla", "z3"]
-    else:
-        solvers = [args.solver]
-    pinned_solvers = sorted({t.solver for t in THEOREMS if t.solver and re.search(args.only, t.name)})
-    missing = [s for s in list(solvers) + pinned_solvers if not shutil.which(s)]
-    if not solvers or missing:
-        print(f"error: solver not found on PATH: {missing or 'bitwuzla/z3'}", file=sys.stderr)
-        return 2
-
     selected = [t for t in THEOREMS if re.search(args.only, t.name)]
+
+    if args.check_pins:
+        for t in selected:
+            if t.structural_error:
+                failures.append(f"{t.name}: {t.structural_error}")
+        pin_errors = check_pins(False)
+        failures.extend(f"model pin: {e}" for e in pin_errors)
+        errors, warnings, notes = audit_opcode_table()
+        for e in errors:
+            failures.append(f"opcode_table_audit: {e}")
+        if args.strict_audit:
+            for wmsg in warnings:
+                failures.append(f"opcode_table_audit (strict): {wmsg}")
+        total = time.monotonic() - t_start
+        if failures:
+            print(f"SMT pin/audit check FAILED ({len(failures)} problem(s)) in {total:.2f}s", file=sys.stderr)
+            for f in failures:
+                print(f"  - {f}", file=sys.stderr)
+            return 1
+        pin_count = len({ref for t in THEOREMS for ref in t.sources})
+        print(
+            f"SMT pin/audit check OK: {len(selected)} theorems, {pin_count} source pins verified, "
+            f"opcode audit errors={len(errors)} warn={len(warnings)} notes={len(notes)} in {total:.2f}s"
+        )
+        return 0
+
+    solvers: List[str] = []
+    fallback: Optional[str] = None
+    if not args.emit_only:
+        if args.solver == "auto":
+            solvers = ["bitwuzla"] if shutil.which("bitwuzla") else ["z3"] if shutil.which("z3") else []
+            # Neither solver dominates (Bitwuzla: memory gas in minutes; Z3: SDIV/SMOD
+            # in seconds). Retry only non-definitive answers with the other solver.
+            if solvers == ["bitwuzla"] and shutil.which("z3"):
+                fallback = "z3"
+        elif args.solver == "both":
+            solvers = ["bitwuzla", "z3"]
+        else:
+            solvers = [args.solver]
+        pinned_solvers = sorted({t.solver for t in THEOREMS if t.solver and re.search(args.only, t.name)})
+        missing = [s for s in list(solvers) + pinned_solvers if not shutil.which(s)]
+        if not solvers or missing:
+            print(f"error: solver not found on PATH: {missing or 'bitwuzla/z3'}", file=sys.stderr)
+            return 2
+
     PROOFS.mkdir(exist_ok=True)
     (PROOFS / "vacuity").mkdir(exist_ok=True)
     for stale in list(PROOFS.glob("*.smt2")) + list((PROOFS / "vacuity").glob("*.smt2")):
@@ -5518,10 +5547,21 @@ def main() -> int:
     pin_errors = check_pins(args.update_pins)
     failures.extend(f"model pin: {e}" for e in pin_errors)
 
-    print(f"Guillotine SMT suite: {len(selected)} theorems, {len(jobs)} queries, solver(s): {', '.join(solvers)}")
+    solver_desc = ", ".join(solvers) if solvers else "none (--emit-only)"
+    print(f"Guillotine SMT suite: {len(selected)} theorems, {len(jobs)} queries, solver(s): {solver_desc}")
     print(f"proof files: {PROOFS.relative_to(REPO)}/")
     if args.emit_only:
-        return 1 if failures else 0
+        errors, warnings, _ = audit_opcode_table()
+        for e in errors:
+            failures.append(f"opcode_table_audit: {e}")
+        if args.strict_audit:
+            for wmsg in warnings:
+                failures.append(f"opcode_table_audit (strict): {wmsg}")
+        if failures:
+            for f in failures:
+                print(f"  - {f}", file=sys.stderr)
+            return 1
+        return 0
 
     outcomes: List[Outcome] = []
     workers = args.jobs or max(2, (os_cpu() or 4))

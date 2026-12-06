@@ -149,7 +149,7 @@ pub fn Runner(comptime evm: type, comptime fusion: bool, comptime profile: workl
                     if (comptime @hasField(evm.Opcode, "CLZ")) {
                         var code: std.ArrayList(u8) = .empty;
                         defer code.deinit(allocator);
-                        for (0..workloads.repetitions) |_| try code.appendSlice(allocator, &.{ 0x60, 7, @intFromEnum(evm.Opcode.CLZ), 0x60, 0, 0x52 });
+                        for (0..workloads.repetitions) |_| try code.appendSlice(allocator, &.{ 0x60, 7, @backingInt(evm.Opcode.CLZ), 0x60, 0, 0x52 });
                         try code.appendSlice(allocator, &.{ 0x60, 32, 0x60, 0, 0xf3 });
                         try self.install(code.items);
                     } else return error.UnsupportedOpcode;

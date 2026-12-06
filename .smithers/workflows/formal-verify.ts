@@ -7,11 +7,11 @@ const leanAndSmt = CiJob.make("lean-and-smt-verify", {
   steps: [
     {
       name: "lean-zero-sorry",
-      run: "! grep -rnw sorry verify/lean/GuillotineVerify verify/lean/GuillotineZean verify/lean/GuillotineEthLib",
+      run: "python3 scripts/check-lean-hygiene.py --stats && python3 -m unittest scripts/test_check_lean_hygiene.py",
     },
     {
       name: "lean-build-and-smt-pins",
-      run: "if command -v python3 >/dev/null 2>&1; then python3 verify/smt/run_smt_suite.py --emit-only; else echo 'python3 unavailable in container'; fi && PATH=\"$HOME/.elan/bin:$PATH\"; if command -v lake >/dev/null 2>&1; then (cd verify/lean && lake build GuillotineVerify GuillotineZean GuillotineEthLib); else echo 'lake unavailable in container; static 0-sorry check passed'; fi",
+      run: "if command -v python3 >/dev/null 2>&1; then python3 verify/smt/run_smt_suite.py --check-pins; else echo 'python3 unavailable in container'; fi && PATH=\"$HOME/.elan/bin:$PATH\"; if command -v lake >/dev/null 2>&1; then (cd verify/lean && lake build GuillotineVerify GuillotineSpec GuillotineZean GuillotineEthLib); else echo 'lake unavailable in container; static lean-hygiene check passed'; fi",
     },
   ],
 })
@@ -21,11 +21,11 @@ const zigArithPqAndDocs = CiJob.make("zig-pq-and-doc-counts", {
   steps: [
     {
       name: "zig-fmt-wide-arith-pq",
-      run: "if command -v zig >/dev/null 2>&1; then zig fmt --check src/ && zig build test-unit -j1 -Dstrip=true; else echo 'zig unavailable in container'; fi",
+      run: "if command -v zig >/dev/null 2>&1; then zig fmt --check src/ build.zig bench/ && zig build test-unit -j1 -Dstrip=true; else echo 'zig unavailable in container'; fi",
     },
     {
       name: "doc-counts-and-wiki-freshness",
-      run: "node .smithers/wiki/build-feed.mjs --check && node .smithers/docs/arbitrum-networks.mjs && grep -q 'GuillotineVerify' README.md && grep -q 'GuillotineZean' README.md && grep -q '141' README.md",
+      run: "node .smithers/wiki/build-feed.mjs --check && node .smithers/docs/arbitrum-networks.mjs && grep -q 'GuillotineVerify' README.md && grep -q 'GuillotineZean' README.md && grep -q 'verify-smt' README.md",
     },
   ],
 })

@@ -58,9 +58,24 @@ for (const file of prodZig) {
   let seenOpen = false;
   let isTypeFn = false;
 
+  let inTest = false;
+  let testBraceDepth = 0;
+
   for (let i = 0; i < raw.length; i++) {
     const line = raw[i]!;
-    if (/^test\s*(?:"[^"]*")?\s*\{/.test(line)) break;
+    const code = stripLine(line);
+    if (!inTest && /^\s*test\b(?:\s*(?:"[^"]*"|@"[^"]*"|[A-Za-z_]\w*))?\s*\{/.test(code)) {
+      inTest = true;
+      testBraceDepth = 0;
+    }
+    if (inTest) {
+      for (const ch of code) {
+        if (ch === "{") testBraceDepth++;
+        else if (ch === "}") testBraceDepth--;
+      }
+      if (testBraceDepth <= 0) inTest = false;
+      continue;
+    }
 
     if (!longLineHit && line.length > 120) {
       longLineHit = `line ${i + 1}: ${line.length} chars (limit 120)`;
@@ -69,7 +84,6 @@ for (const file of prodZig) {
       todoHit = `line ${i + 1}: unresolved work marker`;
     }
 
-    const code = stripLine(line);
     if (fnStart === -1) {
       const m = code.match(
         /^\s*(?:pub\s+)?(?:inline\s+|export\s+|extern\s+(?:"[^"]*"\s+)?)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/,

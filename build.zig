@@ -69,6 +69,10 @@ pub fn build(b: *std.Build) void {
         modules.exe_mod.strip = strip;
     }
 
+    // Test configuration options
+    const test_filters = b.option([]const []const u8, "test-filter", "Filter tests by pattern (repeatable; applies to all test types)") orelse &.{};
+    const test_verbose = b.option(bool, "test-verbose", "Print every EEST state-test failure (state-tests)") orelse false;
+
     // Importing an external module's functions does not run its inline tests.
     // Keep the synchronized ModExp implementation's arithmetic and precompile
     // regressions reachable from this repository's validation surface.
@@ -80,7 +84,8 @@ pub fn build(b: *std.Build) void {
             .root_module = if (is_crypto) modules.crypto_mod else b.createModule(.{
                 .root_source_file = b.path(b.fmt("lib/voltaire/src/{s}/modexp.zig", .{area})),
                 .target = target,
-                .optimize = .debug,
+                .optimize = optimize,
+                .strip = strip_debug,
             }),
             .use_llvm = true,
         });
@@ -89,6 +94,7 @@ pub fn build(b: *std.Build) void {
             modexp_test.root_module.addImport("crypto", modules.crypto_mod);
         }
         modexp_test.root_module.link_libc = true;
+        if (test_filters.len > 0) modexp_test.filters = test_filters;
         modexp_tests_step.dependOn(&b.addRunArtifact(modexp_test).step);
     }
 
@@ -183,6 +189,7 @@ pub fn build(b: *std.Build) void {
         .root_module = evmc_test_mod,
         .use_llvm = true,
     });
+    if (test_filters.len > 0) evmc_tests.filters = test_filters;
     const evmc_test_step = b.step("test-evmc", "Run EVMC ABI v12 integration tests");
     evmc_test_step.dependOn(&b.addRunArtifact(evmc_tests).step);
 
@@ -218,10 +225,6 @@ pub fn build(b: *std.Build) void {
     const napi_step = b.step("napi", "Build Node-API native addon (zig-out/lib/guillotine.node)");
     napi_step.dependOn(&install_napi.step);
 
-    // Test configuration options
-    const test_filter = b.option([]const u8, "test-filter", "Filter tests by pattern (applies to all test types)");
-    const test_verbose = b.option(bool, "test-verbose", "Print every EEST state-test failure (state-tests)") orelse false;
-
     // Unit tests from src/root.zig (same imports as evm_mod; dedicated root
     // module so -Dstrip applies only to the test root, never shared evm_mod).
     const unit_tests_mod = b.createModule(.{
@@ -244,8 +247,8 @@ pub fn build(b: *std.Build) void {
         // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
         .use_llvm = true,
     });
-    if (test_filter) |filter| {
-        unit_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) {
+        unit_tests.filters = test_filters;
     }
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const unit_test_step = b.step("test-unit", "Run unit tests from src/**/*.zig");
@@ -288,7 +291,7 @@ pub fn build(b: *std.Build) void {
         if (target.result.os.tag == .linux) tests.root_module.linkSystemLibrary("unwind", .{});
     }
     for ([_]*std.Build.Step.Compile{ bytecode_c_tests, layer2_package_tests, provider_tests }) |tests| {
-        if (test_filter) |filter| tests.filters = b.dupeStrings(&.{filter});
+        if (test_filters.len > 0) tests.filters = test_filters;
         unit_test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
@@ -313,7 +316,7 @@ pub fn build(b: *std.Build) void {
         // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
         .use_llvm = true,
     });
-    if (test_filter) |filter| c_abi_unit_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) c_abi_unit_tests.filters = test_filters;
     unit_test_step.dependOn(&b.addRunArtifact(c_abi_unit_tests).step);
 
     // Inline tests of the EVMC sources (evmc_c_api.zig, evmc_host_db.zig, evmc_types.zig).
@@ -324,7 +327,7 @@ pub fn build(b: *std.Build) void {
         // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
         .use_llvm = true,
     });
-    if (test_filter) |filter| evmc_unit_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) evmc_unit_tests.filters = test_filters;
     evmc_test_step.dependOn(&b.addRunArtifact(evmc_unit_tests).step);
 
     // Library tests from lib/root.zig
@@ -344,8 +347,8 @@ pub fn build(b: *std.Build) void {
     }
     if (bn254_lib) |bn254| lib_tests.root_module.linkLibrary(bn254);
     lib_tests.root_module.link_libc = true;
-    if (test_filter) |filter| {
-        lib_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) {
+        lib_tests.filters = test_filters;
     }
     const run_lib_tests = b.addRunArtifact(lib_tests);
     const lib_test_step = b.step("test-lib", "Run library tests from lib/**/*.zig");
@@ -378,8 +381,8 @@ pub fn build(b: *std.Build) void {
     integration_tests.root_module.addImport("evm_c_api", shared_lib_mod);
     if (bn254_lib) |bn254| integration_tests.root_module.linkLibrary(bn254);
     integration_tests.root_module.link_libc = true;
-    if (test_filter) |filter| {
-        integration_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) {
+        integration_tests.filters = test_filters;
     }
     const run_integration_tests = b.addRunArtifact(integration_tests);
     const integration_test_step = b.step("test-integration", "Run integration tests from test/**/*.zig");
@@ -403,8 +406,8 @@ pub fn build(b: *std.Build) void {
         fixture_tests.root_module.addIncludePath(b.path("lib/foundry-compilers"));
     }
     fixture_tests.root_module.link_libc = true;
-    if (test_filter) |filter| {
-        fixture_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) {
+        fixture_tests.filters = test_filters;
     }
     const run_fixture_tests = b.addRunArtifact(fixture_tests);
     const fixture_test_step = b.step("test-fixtures", "Run fixture tests comparing MainEvm and MinimalEvm");
@@ -428,7 +431,7 @@ pub fn build(b: *std.Build) void {
         }),
         .use_llvm = true,
     });
-    if (test_filter) |filter| jit_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) jit_tests.filters = test_filters;
     const jit_test_step = b.step("test-jit", "Run native JIT tests (src/jit, test/jit)");
     jit_test_step.dependOn(&b.addRunArtifact(jit_tests).step);
 
@@ -448,7 +451,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     jit_exec_tests.root_module.addImport("jit", jit_mod);
-    if (test_filter) |filter| jit_exec_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) jit_exec_tests.filters = test_filters;
     jit_test_step.dependOn(&b.addRunArtifact(jit_exec_tests).step);
 
     const jit_differential_tests = b.addTest(.{
@@ -467,7 +470,7 @@ pub fn build(b: *std.Build) void {
     if (bn254_lib) |bn254| jit_differential_tests.root_module.linkLibrary(bn254);
     jit_differential_tests.root_module.link_libc = true;
     if (target.result.os.tag == .linux) jit_differential_tests.root_module.linkSystemLibrary("unwind", .{});
-    if (test_filter) |filter| jit_differential_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) jit_differential_tests.filters = test_filters;
     jit_test_step.dependOn(&b.addRunArtifact(jit_differential_tests).step);
 
     // JIT compile-side benchmark (emitted size, compile time, peak temporary
@@ -495,7 +498,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = true,
     });
     jit_bench_tests.root_module.addImport("jit", jit_mod);
-    if (test_filter) |filter| jit_bench_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) jit_bench_tests.filters = test_filters;
     jit_test_step.dependOn(&b.addRunArtifact(jit_bench_tests).step);
 
     // ERC20 deployment gas issue test
@@ -653,11 +656,11 @@ pub fn build(b: *std.Build) void {
             // Omit DWARF from sharded Linux binaries while retaining Debug checks.
             .strip = strip_debug orelse if (target.result.os.tag == .linux and opcode_suite != .all) true else null,
             .target = target,
-            .optimize = .debug,
+            .optimize = optimize,
         }),
         .use_llvm = true,
     });
-    if (test_filter) |filter| all_opcode_tests.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) all_opcode_tests.filters = test_filters;
     all_opcode_tests.root_module.addImport("evm", modules.evm_mod);
     all_opcode_tests.root_module.addImport("voltaire", modules.primitives_mod);
     all_opcode_tests.root_module.addImport("crypto", modules.crypto_mod);
@@ -665,7 +668,7 @@ pub fn build(b: *std.Build) void {
     all_opcode_tests.root_module.addImport("log", b.createModule(.{
         .root_source_file = b.path("src/log.zig"),
         .target = target,
-        .optimize = .debug,
+        .optimize = optimize,
     }));
     if (bn254_lib) |bn254| all_opcode_tests.root_module.linkLibrary(bn254);
     all_opcode_tests.root_module.link_libc = true;
@@ -701,8 +704,8 @@ pub fn build(b: *std.Build) void {
                 .use_llvm = true,
             });
             // Apply test filter if specified
-            if (test_filter) |filter| {
-                t.filters = b.dupeStrings(&.{filter});
+            if (test_filters.len > 0) {
+                t.filters = test_filters;
             }
             // Inject module dependencies used by the differential harness
             t.root_module.addImport("evm", modules.evm_mod);
@@ -745,7 +748,7 @@ pub fn build(b: *std.Build) void {
             }),
             .use_llvm = true,
         });
-        if (test_filter) |filter| precompile_tests.filters = b.dupeStrings(&.{filter});
+        if (test_filters.len > 0) precompile_tests.filters = test_filters;
         precompile_tests.root_module.addImport("evm", modules.evm_mod);
         precompile_tests.root_module.addImport("voltaire", modules.primitives_mod);
         precompile_tests.root_module.addImport("crypto", modules.crypto_mod);
@@ -929,8 +932,8 @@ pub fn build(b: *std.Build) void {
     specs_test.root_module.link_libc = true;
 
     // Apply test filter if specified
-    if (test_filter) |filter| {
-        specs_test.filters = b.dupeStrings(&.{filter});
+    if (test_filters.len > 0) {
+        specs_test.filters = test_filters;
     }
 
     const run_specs_test = b.addRunArtifact(specs_test);
@@ -976,6 +979,7 @@ pub fn build(b: *std.Build) void {
         .root_module = evm_fusion_off_mod,
         .use_llvm = true,
     });
+    if (test_filters.len > 0) evm_fusion_off_tests.filters = test_filters;
     if (bn254_lib) |bn254| evm_fusion_off_tests.root_module.linkLibrary(bn254);
     evm_fusion_off_tests.root_module.link_libc = true;
     if (target.result.os.tag == .linux) evm_fusion_off_tests.root_module.linkSystemLibrary("unwind", .{});
@@ -993,7 +997,7 @@ pub fn build(b: *std.Build) void {
     if (b.option([]const u8, "spec-fork", "EEST fork(s) to run (comma-separated)")) |fork| {
         run_state_tests.addArg(b.fmt("--fork={s}", .{fork}));
     }
-    if (test_filter) |filter| {
+    for (test_filters) |filter| {
         run_state_tests.addArg(b.fmt("--filter={s}", .{filter}));
     }
     if (b.option([]const u8, "spec-report", "Path to write EEST JSON summary report")) |report_path| {
@@ -1022,6 +1026,7 @@ pub fn build(b: *std.Build) void {
     if (bn254_lib) |bn254| layer2_tests.root_module.linkLibrary(bn254);
     layer2_tests.root_module.link_libc = true;
     if (target.result.os.tag == .linux) layer2_tests.root_module.linkSystemLibrary("unwind", .{});
+    if (test_filters.len > 0) layer2_tests.filters = test_filters;
     const layer2_tests_step = b.step("test-layer2", "Run Layer 2 (Base & OP Stack) unit tests");
     layer2_tests_step.dependOn(&b.addRunArtifact(layer2_tests).step);
     // Layer 2 host adapter over the real EVM. Separate artifact: the `evm` module already
@@ -1041,6 +1046,7 @@ pub fn build(b: *std.Build) void {
     if (bn254_lib) |bn254| layer2_host_tests.root_module.linkLibrary(bn254);
     layer2_host_tests.root_module.link_libc = true;
     if (target.result.os.tag == .linux) layer2_host_tests.root_module.linkSystemLibrary("unwind", .{});
+    if (test_filters.len > 0) layer2_host_tests.filters = test_filters;
     layer2_tests_step.dependOn(&b.addRunArtifact(layer2_host_tests).step);
 
     // Self-contained in-repo benchmark steps (`bench`, `bench-build`, `test-bench`).
@@ -1082,7 +1088,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path("test/fusions.zig"),
                 .target = target,
-                .optimize = .debug,
+                .optimize = optimize,
                 .strip = strip_debug,
             }),
             // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
@@ -1092,9 +1098,10 @@ pub fn build(b: *std.Build) void {
         fusions_basic.root_module.addImport("voltaire", modules.primitives_mod);
         fusions_basic.root_module.addImport("crypto", modules.crypto_mod);
         fusions_basic.root_module.addImport("build_options", options_mod);
-        fusions_basic.root_module.addImport("log", b.createModule(.{ .root_source_file = b.path("src/log.zig"), .target = target, .optimize = .debug }));
+        fusions_basic.root_module.addImport("log", b.createModule(.{ .root_source_file = b.path("src/log.zig"), .target = target, .optimize = optimize }));
         if (bn254_lib) |bn254| fusions_basic.root_module.linkLibrary(bn254);
         fusions_basic.root_module.link_libc = true;
+        if (test_filters.len > 0) fusions_basic.filters = test_filters;
 
         // Dispatch-specific fusion tests (jump resolution, etc.)
         const fusions_dispatch = b.addTest(.{
@@ -1102,7 +1109,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path("test/fusions_dispatch.zig"),
                 .target = target,
-                .optimize = .debug,
+                .optimize = optimize,
                 .strip = strip_debug,
             }),
             // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
@@ -1112,9 +1119,10 @@ pub fn build(b: *std.Build) void {
         fusions_dispatch.root_module.addImport("voltaire", modules.primitives_mod);
         fusions_dispatch.root_module.addImport("crypto", modules.crypto_mod);
         fusions_dispatch.root_module.addImport("build_options", options_mod);
-        fusions_dispatch.root_module.addImport("log", b.createModule(.{ .root_source_file = b.path("src/log.zig"), .target = target, .optimize = .debug }));
+        fusions_dispatch.root_module.addImport("log", b.createModule(.{ .root_source_file = b.path("src/log.zig"), .target = target, .optimize = optimize }));
         if (bn254_lib) |bn254| fusions_dispatch.root_module.linkLibrary(bn254);
         fusions_dispatch.root_module.link_libc = true;
+        if (test_filters.len > 0) fusions_dispatch.filters = test_filters;
 
         // Differential harness: non-fuseable pattern sanity check
         const fusions_diff_toggle = b.addTest(.{
@@ -1122,7 +1130,7 @@ pub fn build(b: *std.Build) void {
             .root_module = b.createModule(.{
                 .root_source_file = b.path("test/differential/synthetic_toggle_test.zig"),
                 .target = target,
-                .optimize = .debug,
+                .optimize = optimize,
                 .strip = strip_debug,
             }),
             // Force LLVM backend: native Zig backend on Linux x86 doesn't support tail calls yet
@@ -1132,10 +1140,11 @@ pub fn build(b: *std.Build) void {
         fusions_diff_toggle.root_module.addImport("voltaire", modules.primitives_mod);
         fusions_diff_toggle.root_module.addImport("crypto", modules.crypto_mod);
         fusions_diff_toggle.root_module.addImport("build_options", options_mod);
-        fusions_diff_toggle.root_module.addImport("log", b.createModule(.{ .root_source_file = b.path("src/log.zig"), .target = target, .optimize = .debug }));
+        fusions_diff_toggle.root_module.addImport("log", b.createModule(.{ .root_source_file = b.path("src/log.zig"), .target = target, .optimize = optimize }));
         // Using MinimalEvm for differential testing (REVM removed)
         if (bn254_lib) |bn254| fusions_diff_toggle.root_module.linkLibrary(bn254);
         fusions_diff_toggle.root_module.link_libc = true;
+        if (test_filters.len > 0) fusions_diff_toggle.filters = test_filters;
 
         const run_fusions_basic = b.addRunArtifact(fusions_basic);
         const run_fusions_dispatch = b.addRunArtifact(fusions_dispatch);
@@ -1171,10 +1180,8 @@ pub fn build(b: *std.Build) void {
         fuzz_tests.root_module.addImport("provider", modules.provider_mod);
         if (bn254_lib) |bn254| fuzz_tests.root_module.linkLibrary(bn254);
         fuzz_tests.root_module.link_libc = true;
-        if (test_filter) |filter| {
-            const filters = b.allocator.alloc([]const u8, 1) catch @panic("OOM");
-            filters[0] = filter;
-            fuzz_tests.filters = filters;
+        if (test_filters.len > 0) {
+            fuzz_tests.filters = test_filters;
         }
         const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
         const fuzz_test_step = b.step("test-fuzz", "Run all Zig fuzz targets (pass --fuzz on Linux for LLVM coverage-guided fuzzing)");
@@ -1204,10 +1211,8 @@ pub fn build(b: *std.Build) void {
         fuzz_fast_tests.root_module.addImport("provider", modules.provider_mod);
         if (bn254_lib) |bn254| fuzz_fast_tests.root_module.linkLibrary(bn254);
         fuzz_fast_tests.root_module.link_libc = true;
-        if (test_filter) |filter| {
-            const filters = b.allocator.alloc([]const u8, 1) catch @panic("OOM");
-            filters[0] = filter;
-            fuzz_fast_tests.filters = filters;
+        if (test_filters.len > 0) {
+            fuzz_fast_tests.filters = test_filters;
         }
         const run_fuzz_fast_tests = b.addRunArtifact(fuzz_fast_tests);
         const fuzz_fast_step = b.step("test-fuzz-fast", "Run all Zig fuzz targets in ReleaseFast to exercise untraced fast paths");
@@ -1342,6 +1347,7 @@ pub fn build(b: *std.Build) void {
             }),
             .use_llvm = true,
         });
+        if (test_filters.len > 0) verified_ops_unit.filters = test_filters;
         const run_verified_ops_unit = b.addRunArtifact(verified_ops_unit);
 
         const verified_evm_unit = b.addTest(.{
@@ -1353,6 +1359,7 @@ pub fn build(b: *std.Build) void {
             }),
             .use_llvm = true,
         });
+        if (test_filters.len > 0) verified_evm_unit.filters = test_filters;
         const run_verified_evm_unit = b.addRunArtifact(verified_evm_unit);
 
         const verify_all_step = b.step("verify", "Run full formal verification suite (LLVM 20 IR + SMT + Lean 4 + Zean direct Zig AIR -> EthLib + unit tests)");
@@ -1365,6 +1372,13 @@ pub fn build(b: *std.Build) void {
         verify_all_step.dependOn(verify_ethlib_step);
     }
 
+    // Fast (<5s) local pre-push static verification gate mirroring CI `ast-check`.
+    {
+        const run_check = b.addSystemCommand(&.{ "bash", "scripts/check-fast.sh" });
+        const check_step = b.step("check", "Run fast (<5s) static checks: ast-check, fmt, TigerStyle, inventories, C ABI parity, Lean hygiene, SMT pins");
+        check_step.dependOn(&run_check.step);
+    }
+
     // `test` aggregates the self-contained suites. Each name is a step defined above.
     for ([_][]const u8{
         "test-unit",
@@ -1374,10 +1388,15 @@ pub fn build(b: *std.Build) void {
         "test-precompiles",
         "test-fusions",
         "test-modexp",
+        "test-evmc",
         "test-fuzz",
         "test-jit",
     }) |name| {
         const suite = b.top_level_steps.get(name) orelse std.debug.panic("test suite step '{s}' is not defined", .{name});
         test_step.dependOn(&suite.step);
+    }
+    if (target.query.isNative()) {
+        const bench_suite = b.top_level_steps.get("test-bench") orelse std.debug.panic("test suite step 'test-bench' is not defined", .{});
+        test_step.dependOn(&bench_suite.step);
     }
 }
