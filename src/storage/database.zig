@@ -181,7 +181,8 @@ pub const Database = struct {
         storage: bool = false,
         transient: bool = false,
         code: bool = false,
-        _: u4 = 0,
+        transient_cleared: bool = false,
+        _: u3 = 0,
 
         fn any(self: OverlayDirty) bool {
             return @as(u8, @bitCast(self)) != 0;
@@ -196,6 +197,8 @@ pub const Database = struct {
         snapshot_depth: usize,
         /// The overlay's transient slots when the view began, or null if it had none.
         saved_transient: ?TransientMap,
+        /// Whether the enclosing view had already cleared base transient storage.
+        transient_cleared: bool = false,
     };
 
     /// Code by code hash.
@@ -420,7 +423,11 @@ pub const Database = struct {
         errdefer if (saved_transient) |*saved| saved.deinit();
         const depth = self.snapshots.items.len;
         _ = try self.create_snapshot();
-        self.nested_views.appendAssumeCapacity(.{ .snapshot_depth = depth, .saved_transient = saved_transient });
+        self.nested_views.appendAssumeCapacity(.{
+            .snapshot_depth = depth,
+            .saved_transient = saved_transient,
+            .transient_cleared = self.overlay_dirty.transient_cleared,
+        });
     }
 
     /// Close the innermost open ephemeral view and drop its writes. Does nothing
@@ -444,6 +451,7 @@ pub const Database = struct {
         // Transient slots the nested view left behind have no undo record once a
         // transaction end cleared them, so the saved table replaces the current one.
         self.bumpTransientEpoch();
+        self.overlay_dirty.transient_cleared = view.transient_cleared;
         if (view.saved_transient) |*saved| {
             std.mem.swap(TransientMap, &self.overlay_transient, saved);
             saved.deinit();
@@ -1035,6 +1043,7 @@ pub const Database = struct {
                 return ptr.*;
             }
         }
+        if (self.overlay_active and self.overlay_dirty.transient_cleared) return 0;
         if (self.transient_storage.getPtr(storage_key)) |ptr| {
             entry.* = .{
                 .epoch = self.transient_epoch,
@@ -1182,7 +1191,8 @@ pub const Database = struct {
     /// O(1): it holds nothing and no undo entry points into it.
     pub inline fn clear_transient_storage(self: *Database) void {
         const dirty = if (self.overlay_active)
-            self.overlay_dirty.transient or self.overlay_transient.count() != 0
+            self.overlay_dirty.transient or self.overlay_transient.count() != 0 or
+                (!self.overlay_dirty.transient_cleared and (self.transient_dirty or self.transient_storage.count() != 0))
         else
             self.transient_dirty or self.transient_storage.count() != 0;
         if (!dirty) return;
@@ -1204,6 +1214,7 @@ pub const Database = struct {
             .overlay => {
                 self.overlay_transient.clearRetainingCapacity();
                 self.overlay_dirty.transient = false;
+                self.overlay_dirty.transient_cleared = true;
             },
         }
     }
