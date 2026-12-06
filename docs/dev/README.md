@@ -100,6 +100,7 @@ zig build test-opcodes -Dtest-filter='ADD'
 | Document | Description | Read When... |
 |----------|-------------|--------------|
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Unified architecture with code excerpts | Understanding codebase structure |
+| [CHAINS-PATTERN.md](./CHAINS-PATTERN.md) | Multi-chain EVM architecture, fuzzing & benchmark pattern | Adding or tuning an EVM chain |
 | [EXECUTION-MODELS.md](./EXECUTION-MODELS.md) | Side-by-side MinimalEvm vs Performance | Comparing implementations |
 | [STATE-MANAGEMENT.md](./STATE-MANAGEMENT.md) | Storage, journal, warm/cold tracking | Working with storage |
 | [GAS-METERING.md](./GAS-METERING.md) | Gas calculation patterns and costs | Debugging gas issues |
@@ -107,6 +108,7 @@ zig build test-opcodes -Dtest-filter='ADD'
 | [HARDFORKS.md](./HARDFORKS.md) | EIP support matrix and feature flags | Adding hardfork features |
 | [TIGERSTYLE.md](./TIGERSTYLE.md) | Safety guarantees, `ReleaseSafe`, EVM pooling, recursion & deps | Deploying safely or reviewing code |
 | [CONTRIBUTING.md](./CONTRIBUTING.md) | Development workflow and conventions | Making contributions |
+| [MEMORY.md](../../MEMORY.md) | CI-enforced memory safety audit (`724` scopes, `30` Rust FFI) | Adding or changing allocations/frees |
 
 ## Quick Navigation by Topic
 
@@ -139,18 +141,28 @@ zig build test-opcodes -Dtest-filter='ADD'
 ```
 src/
 ├── evm.zig                       Orchestrates execution
+├── tx_runner.zig                 Full transaction lifecycle (Legacy..EIP-8141)
+├── block/                        BlockInfo, TransactionContext, Block-STM parallel executor
+├── chains/                       Multi-chain specs, 7 comptime EvmProfiles, ChainHost & Polygon PoS
+├── core/                         Formally verified arithmetic, memory & EthLib-refined EVM kernels
 ├── frame/
-│   └── frame.zig                 Dispatch execution
+│   ├── frame.zig                 Tier 1 dispatch execution
+│   ├── tco_tier0.zig             Tier 0 zero-schedule preserve_none baseline
+│   └── block_schedule.zig        Per-block Tier 1 promotion
 ├── instructions/
 │   ├── handlers_arithmetic.zig
+│   ├── handlers_frame.zig        EIP-8141 Frame Transaction opcodes
 │   ├── handlers_storage.zig
 │   ├── handlers_system.zig
 │   └── handlers_*_synthetic.zig  Fused opcodes
+├── jit/                          Zero-LLVM AArch64 + x86_64 Tier 2 JIT, Ski-Rental & async BG
+├── layer2/                       Base (Bedrock–Denim native precompiles), OP Stack, Arbitrum
 ├── preprocessor/
-│   └── dispatch.zig              Schedule builder
+│   └── dispatch.zig              Single-pass schedule builder
 ├── storage/
 │   ├── database.zig
 │   ├── journal.zig
+│   ├── state_root.zig
 │   └── access_list.zig
 └── tracer/
     ├── tracer.zig                Frame/MinimalEvm synchronization

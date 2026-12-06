@@ -21,8 +21,8 @@ execute EVM bytecode. This page is the map.
 │  guillotine-mini  the reference EVM, Zig (separate repo) │  oracle
 │  mini.tevm.sh    readable switch loop, small WASM        │
 ├──────────────────────────────────────────────────────────┤
-│  ZEVM            Zig EVM experiments / alt engine        │
-│  zevm.tevm.sh                                            │
+│  ZEVM            Zig Ethereum execution node             │  node
+│  zevm.tevm.sh    CLI, HTTP/WS RPC, Engine API, flat_lsm  │
 └────────────────────────┬─────────────────────────────────┘
                          │ built on
 ┌────────────────────────▼─────────────────────────────────┐
@@ -52,11 +52,12 @@ plain sequential interpreter with no schedule, no fusion, and no tail calls,
 which the tracer and the differential tests in `test/differential` compare
 Guillotine against. If you want to *read* an EVM, read either one.
 
-**ZEVM** is the sibling Zig EVM effort. Where Guillotine optimises for raw
-execution throughput of a specialised, comptime-configured machine, ZEVM explores
-a different set of tradeoffs. If you found this page because you cannot tell them
-apart: for embedding a fast, configurable EVM today, this repository is the one
-with the FFI surface and the differential test harness.
+**ZEVM** is the sibling Zig Ethereum execution node. It provides a full CLI,
+HTTP/WebSocket JSON-RPC server, Engine API, `flat_lsm` full-node storage,
+trustless light client, and live shadow-diff tooling. Guillotine is the
+embeddable execution engine library: comptime-specialized EVM types, C ABI,
+EVMC v12, Node-API, Layer 2 and multi-chain profiles, and the differential and
+formal verification suites.
 
 **Voltaire** is the primitives library everything else stands on: `Address`,
 `Hash`, `U256`, RLP, ABI encoding, keccak, secp256k1, BN254, BLS12-381, KZG, and
@@ -74,7 +75,7 @@ code, that is Voltaire.
 | Read and understand EVM semantics from source | **guillotine-mini** |
 | Know why my fast EVM disagrees with the spec | **Guillotine's tracer**, which runs `MinimalEvm` in lockstep |
 | Use Ethereum types, RLP, ABI, or crypto in Zig | **Voltaire** |
-| Follow the alternative Zig EVM design | **ZEVM** |
+| Run a full Zig Ethereum execution node (RPC, Engine API, `flat_lsm`) | **ZEVM** |
 
 ## Why two EVMs in one repository is the point
 

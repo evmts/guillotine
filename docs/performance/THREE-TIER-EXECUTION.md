@@ -86,10 +86,11 @@ Previously, cold schedule construction did 3.5 passes over bytecode:
 ### Tier 2 — Sub-Millisecond Stateful Native JIT (`src/jit/`)
 
 Full specification in [JIT-ARCHITECTURE.md](./JIT-ARCHITECTURE.md). Summary:
-- **Zero external compiler dependencies (no LLVM):** Compiles directly from EVM bytecode to AArch64 and x86_64 machine code in **`30–150 µs`** (`1,000×–50,000×` faster than LLVM's `20 ms – 8.5 s`).
-- **Full stateful EVM coverage:** Host C-ABI trampolines for storage (`SLOAD`/`SSTORE`/`TLOAD`/`TSTORE`), environment/context, calls (`CALL`/`STATICCALL`/`DELEGATECALL`/`CALLCODE`), logs (`LOG0..LOG4`), creates (`CREATE`/`CREATE2`), and `SELFDESTRUCT`.
-- **High-performance codegen:** Intra-block virtual register stack caching, 64-bit narrow-word fast paths (`u64` `ADD`/`SUB`/`MUL`/`DIV`/`MOD`/`CMP`/`SHL`/`SHR`), inline memory (`MLOAD`/`MSTORE`/`MSTORE8`) and `CALLDATALOAD` bounds fast paths, and fused compare-and-branch (`ISZERO/EQ/LT/GT + PUSH + JUMPI`).
-- **Wired into `Evm`:** Controlled by `EvmConfig.enable_jit` (comptime zero-cost when `false`) and `jit_hot_threshold` (default `2`, or `1` when pre-compiling hot contracts / OSR).
+- **Zero external compiler dependencies (no LLVM):** Compiles directly from EVM bytecode to AArch64 and x86_64 machine code in **`5.5 µs – 1.1 ms`** (`1,000×–13,000×` faster compilation than LLVM 22/23), backed by a refcounted W^X `ExecPool` (macOS `MAP_JIT`, Linux dual RW/RX `memfd`).
+- **Online Ski-Rental admission & async background compilation (`src/jit/jit_cache.zig`, `src/jit/async_compiler.zig`):** Separates a 4-way decaying hotness directory from the compiled cache (`jit_cache_capacity = 256`, TinyLFU eviction). Default `.ski_rental_ticks` measures exclusive interpreter ticks (`rdtsc`/`cntvct_el0`) on uncompiled frames and promotes once decayed interpreted time reaches `3.0×` (`jit_ski_mult_x10 = 30`) self-calibrated compile cost, skipping tiny forwarding stubs under `jit_min_code_bytes = 256`. Deterministic `.self_gas` (`500k + 512 gas/B`), legacy `.call_count`, and optional off-thread `bg_workers` (`1..8`) are also supported, alongside `zig build bench-jit-audit` (`src/jit/audit.zig`) for measuring false hits, false negatives, and clairvoyant oracle regret.
+- **Full stateful EVM coverage:** All 10 environment opcodes inline from `JitContext`; direct C-ABI trampolines cover `EXTCODESIZE`/`EXTCODEHASH`/`BALANCE`/`SELFBALANCE`/`MCOPY`, direct `TLOAD`/`TSTORE`, Tier 1 warm-slot reuse for `SLOAD`/`SSTORE`, plus `CALL*`, `LOG*`, `CREATE*`, and `SELFDESTRUCT`.
+- **High-performance codegen:** Intra-block virtual register stack caching, loop/static-jump register-carry, 64-bit narrow-word fast paths, inline `MLOAD`/`MSTORE`/`MSTORE8`/`CALLDATALOAD`/`DIV`/`MOD`/`CLZ`/dynamic `BYTE`/`SIGNEXTEND`, and fused compare-and-branch (`ISZERO/EQ/LT/GT + PUSH + JUMPI`).
+- **Wired into `Evm`:** Controlled by `EvmConfig.enable_jit` (comptime zero-cost when `false`).
 
 ---
 
@@ -104,7 +105,7 @@ pub const EvmConfig = struct {
     /// executed in Tier 1 from visit #3). Default: true.
     enable_cold_tier0: bool = true,
 
-    /// Legacy compatibility field retained for C ABI v4 (`GuillotineExecutionOptions`).
+    /// Legacy compatibility field retained for C ABI v4 (`ExecutionOptionsFFI.cold_tier0_osr_gas`).
     /// Not read since Tier 1 promotion is driven by per-block visit counts.
     cold_tier0_osr_gas: u64 = 50_000,
 
@@ -114,11 +115,30 @@ pub const EvmConfig = struct {
     /// Opt-in bounded thread-local Keccak-256 cache for inputs <= 128 bytes (default: false).
     enable_keccak_cache: bool = false,
 
-    /// Number of calls of one code hash before Tier 2 compiles it (0 compiles on first use).
+    /// Minimum calls of one code hash before compilation (0 or 1 compiles eagerly on call #1).
     jit_hot_threshold: u32 = 2,
 
-    /// Maximum compiled native JIT programs kept per Evm (pinned LRU eviction).
-    jit_cache_capacity: usize = 64,
+    /// Maximum compiled native JIT programs kept per Evm (frequency-gated TinyLFU eviction).
+    jit_cache_capacity: usize = 256,
+
+    /// Promotion policy: `.ski_rental_ticks` (default), `.self_gas`, or `.call_count`.
+    jit_admission: @import("jit/jit_cache.zig").AdmissionPolicy = .ski_rental_ticks,
+
+    /// Minimum bytecode size eligible for JIT compilation in work-budget modes.
+    jit_min_code_bytes: u32 = 256,
+
+    /// Base and per-byte exclusive self-gas budgets for `.self_gas` admission.
+    jit_gas_min: u64 = 500_000,
+    jit_gas_per_byte: u64 = 512,
+
+    /// Ski-Rental multiplier in tenths (`30` = 3.0x estimated compile ticks).
+    jit_ski_mult_x10: u32 = 30,
+
+    /// Effective bytecode length floor used for compile-cost estimation.
+    jit_compile_floor_bytes: u32 = 512,
+
+    /// Comptime-gated per-frame exclusive timing & JIT audit recorder (`zig build bench-jit-audit`).
+    enable_jit_audit: bool = false,
 };
 ```
 
@@ -132,7 +152,7 @@ Every tier MUST satisfy Guillotine's zero-tolerance mission-critical correctness
    - Tier 1 fused & unfused (`ReleaseSafe` + `ReleaseFast`),
    - Tier 2 JIT enabled (`enable_jit = true`, `jit_hot_threshold = 1`).
 2. **100-Block Mainnet Parity:** `29,560 / 29,560` (`100.00%`, `0` gas diff across `2,973,053,521` gas) in cold, warm, JIT, and parallel modes.
-3. **Differential Fuzz & Formal Proofs:** `zig build test`, `test-jit`, `test-fuzz` (`20` modules / `126` test blocks), `test-lean-diff` (`116,384 / 116,384`), `verify-zean` (`55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems), `verify-lean` (`17` `GuillotineVerify` modules / `246` public theorems), `verify-smt` (`141` theorems, `197` pins), and `verify-ir` (`40 / 40`) all green with zero `@panic`/`unreachable`/`catch {}`.
+3. **Differential Fuzz & Formal Proofs:** `zig build check`, `zig build check-memory-audit` (`724 / 724` scopes), `zig build test`, `test-jit`, `test-fuzz` (`23` modules / `144` test blocks), `fuzz-campaign` (`120` targets), `test-lean-diff` (`116,384 / 116,384`), `verify-zean` (`55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems), `verify-lean` (`19` `GuillotineVerify` modules / `286` public theorems), `verify-smt` (`176` theorems, `286` pins), and `verify-ir` (`44 / 44` LLVM 20 IR pairs) all green with zero `@panic`/`unreachable`/`catch {}`.
 
 ### Measured Benchmarks (Commit `e2a19f64`, `ReleaseFast`, 3 Interleaved Rounds)
 

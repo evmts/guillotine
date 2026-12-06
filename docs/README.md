@@ -37,23 +37,32 @@ git clone https://github.com/evmts/guillotine
 cd guillotine
 zig build
 
-# Run all self-contained suites (no output = all passed)
-zig build test
+# Fast (<5s) static hygiene gate (ast-check, fmt, TigerStyle, C ABI, Lean, SMT pins)
+zig build check
+
+# Enforce 100% MEMORY.md coverage across all production allocs/frees
+zig build check-memory-audit
+
+# Run all self-contained suites + multi-chain tests (no output = all passed)
+zig build test && zig build test-chains
 
 # Run official EEST state tests (66,652/66,652 Frontier -> Osaka; fetch fixtures first)
 ./scripts/fetch-eest-fixtures.sh && zig build state-tests -Doptimize=ReleaseSafe
 
-# Run formal verification (Zean direct Zig AIR→Lean 4, hand-authored Lean 4, SMT, LLVM IR) & Lean differential fuzzer
+# Run formal verification (Zean direct Zig AIR->Lean 4, EthLib refinement, Lean 4, SMT, LLVM 20 IR) & Lean differential fuzzer
 zig build verify
 zig build verify-zean
+zig build verify-ethlib
 zig build verify-lean
 zig build test-lean-diff -Doptimize=ReleaseSafe
 
-# Run benchmarks (in-repo ReleaseFast runner or cross-EVM apples-to-apples suite)
+# Run benchmarks (in-repo ReleaseFast, multi-chain sweeps, JIT audit, or cross-EVM suite)
 zig build bench
+zig build bench-chains
+zig build bench-jit-audit
 node bench/compare/run.mjs
 
-# Build with specific hardfork (default: OSAKA)
+# Build with specific hardfork (default: OSAKA; also supports AMSTERDAM, BOGOTA)
 zig build -Devm-hardfork=OSAKA
 ```
 
@@ -66,15 +75,17 @@ The public documentation site is live at **[guillotine.tevm.sh](https://guilloti
 | Browse the full docs site | [guillotine.tevm.sh](https://guillotine.tevm.sh) (`docs/src/pages/`) |
 | Read testing, fuzzing, E2E & formal verification docs | [src/pages/guides/testing-and-verification.mdx](./src/pages/guides/testing-and-verification.mdx) |
 | Read full memory safety audit & CI-enforced allocation registry | [MEMORY.md](../MEMORY.md) · [src/pages/guides/memory-safety.mdx](./src/pages/guides/memory-safety.mdx) |
-| Read in-repo & cross-EVM benchmarks + JIT docs | [src/pages/guides/benchmarks-and-jit.mdx](./src/pages/guides/benchmarks-and-jit.mdx) · [bench/compare/RESULTS.md](../bench/compare/RESULTS.md) |
+| Read in-repo, multi-chain & cross-EVM benchmarks + JIT docs | [src/pages/guides/benchmarks-and-jit.mdx](./src/pages/guides/benchmarks-and-jit.mdx) · [bench/compare/RESULTS.md](../bench/compare/RESULTS.md) · [bench/site/METHODOLOGY.md](../bench/site/METHODOLOGY.md) |
+| Read the Zean → `ethereum/EthLib` formal audit guide | [verify/lean/GuillotineEthLib/AUDIT.md](../verify/lean/GuillotineEthLib/AUDIT.md) |
 | Read TigerStyle safety, pooling & build-mode guarantees | [dev/TIGERSTYLE.md](./dev/TIGERSTYLE.md) · [src/pages/guides/tigerstyle.mdx](./src/pages/guides/tigerstyle.mdx) |
 | Understand the architecture | [dev/ARCHITECTURE.md](./dev/ARCHITECTURE.md) |
+| Implement or benchmark a chain in the Multi-Chain EVM framework | [dev/CHAINS-PATTERN.md](./dev/CHAINS-PATTERN.md) · [src/chains/README.md](../src/chains/README.md) · [bench/chains/README.md](../bench/chains/README.md) |
 | Compare MinimalEvm vs Performance | [dev/EXECUTION-MODELS.md](./dev/EXECUTION-MODELS.md) |
 | Learn about storage/state | [dev/STATE-MANAGEMENT.md](./dev/STATE-MANAGEMENT.md) |
 | Run full transactions, system calls, and state roots | [src/pages/guides/transactions-and-state-root.mdx](./src/pages/guides/transactions-and-state-root.mdx) |
 | Use Post-Quantum crypto, EIP-8141 Frame Transactions & Hegotá | [src/pages/guides/post-quantum.mdx](./src/pages/guides/post-quantum.mdx) |
 | Run deterministic Block-STM parallel blocks | [src/pages/guides/parallel-execution.mdx](./src/pages/guides/parallel-execution.mdx) · [performance/PARALLEL-BLOCK-EXECUTION.md](./performance/PARALLEL-BLOCK-EXECUTION.md) |
-| Use OP Stack, Base, and Arbitrum Layer 2 rules | [src/pages/guides/layer2.mdx](./src/pages/guides/layer2.mdx) |
+| Use Base (Bedrock–Denim), OP Stack, and Arbitrum Layer 2 rules | [src/pages/guides/layer2.mdx](./src/pages/guides/layer2.mdx) · [src/layer2/README.md](../src/layer2/README.md) |
 | Add & benchmark top 20 EVM chains (`src/chains/`) | [dev/CHAINS-PATTERN.md](./dev/CHAINS-PATTERN.md) |
 | Understand gas calculation | [dev/GAS-METERING.md](./dev/GAS-METERING.md) |
 | Run or write tests (developer deep dive) | [dev/TESTING.md](./dev/TESTING.md) |
@@ -173,6 +184,8 @@ Both implementations support Frontier through Osaka (14 mainnet hardforks, `66,6
 | Cancun | TLOAD/TSTORE, MCOPY, BLOBHASH | Complete |
 | Prague | EIP-7702 (set code), EIP-2537 BLS12-381, EIP-2935, EIP-7623 | Complete |
 | Osaka (Default) | CLZ (EIP-7939), P256VERIFY (EIP-7951), EIP-7823/7825/7883 | Complete |
+| Amsterdam (Glamsterdam) | EIP-7928 Block-Level Access Lists, EIP-8037 state creation accounting | Preview |
+| Bogotá (Hegotá) | EIP-8141 Frame Transactions (`0x06`), EIP-8250 keyed nonces, EIP-8288 `ProofVerifier`, opt-in PQ precompiles (`0x0200`–`0x0204`) | Preview |
 
 ## Documentation Structure
 
@@ -183,6 +196,7 @@ docs/
 ├── dev/                   ← Developer deep dive documentation
 │   ├── README.md          Index with learning path
 │   ├── ARCHITECTURE.md    Unified architecture with diagrams
+│   ├── CHAINS-PATTERN.md  Multi-chain EVM architecture, fuzzing & benchmark pattern
 │   ├── EXECUTION-MODELS.md   Side-by-side MinimalEvm vs Performance
 │   ├── STATE-MANAGEMENT.md   Storage, journal, warm/cold
 │   ├── GAS-METERING.md    Gas calculation with decision trees

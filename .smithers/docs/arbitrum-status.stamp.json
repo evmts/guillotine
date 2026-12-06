@@ -3,13 +3,13 @@
   "producer": "maintainer review gated by .smithers/docs/arbitrum-networks.mjs",
   "output": {
     "path": "docs/src/pages/status.mdx",
-    "digest": "9c33ab35ab4429940207b23bdbed9f88bc369fc6b76d5f22757b3e42fd0165ce"
+    "digest": "98626286135c369113dc3b1dcbc008afacd1c1a4e24445e398981f320e7913d8"
   },
-  "closure": "3a4c8982666f285983bb6db950fea02d7f0b3846176247dfc1070c4517323c56",
+  "closure": "a08a8c22c51f36618d4d5b457ba6292dae86a210e84ec2d2a444d8009768113c",
   "inputs": [
     {
       "path": "src/layer2/README.md",
-      "digest": "ca58c17646e91dd8775c183f7ee588867308c22764188645a136352a53fdea3f"
+      "digest": "c2f761f44b36dcce915c13b6e9c9648e4bc2a7cd5804a16a5c917ae3a426880f"
     },
     {
       "path": "src/layer2/arbitrum/chain_config.zig",

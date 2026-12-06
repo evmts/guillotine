@@ -87,7 +87,7 @@ Every call also enforces:
 
 | Field | Type | Default / notes |
 | --- | --- | --- |
-| `tx_type` | `u8` | `0` (`0`..`4`; higher values return `error.InvalidTransactionType`) |
+| `tx_type` | `u8` | `0` (`0`..`4`, plus `6` for EIP-8141 Frame Transactions on `BOGOTA` / EIP-8141 override; unsupported values return `error.InvalidTransactionType`) |
 | `from` | `Address` | Required sender address |
 | `to` | `?Address` | `null` for contract creation |
 | `nonce` | `?u64` | `null` skips nonce comparison; otherwise checks `sender.nonce == expected` |

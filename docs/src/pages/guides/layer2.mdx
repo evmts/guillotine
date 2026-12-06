@@ -31,13 +31,14 @@ instances.
 
 ## OP Stack and Base
 
-Guillotine implements OP Stack and Base execution rules from **Bedrock through
-Jovian** (pre-Azul), matching `op-revm` and `base/base` fee and state-transition
-formulas.
+Guillotine implements OP Stack execution rules from **Bedrock through Jovian**
+and **Base** execution rules from **Bedrock through Denim** (the current Base
+mainnet tip), matching `op-revm` and `base/base` fee, precompile, and
+state-transition formulas.
 
-### Supported OP Stack hardforks (`OpSpecId`)
+### Supported OP Stack and Base hardforks (`OpSpecId`)
 
-| OP Stack fork | Underlying Ethereum fork | Key L2 changes |
+| Spec | Underlying Ethereum fork | Key L2 changes |
 | --- | --- | --- |
 | `BEDROCK` | `MERGE` | Deposit tx (`0x7e`), L1 calldata data fee, L1/base/priority fee vaults |
 | `REGOLITH` | `MERGE` | Deposit gas non-refundability, system tx rules |
@@ -48,10 +49,19 @@ formulas.
 | `HOLOCENE` | `CANCUN` | Dynamic EIP-1559 elasticity & denominator (`optimism/eip1559.zig`) |
 | `ISTHMUS` | `PRAGUE` | Operator fee, EIP-7702 authorizations, EIP-7623 calldata floor, BLS12-381 overrides |
 | `JOVIAN` | `PRAGUE` | DA footprint gas metering (`optimism/da_footprint.zig`), updated operator fee scalar |
+| `AZUL` | `OSAKA` | Base Azul: Ethereum Osaka rules (EIP-7825, EIP-7951 `P256VERIFY` at `6900` gas, EIP-7883 ModExp, EIP-7939 `CLZ`) |
+| `BERYL` | `OSAKA` | Base Beryl: stateful native precompiles — `ActivationRegistry` (`0x8453..01`), `PolicyRegistry` V1 (`0x8453..02`), `B20Factory` (`0xB20F00..00`), and `B20Token` assets/stablecoins (`0xB2..`) |
+| `COBALT` | `OSAKA` | Base Cobalt: `TxContext` (`0x8130..aa02`), `NonceManager` (`0x8130..aa01`), `PolicyRegistry` V2 (composite policies), `B20` V2 (seize & UI multiplier) |
+| `DENIM` | `OSAKA` | Base Denim: `PolicyRegistry` V3 (inverted IDs), `B20` V3 (receiver & executor rules), and 200 ms `BaseTime` subsecond block timestamps (`Schedule.timestampFollows`) |
 
-Unmodeled future Base upgrades (`Azul`, `Beryl`, `Cobalt`, `Denim`) return
-`error.UnmodeledBaseUpgrade` explicitly rather than silently falling back to
-Jovian.
+Base's stateful native precompiles (`src/layer2/base/native/`) execute directly
+inside real `Evm` frames through `Evm.setStatefulPrecompileDispatcher`
+(`StatefulPrecompileDispatcher` / `StatefulHost` in `src/evm_config.zig`),
+participating in EIP-2929 address warming (`base.native.warmAddresses`),
+journaled storage/transient storage, logs, and snapshot rollbacks with zero
+overhead when null. Unmodeled future Base upgrades (`Everest`, once scheduled)
+return `error.UnmodeledBaseUpgrade` explicitly rather than silently falling back
+to Denim.
 
 ### Base chain schedules and system contracts
 
@@ -154,4 +164,6 @@ Base, and Arbitrum modules) and the real-EVM host integration tests
 (`src/layer2/evm_host.zig` and `src/layer2/arbitrum/host_test.zig`).
 
 See [`src/layer2/README.md`](https://github.com/evmts/guillotine/blob/main/src/layer2/README.md)
-for the complete file map and invariants.
+for the complete file map and invariants. For non-L2 EVM chains built on the
+reusable `src/chains/` framework (such as Polygon PoS), see
+[Multi-chain support & Polygon PoS](/guides/multi-chain).

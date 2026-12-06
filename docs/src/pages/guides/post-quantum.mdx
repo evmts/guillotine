@@ -126,7 +126,7 @@ Mainnet L1 hardforks (`OSAKA`, `AMSTERDAM`, `BOGOTA`) deliberately keep experime
 | `0x0200` | `MLDSA44_VERIFY` | NIST FIPS-204 ML-DSA-44 (`EIP-8051` / `EIP-8355`) | `20,000 + 12/word` |
 | `0x0201` | `MLDSA65_VERIFY` | NIST FIPS-204 ML-DSA-65 (`EIP-8355`) | `28,000 + 12/word` |
 | `0x0202` | `MLDSA87_VERIFY` | NIST FIPS-204 ML-DSA-87 (`EIP-8355`) | `38,000 + 12/word` |
-| `0x0203` | `NTT` | Experimental 2-op negacyclic NTT (`NTT_FWD` / `NTT_INV` over $\mathbb{Z}_q[X]/(X^n+1)$, Falcon $q=12289, n=512$ & ML-DSA $q=8380417, n=256$) | `1,000 + 16/coeff` |
+| `0x0203` | `NTT` | Experimental 2-op negacyclic NTT (`NTT_FWD` / `NTT_INV` over `ℤ_q[X]/(X^n + 1)`, Falcon `q = 12289, n = 512` & ML-DSA `q = 8380417, n = 256`) | `1,000 + 16/coeff` |
 | `0x0204` | `LEAN_SPHINCS_VERIFY` | Keccak-256 stateless hash signature verification (`LeanSphincs` V2 128-bit) | `150,000 + 6/word` |
 
 Mount the full pack via `EvmConfig.precompile_overrides`:

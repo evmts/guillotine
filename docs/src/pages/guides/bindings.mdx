@@ -11,7 +11,7 @@ opaque-handle C interface, declared in `sdks/c/include/guillotine.h`.
 
 | Surface | Directory | Status | Mechanism |
 | --- | --- | --- | --- |
-| Zig | `src/root.zig` | Beta | Zig package; import `dep.module("evm")` (`voltaire`, `crypto`, `precompiles`, `layer2`) |
+| Zig | `src/root.zig` | Beta | Zig package; import `dep.module("evm")` (`voltaire`, `crypto`, `precompiles`, `layer2`, `chains`) |
 | EVMC v12 | `src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h` | Beta | Standard EVMC ABI v12 (`evmc_create_guillotine`) |
 | C | `sdks/c/` | Beta | C ABI v4 directly (`guillotine.h`: external host callbacks, `execute_tx`, v3 blob/access/auth setters, v4 execution tiers & Block-STM parallel blocks) |
 | TypeScript, `@tevm/guillotine` | `sdks/typescript/` | Beta; Node.js ≥ 20 & Bun ≥ 1.1; 353 Bun tests + Node.js E2E + N-API parity | Zero-`node-gyp` Node-API (`guillotine.node`) and Bun FFI (`libguillotine_ffi`) |
@@ -48,7 +48,9 @@ zig build test-evmc
 ```
 
 The surface is an opaque-handle lifecycle. Names verified from
-`src/evm_c_api.zig` and `sdks/c/include/guillotine.h` (59 exported symbols total):
+`src/evm_c_api.zig`, `src/evm_c_api_block.zig`, `src/bytecode/bytecode_c.zig`,
+and `sdks/c/include/guillotine.h` (**66** exported symbols in `libguillotine_ffi`,
+plus **2** in `libguillotine_evmc`, checked by `scripts/check-c-abi-parity.py`):
 
 ### Lifecycle (v1–v2)
 
@@ -240,7 +242,7 @@ See [Embedding Guillotine](/guides/embedding),
 
 ## Which should I use?
 
-- **Zig**: add the package and import `guillotine.module("evm")` (plus `layer2`, `voltaire`, `crypto`, `precompiles`). See [Installation](/installation#use-it-from-a-zig-project).
+- **Zig**: add the package and import `guillotine.module("evm")` (plus `layer2`, `chains`, `voltaire`, `crypto`, `precompiles`). See [Installation](/installation#use-it-from-a-zig-project).
 - **EVMC client**: build `zig build evmc` and load `evmc_create_guillotine`.
 - **C, or any language with a C FFI**: link `libguillotine_ffi` and include `sdks/c/include/guillotine.h`.
 - **TypeScript on Node.js ≥ 20 or Bun ≥ 1.1**: `@tevm/guillotine`.

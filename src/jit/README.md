@@ -10,16 +10,17 @@ Compiler from EVM bytecode to AArch64 and x86-64 machine code, with no dependenc
 - **`vstack.zig`**: the per-block virtual stack and register allocator (`VVal`: constant, 64-bit register, four-limb registers, memory slot).
 - **`lower.zig`**: AArch64 arithmetic on register limbs (including Hacker's Delight const signed `SDIV` magic). A limb known to be zero costs no register and no instruction.
 - **`ops.zig`**: per-opcode emission on the virtual stack: constant folding, comparisons fused with `JUMPI`, constant shifts, `CLZ`, and all 10 inlined environment opcodes.
-- **`fast_paths.zig`**: inline `MLOAD`, `MSTORE`, `MSTORE8` (with fused `LDP` ptr+len bounds checks), short constant-size `MCOPY`, `CALLDATALOAD`, `DIV`, `MOD`, `SDIV`, `SMOD` with shared out-of-line slow paths.
+- **`fast_paths.zig`**, **`arm64_fast.zig`**, **`x86_64_fast.zig`**: inline `MLOAD`, `MSTORE`, `MSTORE8` (with fused `LDP` ptr+len bounds checks), short constant-size `MCOPY`, `CALLDATALOAD`, `DIV`, `MOD`, `SDIV`, `SMOD`, dynamic `BYTE`/`SIGNEXTEND`, and FullMath `MULMOD` with shared out-of-line slow paths.
 - **`codegen.zig`**: AArch64 blocks, gas segments, control flow, helper and host calls, the optional jump table, branch patching.
-- **`x86_64_codegen.zig`** / **`x86_64_lower.zig`**: x86-64 System V ABI GPR register-allocated code generator, loop-carried GPRs, inline SSE `MCOPY`, and all 10 inlined env opcodes.
+- **`x86_64_codegen.zig`** / **`x86_64_lower.zig`**: x86-64 System V ABI GPR register-allocated code generator, loop-carried GPRs, 2-limb `reg256`, inline SSE `MCOPY`, and all 10 inlined env opcodes.
 - **`compiler.zig`**: `assemble` and `assembleX86_64` (emit machine code on any host), `compile` (maps code for AArch64 and x86-64 native hosts), `RunGuard` (context checks and the fallback contract).
+- **`async_compiler.zig`**: optional off-thread background compilation worker pool (`JitCache.Config.bg_workers = 1..8`) publishing compiled `Program`s asynchronously while callers stay in Tier 0/1.
 - **`runtime_helpers.zig`**: default helpers the native code calls (division, EXP, memory, KECCAK256, RETURN).
 - **`host_trampolines.zig`**: the table of stateful opcodes and their nullable C-ABI trampolines (`HostHelpers`).
-- **`evm_bridge.zig`**: `JitBridge(Evm)`: the compiled-program cache of one `Evm`, and trampolines that run the interpreter's own opcode handlers on the frame. The only file here that imports the EVM.
+- **`evm_bridge.zig`**: `JitBridge(Evm)`: the compiled-program cache, 256-entry hint cache, lazy `JitContext` env setup, Tier 1 warm-slot reuse for `SLOAD`/`SSTORE`, direct C-ABI trampolines (`EXTCODESIZE`/`EXTCODEHASH`/`BALANCE`/`SELFBALANCE`/`MCOPY`/`TLOAD`/`TSTORE`), and fallback to interpreter handlers. The only file here that imports the EVM.
 - **`arm64_emitter.zig`** / **`x86_64_emitter.zig`**: instruction encoders. Each backend has its own code generator.
-- **`jit_mem.zig`**: executable pages with W^X (`MAP_JIT` + refcounted 4 KiB-aligned 256 KiB `ExecPool` on macOS, `mprotect` elsewhere).
-- **`jit_cache.zig`**: bounded cache of compiled programs with a separate 4-way decaying hotness directory, frequency-gated TinyLFU eviction, reusable compile arena, and Ski-Rental work-budget admission (`ski_rental_ticks`, `self_gas`, `call_count`).
+- **`jit_mem.zig`**: executable pages with strict W^X (`MAP_JIT` + refcounted 4 KiB-aligned 256 KiB–2 MiB `ExecPool` on macOS, dual RW/RX `memfd` aliases with `dc cvau` → `dsb ish` → `ic ivau` and immediate RW `munmap` on `retire()` on Linux, `RW → RX` on Windows).
+- **`jit_cache.zig`**: bounded cache of compiled programs with a separate 4-way decaying hotness directory, frequency-gated TinyLFU eviction, 2 MiB reusable compile scratch arena, optional background workers, and Ski-Rental work-budget admission (`ski_rental_ticks`, `self_gas`, `call_count`).
 - **`audit.zig`**: comptime-gated (`EvmConfig.enable_jit_audit`) per-frame exclusive self-time/self-gas recorder and static opcode profiler used by `zig build bench-jit-audit` to measure JIT false hits, false negatives, compile waste, and clairvoyant oracle regret.
 
 ## AArch64 code generation
@@ -83,7 +84,7 @@ When `run` returns `.fallback`, `gas_remaining`, `stack_ptr`, `memory_len` and `
 
 The differential suite also runs arbitrary byte strings mapped onto the opcode subset, so jumps land in PUSH data, on truncated PUSHes and past the end of the code.
 
-`verify/smt/run_smt_suite.py` proves ten `jit_*` theorems over the pinned sources: narrow-word `ADD`/`SUB`/`CMP` and small-constant `ADD`/`SUB` equivalences, power-of-two `MUL` shift equivalence, EXP byte count and overflow-free gas, capped block stack bounds, `mappedLen` page rounding, and first cache probe slot bounds.
+`verify/smt/run_smt_suite.py` proves 28 `jit_*` theorems over the pinned sources (narrow-word `ADD`/`SUB`/`CMP` and small-constant equivalences, power-of-two `MUL`, EXP gas, capped block stack bounds, `ExecSlab` bump/refcount safety, `MCOPY` slow bounds/gas, Ski-Rental & audit invariants, `mappedLen` page rounding, and cache slot bounds). Lean 4 models live in `verify/lean/GuillotineVerify/{JitVStack,JitLower,JitRuntime}.lean`.
 
 `zig build bench-jit -Doptimize=ReleaseFast` prints emitted size, compile time, peak temporary allocation and cache lookup cost.
 

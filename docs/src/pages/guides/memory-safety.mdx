@@ -11,17 +11,17 @@ Guillotine is mission-critical financial execution infrastructure: every allocat
 
 | Metric | Audited & Enforced |
 | --- | ---: |
-| Production Zig files with memory operations | **122** (`245` total production files scanned) |
-| Audited Zig `(file, scope)` entries | **693** |
-| Tracked allocation, growth, OS mapping & free operations | **1,868** |
+| Production Zig files with memory operations | **128** (`266` total production files scanned) |
+| Audited Zig `(file, scope)` entries | **724** |
+| Tracked allocation, growth, OS mapping & free operations | **1,956** |
 | Rust `extern "C" fn` FFI boundary exports | **30** (`foundry-compilers`, `bn254`/`bls12_381`, `keccak256`, `p256`) |
-| Tier 1 Formal Verification (`[FV]`: Lean 4 / SMT / LLVM IR) | **539 / 693** scopes (77%) |
-| Tier 2 Leak-Checked & OOM-Swept Fuzzing (`[FUZZ]`) | **684 / 693** scopes (98%) |
-| Tier 3 Deterministic Unit / OOM / Integration / EEST Tests (`[TEST]`) | **693 / 693** scopes (100%) |
-| Tier 4 Structured English Safety Argument (`[ARG]`, mandatory) | **693 / 693** scopes + **30 / 30** FFI exports (100%) |
+| Tier 1 Formal Verification (`[FV]`: Lean 4 / SMT / LLVM IR) | **549 / 724** scopes (76%) |
+| Tier 2 Leak-Checked & OOM-Swept Fuzzing (`[FUZZ]`) | **697 / 724** scopes (96%) |
+| Tier 3 Deterministic Unit / OOM / Integration / EEST Tests (`[TEST]`) | **724 / 724** scopes (100%) |
+| Tier 4 Structured English Safety Argument (`[ARG]`, mandatory) | **724 / 724** scopes + **30 / 30** FFI exports (100%) |
 | Memory safety defects found & remediated during audit | **29** (all fixed & regression-proved) |
 
-Browse the complete, machine-checked 693-scope and 30-FFI-export registry directly in [`MEMORY.md`](https://github.com/evmts/guillotine/blob/main/MEMORY.md).
+Browse the complete, machine-checked 724-scope and 30-FFI-export registry directly in [`MEMORY.md`](https://github.com/evmts/guillotine/blob/main/MEMORY.md).
 
 ---
 
@@ -31,10 +31,10 @@ Every audited allocation and free carries proofs ranked from highest mathematica
 
 1. **`[FV]` Formal Verification (Preferred)**:
    - **Lean `4.35.0`** (`verify/lean/GuillotineVerify/`): [`MemoryAudit.lean`](https://github.com/evmts/guillotine/blob/main/verify/lean/GuillotineVerify/MemoryAudit.lean) (13 machine-checked theorems with zero `sorry` and zero axioms covering `SlabPool`, `GrowingArenaAllocator`, `FrameStackPool`, `DispatchCache`, C-ABI `HandleBox`, `KeccakCache`, `logSlabLayout`, `StackPool`, Base `b20` disjoint buffers, `CallTracer`, `MVMemory`, and `BoundedAllocatingWriter`), alongside `MemorySafety.lean`, `Memory.lean`, `JitRuntime.lean`, `JitVStack.lean`, `BlockSTM.lean`, `PrecompilesL2FFI.lean`, `StatefulHost.lean`, `JumpTable.lean`, `BasicBlock.lean`, and Zean direct Zig AIR proofs in `GuillotineZean/MemoryHelpers.lean`.
-   - **SMT-LIB2 via Bitwuzla / Z3** (`verify/smt/run_smt_suite.py`): **151 source-pinned `QF_BV` theorems** (`verify/smt/model_pins.json`), including **10 audit theorems**: `slab_pool_checked_bump_and_zero_len_safety`, `log_slab_layout_checked_disjoint_partition`, `keccak_cache_mask_and_entry_bounds`, `flat_memory_u64_wrap_free_bounds`, `b20_padded32_and_dynamic_layout_bounds`, `base_native_context_buffer_selection_bounds`, `mv_memory_reset_checked_stride_and_index`, `provider_bounded_writer_ceiling_safety`, `jit_mcopy_slow_bounds_and_gas_safety`, and `call_tracer_skipped_depth_oom_safety`.
-   - **LLVM 20 IR equivalence & UB-freedom** (`zig build verify-ir`).
+   - **SMT-LIB2 via Bitwuzla / Z3** (`verify/smt/run_smt_suite.py`): **176 source-pinned `QF_BV` theorems** (`286` pinned functions in `verify/smt/model_pins.json`), including **10 audit theorems**: `slab_pool_checked_bump_and_zero_len_safety`, `log_slab_layout_checked_disjoint_partition`, `keccak_cache_mask_and_entry_bounds`, `flat_memory_u64_wrap_free_bounds`, `b20_padded32_and_dynamic_layout_bounds`, `base_native_context_buffer_selection_bounds`, `mv_memory_reset_checked_stride_and_index`, `provider_bounded_writer_ceiling_safety`, `jit_mcopy_slow_bounds_and_gas_safety`, and `call_tracer_skipped_depth_oom_safety`.
+   - **LLVM 20 IR equivalence & UB-freedom** (`zig build verify-ir`, `44 / 44` exported pairs).
 2. **`[FUZZ]` Leak-Checked & OOM-Swept Fuzzing (2nd Preferred)**:
-   - 21 Zig `std.testing.fuzz` suites (`test/fuzz/`) running under `std.testing.allocator` strict leak detection, including [`test/fuzz/memory_oom_audit_fuzz.zig`](https://github.com/evmts/guillotine/blob/main/test/fuzz/memory_oom_audit_fuzz.zig) which runs exhaustive `std.testing.FailingAllocator` sweeps across every critical allocator, trie mutation, storage/journal, RPC provider, Base native precompile, tracer, JIT analysis, and Block-STM path.
+   - 23 Zig `std.testing.fuzz` suites (`test/fuzz/`, 144 test blocks) running under `std.testing.allocator` strict leak detection, including [`test/fuzz/memory_oom_audit_fuzz.zig`](https://github.com/evmts/guillotine/blob/main/test/fuzz/memory_oom_audit_fuzz.zig) which runs exhaustive `std.testing.FailingAllocator` sweeps across every critical allocator, trie mutation, storage/journal, RPC provider, Base native precompile, tracer, JIT analysis, and Block-STM path.
 3. **`[TEST]` Deterministic Unit, OOM, Integration & EEST Tests (3rd Preferred)**:
    - `zig build test`, `zig build test-evmc`, `zig build state-tests -Doptimize=ReleaseSafe`, `cargo test --locked`, and C/TypeScript SDK tests.
 4. **`[ARG]` Mandatory Structured English Safety Argument**:
@@ -101,4 +101,4 @@ The `ast-check` CI job (`.github/workflows/ci.yml`) runs all three checks on eve
 
 - [TigerStyle and safety guarantees](/guides/tigerstyle)
 - [Testing, fuzzing, and formal verification](/guides/testing-and-verification)
-- [Full 693-scope registry (`MEMORY.md` on GitHub)](https://github.com/evmts/guillotine/blob/main/MEMORY.md)
+- [Full 724-scope registry (`MEMORY.md` on GitHub)](https://github.com/evmts/guillotine/blob/main/MEMORY.md)

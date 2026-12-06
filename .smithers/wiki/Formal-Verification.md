@@ -12,15 +12,15 @@ Guillotine pairs exhaustive Ethereum spec testing with four complementary formal
 | Layer | Scope | Current Result | Command |
 | --- | --- | --- | --- |
 | Official EEST (`tests@v21.0.3`) | All 14 mainnet forks, Frontier through Osaka, fusions ON and OFF | `66,652 / 66,652` (100%) | `zig build state-tests -Doptimize=ReleaseSafe` |
-| Zean Direct Zig AIR -> Lean 4.35.0 | 24 kernels in `GuillotineZean` + 28-fn `verified_evm` refined to canonical `ethereum/EthLib` Fusaka in `GuillotineEthLib` | `55` + `164` (`219` total) `#audit_proof` theorems, 0 `sorry` | `zig build verify-zean` |
-| Hand-Authored Lean 4 Proofs & Spec | `GuillotineVerify` (17 modules) + `GuillotineSpec` (9 modules) + differential fuzzer | `246` public (`290` total) theorems + `116,384 / 116,384` vectors, 0 mismatches | `zig build verify-lean` and `zig build test-lean-diff` |
-| Bitwuzla + Z3 SMT-LIB2 | Arithmetic, memory bounds, jump bounds, storage, precompiles, L2, JIT & fusion equivalences (`197` source pins) | `141 / 141` theorems (+ opcode-table audit) | `zig build verify-smt` |
-| LLVM IR Equivalence | `-OReleaseFast` LLVM IR `Fast` vs `Ref` pairs + poison/UB | `40 / 40` pairs proved | `zig build verify-ir` |
+| Zean Direct Zig AIR -> Lean 4.35.0 | 24 kernels in `GuillotineZean` + 28-fn `verified_evm` refined to canonical `ethereum/EthLib` Fusaka in `GuillotineEthLib` (`MainTheorem.lean`, `NonVacuity.lean`) | `55` + `164` (`219` total) `#audit_proof` theorems, 0 `sorry` | `zig build verify-zean` / `zig build verify-ethlib` |
+| Hand-Authored Lean 4 Proofs & Spec | `GuillotineVerify` (19 modules, incl. `MemoryAudit.lean` & `WarmSlotAndBlockSchedule.lean`) + `GuillotineSpec` (9 modules) + differential fuzzer | `286` public (`330` total) theorems + `116,384 / 116,384` vectors, 0 mismatches | `zig build verify-lean` and `zig build test-lean-diff` |
+| Bitwuzla + Z3 SMT-LIB2 | Arithmetic, memory bounds, jump bounds, storage, precompiles, L2, memory audit, JIT (`28` `jit_*`) & fusion equivalences (`286` source pins) | `176 / 176` theorems (+ opcode-table audit) | `zig build verify-smt` |
+| LLVM 20 IR Equivalence | `-OReleaseFast` LLVM 20 IR `Fast` vs `Ref` pairs + poison/UB | `44 / 44` pairs proved | `zig build verify-ir` |
 
 ## Dual Zean and Lean 4 Stack
 
-1. **Direct Zig AIR capture (`verify/zean/`, `verify/lean/GuillotineZean/`)**: `okcontract/zean` extracts Zig `0.17.1` AIR directly from `src/core/verified_ops.zig` into Lean `4.35.0` modules (`ScalarOps`, `Word256Ops`, `StackOps`, `JumpBsearch`, `BytecodeJumpdest`, `MemoryCopy`). Every proof is audited with `#audit_proof` to guarantee zero `sorry` and only standard Lean logical axioms.
-2. **Executable reference spec (`verify/lean/`)**: Models full EVM state transitions and Base/OP Layer 2 rules independently, then fuzzes the compiled Zig engine against the Lean reference across `116,384` randomized vectors.
+1. **Direct Zig AIR capture (`verify/zean/`, `verify/lean/GuillotineZean/`, `verify/lean/GuillotineEthLib/`)**: `okcontract/zean` extracts Zig `0.17.1` AIR directly from `src/core/verified_ops.zig` into `GuillotineZean` (`55` theorems) and from `src/core/verified_evm*.zig` + `markJumpDests` into `GuillotineEthLib` (`164` theorems refining to canonical `ethereum/EthLib` Fusaka, including `MainTheorem.lean`, 6-category host decomposition, recursive multi-frame `processMessage`/`processCreateMessage`, and `NonVacuity.lean`). Every proof is audited with `#audit_proof` to guarantee zero `sorry` and only standard Lean logical axioms.
+2. **Executable reference spec (`verify/lean/`)**: `GuillotineVerify` (19 modules, 286 public / 330 total theorems) and `GuillotineSpec` (9 modules) model full EVM state transitions, memory audit invariants, Block-STM, JIT, and Base/OP Layer 2 rules independently, verified across `71` Lean files (`scripts/check-lean-hygiene.py`, 0 `sorry`/`admit`/`axiom`/`native_decide`/`implemented_by`) and fuzzed against the compiled Zig engine across `116,384` randomized vectors.
 
 ## SMT and Compiler IR Pinning
 

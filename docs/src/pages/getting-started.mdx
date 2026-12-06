@@ -13,7 +13,7 @@ example below was compiled and run. See [Running it](#running-it).
 
 In your own project, add Guillotine as a Zig package and import
 `guillotine.module("evm")` (see [Use it from a Zig project](/installation#use-it-from-a-zig-project)).
-The package also exports `voltaire`, `crypto`, `precompiles`, and `layer2`. For custom databases, dynamic precompiles, transaction runners, EVMC v12, or Node.js/Bun embedding, see [Embedding Guillotine](/guides/embedding).
+The package also exports `voltaire`, `crypto`, `precompiles`, `layer2`, and `chains`. For custom databases, dynamic precompiles, transaction runners, EVMC v12, or Node.js/Bun embedding, see [Embedding Guillotine](/guides/embedding).
 
 Inside a checkout of the repository, `zig build test-integration` compiles `test/root.zig` with
 the `evm` and `voltaire` imports already wired (`build.zig`). Put the examples
@@ -247,32 +247,17 @@ into the type.
 
 ## Running it
 
-All four examples above were placed in `test/docs_examples_verify.zig`, imported
-from `test/root.zig`, and run against an earlier tree whose default hardfork was
-Cancun:
+To run these examples inside a repository checkout, add them to a test file
+under `test/`, import it from `test/root.zig`, and run the filtered integration
+suite:
 
-```
-$ zig build test-integration -Dtest-filter='docs example'
-
- RUN  v0.15.1
- ›~/guillotine
-
- ✓ differential.debug_math_only (1) 946.00 μs
- ✓ docs_examples_verify (4) 51.28 ms
- ✓ evm.erc20_deployment_issue (1) 1.02 ms
- ✓ evm.opcodes.14_test (1) 1.04 ms
- ✓ evm.opcodes.all_opcodes (1) 994.00 μs
- ✓ fixtures (1) 1.02 ms
- ✓ root (1) 1.25 ms
-⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
- Test Files  1 passed (10)
-      Tests  10 passed (10)
-  Start at  15:27:32
-   Duration  58.74 ms
+```bash
+zig build test-integration -Dtest-filter='deploy runtime code'
 ```
 
-The verification file is not committed. It proved these snippets compile and
-pass; it is not a permanent test.
+Zig's standard test runner produces no output when every selected test passes;
+an exit code of `0` confirms compilation and execution succeeded without memory
+leaks.
 
 ## Next
 

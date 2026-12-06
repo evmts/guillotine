@@ -16,7 +16,9 @@ This document covers hardfork handling, EIP support, opcode reference, and featu
 │       (7.28M)            (9.07M)      (12.24M)   (12.96M)   (15.54M)        │
 │                                                                             │
 │   ──▶ SHANGHAI ──▶ CANCUN ──▶ PRAGUE ──▶ OSAKA (DEFAULT) ──▶ AMSTERDAM      │
-│       (17.03M)     (19.43M)   (May 2025) (Dec 2025)          (future)       │
+│       (17.03M)     (19.43M)   (May 2025) (Dec 2025)          (Glamsterdam)  │
+│                                                                             │
+│   ──▶ BOGOTA (Hegotá — EIP-8141 Frame Txs, EIP-8250, EIP-8288)              │
 │                                                                             │
 │   DEFAULT: OSAKA                                                            │
 │                                                                             │
@@ -47,7 +49,8 @@ pub const Hardfork = enum(u8) {
     CANCUN,            // Block 19,426,587
     PRAGUE,            // May 2025 (Pectra)
     OSAKA,             // Dec 2025 (Fusaka)
-    AMSTERDAM,         // Future (keeps Osaka set)
+    AMSTERDAM,         // Glamsterdam (EIP-7928, EIP-8037, EIP-2780, EIP-7843)
+    BOGOTA,            // Hegotá (EIP-8141 Frame Txs, EIP-8250, EIP-8288)
 
     pub const DEFAULT = Hardfork.OSAKA;
 };
@@ -354,6 +357,13 @@ pub const Hardfork = enum(u8) {
 │   • EIP-7823 / EIP-7883: ModExp input caps & gas repricing                  │
 │   • EIP-7825: 16,777,216 transaction gas limit cap                          │
 │   • EIP-7594, EIP-7892, EIP-7918, EIP-7934                                  │
+│                                                                             │
+│   Amsterdam (Glamsterdam) & Bogotá (Hegotá — preview):                      │
+│   • Amsterdam: EIP-7928 (Block-Level Access Lists), EIP-8037, EIP-2780/7843 │
+│   • Bogotá: EIP-8141 Frame Transactions (type 0x06, APPROVE 0xAA,           │
+│     TXPARAM* 0xB0–0xB2, FRAMEDATA* 0xB3–0xB4, FRAMEPARAM 0xB5),             │
+│     EIP-8250 Keyed Nonces, EIP-8288 ProofVerifier hook, plus opt-in PQ      │
+│     precompiles 0x0200–0x0204 (see docs/src/pages/guides/post-quantum.mdx)  │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```

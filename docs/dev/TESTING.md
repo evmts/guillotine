@@ -29,21 +29,25 @@ zig build test-unit -Dtest-filter='stack'
 │                          TEST & VERIFICATION LAYERS                         │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                             │
-│   zig build state-tests   Official EEST state tests (66,652/66,652)        │
-│   zig build verify        Zean Zig AIR→Lean 4.35 (55 + 164 EthLib) +     │
-│                           Lean 4 (246) + SMT (141) + LLVM IR (40) proofs   │
-│   zig build test-lean-diff Zig↔Lean differential fuzzer (116,384/116,384)  │
-│   zig build fuzz-campaign Multi-threaded havoc fuzzer (.fuzz-crashes/)     │
+│   zig build check         <5s static gate (ast, fmt, TigerStyle, C ABI,     │
+│                           Lean hygiene, unit-test inventory, SMT pins)      │
+│   zig build check-memory-audit  MEMORY.md linter (724 scopes, 30 Rust FFI)  │
+│   zig build state-tests   Official EEST state tests (66,652/66,652)         │
+│   zig build verify        Zean Zig AIR→Lean 4.35 (55 + 164 EthLib) +        │
+│                           Lean 4 (286) + SMT (176) + LLVM 20 IR (44) proofs │
+│   zig build test-lean-diff Zig↔Lean differential fuzzer (116,384/116,384)   │
+│   zig build fuzz-campaign Multi-threaded havoc fuzzer (120 targets)         │
 │                                                                             │
 │   zig build test          Self-contained Zig suites                         │
-│   ├── test-unit           src/**/*.zig (aggregated via src/root.zig)       │
-│   ├── test-opcodes        Per-opcode differential tests (+ test-modexp)    │
-│   ├── test-fusions        Fusion unit + dispatch + differential tests      │
-│   ├── test-precompiles    SHA256..KZG & BLS12-381 integration vectors      │
-│   ├── test-layer2         OP Stack, Base & Arbitrum L2 suites              │
-│   ├── test-integration    test/**/*.zig (aggregated via test/root.zig)     │
-│   ├── test-fuzz           20 Zig fuzz modules (126 fuzz test blocks)       │
-│   └── test-jit            Native AArch64 & x86_64 JIT library (src/jit/)   │
+│   ├── test-unit           src/**/*.zig (aggregated via src/root.zig)        │
+│   ├── test-opcodes        Per-opcode differential tests (+ test-modexp)     │
+│   ├── test-fusions        Fusion unit + dispatch + differential tests       │
+│   ├── test-precompiles    SHA256..KZG & BLS12-381 integration vectors       │
+│   ├── test-layer2         Base (Bedrock–Denim), OP Stack & Arbitrum suites  │
+│   ├── test-integration    test/**/*.zig (aggregated via test/root.zig)      │
+│   ├── test-fuzz           23 Zig fuzz modules (144 fuzz test blocks)        │
+│   └── test-jit            Native AArch64 & x86_64 JIT library (src/jit/)    │
+│   zig build test-chains   Multi-chain unit + real-EVM host tests (Polygon)  │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -52,20 +56,26 @@ zig build test-unit -Dtest-filter='stack'
 
 | Command | What it runs | Use when |
 |---------|--------------|----------|
+| `zig build check` | Fast (<5s) static gate: `ast-check`, `fmt`, TigerStyle, inventories, C ABI parity, Lean hygiene, SMT pins | Every edit |
+| `zig build check-memory-audit` | Enforces `MEMORY.md` coverage (`724` scopes, `1,956` ops, `30` Rust FFI) | Allocation/free changes |
 | `zig build test` | Self-contained suites (unit, opcodes, integration, layer2, precompiles, fusions, modexp, fuzz, jit) | CI, final check |
+| `zig build test-chains` | Multi-chain unit & real-EVM host tests (`src/chains/`, Polygon PoS) | Multi-chain changes |
 | `zig build state-tests -Doptimize=ReleaseSafe` | Official EEST state tests (`66,652 / 66,652` Frontier → Osaka; fetch fixtures first) | Spec compliance |
 | `zig build verify` | Full formal verification (`verify-ir`, `verify-smt`, `verify-lean`, `verify-zean`) | Fast-path, fusion & kernel changes |
-| `zig build verify-zean` | Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems) | Changes to `src/core/verified_ops.zig` or `verified_evm*.zig` |
-| `zig build verify-lean` | Hand-authored Lean `4.35.0` proofs (`GuillotineVerify`) & executable spec (`GuillotineSpec`) | Spec, fusion & dispatch model changes |
+| `zig build verify-zean` / `verify-ethlib` | Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems) | Changes to `src/core/verified_ops.zig` or `verified_evm*.zig` |
+| `zig build verify-lean` | Hand-authored Lean `4.35.0` proofs (`GuillotineVerify`, `19` modules / `286` public theorems) & executable spec (`GuillotineSpec`) | Spec, fusion & dispatch model changes |
+| `zig build verify-smt` | Bitwuzla/Z3 SMT-LIB2 proofs (`176` theorems, `286` source pins) | Arithmetic, memory, JIT, L2 & fusion changes |
+| `zig build verify-ir` | Compiled `ReleaseFast` LLVM 20 IR equivalence & poison/UB checks (`44` pairs) | Verified kernel optimizations |
 | `zig build test-lean-diff -Doptimize=ReleaseSafe` | Zig↔Lean `4.35.0` differential fuzzer (`116,384 / 116,384`) | Consensus & L2 changes |
-| `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` | Multi-threaded structure-aware + havoc fuzzer | Deep invariant testing |
+| `zig build test-fuzz` / `test-fuzz-fast` | All `23` Zig fuzz modules (`144` test blocks; `test-fuzz-fast` runs `ReleaseFast`) | Fuzz corpus & leak checks |
+| `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` | Multi-threaded structure-aware + havoc fuzzer (`120` targets) | Deep invariant testing |
 | `zig build test-integration` | Integration tests (`test/root.zig`) | Cross-module testing |
 | `zig build test-unit` | Unit tests in `src/` | Quick iteration |
 | `zig build test-lib` | Library tests in `lib/` | External wrappers |
 | `zig build test-opcodes` | Per-opcode differential tests (`+ test-modexp`) | Opcode correctness |
 | `zig build test-fusions` | Fusion optimization tests (unit + dispatch + differential) | Fusion changes |
 | `zig build test-precompiles` | Precompile integration vectors (`0x01`–`0x11`, `0x100`) | Precompile changes |
-| `zig build test-layer2` | OP Stack, Base & Arbitrum L2 unit tests | Layer 2 changes |
+| `zig build test-layer2` | Base (Bedrock–Denim), OP Stack & Arbitrum L2 unit & host tests | Layer 2 changes |
 | `zig build test-jit` | Native AArch64 & x86_64 JIT unit, simulator & differential tests | JIT changes |
 | `zig build test-evmc` | EVMC ABI v12 integration tests | EVMC binding changes |
 | `zig build test-bench` | Benchmark harness statistics & CLI tests | Benchmark changes |

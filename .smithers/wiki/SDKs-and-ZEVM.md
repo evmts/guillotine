@@ -9,9 +9,9 @@ Guillotine is designed to be embedded cleanly from Zig, C, TypeScript, and any l
 
 ## Four Supported Surfaces
 
-1. **Zig package (`build.zig`, `build.zig.zon`)**: Exports `evm`, `voltaire`, `crypto`, `precompiles`, and `layer2` via `b.addModule`. Consumers install with `zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz`.
-2. **C ABI v1–v4 (`src/evm_c_api.zig`, `src/evm_c_api_block.zig`, `sdks/c/include/guillotine.h`)**: Builds `libguillotine_ffi.dylib` (macOS arm64) and `libguillotine_ffi.so` (Linux x86_64, `glibc >= 2.28`). Runs in embedded mode (`guillotine_embedded = true`), guaranteeing monotonic handles, execution tier controls, Block-STM parallel blocks, and zero host aborts.
-3. **EVMC ABI v12 (`src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h`)**: Standard drop-in EVMC v12 shared library (`zig build evmc`).
+1. **Zig package (`build.zig`, `build.zig.zon`, `src/modules.build.zig`)**: Exports 6 public modules — `evm`, `voltaire`, `crypto`, `precompiles`, `layer2`, and `chains` — via `b.addModule`. Consumers install with `zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz`.
+2. **C ABI v1–v4 (`src/evm_c_api.zig`, `src/evm_c_api_block.zig`, `src/bytecode/bytecode_c.zig`, `sdks/c/include/guillotine.h`)**: Exports `66` C symbols in `libguillotine_ffi.dylib` (macOS arm64) and `libguillotine_ffi.so` (Linux x86_64, `glibc >= 2.28`), verified by `scripts/check-c-abi-parity.py`. Runs in embedded mode (`guillotine_embedded = true`), guaranteeing monotonic handles, execution tier controls, Block-STM parallel blocks, and zero host aborts.
+3. **EVMC ABI v12 (`src/evmc_c_api.zig`, `sdks/c/include/evmc_guillotine.h`)**: Standard drop-in EVMC v12 shared library (`2` exported symbols, `zig build evmc`).
 4. **TypeScript SDK (`@tevm/guillotine`, `sdks/typescript/`)**: Ships zero-`node-gyp` Node-API (`guillotine.node`, Node.js ≥ 20) and Bun FFI (`libguillotine_ffi`, Bun ≥ 1.1) prebuilds with strict TypeScript types and `353` passing Bun tests plus Node.js E2E, N-API parity, and shrinking fuzz suites.
 
 For Python, Go, Rust, Swift, or Kotlin bindings, use the Custom SDK Builder skill (`.agents/skills/guillotine-sdk-builder/SKILL.md` and `docs/building-custom-sdks.md`).

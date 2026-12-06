@@ -31,6 +31,7 @@ For a block with `N` transactions indexed `0 .. N-1`:
   - Zero virtual dispatch overhead — `Evm(.{ .DatabaseType = SpeculativeDb, ... })` specializes natively!
   - Every `get_account` / `get_storage` / `get_code` records `(key, read_version)` into `tx_i`'s `ReadSet`.
   - Every mutation buffers into `tx_i`'s local write overlay and is published to `MVMemory` under `(tx_i, incarnation)` on execution completion.
+  - Ephemeral simulation views (`begin_ephemeral_view`) inherit transient storage and shadow cleared transient slots without leaking writes to the underlying speculative state.
 
 ### 2.3 Cooperative Work-Stealing Scheduler
 - A fixed pool of `T` worker threads (each owning **one persistent pooled `Evm` instance** with warm `DispatchCache`, `FrameStackPool`, and `FrameMemoryPool`!).
@@ -53,5 +54,7 @@ Once all `tx_0 .. tx_{N-1}` are validated:
 - **Mandatory Parity Gate:** Running `zig build bench-blocks -- --threads 8` MUST verify:
   - `29,560 / 29,560` (`100.00%`) exact status + gas match against mainnet receipts, AND
   - Unit/integration tests in `src/block/parallel_executor.zig` comparing final post-state account balances, nonces, code, and storage slots bit-for-bit against single-threaded sequential execution on conflict-heavy synthetic blocks (same-account nonce chains, DEX pool contention, self-destructs, reverts, EIP-7702 delegations, coinbase-balance readers)!
-- **Target Performance (16-core Apple M3 Max, `--threads 8`):**
-  - 100-block mainnet replay (`2.973B` gas): **`< 450 ms` (`> 6,600 MGas/s`, `> 65,000 tx/s`)**!
+- **Formal Verification & Fuzzing:** `verify/lean/GuillotineVerify/BlockSTM.lean` proves conflict-serializability and deadlock-freedom, `verify/lean/GuillotineVerify/MemoryAudit.lean` and `verify/smt/proofs/mv_memory_reset_checked_stride_and_index.smt2` prove `MVMemory` bounds safety, and `test/fuzz/block_stm_fuzz.zig` fuzzes 1/2/4-thread parity against serial execution.
+- **Measured Performance (`e2a19f64`, 100-block mainnet replay, `2.973B` gas, `29,560 / 29,560` bit-exact receipts & post-state):**
+  - **Apple M3 Max (`--threads 8`):** **`557.49 ms`** warm (**`5,332.9 MGas/s`**, **`53,023 tx/s`**, cold `597.48 ms`).
+  - **Linux x86_64 (`AMD EPYC 7443P`, `--threads 8`):** **`707.91 ms`** warm (**`4,199.8 MGas/s`**, **`41,757 tx/s`**, cold `803.63 ms`).

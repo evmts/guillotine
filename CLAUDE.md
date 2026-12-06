@@ -24,8 +24,9 @@ Every line of code must be correct. Zero error tolerance.
 
 ### Build Verification
 
-**EVERY code change**: `zig build && zig build test-opcodes`
-**Exception**: .md files only
+**EVERY code change**: `zig build check && zig build && zig build test-opcodes`
+**Any new/changed allocation or free**: update `MEMORY.md` and pass `zig build check-memory-audit`
+**Exception**: `.md` files only
 
 Follow TDD
 
@@ -160,16 +161,16 @@ Use `zig build test` not `zig test`. Common error: "primitives" package requires
 
 ### Key Components
 
-**Core**: `evm.zig`, `tx_runner.zig`, `evm_config.zig`, `frame.zig`, `tco_tier0.zig`, `baseline_interpreter.zig`, `block_schedule.zig`, `stack.zig`, `memory.zig`, `dispatch.zig`, `core/verified_ops.zig`
-**Handlers**: `handlers_*.zig` (arithmetic, bitwise, comparison, context, jump, keccak + `keccak_cache.zig`, log, memory, stack, storage, system)
+**Core**: `evm.zig`, `tx_runner.zig`, `evm_config.zig`, `frame.zig`, `tco_tier0.zig`, `baseline_interpreter.zig`, `block_schedule.zig`, `frame_tx_state.zig` (EIP-8141), `stack.zig`, `memory.zig`, `dispatch.zig`, `core/verified_ops.zig`, `core/verified_evm*.zig`, `core/barrett_mulmod.zig`, `core/wide_arith.zig`
+**Handlers**: `handlers_*.zig` (arithmetic, bitwise, comparison, context, frame [EIP-8141], jump, keccak + `keccak_cache.zig`, log, memory, stack, storage, system)
 **Synthetic**: `handlers_*_synthetic.zig` (fused ops)
-**Native JIT**: `src/jit/` (zero-LLVM AArch64 + x86_64 register-allocated Tier 2 JIT, `MAP_JIT ExecPool`, host trampolines)
-**Parallel & L2**: `src/block/` (deterministic Block-STM parallel executor), `src/layer2/` (OP Stack, Base, experimental Arbitrum Nitro)
-**State**: `database.zig`, `slot_store.zig`, `undo_log.zig`, `journal.zig`, `access_list.zig`, `memory_database.zig` (`src/storage/`)
-**Bindings**: `evm_c_api.zig` & `evm_c_api_block.zig` (C ABI v1–v4), `evmc_c_api.zig` (EVMC ABI v12)
-**External**: `call_params.zig`, `call_result.zig` (`src/frame/`); precompiles live in the vendored `lib/voltaire/src/precompiles/` and are imported as the `precompiles` module
+**Native JIT**: `src/jit/` (zero-LLVM AArch64 + x86_64 register-allocated Tier 2 JIT, online Ski-Rental admission `jit_cache.zig`, async background compiler `async_compiler.zig`, audit recorder `audit.zig`, macOS `MAP_JIT` / Linux dual RW/RX `memfd` `ExecPool`, direct host trampolines)
+**Multi-Chain, Parallel & L2**: `src/chains/` & `src/chains_package.zig` (`ChainSpec`, 7 comptime `EvmProfiles`, `ChainHost`, Polygon PoS `137`/`80002`), `src/block/` (deterministic Block-STM parallel executor), `src/layer2/` (Base mainnet tip Bedrock–Denim stateful native precompiles & `BaseTime`, OP Stack Bedrock–Jovian, experimental Arbitrum Nitro)
+**State**: `database.zig`, `slot_store.zig`, `undo_log.zig`, `journal.zig`, `access_list.zig`, `state_root.zig`, `memory_database.zig` (`src/storage/`)
+**Bindings**: `evm_c_api.zig` & `evm_c_api_block.zig` (C ABI v1–v4, 66 symbols), `evmc_c_api.zig` & `evmc_host_db.zig` (EVMC ABI v12)
+**External**: `call_params.zig`, `call_result.zig` (`src/frame/`); precompiles live in vendored `lib/voltaire/src/precompiles/` (imported as `precompiles`) plus opt-in PQ precompiles (`0x0200`–`0x0204`)
 **Bytecode**: `bytecode.zig`, `bytecode_analyze.zig`, `bytecode_stats.zig`
-**Infrastructure**: `tracer.zig`, `hardfork.zig`, `eips.zig`, `internal/safety_counter.zig`, `internal/slab_pool.zig`
+**Infrastructure**: `tracer.zig`, `hardfork.zig`, `eips.zig`, `internal/safety_counter.zig`, `internal/slab_pool.zig`, `MEMORY.md` + `scripts/check-memory-audit.py`
 **Tracer**: `minimal_evm.zig` (MinimalEvm, the reference interpreter), `pc_tracker.zig`, `minimal_evm_sync.zig` (Frame/MinimalEvm sync)
 
 ### Import Rules
@@ -221,19 +222,23 @@ zig build test-integration -Dtest-filter='trace validation'
 zig build test-unit -Dtest-filter='stack'
 ```
 
-### Other Test Commands
+### Other Test & Check Commands
+- `zig build check` - Fast (<5s) static gate: `ast-check`, `fmt`, block-aware TigerStyle (`scripts/check-tigerstyle.py`), unit-test inventory, C ABI parity, Lean hygiene, and solver-free SMT pin check
+- `zig build check-memory-audit` - Enforce 100% coverage in `MEMORY.md` across all production Zig allocs/frees and Rust FFI exports
 - `zig build test-fusions` - Fusion optimization tests (unit + dispatch + differential)
 - `zig build test-modexp` - Vendored ModExp arithmetic and precompile tests
 - `zig build test-precompiles` - Precompile integration vectors, including KZG point evaluation
-- `zig build test-layer2` - Layer 2 (Base & OP Stack) unit tests
+- `zig build test-layer2` - Layer 2 (Base Bedrock–Denim, OP Stack, Arbitrum) unit & host tests
+- `zig build test-chains` - Multi-chain unit and real-EVM host tests (`src/chains/`, Polygon PoS)
 - `zig build test-bench` - Benchmark statistics, CLI and workload construction
-- `zig build test-fuzz` - Zig fuzz targets (corpus replay; add `--fuzz` on Linux)
-- `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=N --threads=M` - Multi-threaded havoc fuzz campaign; failing inputs land in `.fuzz-crashes/`
-- `zig build test-jit` - Native JIT tests (`src/jit`)
+- `zig build test-fuzz` / `test-fuzz-fast` - All 23 Zig fuzz modules (`144` test blocks; `test-fuzz-fast` runs `ReleaseFast` untraced paths; add `--fuzz` on Linux)
+- `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=N --threads=M` - Multi-threaded havoc fuzz campaign (`120` targets); failing inputs land in `.fuzz-crashes/`
+- `zig build test-jit` - Native JIT tests (`src/jit`, `test/jit`)
 - `zig build state-tests` - Official EEST state fixtures (`scripts/fetch-eest-fixtures.sh` first)
-- `zig build verify-zean` - Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`verify/lean/GuillotineZean`, 24 functions / 55 `#audit_proof` theorems + `verify/lean/GuillotineEthLib`, 164 `#audit_proof` canonical `ethereum/EthLib` refinement theorems; set `ZEAN_BIN` + `ZEAN_TOOLCHAIN` to also enforce `zean --check` AIR freshness)
-- `zig build verify-lean` - Hand-authored Lean `4.35.0` proofs & executable spec (`verify/lean/GuillotineVerify` + `GuillotineSpec`)
-- `zig build verify-smt` - Bitwuzla/Z3 SMT proofs (`model_pins.json` must exist; refresh with `--update-pins` after review)
+- `zig build verify-zean` / `verify-ethlib` - Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs (`verify/lean/GuillotineZean`, 24 functions / 55 `#audit_proof` theorems + `verify/lean/GuillotineEthLib`, 164 `#audit_proof` canonical `ethereum/EthLib` refinement theorems; set `ZEAN_BIN` + `ZEAN_TOOLCHAIN` to also enforce `zean --check` AIR freshness)
+- `zig build verify-lean` - Hand-authored Lean `4.35.0` proofs (`verify/lean/GuillotineVerify`, 19 modules / 286 public theorems) & executable spec (`GuillotineSpec`, 9 modules)
+- `zig build verify-smt` - Bitwuzla/Z3 SMT proofs (`176` theorems, `286` source pins in `model_pins.json`; refresh with `--update-pins` after review)
+- `zig build verify-ir` - Compiled `ReleaseFast` LLVM 20 SSA IR equivalence & poison/UB checks (`44` pairs)
 
 Tests use the Zig standard test runner. `zig build test-unit` only runs the
 inline tests that `src/root.zig` imports; Evm-level behavior tests belong in
@@ -351,28 +356,12 @@ pub fn add(self: *FrameType, cursor: [*]const Dispatch.Item, sp: [*]WordType, ga
 
 Handlers organized by type:
 - Arithmetic: `handlers_arithmetic.zig`
+- Bitwise & comparison: `handlers_bitwise.zig`, `handlers_comparison.zig`
 - Stack: `handlers_stack.zig`
-- Memory: `handlers_memory.zig`
-- System: `handlers_system.zig`
-
-## Recent Updates
-
-### Tracer System
-- Replaced `std.debug.assert` with `tracer.assert()`
-- Bytecode analysis lifecycle tracking
-- Cursor-aware dispatch sync
-- Fixed MinimalEvm stack semantics (LIFO)
-
-### Dispatch Optimization
-- Static jump resolution
-- Dispatch cache
-- Fusion detection
-
-### Memory Management
-- Checkpoint system
-- Lazy word-aligned allocation
-- Cached gas calculations
-- Borrowed vs owned memory
+- Memory & storage: `handlers_memory.zig`, `handlers_storage.zig`
+- Control flow & frame txs: `handlers_jump.zig`, `handlers_frame.zig` (EIP-8141)
+- Context, logs, keccak, system: `handlers_context.zig`, `handlers_log.zig`, `handlers_keccak.zig`, `handlers_system.zig`
+- Synthetic fusions: `handlers_*_synthetic.zig`
 
 ## Tracer System Architecture: Execution Synchronization
 
@@ -428,11 +417,13 @@ This is NOT a divergence issue - it's the designed synchronization mechanism.
 
 ## Documentation
 
-Detailed documentation is available in `docs/`:
+Detailed documentation is available in `docs/` and repo root:
 
+- **[MEMORY.md](MEMORY.md)** - CI-enforced memory safety audit (`724` scopes, `1,956` ops, `30` Rust FFI exports, 4-tier proof registry)
 - **[docs/README.md](docs/README.md)** - Documentation index
 - **[docs/dev/](docs/dev/)** - Developer deep dive with code excerpts
   - [ARCHITECTURE.md](docs/dev/ARCHITECTURE.md) - Unified architecture overview
+  - [CHAINS-PATTERN.md](docs/dev/CHAINS-PATTERN.md) - Multi-chain EVM implementation, fuzzing & benchmark pattern (top 20 chains)
   - [EXECUTION-MODELS.md](docs/dev/EXECUTION-MODELS.md) - Mini vs Performance comparison
   - [STATE-MANAGEMENT.md](docs/dev/STATE-MANAGEMENT.md) - Storage, journal, snapshots
   - [GAS-METERING.md](docs/dev/GAS-METERING.md) - Gas calculation patterns
@@ -443,8 +434,10 @@ Detailed documentation is available in `docs/`:
 - **[docs/performance/](docs/performance/)** - Performance EVM & adaptive architecture specs:
   - [THREE-TIER-EXECUTION.md](docs/performance/THREE-TIER-EXECUTION.md) - Tier 0 cold baseline + Tier 1 fused dispatch + Tier 2 native JIT
   - [PRECOMPILES-AND-STATE.md](docs/performance/PRECOMPILES-AND-STATE.md) - Fast native precompiles, `STATICCALL`, 21k transfers & account→schedule cache
-  - [JIT-ARCHITECTURE.md](docs/performance/JIT-ARCHITECTURE.md) - Register-allocated AArch64 + x86_64 JIT compiler & `Evm` integration
+  - [JIT-ARCHITECTURE.md](docs/performance/JIT-ARCHITECTURE.md) - Register-allocated AArch64 + x86_64 JIT compiler, Ski-Rental admission & `Evm` integration
   - [PARALLEL-BLOCK-EXECUTION.md](docs/performance/PARALLEL-BLOCK-EXECUTION.md) - Opt-in deterministic Block-STM parallel block replay
+- **[bench/site/METHODOLOGY.md](bench/site/METHODOLOGY.md)** - 3-regime 1000-block & Ultra-Realistic benchmark methodology
+- **[verify/lean/GuillotineEthLib/AUDIT.md](verify/lean/GuillotineEthLib/AUDIT.md)** - Reviewer guide for the Zean → `ethereum/EthLib` refinement proofs
 - **[evmts/guillotine-mini](https://github.com/evmts/guillotine-mini)** - Standalone reference EVM (the in-repo differential oracle lives in [src/tracer/minimal_evm.zig](src/tracer/minimal_evm.zig))
 
 ## References
@@ -483,6 +476,8 @@ Toolchain: Zig 0.17.1 (`zig version`), Rust/Cargo for `lib/voltaire` and
 Usage: `zig build [steps] [options]` (`zig build -l` lists every step)
 
 Key Steps:
+  check                        Run fast (<5s) static checks: ast-check, fmt, TigerStyle, inventories, C ABI parity, Lean hygiene, SMT pins
+  check-memory-audit           Verify every production allocation and free is documented and proved in MEMORY.md
   test                         Run unit, opcode, integration, layer 2, precompile, fusion, ModExp, fuzz and JIT tests
   specs                        Run Ethereum execution spec tests
   state-tests                  Run official pre-filled EEST state tests (Frontier through Osaka)
@@ -493,9 +488,10 @@ Key Steps:
   test-modexp                  Run vendored ModExp arithmetic and precompile tests
   test-precompiles             Run precompile integration tests (SHA256..KZG point evaluation)
   test-fusions                 Run focused fusion tests (unit + dispatch + differential)
-  test-layer2                  Run Layer 2 (OP Stack, Base & Arbitrum) unit tests
-  test-fuzz                    Run all 20 Zig fuzz modules / 126 test blocks (--fuzz on Linux for coverage-guided fuzzing)
-  fuzz-campaign                Run the multi-threaded fuzz campaign (-- --seconds=N --threads=M)
+  test-layer2                  Run Layer 2 (Base Bedrock–Denim, OP Stack & Arbitrum) unit & host tests
+  test-chains                  Run multi-chain EVM unit and real-EVM host tests (src/chains/, Polygon PoS)
+  test-fuzz / test-fuzz-fast   Run all 23 Zig fuzz modules / 144 test blocks (test-fuzz-fast runs ReleaseFast; --fuzz on Linux)
+  fuzz-campaign                Run the multi-threaded fuzz campaign (120 targets; -- --seconds=N --threads=M)
   test-jit                     Run native AArch64 & x86_64 JIT tests (src/jit, test/jit)
   test-evmc                    Run EVMC ABI v12 integration tests
   test-lean-diff               Differential fuzz against the Lean 4 reference specification
@@ -503,17 +499,20 @@ Key Steps:
   bench / bench-build          Run / build the self-contained ReleaseFast benchmark runner
   bench-micro / bench-micro-build  Run / build the component microbenchmark runner
   bench-blocks / bench-blocks-build  Replay / build the 100-block Ethereum mainnet benchmark
+  bench-jit-audit / bench-jit-audit-build  Audit JIT heuristic false hits, false negatives & oracle regret on mainnet blocks
+  bench-chains / bench-chain-polygon / bench-chain-polygon-bridge  Multi-chain 7-profile sweeps & C-ABI comparison bridges
   bench-compare-build / bench-evm2-bridge  Build cross-EVM compare runner / alloy-rs/evm2 Criterion C-ABI bridge
+  bench-rust-bridge / bench-cli-zig / bench-l2-bridge / bench-l2-arbitrum  Rust, CLI, and L2 benchmark bridges
   bench-jit                    Run the JIT compile-side benchmark
   test-bench                   Check benchmark statistics, CLI, and workload construction
   shared / static / evmc / napi  Build C FFI shared/static, EVMC v12, and Node-API libraries
-  verify / verify-smt / verify-ir / verify-lean / verify-zean   Formal verification suite (55 Zean + 164 EthLib audited theorems, 17 GuillotineVerify modules / 246 public theorems, 141 SMT proofs / 197 pins, 40 LLVM IR pairs)
+  verify / verify-smt / verify-ir / verify-lean / verify-zean / verify-ethlib  Formal verification suite (55 Zean + 164 EthLib audited theorems, 19 GuillotineVerify modules / 286 public theorems, 176 SMT proofs / 286 pins, 44 LLVM 20 IR pairs)
 
 Options:
   --release[=mode]             Release mode: fast, safe, small
   -Doptimize=[enum]            Debug, ReleaseSafe, ReleaseFast, ReleaseSmall
   -Dtest-filter=[string]       Filter tests by pattern (e.g., -Dtest-filter='ADD opcode')
-  -Devm-hardfork=[string]      Enum tag (FRONTIER .. OSAKA, AMSTERDAM) or EEST name (Cancun); default OSAKA.
+  -Devm-hardfork=[string]      Enum tag (FRONTIER .. OSAKA, AMSTERDAM, BOGOTA) or EEST/alias name (Cancun, Glamsterdam, Hegota); default OSAKA.
                                Invalid names are a compile error. Selects `DefaultEvm` via `getBuildConfig()`.
   -Devm-disable-gas=[bool]     Disable gas checks (Debug only; any other -Doptimize is a compile error)
   -Ddisable-balance-checks=[bool]  Disable balance checks (Debug only, same guard)

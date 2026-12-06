@@ -8,14 +8,14 @@ This document is the authoritative, CI-enforced memory safety audit for the enti
 
 | Metric | Audited & Enforced Count |
 | --- | ---: |
-| Production Zig files with memory operations | **122** |
-| Audited Zig `(file, scope)` entries | **693** |
-| Tracked allocation, growth, OS mapping & free operations | **1868** |
+| Production Zig files with memory operations | **128** (`266` scanned) |
+| Audited Zig `(file, scope)` entries | **724** |
+| Tracked allocation, growth, OS mapping & free operations | **1956** |
 | Rust `extern "C" fn` FFI boundary exports | **30** |
-| Scopes backed by **Tier 1 Formal Verification** (`[FV]`: Lean 4 / SMT / LLVM IR) | **539 / 693** (77%) |
-| Scopes backed by **Tier 2 Leak-Checked Fuzzing** (`[FUZZ]`: `std.testing.allocator` + `FailingAllocator`) | **684 / 693** (98%) |
-| Scopes backed by **Tier 3 Deterministic Tests** (`[TEST]`: Unit / OOM / Integration / EEST / SDK) | **693 / 693** (100%) |
-| Scopes backed by **Tier 4 Structured English Safety Argument** (`[ARG]`: Mandatory) | **693 / 693** (100%) |
+| Scopes backed by **Tier 1 Formal Verification** (`[FV]`: Lean 4 / SMT / LLVM IR) | **549 / 724** (76%) |
+| Scopes backed by **Tier 2 Leak-Checked Fuzzing** (`[FUZZ]`: `std.testing.allocator` + `FailingAllocator`) | **697 / 724** (96%) |
+| Scopes backed by **Tier 3 Deterministic Tests** (`[TEST]`: Unit / OOM / Integration / EEST / SDK) | **724 / 724** (100%) |
+| Scopes backed by **Tier 4 Structured English Safety Argument** (`[ARG]`: Mandatory) | **724 / 724** (100%) |
 | Real memory safety defects discovered and fixed during this audit | **29** (all fixed & regression-proved) |
 
 ---
@@ -25,11 +25,11 @@ This document is the authoritative, CI-enforced memory safety audit for the enti
 Every entry in the registry below carries explicit proof tags from highest assurance to baseline:
 
 1. **`[FV]` — Formal Verification (Preferred)**: Machine-checked proofs with zero `sorry` and zero unproved axioms:
-   - **Lean 4.35.0** ([`verify/lean/GuillotineVerify/`](verify/lean/GuillotineVerify/)): [`MemoryAudit.lean`](verify/lean/GuillotineVerify/MemoryAudit.lean) (13 new theorems covering `SlabPool`, `GrowingArenaAllocator`, `FrameStackPool`, `DispatchCache`, C-ABI `HandleBox`, `KeccakCache`, `logSlabLayout`, `StackPool`, Base `b20` disjoint buffers, `CallTracer`, `MVMemory`, and `BoundedAllocatingWriter`), [`MemorySafety.lean`](verify/lean/GuillotineVerify/MemorySafety.lean), [`Memory.lean`](verify/lean/GuillotineVerify/Memory.lean), [`JitRuntime.lean`](verify/lean/GuillotineVerify/JitRuntime.lean), [`JitVStack.lean`](verify/lean/GuillotineVerify/JitVStack.lean), [`BlockSTM.lean`](verify/lean/GuillotineVerify/BlockSTM.lean), [`PrecompilesL2FFI.lean`](verify/lean/GuillotineVerify/PrecompilesL2FFI.lean), [`StatefulHost.lean`](verify/lean/GuillotineVerify/StatefulHost.lean), [`JumpTable.lean`](verify/lean/GuillotineVerify/JumpTable.lean), [`BasicBlock.lean`](verify/lean/GuillotineVerify/BasicBlock.lean), plus direct Zig AIR → Lean 4 proofs in [`verify/lean/GuillotineZean/MemoryHelpers.lean`](verify/lean/GuillotineZean/MemoryHelpers.lean).
-   - **SMT-LIB2 (Bitwuzla / Z3)** ([`verify/smt/run_smt_suite.py`](verify/smt/run_smt_suite.py)): **151 source-pinned `QF_BV` theorems** (`verify/smt/model_pins.json` hashes exact source functions so any drift fails CI), including **10 new memory-audit theorems**: `slab_pool_checked_bump_and_zero_len_safety`, `log_slab_layout_checked_disjoint_partition`, `keccak_cache_mask_and_entry_bounds`, `flat_memory_u64_wrap_free_bounds`, `b20_padded32_and_dynamic_layout_bounds`, `base_native_context_buffer_selection_bounds`, `mv_memory_reset_checked_stride_and_index`, `provider_bounded_writer_ceiling_safety`, `jit_mcopy_slow_bounds_and_gas_safety`, and `call_tracer_skipped_depth_oom_safety`.
-   - **LLVM 20 IR Verification** (`zig build verify-ir`): Checks compiled ReleaseFast LLVM IR equivalence and UB-freedom.
+   - **Lean 4.35.0** ([`verify/lean/GuillotineVerify/`](verify/lean/GuillotineVerify/)): [`MemoryAudit.lean`](verify/lean/GuillotineVerify/MemoryAudit.lean) (13 theorems covering `SlabPool`, `GrowingArenaAllocator`, `FrameStackPool`, `DispatchCache`, C-ABI `HandleBox`, `KeccakCache`, `logSlabLayout`, `StackPool`, Base `b20` disjoint buffers, `CallTracer`, `MVMemory`, and `BoundedAllocatingWriter`), [`MemorySafety.lean`](verify/lean/GuillotineVerify/MemorySafety.lean), [`Memory.lean`](verify/lean/GuillotineVerify/Memory.lean), [`JitRuntime.lean`](verify/lean/GuillotineVerify/JitRuntime.lean), [`JitVStack.lean`](verify/lean/GuillotineVerify/JitVStack.lean), [`BlockSTM.lean`](verify/lean/GuillotineVerify/BlockSTM.lean), [`PrecompilesL2FFI.lean`](verify/lean/GuillotineVerify/PrecompilesL2FFI.lean), [`StatefulHost.lean`](verify/lean/GuillotineVerify/StatefulHost.lean), [`JumpTable.lean`](verify/lean/GuillotineVerify/JumpTable.lean), [`BasicBlock.lean`](verify/lean/GuillotineVerify/BasicBlock.lean), [`WarmSlotAndBlockSchedule.lean`](verify/lean/GuillotineVerify/WarmSlotAndBlockSchedule.lean), plus direct Zig AIR → Lean 4 proofs in [`verify/lean/GuillotineZean/MemoryHelpers.lean`](verify/lean/GuillotineZean/MemoryHelpers.lean) and [`verify/lean/GuillotineEthLib/`](verify/lean/GuillotineEthLib/).
+   - **SMT-LIB2 (Bitwuzla / Z3)** ([`verify/smt/run_smt_suite.py`](verify/smt/run_smt_suite.py)): **176 source-pinned `QF_BV` theorems** across **286 source pins** (`verify/smt/model_pins.json` hashes exact source functions so any drift fails CI), including **10 dedicated memory-audit theorems**: `slab_pool_checked_bump_and_zero_len_safety`, `log_slab_layout_checked_disjoint_partition`, `keccak_cache_mask_and_entry_bounds`, `flat_memory_u64_wrap_free_bounds`, `b20_padded32_and_dynamic_layout_bounds`, `base_native_context_buffer_selection_bounds`, `mv_memory_reset_checked_stride_and_index`, `provider_bounded_writer_ceiling_safety`, `jit_mcopy_slow_bounds_and_gas_safety`, and `call_tracer_skipped_depth_oom_safety`.
+   - **LLVM 20 IR Verification** (`zig build verify-ir`): Checks **44** compiled `ReleaseFast` LLVM 20 IR pairs for equivalence and poison/UB-freedom.
 2. **`[FUZZ]` — Leak-Checked & OOM-Swept Fuzzing (2nd Preferred)**:
-   - 21 Zig `std.testing.fuzz` suites under [`test/fuzz/`](test/fuzz/root.zig), executing with `std.testing.allocator` strict leak detection on every corpus input, plus the multi-threaded havoc `fuzz-campaign` runner ([`test/fuzz/fuzz_campaign.zig`](test/fuzz/fuzz_campaign.zig)).
+   - 23 Zig `std.testing.fuzz` modules (`144` test blocks) under [`test/fuzz/`](test/fuzz/root.zig), executing with `std.testing.allocator` strict leak detection on every corpus input, plus the 120-target multi-threaded havoc `fuzz-campaign` runner ([`test/fuzz/fuzz_campaign.zig`](test/fuzz/fuzz_campaign.zig)).
    - Includes the dedicated [`test/fuzz/memory_oom_audit_fuzz.zig`](test/fuzz/memory_oom_audit_fuzz.zig) suite running exhaustive `std.testing.FailingAllocator` sweeps across `SlabPool`, `GrowingArenaAllocator`, `keccak_cache`, `HashBuilder`, `ProofNodes`, `CompactBranchNode`, `state_root.trieRoot`, `Database.simulate()`, `Journal`, `ConnectionPool`, `ProviderConfig`, `BoundedAllocatingWriter`, `JsonRpc*`, Base native `Context`, `BytecodeStats`, `dispatch_pretty_print`, `CallTracer`, `jit.analysis`, `MVMemory`, and `FrameTxState`.
 3. **`[TEST]` — Deterministic Unit, Integration, OOM & EEST Tests (3rd Preferred)**:
    - `zig build test` (unit, opcodes, integration, layer2, precompiles, fusions, modexp, fuzz, jit), `zig build test-evmc`, `zig build specs`, `zig build state-tests`, `cargo test --locked`, and C/TypeScript SDK lifecycle tests.
@@ -102,7 +102,7 @@ During this deep full-codebase audit, we discovered and fixed **29 concrete memo
 
 | 1. Core Allocators, Linear Memory, Stack & Virtual Reservations | 7 | 29 | 42 | 29 | 29 | 29 | 29 |
 | 2. Core EVM, Execution Frames, Dispatch & Bytecode | 21 | 145 | 528 | 142 | 145 | 145 | 145 |
-| 3. Native Tier 2 JIT Compiler & W^X Executable Memory | 15 | 95 | 180 | 95 | 95 | 95 | 95 |
+| 3. Native Tier 2 JIT Compiler & W^X Executable Memory | 18 | 120 | 258 | 105 | 102 | 120 | 120 |
 | 4. Block-STM Parallel Execution & Multi-Version Memory | 6 | 34 | 80 | 34 | 34 | 34 | 34 |
 | 5. Storage, State Root, Journal, Access List & Caches | 11 | 70 | 168 | 70 | 70 | 70 | 70 |
 | 6. Merkle Patricia Trie & Proofs | 6 | 58 | 204 | 0 | 58 | 58 | 58 |
@@ -110,8 +110,8 @@ During this deep full-codebase audit, we discovered and fixed **29 concrete memo
 | 8. Layer 2 (OP Stack, Base Native Precompiles, Arbitrum Nitro) | 13 | 44 | 76 | 44 | 44 | 44 | 44 |
 | 9. Tracers, MinimalEvm Reference Oracle & Inspectors | 6 | 50 | 119 | 8 | 50 | 50 | 50 |
 | 10. JSON-RPC Provider, Connection Pool & HTTP Transport | 7 | 49 | 170 | 7 | 49 | 49 | 49 |
-| 11. Precompiles & Foreign Library Wrappers (Voltaire, Foundry) | 26 | 52 | 119 | 43 | 43 | 52 | 52 |
-| **Total** | **122** | **693** | **1868** | **539** | **684** | **693** | **693** |
+| 11. Precompiles, Multi-Chain & Foreign Library Wrappers (Voltaire, Foundry, Chains) | 29 | 58 | 129 | 43 | 49 | 58 | 58 |
+| **Total** | **128** | **724** | **1956** | **549** | **697** | **724** | **724** |
 
 ---
 

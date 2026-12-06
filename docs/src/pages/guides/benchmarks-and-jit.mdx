@@ -10,15 +10,17 @@ description: Apples-to-apples cross-EVM benchmarks, 100-block mainnet replay, th
 > **Latest Full-Stack Results (`26535097`):** Interactive charts, 100-block Osaka JIT (`3,250 MGas/s` x86_64 / `3,749 MGas/s` ARM64; **9.6×** default `cap=64` cache-churn fix), 45/45 warm T1 sweep (`1.66×` vs `evm2` TCO, `2.38×` vs `revm`), Apple M3 Max ARM64 (`15 / 15` JIT sweep at `1.44×` vs LLVM 23.1.6), 66-workload x86_64 JIT (`51 / 66` warm, `66 / 66` cold, `727×` faster compile vs LLVM 23.1.7), Criterion `onchain_lm_v2` recovery (`114.2 → 96.5 ms`), Multi-Core 16T (`40.68 GGas/s`), `StructLogger`, OP Stack / Base L2, Adversarial DoS, Binary Size Pareto, and live Browser + Container runners are published at **[benchmarks.tevm.sh](https://benchmarks.tevm.sh)** and summarized in [`bench/compare/EVM2_CRITERION.md`](https://github.com/evmts/guillotine/blob/main/bench/compare/EVM2_CRITERION.md) and [`bench/compare/RESULTS.md`](https://github.com/evmts/guillotine/blob/main/bench/compare/RESULTS.md).
 
 
-Guillotine ships **four benchmark suites** directly inside `bench/`:
+Guillotine ships **five benchmark suites** directly inside `bench/`:
 
-1. **100-block Ethereum mainnet replay (`bench/blocks/`)**: offline,
+1. **100-block Ethereum mainnet replay (`bench/blocks/`) & Ultra-Realistic 1000-block protocol (`bench/site/METHODOLOGY.md`)**: offline,
    pre-state-cached replay of **100 contiguous real Ethereum mainnet blocks**
    (`26,498,000`–`26,498,099`, Osaka / BPO2, `29,560` transactions, `2.973B`
    gas, `5,030` unique contracts), verified **100.00% (`29,560 / 29,560`, 0 gas
    diff)** against mainnet receipts across **6 EVMs** (`Guillotine`, `evm2`,
    `revm`, `gevm`, `ethrex`, `geth`) plus Guillotine's opt-in deterministic
-   Block-STM parallel executor (`--threads 4/8`).
+   Block-STM parallel executor (`--threads 4/8`). `bench/site/METHODOLOGY.md`
+   additionally specifies the 3-regime Ultra-Realistic 1000-block protocol
+   (Cold Sync, Steady-State Tip, Hot Contract Burst).
 2. **Cross-EVM apples-to-apples suite (`bench/compare/`) & `evm2` Criterion bridge**: in-process,
    differentially verified comparison against **`alloy-rs/evm2`**,
    **`bluealloy/revm`**, **`ipsilon/evmone`** (Advanced & Baseline),
@@ -28,12 +30,16 @@ Guillotine ships **four benchmark suites** directly inside `bench/`:
    **`revmc`** LLVM 22) across 45 canonical workloads with Peak RSS (`ru_maxrss`),
    plus direct integration inside `alloy-rs/evm2` v1.0.0's Criterion harness
    (`bench/compare/EVM2_CRITERION.md`, `./bench/run-evm2-criterion.sh`).
-3. **In-repo ReleaseFast runner (`zig build bench`)**: self-contained micro- and
+3. **Multi-chain benchmarks (`bench/chains/`)**: head-to-head Polygon PoS (`137`,
+   Bor Salvador) execution against Polygon-tuned `revm` (up to **`8.27×`**
+   faster on Apple M3 Max). See [Multi-chain support & Polygon PoS](/guides/multi-chain).
+4. **In-repo ReleaseFast runner (`zig build bench`)**: self-contained micro- and
    contract-benchmark suite for tracking opcode, precompile, and contract
    regressions without external checkouts.
-4. **Component microbenchmarks (`zig build bench-micro`)**: isolates hot internal
-   subsystems (bytecode analysis, storage, dispatch, pools) without full
-   transaction harness overhead.
+5. **Component microbenchmarks (`zig build bench-micro`) & JIT audit (`zig build bench-jit-audit`)**:
+   isolates hot internal subsystems (bytecode analysis, storage, dispatch,
+   pools) and profiles per-frame JIT admission, execution, and compile time
+   without full transaction harness overhead.
 
 Guillotine also ships a zero-dependency native JIT compiler targeting both
 **AArch64** and **x86_64** under `src/jit/`, wired directly into `Evm` via
@@ -343,8 +349,10 @@ Osaka and are reported as unavailable on Prague.
 
 `src/jit/` compiles hot EVM bytecode directly to **AArch64** or **x86_64**
 machine code with zero LLVM dependency and zero external assembler at runtime.
-Enable it at comptime via `EvmConfig.enable_jit = true` (with configurable
-`jit_hot_threshold` and `jit_cache_capacity`).
+Enable it at comptime via `EvmConfig.enable_jit = true` (default admission
+policy `.ski_rental_ticks`, configurable `jit_hot_threshold`,
+`jit_cache_capacity`, `jit_min_code_bytes`, `jit_ski_mult_x10`, and
+`enable_jit_audit`).
 
 | File | Role |
 | --- | --- |
@@ -355,9 +363,9 @@ Enable it at comptime via `EvmConfig.enable_jit = true` (with configurable
 | `src/jit/codegen.zig`, `src/jit/lower.zig`, `src/jit/arm64_emitter.zig` | Native AArch64 register-allocated code generator & encoder (incl. all 10 env opcodes inlined from `JitContext`) |
 | `src/jit/x86_64_codegen.zig`, `src/jit/x86_64_lower.zig`, `src/jit/x86_64_emitter.zig` | Native x86_64 System V ABI GPR register-allocated code generator & encoder (incl. all 10 env opcodes & inline SSE `MCOPY`) |
 | `src/jit/host_trampolines.zig`, `src/jit/evm_bridge.zig` | Full stateful host trampolines (`SLOAD`/`SSTORE`/`TLOAD`/`TSTORE`/`CALL*`/`LOG*`/`CREATE*`/env) & `Evm` integration bridge |
-| `src/jit/compiler.zig` | `assemble`, `assembleX86_64`, per-arch `compile` (`.aarch64` & `.x86_64`), `Program`, `RunGuard` |
-| `src/jit/jit_mem.zig` | W^X executable page mapping (`MAP_JIT` + refcounted 4 KiB-aligned 256 KiB `ExecPool` + per-thread `pthread_jit_write_protect_np` on macOS, `mmap`/`mprotect` on Linux) |
-| `src/jit/jit_cache.zig` | Bounded pinned-LRU cache (`capacity = 64`, `hot_threshold = 2`) keyed by code hash and fork options; running frames pin their program against nested eviction |
+| `src/jit/compiler.zig`, `src/jit/async_compiler.zig` | `assemble`, `assembleX86_64`, per-arch `compile` (`.aarch64` & `.x86_64`), `Program`, `RunGuard`, and optional background compilation worker pool (`bg_workers = 1..8`) |
+| `src/jit/jit_mem.zig` | W^X executable page mapping (macOS `MAP_JIT` + refcounted 4 KiB-aligned 256 KiB `ExecPool` + per-thread `pthread_jit_write_protect_np`, Linux dual RW/RX `memfd` with immediate RW `munmap` on retire) |
+| `src/jit/jit_cache.zig`, `src/jit/audit.zig` | Separated 4-way decaying hotness directory + frequency-gated TinyLFU compiled cache (`EvmConfig` default `jit_cache_capacity = 256`, `.ski_rental_ticks` / `.self_gas` / `.call_count` admission) and per-frame exclusive timing audit (`zig build bench-jit-audit`) |
 
 ### Eligibility and safety
 

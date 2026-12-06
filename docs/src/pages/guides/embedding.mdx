@@ -16,7 +16,7 @@ Guillotine is designed as an embeddable execution engine rather than a monolithi
 
 ## 1. Embedding in Zig (`build.zig.zon`)
 
-Guillotine publishes five Zig modules from `src/modules.build.zig`: `evm`, `voltaire`, `crypto`, `precompiles`, and `layer2`. Downstream packages share a single Voltaire instance with no source patching.
+Guillotine publishes six Zig modules from `src/modules.build.zig`: `evm`, `voltaire`, `crypto`, `precompiles`, `layer2`, and `chains`. Downstream packages share a single Voltaire instance with no source patching.
 
 ```zig
 // build.zig
@@ -78,6 +78,15 @@ const overrides = [_]evm.RuntimePrecompileOverride{
 };
 vm.setPrecompileOverrides(&overrides);
 ```
+
+For precompiles that need full access to EVM storage, transient storage, logs,
+and nested snapshot rollbacks (such as Base's Beryl/Cobalt/Denim native
+precompiles), attach a `StatefulPrecompileDispatcher` with
+`vm.setStatefulPrecompileDispatcher(...)` (zero overhead when null). To disable
+a built-in fork precompile (such as KZG `0x0A` on chains without EIP-4844
+blobs), pass its address in `EvmConfig.disabled_precompiles`. See
+[Multi-chain support & Polygon PoS](/guides/multi-chain) and
+[Layer 2 chains](/guides/layer2).
 
 ### Multi-Block Reuse and Full Transaction Execution
 

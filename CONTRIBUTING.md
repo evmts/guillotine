@@ -1,8 +1,8 @@
 # Contributing to Guillotine
 
-Thank you so much for you interest in contributing to Guillotine!
+Thank you for your interest in contributing to Guillotine.
 
-We welcome contributions to Guillotine! This document provides guidelines and instructions for contributing to the project.
+This document explains the workflow, safety rules, and verification gates for contributing to the project.
 
 ## AI-Assisted Contributions
 
@@ -65,11 +65,12 @@ Guillotine is built publicly through the [Smithers Cloud Coding Factory](https:/
 - **Always** validate memory bounds before access
 - **Always** zero-initialize expanded memory regions
 - **Never** leak memory - proper cleanup is mandatory
+- **Audit every allocation and free**: any new or modified allocation, growth, OS mapping, thread spawn, or free in production code must be recorded with its proof tier and safety argument in [MEMORY.md](MEMORY.md) and pass `zig build check-memory-audit`
 
 ### Testing Requirements
 
-- **Every** code change must pass `zig build test-opcodes`
-- **Critical** changes require differential testing against revm
+- **Every** code change must pass `zig build check && zig build && zig build test-opcodes`
+- **Critical** changes require differential testing against `MinimalEvm` / `revm`
 - **Gas costs** must match Yellow Paper specification exactly
 - **Stack operations** must validate depth before execution
 
@@ -91,28 +92,31 @@ src/
 ├── _test_utils/         # Testing utilities and fixtures
 ├── block/               # Block/tx context & Block-STM parallel executor
 ├── bytecode/            # Bytecode parsing, validation, and analysis
-├── core/                # Formally verified arithmetic & memory kernels (verified_ops)
+├── chains/              # Multi-chain EVM specs, comptime profiles, ChainHost & Polygon PoS
+├── core/                # Formally verified arithmetic, memory & EthLib-refined EVM kernels
 ├── eips_and_hardforks/  # EIP implementations and hardfork configurations
-├── frame/               # Execution frame, Tier 0 baseline/TCO, block-by-block Tier 1
+├── frame/               # Execution frame, Tier 0 baseline/TCO, block-by-block Tier 1, EIP-8141 state
 ├── instructions/        # EVM opcode & synthetic fusion handlers + KeccakCache
 ├── internal/            # Internal utilities (SafetyCounter, SlabPool)
-├── jit/                 # Zero-LLVM native AArch64 & x86_64 Tier 2 JIT compiler
+├── jit/                 # Zero-LLVM native AArch64 & x86_64 Tier 2 JIT (Ski-Rental, async BG, audit)
 ├── kzg/                 # KZG commitment scheme support
-├── layer2/              # OP Stack, Base, and experimental Arbitrum Nitro hosts
+├── layer2/              # Base (Bedrock–Denim stateful native precompiles), OP Stack, experimental Arbitrum Nitro
 ├── memory/              # EVM memory management & FrameMemoryPool
 ├── opcodes/             # Opcode definitions and metadata tables
 ├── preprocessor/        # Single-pass dispatch schedule & jump-table compiler
-├── provider/            # RPC provider interfaces
+├── provider/            # RPC provider interfaces & bounded HTTP transport
 ├── solidity/            # Solidity compiler integration
 ├── stack/               # EVM stack implementation
-├── storage/             # Database, SlotStore, UndoLog, Journal, AccessList
+├── storage/             # Database, SlotStore, UndoLog, Journal, AccessList, state_root
 ├── tracer/              # Lockstep differential tracer & MinimalEvm
 │   ├── minimal_evm.zig  # Standalone readable reference interpreter for testing
 │   └── pc_tracker.zig   # Execution flow tracking
 ├── trie/                # Iterative Merkle Patricia Trie implementation
+├── chains_package.zig   # Public `chains` Zig package module
+├── layer2_package.zig   # Public `layer2` Zig package module
 ├── evm.zig              # Core comptime-specialized Evm engine
-├── tx_runner.zig        # Full transaction admission, fees, execution, settlement
-├── evm_c_api.zig        # C ABI v1–v4 FFI exports (libguillotine_ffi)
+├── tx_runner.zig        # Full transaction admission, fees, execution, EIP-8141, settlement
+├── evm_c_api.zig        # C ABI v1–v4 FFI exports (libguillotine_ffi, 66 symbols)
 ├── evm_c_api_block.zig  # C ABI v4 parallel Block-STM FFI exports
 └── evmc_c_api.zig       # EVMC ABI v12 shared library (libguillotine_evmc)
 ```
@@ -121,9 +125,9 @@ Ethereum primitives, cryptography (`secp256k1`, `blst`, `c-kzg`, `aws-lc-rs`, `a
 
 ### Build System
 
-- `build.zig` & `build.zig.zon` — Root Zig `0.17.1` build graph, public modules (`evm`, `voltaire`, `crypto`, `precompiles`, `layer2`), and test/verification targets
+- `build.zig` & `build.zig.zon` — Root Zig `0.17.1` build graph, public modules (`evm`, `voltaire`, `crypto`, `precompiles`, `layer2`, `chains`), static hygiene (`zig build check`), and test/verification targets
 - `src/modules.build.zig` — Internal module wiring
-- `bench/bench_step.zig` — ReleaseFast benchmark targets (`bench`, `bench-micro`, `bench-blocks`, `bench-compare-build`, `bench-evm2-bridge`)
+- `bench/bench_step.zig` — ReleaseFast benchmark targets (`bench`, `bench-micro`, `bench-blocks`, `bench-chains`, `bench-jit-audit`, `bench-compare-build`, `bench-evm2-bridge`)
 - `.smithers/PACKAGE.ts` — Incremental Smithers build and doc-freshness targets
 
 ### Key Files

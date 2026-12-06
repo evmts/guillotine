@@ -107,25 +107,35 @@ Dispatch Schedule:
 
 ```
 src/
-├── evm.zig (270KB)                 # EVM orchestrator
+├── evm.zig                         # EVM orchestrator
+├── tx_runner.zig                   # Full transaction lifecycle (Legacy..EIP-8141)
+├── block/                          # Block/tx context & Block-STM parallel executor
+├── chains/                         # Multi-chain specs, 7 EvmProfiles, ChainHost & Polygon PoS
+├── core/                           # Verified arithmetic, memory & EthLib-refined kernels
 ├── frame/
-│   ├── frame.zig                   # Dispatch-based executor
+│   ├── frame.zig                   # Tier 1 dispatch-based executor
+│   ├── tco_tier0.zig               # Tier 0 zero-schedule preserve_none baseline
+│   ├── block_schedule.zig          # Per-block Tier 1 promotion
 │   ├── frame_config.zig            # Configuration
 │   └── frame_handlers.zig          # Handler registration
+├── jit/                            # Zero-LLVM AArch64 + x86_64 Tier 2 JIT, Ski-Rental & async BG
+├── layer2/                         # Base (Bedrock–Denim), OP Stack & Arbitrum hosts
 ├── preprocessor/
-│   ├── dispatch.zig                # Schedule builder
+│   ├── dispatch.zig                # Single-pass schedule builder
 │   ├── dispatch_metadata.zig       # Metadata types
 │   └── dispatch_jump_table.zig     # Jump resolution
 ├── bytecode/
-│   ├── bytecode.zig (115KB)        # Complete analysis
+│   ├── bytecode.zig                # Complete analysis
 │   ├── bytecode_analyze.zig        # Pattern detection
 │   └── bytecode_stats.zig          # Optimization stats
 ├── instructions/
-│   ├── handlers_*.zig              # Standard handlers
+│   ├── handlers_*.zig              # Standard handlers + KeccakCache
 │   └── handlers_*_synthetic.zig    # Fusion handlers
 ├── storage/
-│   ├── database.zig (88KB)         # World state
-│   ├── journal.zig (34KB)          # Snapshot system
+│   ├── database.zig                # World state
+│   ├── slot_store.zig              # Single-hash slot storage
+│   ├── undo_log.zig                # O(1) rollback log
+│   ├── journal.zig                 # Snapshot system
 │   └── access_list.zig             # EIP-2929 tracking
 └── tracer/
     ├── tracer.zig                  # Execution monitoring
@@ -157,12 +167,10 @@ pub const OpcodeSynthetic = enum(u8) {
 ### 2. Tail-Call Execution
 
 ```zig
-// Every handler ends with tail-call, no loop needed
-pub inline fn getTailCallModifier() std.builtin.CallModifier {
-    return if (comptime is_wasm) .auto else .always_tail;
-}
-
-return @call(Self.getTailCallModifier(), next_handler, .{self, cursor});
+// Every handler exits via preserve_none register-passing tail-call (src/preprocessor/handler_abi.zig)
+return @call(Self.getTailCallModifier(), next_handler, .{
+    self, next_cursor, s.sp, gas, s.t0, s.t1, s.t2, s.t3,
+});
 ```
 
 ### 3. Inline Metadata
@@ -215,17 +223,17 @@ zig build bench
 - [Synthetic Opcodes](./SYNTHETIC-OPCODES.md) - Opcode fusion patterns
 - [Tracer System](./TRACER.md) - Synchronization with reference implementation
 
-## Comparison with Mini EVM
+## Comparison with MinimalEvm
 
-| Aspect | Mini | Performance |
-|--------|------|-------------|
-| Model | Sequential PC | Dispatch schedule |
-| Switch | 256-way per step | None (tail-calls) |
-| Bytecode reads | Per instruction | None (preprocessed) |
-| Stack ops | Bounds-checked | Pre-validated unsafe |
+| Aspect | MinimalEvm (`src/tracer/`) | Performance (`src/`) |
+|--------|----------------------------|----------------------|
+| Model | Sequential PC | Three-tier (Tier 0 baseline → Tier 1 dispatch → Tier 2 native JIT) |
+| Switch | 256-way per step | None (`preserve_none` tail-calls / native code) |
+| Bytecode reads | Per instruction | Zero after Tier 1/2 lowering |
+| Stack ops | Bounds-checked per op | Pre-validated unsafe + 4-limb TOS registers |
 | Gas checks | Per instruction | Per basic block |
-| Complexity | ~46 files | ~158 files |
-| Speed | Baseline | 2-10x faster |
+| Code footprint | 3 files (`minimal_evm.zig`, `minimal_frame.zig`, `minimal_host.zig`) | Whole `src/` tree |
+| Role | Lockstep differential oracle | Production execution engine |
 
 ## Further Reading
 

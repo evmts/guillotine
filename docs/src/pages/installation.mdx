@@ -83,9 +83,10 @@ const guillotine = b.dependency("guillotine", .{ .target = target, .optimize = o
 exe.root_module.addImport("evm", guillotine.module("evm"));
 ```
 
-The package publishes five Zig modules (`src/modules.build.zig`): `evm`,
+The package publishes six Zig modules (`src/modules.build.zig`): `evm`,
 `voltaire` (primitives: `Address`, `U256`, RLP, ABI), `crypto`, `precompiles`,
-and `layer2` (Base, OP Stack, and experimental Arbitrum). Your machine still
+`layer2` (Base Bedrock–Denim, OP Stack, and experimental Arbitrum), and `chains`
+(multi-chain EVM profiles, `ChainHost`, and Polygon PoS). Your machine still
 needs Cargo and a C compiler, because the dependency builds its native crypto
 libraries.
 
@@ -130,7 +131,10 @@ See [Configuring the EVM](/guides/configuration).
 ## Running the tests
 
 ```bash
-zig build test              # unit, opcodes, integration, layer2, precompiles, fusions, modexp, fuzz
+zig build check             # <5s static hygiene: ast-check, fmt, TigerStyle, C ABI, Lean, SMT pins
+zig build check-memory-audit # enforce MEMORY.md coverage across all production allocs/frees
+zig build test              # unit, opcodes, integration, layer2, precompiles, fusions, modexp, fuzz, jit
+zig build test-chains       # multi-chain unit + real-EVM host tests (Polygon PoS)
 zig build test-unit         # src/**/*.zig
 zig build test-integration  # test/**/*.zig
 zig build test-lib          # lib/**/*.zig

@@ -22,14 +22,18 @@ See [Benchmarks and native JIT](../src/pages/guides/benchmarks-and-jit.mdx) for 
 
 ---
 
-## 2. Core JIT Upgrades
+## 2. Core JIT Architecture
 
-### 2.1 Wire `src/jit/` into `Evm` (`src/jit/evm_bridge.zig` + `src/evm.zig`)
-- Comptime `enable_jit: bool = false`, `jit_hot_threshold: u32 = 2`, and `jit_cache_capacity: usize = 64` live on `EvmConfig`. When `enable_jit == false`, zero bytes and zero instructions are added to `Evm`.
-- `jit_bridge: JitBridge(Self)` field on `Evm` when `enable_jit == true` (matching `bench/compare/runners/guillotine/main.zig`'s `@hasField(EvmType, "jit_bridge")` hook).
-- `JitBridge` owns a fork-keyed `JitCache` (`capacity = config.jit_cache_capacity`, default `64`, backed by a refcounted 4 KiB-aligned 256 KiB `MAP_JIT` `ExecPool` in `src/jit/jit_mem.zig`) and constructs `JitContext` directly over the `Evm`'s pooled `FrameStackPool` buffer and `FrameMemoryPool` reservation (zero per-call heap allocation).
-- On `ExitCode.fallback`, `Evm` seamlessly replays the frame on Tier 1 (`Frame`) with identical entry state (guaranteed by `RunGuard` for pure calls, and by disabling fallback once any host side-effect has executed).
-- `bench/compare/runners/guillotine/main.zig` compiles `guillotine-jit` with `.enable_jit = true` and reports genuine native JIT compile + execution timings.
+### 2.1 `Evm` Integration, Ski-Rental Admission & Async BG Compilation (`src/jit/evm_bridge.zig`, `src/jit/jit_cache.zig`, `src/jit/async_compiler.zig`, `src/jit/audit.zig`)
+- Comptime `enable_jit: bool = false`, `jit_admission = .ski_rental_ticks`, `jit_hot_threshold: u32 = 2`, `jit_cache_capacity: usize = 256`, `jit_min_code_bytes: u32 = 256`, `jit_ski_mult_x10: u32 = 30`, `jit_gas_min = 500_000`, `jit_gas_per_byte = 512`, `jit_compile_floor_bytes = 512`, and `enable_jit_audit = false` live on `EvmConfig`. When `enable_jit == false`, zero bytes and zero instructions are added to `Evm`.
+- `jit_bridge: JitBridge(Self)` owns a fork-keyed `JitCache` with a **separated 4-way decaying hotness directory** (so cold/ineligible contracts never evict compiled code), frequency-gated TinyLFU eviction from the LRU tail, a 256-entry direct-mapped `JitBridge` hint cache, a 2 MiB retained scratch compile arena, and a refcounted W^X `ExecPool` (`src/jit/jit_mem.zig`: macOS `MAP_JIT` 256 KiB–2 MiB slabs, Linux dual RW/RX `memfd` aliases with `dc cvau` → `dsb ish` → `ic ivau` and immediate RW `munmap` on `retire()`).
+- **Admission policies (`AdmissionPolicy`):**
+  - `.ski_rental_ticks` (default): accumulates decayed exclusive interpreter hardware ticks (`rdtsc` / `cntvct_el0`) on uncompiled frames (zero timing overhead on compiled steady-state frames), self-calibrates compile ticks per bytecode byte from live compilations, and promotes once `decayed_interp_ticks >= (jit_ski_mult_x10 / 10) * est_compile_ticks(code.len)`.
+  - `.self_gas`: deterministic exclusive self-gas budget (`gas_min + gas_per_byte * max(code.len, compile_floor_bytes)`).
+  - `.call_count`: invocation count (`hot_threshold <= 1` forces eager call-1 compilation with no minimum code size).
+- **Async background compilation (`src/jit/async_compiler.zig`):** Setting `JitCache.Config.bg_workers = 1..8` with a thread-safe `bg_allocator` offloads JIT compilation to background worker threads while callers keep running in Tier 0/1 until the compiled `Program` publishes.
+- **Mainnet JIT heuristic auditor (`src/jit/audit.zig`, `zig build bench-jit-audit`):** Comptime-gated (`enable_jit_audit`) per-frame exclusive self-time/self-gas recorder measuring JIT false hits, false negatives, compile waste, and clairvoyant oracle regret on mainnet blocks.
+- On `ExitCode.fallback`, `Evm` replays the frame on Tier 1 (`Frame`) with identical entry state (guaranteed by `RunGuard` for pure calls, and by completing natively once any host side-effect has executed).
 
 ### 2.2 High-Speed AArch64 Codegen Upgrades (`src/jit/lower.zig`, `src/jit/codegen.zig`, `src/jit/analysis.zig`)
 
@@ -61,35 +65,32 @@ See [Benchmarks and native JIT](../src/pages/guides/benchmarks-and-jit.mdx) for 
    - **`CALLDATALOAD`:** Fused `LDP` ptr+len bounds check `off + 32 <= ctx.calldata_len` → direct `ldp` + `rev` from `ctx.calldata_ptr + off`; slow path only for truncated tail/OOB.
    - **`DIV` / `MOD` / `SDIV` / `SMOD` / `SHL` / `SHR` / `SAR` / `BYTE` / `CLZ`:** Constant `DIV`/`MOD`/`SDIV`/`SMOD`/`SAR`/`SIGNEXTEND`/`EXP` folding & Hacker's Delight `signedMagic64` / power-of-2 shift lowering for const signed `SDIV`, plus dynamic `hi_limbs == 0` 64-bit hardware `udiv`/`sdiv` fast paths and inline `CLZ`.
 
-### 2.3 Inline Environment Opcodes & Full Stateful Host Trampolines (`src/jit/host_trampolines.zig`)
-All 10 environment opcodes (`ORIGIN`, `GASPRICE`, `COINBASE`, `TIMESTAMP`, `NUMBER`, `PREVRANDAO`, `GASLIMIT`, `CHAINID`, `BASEFEE`, `BLOBBASEFEE`) inline directly from `JitContext` on both AArch64 and x86_64 (64-bit scalars stay narrow in `.reg64`). `RuntimeHelpers` and `JitContext` additionally provide stateful host trampolines (when `ctx.host_ctx != null`), enabling **ALL mainnet DeFi contracts** (`erc20_transfer`, `uniswap_v3_pool`, `curve_stableswap`, `weth`, `seaport`, `fiat_token`, `usdc_proxy`, `loop_storage`, `loop_staticcall`) to JIT-compile and run natively!
+### 2.3 Inline Environment Opcodes & Full Stateful Host Trampolines (`src/jit/host_trampolines.zig`, `src/jit/evm_bridge.zig`)
+All 10 environment opcodes (`ORIGIN`, `GASPRICE`, `COINBASE`, `TIMESTAMP`, `NUMBER`, `PREVRANDAO`, `GASLIMIT`, `CHAINID`, `BASEFEE`, `BLOBBASEFEE`) inline directly from a lazily populated `JitContext` on both AArch64 and x86_64 (64-bit scalars stay narrow in `.reg64`). Direct C-ABI trampolines bypass generic interpreter re-entry for `EXTCODESIZE`, `EXTCODEHASH` (respecting `EMPTY_CODE_HASH` and EIP-7702 delegation), `BALANCE`, `SELFBALANCE`, `MCOPY`, `TLOAD`/`TSTORE`, and nested calls, while JIT `SLOAD`/`SSTORE` reuse Tier 1's `WarmSlotCache`.
 
-Host trampolines (using C calling convention, updating `ctx.gas_remaining` and `ctx.stack_ptr`, returning `0` or `ExitCode`):
-- **Environment/Context (cheap inline or tiny helper):** `ADDRESS`, `ORIGIN`, `CALLER`, `CALLVALUE`, `GASPRICE`, `COINBASE`, `TIMESTAMP`, `NUMBER`, `PREVRANDAO`, `GASLIMIT`, `CHAINID`, `BASEFEE`, `BLOBBASEFEE`, `SELFBALANCE`, `BALANCE`, `BLOCKHASH`, `BLOBHASH`, `CODESIZE`, `CODECOPY`, `CALLDATACOPY`, `EXTCODESIZE`, `EXTCODEHASH`, `EXTCODECOPY`, `RETURNDATASIZE`, `RETURNDATACOPY`.
-- **Storage & Transient Storage:** `SLOAD`, `SSTORE`, `TLOAD`, `TSTORE` (calling straight into `Evm`'s fast `AccessList` + `SlotStore` + `Journal`!).
-- **Logging:** `LOG0`–`LOG4` (respecting `is_static` write-protection check!).
-- **Sub-calls & Creations:** `CALL`, `CALLCODE`, `DELEGATECALL`, `STATICCALL`, `CREATE`, `CREATE2`, `SELFDESTRUCT` (re-entering `Evm.inner_call`, which itself can invoke Tier 2 JIT for nested callees!).
+Host trampolines (C calling convention, updating `ctx.gas_remaining` and `ctx.stack_ptr`, returning `0` or `ExitCode`):
+- **Environment/Context:** `ADDRESS`, `ORIGIN`, `CALLER`, `CALLVALUE`, `GASPRICE`, `COINBASE`, `TIMESTAMP`, `NUMBER`, `PREVRANDAO`, `GASLIMIT`, `CHAINID`, `BASEFEE`, `BLOBBASEFEE`, `SELFBALANCE`, `BALANCE`, `BLOCKHASH`, `BLOBHASH`, `CODESIZE`, `CODECOPY`, `CALLDATACOPY`, `EXTCODESIZE`, `EXTCODEHASH`, `EXTCODECOPY`, `RETURNDATASIZE`, `RETURNDATACOPY`.
+- **Storage & Transient Storage:** `SLOAD`, `SSTORE` (reusing Tier 1's warm-slot cache), `TLOAD`, `TSTORE`.
+- **Logging:** `LOG0`–`LOG4` (respecting `is_static` write-protection check).
+- **Sub-calls & Creations:** `CALL`, `CALLCODE`, `DELEGATECALL`, `STATICCALL`, `CREATE`, `CREATE2`, `SELFDESTRUCT` (re-entering `Evm.inner_call`, which itself can invoke Tier 2 JIT for nested callees).
 - **Static-context enforcement:** `Options.is_static: bool` baked into compiled code (or checked via `ctx.is_static`), so `SSTORE`/`TSTORE`/`LOG*`/`CREATE*`/`SELFDESTRUCT`/value-`CALL` trap with `WriteProtection` identically to `Frame`.
 
-### 2.4 Native x86_64 Backend (`src/jit/x86_64_codegen.zig`)
-- Build `x86_64_codegen.zig` on top of the existing `src/jit/x86_64_emitter.zig` sharing the exact same `analysis.zig`, `Options`, `JitContext`, `RuntimeHelpers`, `JitCache`, and `JitMem` (`mmap` + `mprotect` W^X on Linux x86_64).
-- Register map (System V AMD64 ABI): `rbx = ctx`, `r12 = sp`, `r13 = gas`, `r14 = helpers`, `r15 = budget`, `rbp = mem_ptr/frame`, `rax/rcx/rdx/rsi/rdi/r8–r11` scratch + virtual stack registers.
-- Support the same pure + stateful opcodes and pass `zig build test-jit` on Linux x86_64 as well as macOS ARM64.
+### 2.4 Native x86_64 Backend (`src/jit/x86_64_codegen.zig`, `src/jit/x86_64_lower.zig`, `src/jit/x86_64_fast.zig`)
+- Built on top of `src/jit/x86_64_emitter.zig` (with inline emitter fast paths), sharing `analysis.zig`, `Options`, `JitContext`, `RuntimeHelpers`, `JitCache`, and `jit_mem.zig` (Linux dual RW/RX `memfd` `ExecPool` W^X).
+- Register map (System V AMD64 ABI): `rbx = ctx`, `r12 = sp`, `r13 = gas`, `r14 = helpers`, `r15 = budget`, `rbp = mem_ptr/frame`, `rax/rcx/rdx/rsi/rdi/r8–r11` scratch + virtual stack registers (2-limb `reg256`, loop-carried GPRs, inline reg shifts, inline dynamic `BYTE`/`SIGNEXTEND`, 4×1 / signed-first `MUL`, `SAR >= 192`, `signedMagic64`, FullMath `MULMOD`, projected narrow `MLOAD`/`CALLDATALOAD + SHR/SAR`, inline SSE `MCOPY`).
+- Passes `zig build test-jit` on both Linux x86_64 and macOS ARM64.
 
 ---
 
-## 3. Correctness & Security Contract
+## 3. Correctness, Verification & Measured Results
 
-1. **Zero-crash invariant:** Every JIT-compiled program validates stack underflow/overflow at basic-block entry, bounds-checks all dynamic jumps against the exact JUMPDEST bitmap/table, checks gas before every segment and dynamic op, enforces `memory_limit`, and decrements `instruction_budget`.
-2. **Fork-accurate caching:** `JitCache` key includes `(code_hash, hardfork, is_static, enable_stateful)`.
-3. **3-Way Differential Verification:** Every new JIT optimization and opcode MUST pass:
+1. **Zero-crash invariant:** Every JIT-compiled program validates stack underflow/overflow at basic-block entry, bounds-checks all dynamic jumps against the exact JUMPDEST bitmap/table (with reachability filtering and run coalescing), checks gas before every segment and dynamic op, enforces `memory_limit` (propagating `OutOfMemory`/`MemoryOverflow` via `failMemory` rather than silent fallback), and decrements `instruction_budget`.
+2. **Fork-accurate caching:** `JitCache` keys on `(code_hash, Options.bits())` (hardfork, `is_static`, `stateful`, EXP byte gas).
+3. **Formal & Differential Verification:**
+   - `28` source-pinned `jit_*` SMT-LIB2 theorems in `verify/smt/proofs/` plus Lean 4 models in `verify/lean/GuillotineVerify/{JitVStack,JitLower,JitRuntime}.lean`,
    - `zig build test-jit` (unit + AArch64 simulator + native + 3-way differential vs `Frame` and `MinimalEvm`),
-   - All 25 `bench/compare/` workloads under the 0-tolerance gas + byte-for-byte output gate (`guillotine-jit`),
-   - Official EEST state tests (`66,652 / 66,652`) with `enable_jit = true, jit_hot_threshold = 1`!
-4. **Target Performance (Apple M3 Max, `guillotine-jit`):**
-   - `snailtracer`: `31.5 ms → ≤ 18 ms` (compile `< 500 µs` vs `revmc` `6.57 s`)
-   - `burntpix`: `26.8 ms → ≤ 10 ms` (compile `< 500 µs` vs `evm2-jit` `2.31 s`)
-   - `fibonacci` / `factorial`: `12.6 µs → ≤ 2.5 µs` (compile `< 30 µs` vs `10–20 ms`)
-   - `loop_memory`: `54.0 µs → ≤ 16 µs`
-   - `loop_arithmetic`: `115 µs → ≤ 55 µs` (with 64-bit narrow-word fast paths!)
-   - `uniswap_v3_pool` / `curve_stableswap` / `erc20_transfer`: native JIT execution beating interpreter speeds with sub-millisecond compile times!
+   - `test/fuzz/jit_tier0_fuzz.zig` (including Ski-Rental & audit fuzz targets) + all `45` `bench/compare/` workloads under 0-tolerance gas + output parity,
+   - Official EEST state tests (`66,652 / 66,652`) with `enable_jit = true, jit_hot_threshold = 1`.
+4. **Measured Performance (`guillotine-jit`, verified at `e2a19f64` / `26535097`):**
+   - **Apple M3 Max (`#1` on `25 / 25` vs `evm2-jit` LLVM 23 & `revmc` LLVM 22; `15 / 15` clean sweep at `1.44×` run, `2,649×` compile):** `snailtracer` **`11.54 ms`** (`461 µs` compile), `burntpix` **`6.53 ms`** (`909 µs` compile), `uniswap_v3_pool` **`2.25 µs`** (`896 µs` compile), `curve_stableswap` **`16.96 µs`** (`108 µs` compile), `erc20_transfer` **`3.49 ms`** (`101 µs` compile), 100-block Osaka replay **`793.1 ms` (`3,749 MGas/s`)**.
+   - **Linux x86_64 (`AMD EPYC 7443P`):** **51 / 66 warm wins (`1.03×` geomean)** and **66 / 66 cold wins** vs `evm2` LLVM 23.1.7 (`727×` faster compile), 100-block Osaka replay **`914.8 ms` (`3,250 MGas/s`)**; separated hotness directory cuts default `cap=64 thr=2` replay **9.6×** (`55,709 → 274` compiles).

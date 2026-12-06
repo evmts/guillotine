@@ -85,7 +85,7 @@ Guillotine adopts TigerStyle's **≤70-line function** and **≤120-column line*
 
 - Mark extracted hot-path helpers `inline`.
 - Outline cold validation and error paths with `@branchHint(.cold)` / `@branchHint(.unlikely)` to improve L1 instruction-cache locality.
-- Enforce `zig fmt --check` in CI.
+- Enforce `zig build check` (`zig ast-check`, `zig fmt --check`, `scripts/check-tigerstyle.py`, C ABI parity, Lean hygiene, SMT pins) and `zig build check-memory-audit` (`724` audited scopes) in CI.
 
 ## Dependencies
 

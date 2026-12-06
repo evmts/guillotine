@@ -133,6 +133,7 @@ pub fn resetTouched(self: *Self) void
 pub fn warmPrecompiles(self: *Self) !void
 pub fn plainTransfer(self: *Self, from: primitives.Address, to: primitives.Address, value: u256, gas: u64) !?CallResult
 pub fn setPrecompileOverrides(self: *Self, overrides: []const RuntimePrecompileOverride) void
+pub fn setStatefulPrecompileDispatcher(self: *Self, dispatcher: ?StatefulPrecompileDispatcher) void
 pub fn setInspector(self: *Self, inspector: if (config.InspectorType == void) void else ?*config.InspectorType) void
 pub fn dumpState(self: *Self, allocator: std.mem.Allocator) !StateDump
 pub fn takeLogs(self: *Self) ![]Log
@@ -147,8 +148,7 @@ pub fn takeLogs(self: *Self) ![]Log
 - **`dumpState`:** Returns an owned `StateDump` of non-empty touched accounts
   (free with `dump.deinit(allocator)`). Returns `error.StateDumpDisabled` when
   `EvmConfig.track_state_dump = false`.
-- **`setPrecompileOverrides` / `setInspector`:** Attach runtime stateful
-  precompiles or a comptime-selected `InspectorType` (such as `evm.CallTracer`).
+- **`setPrecompileOverrides` / `setStatefulPrecompileDispatcher` / `setInspector`:** Attach stateless or context-bearing runtime precompile overrides, a full `StatefulPrecompileDispatcher` (with journaled storage/transient storage, logs, and snapshot access as used by Base Beryl–Denim native precompiles), or a comptime-selected `InspectorType` (such as `evm.CallTracer`).
 
 ## Snapshots
 

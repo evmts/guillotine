@@ -32,7 +32,7 @@ Verified against `src/evm_config.zig`.
 | --- | --- | --- |
 | `eips` | `Eips{ .hardfork = Hardfork.DEFAULT }` (`OSAKA`) | Which hardfork's rules to implement. `Eips.overrides` turns individual EIPs on or off. |
 | `max_call_depth` | `1024` | Call-stack depth limit (spec value). |
-| `max_bytecode_size` | `24576` | EIP-170 contract size cap. |
+| `max_bytecode_size` | `24576` | EIP-170 contract size cap (configurable up to `256 KiB` for chains with raised caps such as Polygon PoS 32 KiB or Monad 128 KiB). |
 | `max_initcode_size` | `49152` | EIP-3860 initcode cap. |
 | `block_gas_limit` | `30_000_000` | Ceiling used for validation. |
 | `enable_beacon_roots` | `true` | EIP-4788 beacon-root system call. |
@@ -48,6 +48,7 @@ Verified against `src/evm_config.zig`.
 | `enable_precompiles` | `true` | When `false`, calls to precompile addresses skip the precompile path. |
 | `track_state_dump` | `true` | Records touched addresses and storage slots for `Evm.dumpState`. Set to `false` in production nodes and block runners that never dump state (`dumpState` then returns `error.StateDumpDisabled`). |
 | `dispatch_cache_entries` | `256` | Maximum cached analyzed bytecode schedules in `DispatchCache`. |
+| `borrow_dispatch_cache` | `false` | Allows an embedder to lend a same-type `DispatchCache` across `Evm` message lifetimes. |
 | `dispatch_cache_bytes` | `32 * 1024 * 1024` | Maximum total bytes retained by `DispatchCache` (`32 MiB`). |
 | `enable_cold_tier0` | `true` | Starts unseen contracts in the zero-allocation Tier 0 baseline interpreter (`src/frame/tco_tier0.zig` / `baseline_interpreter.zig`) and builds Tier 1 schedules one basic block at a time (`src/frame/block_schedule.zig`: published on visit #2, executed in Tier 1 from visit #3). Builds with a tracer or inspector always compile the whole schedule up front. |
 | `cold_tier0_osr_gas` | `50_000` | Legacy compatibility field kept for C ABI v4 (`GuillotineExecutionOptions.cold_tier0_osr_gas`). Not read by Tier 0 since Tier 1 promotion is driven by per-block visit counts. |
@@ -58,6 +59,7 @@ Verified against `src/evm_config.zig`.
 | `jit_cache_capacity` | `256` | Maximum compiled native JIT programs retained per `Evm` (frequency-gated TinyLFU eviction from the LRU tail). |
 | `jit_min_code_bytes` | `256` (`u32`) | Minimum bytecode size eligible for Tier 2 compilation in work-budget modes (skips tiny forwarding proxies/stubs). |
 | `jit_ski_mult_x10` | `30` (`u32`) | Break-even multiplier in tenths for `.ski_rental_ticks` (`30` = `3.0×` estimated compile time). |
+| `jit_compile_floor_bytes` | `512` (`u32`) | Effective bytecode length floor used for compile-cost estimation so tiny system contracts cannot compile on trivial accumulated work. |
 | `jit_gas_min` / `jit_gas_per_byte` | `500_000` / `512` | Base and per-byte exclusive self-gas thresholds for `.self_gas` admission. |
 | `enable_jit_audit` | `false` | Comptime-gated per-frame exclusive timing and JIT compilation audit recorder (`zig build bench-jit-audit`). Zero overhead when `false`. |
 | `vector_length` | `0` | SIMD width; `0` auto-detects for the target. |
@@ -90,6 +92,7 @@ bug. Never ship them.
 | --- | --- | --- |
 | `DatabaseType` | `Database` (`src/storage/database.zig`) | State backend type. |
 | `precompile_overrides` | `&.{}` | Extra or replacement precompiles: `{ address, execute }` pairs, checked before the fork's standard set (`executePrecompileOverride` in `src/evm.zig`). Ignored when `enable_precompiles` is `false`. |
+| `disabled_precompiles` | `&.{}` | Built-in fork precompile addresses to disable (for example, KZG `0x0A` on chains without EIP-4844 blobs such as Polygon PoS). Zero overhead when empty. |
 | `tracer_config` | `TracerConfig.disabled` | See [Tracing](/guides/tracing). |
 | `InspectorType` | `void` | Zero-cost comptime execution inspector (such as `evm.CallTracer`, or a custom struct implementing `onCallEnter`/`onCallExit`/`onLog`). When `void`, zero bytes and zero instructions are added to `Evm`. |
 
@@ -127,8 +130,8 @@ const Frontier = @import("evm").Evm(.{ .eips = eips{ .hardfork = .FRONTIER } });
 const London   = @import("evm").Evm(.{ .eips = eips{ .hardfork = .LONDON } });
 ```
 
-`Eips` accepts every `Hardfork` variant, `FRONTIER` through `AMSTERDAM`. See
-[Hardforks and EIPs](/reference/hardforks).
+`Eips` accepts every `Hardfork` variant, `FRONTIER` through `BOGOTA` (Hegotá). See
+[Hardforks and EIPs](/reference/hardforks) and [Multi-chain support & Polygon PoS](/guides/multi-chain).
 
 ### A fuzzing EVM
 

@@ -15,10 +15,16 @@ maintainers apply in review. The authoritative sources are `CLAUDE.md`,
 Run from the repository root. Always.
 
 ```bash
-zig build && zig build test-opcodes
+zig build check && zig build && zig build test-opcodes
 ```
 
-Every code change runs both. Markdown-only changes are the sole exception.
+`zig build check` runs the fast static hygiene gate (under 5 s): `zig ast-check`,
+`zig fmt --check`, TigerStyle checks, unit-test inventory, C ABI symbol parity,
+Lean proof hygiene, and solver-free SMT pin checks. Every code change runs it
+alongside `zig build && zig build test-opcodes`. If your change adds, modifies,
+or removes any heap allocation or free, update `MEMORY.md` and run
+`zig build check-memory-audit` as well. Markdown-only changes are the sole
+exception.
 
 Write the test first. TDD is the expected workflow here, and differential tests
 against `MinimalEvm` are usually the right shape.
@@ -73,7 +79,9 @@ const address = @import("voltaire").Address;
 test "add wraps on overflow" { }
 ```
 
-Memory: every allocation is immediately followed by its `defer` or `errdefer`.
+Memory: every allocation is immediately followed by its `defer` or `errdefer`,
+and every allocation/free scope is tracked in `MEMORY.md` (verified by
+`zig build check-memory-audit`). See [Memory safety audit](/guides/memory-safety).
 
 ```zig
 const thing = try allocator.create(Thing);

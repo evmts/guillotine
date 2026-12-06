@@ -10,6 +10,17 @@ This page summarizes each release. The full Keep a Changelog ledger is
 the repository root. Release binaries and checksums are on
 [GitHub Releases](https://github.com/evmts/guillotine/releases).
 
+## Unreleased (`main`)
+
+Major milestones landed on `main` since `v0.1.1`:
+
+- **Multi-chain EVM framework & Polygon PoS (`src/chains/`, `chains` module):** Comptime `ChainSpec`, `ChainId` registry, 7 `EvmProfiles`, reusable `ChainHost`, `EvmConfig.disabled_precompiles`, 256 KiB bytecode ceiling, and **Polygon PoS** (`137`/`80002`, 18 Bor hardforks, `BurntContract`, PIP-58/75/79, Bor StateSync, up to `8.27×` vs Polygon-tuned `revm` on M3 Max). See [Multi-chain EVMs](/guides/multi-chain).
+- **Base Mainnet tip (`src/layer2/base/native/`):** `Azul` (Osaka), `Beryl`, `Cobalt`, and `Denim` stateful native precompiles (`ActivationRegistry`, `PolicyRegistry` V1–V3, `B20Factory`/`B20Token`, `TxContext`, `NonceManager` via `Evm.setStatefulPrecompileDispatcher`) and 200 ms `BaseTimeSchedule`. See [Layer 2 chains](/guides/layer2).
+- **Post-quantum & Hegotá (`Hardfork.BOGOTA`):** `EIP-8141` Frame Transactions (`0x06`), `EIP-8250` keyed nonces, `EIP-8288` `ProofVerifier`, and opt-in PQ precompiles (`0x0200`–`0x0204`: `ML-DSA`, `NTT`, `LeanSphincs` V2). See [Post-Quantum & Hegotá](/guides/post-quantum).
+- **Three-tier adaptive execution, Ski-Rental JIT & async background compilation:** Tier 0 `preserve_none` TCO baseline, block-by-block Tier 1, zero-LLVM AArch64 + x86_64 Tier 2 JIT with self-calibrating `.ski_rental_ticks` / `.self_gas` admission, separated 4-way decaying hotness directory, optional `bg_workers`, Linux dual RW/RX `memfd` `ExecPool`, Barrett `MULMOD`, Round-0 Keccak, ARM64 BN254/NEON, and `zig build bench-jit-audit`.
+- **CI-enforced memory safety audit (`MEMORY.md`):** Audited all `724` production Zig scopes (`1,956` ops across `266` scanned files) and `30` Rust FFI exports, fixed **29** real memory-safety defects, added `test/fuzz/memory_oom_audit_fuzz.zig`, and enforced zero-drift coverage via `zig build check-memory-audit`. See [Memory safety and audit](/guides/memory-safety).
+- **Formal verification & static hygiene (Wave 1–2):** `219` `#audit_proof` Zean/EthLib theorems (`55` `GuillotineZean` + `164` `GuillotineEthLib` refining `verified_evm` to canonical `ethereum/EthLib` Fusaka with multi-frame `processMessage`/`processCreateMessage` and `NonVacuity.lean`), `19` `GuillotineVerify` modules (`286` public / `330` total theorems), `176 / 176` SMT proofs (`286` pins), `44 / 44` LLVM 20 IR pairs, `23` Zig fuzz modules (`144` test blocks, `120` `fuzz-campaign` targets), `<5 s` `zig build check`, and `.github/workflows/verify.yml`.
+
 ## `0.1.1` (2026-11-27)
 
 Wave 1–4 consensus, safety, C ABI, Node-API, EVMC v12, and DOD performance milestone.

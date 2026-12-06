@@ -16,20 +16,29 @@ const Evm = @import("evm").Evm;
 
 const NativeEvm = Evm(.{
     .enable_jit = true,
+    .jit_admission = .ski_rental_ticks, // default: online Ski-Rental admission
     .jit_hot_threshold = 2,
-    .jit_cache_capacity = 64,
+    .jit_cache_capacity = 256,
 });
 ```
 
-Consider three calls to the same deployed bytecode on one `NativeEvm` instance, starting with an empty cache.
+Tier 2 supports three promotion policies on `EvmConfig.jit_admission`:
+
+- **`.ski_rental_ticks` (default):** Accumulates decayed exclusive interpreter hardware ticks (`rdtsc` on x86-64, `cntvct_el0` on AArch64) on uncompiled frames and calibrates `ticks_per_byte` from real compilation timings on the host CPU. Compiles once accumulated ticks reach `(jit_ski_mult_x10 / 10)` times the estimated compile cost (default `3.0×`), skipping tiny proxies under `jit_min_code_bytes` (default `256`).
+- **`.self_gas`:** Deterministic exclusive self-gas budget (`jit_gas_min + jit_gas_per_byte * max(code.len, jit_compile_floor_bytes)`, defaults `500_000` and `512`).
+- **`.call_count`:** Legacy invocation-count policy (`jit_hot_threshold`, default `2`; setting `0` or `1` forces eager first-use compilation with no minimum code size).
+
+Under `.call_count` with `jit_hot_threshold = 2` on an empty cache:
 
 | Call | What happens |
 | --- | --- |
-| First | The cache records the code hash and the frame interprets. |
+| First | The hotness directory records the code hash and the frame interprets. |
 | Second | The lookup reaches the threshold. If compilation succeeds, this call runs the new native function immediately. |
 | Third | The cache returns the compiled function. The call pays no compilation cost while the entry is resident. |
 
-Each instance keys entries by code hash and compiler options, including the fork rules. At capacity it evicts the least recently used entry that is free. A running frame pins its entry so a nested call can compile another contract while the caller's machine code stays mapped.
+`JitCache` separates cold tracking from compiled storage using a 4-way set-associative decaying hotness directory so cold scans and ineligible contracts never evict compiled native code. Each entry is keyed by code hash and compiler options, including fork rules. At capacity, frequency-gated TinyLFU eviction samples the LRU tail and replaces an unpinned entry only when the candidate's decayed frequency exceeds the victim's. A running frame pins its entry so nested calls can compile another contract while the caller's machine code stays mapped. `JitCache.Config` also supports optional off-thread compilation (`bg_workers = 1..8`) and a compiled-code byte budget (`max_code_bytes`).
+
+Executable memory is allocated from refcounted `ExecPool` slabs (`MAP_JIT` with per-thread `pthread_jit_write_protect_np` on macOS, dual RW/RX `memfd` mappings with immediate RW unmap on retire on Linux).
 
 The bridge requires 256-bit words, the standard 1,024-slot stack, flat frame memory, and gas checks. Frames under instruction tracing or inspection interpret. So do frames without a code hash, including deployment init code. An ineligible program or a compilation failure leaves the frame available to the interpreter.
 
@@ -59,6 +68,6 @@ When the function exits, the bridge synchronizes stack, memory, and remaining ga
 
 ## Checking which path ran
 
-For a supported C API handle with the JIT enabled, `guillotine_get_jit_stats` reports native frames, interpreted frames for deployed code, frames without a code hash, and compilation failures. These counters let an embedder distinguish a cold call from a compilation error. To check execution semantics in the repository, run `zig build test-jit`. The differential suites compare status, remaining gas, and output, and the stateful tests also compare storage and logs.
+For a supported C API handle with the JIT enabled, `guillotine_get_jit_stats` reports native frames, interpreted frames for deployed code, frames without a code hash, and compilation failures. Setting `EvmConfig.enable_jit_audit = true` records per-frame exclusive interpreter/JIT timings and compile latency for `zig build bench-jit-audit` with zero overhead when false. To check execution semantics in the repository, run `zig build test-jit`. The differential suites compare status, remaining gas, and output, and the stateful tests also compare storage and logs.
 
 For timing methodology and measured workloads, see [Benchmarks and native JIT](/guides/benchmarks-and-jit). For transitions between the interpreter tiers, see [Three-tier adaptive execution](/concepts/three-tier-execution).

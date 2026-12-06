@@ -49,6 +49,19 @@ and 2.4x on cold SSTORE.
 
 ### Added
 
+- **Multi-chain EVM framework & Polygon PoS (`src/chains/`, `src/chains_package.zig`, `chains` module):**
+  - `ChainSpec`, `ChainId` registry, 7 comptime `EvmProfiles` (`portable`, `optimized`, `keccak_cached`, `jit_balanced`, `jit_aggressive`, `tier1_only`, `no_fusion`), reusable `ChainHost` (`BaseFeeSink`, `GasAccountingModel`, EIP-7702/7623/161, zero-gas system calls), `EvmConfig.disabled_precompiles`, and 256 KiB `FrameConfig.max_bytecode_size` ceiling.
+  - Reference Pattern Chain #1: **Polygon PoS** (`137` mainnet / `80002` Amoy, `src/chains/polygon/`), pinned to `0xPolygon/bor` (18 Bor hardforks London–Salvador, `BurntContract` transitions, Ahmedabad 32 KiB code cap, PIP-58/75/79 EIP-1559, P256VERIFY repricing, KZG suppression, Rio coinbase, Bor StateSync), 4 leak-checked fuzz targets (`test/fuzz/chains/polygon_fuzz.zig`), 7-profile sweep (`zig build bench-chain-polygon`), and C-ABI vs Polygon-tuned `revm` comparator (up to `8.27×` on M3 Max, 0-tolerance parity). See `docs/dev/CHAINS-PATTERN.md`.
+- **Base Mainnet tip (`src/layer2/base/native/`):** `Azul` (Osaka), `Beryl`, `Cobalt`, and `Denim` support including stateful native precompiles (`ActivationRegistry`, `PolicyRegistry` V1–V3, `B20Factory`, `B20Token` V1–V3, `TxContext`, `NonceManager` via `Evm.setStatefulPrecompileDispatcher`), 200 ms `BaseTimeSchedule`, and dedicated fuzz suite (`test/fuzz/base_native_fuzz.zig`).
+- **Post-Quantum & Hegotá readiness (`Hardfork.AMSTERDAM`, `Hardfork.BOGOTA`):** `EIP-8141` Frame Transactions (`0x06`, `APPROVE`, `TXPARAM*`, `FRAMEDATA*`, `FRAMEPARAM`), `EIP-8250` keyed nonces, `EIP-8288` pluggable `ProofVerifier` hook, and opt-in pure-Zig PQ precompile pack (`0x0200`–`0x0204`: FIPS-204 `ML-DSA-44/65/87`, negacyclic `NTT`, Keccak-256 `LeanSphincs` V2).
+- **Deep memory safety audit & CI linter (`MEMORY.md`, `scripts/check-memory-audit.py`, `zig build check-memory-audit`):** 100% inventory of all `724` production Zig scopes (`1,956` ops across `266` scanned files) and `30` Rust FFI exports under a 4-tier proof hierarchy (`[FV]`/`[FUZZ]`/`[TEST]`/`[ARG]`), discovering and fixing **29** real memory-safety defects plus exhaustive `FailingAllocator` OOM fuzzing (`test/fuzz/memory_oom_audit_fuzz.zig`).
+- **Online Ski-Rental JIT admission, async background JIT & mainnet auditor (`src/jit/`):** Self-calibrating `.ski_rental_ticks` (`rdtsc`/`cntvct_el0`, `jit_ski_mult_x10 = 30`) and deterministic `.self_gas` policies, separated 4-way decaying hotness directory with TinyLFU eviction (`jit_cache_capacity` default `256`), optional background compiler threads (`src/jit/async_compiler.zig`, `bg_workers`), Linux dual RW/RX `memfd` `ExecPool`, 2 MiB scratch retain, direct C-ABI trampolines (`EXTCODESIZE`/`EXTCODEHASH`/`BALANCE`/`SELFBALANCE`/`MCOPY`), direct `TLOAD`/`TSTORE`, Tier 1 warm-slot reuse, Barrett `MULMOD` (`src/core/barrett_mulmod.zig`), Round-0 Keccak, ARM64 BN254/NEON, and mainnet JIT false-hit/oracle auditor (`src/jit/audit.zig`, `zig build bench-jit-audit`).
+- **Wave 1 & 2 formal verification, fuzzing & static hygiene:**
+  - **Zean → `ethereum/EthLib` refinement (`verify/lean/GuillotineEthLib/`, `zig build verify-ethlib`):** `164` `#audit_proof` theorems with `MainTheorem.lean` reviewer entrypoint, 6-category host decomposition, recursive multi-frame `processMessage`/`processCreateMessage` refinement, closed `statusMemCapExceeded` & error-bijection postconditions, and constructive non-vacuity witness (`NonVacuity.lean`), alongside `55` `GuillotineZean` `#audit_proof` theorems.
+  - **Hand-authored Lean 4, SMT & LLVM 20 IR:** `GuillotineVerify` expanded to **`19` modules / `286` public (`330` total) theorems** (adding `MemoryAudit.lean`, `WarmSlotAndBlockSchedule.lean`, Block-STM, EIP-161/2929/2200/1559, EvmcHostDb), **`176 / 176` SMT-LIB2 proofs across `286` source pins**, **`44 / 44` LLVM 20 IR pairs** with tightened poison checks, and dedicated `.github/workflows/verify.yml`.
+  - **Fuzzing:** Expanded to **`23` Zig fuzz modules (`144` test blocks)** and **`120` multi-threaded `fuzz-campaign` targets** plus `zig build test-fuzz-fast`.
+  - **Fast static hygiene (`zig build check`, `scripts/check-fast.sh`):** <5s gate covering `ast-check`, `fmt`, block-aware TigerStyle & handler-hook linter (`scripts/check-tigerstyle.py`), unit-test inventory, C ABI parity (`66` FFI + `2` EVMC symbols), Lean hygiene (`71` files, 0 `sorry`/`axiom`), and solver-free SMT pin check, plus daily Smithers Cloud gardening & formal-verify workflows.
+- **Spec-driven benchmark site & Ultra-Realistic 1000-block protocol (`bench/site/`, `bench/site/METHODOLOGY.md`):** Modular `@bench/ui` dashboard, 3-regime 1000-block protocol, canonical top-32 mainnet contract list, and remade Rust/CLI/L2 benchmark suites (`bench/{rust,cli,l2}-suite/`).
 - `EvmConfig.enable_keccak_cache` (default `false`): opt-in 131,072-entry thread-local Keccak-256
   cache for inputs ≤ 128 bytes (`src/instructions/keccak_cache.zig`), matching
   `alloy-primitives/keccak-cache-global`.
@@ -60,16 +73,8 @@ and 2.4x on cold SSTORE.
   C-ABI bridge (`zig build bench-evm2-bridge`, `./bench/run-evm2-criterion.sh`,
   `bench/compare/EVM2_CRITERION.md`), 20 new mainnet/precompile/stress workloads (45 total), and
   isolated Peak RSS (`ru_maxrss`) tracking.
-- **Expanded formal verification & fuzzing:**
-  - 4 new hand-authored Lean 4 proof modules in `verify/lean/GuillotineVerify/` (`Bitwise`, `Gas`,
-    `Storage`, `Superinstructions`), bringing `GuillotineVerify` to 9 modules / 129 theorems.
-  - 20+ new source-pinned SMT-LIB2 proofs (`101 / 101` theorems proved across `132` source pins in
-    `verify/smt/model_pins.json`) and `23 / 23` LLVM IR equivalence pairs.
-  - 4 new Zig fuzz targets (`superinstruction_fuzz`, `limb_fast_paths_fuzz`, `block_stm_fuzz`,
-    `jump_table_undo_fuzz`, 14 targets total) plus inline unit tests for 5 core modules
-    (`scheduler`, `speculative_db`, `block_schedule`, `fast_paths`, `ops`).
 - `verified_ops`: `mulmodDirect`, `mulmodRef`, `mulmodU64`, `pushDivU64`, `pushDivRef` and the
-  free-slot bitmap helpers, with new SMT theorems.
+  free-slot bitmap helpers, with SMT theorems.
 - **Core, precompile, and Tier 0/1/2 optimizations (Waves 1–4):**
   - Lazy `kzg_setup.initPointEval()` in `Evm` and `MinimalEvm` (~425× faster cold CLI startup),
     custom `<0.3 ms` `blst` KZG point-evaluation verifier, and pluggable assembly-backed
@@ -218,5 +223,6 @@ The static archive (`zig build static`) is not shipped: it does not bundle
 - Fresh-clone builds: `zig build` now builds Voltaire's Rust archive itself on
   macOS and Linux.
 
-[Unreleased]: https://github.com/evmts/guillotine/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/evmts/guillotine/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/evmts/guillotine/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/evmts/guillotine/releases/tag/v0.1.0

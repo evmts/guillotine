@@ -6,22 +6,24 @@
 
 An Ethereum Virtual Machine written in Zig, built around a register-passing tailcall dispatch engine.
 
-**Status**: `v0.1.1` (Beta). Passes 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `219` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (`55` in `GuillotineZean` + `164` in `GuillotineEthLib` against canonical `ethereum/EthLib`), `246` public (`290` total) hand-authored Lean 4 theorems across `17` `GuillotineVerify` modules, `141 / 141` SMT proofs (`197` source pins), and `40 / 40` LLVM IR proofs.
+**Status**: `v0.1.1` (Beta). Passes 100% of official Ethereum Execution Spec Tests (`66,652 / 66,652`, Frontier through Osaka, fusions on and off), `116,384 / 116,384` Zig↔Lean 4 differential fuzz vectors, `219` `#audit_proof`-audited Zean direct Zig `0.17.1` AIR → Lean `4.35.0` theorems (`55` in `GuillotineZean` + `164` in `GuillotineEthLib` against canonical `ethereum/EthLib`), `286` public (`330` total) hand-authored Lean 4 theorems across `19` `GuillotineVerify` modules, `176 / 176` SMT proofs (`286` source pins), `44 / 44` LLVM 20 IR proofs, and `724 / 724` CI-enforced memory safety scopes (`MEMORY.md`).
 
 ## How does it work?
 
-Instead of a bytecode `while` + `switch` loop, Guillotine analyzes contract bytecode once into a flat schedule of 8-byte untagged dispatch items (`Dispatch.Item`). Basic blocks batch static gas and stack bounds checks up front, jump targets resolve through an O(1) dense bitmap table, and common opcode sequences (`PUSH+ADD`, `ISZERO+PUSH+JUMPI`, `DUP+MSTORE`, inline multi-limb `PUSH9`–`PUSH32`) fuse into single handlers.
+Instead of a bytecode `while` + `switch` loop, Guillotine analyzes contract bytecode into a flat schedule of 8-byte untagged dispatch items (`Dispatch.Item`). Basic blocks batch static gas and stack bounds checks up front, jump targets resolve through an O(1) dense bitmap table, and common opcode sequences (`PUSH+ADD`, `ISZERO+PUSH+JUMPI`, `DUP+MSTORE`, inline multi-limb `PUSH9`–`PUSH32`) fuse into single handlers.
 
-Each opcode handler is a `preserve_none` tailcall (`@call(.always_tail, ...)`, native in stock Zig `0.17.1`) that keeps the hot interpreter state — frame pointer, schedule cursor, stack pointer, and remaining gas — live in callee registers with zero prologue/epilogue spills. Execution state uses O(1) undo-log database snapshots and pooled per-depth stack and memory buffers so nested calls avoid allocation churn.
+Each opcode handler is a `preserve_none` tailcall (`@call(.always_tail, ...)`, native in stock Zig `0.17.1`) that keeps hot interpreter state — frame pointer, schedule cursor, stack pointer, remaining gas, and top-of-stack limbs `t0..t3` — live in registers with zero prologue/epilogue spills. Execution state uses O(1) undo-log database snapshots and pooled per-depth stack and memory buffers so nested calls avoid allocation churn.
 
 ### Features
 
-- **Full mainnet hardfork coverage**: Frontier through Prague/Pectra, Osaka/Fusaka (EIP-7702, EIP-7623, EIP-4844, EIP-2537 BLS12-381, EIP-2935, EIP-7951 P256VERIFY, EIP-7610, Osaka CLZ & ModExp), Amsterdam/Glamsterdam, and **Bogotá/Hegotá post-quantum readiness** (`EIP-8141` Frame Transactions `0x06`, `EIP-8250` keyed nonces, `EIP-8288` `ProofVerifier` hook, opt-in PQ precompiles `0x0200`–`0x0204` for FIPS-204 `ML-DSA`, negacyclic `NTT`, and 128-bit Keccak-256 `LeanSphincs` V2, plus Bitwuzla SMT approval proofs; see [Post-Quantum & Hegotá Guide](docs/src/pages/guides/post-quantum.mdx)).
-- **Base, OP Stack & Arbitrum L2 execution**: Base & OP Stack (Bedrock through Jovian) plus experimental Arbitrum Nitro (`src/layer2/`) running on fork-configured Guillotine `Evm` instances, including EIP-2930 access lists, EIP-7702 authorization lists on Isthmus/Jovian, L1 data fees, operator fees, and deposit transactions.
-- **Fast native precompiles**: Pure-Zig GLV + 5×62-bit Safegcd secp256k1 `ECRECOVER` (`26.6 µs`), hardware-accelerated `SHA256` (`0.96 µs`), CIOS-squaring `MODEXP` (`945 µs`), pure-Zig BN254 multi-Miller loop (`459 µs`), all 7 EIP-2537 BLS12-381 ops directly on `blst` (`3.67 µs`), custom `<0.3 ms` `blst` KZG 4844 point-evaluation verifier with lazy setup init, pluggable assembly-backed `aws-lc-rs` `P256VERIFY` (`0x100`) with pure-Zig fallback, ARMv8.2 SHA3 Keccak, opt-in 131k-entry `KeccakCache` (`EvmConfig.enable_keccak_cache`), and SIMD calldata token counting.
-- **Dual Lean `4.35.0` formal verification (Zean + EthLib + Lean 4) + SMT + LLVM IR**: Direct Zig `0.17.1` AIR → Lean 4 proofs via **Zean** (`verify/zean/`, `verify/lean/GuillotineZean/` — 24 kernels / 55 `#audit_proof` theorems, plus `verify/lean/GuillotineEthLib/` — 164 `#audit_proof` refinement theorems directly against canonical `ethereum/EthLib` Fusaka including multi-frame `processMessage`/`processCreateMessage` and constructive non-vacuity), hand-authored Lean 4 models & executable spec (`verify/lean/GuillotineVerify/` — 17 modules / 246 public theorems, `GuillotineSpec/` — 9 modules), 116,384-vector Zig↔Lean differential fuzzer, 141 fail-closed SMT theorems across 197 source pins (`verify/smt/`), and 40 `ReleaseFast` LLVM IR equivalence & poison/UB proofs (`verify/llvm/`).
-- **Four supported surfaces**: Native Zig package (`dep.module("evm")`), C ABI v4 (`libguillotine_ffi` + `sdks/c/include/guillotine.h`), EVMC v12 (`zig build evmc`), and TypeScript SDK (`@tevm/guillotine`, Node.js ≥ 20 Node-API + Bun ≥ 1.1 FFI, `353` Bun tests + Node.js E2E + N-API parity).
-- **Three-Tier Adaptive Execution & Deterministic Block-STM**: Tier 0 zero-allocation `preserve_none` TCO cold baseline interpreter (`src/frame/tco_tier0.zig`, `baseline_interpreter.zig`), Tier 1 block-by-block `preserve_none` fused dispatch (`src/frame/block_schedule.zig`, `src/preprocessor/dispatch.zig`), Tier 2 zero-LLVM native AArch64 + x86_64 JIT (`src/jit/`), and opt-in deterministic Block-STM parallel block execution (`src/block/`). See [`docs/performance/THREE-TIER-EXECUTION.md`](docs/performance/THREE-TIER-EXECUTION.md).
+- **Full mainnet hardfork & post-quantum coverage**: All 21 `Hardfork` variants from Frontier through Prague/Pectra and Osaka/Fusaka (default: EIP-7702, EIP-7623, EIP-4844, EIP-2537 BLS12-381, EIP-2935, EIP-7951 P256VERIFY, EIP-7610, EIP-7939 CLZ, EIP-7823/7825/7883), Amsterdam/Glamsterdam (`EIP-7928`, `EIP-8037`), and **Bogotá/Hegotá post-quantum readiness** (`EIP-8141` Frame Transactions `0x06`, `EIP-8250` keyed nonces, `EIP-8288` `ProofVerifier` hook, opt-in PQ precompiles `0x0200`–`0x0204` for FIPS-204 `ML-DSA`, negacyclic `NTT`, and 128-bit Keccak-256 `LeanSphincs` V2; see [Post-Quantum & Hegotá Guide](docs/src/pages/guides/post-quantum.mdx)).
+- **Multi-chain EVM framework & Layer 2 execution**:
+  - **Multi-chain (`src/chains/`, `chains` module)**: Comptime `ChainSpec`, `ChainId` registry, 7 `EvmProfiles` (`portable`, `optimized`, `keccak_cached`, `jit_balanced`, `jit_aggressive`, `tier1_only`, `no_fusion`), `EvmConfig.disabled_precompiles`, 256 KiB bytecode-size ceiling, and reusable `ChainHost`. Ships **Polygon PoS** (`137` mainnet / `80002` Amoy, pinned to `0xPolygon/bor`, 18 Bor hardforks London–Salvador, `BurntContract` transitions, Ahmedabad 32 KiB limit, PIP-58/75/79, Bor StateSync) as the reference pattern for the top 20 EVM chains ([docs/dev/CHAINS-PATTERN.md](docs/dev/CHAINS-PATTERN.md)).
+  - **Layer 2 (`src/layer2/`, `layer2` module)**: **Base** mainnet tip (Bedrock through Azul/Beryl/Cobalt/Denim — stateful native precompiles `ActivationRegistry`, `PolicyRegistry` V1–V3, `B20Factory`/`B20Token`, `TxContext`, `NonceManager`, and 200 ms `BaseTime`), **OP Stack** (Bedrock through Jovian), and experimental **Arbitrum Nitro** (One, Sepolia, Nova).
+- **Three-tier adaptive execution, online Ski-Rental JIT & deterministic Block-STM**: Tier 0 zero-allocation `preserve_none` TCO cold baseline (`src/frame/tco_tier0.zig`, `baseline_interpreter.zig`), Tier 1 block-by-block fused dispatch (`src/frame/block_schedule.zig`, `src/preprocessor/dispatch.zig`), Tier 2 zero-LLVM native AArch64 + x86_64 JIT (`src/jit/`) with online Ski-Rental admission (`.ski_rental_ticks`, `.self_gas`, `.call_count`), separated decaying hotness directory, optional async background workers (`bg_workers`), Linux dual RW/RX `memfd` `ExecPool`, and mainnet JIT heuristic auditor (`zig build bench-jit-audit`), plus opt-in deterministic **Block-STM** parallel block execution (`src/block/`). See [`docs/performance/THREE-TIER-EXECUTION.md`](docs/performance/THREE-TIER-EXECUTION.md).
+- **Fast native crypto & precompiles**: Pure-Zig GLV + 5×62-bit Safegcd secp256k1 `ECRECOVER` (`26.6 µs`), hardware-accelerated `SHA256` (`0.96 µs`), CIOS-squaring `MODEXP` (`945 µs`), Barrett `MULMOD` (`src/core/barrett_mulmod.zig`), pure-Zig BN254 multi-Miller loop with ARM64 NEON (`459 µs`), all 7 EIP-2537 BLS12-381 ops directly on `blst` (`3.67 µs`), custom `<0.3 ms` `blst` KZG 4844 point-evaluation verifier with lazy setup init, pluggable `aws-lc-rs` `P256VERIFY` (`0x100`) with pure-Zig fallback, Round-0 / ARMv8.2 SHA3 Keccak, opt-in `KeccakCache` (`EvmConfig.enable_keccak_cache`), and SIMD calldata token counting.
+- **Dual Lean `4.35.0` formal verification (Zean + EthLib + Lean 4) + SMT + LLVM 20 IR**: Direct Zig `0.17.1` AIR → Lean 4 proofs via **Zean** (`verify/zean/`, `verify/lean/GuillotineZean/` — 24 kernels / `55` `#audit_proof` theorems, plus `verify/lean/GuillotineEthLib/` — `164` `#audit_proof` refinement theorems directly against canonical `ethereum/EthLib` Fusaka including `MainTheorem.lean`, recursive multi-frame `processMessage`/`processCreateMessage`, and constructive non-vacuity), hand-authored Lean 4 models & executable spec (`verify/lean/GuillotineVerify/` — `19` modules / `286` public theorems, `GuillotineSpec/` — `9` modules), `116,384`-vector Zig↔Lean differential fuzzer, `176` fail-closed SMT theorems across `286` source pins (`verify/smt/`), and `44` `ReleaseFast` LLVM 20 IR equivalence & poison/UB proofs (`verify/llvm/`).
+- **Four supported integration surfaces**: Native Zig package (6 public modules: `evm`, `voltaire`, `crypto`, `precompiles`, `layer2`, `chains`), C ABI v4 (`66` exported symbols in `libguillotine_ffi` + `sdks/c/include/guillotine.h`), EVMC v12 (`zig build evmc`), and TypeScript SDK (`@tevm/guillotine`, Node.js ≥ 20 Node-API + Bun ≥ 1.1 FFI, `353` Bun tests + Node.js E2E + N-API parity).
 
 ## Benchmarks
 
@@ -60,10 +62,11 @@ All suites enforce a **0-tolerance differential parity gate** (`success`, exact 
 | **Foundry 6-Way** (`solady`, `v4-core`, `morpho-blue`, `spark-psm`, 2,356 tests) | **#1 on 4 / 4 suites: `guillotine-jit` `1.52×` total wall vs `evm2` TCO** | `guillotine-interp` (JIT OFF) **`1.16×` total wall** vs `evm2` TCO (`fallback=0`, 0 gas diffs across 112 deterministic tests) |
 | **Multi-Core 1→16T & Tracing (`CallTracer` + `StructLogger`)** | **`40.68 GGas/s` @ 16T** · **`CallTracer` 9 / 9 #1** · **`StructLogger` 6 / 6 vs `evm2`** | Reusable 32 KiB `StackPool` speeds `StructLogger` **`5.9×`–`142×`** (`erc20_transfer` **`38.0 ms`** = `3.13×` vs `evm2`, `1.30×` vs `revm`; 1.60M mainnet opcodes `285.6 ms`) |
 | **OP Stack / Base L2 vs `op-revm` v20.0.0** (wei-for-wei parity) | **FastLZ / Isthmus 4 / 4 (`1.17×`–`1.88×`)** · **5 / 8 L2 txs win** | Zero-thread-spawn `evm_host` speeds deposits up to **`29.6×`** (`op_deposit_eth_mint` `1.93 µs`, `base_fjord_p256verify` **`53.6 µs` = `4.18×` vs `op-revm`**) |
+| **Multi-Chain Polygon PoS (`bench/chains/polygon/`)** | **Up to `8.27×` faster than Polygon-tuned `revm` (M3 Max)** | 7/7 comptime `EvmProfile` sweep (`portable`–`jit_aggressive`) + C-ABI bridge vs `revm` with 0-tolerance wei/gas/`BurntContract`/storage parity |
 | **Tevm / Bun FFI & Lazy KZG Cold CLI** | **Native CLI `1.66 ms` (`1,105×` faster)** · **Bun AOT `14.09 ms` (`132×`)** | `+1.02–1.11 µs` `bun:ffi` overhead; 100-iter Solidity suite in Bun AOT (`42.9 ms`) beats stock `forge-revm` (`52.3 ms`); Uniswap V3 burst **`70.7k swaps/s`** |
 | **Adversarial DoS (10×10) & Binary Size Pareto** | **T1 worst-case floor `131.7 MGas/s`** (`+36%` vs `evm2`/`revm`) | `dos_jumpdest_24kb`: **`1.44 ms`** vs LLVM 23 **`22.76 s`** (`15,787×`); `guillotine-mini` WASM **`553.5 KB`** (`157.4 KB` brotli) |
 
-Full warm, cold, Linux x86_64 (expanded 45-workload suite with Peak RSS), Tier 2 JIT, `alloy-rs/evm2` v1.0.0 Criterion harness integration, and differential audit tables: [bench/compare/RESULTS.md](bench/compare/RESULTS.md) · [bench/compare/EVM2_CRITERION.md](bench/compare/EVM2_CRITERION.md) · [bench/compare/report.html](bench/compare/report.html) · [bench/compare/README.md](bench/compare/README.md).
+Full warm, cold, Linux x86_64 (expanded 45-workload suite with Peak RSS), Tier 2 JIT, `alloy-rs/evm2` v1.0.0 Criterion harness integration, 3-regime Ultra-Realistic 1000-block benchmark methodology, and differential audit tables: [bench/compare/RESULTS.md](bench/compare/RESULTS.md) · [bench/compare/EVM2_CRITERION.md](bench/compare/EVM2_CRITERION.md) · [bench/site/METHODOLOGY.md](bench/site/METHODOLOGY.md) · [bench/compare/report.html](bench/compare/report.html) · [bench/compare/README.md](bench/compare/README.md).
 
 ### In-repo ReleaseFast runner (`zig build bench`)
 
@@ -127,6 +130,8 @@ $ ETHEREUM_RPC_URL=https://... node bench/blocks/fetch.mjs --start 26498000 --co
 $ node bench/build-evm2.mjs blocks
 $ node bench/blocks/run-all.mjs --iterations 5 --warmup 1     # single-threaded 100-block replay
 $ zig build bench-blocks -- --threads 8 --iterations 5 --warmup 1  # opt-in deterministic Block-STM replay
+$ zig build bench-chains                                      # multi-chain 7-profile sweeps (e.g. Polygon PoS)
+$ zig build bench-jit-audit                                   # mainnet JIT false-hit/oracle regret auditor
 $ zig build bench-rust-bridge bench-l2-arbitrum               # remade Rust, CLI, and L2 suites (bench/{rust,cli,l2}-suite/)
 ```
 
@@ -134,15 +139,15 @@ $ zig build bench-rust-bridge bench-l2-arbitrum               # remade Rust, CLI
 
 | Layer | Result | Command |
 | --- | --- | --- |
-| Official EEST state tests (`tests@v21.0.3`, fusions ON) | `66,652 / 66,652` (`100.00%`) | `zig build state-tests -Doptimize=ReleaseSafe` |
-| Official EEST state tests (`tests@v21.0.3`, fusions OFF) | `66,652 / 66,652` (`100.00%`) | `zig build state-tests -Doptimize=ReleaseSafe -Devm-enable-fusion=false` |
-| Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs | `55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems (`0` `sorry`) | `zig build verify-zean` |
-| Hand-authored Lean `4.35.0` proofs & differential fuzzer | `17` `GuillotineVerify` modules (`246` public / `290` total theorems) + `116,384 / 116,384` (`0` mismatches) | `zig build verify-lean && FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` |
-| SMT bitvector proofs (Bitwuzla + Z3) | `141 / 141` theorems (+ opcode-table audit, `197` source pins) | `zig build verify-smt` |
-| Full formal verification suite (LLVM IR + SMT + Lean + Zean/EthLib) | `40 / 40` IR pairs, `141` SMT, `17` Lean, `6` Zean & `24` EthLib modules | `zig build verify` (`verify-ir`, `verify-smt`, `verify-lean`, `verify-zean`) |
-| Core Zig suites (unit, opcodes, fusions, precompiles, L2, fuzz, JIT) | 100% passing (incl. `20` Zig fuzz modules / `126` fuzz test blocks, AArch64+x86_64 JIT, L2) | `zig build test` |
-| Multi-threaded havoc fuzz campaign | 0 open crashes (`.fuzz-crashes/`) | `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` |
-| Memory safety audit linter (`MEMORY.md`) | `693 / 693` Zig scopes (`1,868` ops) + `30 / 30` Rust FFI exports (`0` drift) | `zig build check-memory-audit` |
+| Fast static hygiene gate (`ast-check`, `fmt`, TigerStyle, C ABI, Lean, SMT pins) | 100% passing (`<5 s`, `66` FFI + `2` EVMC symbols, `71` Lean files) | `zig build check` |
+| Official EEST state tests (`tests@v21.0.3`, fusions ON & OFF) | `66,652 / 66,652` (`100.00%`, `ReleaseSafe` & `ReleaseFast`) | `zig build state-tests -Doptimize=ReleaseSafe` |
+| Zean direct Zig `0.17.1` AIR → Lean `4.35.0` proofs | `55` `GuillotineZean` + `164` `GuillotineEthLib` `#audit_proof` theorems (`0` `sorry`) | `zig build verify-zean` (`verify-ethlib`) |
+| Hand-authored Lean `4.35.0` proofs & differential fuzzer | `19` `GuillotineVerify` modules (`286` public / `330` total theorems) + `116,384 / 116,384` (`0` mismatches) | `zig build verify-lean && FUZZ_ITERS=2000 zig build test-lean-diff -Doptimize=ReleaseSafe` |
+| SMT bitvector proofs (Bitwuzla + Z3) | `176 / 176` theorems (+ opcode-table audit, `286` source pins) | `zig build verify-smt` |
+| Full formal verification suite (LLVM 20 IR + SMT + Lean + Zean/EthLib) | `44 / 44` IR pairs, `176` SMT, `19` Lean, `17` Zean & `24` EthLib modules | `zig build verify` (`verify-ir`, `verify-smt`, `verify-lean`, `verify-zean`) |
+| Core Zig & multi-chain suites (unit, opcodes, fusions, precompiles, L2, chains, fuzz, JIT) | 100% passing (incl. `23` Zig fuzz modules / `144` fuzz test blocks, AArch64+x86_64 JIT, Base Denim, Polygon PoS) | `zig build test && zig build test-chains` |
+| Multi-threaded havoc fuzz campaign | `120` targets, `0` open crashes (`.fuzz-crashes/`) | `zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8` |
+| Memory safety audit linter (`MEMORY.md`) | `724 / 724` Zig scopes (`1,956` ops across `266` scanned files) + `30 / 30` Rust FFI exports (`0` drift) | `zig build check-memory-audit` |
 | C SDK, EVMC v12 & Rust workspace E2E | 100% passing | `make -f sdks/c/Makefile -o build-core test && zig build test-evmc && cargo test --locked` |
 | TypeScript SDK (`@tevm/guillotine`, Node-API & Bun FFI) | `353` Bun tests + Node.js E2E + N-API parity | `cd sdks/typescript && bun test && npm run test:node && bun run test:napi && bun run test:fuzz` |
 
@@ -150,9 +155,9 @@ $ zig build bench-rust-bridge bench-l2-arbitrum               # remade Rust, CLI
 
 ## Memory Safety
 
-Every single allocation, reallocation, container growth, OS virtual-memory mapping (`mmap`/`VirtualAlloc`), thread spawn, FFI heap transfer, and free/deinit/unmap across Guillotine's production Zig codebase (`122` files, `693` scopes, `1,868` operations) and Rust FFI crates (`30` `extern "C" fn` exports) is audited in **[`MEMORY.md`](MEMORY.md)** and published in the docs at **[guillotine.tevm.sh/guides/memory-safety](https://guillotine.tevm.sh/guides/memory-safety)**.
+Every single allocation, reallocation, container growth, OS virtual-memory mapping (`mmap`/`VirtualAlloc`), thread spawn, FFI heap transfer, and free/deinit/unmap across Guillotine's production Zig codebase (`266` files scanned, `128` files with memory ops, `724` scopes, `1,956` operations) and Rust FFI crates (`30` `extern "C" fn` exports) is audited in **[`MEMORY.md`](MEMORY.md)** and published at **[guillotine.tevm.sh/guides/memory-safety](https://guillotine.tevm.sh/guides/memory-safety)**.
 
-- **4-tier proof hierarchy**: **`[FV]`** Lean `4.35.0` (`GuillotineVerify.MemoryAudit`, `MemorySafety`, `Memory`, `JitRuntime`, `BlockSTM`, `GuillotineZean`) + Bitwuzla/Z3 SMT-LIB2 (`151` source-pinned theorems) → **`[FUZZ]`** leak-checked `std.testing.allocator` & `FailingAllocator` OOM fuzzing (`test/fuzz/memory_oom_audit_fuzz.zig` + 20 fuzz suites) → **`[TEST]`** deterministic unit/integration/EEST suites → **`[ARG]`** mandatory structured English safety argument for 100% of allocations and frees.
+- **4-tier proof hierarchy**: **`[FV]`** Lean `4.35.0` (`GuillotineVerify.MemoryAudit`, `MemorySafety`, `Memory`, `JitRuntime`, `BlockSTM`, `GuillotineZean`, `549 / 724` scopes) + Bitwuzla/Z3 SMT-LIB2 (`176` source-pinned theorems) → **`[FUZZ]`** leak-checked `std.testing.allocator` & `FailingAllocator` OOM fuzzing (`test/fuzz/memory_oom_audit_fuzz.zig` + `22` fuzz suites, `697 / 724` scopes) → **`[TEST]`** deterministic unit/integration/EEST suites (`724 / 724`) → **`[ARG]`** mandatory structured English safety argument (`724 / 724` scopes + `30 / 30` Rust FFI exports).
 - **Zero-allocation-without-audit CI linter**: [`scripts/check-memory-audit.py`](scripts/check-memory-audit.py) (`zig build check-memory-audit`) runs in CI on every push and PR, failing immediately if any new allocation or free is added anywhere in production code without an exact entry, proof links, and safety argument in [`MEMORY.md`](MEMORY.md).
 
 ## Usage
@@ -165,7 +170,7 @@ Add Guillotine to your `build.zig.zon`:
 $ zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz
 ```
 
-Wire the `evm` module in your `build.zig`:
+Wire the modules you need in your `build.zig` (`evm`, `voltaire`, `crypto`, `precompiles`, `layer2`, `chains`):
 
 ```zig
 const guillotine = b.dependency("guillotine", .{
@@ -174,6 +179,8 @@ const guillotine = b.dependency("guillotine", .{
 });
 exe.root_module.addImport("evm", guillotine.module("evm"));
 exe.root_module.addImport("voltaire", guillotine.module("voltaire"));
+// Optional: exe.root_module.addImport("layer2", guillotine.module("layer2"));
+// Optional: exe.root_module.addImport("chains", guillotine.module("chains"));
 ```
 
 Execute bytecode:
@@ -229,7 +236,7 @@ pub fn main() !void {
 }
 ```
 
-### TypeScript (Bun FFI)
+### TypeScript (Node.js & Bun)
 
 ```ts
 import { Address, Bytes, GuillotineEvm, U256 } from '@tevm/guillotine'
@@ -309,25 +316,31 @@ Common commands (run from repository root):
 
 ```console
 $ zig build                       # build libraries and tools
+$ zig build check                 # <5s static hygiene: ast-check, fmt, TigerStyle, C ABI, Lean, SMT pins
+$ zig build check-memory-audit    # enforce MEMORY.md coverage across all production allocs/frees
 $ zig build test                  # unit, opcode, integration, L2, precompile, fusion, modexp, fuzz, jit
+$ zig build test-chains           # multi-chain unit + real-EVM host tests (e.g. Polygon PoS)
 $ zig build test-evmc             # EVMC ABI v12 integration tests
 $ zig build shared -Doptimize=ReleaseFast -Dstrip=true
-$ zig build state-tests -Doptimize=ReleaseFast
+$ zig build state-tests -Doptimize=ReleaseSafe
 $ zig build bench                 # in-repo ReleaseFast suite
 $ zig build bench-micro           # component microbenchmarks
+$ zig build bench-chains          # multi-chain 7-profile sweeps
 $ zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=30
 ```
 
-Incremental subsystem builds and benchmarks are also wired as Smithers targets (`PACKAGE.ts`, `smthrs test //bench:report`).
+Incremental subsystem builds and benchmarks are also wired as Smithers targets (`.smithers/PACKAGE.ts`, `scripts/smthrs targets`).
 
 ## Documentation
 
-- Site: [guillotine.tevm.sh](https://guillotine.tevm.sh)
+- Public docs site: [guillotine.tevm.sh](https://guillotine.tevm.sh)
+- Docs index: [docs/README.md](docs/README.md)
 - Memory safety audit & proof registry: [MEMORY.md](MEMORY.md) · [guillotine.tevm.sh/guides/memory-safety](https://guillotine.tevm.sh/guides/memory-safety)
-- Live benchmarks: [benchmarks.tevm.sh](https://benchmarks.tevm.sh)
+- Multi-chain pattern & top-20 spec matrix: [docs/dev/CHAINS-PATTERN.md](docs/dev/CHAINS-PATTERN.md)
+- Live benchmarks & methodology: [benchmarks.tevm.sh](https://benchmarks.tevm.sh) · [bench/site/METHODOLOGY.md](bench/site/METHODOLOGY.md)
 - Architecture & internals: [docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
-- Contributor rules & engineering standards: [AGENTS.md](AGENTS.md)
+- Contributor rules & engineering standards: [AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License
 

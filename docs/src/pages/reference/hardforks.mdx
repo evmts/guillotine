@@ -141,10 +141,11 @@ every precompile fixture. Amsterdam is not supported and its 16,907 cases are
 skipped. See [Project status](/status) for full test and verification details.
 :::
 
-### Replacing a precompile
+### Replacing, extending, or disabling precompiles
 
-`EvmConfig.precompile_overrides` adds or replaces precompiles. A call to an
-override's address runs its `execute` function before the fork's standard
-precompiles are consulted, and `call` pre-warms every override address
-(`executePrecompileOverride` in `src/evm.zig`). See
-[Configuring the EVM](/guides/configuration#overriding-an-opcode-or-a-precompile).
+- **`EvmConfig.precompile_overrides`** adds or replaces stateless precompiles at comptime. A call to an override's address runs its `execute` function before the fork's standard precompiles are consulted, and `call` pre-warms every override address (`executePrecompileOverride` in `src/evm.zig`).
+- **`EvmConfig.disabled_precompiles`** disables built-in fork precompiles (for example, KZG `0x0A` on chains without EIP-4844 blobs such as Polygon PoS) with zero overhead when empty.
+- **`Evm.setStatefulPrecompileDispatcher`** hooks full stateful native precompiles with journaled storage, transient storage, logs, and snapshot rollbacks (used by Base Beryl–Denim).
+- **Opt-in post-quantum precompiles (`0x0200`–`0x0204`)** are available under `BOGOTA` / Hegotá EIP overrides.
+
+See [Configuring the EVM](/guides/configuration#overriding-an-opcode-or-a-precompile) and [Multi-chain support & Polygon PoS](/guides/multi-chain).

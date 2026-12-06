@@ -13,7 +13,8 @@ Guillotine is financial execution infrastructure where a consensus bug or crash 
 - **No swallowed errors**: Empty `catch {}` blocks, silent fallbacks, and `error.NotImplemented` stubs are rejected in CI (`tigerstyle-check` and Uphill `safety` category).
 - **Pre-validated `_unsafe` contract**: Functions suffixed `_unsafe` intentionally omit runtime bounds checks because `Dispatch` pre-validates basic-block stack depth and headroom upfront (`[[Dispatch-Engine]]`). `tracer.assert()` calls inside `_unsafe` helpers act as debug/test checks and never abort embedded FFI hosts (`guillotine_embedded = true`).
 - **Loop bounds**: `SafetyCounter` (`src/internal/safety_counter.zig`) caps bytecode analysis loops at 1M iterations in Debug and ReleaseSafe. Gas bounds runtime execution.
-- **Explicit ownership**: Every allocation pairs immediately with `defer` or `errdefer`.
+- **Explicit ownership & CI-enforced memory audit (`MEMORY.md`)**: Every allocation pairs immediately with `defer` or `errdefer`, and `zig build check-memory-audit` (`scripts/check-memory-audit.py`) enforces 100% coverage (`724 / 724` scopes, `1,956` ops across `128 / 266` Zig files + `30 / 30` Rust FFI exports) with 4-tier proof links (`FV`, `FUZZ`, `TEST`, `ARG`).
+- **Fast static hygiene (`zig build check`)**: Runs `zig ast-check`, `zig fmt --check`, TigerStyle checks, unit-test inventory, C ABI symbol parity, Lean proof hygiene, and solver-free SMT pin checks in under 5 seconds.
 
 ## Continuous Lighthouse Backpressure (Uphill)
 

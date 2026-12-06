@@ -329,7 +329,7 @@ export const home = S.Factory.Home({
           type: "hero",
           title: "Guillotine",
           tagline: "An ultra-fast, formally verified Ethereum Virtual Machine written in Zig 0.17.1 with register-passing tailcall dispatch.",
-          text: "Passes 66,652 / 66,652 official Ethereum Execution Spec Tests (Frontier through Osaka), 219 audited Zean and EthLib Lean 4 proofs, 141 SMT theorems, 40 LLVM IR proofs, and ships native Zig, C ABI, EVMC v12, and Node-API / Bun TypeScript surfaces.",
+          text: "Passes 66,652 / 66,652 official Ethereum Execution Spec Tests (Frontier through Osaka), 219 audited Zean and EthLib Lean 4 proofs, 176 SMT theorems, 44 LLVM 20 IR proofs, 724 audited memory scopes, and ships native Zig, C ABI, EVMC v12, and Node-API / Bun TypeScript surfaces.",
           install: "zig fetch --save=guillotine https://github.com/evmts/guillotine/archive/refs/tags/v0.1.1.tar.gz",
           actions: [
             { label: "Read Docs", url: "https://guillotine.tevm.sh" },
@@ -352,7 +352,7 @@ export const home = S.Factory.Home({
           stats: [
             { value: "66,652 / 66,652", label: "Official EEST (Frontier to Osaka)" },
             { value: "2.38x vs revm", label: "Cross-EVM warm geomean (#1 on 25/25, 1.06s 100-block 1T)" },
-            { value: "219 Zean + 141 SMT", label: "Machine-checked Lean 4 & SMT formal proofs" },
+            { value: "219 Zean + 176 SMT", label: "Machine-checked Lean 4 & SMT formal proofs" },
             { value: "116,384 / 116,384", label: "Zig to Lean 4 differential vectors" },
             { value: "Zig · C · EVMC · TS", label: "Native package, C ABI, EVMC v12 & Node/Bun surfaces" },
             { value: "MIT", label: "Open source license" }
@@ -376,8 +376,8 @@ export const home = S.Factory.Home({
             },
             {
               label: "Mainnet + L2",
-              title: "Frontier through Osaka and Base L2",
-              text: "Complete mainnet hardfork coverage plus Base and OP Stack Bedrock through Jovian with EIP-7702 authorizations, L1 data fees, and deposits.",
+              title: "Frontier through Osaka, Base Denim, and Polygon PoS",
+              text: "Complete mainnet hardfork coverage plus OP Stack Bedrock through Jovian, Base Bedrock through Denim native precompiles, and Polygon PoS multi-chain profiles.",
               url: "https://guillotine.tevm.sh/reference/hardforks"
             },
             {
@@ -407,7 +407,7 @@ export const home = S.Factory.Home({
             {
               label: "Zig",
               title: "dep.module(\"evm\")",
-              text: "Embed the dispatch EVM, Layer 2 module, and Voltaire primitives directly in Zig 0.17.1 projects.",
+              text: "Embed the dispatch EVM, Layer 2, multi-chain, and Voltaire primitive modules directly in Zig 0.17.1 projects.",
               url: "https://guillotine.tevm.sh/installation"
             },
             {

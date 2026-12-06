@@ -21,7 +21,7 @@ Guillotine's fuzzing architecture is designed to guarantee **correctness** (not 
 4. **`storage_journal_fuzz.zig`** — Stateful model checker for `Database` nested snapshots/reverts/commits, `begin_ephemeral_view`/`discard_ephemeral_view` (`simulate` isolation), `Journal` O(1) `original_storage` index vs brute-force log, transient storage, and EIP-2929 `AccessList` warm/cold gas accounting. `fuzzStorageSequenceModel` drives `Database`, `Journal` and `AccessList` together the way SSTORE and call frames do (account, slot, transient and code writes; frames reverted to any depth or committed; views discarded under open frames; transaction ends) against a naive array model, and checks that the EIP-2200 original value is the slot's value at the transaction start.
 5. **`arithmetic_u256_fuzz.zig`** — Runs all 22 arithmetic/signed/bitwise/shift/comparison/modular opcodes (`ADD`, `MUL`, `SUB`, `DIV`, `SDIV` including `MIN_INT256 / -1`, `MOD`, `SMOD`, 512-bit `ADDMOD`/`MULMOD`, `EXP`, `SIGNEXTEND`, `BYTE`, `SHL`, `SHR`, `SAR`, `LT`/`GT`/`SLT`/`SGT`/`EQ`/`ISZERO`, `AND`/`OR`/`XOR`/`NOT`) inside Guillotine (fusion ON & OFF) and checks exact results against an independent `std.math.big.int.Managed` oracle.
 6. **`differential_evm_fuzz.zig`** — Multi-oracle structure-aware EVM fuzzer covering 8 bytecode generation modes (raw, arithmetic, control-flow/loops, fusion stress, memory/MCOPY, storage/transient/logs, multi-contract `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`/`CREATE`/`CREATE2`/`SELFDESTRUCT`, fork-gated opcodes) comparing `enable_fusion = true` vs `enable_fusion = false` vs `simulate()` across `FRONTIER`, `BERLIN`, `SHANGHAI`, `CANCUN`, and `PRAGUE`.
-7. **`precompiles_fuzz.zig`** — All 19 Ethereum precompiles (`0x01`–`0x13`): exact oracles for `SHA256`, `IDENTITY`, `RIPEMD160`, `MODEXP` (vs BigInt across Byzantium..Osaka), `BN254` group homomorphism & commutativity axioms (`k1*G + k2*G == (k1+k2)*G`), `ECRECOVER`, `BLAKE2F` rounds/flags/gas, and all 9 EIP-2537 `BLS12-381` precompiles.
+7. **`precompiles_fuzz.zig`** — Ethereum precompiles (`0x01`–`0x11` & `P256VERIFY` `0x100`): exact oracles for `SHA256`, `IDENTITY`, `RIPEMD160`, `MODEXP` (vs BigInt across Byzantium..Osaka), `BN254` group homomorphism & commutativity axioms (`k1*G + k2*G == (k1+k2)*G`), `ECRECOVER`, `BLAKE2F` rounds/flags/gas, and EIP-2537 `BLS12-381` precompiles.
 8. **`trie_fuzz.zig`** — Stateful `MerkleTrie` model checker + cryptographic permutation/order-independence of 32-byte Merkle root + canonical empty trie root.
 9. **`eip_hardfork_fuzz.zig`** — EIP-4844 blob gas monotonicity & excess update, EIP-1559 effective gas price, EIP-3529 refund caps, EIP-2200/2929 SSTORE gas across all 14 hardforks, EIP-2028/3860/7623 calldata/initcode gas, and EIP-7702 `AuthorizationProcessor`.
 10. **`c_api_fuzz.zig`** — Direct `extern "C"` ABI fuzzing of `libguillotine_ffi` (`guillotine_evm_create`, state roundtrips, invalid `call_type`s `6..255`, `guillotine_simulate` isolation & parity, `evm_bytecode_*`).
@@ -36,18 +36,20 @@ Guillotine's fuzzing architecture is designed to guarantee **correctness** (not 
 19. **`evmc_c_api_ext_fuzz.zig`** — EVMC v12 `execute` across all 15 revisions & call kinds, `EvmcHostDb` stateful snapshot/flush/rollback model, `guillotine_execute_block_parallel`, `CallbackHostDb` read-through/OOM model, and extended C ABI tier matrix & `dump_state`.
 20. **`storage_trie_ext_fuzz.zig`** — `state_root` canonical/order-independence & EIP-7702 equivalence, `LruCache`, `SelfDestruct`/`CreatedContracts`, `MemoryDatabase`/`DatabaseProxy`, `Database` ephemeral spill & `transient_cache` collisions, `ProofNodes`/RLP/`TrieIterator`/`CompactBranchNode`.
 21. **`base_native_fuzz.zig`** — Base Native Stateful Precompiles (`Beryl`, `Cobalt`, `Denim`): custom `abi.zig` codec, `ActivationRegistry` & `DELEGATECALL`/static routing, `B20Factory`/`B20Token` stateful ERC-20 supply/allowance/role/pause conservation + adversarial calldata, `PolicyRegistry` V1–V3 (composite & inverted IDs), and `TxContext`/`NonceManager`.
+22. **`memory_oom_audit_fuzz.zig`** — Exhaustive `std.testing.FailingAllocator` OOM injection sweeps across `SlabPool`, `GrowingArenaAllocator`, `keccak_cache`, `HashBuilder`, `ProofNodes`, `CompactBranchNode`, `state_root.trieRoot`, `Database.simulate()`, `Journal`, `ConnectionPool`, `ProviderConfig`, `BoundedAllocatingWriter`, `JsonRpc*`, Base native `Context`, `BytecodeStats`, `dispatch_pretty_print`, `CallTracer`, `jit.analysis`, `MVMemory`, and `FrameTxState`.
+23. **`chains/polygon_fuzz.zig`** — Multi-chain Polygon PoS (`137`/`80002`) fuzz targets (`4` targets, registered via `chains/root.zig`): Bor hardfork schedules, PIP-58/75/79 EIP-1559 fee math, `BurntContract` wei conservation, and differential comptime `EvmProfile` parity.
 
 ## Running Locally (macOS or Linux)
 
 ```bash
-# 1. Run all 21 Zig std.testing.fuzz modules over seed corpora with strict leak checking
+# 1. Run all 23 Zig std.testing.fuzz modules (144 test blocks) over seed corpora with strict leak checking
 zig build test-fuzz
 
-# 1b. Run all 21 modules in ReleaseFast to exercise `!N.traced` untraced fast paths
+# 1b. Run all 23 modules in ReleaseFast to exercise `!N.traced` untraced fast paths
 zig build test-fuzz-fast
 
-# 2. Run multi-threaded structure-aware + havoc mutational fuzz campaign (111 targets, macOS & Linux)
-zig build fuzz-campaign -- --seconds=60 --threads=8
+# 2. Run multi-threaded structure-aware + havoc mutational fuzz campaign (120 targets, macOS & Linux)
+zig build fuzz-campaign -Doptimize=ReleaseSafe -- --seconds=60 --threads=8
 
 # 3. Filter to a specific subsystem
 zig build fuzz-campaign -- --seconds=30 --threads=4 --target=differential

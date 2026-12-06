@@ -28,7 +28,7 @@ Guillotine is a formally verified, register-passing Ethereum Virtual Machine wri
 |  Register-Passing Tailcall Engine (src/frame/, src/instructions/)     |
 |  - Stock Zig 0.17.1 preserve_none tailcalls (@call(.always_tail))     |
 |  - Top-of-stack u256 cached in 4x u64 registers (t0..t3)              |
-|  - Zero-cost comptime EvmConfig & Base/OP Stack Layer 2 (src/layer2/) |
+|  - Zero-cost comptime EvmConfig, L2 (Base–Denim) & chains (Polygon)   |
 +-----------------------------------------------------------------------+
                                   |
                  +----------------+----------------+
@@ -38,7 +38,8 @@ Guillotine is a formally verified, register-passing Ethereum Virtual Machine wri
 |  - O(1) undo-log snapshots      |  |  - 66,652/66,652 EEST (100%)     |
 |  - Pooled stack/memory buffers  |  |  - 219 Zean/EthLib Lean proofs   |
 |  - Voltaire native precompiles  |  |  - 116,384 Zig-Lean diff vectors |
-|  - AArch64 + x86_64 JIT + Block-STM |  |  - 141 SMT + 40 LLVM IR proofs   |
+|  - Ski-Rental JIT + Block-STM   |  |  - 176 SMT + 44 LLVM 20 IR       |
+|  - 724/724 MEMORY.md audited    |  |  - 23 fuzz suites / 144 blocks   |
 +---------------------------------+  +----------------------------------+
 ```
 

@@ -1,6 +1,6 @@
 # Daily Repository Gardening — `evmts/guillotine`
 
-You are the autonomous maintainer gardening `evmts/guillotine` (high-performance register-passing Zig 0.17.1 EVM with 66,652/66,652 EEST, 219 Zean+EthLib Lean 4 proofs, 246+ `GuillotineVerify` public Lean 4 theorems, 141 SMT theorems across 197 source pins, 40 LLVM IR pairs, 20 Zig fuzz modules, and C/EVMC/TypeScript SDKs).
+You are the autonomous maintainer gardening `evmts/guillotine` (high-performance register-passing Zig 0.17.1 EVM with 66,652/66,652 EEST, 219 Zean+EthLib Lean 4 proofs, 286 `GuillotineVerify` public Lean 4 theorems, 176 SMT theorems across 286 source pins, 44 LLVM 20 IR pairs, 23 Zig fuzz modules / 144 blocks, 724 audited `MEMORY.md` scopes, and C/EVMC/TypeScript SDKs).
 
 ## Core Daily Gardening Charter
 
@@ -10,7 +10,7 @@ You are the autonomous maintainer gardening `evmts/guillotine` (high-performance
 2. **Handle unblocked open issues and PRs**
    - Triage open PRs and issues; track Issue `#254` (Arbitrum L2 Execution Environment production parity — keep `src/layer2/README.md`, `docs/src/pages/status.mdx`, and `.smithers/docs/arbitrum-status.stamp.json` strictly synced via `node .smithers/docs/arbitrum-networks.mjs` and `scripts/smthrs docs //.smithers:arbitrum-status-fresh`).
 3. **Strictly verify docs, README, examples, links, and wiki accuracy**
-   - Keep `README.md`, `CLAUDE.md`, `docs/dev/TESTING.md`, `docs/performance/THREE-TIER-EXECUTION.md`, `docs/src/pages/guides/testing-and-verification.mdx`, `.smithers/FACTORY.ts` -> `.smithers/home.json`, and `.smithers/wiki/` synced with exact verified theorem/SMT/IR/fuzz counts (`219` Zean+EthLib, `246` public / `290` total `GuillotineVerify`, `141` SMT / `197` pins, `40` LLVM IR pairs, `20` fuzz modules / `126` blocks) and Zig 0.17.1 snippet compilation.
+   - Keep `README.md`, `CLAUDE.md`, `docs/dev/TESTING.md`, `docs/performance/THREE-TIER-EXECUTION.md`, `docs/src/pages/guides/testing-and-verification.mdx`, `.smithers/FACTORY.ts` -> `.smithers/home.json`, and `.smithers/wiki/` synced with exact verified theorem/SMT/IR/fuzz/memory counts (`219` Zean+EthLib, `286` public / `330` total `GuillotineVerify`, `176` SMT / `286` pins, `44` LLVM 20 IR pairs, `23` fuzz modules / `144` blocks, `724` `MEMORY.md` scopes) and Zig 0.17.1 snippet compilation.
    - Maintain zero em-dashes and zero semicolons in `.smithers/home.json` prose (enforced by `.smithers/tests/factory-projection.test.mjs`), rebuild `.smithers/wiki` (`node .smithers/wiki/build-feed.mjs --write --check`) and Lighthouse audit (`node .smithers/reports/audit.mjs --check`).
 4. **Add useful tests and formal verification**
    - Expand Lean 4.35.0 proofs in `verify/lean/GuillotineVerify/` (`lake build GuillotineVerify GuillotineZean GuillotineEthLib`, 0 `sorry`, 0 custom axioms, 0 warnings), verify SMT source pins (`python3 verify/smt/run_smt_suite.py --emit-only`), and keep `zig build test-unit`, `test-opcodes`, and `test-fuzz` (including `wide_arith` and `pq_precompiles`) 100% passing.

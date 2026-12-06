@@ -40,19 +40,24 @@ zig build shared evmc napi -Doptimize=ReleaseFast
 ### Running Tests
 
 ```bash
-# Mandatory pre-commit verification (build + per-opcode differential tests)
-zig build && zig build test-opcodes
+# Mandatory pre-commit verification (fast static hygiene + build + per-opcode differential tests)
+zig build check && zig build && zig build test-opcodes
 
-# All self-contained suites
-zig build test
+# Enforce MEMORY.md coverage whenever adding or changing allocations/frees
+zig build check-memory-audit
+
+# All self-contained suites + multi-chain suites
+zig build test && zig build test-chains
 
 # Specific categories
 zig build test-unit
 zig build test-integration
 zig build test-layer2
+zig build test-chains
 zig build test-jit
+zig build test-fuzz-fast                       # fuzz corpus in ReleaseFast
 zig build state-tests -Doptimize=ReleaseSafe   # official EEST (fetch fixtures first)
-zig build verify                               # LLVM IR + SMT + Lean 4 + Zean
+zig build verify                               # LLVM 20 IR + SMT + Lean 4 + Zean/EthLib
 ```
 
 ## Coding Conventions
