@@ -155,7 +155,15 @@ const JacobianPoint = struct {
         return .{ .x = point.x, .y = point.y, .z = 1 };
     }
 
-    inline fn doubleInPlace(self: *JacobianPoint) void {
+    fn doubleInPlace(self: *JacobianPoint) void {
+        if (comptime @import("builtin").mode != .small) {
+            @call(.always_inline, doubleInPlaceBody, .{self});
+            return;
+        }
+        doubleInPlaceBody(self);
+    }
+
+    inline fn doubleInPlaceBody(self: *JacobianPoint) void {
         if (self.z == 0 or self.y == 0) {
             self.* = infinity;
             return;
@@ -184,7 +192,15 @@ const JacobianPoint = struct {
     }
 
     // Mixed addition of the finite affine point (x, y) in place (8M + 3S).
-    inline fn addXYInPlace(self: *JacobianPoint, x: u256, y: u256) void {
+    fn addXYInPlace(self: *JacobianPoint, x: u256, y: u256) void {
+        if (comptime @import("builtin").mode != .small) {
+            @call(.always_inline, addXYInPlaceBody, .{ self, x, y });
+            return;
+        }
+        addXYInPlaceBody(self, x, y);
+    }
+
+    inline fn addXYInPlaceBody(self: *JacobianPoint, x: u256, y: u256) void {
         if (self.z == 0) {
             self.* = .{ .x = x, .y = y, .z = 1 };
             return;
@@ -233,7 +249,15 @@ const JacobianPoint = struct {
         return out;
     }
 
-    inline fn addScaledInPlace(self: *JacobianPoint, x1: u256, s1: u256, x2: u256, s2: u256, z: u256) void {
+    fn addScaledInPlace(self: *JacobianPoint, x1: u256, s1: u256, x2: u256, s2: u256, z: u256) void {
+        if (comptime @import("builtin").mode != .small) {
+            @call(.always_inline, addScaledInPlaceBody, .{ self, x1, s1, x2, s2, z });
+            return;
+        }
+        addScaledInPlaceBody(self, x1, s1, x2, s2, z);
+    }
+
+    inline fn addScaledInPlaceBody(self: *JacobianPoint, x1: u256, s1: u256, x2: u256, s2: u256, z: u256) void {
         const h = feSub(x2, x1);
         const r = feSub(s2, s1);
         if (h == 0) {
@@ -271,7 +295,8 @@ const TablePoint = struct {
 // wNAF widths. A width-w recoding uses the odd multiples 1, 3, ..., 2^(w-1)-1,
 // so its table holds 2^(w-2) points. Width 14 (4,096 points, 256 KiB) cuts
 // generator additions to ~17 per 256-bit recovery while fitting in L2 cache.
-const generator_window = 14;
+// ReleaseSmall uses width 5 (8 points, 512 B) to save 255.5 KiB of static data.
+const generator_window = if (@import("builtin").mode == .small) 5 else 14;
 const generator_table_len = 1 << (generator_window - 2);
 const point_window = 5;
 const point_table_len = 1 << (point_window - 2);

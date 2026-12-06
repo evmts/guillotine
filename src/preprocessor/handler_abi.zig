@@ -48,10 +48,12 @@ pub const handler_cc: CallingConvention = if (!has_preserve_none) .c else switch
 };
 
 /// WebAssembly has no guaranteed tail calls by default and the self-hosted backends
-/// cannot lower them, so those targets use ordinary calls.
+/// cannot lower them, so those targets use ordinary calls unless wasm tail_call is enabled.
 pub const tail_mod: std.builtin.CallModifier =
-    if (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64 or builtin.zig_backend != .stage2_llvm)
+    if (builtin.zig_backend != .stage2_llvm)
         .auto
+    else if (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64)
+        if (std.Target.wasm.featureSetHas(builtin.cpu.features, .tail_call)) .always_tail else .auto
     else
         .always_tail;
 

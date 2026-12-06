@@ -489,11 +489,19 @@ inline fn scalarRoundRowByRow(in: *const [25]u64, out: *[25]u64, c_in: [5]u64, r
     return c_next;
 }
 
-fn permuteScalar(state: *[25]u64) void {
+noinline fn permuteScalar(state: *[25]u64) void {
     var tmp: [25]u64 = undefined;
     var c: [5]u64 = undefined;
     inline for (0..5) |x| {
         c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+    }
+    if (comptime builtin.mode == .small) {
+        var r: usize = 0;
+        while (r < 24) : (r += 1) {
+            c = scalarRoundRowByRow(state, &tmp, c, RC[r]);
+            state.* = tmp;
+        }
+        return;
     }
     var r: usize = 0;
     while (r < 24) : (r += 2) {
@@ -570,12 +578,22 @@ pub fn permute(state: *[25]u64) void {
 
 pub noinline fn keccak256DirectWord32(input: *const [32]u8, out: *u256) callconv(.c) u32 {
     if (comptime has_arm64_sha3) return keccak256Arm64Word32(input, out);
+    if (comptime builtin.mode == .small) {
+        const state = absorbAndSqueeze(input);
+        out.* = stateToWord(&state);
+        return 0;
+    }
     out.* = words4ToWord(scalarFixedHash(4, input));
     return 0;
 }
 
 pub noinline fn keccak256DirectWord64(input: *const [64]u8, out: *u256) callconv(.c) u32 {
     if (comptime has_arm64_sha3) return keccak256Arm64Word64(input, out);
+    if (comptime builtin.mode == .small) {
+        const state = absorbAndSqueeze(input);
+        out.* = stateToWord(&state);
+        return 0;
+    }
     out.* = words4ToWord(scalarFixedHash(8, input));
     return 0;
 }
@@ -671,7 +689,7 @@ pub inline fn keccak256Word(data: []const u8) u256 {
             @branchHint(.likely);
             return words4ToWord(keccak256Arm64Fixed(8, data[0..64]));
         }
-    } else {
+    } else if (comptime builtin.mode != .small) {
         if (data.len == 32) {
             @branchHint(.likely);
             return words4ToWord(scalarFixedHash(4, data[0..32]));
@@ -702,7 +720,7 @@ pub fn keccak256Bytes(data: []const u8, out: *[32]u8) void {
             words4ToBytes(keccak256Arm64Fixed(8, data[0..64]), out);
             return;
         }
-    } else {
+    } else if (comptime builtin.mode != .small) {
         if (data.len == 32) {
             @branchHint(.likely);
             words4ToBytes(scalarFixedHash(4, data[0..32]), out);

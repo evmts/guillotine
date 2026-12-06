@@ -450,12 +450,12 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             const evm = self.getEvm();
             // Set the database pointer now that we have proper EVM context
             self.database = @as(*anyopaque, @ptrCast(evm.database));
-            (&evm.tracer).onInterpret(self, bytecode_raw, @as(i64, @intCast(self.gas_remaining)));
-
-            (&evm.tracer).onFrameBytecodeInit(bytecode_raw.len, true, null);
+            if (comptime handler_abi.hooksEnabled(Self)) {
+                (&evm.tracer).onInterpret(self, bytecode_raw, @as(i64, @intCast(self.gas_remaining)));
+                (&evm.tracer).onFrameBytecodeInit(bytecode_raw.len, true, null);
+                (&evm.tracer).initPcTracker(bytecode_raw);
+            }
             self.code = bytecode_raw;
-
-            (&evm.tracer).initPcTracker(bytecode_raw);
 
             self.jump_table = jump_table;
             const schedule = dispatch_schedule.items;

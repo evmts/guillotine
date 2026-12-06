@@ -27,6 +27,13 @@ pub const beta: u256 = 0x7AE96A2B657C07106E64479EAC3434E99CF0497512F58995C1396C2
 
 /// Adds canonical field elements.
 pub inline fn feAdd(a: u256, b: u256) u256 {
+    if (!@inComptime() and builtin.mode == .small) return feAddSmall(a, b);
+    const sum: u256 = a +% b;
+    const shifted: u320 = @as(u320, a) + @as(u320, b) + fold;
+    return if ((shifted >> 256) != 0) @truncate(shifted) else sum;
+}
+
+noinline fn feAddSmall(a: u256, b: u256) u256 {
     const sum: u256 = a +% b;
     const shifted: u320 = @as(u320, a) + @as(u320, b) + fold;
     return if ((shifted >> 256) != 0) @truncate(shifted) else sum;
@@ -34,6 +41,12 @@ pub inline fn feAdd(a: u256, b: u256) u256 {
 
 /// Subtracts canonical field elements.
 pub inline fn feSub(a: u256, b: u256) u256 {
+    if (!@inComptime() and builtin.mode == .small) return feSubSmall(a, b);
+    const diff = @subWithOverflow(a, b);
+    return if (diff[1] != 0) diff[0] -% fold else diff[0];
+}
+
+noinline fn feSubSmall(a: u256, b: u256) u256 {
     const diff = @subWithOverflow(a, b);
     return if (diff[1] != 0) diff[0] -% fold else diff[0];
 }
@@ -213,12 +226,18 @@ inline fn pack(l: [4]u64) u256 {
 /// Multiplies two 256-bit values modulo p. Inputs need not be canonical;
 /// the result is.
 pub inline fn feMul(a: u256, b: u256) u256 {
+    if (!@inComptime() and builtin.mode == .small) return feMulSmall(a, b);
+    return reduce512(@as(u512, a) * b);
+}
+
+noinline fn feMulSmall(a: u256, b: u256) u256 {
     return reduce512(@as(u512, a) * b);
 }
 
 /// Squares a 256-bit value modulo p. The six cross products are computed
 /// once and doubled, so squaring takes ten limb products instead of sixteen.
 pub inline fn feSqr(a: u256) u256 {
+    if (!@inComptime() and builtin.mode == .small) return feMulSmall(a, a);
     const x = limbs(a);
 
     // Cross products x[i]*x[j] for i < j, as rows at limbs 1, 3 and 5:

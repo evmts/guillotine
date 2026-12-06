@@ -50,9 +50,38 @@ pub fn Handlers(FrameType: type) type {
             return N.next(self, .PUSH0, cursor, s, gas);
         }
 
+        fn pushLimbsHandler(comptime limbs: u8) FrameType.OpcodeHandler {
+            const push_base = @backingInt(UnifiedOpcode.PUSH1);
+            const canonical_n: u8 = (limbs - 1) * 8 + 1;
+            const opcode: UnifiedOpcode = @fromBackingInt(@intCast(push_base + @as(u16, canonical_n) - 1));
+            return &struct {
+                pub fn pushHandler(
+                    self: *FrameType,
+                    cursor: [*]const Dispatch.Item,
+                    sp: [*]WordType,
+                    gas: FrameType.GasType,
+                    t0: u64,
+                    t1: u64,
+                    t2: u64,
+                    t3: u64,
+                ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
+                    var s = N.StackView.init(sp, t0, t1, t2, t3);
+                    N.before(self, opcode, cursor, s, gas);
+                    var value: u256 = cursor[1].push_inline.value;
+                    inline for (1..@as(usize, limbs)) |limb| {
+                        value |= @as(u256, cursor[1 + limb].push_inline.value) << (64 * limb);
+                    }
+                    s.push_unsafe(@as(WordType, @truncate(value)));
+                    return N.next(self, opcode, cursor, s, gas);
+                }
+            }.pushHandler;
+        }
+
         /// Generate a push handler for PUSH1-PUSH32
         pub fn generatePushHandler(comptime push_n: u8) FrameType.OpcodeHandler {
             if (push_n == 0 or push_n > 32) @compileError("Only PUSH1 to PUSH32 is supported");
+            const limbs = comptime Dispatch.pushLimbCount(push_n);
+            if (comptime !N.traced) return pushLimbsHandler(limbs);
             const push_base = @backingInt(UnifiedOpcode.PUSH1);
             const opcode: UnifiedOpcode = @fromBackingInt(@intCast(push_base + @as(u16, push_n) - 1));
             return &struct {
@@ -68,10 +97,6 @@ pub fn Handlers(FrameType: type) type {
                 ) callconv(handler_abi.handler_cc) handler_abi.ExitCode {
                     var s = N.StackView.init(sp, t0, t1, t2, t3);
                     N.before(self, opcode, cursor, s, gas);
-                    // PUSH1-PUSH8 carry one inline 64-bit limb. PUSH9-PUSH32 carry two,
-                    // three or four, least significant first, so the value is read from
-                    // the schedule itself and never through a pointer.
-                    const limbs = comptime Dispatch.pushLimbCount(push_n);
                     var value: u256 = cursor[1].push_inline.value;
                     inline for (1..@as(usize, limbs)) |limb| {
                         value |= @as(u256, cursor[1 + limb].push_inline.value) << (64 * limb);

@@ -58,7 +58,10 @@ pub const Backend = enum {
 };
 
 /// True when the linked native crypto archive provides `p256_verify_asm`.
-pub const has_asm_backend = builtin.target.cpu.arch != .wasm32 and builtin.target.cpu.arch != .wasm64;
+/// ReleaseSmall uses the pure-Zig backend so small native builds need zero Rust crates.
+pub const has_asm_backend = builtin.target.cpu.arch != .wasm32 and
+    builtin.target.cpu.arch != .wasm64 and
+    builtin.mode != .small;
 
 /// Default verifier for the current target: assembly-backed on native, pure-Zig on WASM.
 pub const default_verifier: VerifierFn = if (has_asm_backend) verifyAsm else verifyPureZig;

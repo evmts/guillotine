@@ -29,6 +29,16 @@ pub fn initFromInt(real: u256, imag: u256) Fp2Mont {
 }
 
 pub fn add(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and @import("builtin").mode == .small) {
+        return addSmall(self, other);
+    }
+    return Fp2Mont{
+        .u0 = self.u0.add(&other.u0),
+        .u1 = self.u1.add(&other.u1),
+    };
+}
+
+noinline fn addSmall(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
     return Fp2Mont{
         .u0 = self.u0.add(&other.u0),
         .u1 = self.u1.add(&other.u1),
@@ -51,6 +61,16 @@ pub fn negAssign(self: *Fp2Mont) void {
 }
 
 pub fn sub(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and @import("builtin").mode == .small) {
+        return subSmall(self, other);
+    }
+    return Fp2Mont{
+        .u0 = self.u0.sub(&other.u0),
+        .u1 = self.u1.sub(&other.u1),
+    };
+}
+
+noinline fn subSmall(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
     return Fp2Mont{
         .u0 = self.u0.sub(&other.u0),
         .u1 = self.u1.sub(&other.u1),
@@ -70,6 +90,17 @@ pub fn subAssign(self: *Fp2Mont, other: *const Fp2Mont) void {
 /// 2^255, v2 is below 4p^2, and v2 - v0 - v1 = a0*b1 + a1*b0 is below 2p^2,
 /// all within the `p * 2^256` bound of `FpMont.redcWide`.
 pub inline fn mul(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and @import("builtin").mode == .small) {
+        return mulSmall(self, other);
+    }
+    return mulBody(self, other);
+}
+
+noinline fn mulSmall(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
+    return mulBody(self, other);
+}
+
+inline fn mulBody(self: *const Fp2Mont, other: *const Fp2Mont) Fp2Mont {
     const v0 = FpMont.mulWide(self.u0.value, other.u0.value);
     const v1 = FpMont.mulWide(self.u1.value, other.u1.value);
     const v2 = FpMont.mulWide(self.u0.value +% self.u1.value, other.u0.value +% other.u1.value);
@@ -105,6 +136,17 @@ pub fn double(self: *const Fp2Mont) Fp2Mont {
 /// Each coefficient is formed as an integer below 10p, with -a1 taken as
 /// p - a1, and reduced once.
 pub fn mulByXi(self: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and @import("builtin").mode == .small) {
+        return mulByXiSmall(self);
+    }
+    return mulByXiBody(self);
+}
+
+noinline fn mulByXiSmall(self: *const Fp2Mont) Fp2Mont {
+    return mulByXiBody(self);
+}
+
+inline fn mulByXiBody(self: *const Fp2Mont) Fp2Mont {
     const a0: u320 = self.u0.value;
     const a1: u320 = self.u1.value;
     return Fp2Mont{
@@ -138,6 +180,17 @@ pub fn mulBySmallIntAssign(self: *Fp2Mont, other: u8) void {
 /// is below 4p^2. The doubled imaginary product is below 2p^2. Both are
 /// within the `p * 2^256` bound of `FpMont.redcWide`.
 pub inline fn square(self: *const Fp2Mont) Fp2Mont {
+    if (!@inComptime() and @import("builtin").mode == .small) {
+        return squareSmall(self);
+    }
+    return squareBody(self);
+}
+
+noinline fn squareSmall(self: *const Fp2Mont) Fp2Mont {
+    return squareBody(self);
+}
+
+inline fn squareBody(self: *const Fp2Mont) Fp2Mont {
     const sum = self.u0.value +% self.u1.value;
     const difference = self.u0.value +% (FpMont.FP_MOD -% self.u1.value);
     return Fp2Mont{

@@ -57,6 +57,17 @@ pub fn redc(T: u256) u256 {
 }
 
 pub fn add(self: *const FpMont, other: *const FpMont) FpMont {
+    if (!@inComptime() and builtin.mode == .small) {
+        return addSmall(self, other);
+    }
+    return addBody(self, other);
+}
+
+noinline fn addSmall(self: *const FpMont, other: *const FpMont) FpMont {
+    return addBody(self, other);
+}
+
+inline fn addBody(self: *const FpMont, other: *const FpMont) FpMont {
     const sum = self.value +% other.value;
     const reduced = @subWithOverflow(sum, FP_MOD);
     return FpMont{
@@ -81,6 +92,17 @@ pub fn negAssign(self: *FpMont) void {
 }
 
 pub fn sub(self: *const FpMont, other: *const FpMont) FpMont {
+    if (!@inComptime() and builtin.mode == .small) {
+        return subSmall(self, other);
+    }
+    return subBody(self, other);
+}
+
+noinline fn subSmall(self: *const FpMont, other: *const FpMont) FpMont {
+    return subBody(self, other);
+}
+
+inline fn subBody(self: *const FpMont, other: *const FpMont) FpMont {
     const difference = @subWithOverflow(self.value, other.value);
     const mask: u256 = @bitCast(-@as(i256, difference[1]));
     return FpMont{
@@ -301,6 +323,17 @@ inline fn fpMontRedcWideArm64(out: *[4]u64, wide: *const [8]u64) void {
 /// Both operands must be below p. 4-limb CIOS (p < 2^254 avoids a fifth limb).
 /// Reference: https://eprint.iacr.org/2022/1400 (section 2.3.2).
 pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
+    if (!@inComptime() and builtin.mode == .small) {
+        return mulSmall(self, other);
+    }
+    return mulBody(self, other);
+}
+
+noinline fn mulSmall(self: *const FpMont, other: *const FpMont) FpMont {
+    return mulBody(self, other);
+}
+
+inline fn mulBody(self: *const FpMont, other: *const FpMont) FpMont {
     if (!@inComptime()) {
         if (comptime use_arm64_asm) {
             const a = toLimbs(self.value);
@@ -313,20 +346,38 @@ pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
     const a = toLimbs(self.value);
     const b = toLimbs(other.value);
     var t: Limbs = @splat(0);
-    inline for (0..4) |i| {
-        var product: u128 = @as(u128, a[0]) * b[i] + t[0];
-        var high: u64 = @truncate(product >> 64);
-        const factor: u64 = @as(u64, @truncate(product)) *% MINUS_P_INV_MOD_LIMB;
-        var reduced: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + @as(u64, @truncate(product));
-        var carry: u64 = @truncate(reduced >> 64);
-        inline for (1..4) |j| {
-            product = @as(u128, a[j]) * b[i] + t[j] + high;
-            high = @truncate(product >> 64);
-            reduced = @as(u128, factor) * FP_MOD_LIMBS[j] + @as(u64, @truncate(product)) + carry;
-            carry = @truncate(reduced >> 64);
-            t[j - 1] = @truncate(reduced);
+    if (comptime builtin.mode == .small) {
+        for (0..4) |i| {
+            var product: u128 = @as(u128, a[0]) * b[i] + t[0];
+            var high: u64 = @truncate(product >> 64);
+            const factor: u64 = @as(u64, @truncate(product)) *% MINUS_P_INV_MOD_LIMB;
+            var reduced: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + @as(u64, @truncate(product));
+            var carry: u64 = @truncate(reduced >> 64);
+            for (1..4) |j| {
+                product = @as(u128, a[j]) * b[i] + t[j] + high;
+                high = @truncate(product >> 64);
+                reduced = @as(u128, factor) * FP_MOD_LIMBS[j] + @as(u64, @truncate(product)) + carry;
+                carry = @truncate(reduced >> 64);
+                t[j - 1] = @truncate(reduced);
+            }
+            t[3] = high + carry;
         }
-        t[3] = high + carry;
+    } else {
+        inline for (0..4) |i| {
+            var product: u128 = @as(u128, a[0]) * b[i] + t[0];
+            var high: u64 = @truncate(product >> 64);
+            const factor: u64 = @as(u64, @truncate(product)) *% MINUS_P_INV_MOD_LIMB;
+            var reduced: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + @as(u64, @truncate(product));
+            var carry: u64 = @truncate(reduced >> 64);
+            inline for (1..4) |j| {
+                product = @as(u128, a[j]) * b[i] + t[j] + high;
+                high = @truncate(product >> 64);
+                reduced = @as(u128, factor) * FP_MOD_LIMBS[j] + @as(u64, @truncate(product)) + carry;
+                carry = @truncate(reduced >> 64);
+                t[j - 1] = @truncate(reduced);
+            }
+            t[3] = high + carry;
+        }
     }
     const c = fromLimbs(t);
     const reduced = @subWithOverflow(c, FP_MOD);
@@ -338,6 +389,13 @@ pub inline fn mul(self: *const FpMont, other: *const FpMont) FpMont {
 /// The unreduced 512-bit product of two 256-bit integers. Extension fields
 /// add and subtract these products and reduce the sums once with `redcWide`.
 pub inline fn mulWide(lhs: u256, rhs: u256) u512 {
+    if (!@inComptime() and builtin.mode == .small) {
+        return mulWideSmall(lhs, rhs);
+    }
+    return @as(u512, lhs) * rhs;
+}
+
+noinline fn mulWideSmall(lhs: u256, rhs: u256) u512 {
     return @as(u512, lhs) * rhs;
 }
 
@@ -358,6 +416,17 @@ pub fn subWide(lhs: u512, rhs: u512) u512 {
 ///
 /// `wide` must be below `p * 2^256`. Uses 4-limb CIOS reduction without `u576`.
 pub inline fn redcWide(wide: u512) u256 {
+    if (!@inComptime() and builtin.mode == .small) {
+        return redcWideSmall(wide);
+    }
+    return redcWideBody(wide);
+}
+
+noinline fn redcWideSmall(wide: u512) u256 {
+    return redcWideBody(wide);
+}
+
+inline fn redcWideBody(wide: u512) u256 {
     if (!@inComptime()) {
         if (comptime use_arm64_asm) {
             var limbs8: [8]u64 = undefined;
@@ -370,18 +439,34 @@ pub inline fn redcWide(wide: u512) u256 {
     var t: [8]u64 = undefined;
     inline for (0..8) |i| t[i] = @truncate(wide >> (64 * i));
     var carry_top: u64 = 0;
-    inline for (0..4) |i| {
-        const factor = t[i] *% MINUS_P_INV_MOD_LIMB;
-        const p0: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + t[i];
-        var carry: u64 = @truncate(p0 >> 64);
-        inline for (1..4) |j| {
-            const prod: u128 = @as(u128, factor) * FP_MOD_LIMBS[j] + t[i + j] + carry;
-            t[i + j] = @truncate(prod);
-            carry = @truncate(prod >> 64);
+    if (comptime builtin.mode == .small) {
+        for (0..4) |i| {
+            const factor = t[i] *% MINUS_P_INV_MOD_LIMB;
+            const p0: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + t[i];
+            var carry: u64 = @truncate(p0 >> 64);
+            for (1..4) |j| {
+                const prod: u128 = @as(u128, factor) * FP_MOD_LIMBS[j] + t[i + j] + carry;
+                t[i + j] = @truncate(prod);
+                carry = @truncate(prod >> 64);
+            }
+            const hi: u128 = @as(u128, t[i + 4]) + carry + carry_top;
+            t[i + 4] = @truncate(hi);
+            carry_top = @truncate(hi >> 64);
         }
-        const hi: u128 = @as(u128, t[i + 4]) + carry + carry_top;
-        t[i + 4] = @truncate(hi);
-        carry_top = @truncate(hi >> 64);
+    } else {
+        inline for (0..4) |i| {
+            const factor = t[i] *% MINUS_P_INV_MOD_LIMB;
+            const p0: u128 = @as(u128, factor) * FP_MOD_LIMBS[0] + t[i];
+            var carry: u64 = @truncate(p0 >> 64);
+            inline for (1..4) |j| {
+                const prod: u128 = @as(u128, factor) * FP_MOD_LIMBS[j] + t[i + j] + carry;
+                t[i + j] = @truncate(prod);
+                carry = @truncate(prod >> 64);
+            }
+            const hi: u128 = @as(u128, t[i + 4]) + carry + carry_top;
+            t[i + 4] = @truncate(hi);
+            carry_top = @truncate(hi >> 64);
+        }
     }
     const quotient = fromLimbs(.{ t[4], t[5], t[6], t[7] });
     const reduced = @subWithOverflow(quotient, FP_MOD);
