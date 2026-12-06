@@ -4,10 +4,14 @@ pub const evm_profiles = @import("evm_profiles.zig");
 pub const tx_types = @import("tx_types.zig");
 pub const host_common = @import("host_common.zig");
 pub const polygon = @import("polygon/host.zig");
+pub const hyperevm = @import("hyperevm/host.zig");
+const hyperevm_e2e = @import("hyperevm/host_e2e.zig");
 
 test {
     _ = evm_profiles;
     _ = tx_types;
     _ = host_common;
     _ = polygon;
+    _ = hyperevm;
+    _ = hyperevm_e2e;
 }

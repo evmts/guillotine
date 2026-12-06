@@ -187,6 +187,13 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "chain_polygon_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonEip1559Invariants },
     .{ .name = "chain_polygon_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonFeeSettlementConservation },
     .{ .name = "chain_polygon_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHostAndProfileDifferential },
+    // HyperEVM (Hyperliquid) targets
+    .{ .name = "chain_hyperevm_dual_block", .weight = 5, .max_len = 32, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmDualBlockAndSchedule },
+    .{ .name = "chain_hyperevm_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmEip1559Invariants },
+    .{ .name = "chain_hyperevm_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmFeeSettlementConservation },
+    .{ .name = "chain_hyperevm_core_writer", .weight = 6, .max_len = 256, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmCoreWriterCodec },
+    .{ .name = "chain_hyperevm_read_precompiles", .weight = 6, .max_len = 128, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmReadPrecompiles },
+    .{ .name = "chain_hyperevm_host_diff", .weight = 8, .max_len = 64, .func = chains_fuzz.hyperevm_fuzz.fuzzHyperEvmHostAndProfileDifferential },
 };
 
 const MAX_BUF_LEN: usize = 1024;

@@ -26,3 +26,17 @@ zig build bench-chain-polygon -- --json
 zig build bench-chain-polygon-bridge -Dcpu=native
 RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/polygon/compare/Cargo.toml
 ```
+
+## HyperEVM (Hyperliquid, `999`)
+
+```sh
+# 1. Run Guillotine multi-config sweep on HyperEVM (ReleaseFast, 11 workloads x 7 profiles)
+zig build bench-chain-hyperevm
+zig build bench-chain-hyperevm -- --json
+
+# 2. Build C-ABI bridge and run head-to-head Guillotine vs revm (HyperEVM rules on both sides)
+zig build bench-chain-hyperevm-bridge -Dcpu=native
+RUSTFLAGS="-C target-cpu=native" cargo run --release --manifest-path bench/chains/hyperevm/compare/Cargo.toml
+```
+
+The comparator configures `revm` with the HyperEVM rule set (Cancun, zero-address beneficiary, MRB precompile multipliers with Osaka ModExp, HyperCore read precompiles at `1000 + 33 * (input_len + output_len)` gas) and the deployed CoreWriter and HYPE bridge bytecode.

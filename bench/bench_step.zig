@@ -368,6 +368,51 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) poly_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const poly_bridge_step = b.step("bench-chain-polygon-bridge", "Build libguillotine_polygon_bench shared library for cross-EVM comparison");
     poly_bridge_step.dependOn(&b.addInstallArtifact(poly_bridge_lib, .{}).step);
+    const hyper_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/hyperevm/bench_hyperevm.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    hyper_bench_mod.addImport("evm", evm);
+    hyper_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        hyper_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const hyper_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-hyperevm",
+        .root_module = hyper_bench_mod,
+        .use_llvm = true,
+    });
+    hyper_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) hyper_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const hyper_bench_run = b.addRunArtifact(hyper_bench_exe);
+    hyper_bench_run.setCwd(repository);
+    hyper_bench_run.has_side_effects = true;
+    hyper_bench_run.addPassthruArgs();
+    const hyper_bench_step = b.step("bench-chain-hyperevm", "Run HyperEVM (Hyperliquid) multi-config benchmark (ReleaseFast)");
+    hyper_bench_step.dependOn(&hyper_bench_run.step);
+    chains_bench_step.dependOn(&hyper_bench_run.step);
+
+    const hyper_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/hyperevm/guillotine_hyperevm_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    hyper_bridge_mod.addImport("evm", evm);
+    hyper_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        hyper_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const hyper_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_hyperevm_bench",
+        .linkage = .dynamic,
+        .root_module = hyper_bridge_mod,
+        .use_llvm = true,
+    });
+    hyper_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) hyper_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const hyper_bridge_step = b.step("bench-chain-hyperevm-bridge", "Build libguillotine_hyperevm_bench shared library for cross-EVM comparison");
+    hyper_bridge_step.dependOn(&b.addInstallArtifact(hyper_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

@@ -10,6 +10,7 @@ const chains = @import("evm").chains;
 pub const chain_spec = chains.chain_spec;
 pub const registry = chains.registry;
 pub const polygon = chains.polygon;
+pub const hyperevm = chains.hyperevm;
 pub const ChainId = chains.ChainId;
 pub const ChainSpec = chains.ChainSpec;
 pub const ChainFamily = chains.ChainFamily;
@@ -21,6 +22,7 @@ pub const hosts = @import("chains/host_root.zig");
 pub const evm_profiles = hosts.evm_profiles;
 pub const host_common = hosts.host_common;
 pub const PolygonHost = hosts.polygon.PolygonHost;
+pub const HyperEvmHost = hosts.hyperevm.HyperEvmHost;
 
 test {
     _ = hosts;
@@ -31,4 +33,12 @@ test "chains_package re-exports registry, evm_profiles, and PolygonHost" {
     const cfg = comptime evm_profiles.buildEvmConfig(polygon.MAINNET_SPEC, .optimized);
     try std.testing.expectEqual(@as(u32, 32_768), cfg.max_bytecode_size);
     try std.testing.expectEqual(@as(u64, 60_000_000), cfg.block_gas_limit);
+}
+
+test "chains_package re-exports HyperEvmHost and the HyperEvm chain spec" {
+    const std = @import("std");
+    const cfg = comptime evm_profiles.buildEvmConfig(hyperevm.MAINNET_SPEC, .optimized);
+    try std.testing.expectEqual(@as(u64, 30_000_000), cfg.block_gas_limit);
+    try std.testing.expectEqual(@as(usize, 28), cfg.precompile_overrides.len);
+    try std.testing.expect(@hasDecl(HyperEvmHost(.mainnet, .V2, .optimized), "Spec"));
 }

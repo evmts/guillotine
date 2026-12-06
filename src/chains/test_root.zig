@@ -11,6 +11,18 @@ comptime {
     _ = @import("polygon/fees.zig");
     _ = @import("polygon/precompiles.zig");
     _ = @import("polygon/config.zig");
+    _ = @import("hyperevm/mod.zig");
+    _ = @import("hyperevm/hardforks.zig");
+    _ = @import("hyperevm/dual_block.zig");
+    _ = @import("hyperevm/eip1559.zig");
+    _ = @import("hyperevm/fees.zig");
+    _ = @import("hyperevm/system_contracts.zig");
+    _ = @import("hyperevm/core_writer.zig");
+    _ = @import("hyperevm/core_state.zig");
+    _ = @import("hyperevm/read_abi.zig");
+    _ = @import("hyperevm/read_precompiles.zig");
+    _ = @import("hyperevm/precompiles.zig");
+    _ = @import("hyperevm/config.zig");
 }
 
 test {

@@ -3,6 +3,7 @@
 pub const chain_spec = @import("chain_spec.zig");
 pub const registry = @import("registry.zig");
 pub const polygon = @import("polygon/mod.zig");
+pub const hyperevm = @import("hyperevm/mod.zig");
 
 pub const ChainId = registry.ChainId;
 pub const ChainSpec = chain_spec.ChainSpec;
@@ -15,4 +16,10 @@ test "chains mod exports registry and polygon" {
     const std = @import("std");
     try std.testing.expectEqual(@as(u64, 137), polygon.MAINNET_SPEC.chain_id);
     try std.testing.expectEqual(ChainId.polygon, ChainId.fromNumericId(137).?);
+}
+
+test "chains mod exports HyperEvm" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u64, 999), hyperevm.MAINNET_SPEC.chain_id);
+    try std.testing.expectEqual(ChainId.hyperevm, ChainId.fromNumericId(999).?);
 }

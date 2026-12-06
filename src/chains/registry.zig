@@ -8,6 +8,7 @@
 const std = @import("std");
 const chain_spec = @import("chain_spec.zig");
 const polygon = @import("polygon/mod.zig");
+const hyperevm = @import("hyperevm/mod.zig");
 
 pub const ChainSpec = chain_spec.ChainSpec;
 
@@ -20,6 +21,8 @@ pub const ChainId = enum {
     arbitrum_nova,
     polygon,
     polygon_amoy,
+    hyperevm,
+    hyperevm_testnet,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -29,6 +32,8 @@ pub const ChainId = enum {
         .arbitrum_nova,
         .polygon,
         .polygon_amoy,
+        .hyperevm,
+        .hyperevm_testnet,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -40,6 +45,8 @@ pub const ChainId = enum {
             .arbitrum_nova => 42_170,
             .polygon => 137,
             .polygon_amoy => 80_002,
+            .hyperevm => 999,
+            .hyperevm_testnet => 998,
         };
     }
 
@@ -52,6 +59,8 @@ pub const ChainId = enum {
             42_170 => .arbitrum_nova,
             137 => .polygon,
             80_002 => .polygon_amoy,
+            999 => .hyperevm,
+            998 => .hyperevm_testnet,
             else => null,
         };
     }
@@ -65,6 +74,8 @@ pub const ChainId = enum {
             .arbitrum_nova => "arbitrum-nova",
             .polygon => "polygon",
             .polygon_amoy => "polygon-amoy",
+            .hyperevm => "hyperevm",
+            .hyperevm_testnet => "hyperevm-testnet",
         };
     }
 };
@@ -175,6 +186,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .arbitrum_nova => ARBITRUM_NOVA_SPEC,
         .polygon => polygon.MAINNET_SPEC,
         .polygon_amoy => polygon.AMOY_SPEC,
+        .hyperevm => hyperevm.MAINNET_SPEC,
+        .hyperevm_testnet => hyperevm.TESTNET_SPEC,
     };
 }
 

@@ -9,6 +9,7 @@ First-class multi-chain EVM specifications, comptime-optimized `EvmConfig` profi
 - **`evm_profiles.zig`** — Comptime `EvmConfig` builder & optimizer (`buildEvmConfig`, `EvmFor`) owned by the `chains` package module (`src/chains_package.zig`). Tailors hardfork, EIP overrides, bytecode/initcode limits, block gas limit, memory limit, system-contract flags, disabled precompiles, dispatch cache, Keccak cache, and JIT thresholds per chain and profile.
 - **`host_common.zig`** — Shared L1/sidechain transaction execution host driving real Guillotine `Evm` instances with O(1) `Database` snapshots, EIP-2930/EIP-7702 intrinsic gas & authorization lists, EIP-7623 calldata floors, EIP-7825 gas caps, configurable base-fee sinks (burn or fee collector contract), and strict wei conservation.
 - **`polygon/`** — Reference pattern implementation for **Polygon PoS** (`137` mainnet, `80002` Amoy), pinned to `0xPolygon/bor`.
+- **`hyperevm/`** — **HyperEVM / Hyperliquid** (`999` mainnet, `998` testnet): dual small/big blocks, burned base and priority fees, MRB precompile repricing, HyperCore read precompiles, and the CoreWriter system contract, pinned to the Hyperliquid docs, `nanoreth`, and live mainnet measurements.
 
 ## Verification
 
