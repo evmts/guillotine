@@ -46,6 +46,7 @@ fn adaptPrecompile(
                 => return PrecompileOutput{ .output = &.{}, .gas_used = gas_limit, .success = false },
                 else => return err,
             };
+            evm.invariant.assert(result.gas_used <= gas_limit, "chains.adaptPrecompile: gas_used exceeds gas_limit");
             return PrecompileOutput{
                 .output = result.output,
                 .gas_used = result.gas_used,

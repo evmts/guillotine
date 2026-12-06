@@ -33,6 +33,7 @@ const analysis = @import("analysis.zig");
 const template = @import("template.zig");
 const lower = @import("x86_64_lower.zig");
 const x86_64_fast = @import("x86_64_fast.zig");
+const invariant = @import("invariant.zig");
 
 const ExitCode = root.ExitCode;
 const Emitter = x86.Emitter;
@@ -296,16 +297,20 @@ pub const Codegen = struct {
     }
 
     pub fn bind(self: *Codegen, label: Label) void {
+        invariant.assert(label < self.labels.items.len, "x86_64 codegen bind: label out of range");
+        invariant.assert(self.labels.items[label] == unbound, "x86_64 codegen bind: label bound twice");
         self.labels.items[label] = self.e.offset();
     }
 
     pub fn jmp(self: *Codegen, label: Label) Error!void {
+        invariant.assert(label < self.labels.items.len, "x86_64 codegen jmp: label out of range");
         if (label < fixed_labels) self.used_exits |= @as(u16, 1) << @intCast(label);
         const at = try self.e.jmpPlaceholder();
         try self.fixups.append(self.allocator, .{ .at = at, .label = label });
     }
 
     pub fn jcc(self: *Codegen, cond: x86.Cond, label: Label) Error!void {
+        invariant.assert(label < self.labels.items.len, "x86_64 codegen jcc: label out of range");
         if (label < fixed_labels) self.used_exits |= @as(u16, 1) << @intCast(label);
         const at = try self.e.jccPlaceholder(cond);
         try self.fixups.append(self.allocator, .{ .at = at, .label = label });

@@ -12,6 +12,7 @@ const options_mod = @import("options.zig");
 const host_trampolines = @import("host_trampolines.zig");
 const template = @import("template.zig");
 const jump_scan = @import("jump_scan.zig");
+const invariant = @import("invariant.zig");
 
 const Options = options_mod.Options;
 
@@ -493,6 +494,7 @@ pub const Analysis = struct {
         if (target >= self.table_len) return null;
         const pc: u16 = @intCast(target);
         if (self.dest_map.len > 0) {
+            invariant.assert(pc < self.dest_map.len, "Analysis destBlock: pc exceeds dest_map");
             const idx = self.dest_map[pc];
             return if (idx == no_block) null else idx;
         }
@@ -552,7 +554,9 @@ fn markLoop(out: *Analysis, open: *Open, target: u256) void {
     }
     const index = out.destBlock(target) orelse return;
     const header = &out.blocks.items[index];
+    invariant.assert(header.is_dest, "analysis markLoop: loop header is not a JUMPDEST");
     header.carry = carryOf(header.min_stack);
+    invariant.assert(header.carry <= header.min_stack, "analysis markLoop: carry exceeds min_stack");
     if (header.carry > 0) header.is_cold = false;
 }
 

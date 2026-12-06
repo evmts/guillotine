@@ -51,7 +51,9 @@ fn hasNonEmptyCode(acc: Account) bool {
 pub fn creditAccount(db: *Database, addr: Address, amount: u256) !void {
     if (amount == 0) return;
     var acc = (try db.get_account(addr.bytes)) orelse Account.zero();
+    const before = acc.balance;
     acc.balance = std.math.add(u256, acc.balance, amount) catch return error.BalanceOverflow;
+    evm.invariant.assert(acc.balance > before, "ChainHost.creditAccount: balance did not increase");
     try db.set_account(addr.bytes, acc);
 }
 
@@ -312,6 +314,10 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 return error.FrameSnapshotImbalance;
             }
             if (res.gas_left > gas_budget) return error.GasAccountingMismatch;
+            evm.invariant.assert(
+                self.database.snapshot_depth() == depth and res.gas_left <= gas_budget,
+                "ChainHost.runFrameChecked: post-frame depth or gas invariant violated",
+            );
             return res;
         }
 
@@ -336,6 +342,10 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             if (comptime @hasDecl(Hooks, "beforeSettlement")) {
                 if (succeeded) try Hooks.beforeSettlement(self, tx, output);
             }
+            evm.invariant.assert(
+                settlement.gas_billed <= tx.gas_limit,
+                "ChainHost.settleFeesAndPrune: gas_billed exceeds tx.gas_limit",
+            );
             try creditAccount(self.database, tx.sender, settlement.sender_refund);
             const fee_recipient = self.block.fee_recipient_override orelse
                 spec.priority_fee_collector orelse

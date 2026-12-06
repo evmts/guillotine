@@ -3,6 +3,7 @@
 //! Mirrors base/base `crates/common/precompiles/src/common` and needlefish `native_b20.zig`.
 
 const std = @import("std");
+const invariant = @import("../../invariant.zig");
 const ctx_mod = @import("context.zig");
 const policy = @import("policy.zig");
 const Context = ctx_mod.Context;
@@ -132,6 +133,7 @@ pub fn isZero(account: [20]u8) bool {
 }
 
 pub fn revertWords(context: *Context, selector: [4]u8, words: []const [32]u8) error{Revert} {
+    invariant.assert(words.len <= 3, "b20_core.revertWords: words.len exceeds 3-word buffer");
     var buffer: [4 + 32 * 3]u8 = undefined;
     buffer[0..4].* = selector;
     const count: usize = @min(words.len, 3);
@@ -182,6 +184,7 @@ pub fn roleMemberCount(context: *Context, role: u256) Error!u256 {
 
 pub fn policyId(context: *Context, scope: PolicyScope) Error!u64 {
     const lane = scope.lane();
+    invariant.assert(lane.shift <= 192, "b20_core.policyId: shift exceeds 192 bits");
     return @truncate(try context.sload(lane.slot) >> lane.shift);
 }
 

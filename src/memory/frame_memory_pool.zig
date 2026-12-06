@@ -29,6 +29,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("../log.zig");
+const invariant = @import("../internal/invariant.zig");
 pub const Reservation = @import("reservation.zig").Reservation;
 
 pub fn FrameMemoryPool(comptime memory_limit: usize) type {
@@ -99,6 +100,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
         /// Unmap the free buffer at `index`. Moves the last buffer into its place, so
         /// `index` must be at least `in_use`.
         fn destroyAt(self: *Self, index: usize) void {
+            invariant.assert(index >= self.in_use and index < self.buffers.items.len, "destroyAt: index not free");
             const slot = self.buffers.items[index];
             const last = self.buffers.items.len - 1;
             self.buffers.items[index] = self.buffers.items[last];
@@ -116,6 +118,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
         /// Keeps it for reuse when the pool has room and the frame did not overshoot
         /// the nested retention limit; otherwise unmaps it immediately.
         pub fn adopt(self: *Self, reservation: Reservation, touched: usize, nested: bool) void {
+            invariant.assert(self.in_use <= self.buffers.items.len, "FrameMemoryPool.adopt: in_use exceeds buffers");
             var owned = reservation;
             if ((nested and touched > nested_retain_limit) or (self.buffers.items.len - self.in_use >= max_retained_buffers)) {
                 owned.unmap();
@@ -132,6 +135,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
             owned.list.items.len = 0;
             slot.* = .{ .reservation = owned, .dirty = touched, .recent = touched };
             self.buffers.appendAssumeCapacity(slot);
+            invariant.assert(self.buffers.items.len - self.in_use <= max_retained_buffers, "adopt: free > max");
         }
 
         /// Take an empty buffer that can grow in place to the whole memory limit.
@@ -147,6 +151,8 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
             const slot = self.buffers.items[self.in_use];
             self.in_use += 1;
             slot.reservation.list.items.len = 0;
+            invariant.assert(self.in_use <= self.buffers.items.len, "FrameMemoryPool.acquire: in_use exceeds buffers");
+            invariant.assert(slot.reservation.reserved == reserve, "FrameMemoryPool.acquire: reserve mismatch");
             return &slot.reservation.list;
         }
 
@@ -178,6 +184,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
                     // index 0 here, because more than one buffer is free.
                     self.destroyAt(self.buffers.items.len - 1);
                 }
+                invariant.assert(self.buffers.items.len - self.in_use <= max_retained_buffers, "release: free > max");
                 return true;
             }
             return false;
@@ -196,6 +203,7 @@ pub fn FrameMemoryPool(comptime memory_limit: usize) type {
         /// more than `nested_retain_limit` are unmapped. Live buffers are never
         /// touched.
         pub fn trim(self: *Self) void {
+            invariant.assert(self.in_use <= self.buffers.items.len, "FrameMemoryPool.trim: in_use exceeds buffers");
             var index = self.buffers.items.len;
             while (index > self.in_use) {
                 index -= 1;

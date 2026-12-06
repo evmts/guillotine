@@ -48,6 +48,7 @@ const vstack = @import("vstack.zig");
 const fast_paths = @import("fast_paths.zig");
 const ops = @import("ops.zig");
 const arm64_fast = @import("arm64_fast.zig");
+const invariant = @import("invariant.zig");
 
 const ExitCode = root.ExitCode;
 const Emitter = a64.Emitter;
@@ -235,10 +236,13 @@ pub const Codegen = struct {
     }
 
     pub fn bind(self: *Codegen, label: Label) void {
+        invariant.assert(label < self.labels.items.len, "arm64 codegen bind: label out of range");
+        invariant.assert(self.labels.items[label] == unbound, "arm64 codegen bind: label bound twice");
         self.labels.items[label] = self.e.offset();
     }
 
     fn fixup(self: *Codegen, label: Label, kind: a64.FixupKind) Error!void {
+        invariant.assert(label < self.labels.items.len, "arm64 codegen fixup: label out of range");
         if (label < fixed_labels) self.used_exits |= @as(u16, 1) << @intCast(label);
         try self.fixups.append(self.allocator, .{ .at = self.e.offset(), .label = label, .kind = kind });
     }

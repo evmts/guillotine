@@ -25,6 +25,7 @@
 //! for the access list, the journal and the store.
 
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const slot_hash = @import("slot_hash.zig");
 const slot_key = @import("slot_key.zig");
 
@@ -106,6 +107,8 @@ pub const SlotStore = struct {
             const keys = try entry.value_ptr.keys.clone(self.allocator);
             copy.index.putAssumeCapacity(entry.key_ptr.*, .{ .keys = keys, .non_zero = entry.value_ptr.non_zero });
         }
+        invariant.assert(copy.slots.count() == self.slots.count(), "SlotStore.clone: slot count mismatch");
+        invariant.assert(copy.index.count() == self.index.count(), "SlotStore.clone: index count mismatch");
         return copy;
     }
 
@@ -118,6 +121,7 @@ pub const SlotStore = struct {
         self.last_index_account = null;
         self.index.clearRetainingCapacity();
         self.dirty = false;
+        invariant.assert(self.slots.count() == 0 and self.index.count() == 0, "SlotStore.clear: maps not empty");
     }
 
     /// The value held for `key`, or null when the store has no entry for it.
@@ -183,6 +187,7 @@ pub const SlotStore = struct {
     /// Number of slots held for `address` whose value is not zero.
     pub fn nonZeroCount(self: *const SlotStore, address: [20]u8) usize {
         const account = self.findAccountIndexConst(address) orelse return 0;
+        invariant.assert(account.non_zero <= account.keys.items.len, "SlotStore.nonZeroCount: non_zero > keys.len");
         return account.non_zero;
     }
 

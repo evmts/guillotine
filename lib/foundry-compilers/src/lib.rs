@@ -90,6 +90,73 @@ impl Default for CompilerSettings {
     }
 }
 
+struct ParsedSettings {
+    optimizer_enabled: bool,
+    optimizer_runs: u32,
+    evm_version: Option<String>,
+    remappings: Vec<String>,
+    output_abi: bool,
+    output_bytecode: bool,
+    output_deployed_bytecode: bool,
+    output_ast: bool,
+}
+
+impl ParsedSettings {
+    /// Parse a validated non-null C `CompilerSettings` pointer into owned safe Rust data.
+    ///
+    /// # Safety
+    /// `settings` must be a valid, non-null pointer to `CompilerSettings`. If `evm_version`
+    /// is non-null, it must point to a valid NUL-terminated C string. If `remappings` is
+    /// non-null, it must point to a NULL-terminated array of valid NUL-terminated C strings.
+    unsafe fn from_raw(
+        settings: *const CompilerSettings,
+    ) -> Result<Self, (FoundryErrorCode, String)> {
+        let raw = &*settings;
+
+        let evm_version = if raw.evm_version.is_null() {
+            None
+        } else {
+            let s = CStr::from_ptr(raw.evm_version).to_str().map_err(|_| {
+                (
+                    FoundryErrorCode::InvalidInput,
+                    "Invalid EVM version encoding".to_string(),
+                )
+            })?;
+            Some(s.to_owned())
+        };
+
+        let mut remappings = Vec::new();
+        if !raw.remappings.is_null() {
+            let mut i = 0;
+            loop {
+                let remapping_ptr = *raw.remappings.add(i);
+                if remapping_ptr.is_null() {
+                    break;
+                }
+                let remapping = CStr::from_ptr(remapping_ptr).to_str().map_err(|_| {
+                    (
+                        FoundryErrorCode::InvalidInput,
+                        "Invalid remapping encoding".to_string(),
+                    )
+                })?;
+                remappings.push(remapping.to_owned());
+                i += 1;
+            }
+        }
+
+        Ok(Self {
+            optimizer_enabled: raw.optimizer_enabled,
+            optimizer_runs: raw.optimizer_runs,
+            evm_version,
+            remappings,
+            output_abi: raw.output_abi,
+            output_bytecode: raw.output_bytecode,
+            output_deployed_bytecode: raw.output_deployed_bytecode,
+            output_ast: raw.output_ast,
+        })
+    }
+}
+
 /// Compiled contract data
 #[repr(C)]
 pub struct CompiledContract {
@@ -148,15 +215,9 @@ pub unsafe extern "C" fn foundry_get_error_code(error: *const FoundryError) -> i
     (*error).code
 }
 
-unsafe fn write_out<T>(slot: *mut *mut T, value: *mut T) {
+unsafe fn write_out<T>(slot: *mut *mut T, value: impl FnOnce() -> *mut T) {
     if !slot.is_null() {
-        *slot = value;
-    }
-}
-
-unsafe fn write_error(slot: *mut *mut FoundryError, code: FoundryErrorCode, message: String) {
-    if !slot.is_null() {
-        *slot = FoundryError::new(code, message);
+        *slot = value();
     }
 }
 
@@ -168,32 +229,42 @@ pub unsafe extern "C" fn foundry_compile_file(
     out_result: *mut *mut CompilationResult,
     out_error: *mut *mut FoundryError,
 ) -> i32 {
-    write_out(out_error, ptr::null_mut());
-    write_out(out_result, ptr::null_mut());
+    write_out(out_error, ptr::null_mut);
+    write_out(out_result, ptr::null_mut);
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if file_path.is_null() || settings.is_null() || out_result.is_null() {
-            write_error(
-                out_error,
-                FoundryErrorCode::InvalidInput,
-                "Invalid input parameters".to_string(),
-            );
+            write_out(out_error, || {
+                FoundryError::new(
+                    FoundryErrorCode::InvalidInput,
+                    "Invalid input parameters".to_string(),
+                )
+            });
             return 0;
         }
 
         let file_path_str = match CStr::from_ptr(file_path).to_str() {
             Ok(s) => s,
             Err(_) => {
-                write_error(
-                    out_error,
-                    FoundryErrorCode::InvalidInput,
-                    "Invalid file path encoding".to_string(),
-                );
+                write_out(out_error, || {
+                    FoundryError::new(
+                        FoundryErrorCode::InvalidInput,
+                        "Invalid file path encoding".to_string(),
+                    )
+                });
                 return 0;
             }
         };
 
-        match build_and_compile_file(file_path_str, &*settings) {
+        let parsed_settings = match ParsedSettings::from_raw(settings) {
+            Ok(parsed) => parsed,
+            Err((code, message)) => {
+                write_out(out_error, || FoundryError::new(code, message));
+                return 0;
+            }
+        };
+
+        match build_and_compile_file(file_path_str, &parsed_settings) {
             Ok(compilation_result) => {
                 *out_result = Box::into_raw(Box::new(compilation_result));
                 1
@@ -213,11 +284,12 @@ pub unsafe extern "C" fn foundry_compile_file(
         Ok(rc) => rc,
         Err(payload) => {
             std::mem::forget(payload);
-            write_error(
-                out_error,
-                FoundryErrorCode::Unknown,
-                "Internal panic during compilation".to_string(),
-            );
+            write_out(out_error, || {
+                FoundryError::new(
+                    FoundryErrorCode::Unknown,
+                    "Internal panic during compilation".to_string(),
+                )
+            });
             0
         }
     }
@@ -232,8 +304,8 @@ pub unsafe extern "C" fn foundry_compile_source(
     out_result: *mut *mut CompilationResult,
     out_error: *mut *mut FoundryError,
 ) -> i32 {
-    write_out(out_error, ptr::null_mut());
-    write_out(out_result, ptr::null_mut());
+    write_out(out_error, ptr::null_mut);
+    write_out(out_result, ptr::null_mut);
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if source_name.is_null()
@@ -241,22 +313,24 @@ pub unsafe extern "C" fn foundry_compile_source(
             || settings.is_null()
             || out_result.is_null()
         {
-            write_error(
-                out_error,
-                FoundryErrorCode::InvalidInput,
-                "Invalid input parameters".to_string(),
-            );
+            write_out(out_error, || {
+                FoundryError::new(
+                    FoundryErrorCode::InvalidInput,
+                    "Invalid input parameters".to_string(),
+                )
+            });
             return 0;
         }
 
         let name = match CStr::from_ptr(source_name).to_str() {
             Ok(s) => s,
             Err(_) => {
-                write_error(
-                    out_error,
-                    FoundryErrorCode::InvalidInput,
-                    "Invalid source name encoding".to_string(),
-                );
+                write_out(out_error, || {
+                    FoundryError::new(
+                        FoundryErrorCode::InvalidInput,
+                        "Invalid source name encoding".to_string(),
+                    )
+                });
                 return 0;
             }
         };
@@ -264,16 +338,25 @@ pub unsafe extern "C" fn foundry_compile_source(
         let content = match CStr::from_ptr(source_content).to_str() {
             Ok(s) => s,
             Err(_) => {
-                write_error(
-                    out_error,
-                    FoundryErrorCode::InvalidInput,
-                    "Invalid source content encoding".to_string(),
-                );
+                write_out(out_error, || {
+                    FoundryError::new(
+                        FoundryErrorCode::InvalidInput,
+                        "Invalid source content encoding".to_string(),
+                    )
+                });
                 return 0;
             }
         };
 
-        match build_and_compile_source(name, content, &*settings) {
+        let parsed_settings = match ParsedSettings::from_raw(settings) {
+            Ok(parsed) => parsed,
+            Err((code, message)) => {
+                write_out(out_error, || FoundryError::new(code, message));
+                return 0;
+            }
+        };
+
+        match build_and_compile_source(name, content, &parsed_settings) {
             Ok(compilation_result) => {
                 *out_result = Box::into_raw(Box::new(compilation_result));
                 1
@@ -293,11 +376,12 @@ pub unsafe extern "C" fn foundry_compile_source(
         Ok(rc) => rc,
         Err(payload) => {
             std::mem::forget(payload);
-            write_error(
-                out_error,
-                FoundryErrorCode::Unknown,
-                "Internal panic during compilation".to_string(),
-            );
+            write_out(out_error, || {
+                FoundryError::new(
+                    FoundryErrorCode::Unknown,
+                    "Internal panic during compilation".to_string(),
+                )
+            });
             0
         }
     }
@@ -309,26 +393,28 @@ pub unsafe extern "C" fn foundry_install_solc_version(
     version_str: *const c_char,
     out_error: *mut *mut FoundryError,
 ) -> i32 {
-    write_out(out_error, ptr::null_mut());
+    write_out(out_error, ptr::null_mut);
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if version_str.is_null() {
-            write_error(
-                out_error,
-                FoundryErrorCode::InvalidInput,
-                "Version string is null".to_string(),
-            );
+            write_out(out_error, || {
+                FoundryError::new(
+                    FoundryErrorCode::InvalidInput,
+                    "Version string is null".to_string(),
+                )
+            });
             return 0;
         }
 
         let version = match CStr::from_ptr(version_str).to_str() {
             Ok(s) => s,
             Err(_) => {
-                write_error(
-                    out_error,
-                    FoundryErrorCode::InvalidInput,
-                    "Invalid version string encoding".to_string(),
-                );
+                write_out(out_error, || {
+                    FoundryError::new(
+                        FoundryErrorCode::InvalidInput,
+                        "Invalid version string encoding".to_string(),
+                    )
+                });
                 return 0;
             }
         };
@@ -337,20 +423,22 @@ pub unsafe extern "C" fn foundry_install_solc_version(
             Ok(ver) => match Solc::find_or_install(&ver) {
                 Ok(_) => 1,
                 Err(e) => {
-                    write_error(
-                        out_error,
-                        FoundryErrorCode::VersionError,
-                        format!("Failed to install solc version {}: {}", version, e),
-                    );
+                    write_out(out_error, || {
+                        FoundryError::new(
+                            FoundryErrorCode::VersionError,
+                            format!("Failed to install solc version {}: {}", version, e),
+                        )
+                    });
                     0
                 }
             },
             Err(e) => {
-                write_error(
-                    out_error,
-                    FoundryErrorCode::VersionError,
-                    format!("Invalid version string '{}': {}", version, e),
-                );
+                write_out(out_error, || {
+                    FoundryError::new(
+                        FoundryErrorCode::VersionError,
+                        format!("Invalid version string '{}': {}", version, e),
+                    )
+                });
                 0
             }
         }
@@ -360,11 +448,12 @@ pub unsafe extern "C" fn foundry_install_solc_version(
         Ok(rc) => rc,
         Err(payload) => {
             std::mem::forget(payload);
-            write_error(
-                out_error,
-                FoundryErrorCode::Unknown,
-                "Internal panic during version install".to_string(),
-            );
+            write_out(out_error, || {
+                FoundryError::new(
+                    FoundryErrorCode::Unknown,
+                    "Internal panic during version install".to_string(),
+                )
+            });
             0
         }
     }
@@ -434,7 +523,7 @@ pub unsafe extern "C" fn foundry_clear_cache(
     cache_path: *const c_char,
     out_error: *mut *mut FoundryError,
 ) -> i32 {
-    write_out(out_error, ptr::null_mut());
+    write_out(out_error, ptr::null_mut);
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let cache_path_str = if cache_path.is_null() {
@@ -443,11 +532,12 @@ pub unsafe extern "C" fn foundry_clear_cache(
             match CStr::from_ptr(cache_path).to_str() {
                 Ok(s) => s,
                 Err(_) => {
-                    write_error(
-                        out_error,
-                        FoundryErrorCode::InvalidInput,
-                        "Invalid cache path encoding".to_string(),
-                    );
+                    write_out(out_error, || {
+                        FoundryError::new(
+                            FoundryErrorCode::InvalidInput,
+                            "Invalid cache path encoding".to_string(),
+                        )
+                    });
                     return 0;
                 }
             }
@@ -457,11 +547,12 @@ pub unsafe extern "C" fn foundry_clear_cache(
             Ok(_) => 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
             Err(e) => {
-                write_error(
-                    out_error,
-                    FoundryErrorCode::IoError,
-                    format!("Failed to clear cache: {}", e),
-                );
+                write_out(out_error, || {
+                    FoundryError::new(
+                        FoundryErrorCode::IoError,
+                        format!("Failed to clear cache: {}", e),
+                    )
+                });
                 0
             }
         }
@@ -471,11 +562,12 @@ pub unsafe extern "C" fn foundry_clear_cache(
         Ok(rc) => rc,
         Err(payload) => {
             std::mem::forget(payload);
-            write_error(
-                out_error,
-                FoundryErrorCode::Unknown,
-                "Internal panic during cache clear".to_string(),
-            );
+            write_out(out_error, || {
+                FoundryError::new(
+                    FoundryErrorCode::Unknown,
+                    "Internal panic during cache clear".to_string(),
+                )
+            });
             0
         }
     }
@@ -485,7 +577,7 @@ pub unsafe extern "C" fn foundry_clear_cache(
 
 fn build_and_compile_file(
     file_path: &str,
-    settings: &CompilerSettings,
+    settings: &ParsedSettings,
 ) -> Result<CompilationResult, *mut FoundryError> {
     let parent = Path::new(file_path).parent().unwrap_or(Path::new("."));
 
@@ -501,7 +593,7 @@ fn build_and_compile_file(
 
     // Apply settings to builder
     let mut solc_settings = Settings::default();
-    apply_settings_to_solc(&mut solc_settings, settings)?;
+    apply_settings_to_solc(&mut solc_settings, settings);
 
     let project = builder.build(MultiCompiler::default()).map_err(|e| {
         FoundryError::new(
@@ -523,7 +615,7 @@ fn build_and_compile_file(
 fn build_and_compile_source(
     name: &str,
     content: &str,
-    settings: &CompilerSettings,
+    settings: &ParsedSettings,
 ) -> Result<CompilationResult, *mut FoundryError> {
     let mut sources = Sources::new();
     sources.insert(name.into(), Source::new(content));
@@ -547,7 +639,7 @@ fn build_and_compile_source(
 
     // Apply settings to builder
     let mut solc_settings = Settings::default();
-    apply_settings_to_solc(&mut solc_settings, settings)?;
+    apply_settings_to_solc(&mut solc_settings, settings);
 
     let project = builder.build(MultiCompiler::default()).map_err(|e| {
         FoundryError::new(
@@ -574,10 +666,7 @@ fn build_and_compile_source(
     process_output(output)
 }
 
-fn apply_settings_to_solc(
-    solc_settings: &mut Settings,
-    settings: &CompilerSettings,
-) -> Result<(), *mut FoundryError> {
+fn apply_settings_to_solc(solc_settings: &mut Settings, settings: &ParsedSettings) {
     // Apply optimizer settings
     solc_settings.optimizer = Optimizer {
         enabled: Some(settings.optimizer_enabled),
@@ -586,45 +675,19 @@ fn apply_settings_to_solc(
     };
 
     // Apply EVM version
-    if !settings.evm_version.is_null() {
-        let evm_version = unsafe {
-            CStr::from_ptr(settings.evm_version).to_str().map_err(|_| {
-                FoundryError::new(
-                    FoundryErrorCode::InvalidInput,
-                    "Invalid EVM version encoding".to_string(),
-                )
-            })?
-        };
-
+    if let Some(evm_version) = &settings.evm_version {
         if let Ok(version) = evm_version.parse::<EvmVersion>() {
             solc_settings.evm_version = Some(version);
         }
     }
 
     // Apply remappings
-    if !settings.remappings.is_null() {
-        let mut remappings = Vec::new();
-        let mut i = 0;
-        unsafe {
-            loop {
-                let remapping_ptr = *settings.remappings.add(i);
-                if remapping_ptr.is_null() {
-                    break;
-                }
-                let remapping = CStr::from_ptr(remapping_ptr).to_str().map_err(|_| {
-                    FoundryError::new(
-                        FoundryErrorCode::InvalidInput,
-                        "Invalid remapping encoding".to_string(),
-                    )
-                })?;
-
-                if let Ok(r) = remapping.parse::<Remapping>() {
-                    remappings.push(r);
-                }
-                i += 1;
-            }
-        }
-        solc_settings.remappings = remappings;
+    if !settings.remappings.is_empty() {
+        solc_settings.remappings = settings
+            .remappings
+            .iter()
+            .filter_map(|remapping| remapping.parse::<Remapping>().ok())
+            .collect();
     }
 
     // Apply output selection
@@ -650,8 +713,6 @@ fn apply_settings_to_solc(
     } else {
         solc_settings.output_selection = OutputSelection::default_output_selection();
     }
-
-    Ok(())
 }
 
 fn process_output(
@@ -889,5 +950,80 @@ mod tests {
                 foundry_free_compilation_result(result);
             }
         }
+    }
+
+    #[test]
+    fn test_parsed_settings_from_raw_and_apply() {
+        let evm_version = CString::new("shanghai").unwrap();
+        let remap1 = CString::new("@oz/=lib/openzeppelin/").unwrap();
+        let remap2 = CString::new("forge-std/=lib/forge-std/src/").unwrap();
+        let remappings = [remap1.as_ptr(), remap2.as_ptr(), ptr::null()];
+
+        let raw = CompilerSettings {
+            optimizer_enabled: true,
+            optimizer_runs: 500,
+            evm_version: evm_version.as_ptr(),
+            remappings: remappings.as_ptr(),
+            cache_enabled: false,
+            cache_path: ptr::null(),
+            output_abi: true,
+            output_bytecode: true,
+            output_deployed_bytecode: false,
+            output_ast: true,
+        };
+
+        let parsed = match unsafe { ParsedSettings::from_raw(&raw) } {
+            Ok(parsed) => parsed,
+            Err((_, msg)) => panic!("unexpected parse error: {}", msg),
+        };
+        assert!(parsed.optimizer_enabled);
+        assert_eq!(parsed.optimizer_runs, 500);
+        assert_eq!(parsed.evm_version.as_deref(), Some("shanghai"));
+        assert_eq!(
+            parsed.remappings,
+            vec!["@oz/=lib/openzeppelin/", "forge-std/=lib/forge-std/src/"]
+        );
+
+        let mut solc_settings = Settings::default();
+        apply_settings_to_solc(&mut solc_settings, &parsed);
+        assert_eq!(solc_settings.optimizer.enabled, Some(true));
+        assert_eq!(solc_settings.optimizer.runs, Some(500));
+        assert_eq!(solc_settings.evm_version, Some(EvmVersion::Shanghai));
+        assert_eq!(solc_settings.remappings.len(), 2);
+    }
+
+    #[test]
+    fn test_parsed_settings_rejects_invalid_utf8() {
+        let bad_bytes: [u8; 2] = [0xff, 0x00];
+        let raw = CompilerSettings {
+            evm_version: bad_bytes.as_ptr() as *const c_char,
+            ..CompilerSettings::default()
+        };
+
+        let err = unsafe { ParsedSettings::from_raw(&raw) }.err().unwrap();
+        assert_eq!(err.0 as i32, FoundryErrorCode::InvalidInput as i32);
+        assert_eq!(err.1, "Invalid EVM version encoding");
+
+        let bad_remaps = [bad_bytes.as_ptr() as *const c_char, ptr::null()];
+        let raw_remap = CompilerSettings {
+            remappings: bad_remaps.as_ptr(),
+            ..CompilerSettings::default()
+        };
+
+        let err_remap = unsafe { ParsedSettings::from_raw(&raw_remap) }.err().unwrap();
+        assert_eq!(err_remap.0 as i32, FoundryErrorCode::InvalidInput as i32);
+        assert_eq!(err_remap.1, "Invalid remapping encoding");
+    }
+
+    #[test]
+    fn test_write_out_null_slot_does_not_evaluate_factory() {
+        let mut called = false;
+        unsafe {
+            write_out(ptr::null_mut::<*mut FoundryError>(), || {
+                called = true;
+                ptr::null_mut()
+            });
+        }
+        assert!(!called);
     }
 }

@@ -20,6 +20,7 @@
 //! changes its map, then pushes; `pop`, the discards and `clear` cannot fail.
 
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const Account = @import("database_interface_account.zig").Account;
 const slot_key = @import("slot_key.zig");
 const SlotKey = slot_key.SlotKey;
@@ -163,6 +164,8 @@ pub const UndoLog = struct {
 
     /// Record an account write in space reserved by `reserve(.account)`.
     pub fn pushAccount(self: *UndoLog, layer: Layer, address: [20]u8, previous: PreviousAccount) void {
+        invariant.assert(self.accounts.items.len < self.accounts.capacity, "pushAccount: accounts not reserved");
+        invariant.assert(self.tags.items.len < self.tags.capacity, "UndoLog.pushAccount: tags not reserved");
         const entry = self.accounts.addOneAssumeCapacity();
         entry.address = address;
         switch (previous) {
@@ -170,11 +173,17 @@ pub const UndoLog = struct {
             .absent, .deleted => {},
         }
         self.tags.appendAssumeCapacity(.{ .kind = .account, .layer = layer, .previous = previous });
+        invariant.assert(
+            self.tags.items.len == self.accounts.items.len + self.slots.items.len + self.code.items.len,
+            "UndoLog.pushAccount: tag/payload count mismatch",
+        );
     }
 
     /// Record a slot write in space reserved by `reserve(kind)`. `kind` is
     /// `.storage` or `.transient`; `previous` is null when the layer had no entry.
     pub fn pushSlot(self: *UndoLog, kind: Kind, layer: Layer, key: SlotKey, previous: ?u256) void {
+        invariant.assert(kind == .storage or kind == .transient, "UndoLog.pushSlot: invalid slot kind");
+        invariant.assert(self.slots.items.len < self.slots.capacity, "UndoLog.pushSlot: slots not reserved");
         const entry = self.slots.addOneAssumeCapacity();
         entry.key = key;
         if (previous) |value| entry.previous = value;
@@ -184,6 +193,7 @@ pub const UndoLog = struct {
 
     /// Record a code insertion in space reserved by `reserve(.code)`.
     pub fn pushCode(self: *UndoLog, layer: Layer, hash: [32]u8) void {
+        invariant.assert(self.code.items.len < self.code.capacity, "UndoLog.pushCode: code not reserved");
         self.code.appendAssumeCapacity(hash);
         self.tags.appendAssumeCapacity(.{ .kind = .code, .layer = layer, .previous = .absent });
     }
@@ -192,10 +202,12 @@ pub const UndoLog = struct {
     /// log must not be empty. Never allocates. Inline so that the caller's
     /// switch on the record reads the payload in place instead of copying it.
     pub inline fn pop(self: *UndoLog) ?Record {
+        invariant.assert(self.tags.items.len > 0, "UndoLog.pop: empty undo log");
         const tag = self.tags.items[self.tags.items.len - 1];
         self.tags.items.len -= 1;
         switch (tag.kind) {
             .account => {
+                invariant.assert(self.accounts.items.len > 0, "UndoLog.pop: missing account payload");
                 const entry = &self.accounts.items[self.accounts.items.len - 1];
                 self.accounts.items.len -= 1;
                 if (!tag.live) return null;
@@ -207,6 +219,7 @@ pub const UndoLog = struct {
                 return .{ .account = .{ .layer = tag.layer, .address = entry.address, .previous = previous } };
             },
             .storage, .transient => {
+                invariant.assert(self.slots.items.len > 0, "UndoLog.pop: missing slot payload");
                 const entry = &self.slots.items[self.slots.items.len - 1];
                 self.slots.items.len -= 1;
                 if (!tag.live) return null;
@@ -218,6 +231,7 @@ pub const UndoLog = struct {
                 return if (tag.kind == .storage) .{ .storage = record } else .{ .transient = record };
             },
             .code => {
+                invariant.assert(self.code.items.len > 0, "UndoLog.pop: missing code payload");
                 const hash = self.code.items[self.code.items.len - 1];
                 self.code.items.len -= 1;
                 if (!tag.live) return null;
@@ -235,6 +249,7 @@ pub const UndoLog = struct {
 
     /// Mark the transient-slot records of `layer` at `start` and above dead.
     pub fn discardTransient(self: *UndoLog, layer: Layer, start: usize) void {
+        invariant.assert(start <= self.tags.items.len, "UndoLog.discardTransient: start > tags.len");
         for (self.tags.items[start..]) |*tag| {
             if (tag.kind == .transient and tag.layer == layer) tag.live = false;
         }

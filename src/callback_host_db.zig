@@ -7,6 +7,7 @@
 //! round-trips or leaking reverted writes.
 
 const std = @import("std");
+const invariant = @import("internal/invariant.zig");
 const Database = @import("storage/database.zig").Database;
 const Account = @import("storage/database_interface_account.zig").Account;
 
@@ -110,6 +111,10 @@ pub const CallbackHostDb = struct {
         self.loaded_account_log.shrinkRetainingCapacity(saved.acc_log_len);
         self.loaded_storage_log.shrinkRetainingCapacity(saved.stor_log_len);
         self.snap_marks.shrinkRetainingCapacity(saved.snap_len);
+        invariant.assert(
+            self.snap_marks.items.len == self.inner.snapshot_depth(),
+            "CallbackHostDb.discard_ephemeral_view: snapshot depth mismatch",
+        );
     }
 
     pub fn init(allocator: std.mem.Allocator, vtable: GuillotineHostVTable, user_ctx: ?*anyopaque) CallbackHostDb {
@@ -155,6 +160,8 @@ pub const CallbackHostDb = struct {
     }
 
     fn rollbackLoadedTo(self: *CallbackHostDb, acc_len: usize, stor_len: usize) void {
+        invariant.assert(acc_len <= self.loaded_account_log.items.len, "CallbackHostDb: account mark beyond log");
+        invariant.assert(stor_len <= self.loaded_storage_log.items.len, "CallbackHostDb: storage mark beyond log");
         while (self.loaded_account_log.items.len > acc_len) {
             _ = self.loaded_accounts.remove(self.loaded_account_log.pop().?);
         }
@@ -293,6 +300,10 @@ pub const CallbackHostDb = struct {
             .acc_len = self.loaded_account_log.items.len,
             .stor_len = self.loaded_storage_log.items.len,
         });
+        invariant.assert(
+            self.snap_marks.items.len == self.inner.snapshot_depth(),
+            "CallbackHostDb.create_snapshot: snapshot depth mismatch",
+        );
         return id;
     }
 
@@ -339,6 +350,10 @@ pub const CallbackHostDb = struct {
             self.loaded_account_log.clearRetainingCapacity();
             self.loaded_storage_log.clearRetainingCapacity();
         }
+        invariant.assert(
+            self.snap_marks.items.len == self.inner.snapshot_depth(),
+            "CallbackHostDb.commit_to_depth: snapshot depth mismatch",
+        );
     }
 
     pub fn revert_to_depth(self: *CallbackHostDb, depth: usize) void {
@@ -348,6 +363,10 @@ pub const CallbackHostDb = struct {
             self.rollbackLoadedTo(mark.acc_len, mark.stor_len);
             self.snap_marks.shrinkRetainingCapacity(depth);
         }
+        invariant.assert(
+            self.snap_marks.items.len == self.inner.snapshot_depth(),
+            "CallbackHostDb.revert_to_depth: snapshot depth mismatch",
+        );
     }
 };
 

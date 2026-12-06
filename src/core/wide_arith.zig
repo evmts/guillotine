@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const verified_ops = @import("verified_ops.zig");
+const invariant = @import("../internal/invariant.zig");
 
 /// True when `divWide(u64, ...)` is a single `divq` instruction.
 const has_divq = builtin.cpu.arch == .x86_64 and builtin.os.tag != .windows and builtin.zig_backend == .stage2_llvm;
@@ -299,6 +300,7 @@ pub inline fn addmod(a: u256, b: u256, modulus: u256) u256 {
 /// Möller-Granlund (2010) `recip_2by1`: `floor((2^128 - 1) / d) - 2^64` for
 /// normalized `d >= 2^63`, computed with one hardware wide division.
 pub inline fn recip2by1(d: u64) u64 {
+    invariant.assert((d >> 63) == 1, "wide_arith.recip2by1: divisor must be normalized");
     var rem_unused: u64 = undefined;
     return divWide(u64, ~d, std.math.maxInt(u64), d, &rem_unused);
 }
@@ -407,6 +409,7 @@ pub fn rem512By4LimbsPrecomp(u: [8]u64, vn: [4]u64, d_inv: u64, s: u6) u256 {
 
 /// Unrolled remainder of a 512-bit value modulo a 4-limb (193..256-bit) divisor.
 pub fn rem512By4Limbs(u: [8]u64, v: [4]u64) u256 {
+    invariant.assert(v[3] != 0, "wide_arith.rem512By4Limbs: top limb must be non-zero");
     const s: u6 = @intCast(@clz(v[3]));
     var vn: [4]u64 = v;
     if (s != 0) {
@@ -414,6 +417,7 @@ pub fn rem512By4Limbs(u: [8]u64, v: [4]u64) u256 {
         vn[0] = v[0] << s;
         inline for (1..4) |i| vn[i] = (v[i] << s) | (v[i - 1] >> right);
     }
+    invariant.assert((vn[3] >> 63) == 1, "wide_arith.rem512By4Limbs: normalized top limb MSB must be 1");
     const d_inv = recip2by1(vn[3]);
     return rem512By4LimbsPrecomp(u, vn, d_inv, s);
 }

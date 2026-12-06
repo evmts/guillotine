@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const precompiles = @import("precompiles");
+const invariant = @import("internal/invariant.zig");
 const EvmConfigMod = @import("evm_config.zig");
 const PrecompileOverride = EvmConfigMod.PrecompileOverride;
 const PrecompileOutput = EvmConfigMod.PrecompileOutput;
@@ -37,6 +38,7 @@ fn wrapPrecompile(
                     .success = false,
                 },
             };
+            invariant.assert(res.gas_used <= gas_limit, "pq_precompiles: gas_used exceeds gas_limit");
             return PrecompileOutput{
                 .output = res.output,
                 .gas_used = res.gas_used,

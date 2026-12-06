@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const invariant = @import("../internal/invariant.zig");
 
 pub fn LruCache(comptime K: type, comptime V: type, comptime config: LruConfig) type {
     // A zero-capacity cache could never hold an entry; reject it at compile time so
@@ -180,6 +181,7 @@ pub fn LruCache(comptime K: type, comptime V: type, comptime config: LruConfig) 
                 // Return node to free list
                 self.freeNode(idx);
                 self.size -= 1;
+                invariant.assert(self.size == self.map.count(), "LruCache.remove: size != map.count");
 
                 return value;
             }
@@ -226,6 +228,7 @@ pub fn LruCache(comptime K: type, comptime V: type, comptime config: LruConfig) 
         // Internal functions
 
         fn moveToFront(self: *Self, idx: usize) void {
+            invariant.assert(idx < config.capacity and self.nodes[idx].in_use, "LruCache.moveToFront: invalid node");
             if (idx == self.head) return; // Already at front
 
             const node = &self.nodes[idx];
@@ -258,6 +261,7 @@ pub fn LruCache(comptime K: type, comptime V: type, comptime config: LruConfig) 
             if (self.tail == INVALID_INDEX) return null;
 
             const idx = self.tail;
+            invariant.assert(idx < config.capacity and self.nodes[idx].in_use, "LruCache.evictLru: tail not in use");
             const node = self.nodes[idx];
 
             // Remove from map
@@ -277,6 +281,7 @@ pub fn LruCache(comptime K: type, comptime V: type, comptime config: LruConfig) 
             self.freeNode(idx);
             self.size -= 1;
             self.evictions += 1;
+            invariant.assert(self.size == self.map.count(), "LruCache.evictLru: size != map.count");
 
             return .{ .key = node.key, .value = node.value };
         }

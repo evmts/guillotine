@@ -165,6 +165,8 @@ fn packEvmcResult(call_res: anytype, gas_refund: u64) EvmcResult {
         const dup = c_alloc.dupe(u8, call_res.output) catch return emptyResult(.out_of_memory, 0);
         out_ptr = dup.ptr;
     }
+    evm.invariant.assert(out_ptr != null or call_res.output.len == 0, "packEvmcResult: non-empty output with null ptr");
+    evm.invariant.assert(call_res.gas_left <= @as(u64, std.math.maxInt(i64)), "packEvmcResult: gas_left overflows i64");
     const status: EvmcStatusCode = if (call_res.success)
         .success
     else if (call_res.reverted)

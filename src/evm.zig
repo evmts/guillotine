@@ -47,6 +47,7 @@ const native_stack = @import("native_stack.zig");
 const call_result_module = @import("frame/call_result.zig");
 const call_params_module = @import("frame/call_params.zig");
 const handler_abi = @import("preprocessor/handler_abi.zig");
+const invariant = @import("internal/invariant.zig");
 
 /// Number of slots in the direct-mapped warm storage slot cache (must be a power of two).
 const evm_warm_slots_bits: u6 = 8;
@@ -823,6 +824,7 @@ pub fn Evm(config: EvmConfig) type {
                     }
                     self.stacks.appendAssumeCapacity(&self.chunks.items[chunk_idx][slot_in_chunk].words);
                 }
+                invariant.assert(heap_index < self.stacks.items.len, "FrameStackPool: acquired index has no stack");
                 const buffer = self.stacks.items[heap_index];
                 self.in_use = depth + 1;
                 return buffer;
@@ -831,12 +833,14 @@ pub fn Evm(config: EvmConfig) type {
             /// Give back the stack taken last. Every `acquire` is paired with one
             /// `release`; a `release` without one changes nothing.
             fn release(self: *FrameStackPool) void {
+                invariant.assert(self.in_use > 0, "FrameStackPool: release without a matching acquire");
                 self.in_use -|= 1;
             }
 
             /// Free the heap stacks and chunks beyond `max_retained` that no frame uses.
             fn trim(self: *FrameStackPool) void {
                 const live_heap = if (self.roots != null) self.in_use -| inline_depths else self.in_use;
+                invariant.assert(live_heap <= self.stacks.items.len, "FrameStackPool: live heap > stacks");
                 const keep = @max(live_heap, max_retained);
                 if (self.stacks.items.len > keep) {
                     self.stacks.items.len = keep;
@@ -852,6 +856,10 @@ pub fn Evm(config: EvmConfig) type {
                         self.allocator.free(chunk);
                     }
                 }
+                invariant.assert(
+                    self.stacks.items.len <= self.chunks.items.len * chunk_len,
+                    "FrameStackPool: stacks outlive chunks",
+                );
             }
         };
 
@@ -1057,6 +1065,7 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         inline fn setCallStackAt(self: *Self, index: usize, entry: CallStackEntry) !void {
+            self.tracer.assert(index <= config.max_call_depth, "setCallStackAt: index beyond max_call_depth");
             if (index < inline_call_stack_len) {
                 self.call_stack[index] = entry;
             } else {
@@ -1155,6 +1164,7 @@ pub fn Evm(config: EvmConfig) type {
         /// Reset per-transaction state while retaining `DispatchCache`, pooled frame
         /// stacks/memory, and map capacities for fast multi-transaction replay.
         pub fn resetForTx(self: *Self) void {
+            self.tracer.assert(self.frame_stacks.in_use == 0, "resetForTx: frame stacks still in use");
             self.depth = 0;
             self.clear_return_data();
             self.access_list.clearKeepingAddresses(self.keptWarmPrecompiles());
@@ -1704,6 +1714,7 @@ pub fn Evm(config: EvmConfig) type {
         /// A failed transaction keeps no touches at all (`process_message_call`).
         fn revertTouches(self: *Self, mark: usize, nested: bool) void {
             if (comptime !eip161_active) return;
+            self.tracer.assert(mark <= self.consensus_touched.items.len, "revertTouches: mark beyond the touch log");
             const reverted = self.consensus_touched.items[mark..];
             if (reverted.len == 0) return;
             var keep_ripemd160 = false;
@@ -1768,6 +1779,8 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         fn resetTransactionState(self: *Self) void {
+            self.tracer.assert(self.depth == 0, "resetTransactionState: call depth not unwound");
+            self.tracer.assert(self.frame_stacks.in_use == 0, "resetTransactionState: frame stacks still in use");
             self.depth = 0;
             self.access_list.clearKeepingAddresses(self.keptWarmPrecompiles());
             if (self.journal.entries.items.len != 0 or self.journal.original_storage_dirty or
@@ -2280,6 +2293,8 @@ pub fn Evm(config: EvmConfig) type {
         }
 
         fn finalizeTransactionResult(self: *Self, result: *CallResult, preflight: TxPreflight) ?CallResult {
+            self.tracer.assert(self.depth == 0, "finalizeTransactionResult: call depth not unwound");
+            self.tracer.assert(self.frame_stacks.in_use == 0, "finalizeTransactionResult: frame stacks still in use");
             if (self.logs.items.len > 0) {
                 const owned_logs = self.copyLogs() catch |err| {
                     @branchHint(.cold);
@@ -4143,11 +4158,13 @@ pub fn Evm(config: EvmConfig) type {
 
                 /// Mark `slot` in use.
                 pub fn take(self: *FreeSlots, slot: usize) void {
+                    invariant.assert(self.isFree(slot), "FreeSlots: taking a slot that is already in use");
                     self.words[slot / 64] = verified_ops.slotBitmapTake(self.words[slot / 64], slot);
                 }
 
                 /// Mark `slot` free.
                 pub fn release(self: *FreeSlots, slot: usize) void {
+                    invariant.assert(!self.isFree(slot), "FreeSlots: releasing a slot that is already free");
                     self.words[slot / 64] = verified_ops.slotBitmapRelease(self.words[slot / 64], slot);
                 }
 
@@ -4324,6 +4341,9 @@ pub fn Evm(config: EvmConfig) type {
             /// Remove the cached entry in `index` from the cache and free it.
             fn evictSlot(self: *DispatchCache, index: usize) void {
                 const entry = self.slots[index].?;
+                invariant.assert(entry.pins == 0, "DispatchCache: evicting an entry a running frame uses");
+                invariant.assert(entry.slot == index, "DispatchCache: entry slot does not match its index");
+                invariant.assert(self.bytes >= entry.bytes, "DispatchCache: byte total below an entry's bytes");
                 self.slots[index] = null;
                 self.free_slots.release(index);
                 self.bytes -= entry.bytes;
@@ -4465,6 +4485,7 @@ pub fn Evm(config: EvmConfig) type {
                 if (self.slots.len == 0) try self.ensureSlotsFor(0);
                 const slot = self.freeSlot() orelse return null;
                 try self.ensureSlotsFor(slot);
+                invariant.assert(slot < self.slots.len, "DispatchCache: free slot beyond the slot table");
 
                 const entry_alloc = if (comptime use_slab_pool) self.slab_pool.allocator() else self.allocator;
                 const entry = entry_alloc.create(Entry) catch return error.AllocationError;
@@ -4500,6 +4521,8 @@ pub fn Evm(config: EvmConfig) type {
                 self.slots[slot] = entry;
                 self.free_slots.take(slot);
                 self.bytes += bytes;
+                invariant.assert(self.entries.count() <= max_entries, "DispatchCache: entry count exceeds max_entries");
+                invariant.assert(self.bytes <= max_bytes, "DispatchCache: byte total exceeds max_bytes");
                 return entry;
             }
 
@@ -4538,11 +4561,13 @@ pub fn Evm(config: EvmConfig) type {
                 self.slots[slot] = entry;
                 self.free_slots.take(slot);
                 self.bytes += bytes;
+                invariant.assert(self.entries.count() <= max_entries, "DispatchCache: entry count exceeds max_entries");
                 return entry;
             }
 
             /// Unpin an entry returned by `acquire`.
             fn release(self: *DispatchCache, entry: *Entry) void {
+                invariant.assert(entry.pins > 0, "DispatchCache: releasing an entry that is not pinned");
                 entry.pins -= 1;
                 if (entry.pins == 0 and entry.slot == null) {
                     @branchHint(.cold);
@@ -4766,6 +4791,7 @@ pub fn Evm(config: EvmConfig) type {
                 self.database.revert_to_snapshot(db_snapshot_id) catch |rev_err| self.noteHostFailure(rev_err);
                 return CallResult.failed(0);
             };
+            self.tracer.assert(result.gas_left <= gas, "executePreFundedCode: frame returned more gas than it had");
             if (result.success) {
                 self.database.commit_snapshot(db_snapshot_id) catch |err| {
                     self.noteHostFailure(err);
@@ -4847,6 +4873,7 @@ pub fn Evm(config: EvmConfig) type {
             const self_ticks = total_ticks -| self.jit_child_ticks;
             const record_self = wf.active_self;
             if (record_self) {
+                self.tracer.assert(self.jit_uncompiled_ancestors > 0, "finishJitWork: ancestor count underflow");
                 self.jit_uncompiled_ancestors -= 1;
                 wf.active_self = false;
             }
@@ -4870,6 +4897,7 @@ pub fn Evm(config: EvmConfig) type {
             if (comptime !config.enable_jit) return;
             if (!wf.saved) return;
             if (wf.active_self) {
+                self.tracer.assert(self.jit_uncompiled_ancestors > 0, "abortJitWork: ancestor count underflow");
                 self.jit_uncompiled_ancestors -= 1;
                 wf.active_self = false;
             }
@@ -5949,6 +5977,7 @@ pub fn Evm(config: EvmConfig) type {
                 log.debug("execute_frame failed with error: {}", .{err});
                 return err;
             };
+            self.tracer.assert(result.gas_left <= gas, "execute_init_code: frame returned more gas than it had");
             return result;
         }
 
@@ -5995,6 +6024,7 @@ pub fn Evm(config: EvmConfig) type {
             else
                 0;
             const res = try self.executePrecompileInlineInner(address, input, gas, is_static, snapshot_id);
+            self.tracer.assert(res.gas_left <= gas, "executePrecompileInline: returned gas > input gas");
             if (comptime config.enable_jit) {
                 if (jit_track_precompile) {
                     if (jit_track_ticks) self.jit_child_ticks +|= jit_cache_mod.readTicks() -| jit_t0;
@@ -6654,6 +6684,7 @@ pub fn Evm(config: EvmConfig) type {
 
             // Copy first: `data` may point into the buffer being replaced.
             const capacity = returnBufferCapacity(data.len);
+            self.tracer.assert(capacity >= data.len, "set_return_data: buffer capacity below the data length");
             const new_buf = self.allocator.alloc(u8, capacity) catch return error.AllocationError;
             @memcpy(new_buf[0..data.len], data);
             self.allocator.free(self.return_buffer);

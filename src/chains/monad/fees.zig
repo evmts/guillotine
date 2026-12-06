@@ -15,6 +15,7 @@
 //! Exact wei conservation: `base_fee_burned + beneficiary_credit == upfront_gas_cost`.
 
 const std = @import("std");
+const invariant = @import("../../internal/invariant.zig");
 const hardforks = @import("hardforks.zig");
 
 pub const MonadRevision = hardforks.MonadRevision;
@@ -72,6 +73,11 @@ pub fn settle(
     const burned = std.math.mul(u256, billed, base_fee) catch return error.FeeOverflow;
     const tip = std.math.mul(u256, billed, effective_gas_price - base_fee) catch return error.FeeOverflow;
     const refund = std.math.mul(u256, gas_limit - billed, effective_gas_price) catch return error.FeeOverflow;
+    invariant.assert(
+        billed >= gas_used and billed <= gas_limit,
+        "monad.fees.settle: gas_billed outside [gas_used, gas_limit]",
+    );
+    invariant.assert(burned +| tip +| refund == upfront, "monad.fees.settle: wei conservation violated");
     return .{
         .gas_billed = billed,
         .upfront_gas_cost = upfront,

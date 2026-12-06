@@ -16,6 +16,7 @@
 //! Deposits (first byte 0x7E) and empty input pay no L1 fee and no operator fee.
 
 const std = @import("std");
+const invariant = @import("../invariant.zig");
 const spec_mod = @import("spec.zig");
 const constants = @import("constants.zig");
 const fast_lz = @import("fast_lz.zig");
@@ -71,6 +72,7 @@ pub const L1BlockInfo = struct {
 
     /// Extract a big-endian unsigned integer of `len` bytes at byte `offset` of a slot value.
     pub fn extractScalar(slot_value: u256, offset: usize, len: usize) u256 {
+        invariant.assert(offset <= 32 and len <= 32 - offset, "L1BlockInfo.extractScalar: slice out of 32-byte bounds");
         var bytes: [32]u8 = undefined;
         std.mem.writeInt(u256, &bytes, slot_value, .big);
         var value: u256 = 0;
@@ -117,6 +119,18 @@ pub const L1BlockInfo = struct {
             info.da_footprint_gas_scalar = @intCast(extractScalar(da, constants.DA_FOOTPRINT_GAS_SCALAR_OFFSET, 2));
         }
 
+        invariant.assert(
+            info.l1_blob_base_fee != null and info.l1_blob_base_fee_scalar != null,
+            "L1BlockInfo.tryFetch: Ecotone+ blob fee fields missing",
+        );
+        invariant.assert(
+            !spec_id.isAtLeast(.ISTHMUS) or (info.operator_fee_scalar != null and info.operator_fee_constant != null),
+            "L1BlockInfo.tryFetch: Isthmus+ operator fee fields missing",
+        );
+        invariant.assert(
+            !spec_id.isAtLeast(.JOVIAN) or info.da_footprint_gas_scalar != null,
+            "L1BlockInfo.tryFetch: Jovian+ da_footprint_gas_scalar missing",
+        );
         return info;
     }
 

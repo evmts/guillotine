@@ -1,5 +1,6 @@
 //! Serial installation of validated Block-STM incarnations into the base database.
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const Database = @import("../storage/database.zig").Database;
 const SpeculativeDb = @import("speculative_db.zig").SpeculativeDb;
 const mv = @import("mv_memory.zig");
@@ -11,6 +12,7 @@ const Hash = [32]u8;
 /// A transaction begins with empty transient storage. Preserve the last
 /// transaction's surviving slots for hosts that inspect the database directly.
 pub fn commitTransient(self: *const SpeculativeDb, base: *Database) !void {
+    invariant.assert(self.transient_start <= self.transient.items.len, "settle.commitTransient: start > len");
     const entries = self.transient.items[self.transient_start..];
     const count = std.math.cast(u32, entries.len) orelse return error.OutOfMemory;
     const map = if (base.overlay_active) &base.overlay_transient else &base.transient_storage;
@@ -49,6 +51,7 @@ pub fn commit(self: *const SpeculativeDb, base: *Database) !void {
     errdefer base.revert_to_depth(depth);
     try apply(self, base);
     base.commit_to_depth(depth);
+    invariant.assert(base.snapshot_depth() == depth, "settle.commit: snapshot depth mismatch");
 }
 
 /// Install the writes of a validated incarnation. The caller holds a snapshot

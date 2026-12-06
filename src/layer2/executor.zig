@@ -8,6 +8,7 @@
 //! GASPRICE is `gasPrice(tx)`. configure installs ALL nested-call precompile
 //! overrides from optimism/precompiles.zig, not merely top-level input checks.
 const std = @import("std");
+const invariant = @import("invariant.zig");
 const fees = @import("base/fees.zig");
 const deposits = @import("optimism/deposit.zig");
 const transaction = @import("optimism/transaction.zig");
@@ -61,7 +62,12 @@ pub const Fee = union(enum) {
                 if (d.max_priority_fee_per_gas > d.max_fee_per_gas) return error.PriorityFeeGreaterThanMaxFee;
                 if (d.max_fee_per_gas < base_fee) return error.GasPriceBelowBaseFee;
                 // Saturation is exact here: the result is capped by max_fee_per_gas.
-                return @min(d.max_fee_per_gas, base_fee +| d.max_priority_fee_per_gas);
+                const effective = @min(d.max_fee_per_gas, base_fee +| d.max_priority_fee_per_gas);
+                invariant.assert(
+                    effective >= base_fee and effective <= d.max_fee_per_gas,
+                    "Fee.effectiveGasPrice: price outside [base_fee, max_fee]",
+                );
+                return effective;
             },
         }
     }
@@ -100,7 +106,9 @@ pub const Result = struct {
 /// Price per gas the frame observes (GASPRICE) and pays: zero for deposits.
 pub fn gasPrice(tx: Transaction) !u256 {
     if (tx.deposit != null) return 0;
-    return tx.fee.effectiveGasPrice(tx.base_fee);
+    const price = try tx.fee.effectiveGasPrice(tx.base_fee);
+    invariant.assert(price >= tx.base_fee and price <= tx.fee.cap(), "executor.gasPrice: outside [base, cap]");
+    return price;
 }
 
 /// Host contract: checkpoint() !Token, rollback(Token) void, commit(Token) void,

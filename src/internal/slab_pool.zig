@@ -10,6 +10,7 @@
 //! (`huge_page_allocator.zig`) places the schedules of a large cache on 2 MiB
 //! pages; small caches never reach that size and stay on base pages.
 const std = @import("std");
+const invariant = @import("invariant.zig");
 
 pub const SlabPool = struct {
     const Self = @This();
@@ -40,6 +41,7 @@ pub const SlabPool = struct {
     pub fn deinit(self: *Self) void {
         var cur = self.slabs;
         while (cur) |slab| {
+            invariant.assert(slab.offset <= slab.mem.len, "SlabPool.deinit: slab offset exceeds capacity");
             const next = slab.next;
             self.backing.free(slab.mem);
             cur = next;
@@ -65,7 +67,11 @@ pub const SlabPool = struct {
 
     inline fn slabOf(ptr: [*]u8) *Slab {
         const tag_ptr: *const *Slab = @ptrFromInt(@intFromPtr(ptr) - tag_size);
-        return tag_ptr.*;
+        const slab = tag_ptr.*;
+        invariant.assert(slab.live > 0, "SlabPool.slabOf: tag points to slab with zero live allocations");
+        invariant.assert(slab.offset >= slab_header_len, "SlabPool.slabOf: offset below slab header");
+        invariant.assert(slab.offset <= slab.mem.len, "SlabPool.slabOf: offset exceeds slab capacity");
+        return slab;
     }
 
     inline fn alignForwardChecked(addr: usize, alignment: usize) ?usize {
@@ -113,6 +119,9 @@ pub const SlabPool = struct {
             self.backing.free(mem);
             return null;
         };
+        invariant.assert(slab.live == 1, "SlabPool.allocSlow: fresh slab live count must be 1");
+        invariant.assert(slab.offset <= slab.mem.len, "SlabPool.allocSlow: slab offset exceeds capacity");
+        invariant.assert(@intFromPtr(ptr) % eff_align == 0, "SlabPool.allocSlow: returned pointer misaligned");
         if (self.slabs) |head| head.prev = slab;
         self.slabs = slab;
         if (!dedicated) {
@@ -128,6 +137,7 @@ pub const SlabPool = struct {
             }
             self.current = slab;
             self.next_slab_size = @min(self.next_slab_size * 2, max_slab_size);
+            invariant.assert(self.next_slab_size <= max_slab_size, "SlabPool.allocSlow: next_slab_size exceeds max");
         }
         return ptr;
     }

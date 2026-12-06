@@ -29,6 +29,7 @@ const compiler = @import("compiler.zig");
 const options_mod = @import("options.zig");
 const template = @import("template.zig");
 const audit = @import("audit.zig");
+const invariant = @import("invariant.zig");
 
 const Atomic = std.atomic.Value;
 const Options = options_mod.Options;
@@ -192,6 +193,7 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
             thread.* = try std.Thread.spawn(.{ .stack_size = worker_stack_size }, workerLoop, .{self});
             self.threads = threads[0 .. idx + 1];
         }
+        invariant.assert(self.threads.len == worker_count, "AsyncCompiler init: thread count mismatch");
         return self;
     }
 
@@ -200,6 +202,8 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
         _ = self.work_seq.fetchAdd(1, .release);
         io().futexWake(u32, &self.work_seq.raw, std.math.maxInt(u32));
         for (self.threads) |thread| thread.join();
+        invariant.assert(self.in_flight.load(.acquire) == self.pending.items.len, "AsyncCompiler: in_flight mismatch");
+        invariant.assert(self.reserved_completed == self.pending.items.len, "AsyncCompiler: reserved mismatch");
         for (self.pending.items) |*job| job.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         for (self.completed.items) |*res| res.deinit(self.allocator);
@@ -291,6 +295,10 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
             return false;
         };
         self.reserved_completed += 1;
+        invariant.assert(
+            self.completed.capacity - self.completed.items.len >= self.reserved_completed,
+            "AsyncCompiler submitEx: completed cap below reserved",
+        );
         _ = self.in_flight.fetchAdd(1, .release);
         self.lock.unlock();
         _ = self.work_seq.fetchAdd(1, .release);
@@ -347,6 +355,7 @@ pub const AsyncCompiler = if (builtin.single_threaded or builtin.target.os.tag =
         defer self.lock.unlock();
         const items = self.pending.items;
         if (items.len == 0) return null;
+        invariant.assert(self.reserved_completed >= items.len, "AsyncCompiler popJob: reserved below pending");
         var best_idx: usize = 0;
         var best_prio: u64 = items[0].priority;
         for (items[1..], 1..) |job, idx| {

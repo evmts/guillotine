@@ -15,6 +15,7 @@ const dispatch_opcode_data = @import("dispatch_opcode_data.zig");
 const dispatch_pretty_print = @import("dispatch_pretty_print.zig");
 const handler_abi = @import("handler_abi.zig");
 const verified_ops = @import("../core/verified_ops.zig");
+const invariant = @import("../internal/invariant.zig");
 
 pub fn Preprocessor(FrameType: type) type {
     return struct {
@@ -89,6 +90,7 @@ pub fn Preprocessor(FrameType: type) type {
         /// Number of 64-bit limbs the schedule stores for a PUSH with `size` immediate
         /// bytes: one for PUSH1-8, two for PUSH9-16, three for PUSH17-24, four for PUSH25-32.
         pub fn pushLimbCount(size: u8) u8 {
+            invariant.assert(size >= 1 and size <= 32, "Dispatch.pushLimbCount: push size out of 1..32 range");
             return (size + 7) / 8;
         }
 
@@ -120,6 +122,7 @@ pub fn Preprocessor(FrameType: type) type {
             opcode_handlers: *const [256]OpcodeHandler,
             data: anytype,
         ) !void {
+            invariant.assert(data.size >= 1 and data.size <= 32, "Dispatch.processPushOpcode: size out of range");
             const push_opcode = 0x60 + data.size - 1;
 
             try schedule_items.append(schedule_allocator, .{ .opcode_handler = opcode_handlers.*[push_opcode] });
@@ -656,6 +659,7 @@ pub fn Preprocessor(FrameType: type) type {
         /// never contain a block-ending instruction before its last one: the block after it
         /// would never be charged, so that is rejected as a schedule-building error.
         fn lastOpcodeInRange(bytecode: anytype, start_pc: usize, end_pc: usize) error{FusionSpansBasicBlocks}!?u8 {
+            invariant.assert(start_pc <= end_pc, "Dispatch.lastOpcodeInRange: start_pc exceeds end_pc");
             var pc = start_pc;
             var last: ?u8 = null;
             while (pc < end_pc and pc < bytecode.len()) {
@@ -1391,6 +1395,7 @@ pub fn Preprocessor(FrameType: type) type {
                     if (!self.open) return;
                     self.open = false;
                     const header = self.header orelse return;
+                    invariant.assert(header < items.len, "Dispatch.BlockBuilder.close: header out of bounds");
                     const info = Iterator.blockInfoOf(self.acc);
                     items[header] = .{ .jump_dest = .init(info.gas, info.min_stack, info.max_stack) };
                 }
@@ -1398,6 +1403,7 @@ pub fn Preprocessor(FrameType: type) type {
                 /// A JUMPDEST ends the block before it and heads its own, which
                 /// includes the JUMPDEST's own gas. `header` is its metadata item.
                 fn enterJumpdest(self: *@This(), items: []Item, header: usize) void {
+                    invariant.assert(header < items.len, "Dispatch.BlockBuilder.enterJumpdest: bad header");
                     self.close(items);
                     self.begin(header);
                     self.acc.gas = 1;
@@ -1450,12 +1456,15 @@ pub fn Preprocessor(FrameType: type) type {
 
             const final_schedule = try schedule_items.toOwnedSlice(allocator);
             errdefer allocator.free(final_schedule);
+            invariant.assert(final_schedule.len >= 4, "Dispatch.finishSchedule: missing 4-item trailer");
+            invariant.assert(invalid_jump_index + 2 < final_schedule.len, "Dispatch.finishSchedule: bad invalid_jump");
 
             // The one record of the code's JUMPDESTs: dynamic jumps look targets up in
             // it at run time, and static jumps are resolved from it here.
             var jump_table = try JumpTable.create(allocator, jumpdest_entries.len, final_schedule.ptr);
             errdefer jump_table.deinit(allocator);
             for (jumpdest_entries) |entry| try jump_table.insert(entry.pc, entry.schedule_index);
+            invariant.assert(jump_table.count() == jumpdest_entries.len, "Dispatch.finishSchedule: jump count");
 
             resolveStaticJumps(final_schedule, unresolved_jumps, jump_table, invalid_jump_index, tracer);
 
@@ -1564,6 +1573,7 @@ pub fn Preprocessor(FrameType: type) type {
             const placeholder: *const anyopaque = @as(*const anyopaque, @ptrFromInt(1));
             try schedule_items.append(allocator, .{ .jump_static = .{ .dispatch = placeholder } });
             try schedule_items.append(allocator, .{ .jump_dest = zero_block });
+            invariant.assert(meta_index + 2 == schedule_items.items.len, "Dispatch.handleStaticJumpFusion: bad len");
             try unresolved_jumps.append(allocator, .{ .schedule_index = meta_index, .target_pc = dest_pc });
         }
 
@@ -1586,6 +1596,7 @@ pub fn Preprocessor(FrameType: type) type {
             tracer: anytype,
         ) void {
             for (unresolved_jumps) |unresolved| {
+                invariant.assert(unresolved.schedule_index + 1 < schedule.len, "Dispatch.resolveStaticJumps: bad idx");
                 const resolved: ?u32 = if (unresolved.target_pc) |target_pc| jump_table.findOffset(target_pc) else null;
                 const jumpdest_index = resolved orelse {
                     @branchHint(.cold);
@@ -1598,6 +1609,10 @@ pub fn Preprocessor(FrameType: type) type {
                     schedule[unresolved.schedule_index + 1] = .{ .jump_dest = zero_block };
                     continue;
                 };
+                invariant.assert(
+                    @as(usize, jumpdest_index) + jumpdest_items < schedule.len,
+                    "Dispatch.resolveStaticJumps: target out of bounds",
+                );
                 schedule[unresolved.schedule_index] = .{ .jump_static = .{
                     .dispatch = @as(*const anyopaque, @ptrCast(schedule.ptr + jumpdest_index + jumpdest_items)),
                 } };

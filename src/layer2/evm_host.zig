@@ -278,6 +278,10 @@ pub const Host = struct {
         try self.saved.ensureUnusedCapacity(self.allocator, 1);
         const id = try db.create_snapshot();
         self.saved.appendAssumeCapacity(id);
+        evm.invariant.assert(
+            db.snapshots.items.len == self.saved.items.len,
+            "layer2 Host.checkpoint: snapshot count out of sync",
+        );
         return .{ .index = self.saved.items.len - 1 };
     }
 
@@ -298,6 +302,10 @@ pub const Host = struct {
         }
         self.database.revert_to_depth(token.index);
         self.saved.shrinkRetainingCapacity(token.index);
+        evm.invariant.assert(
+            self.database.snapshots.items.len == self.saved.items.len,
+            "layer2 Host.rollback: snapshot count out of sync",
+        );
     }
 
     /// Keep the current state and drop `token` and every newer checkpoint.
@@ -321,6 +329,10 @@ pub const Host = struct {
             };
             self.saved.items.len -= 1;
         }
+        evm.invariant.assert(
+            self.saved.items.len == token.index and self.database.snapshots.items.len == token.index,
+            "layer2 Host.commit: snapshot depth mismatch after commit",
+        );
     }
 
     pub fn caller(self: *Host, address: Address) !deposits.CallerState {

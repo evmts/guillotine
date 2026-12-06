@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const wide_arith = @import("wide_arith.zig");
+const invariant = @import("../internal/invariant.zig");
 
 const cache_ways = 4;
 
@@ -37,6 +38,7 @@ threadlocal var mod_cache_clock: u8 = 0;
 /// Compute `mu_lo = floor(2^512 / M_n) - 2^256` for normalized non-power-of-two
 /// `M_n in (2^255, 2^256)` using 4 exact Knuth-D quotient steps on `2^512 - 2^256 * M_n`.
 fn computeMuLo(vn: [4]u64, d_inv: u64) u256 {
+    invariant.assert((vn[3] >> 63) == 1, "barrett_mulmod.computeMuLo: divisor top limb not normalized");
     // Dividend is 2^512 - 2^256 * M_n = (2^256 - M_n) * 2^256, which has
     // un[0..4] = 0 and un[4..8] = 2^256 - M_n (strictly < 2^255 < M_n).
     var un: [9]u64 = @splat(0);
@@ -51,7 +53,9 @@ fn computeMuLo(vn: [4]u64, d_inv: u64) u256 {
         if (j == 0) break;
         j -= 1;
     }
-    return wide_arith.fromLimbs(q);
+    const mu_lo = wide_arith.fromLimbs(q);
+    invariant.assert(mu_lo >= 1, "barrett_mulmod.computeMuLo: Barrett mu_lo must be >= 1");
+    return mu_lo;
 }
 
 /// One Knuth Algorithm D step returning the exact quotient limb `q_j` and
@@ -144,6 +148,8 @@ noinline fn insertCached(modulus: u256) *const CachedModulus {
     const slot = mod_cache_clock & (cache_ways - 1);
     mod_cache_clock +%= 1;
     mod_cache[slot] = prepareModulus(modulus);
+    invariant.assert(mod_cache[slot].valid and (mod_cache[slot].vn[3] >> 63) == 1, "barrett_mulmod: unnormalized");
+    invariant.assert(mod_cache[slot].mu_lo >= 1, "barrett_mulmod.insertCached: Barrett mu_lo must be >= 1");
     return &mod_cache[slot];
 }
 

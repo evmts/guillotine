@@ -349,9 +349,11 @@ fn settle(
     success: bool,
     gas_left: u64,
 ) !u64 {
+    vm.tracer.assert(gas_left <= tx.gas_limit, "evm_c_api_block.settle: gas_left exceeds tx.gas_limit");
     const raw_used = tx.gas_limit -| gas_left;
     const raw_refund = auth_refund + if (success) vm.gas_refund_counter else 0;
     const gas_used = @max(raw_used - eips.eip_3529_gas_refund_cap(raw_used, raw_refund), floor);
+    vm.tracer.assert(gas_used <= tx.gas_limit, "evm_c_api_block.settle: gas_used exceeds tx.gas_limit");
     const coinbase = vm.block_info.coinbase;
 
     if (!tx.disable_balance_check) {

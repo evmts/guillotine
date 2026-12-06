@@ -7,6 +7,7 @@
 //! the tests below.
 
 const std = @import("std");
+const invariant = @import("invariant.zig");
 
 pub const Reg = u5;
 pub const xzr: Reg = 31;
@@ -289,11 +290,15 @@ pub const Emitter = struct {
     }
     /// UBFX Xd, Xn, #lsb, #width (UBFM alias; requires `lsb + width <= 64`, `width >= 1`).
     pub fn ubfx(self: *Emitter, rd: Reg, rn: Reg, lsb: u6, width: u6) Error!void {
+        invariant.assert(width >= 1, "arm64 UBFX: field width must be at least 1");
+        invariant.assert(@as(u32, lsb) + width <= 64, "arm64 UBFX: lsb + width exceeds 64 bits");
         const imms: u32 = @as(u32, lsb) + @as(u32, width) - 1;
         try self.emit(0xD3400000 | @as(u32, lsb) << 16 | imms << 10 | @as(u32, rn) << 5 | rd);
     }
     /// SBFX Xd, Xn, #lsb, #width (SBFM alias; requires `lsb + width <= 64`, `width >= 1`).
     pub fn sbfx(self: *Emitter, rd: Reg, rn: Reg, lsb: u6, width: u6) Error!void {
+        invariant.assert(width >= 1, "arm64 SBFX: field width must be at least 1");
+        invariant.assert(@as(u32, lsb) + width <= 64, "arm64 SBFX: lsb + width exceeds 64 bits");
         const imms: u32 = @as(u32, lsb) + @as(u32, width) - 1;
         try self.emit(0x93400000 | @as(u32, lsb) << 16 | imms << 10 | @as(u32, rn) << 5 | rd);
     }
@@ -446,21 +451,26 @@ pub const Emitter = struct {
     /// within ±1 MiB and works at any 4-byte aligned base.
     pub fn patch(self: *Emitter, at: u32, target: u32, kind: FixupKind) Error!void {
         const index = at / 4;
+        invariant.assert(at % 4 == 0, "arm64 patch: fixup offset is not instruction aligned");
+        invariant.assert(index < self.words.items.len, "arm64 patch: fixup offset past the emitted code");
         const delta: i64 = @as(i64, target) - @as(i64, at);
         switch (kind) {
             .b26 => {
+                invariant.assert(self.words.items[index] & 0x03FFFFFF == 0, "arm64 patch: B/BL patched twice");
                 const disp = @divExact(delta, 4);
                 if (disp < -(1 << 25) or disp >= (1 << 25)) return error.BranchOutOfRange;
                 const field: u32 = @as(u32, @truncate(@as(u64, @bitCast(disp)))) & 0x03FFFFFF;
                 self.words.items[index] |= field;
             },
             .imm19 => {
+                invariant.assert(self.words.items[index] & 0x00FFFFE0 == 0, "arm64 patch: imm19 patched twice");
                 const disp = @divExact(delta, 4);
                 if (disp < -(1 << 18) or disp >= (1 << 18)) return error.BranchOutOfRange;
                 const field: u32 = @as(u32, @truncate(@as(u64, @bitCast(disp)))) & 0x7FFFF;
                 self.words.items[index] |= field << 5;
             },
             .adrp => {
+                invariant.assert(index + 1 < self.words.items.len, "arm64 patch: ADRP fixup lacks its ADD instruction");
                 const pages: i64 = @as(i64, target >> 12) - @as(i64, at >> 12);
                 if (pages < -(1 << 20) or pages >= (1 << 20)) return error.BranchOutOfRange;
                 const p: u32 = @as(u32, @truncate(@as(u64, @bitCast(pages)))) & 0x1FFFFF;

@@ -29,6 +29,7 @@
 //! anything that reads the frame and before it exits.
 const std = @import("std");
 const builtin = @import("builtin");
+const invariant = @import("../internal/invariant.zig");
 
 const CallingConvention = std.builtin.CallingConvention;
 
@@ -404,6 +405,7 @@ pub fn Native(comptime FrameType: type) type {
             gas: Gas,
             code: ExitCode,
         ) ExitCode {
+            invariant.assert(@intFromPtr(s.sp) >= @intFromPtr(frame.stack.buf_ptr), "handler_abi.exit: sp < buf");
             flush(frame, s, gas);
             frame.afterComplete(opcode);
             return code;
@@ -416,6 +418,10 @@ pub fn Native(comptime FrameType: type) type {
 /// is loaded from its spill slot, which for an empty stack is the sentinel word.
 pub fn enter(comptime FrameType: type, frame: *FrameType, cursor: [*]const FrameType.Dispatch.Item) ExitCode {
     const sp = frame.stack.stack_ptr;
+    const buf = @intFromPtr(frame.stack.buf_ptr);
+    const base = buf + @as(usize, FrameType.Stack.stack_capacity) * @sizeOf(FrameType.WordType);
+    invariant.assert(@intFromPtr(sp) >= buf, "handler_abi.enter: stack_ptr below buffer");
+    invariant.assert(@intFromPtr(sp) <= base, "handler_abi.enter: stack_ptr above stack base");
     const tos = toLimbs(FrameType.WordType, sp[0]);
     return @call(
         .never_inline,

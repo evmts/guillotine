@@ -40,6 +40,7 @@
 const std = @import("std");
 const a64 = @import("arm64_emitter.zig");
 const analysis = @import("analysis.zig");
+const invariant = @import("invariant.zig");
 
 const Emitter = a64.Emitter;
 
@@ -130,6 +131,7 @@ pub const max_carry = analysis.max_carry;
 
 /// The registers of carried item `position`, counted from the top (0).
 pub fn carryRegs(position: usize) Limbs {
+    invariant.assert(position < max_carry, "VStack carryRegs: position exceeds max_carry");
     const first: Reg = @intCast(4 * position);
     return .{ first, first + 1, first + 2, first + 3 };
 }
@@ -184,6 +186,8 @@ pub const VStack = struct {
     /// Starts a loop header entered with its top `carry` items in their
     /// `carryRegs`; their home slots are stale.
     pub fn beginCarried(self: *VStack, min_stack: u16, carry: u8) Error!void {
+        invariant.assert(carry <= min_stack, "VStack beginCarried: carry exceeds min_stack");
+        invariant.assert(carry <= max_carry, "VStack beginCarried: carry exceeds max_carry");
         try self.begin(min_stack);
         for (0..carry) |position| {
             const limbs = carryRegs(position);
@@ -247,6 +251,8 @@ pub const VStack = struct {
         // The lowest free register at or after `next`, wrapping around.
         const from_next = self.free & ~((@as(u32, 1) << @intCast(self.next)) - 1);
         const reg: u8 = @ctz(if (from_next != 0) from_next else self.free);
+        invariant.assert(self.refs[reg] == 0, "VStack alloc: free register has nonzero refcount");
+        invariant.assert((self.alloc_mask_val & (@as(u32, 1) << @intCast(reg))) != 0, "VStack alloc: non-alloc reg");
         self.free &= ~(@as(u32, 1) << @intCast(reg));
         self.refs[reg] = 1;
         self.next = (reg + 1) % 32;
@@ -265,12 +271,17 @@ pub const VStack = struct {
     }
 
     pub fn retain(self: *VStack, reg: Reg) Reg {
-        if (reg != zr) self.refs[reg] += 1;
+        if (reg != zr) {
+            invariant.assert(self.refs[reg] > 0, "VStack retain: retaining unallocated register");
+            self.refs[reg] += 1;
+        }
         return reg;
     }
 
     pub fn releaseReg(self: *VStack, reg: Reg) void {
         if (reg == zr) return;
+        invariant.assert(self.refs[reg] > 0, "VStack releaseReg: refcount underflow");
+        invariant.assert((self.free & (@as(u32, 1) << @intCast(reg))) == 0, "VStack releaseReg: already free");
         self.refs[reg] -= 1;
         if (self.refs[reg] == 0) self.free |= @as(u32, 1) << @intCast(reg);
     }
@@ -559,6 +570,8 @@ pub const VStack = struct {
     /// top item. Changes neither the virtual stack nor the condition flags,
     /// so it also serves a copy of the window taken at a conditional branch.
     pub fn emitEdge(self: *VStack, items: []const Entry, depth: i32, carry: usize) Error!void {
+        invariant.assert(carry <= items.len, "VStack emitEdge: carry exceeds stack window");
+        invariant.assert(carry <= max_carry, "VStack emitEdge: carry exceeds max_carry");
         const stored = items.len - carry;
         for (items[0..stored], 0..) |entry, index| {
             if (!entry.synced) try self.store(entry.val, edgeHome(depth, index));

@@ -2,6 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("../log.zig");
+const invariant = @import("invariant.zig");
 
 pub const Mode = enum {
     enabled,
@@ -30,6 +31,7 @@ pub fn SafetyCounter(comptime T: type, comptime mode: Mode) type {
         /// adversarial EVM code.
         pub fn tick(self: *Self) Error!void {
             if (mode == .disabled) return;
+            invariant.assert(self.count <= self.limit, "SafetyCounter.tick: count exceeds limit");
 
             if (self.count >= self.limit) return Error.SafetyLimitExceeded;
             self.count += 1;
@@ -50,6 +52,7 @@ pub fn SafetyCounter(comptime T: type, comptime mode: Mode) type {
         /// `tick()`) to act on it. Never panics.
         pub fn inc(self: *Self) void {
             if (mode == .disabled) return;
+            invariant.assert(self.count <= self.limit, "SafetyCounter.inc: count exceeds limit");
 
             if (self.count >= self.limit) return;
             self.count += 1;
@@ -74,6 +77,7 @@ pub fn SafetyCounter(comptime T: type, comptime mode: Mode) type {
                 return;
             }
             self.count = count;
+            invariant.assert(self.count <= self.limit, "SafetyCounter.set: count exceeds limit");
         }
     };
 }

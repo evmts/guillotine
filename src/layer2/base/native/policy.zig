@@ -3,6 +3,7 @@
 //! `src/execution/evm/native_policy.zig`.
 
 const std = @import("std");
+const invariant = @import("../../invariant.zig");
 const ctx_mod = @import("context.zig");
 const abi = @import("abi.zig");
 const activation = @import("activation.zig");
@@ -354,6 +355,10 @@ fn readChildren(context: *Context, id: u64) Error!Children {
 }
 
 fn writeChildren(context: *Context, id: u64, children: Array) Error!void {
+    invariant.assert(
+        children.count() >= CHILDREN_MIN and children.count() <= CHILDREN_MAX,
+        "PolicyRegistry.writeChildren: child count out of [2, 4] range",
+    );
     if (context.is_static) return context.revert(&.{});
     const length_slot = childrenLengthSlot(id);
     const old_length = try context.sloadAt(ADDRESS, length_slot);
@@ -434,6 +439,7 @@ fn createPolicyInner(context: *Context, admin_addr: [20]u8, policy_type: u8) Err
     if (counter >= COUNTER_MASK) return context.revertWord(ctx_mod.ERROR_PANIC, ctx_mod.u256Word(PANIC_OVERFLOW));
     try context.sstore(NEXT_COUNTER_SLOT, counter + 1);
     const id = (@as(u64, policy_type) << 56) | (counter & COUNTER_MASK);
+    invariant.assert(!isBuiltin(id), "PolicyRegistry.createPolicyInner: generated id collides with builtin");
     try context.sstore(policySlot(id), packPolicy(admin_addr));
     const created = [3][32]u8{ EVENT_POLICY_CREATED, idWord(id), ctx_mod.addressWord(context.caller) };
     try context.emit(&created, &ctx_mod.u256Word(policy_type));
@@ -468,6 +474,7 @@ fn updateComposite(context: *Context, id: u64, children: Array) Error!void {
 }
 
 fn emitChildren(context: *Context, id: u64, children: Array) Error!void {
+    invariant.assert(children.count() <= CHILDREN_MAX, "PolicyRegistry.emitChildren: child count exceeds CHILDREN_MAX");
     const topics = [3][32]u8{ EVENT_COMPOSITE_POLICY_UPDATED, idWord(id), ctx_mod.addressWord(context.caller) };
     var data: [64 + 32 * CHILDREN_MAX]u8 = undefined;
     data[0..32].* = ctx_mod.u256Word(0x20);
@@ -477,6 +484,10 @@ fn emitChildren(context: *Context, id: u64, children: Array) Error!void {
 }
 
 fn emitMembership(context: *Context, id: u64, policy_type: u8, flag: bool, accounts: Array) Error!void {
+    invariant.assert(
+        accounts.count() <= ACCOUNTS_PER_BATCH_MAX,
+        "PolicyRegistry.emitMembership: account count exceeds batch max",
+    );
     const sig = if (policy_type == TYPE_ALLOWLIST) EVENT_ALLOWLIST_UPDATED else EVENT_BLOCKLIST_UPDATED;
     const topics = [3][32]u8{ sig, idWord(id), ctx_mod.addressWord(context.caller) };
     var data: [96 + 32 * ACCOUNTS_PER_BATCH_MAX]u8 = undefined;

@@ -11,6 +11,7 @@ const bytecode_config = @import("bytecode_config.zig");
 const verified_ops = @import("../core/verified_ops.zig");
 const BytecodeConfig = bytecode_config.BytecodeConfig;
 const fork_gas = @import("../frame/fork_gas.zig");
+const invariant = @import("../internal/invariant.zig");
 
 // NOTE: This implementation does not support EOF (Ethereum Object Format) EIPs including:
 // - EIP-3540: EOF - EVM Object Format v1
@@ -236,6 +237,8 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
 
             // Calculate gas cost and stack requirements for the block starting at current JUMPDEST
             pub fn calculateBlockInfoAtJumpdest(iterator: *Iterator) BlockInfo {
+                invariant.assert(iterator.pc < iterator.bytecode.runtime_code.len, "Bytecode.Iterator: bad pc");
+                invariant.assert(iterator.bytecode.runtime_code[iterator.pc] == 0x5B, "Bytecode.Iterator: !JUMPDEST");
                 // JUMPDEST itself costs 1 gas and is part of its own block.
                 return calculateBlockInfo(iterator.bytecode, iterator.pc + 1, 1);
             }
@@ -271,6 +274,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             /// `calculateBlockInfo` on raw code: the single-pass schedule builder
             /// uses it for the first block, before any validation pass has run.
             pub fn blockInfoIn(code: []const u8, start_pc: usize, initial_gas: u32) BlockInfo {
+                invariant.assert(start_pc <= code.len, "Bytecode.Iterator.blockInfoIn: start_pc exceeds code len");
                 var acc = verified_ops.BlockAccumulator{ .gas = initial_gas };
                 var pc: usize = start_pc;
 
@@ -423,6 +427,9 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             };
             // Build bitmaps and validate only the runtime code
             try self.buildBitmapsAndValidateWithTracer(runtime_code.len, tracer);
+            invariant.assert(self.packed_bitmap.len == @max(runtime_code.len, 1), "Bytecode.init: bitmap len mismatch");
+            invariant.assert(self.opcode_count <= runtime_code.len, "Bytecode.init: opcode_count exceeds code len");
+            invariant.assert(self.jumpdest_count <= self.opcode_count, "Bytecode.init: jumpdests exceed opcodes");
 
             // Notify tracer of analysis completion if not already done
             if (tracer) |t| {
@@ -512,6 +519,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// `pc`: the pushed target and the PC after the JUMPI. Null when the code
         /// does not continue that way.
         fn staticJumpiAfter(code: []const u8, pc: usize) ?struct { target: u256, end_pc: usize } {
+            invariant.assert(pc < code.len, "Bytecode.staticJumpiAfter: pc out of bounds");
             const push_pc = pc + 1;
             if (push_pc >= code.len) return null;
             const push_size = fusablePushSize(code[push_pc]) orelse return null;
@@ -683,6 +691,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// `getFusionData` on raw code. `pc` is inside `code`.
         /// The three-opcode patterns are checked before the two-opcode ones.
         pub fn fusionDataIn(code: []const u8, pc: usize) OpcodeData {
+            invariant.assert(pc < code.len, "Bytecode.fusionDataIn: pc out of bounds");
             if (fusionAt(code, pc)) |fusion| return fusion;
             const first_op = code[pc];
             const push_size = fusablePushSize(first_op) orelse return .{ .regular = .{ .opcode = first_op } };
@@ -718,6 +727,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         }
         /// Get byte at index
         pub inline fn get_unsafe(self: Self, index: PcType) u8 {
+            invariant.assert(index < self.runtime_code.len, "Bytecode.get_unsafe: index out of bounds");
             return self.runtime_code[index];
         }
 
@@ -762,6 +772,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             }
             var bytes: [32]u8 = @splat(0);
             const available = if (first >= code.len) 0 else @min(size, code.len - first);
+            invariant.assert(available <= size and available <= 32, "Bytecode.pushValueSlow: bad available count");
             if (available > 0) @memcpy(bytes[32 - size ..][0..available], code[first..][0..available]);
             return std.mem.readInt(u256, &bytes, .big);
         }
@@ -785,6 +796,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             const start: usize = @as(usize, pc) + 1;
             const end_pc = start + size;
             if (end_pc > self.len()) return null;
+            invariant.assert(end_pc <= self.runtime_code.len, "Bytecode.readPushValue: end_pc exceeds code len");
 
             var value: @Int(.unsigned, size * 8) = 0;
             for (start..end_pc) |i| {
@@ -806,6 +818,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
             const start: usize = @as(usize, pc) + 1;
             const end_pc = start + size;
             if (end_pc > self.len()) return null;
+            invariant.assert(size >= 1 and size <= 32, "Bytecode.readPushValueN: push size out of 1..32 range");
 
             var value: u256 = 0;
             for (start..end_pc) |i| {
@@ -838,6 +851,7 @@ pub fn Bytecode(cfg: BytecodeConfig) type {
         /// Uses precomputed bitmap for O(1) lookup
         pub fn isValidJumpDest(self: Self, pc: PcType) bool {
             if (pc >= self.len()) return false;
+            invariant.assert(pc < self.packed_bitmap.len, "Bytecode.isValidJumpDest: pc out of bitmap bounds");
             return self.packed_bitmap[pc].is_jumpdest;
         }
 

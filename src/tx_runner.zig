@@ -395,6 +395,7 @@ fn processAuthorizations(
 }
 
 fn runInnerMessage(comptime EvmType: type, vm: *EvmType, tx: Transaction, exec_gas: u64) EvmType.CallResult {
+    vm.tracer.assert(exec_gas <= tx.gas_limit, "runInnerMessage: exec_gas exceeds tx.gas_limit");
     if (tx.to) |to| {
         return vm.runInnerWithRoots(.{ .call = .{
             .caller = tx.from,
@@ -425,11 +426,14 @@ fn settlePostExecution(
     gas_left: u64,
 ) TxError!struct { gas_used: u64, refund: u64 } {
     const db = vm.database;
+    vm.tracer.assert(gas_left <= tx.gas_limit, "settlePostExecution: gas_left exceeds tx.gas_limit");
     const raw_used = tx.gas_limit -| gas_left;
     const raw_refund = auth_refund + if (keep_effects) vm.gas_refund_counter else 0;
     const eips = EvmType.eips_config;
     const applied_refund = eips.eip_3529_gas_refund_cap(raw_used, raw_refund);
+    vm.tracer.assert(applied_refund <= raw_used, "settlePostExecution: applied_refund exceeds raw_used");
     const gas_used = @max(raw_used - applied_refund, floor);
+    vm.tracer.assert(gas_used <= tx.gas_limit, "settlePostExecution: gas_used exceeds tx.gas_limit");
 
     if (!tx.disable_balance_check) {
         if (effective_price > 0 and tx.gas_limit > gas_used) {
@@ -492,6 +496,7 @@ pub fn runSystemCall(comptime EvmType: type, vm: *EvmType, target: Address, inpu
     } });
     if (vm.host_failure != null) return error.HostFailure;
     vm.resetForTx();
+    vm.tracer.assert(vm.depth == 0, "runSystemCall: call depth not unwound after system call");
 }
 
 fn appendRlpLengthPrefix(

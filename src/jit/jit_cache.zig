@@ -29,6 +29,7 @@ const audit = @import("audit.zig");
 const template = @import("template.zig");
 const llvm = @import("tier3/root.zig");
 const tier_policy = @import("tier_policy.zig");
+const invariant = @import("invariant.zig");
 
 const log = std.log.scoped(.jit_cache);
 const Options = options_mod.Options;
@@ -453,6 +454,8 @@ pub fn Cache(comptime Backend: type) type {
             for (self.entries[0..self.count]) |*entry| {
                 if (entry.live) self.release(entry);
             }
+            invariant.assert(self.compiled_count == 0, "JitCache deinit: compiled_count nonzero");
+            invariant.assert(self.total_code_bytes == 0, "JitCache deinit: total_code_bytes nonzero");
             if (self.templates) |*tpl| {
                 tpl.deinit();
                 self.templates = null;
@@ -475,6 +478,8 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         fn release(self: *Self, entry: *Entry) void {
+            invariant.assert(entry.live, "JitCache release: entry is not live");
+            invariant.assert(self.compiled_count > 0, "JitCache release: compiled_count underflow");
             if (comptime tiered) {
                 if (entry.llvm_code) |handle| {
                     if (self.tier3) |service| service.release(handle);
@@ -527,6 +532,7 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         fn insertSlot(self: *Self, tag: u64, number: u32) void {
+            invariant.assert(number < self.entries.len, "JitCache insertSlot: entry index out of range");
             const mask = self.slots.len - 1;
             var slot = self.home(tag);
             while (self.slots[slot] != 0) slot = (slot + 1) & mask;
@@ -806,7 +812,9 @@ pub fn Cache(comptime Backend: type) type {
         }
 
         fn evictEntry(self: *Self, number: u32) void {
+            invariant.assert(number < self.count, "JitCache evictEntry: entry index out of range");
             const victim = &self.entries[number];
+            invariant.assert(victim.pins == 0, "JitCache evictEntry: evicting pinned entry");
             const htag = victim.hot_tag;
             const decayed = victim.hits >> 1;
             const rslot = victim.hash[0] & 63;
@@ -904,6 +912,7 @@ pub fn Cache(comptime Backend: type) type {
         pub fn unpin(self: *Self, program: *const Backend.Program) void {
             _ = self;
             const entry: *Entry = @fieldParentPtr("program", @constCast(program));
+            invariant.assert(entry.pins > 0, "JitCache unpin: pin count underflow");
             entry.pins -|= 1;
         }
 
@@ -1371,6 +1380,8 @@ pub fn Cache(comptime Backend: type) type {
             code_len: usize,
             is_template: bool,
         ) void {
+            invariant.assert(idx < self.count, "JitCache commitEntry: entry index out of range");
+            invariant.assert(self.compiled_count < self.entries.len, "JitCache commitEntry: exceeds capacity");
             self.total_code_bytes += Backend.byteSize(&program);
             self.entries[idx] = .{
                 .hash = hash,

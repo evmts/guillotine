@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const analysis = @import("analysis.zig");
+const invariant = @import("invariant.zig");
 
 /// Maximum number of distinct parameterized `PUSH32` offsets per template.
 /// Mainnet clone families observed in practice range from 0 (CBOR-only) to 37.
@@ -25,6 +26,7 @@ pub const ParamMask = struct {
     len: u8 = 0,
 
     pub fn contains(self: *const ParamMask, pc: u32) bool {
+        invariant.assert(self.len <= max_param_pushes, "ParamMask contains: len exceeds max_param_pushes");
         if (self.len == 0 or pc > std.math.maxInt(u16)) return false;
         const target: u16 = @intCast(pc);
         const slice = self.pcs[0..self.len];
@@ -53,6 +55,7 @@ pub const ParamMask = struct {
     /// Inserts `pc` in ascending order. Returns `true` if present or inserted,
     /// `false` if inserting would exceed `max_param_pushes`.
     pub fn insert(self: *ParamMask, pc: u16) bool {
+        invariant.assert(self.len <= max_param_pushes, "ParamMask insert: len exceeds max_param_pushes");
         const n: usize = self.len;
         var pos: usize = 0;
         while (pos < n and self.pcs[pos] < pc) : (pos += 1) {}
@@ -64,6 +67,7 @@ pub const ParamMask = struct {
         }
         self.pcs[pos] = pc;
         self.len = @intCast(n + 1);
+        invariant.assert(pos == 0 or self.pcs[pos - 1] < self.pcs[pos], "ParamMask insert: pcs not sorted");
         return true;
     }
 
@@ -364,6 +368,7 @@ pub const TemplateStore = struct {
     }
 
     pub fn deinit(self: *TemplateStore) void {
+        invariant.assert(self.family_count <= max_families, "TemplateStore deinit: family_count exceeds max");
         for (self.families[0..self.family_count]) |*fam| {
             if (fam.ref_body.len != 0) self.allocator.free(fam.ref_body);
             fam.ref_body = &.{};

@@ -1,5 +1,6 @@
 //! Test root aggregating Layer 2 unit tests (Optimism, Base, Arbitrum).
 comptime {
+    _ = @import("invariant.zig");
     _ = @import("layer2_config.zig");
     _ = @import("optimism/spec.zig");
     _ = @import("optimism/constants.zig");

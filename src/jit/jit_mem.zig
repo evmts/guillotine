@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const invariant = @import("invariant.zig");
 
 const is_macos = builtin.os.tag == .macos;
 const is_linux = builtin.os.tag == .linux;
@@ -34,6 +35,8 @@ pub const Error = error{
 
 /// Changes the protection of whole pages returned by `mmap`.
 fn protect(bytes: []align(std.heap.page_size_min) u8, prot: std.posix.PROT) ProtectError!void {
+    invariant.assert(bytes.len > 0, "jit_mem protect: empty mapping");
+    invariant.assert(bytes.len % std.heap.page_size_min == 0, "jit_mem protect: mapping not page aligned");
     switch (std.posix.errno(std.posix.system.mprotect(@ptrCast(@alignCast(bytes.ptr)), bytes.len, prot))) {
         .SUCCESS => return,
         .ACCES => return error.AccessDenied,
@@ -71,6 +74,8 @@ pub const ExecSlab = struct {
     retired: bool = false,
 
     fn destroy(self: *ExecSlab) void {
+        invariant.assert(self.live == 0, "ExecSlab destroy: slab still has live allocations");
+        invariant.assert(self.retired, "ExecSlab destroy: active slab destroyed before retire");
         if (self.write_bytes) |rw| std.posix.munmap(rw);
         std.posix.munmap(self.bytes);
         const alloc = self.allocator;
@@ -182,6 +187,9 @@ pub const ExecPool = struct {
         };
 
         const offset = slab.used;
+        invariant.assert(slot_len % slab_slot_align == 0, "ExecPool create: slot_len not aligned");
+        invariant.assert(!slab.retired, "ExecPool create: allocating from retired slab");
+        invariant.assert(offset + slot_len <= slab.bytes.len, "ExecPool create: slot exceeds slab capacity");
         slab.used += slot_len;
         slab.live += 1;
         const dst: []align(slab_slot_align) u8 = @alignCast(slab.bytes[offset .. offset + slot_len]);
@@ -211,6 +219,7 @@ pub const ExecMemory = struct {
         if (code.len == 0) return error.EmptyCode;
         const page = std.heap.pageSize();
         const len = try mappedLen(code.len, page);
+        invariant.assert(len >= code.len and len % page == 0, "ExecMemory create: mapped len unaligned or short");
 
         if (comptime use_map_jit) {
             const bytes = try std.posix.mmap(
@@ -247,6 +256,7 @@ pub const ExecMemory = struct {
     pub fn deinit(self: *ExecMemory) void {
         if (comptime !supported) return;
         if (self.bytes.len == 0) return;
+        invariant.assert(self.code_len <= self.bytes.len, "ExecMemory deinit: code_len exceeds mapped bytes");
         if (self.slab) |slab| {
             slab.release();
             self.slab = null;

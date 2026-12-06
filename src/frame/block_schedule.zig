@@ -56,6 +56,7 @@
 //! (`Evm.DispatchCache`, or the call arena for code without a hash) keeps the
 //! schedule alive while a frame runs it.
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const handler_abi = @import("../preprocessor/handler_abi.zig");
 const opcode_data = @import("../opcodes/opcode_data.zig");
 const baseline = @import("baseline_interpreter.zig");
@@ -331,6 +332,8 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         }
 
         fn revisit(self: *Self, scratch: *Scratch, code: []const u8, pc: usize) Error!?[*]const Item {
+            invariant.assert(code.len == self.code_len, "BlockSchedule.revisit: code length mismatch");
+            invariant.assert(pc < code.len, "BlockSchedule.revisit: pc out of bytecode bounds");
             if (pc == 0) {
                 if (self.start) |head| return head;
             }
@@ -342,6 +345,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         fn reserveItems(self: *Self, count: usize) Error!void {
             if (self.chunks.items.len > 0) {
                 const tip = self.chunks.items[self.chunks.items.len - 1];
+                invariant.assert(self.tip_len <= tip.len, "BlockSchedule.reserveItems: tip_len exceeds chunk length");
                 if (tip.len - self.tip_len >= count) return;
             }
             const previous = if (self.chunks.items.len > 0) self.chunks.items[self.chunks.items.len - 1].len else 0;
@@ -363,6 +367,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
             if (needed == 0) return;
             if (self.stub_chunks.items.len > 0) {
                 const tip = self.stub_chunks.items[self.stub_chunks.items.len - 1];
+                invariant.assert(self.stub_len <= tip.len, "BlockSchedule.reserveStubs: stub_len exceeds chunk length");
                 if (tip.len - self.stub_len >= needed) return;
             }
             const size = 1 + @max(needed, stub_chunk_stubs * static_stub_items);
@@ -504,6 +509,7 @@ pub fn BlockSchedule(comptime FrameType: type, comptime BytecodeType: type) type
         /// Link the exit `taken` left through to the block with `head`, which is
         /// ready and entered at `taken.pc`. Later runs go there directly.
         pub fn link(self: *Self, taken: Exit, head: [*]const Item) void {
+            invariant.assert(taken.pc < self.code_len, "BlockSchedule.link: exit pc out of bytecode bounds");
             const stub: [*]Item = @constCast(taken.stub orelse return);
             switch (taken.kind) {
                 .none, .dynamic => {},

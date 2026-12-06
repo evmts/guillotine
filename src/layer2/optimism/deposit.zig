@@ -24,6 +24,7 @@
 //! transaction, then the nonce is bumped and the mint credited.
 
 const std = @import("std");
+const invariant = @import("../invariant.zig");
 const spec_mod = @import("spec.zig");
 const transaction = @import("transaction.zig");
 
@@ -71,19 +72,29 @@ pub fn validate(spec: OpSpecId, parts: DepositTransactionParts) DepositError!voi
 /// deposits, nonce bumped. CREATE deposits bump the nonce in the create frame.
 /// Deposits carry no gas price, so no balance is deducted for gas.
 pub fn preExecution(caller: CallerState, parts: DepositTransactionParts, is_call: bool) CallerState {
-    return .{
+    const next = CallerState{
         .balance = caller.balance +| (parts.mint orelse 0),
         .nonce = if (is_call) caller.nonce +| 1 else caller.nonce,
     };
+    invariant.assert(
+        next.balance >= caller.balance and next.nonce >= caller.nonce,
+        "deposit.preExecution: balance or nonce regressed",
+    );
+    return next;
 }
 
 /// Caller state after a failed deposit, given the caller state before the
 /// transaction: nonce + 1 (CALL or CREATE) and mint credited.
 pub fn failedDeposit(caller_before_tx: CallerState, parts: DepositTransactionParts) CallerState {
-    return .{
+    const next = CallerState{
         .balance = caller_before_tx.balance +| (parts.mint orelse 0),
         .nonce = caller_before_tx.nonce +| 1,
     };
+    invariant.assert(
+        next.balance >= caller_before_tx.balance and next.nonce >= caller_before_tx.nonce,
+        "deposit.failedDeposit: balance or nonce regressed",
+    );
+    return next;
 }
 
 /// Gas used by a failed deposit (op-revm `catch_error_failed_deposit`).

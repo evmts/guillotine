@@ -6,6 +6,7 @@
 //! large stack: one thread, created once and reused for every job.
 const std = @import("std");
 const builtin = @import("builtin");
+const invariant = @import("internal/invariant.zig");
 
 /// True when `lowAddress` can report the stack bounds on this target.
 pub const supported = builtin.link_libc and (builtin.os.tag == .linux or builtin.os.tag.isDarwin());
@@ -227,6 +228,7 @@ pub const Worker = if (builtin.target.os.tag == .freestanding) struct {
         if (self.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return error.WorkerBusy;
         defer self.busy.store(false, .release);
 
+        invariant.assert(self.state.load(.acquire) == .idle, "native_stack.Worker.run: worker not idle before submit");
         self.context = context;
         self.func = func;
         self.state.store(.pending, .release);
@@ -236,12 +238,15 @@ pub const Worker = if (builtin.target.os.tag == .freestanding) struct {
             if (state == .done) break;
             io().futexWaitUncancelable(State, &self.state.raw, state);
         }
+        invariant.assert(self.busy.load(.acquire), "native_stack.Worker.run: busy cleared before job finished");
         self.state.store(.idle, .release);
     }
 
     /// Signals shutdown, joins the thread, and frees the worker. Must not be called
     /// while a `run` is in progress (the EVM calls it only from `deinit`).
     pub fn destroy(self: *Worker) void {
+        invariant.assert(!self.busy.load(.acquire), "native_stack.Worker.destroy: destroyed while job is running");
+        invariant.assert(self.state.load(.acquire) == .idle, "Worker.destroy: worker not idle at shutdown");
         self.state.store(.shutdown, .release);
         io().futexWake(State, &self.state.raw, 1);
         self.thread.join();

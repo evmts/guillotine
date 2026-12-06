@@ -466,6 +466,7 @@ fn acquireHandle(handle: ?*EvmHandle) ?*HandleBox {
             setError("Invalid or destroyed EVM handle", .{});
             return null;
         };
+        evm.invariant.assert(!found.retired, "acquireHandle: retired box still in handle registry");
         found.borrows += 1;
         break :blk found;
     };
@@ -482,6 +483,7 @@ fn releaseHandle(box: *HandleBox) void {
     const last = blk: {
         lockRegistry();
         defer unlockRegistry();
+        evm.invariant.assert(box.borrows > 0, "releaseHandle: borrow count underflow");
         box.borrows -= 1;
         break :blk box.retired and box.borrows == 0;
     };
@@ -491,6 +493,7 @@ fn releaseHandle(box: *HandleBox) void {
 /// Take a handle that has left the registry out of service. Returns true when the
 /// caller must destroy it now; false when a borrower will. Requires `registry_mutex`.
 fn retireLocked(box: *HandleBox) bool {
+    evm.invariant.assert(!box.retired, "retireLocked: box retired twice");
     box.retired = true;
     return box.borrows == 0;
 }
@@ -647,6 +650,7 @@ fn createHostBoxOnLargeStack(
 
 /// Free a box and its EVM. The box must be out of the registry and unborrowed.
 fn destroyBox(box: *HandleBox) void {
+    evm.invariant.assert(box.borrows == 0, "destroyBox: destroying a handle box with active borrows");
     if (box.call_tracer) |ct| {
         ct.deinit();
         ffi_allocator.destroy(ct);

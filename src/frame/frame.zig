@@ -24,6 +24,7 @@ const call_params_mod = @import("call_params.zig");
 const call_result_mod = @import("call_result.zig");
 const dispatch_mod = @import("../preprocessor/dispatch.zig");
 const handler_abi = @import("../preprocessor/handler_abi.zig");
+const invariant = @import("../internal/invariant.zig");
 const verified_ops = @import("../core/verified_ops.zig");
 
 /// The core most important datastructure of the entire EVM
@@ -361,6 +362,7 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
             const evm = @as(*EvmType, @ptrCast(@alignCast(evm_ptr)));
             const gas_checked = std.math.cast(GasType, @max(gas_remaining, 0)) orelse return Error.InvalidAmount;
             self.stack = Stack.initBorrowed(stack_buffer);
+            (&evm.tracer).assert(self.stack.size() == 0, "Frame.initBorrowedInPlace: borrowed stack not empty");
             self.gas_remaining = gas_checked;
             self.evm_ptr = evm_ptr;
             self.database = @as(*anyopaque, @ptrCast(evm.database));
@@ -395,7 +397,8 @@ pub fn Frame(_config: FrameConfig, comptime EvmType: type) type {
 
         fn releasePooledMemory(ctx: *anyopaque, buffer: *std.ArrayList(u8)) void {
             const pool: *EvmType.FrameMemory = @ptrCast(@alignCast(ctx));
-            _ = pool.release(buffer);
+            const released = pool.release(buffer);
+            invariant.assert(released, "Frame.releasePooledMemory: buffer not live in pool");
         }
 
         /// Give the frame's memory back: to the pool when it came from there, otherwise

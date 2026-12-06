@@ -3,6 +3,7 @@ const std = @import("std");
 const ArrayList = std.ArrayListAligned;
 const Opcode = @import("../opcodes/opcode.zig").Opcode;
 const BytecodeConfig = @import("bytecode_config.zig").BytecodeConfig;
+const invariant = @import("../internal/invariant.zig");
 
 // Pattern key types for different sequence lengths
 const PatternKey2 = struct { a: u8, b: u8 };
@@ -391,6 +392,7 @@ pub const BytecodeStats = struct {
             }
         }
 
+        invariant.assert(top_count <= 3, "BytecodeStats.extractTopPatterns: top_count exceeds 3");
         std.mem.sort(TopEntry, top[0..top_count], {}, struct {
             fn lessThan(_: void, a: TopEntry, b: TopEntry) bool {
                 return a.count > b.count;
@@ -409,6 +411,7 @@ pub const BytecodeStats = struct {
             result[i] = .{ .opcodes = opcodes, .count = top[i].count };
             built = i + 1;
         }
+        invariant.assert(built == top_count, "BytecodeStats.extractTopPatterns: built count mismatch");
         return result;
     }
 

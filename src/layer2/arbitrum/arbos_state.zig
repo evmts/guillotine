@@ -6,6 +6,7 @@
 //! a snapshot is open so reverted EVM calls roll back ArbOS state atomically.
 
 const std = @import("std");
+const invariant = @import("../invariant.zig");
 const primitives = @import("voltaire");
 const Address = primitives.Address;
 const chain_config = @import("chain_config.zig");
@@ -149,6 +150,7 @@ pub const ArbOsState = struct {
     pub fn snapshot(self: *ArbOsState) error{OutOfMemory}!usize {
         const mark = self.undo_log.items.len;
         try self.snapshot_marks.append(self.allocator, mark);
+        invariant.assert(self.snapshot_marks.items.len > 0, "ArbOsState.snapshot: marks stack empty after append");
         return self.snapshot_marks.items.len - 1;
     }
 
@@ -159,12 +161,18 @@ pub const ArbOsState = struct {
         if (self.snapshot_marks.items.len == 0) {
             self.undo_log.clearRetainingCapacity();
         }
+        invariant.assert(self.snapshot_marks.items.len == id, "ArbOsState.commit: snapshot_marks length mismatch");
+        invariant.assert(
+            self.snapshot_marks.items.len > 0 or self.undo_log.items.len == 0,
+            "ArbOsState.commit: undo_log non-empty at depth 0",
+        );
     }
 
     /// Roll back all mutations recorded since snapshot `id` (infallible, zero allocations).
     pub fn rollback(self: *ArbOsState, id: usize) void {
         if (id >= self.snapshot_marks.items.len) return;
         const target_len = self.snapshot_marks.items[id];
+        invariant.assert(target_len <= self.undo_log.items.len, "ArbOsState.rollback: target_len exceeds undo_log");
         while (self.undo_log.items.len > target_len) {
             const entry = self.undo_log.pop() orelse break;
             self.applyUndo(entry);
@@ -173,6 +181,10 @@ pub const ArbOsState = struct {
         if (self.snapshot_marks.items.len == 0) {
             self.undo_log.clearRetainingCapacity();
         }
+        invariant.assert(
+            self.undo_log.items.len == target_len or self.snapshot_marks.items.len == 0,
+            "ArbOsState.rollback: undo_log not restored to target_len",
+        );
     }
 
     fn applyUndo(self: *ArbOsState, entry: UndoEntry) void {
@@ -266,6 +278,10 @@ pub const ArbOsState = struct {
         try self.recordUndo(.address_table_pop);
         self.address_list.appendAssumeCapacity(addr);
         self.address_index.putAssumeCapacity(addr.bytes, idx);
+        invariant.assert(
+            self.address_list.items.len == self.address_index.count(),
+            "ArbOsState.registerAddress: address_list and address_index out of sync",
+        );
         return idx;
     }
 
@@ -306,6 +322,10 @@ pub const ArbOsState = struct {
             .leaf_hash = leaf_hash,
         };
         self.l2_to_l1_sends.appendAssumeCapacity(entry);
+        invariant.assert(
+            self.l2_to_l1_sends.items.len == position + 1,
+            "ArbOsState.recordL2ToL1Send: outbox length mismatch",
+        );
         return entry;
     }
 

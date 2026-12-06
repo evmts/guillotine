@@ -5,6 +5,7 @@
 //! Uses a snapshot-based approach for nested call handling.
 
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const primitives = @import("voltaire");
 const Address = primitives.Address.Address;
 const JournalConfig = @import("journal_config.zig").JournalConfig;
@@ -138,6 +139,7 @@ pub fn Journal(comptime config: JournalConfig) type {
                 self.forgetOriginalStorageFrom(new_len);
                 self.entries.shrinkRetainingCapacity(new_len);
                 self.prefix_max.shrinkRetainingCapacity(new_len);
+                invariant.assert(self.prefix_max.items.len == self.entries.items.len, "Journal.revert: prefix desync");
                 return;
             }
 
@@ -156,6 +158,7 @@ pub fn Journal(comptime config: JournalConfig) type {
 
         /// Drop the original-storage records made by entries at `new_len` and above.
         fn forgetOriginalStorageFrom(self: *Self, new_len: usize) void {
+            invariant.assert(new_len <= self.entries.items.len, "Journal.forgetOriginalStorageFrom: new_len > len");
             for (self.entries.items[new_len..]) |entry| {
                 switch (entry.data) {
                     .storage_change => |sc| {
@@ -191,6 +194,7 @@ pub fn Journal(comptime config: JournalConfig) type {
                     else => {},
                 }
             }
+            invariant.assert(self.prefix_max.items.len == self.entries.items.len, "rebuildIndexes: len mismatch");
         }
 
         /// Append one entry and keep `prefix_max` in step with `entries`.
@@ -201,6 +205,7 @@ pub fn Journal(comptime config: JournalConfig) type {
         }
 
         fn appendAssumeCapacity(self: *Self, entry: Entry) void {
+            invariant.assert(self.entries.items.len < self.entries.capacity, "appendAssumeCapacity: unreserved");
             if (self.prefixMaxIsCurrent()) {
                 const previous: SnapshotIdType = if (self.prefix_max.items.len == 0)
                     0

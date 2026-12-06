@@ -6,6 +6,7 @@
 //! and no task is in flight: every transaction was then validated after every
 //! lower publication that could change what it read.
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const Database = @import("../storage/database.zig").Database;
 const SpeculativeDb = @import("speculative_db.zig").SpeculativeDb;
 const MVMemory = @import("mv_memory.zig").MVMemory;
@@ -139,6 +140,7 @@ pub const Retained = struct {
             const db = row.db;
             row.* = .{ .db = db };
         }
+        invariant.assert(self.rows.items.len >= count and self.scratch.items.len >= workers, "Retained.begin: short");
     }
 };
 
@@ -362,6 +364,7 @@ pub fn Scheduler(comptime Context: type) type {
         /// Take the validation task of a dirty row. A row that is not executed
         /// drops the task: it queues a new one when it publishes.
         fn claim(self: *Self, index: u32) ?Task {
+            invariant.assert(index < self.total(), "Scheduler.claim: tx index out of range");
             _ = self.active.fetchAdd(1, .seq_cst);
             const bit = @as(u64, 1) << @intCast(index % 64);
             if (self.dirty[index / 64].fetchAnd(~bit, .seq_cst) & bit != 0) {
@@ -406,6 +409,7 @@ pub fn Scheduler(comptime Context: type) type {
         /// Park `index` until `blocking` publishes. False when it already did.
         fn wait(self: *Self, index: u32, blocking: u32) !bool {
             if (blocking >= index) return error.InvalidDependency;
+            invariant.assert(index < self.total(), "Scheduler.wait: tx index out of range");
             const writer = &self.rows[blocking];
             acquire(&writer.lock);
             defer writer.lock.unlock();
@@ -483,6 +487,7 @@ pub fn Scheduler(comptime Context: type) type {
             result: Receipt,
             failure: ?anyerror,
         ) !?Task {
+            invariant.assert(task.index < self.total(), "Scheduler.publish: tx index out of range");
             const row = &self.rows[task.index];
             @memset(mask, 0);
             {
@@ -504,6 +509,7 @@ pub fn Scheduler(comptime Context: type) type {
             row.lock.unlock();
             var lowest: ?u32 = null;
             while (link) |index| {
+                invariant.assert(index > task.index and index < self.total(), "Scheduler.publish: bad waiter index");
                 const reader = &self.rows[index];
                 link = reader.next_waiter;
                 reader.next_waiter = null;
@@ -519,6 +525,7 @@ pub fn Scheduler(comptime Context: type) type {
         }
 
         fn validate(self: *Self, task: Task) !?Task {
+            invariant.assert(task.index < self.total(), "Scheduler.validate: tx index out of range");
             const row = &self.rows[task.index];
             if (!try invalidated(row, task)) {
                 _ = self.active.fetchSub(1, .seq_cst);

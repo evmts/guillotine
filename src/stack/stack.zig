@@ -101,6 +101,8 @@ pub fn Stack(config: StackConfig) type {
         /// Deallocates the stack's aligned memory.
         /// Must be called when the stack is no longer needed.
         pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.assert(@intFromPtr(self.stack_ptr) >= @intFromPtr(self.stack_limit()), "Stack.deinit: sp < limit");
+            self.assert(@intFromPtr(self.stack_ptr) <= @intFromPtr(self.stack_base()), "Stack.deinit: sp > base");
             const memory_slice = self.buf_ptr[0..buffer_len];
             allocator.free(memory_slice);
         }
@@ -205,6 +207,7 @@ pub fn Stack(config: StackConfig) type {
                 @branchHint(.cold);
                 return Error.StackOverflow;
             }
+            self.assert(index < self.size_internal(), "Stack.dup_n: checked index exceeds stack size");
             const value = self.stack_ptr[index];
             self.push_unsafe(value);
         }
@@ -281,6 +284,7 @@ pub fn Stack(config: StackConfig) type {
                 @branchHint(.cold);
                 return Error.StackUnderflow;
             };
+            self.assert(index > 0 and index < self.size_internal(), "Stack.swap_n: checked index out of bounds");
             std.mem.swap(WordType, &self.stack_ptr[0], &self.stack_ptr[index]);
         }
 
@@ -344,6 +348,8 @@ pub fn Stack(config: StackConfig) type {
 
         // Internal size calculation without locking
         inline fn size_internal(self: *const Self) usize {
+            self.assert(@intFromPtr(self.stack_ptr) <= @intFromPtr(self.stack_base()), "Stack: sp above base");
+            self.assert(@intFromPtr(self.stack_ptr) >= @intFromPtr(self.stack_limit()), "Stack: sp below limit");
             const bytes_used = @intFromPtr(self.stack_base()) - @intFromPtr(self.stack_ptr);
             return bytes_used / @sizeOf(WordType);
         }

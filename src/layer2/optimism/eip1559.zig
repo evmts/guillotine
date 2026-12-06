@@ -18,6 +18,7 @@
 //! Every OP Stack chain is London from genesis, so there is no InitialBaseFee case.
 
 const std = @import("std");
+const invariant = @import("../invariant.zig");
 const OpSpecId = @import("spec.zig").OpSpecId;
 
 pub const HOLOCENE_EXTRA_DATA_LEN: usize = 9;
@@ -76,6 +77,7 @@ pub const Parent = struct {
 };
 
 fn decodeHoloceneFields(extra: []const u8) Error!Params {
+    invariant.assert(extra.len >= HOLOCENE_EXTRA_DATA_LEN, "eip1559.decodeHoloceneFields: extraData shorter than 9");
     const denominator = std.mem.readInt(u32, extra[1..5], .big);
     const elasticity = std.mem.readInt(u32, extra[5..9], .big);
     if (denominator == 0) return error.ZeroDenominator;
@@ -91,6 +93,10 @@ pub fn decodeExtraData(spec: OpSpecId, extra: []const u8) Error!?Params {
         if (extra[0] != JOVIAN_EXTRA_DATA_VERSION) return error.InvalidExtraDataVersion;
         var params = try decodeHoloceneFields(extra);
         params.min_base_fee = std.mem.readInt(u64, extra[9..17], .big);
+        invariant.assert(
+            params.denominator > 0 and params.elasticity > 0 and params.min_base_fee != null,
+            "eip1559.decodeExtraData: Jovian params incomplete",
+        );
         return params;
     }
     if (spec.isAtLeast(.HOLOCENE)) {
@@ -114,6 +120,7 @@ pub fn encodeExtraData(out: *[JOVIAN_EXTRA_DATA_LEN]u8, params: Params) []const 
 
 /// op-geth `calcBaseFeeInner`: two floor divisions, +1 minimum increase, floor at 0.
 fn calcInner(parent: Parent, elasticity: u64, denominator: u64, metered: u64) Error!u256 {
+    invariant.assert(elasticity > 0 and denominator > 0, "eip1559.calcInner: zero elasticity or denominator");
     const target = parent.gas_limit / elasticity;
     if (target == 0) return error.ZeroGasTarget;
     if (metered == target) return parent.base_fee;
@@ -121,7 +128,9 @@ fn calcInner(parent: Parent, elasticity: u64, denominator: u64, metered: u64) Er
         const delta = @as(u512, metered - target) * parent.base_fee / target / denominator;
         const increase = @max(delta, 1);
         const next = @as(u512, parent.base_fee) + increase;
-        return std.math.cast(u256, next) orelse error.BaseFeeOverflow;
+        const res = std.math.cast(u256, next) orelse return error.BaseFeeOverflow;
+        invariant.assert(res > parent.base_fee, "eip1559.calcInner: increased base fee did not rise");
+        return res;
     }
     const delta = @as(u512, target - metered) * parent.base_fee / target / denominator;
     if (delta >= parent.base_fee) return 0;

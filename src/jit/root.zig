@@ -47,6 +47,7 @@ pub const audit = @import("audit.zig");
 pub const template = @import("template.zig");
 /// Tier 3, the LLVM backend; `llvm.enabled` is false unless the build links LLVM.
 pub const llvm = @import("tier3/root.zig");
+const invariant = @import("invariant.zig");
 
 pub const Program = compiler.Program;
 pub const Assembly = compiler.Assembly;
@@ -263,6 +264,7 @@ pub const Frame = struct {
 
     /// Stack items, top first.
     pub fn stackItems(self: *const Frame) []const u256 {
+        invariant.assert(@intFromPtr(self.ctx.stack_ptr) <= @intFromPtr(self.ctx.stack_base), "Frame: sp past base");
         const n = (@intFromPtr(self.ctx.stack_base) - @intFromPtr(self.ctx.stack_ptr)) / 32;
         return self.ctx.stack_ptr[0..n];
     }
@@ -309,4 +311,5 @@ test {
     _ = audit;
     _ = template;
     _ = llvm;
+    _ = @import("invariant.zig");
 }

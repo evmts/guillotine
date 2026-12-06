@@ -12,6 +12,7 @@
 //! - Configurable memory limits
 const std = @import("std");
 const builtin = @import("builtin");
+const invariant = @import("../internal/invariant.zig");
 pub const MemoryConfig = @import("memory_config.zig").MemoryConfig;
 const Reservation = @import("reservation.zig").Reservation;
 
@@ -275,6 +276,8 @@ pub fn Memory(config: MemoryConfig) type {
             }
             try self.growBuffer(allocator, new_size);
             self.sync();
+            invariant.assert(self.size_internal() >= new_size, "Memory.ensure_capacity: size < requested");
+            invariant.assert(self.size_internal() <= MEMORY_LIMIT, "Memory.ensure_capacity: size > limit");
         }
 
         /// Fast-path growth inside already-available capacity (the 4 KiB inline
@@ -457,6 +460,9 @@ pub fn Memory(config: MemoryConfig) type {
             if (required_total <= old_len) return null;
             try self.reserveTotal(allocator, required_total);
             self.buffer_ptr.*.items.len = required_total;
+            invariant.assert(self.buffer_ptr.*.items.len <= MEMORY_LIMIT, "extendUninit: len > MEMORY_LIMIT");
+            invariant.assert(self.buffer_ptr.*.items.len <= self.buffer_ptr.*.capacity, "extendUninit: len > cap");
+            invariant.assert((self.buffer_ptr.*.items.len - checkpoint_usize) % WORD_SIZE == 0, "extendUninit: align");
             return old_len;
         }
 
@@ -518,6 +524,8 @@ pub fn Memory(config: MemoryConfig) type {
         fn upgradeInline(self: *Self, allocator: std.mem.Allocator, required_total: usize) !void {
             const backing: *InlineBacking = @alignCast(@fieldParentPtr("list", self.buffer_ptr));
             const old_len = backing.list.items.len;
+            invariant.assert(self.inline_small and !self.reserved, "upgradeInline: expected inline memory");
+            invariant.assert(old_len <= inline_buffer_bytes, "upgradeInline: old_len > inline_buffer_bytes");
             if (backing.pool_ops) |ops| {
                 const ctx = backing.pool_ctx.?;
                 const pooled = try ops.acquire(ctx);

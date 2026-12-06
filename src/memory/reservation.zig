@@ -24,6 +24,7 @@
 //! (`capacity` equals the reservation from the start) and `commit` has nothing to do.
 const std = @import("std");
 const builtin = @import("builtin");
+const invariant = @import("../internal/invariant.zig");
 
 pub const Reservation = struct {
     /// The buffer: `items.ptr` is the start of the range, `capacity` the bytes
@@ -73,6 +74,7 @@ pub const Reservation = struct {
     pub fn unmap(self: *Reservation) void {
         if (comptime !supported) return;
         if (self.reserved == 0) return;
+        invariant.assert(self.list.capacity <= self.reserved, "Reservation.unmap: capacity > reserved");
         std.posix.munmap(self.base()[0..self.reserved]);
         self.list = .empty;
         self.reserved = 0;
@@ -101,6 +103,7 @@ pub const Reservation = struct {
     pub fn commit(list: *std.ArrayList(u8), required: usize) error{OutOfMemory}!void {
         if (required <= list.capacity) return;
         const self = of(list);
+        invariant.assert(self.list.capacity <= self.reserved, "Reservation.commit: capacity > reserved");
         if (required > self.reserved) return error.OutOfMemory;
         if (comptime !demand_commit) return error.OutOfMemory;
         const exact = std.mem.alignForward(usize, required, granule);
@@ -130,6 +133,7 @@ pub const Reservation = struct {
         ) catch return false;
         self.list.capacity = keep;
         self.list.items.len = @min(self.list.items.len, keep);
+        invariant.assert(self.list.items.len <= self.list.capacity, "Reservation.decommit: len > capacity");
         return true;
     }
 
@@ -140,6 +144,8 @@ pub const Reservation = struct {
     /// Extend the committed prefix to `target` bytes, a multiple of the page size
     /// above `capacity`. False when the kernel refuses; nothing changed then.
     fn protectTo(self: *Reservation, target: usize) bool {
+        invariant.assert(target > self.list.capacity and target <= self.reserved, "protectTo: target out of range");
+        invariant.assert(target % std.heap.pageSize() == 0, "Reservation.protectTo: target not page-aligned");
         const first: Page = @alignCast(self.base() + self.list.capacity);
         const len = target - self.list.capacity;
         const protection: std.posix.PROT = .{ .READ = true, .WRITE = true };

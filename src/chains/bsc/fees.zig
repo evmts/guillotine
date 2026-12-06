@@ -18,6 +18,7 @@
 //! governance parameters; `BlockFeeRatios.INIT` holds the contract's initial values.
 
 const std = @import("std");
+const invariant = @import("../../internal/invariant.zig");
 const primitives = @import("voltaire");
 const system_contracts = @import("system_contracts.zig");
 
@@ -68,6 +69,7 @@ pub fn settle(
     const refund = std.math.mul(u256, @as(u256, gas_limit - gas_used), gas_price) catch {
         return error.FeeOverflow;
     };
+    invariant.assert(tip +| base +| refund == upfront, "bsc.fees.settle: wei conservation violated");
     return .{
         .upfront_gas_cost = upfront,
         .system_address_credit = tip,

@@ -213,6 +213,7 @@ pub fn CallResult(config: anytype) type {
 }
 
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const primitives = @import("voltaire");
 const Address = primitives.Address;
 const ZERO_ADDRESS = primitives.ZERO_ADDRESS;
@@ -461,11 +462,13 @@ pub const StackPool = struct {
     }
 
     pub inline fn retain(self: *StackPool) void {
+        invariant.assert(self.refcount.load(.acquire) > 0, "StackPool.retain: retaining pool with zero refcount");
         _ = self.refcount.fetchAdd(1, .monotonic);
     }
 
     pub fn release(self: *StackPool, allocator: std.mem.Allocator) void {
         _ = allocator;
+        invariant.assert(self.refcount.load(.acquire) > 0, "StackPool.release: double release on zero refcount");
         if (self.refcount.fetchSub(1, .acq_rel) == 1) {
             const alloc = self.allocator;
             if (self.trace_steps_buf.len > 0) {
@@ -501,6 +504,10 @@ pub const ExecutionTrace = struct {
 
     pub fn deinit(self: *ExecutionTrace) void {
         if (self.flat_backed) {
+            invariant.assert(
+                self.owns_steps_slice or self.steps.len == 0 or self.shared_stack_pool != null,
+                "ExecutionTrace.deinit: borrowed steps slice without stack pool",
+            );
             if (self.owns_steps_slice and self.steps.len > 0) self.allocator.free(self.steps);
             if (self.shared_stack_pool) |pool| {
                 pool.release(self.allocator);

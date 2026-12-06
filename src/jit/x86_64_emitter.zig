@@ -8,6 +8,7 @@
 //! Encodings are checked against clang's assembler in the tests below.
 
 const std = @import("std");
+const invariant = @import("invariant.zig");
 
 pub const Reg = enum(u4) {
     rax = 0,
@@ -134,12 +135,14 @@ pub const Emitter = struct {
 
     inline fn imm32Fast(self: *Emitter, value: i32) void {
         const len = self.buf.items.len;
+        invariant.assert(self.buf.capacity - len >= 4, "x86_64 emitter: imm32 write without reserved capacity");
         std.mem.writeInt(i32, self.buf.items.ptr[len..][0..4], value, .little);
         self.buf.items.len = len + 4;
     }
 
     inline fn imm64Fast(self: *Emitter, value: u64) void {
         const len = self.buf.items.len;
+        invariant.assert(self.buf.capacity - len >= 8, "x86_64 emitter: imm64 write without reserved capacity");
         std.mem.writeInt(u64, self.buf.items.ptr[len..][0..8], value, .little);
         self.buf.items.len = len + 8;
     }
@@ -163,6 +166,7 @@ pub const Emitter = struct {
     }
 
     inline fn modrmMemFast(self: *Emitter, reg: u8, base: Reg, disp: i32) void {
+        invariant.assert(self.buf.capacity - self.buf.items.len >= 6, "x86_64 emitter: ModRM+SIB lacks cap");
         const r = (reg & 7) << 3;
         const needs_sib = base.low() == 4;
         const fits8 = disp >= -128 and disp <= 127;
@@ -504,6 +508,8 @@ pub const Emitter = struct {
     /// MOVSXD dst, dword [base + index * 4]. `base` must not be rbp or r13
     /// and `index` must not be rsp: those encodings mean something else.
     pub fn movsxdIndexed(self: *Emitter, dst: Reg, base: Reg, index: Reg) Error!void {
+        invariant.assert(base.low() != 5, "x86_64 MOVSXD: rbp/r13 base would encode a disp32 form");
+        invariant.assert(index != .rsp, "x86_64 MOVSXD: rsp cannot be a SIB index");
         try self.rex(true, dst.ext(), index.ext(), base.ext());
         try self.byte(0x63);
         try self.byte(0x04 | dst.low() << 3);
@@ -634,6 +640,7 @@ pub const Emitter = struct {
     pub fn patchRel32(self: *Emitter, at: u32, target: u32) Error!void {
         const delta: i64 = @as(i64, target) - (@as(i64, at) + 4);
         if (delta < std.math.minInt(i32) or delta > std.math.maxInt(i32)) return error.BranchOutOfRange;
+        invariant.assert(@as(usize, at) + 4 <= self.buf.items.len, "x86_64 patchRel32: rel32 past code");
         std.mem.writeInt(i32, self.buf.items[at..][0..4], @intCast(delta), .little);
     }
 

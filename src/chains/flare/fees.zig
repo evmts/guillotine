@@ -1,5 +1,6 @@
 //! Coreth IsPrioritisedContractCall and SAE settleFees. Eligibility depends on successful execution.
 const std = @import("std");
+const invariant = @import("../../internal/invariant.zig");
 const system = @import("system_contracts.zig");
 const Address = @import("voltaire").Address;
 pub const NOMINAL: u256 = 21_000 * 25_000_000_000;
@@ -26,7 +27,10 @@ pub fn settle(limit: u64, used: u64, base: u256, price: u256, priority: bool) !S
     const upfront = try std.math.mul(u256, limit, price);
     const paid = if (priority) @min(NOMINAL, price * used) else price * used;
     const principal = @min(paid, base * used);
-    return .{ .base = principal, .tip = paid - principal, .refund = upfront - paid };
+    const tip = paid - principal;
+    const refund = upfront - paid;
+    invariant.assert(principal +| tip +| refund == upfront, "flare.fees.settle: wei conservation violated");
+    return .{ .base = principal, .tip = tip, .refund = refund };
 }
 
 test "Flare nominal fee requires valid target, gas, prefix and positive return" {

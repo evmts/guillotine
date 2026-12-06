@@ -7,6 +7,7 @@
 //! analytics without serializing per-opcode `structLogs`.
 
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const primitives = @import("voltaire");
 const Address = primitives.Address;
 
@@ -53,6 +54,10 @@ pub const CallTracer = struct {
 
     pub fn deinit(self: *CallTracer) void {
         self.clear();
+        invariant.assert(
+            self.calls.items.len == 0 and self.active_stack.items.len == 0,
+            "CallTracer.deinit: clear left residual entries",
+        );
         self.calls.deinit(self.allocator);
         self.active_stack.deinit(self.allocator);
     }
@@ -136,6 +141,7 @@ pub const CallTracer = struct {
     pub fn onLog(self: *CallTracer, _: u11, _: Address, _: []const u256, _: []const u8) void {
         if (self.skipped_depth > 0 or self.active_stack.items.len == 0) return;
         const idx = self.active_stack.items[self.active_stack.items.len - 1];
+        invariant.assert(idx < self.calls.items.len, "CallTracer.onLog: active stack index out of bounds");
         self.calls.items[idx].log_count += 1;
     }
 

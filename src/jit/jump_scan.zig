@@ -38,6 +38,7 @@
 const std = @import("std");
 const analysis = @import("analysis.zig");
 const template = @import("template.zig");
+const invariant = @import("invariant.zig");
 
 const Instr = analysis.Instr;
 
@@ -110,6 +111,7 @@ pub const SiteSets = struct {
     /// Every destination of the polymorphic jump at `pc`; null for any other pc.
     pub fn of(self: *const SiteSets, pc: u16) ?[]const u16 {
         const span = self.runs.get(pc) orelse return null;
+        invariant.assert(@as(usize, span.start) + span.len <= self.targets.items.len, "SiteSets of: span OOB");
         return self.targets.items[span.start..][0..span.len];
     }
 };
@@ -167,6 +169,7 @@ const Seg = extern struct {
     }
 
     fn growBottom(self: *Seg, count: usize) void {
+        invariant.assert(@as(usize, self.len) + count <= window, "jump_scan growBottom: exceeds window");
         std.mem.copyBackwards(u16, self.vals[count..][0..self.len], self.vals[0..self.len]);
         @memset(self.vals[0..count], unknown);
         self.len += @intCast(count);
@@ -175,6 +178,7 @@ const Seg = extern struct {
     /// Drops the `count` bottom items and, with them, all knowledge of what
     /// lies below.
     fn forgetBottom(self: *Seg, count: usize) void {
+        invariant.assert(count <= self.len, "jump_scan forgetBottom: count exceeds len");
         const kept = self.len - count;
         std.mem.copyForwards(u16, self.vals[0..kept], self.vals[count..self.len]);
         @memset(self.vals[kept..self.len], unknown);

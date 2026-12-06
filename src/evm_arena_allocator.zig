@@ -3,6 +3,7 @@
 //! Enforces a hard `MAX_ABSOLUTE_CAPACITY` cap and trims oversized buffers on reset.
 const std = @import("std");
 const log = @import("log.zig");
+const invariant = @import("internal/invariant.zig");
 const verified_ops = @import("core/verified_ops.zig");
 
 /// An arena for one EVM call tree, with three sizes that mean different things:
@@ -118,6 +119,7 @@ pub const GrowingArenaAllocator = struct {
             .max_capacity = max_capacity,
             .tracer = tracer,
         };
+        invariant.assert(result.current_capacity >= initial_capacity, "GrowingArena: init capacity below initial");
 
         if (tracer) |t| {
             const Tracer = @import("tracer/tracer.zig").Tracer;
@@ -153,6 +155,7 @@ pub const GrowingArenaAllocator = struct {
         const capacity_after = self.arena.queryCapacity();
         self.current_capacity = capacity_after;
         self.used = 0;
+        invariant.assert(mode != .free_all or capacity_after == 0, "GrowingArena.reset: free_all left capacity");
 
         const mode_name = switch (mode) {
             .retain_capacity => "retain_capacity",
@@ -177,6 +180,10 @@ pub const GrowingArenaAllocator = struct {
             _ = self.arena.reset(.retain_capacity);
         }
         self.current_capacity = self.arena.queryCapacity();
+        invariant.assert(
+            self.current_capacity >= self.initial_capacity,
+            "GrowingArenaAllocator.resetToInitialCapacity: capacity below initial",
+        );
         self.traceReset("reset_to_initial", capacity_before, self.current_capacity);
     }
 
@@ -201,6 +208,10 @@ pub const GrowingArenaAllocator = struct {
             // Within the limit: `retain_with_limit` only rewinds the arena.
             const kept = self.arena.reset(.{ .retain_with_limit = self.max_capacity });
             self.current_capacity = if (kept) capacity_before else self.arena.queryCapacity();
+            invariant.assert(
+                self.current_capacity <= self.max_capacity,
+                "GrowingArenaAllocator.resetRetainCapacity: retained capacity exceeds max",
+            );
             self.traceReset(if (kept) "retain_with_limit" else "released", capacity_before, self.current_capacity);
             return;
         }
@@ -210,6 +221,7 @@ pub const GrowingArenaAllocator = struct {
     /// Cold half of `resetRetainCapacity`: shrink an oversized arena.
     fn trimToInitialCapacity(self: *Self, capacity_before: usize) void {
         @branchHint(.cold);
+        invariant.assert(capacity_before > self.max_capacity, "GrowingArenaAllocator.trim: called within max_capacity");
         const trimmed = self.arena.reset(.{ .retain_with_limit = self.initial_capacity });
         var capacity_after = self.arena.queryCapacity();
         if (capacity_after == 0 and self.initial_capacity > 0) {
@@ -286,6 +298,7 @@ pub const GrowingArenaAllocator = struct {
             return null;
         };
         self.used = used_after;
+        invariant.assert(self.used <= MAX_ABSOLUTE_CAPACITY, "GrowingArenaAllocator.alloc: live bytes exceed hard cap");
         if (used_after > self.current_capacity) self.noteGrowth(len);
         self.traceAlloc(len, ptr_align);
         return ptr;
@@ -302,6 +315,7 @@ pub const GrowingArenaAllocator = struct {
             return false;
         if (!self.arena.allocator().rawResize(buf, buf_align, new_len, ret_addr)) return false;
         self.used = used_after;
+        invariant.assert(self.used <= MAX_ABSOLUTE_CAPACITY, "GrowingArena.resize: live bytes exceed hard cap");
         return true;
     }
 

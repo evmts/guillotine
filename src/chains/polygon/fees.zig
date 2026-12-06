@@ -10,6 +10,7 @@
 //! `burnt_contract_credit + coinbase_credit + sender_refund == upfront_gas_cost`.
 
 const std = @import("std");
+const invariant = @import("../../internal/invariant.zig");
 const primitives = @import("voltaire");
 const hardforks = @import("hardforks.zig");
 const system_contracts = @import("system_contracts.zig");
@@ -60,11 +61,17 @@ pub fn settle(
         return error.FeeOverflow;
     };
 
+    const burnt_credit: u256 = if (burnt_addr != null) base_paid else 0;
+    const coinbase_credit: u256 = if (burnt_addr != null) tip_paid else base_paid + tip_paid;
+    invariant.assert(
+        burnt_credit +| coinbase_credit +| refund == upfront,
+        "polygon.fees.settle: wei conservation violated",
+    );
     return .{
         .upfront_gas_cost = upfront,
         .burnt_contract = burnt_addr,
-        .burnt_contract_credit = if (burnt_addr != null) base_paid else 0,
-        .coinbase_credit = if (burnt_addr != null) tip_paid else base_paid + tip_paid,
+        .burnt_contract_credit = burnt_credit,
+        .coinbase_credit = coinbase_credit,
         .sender_refund = refund,
     };
 }

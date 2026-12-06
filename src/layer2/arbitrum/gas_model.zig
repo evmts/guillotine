@@ -10,6 +10,7 @@
 //! L1-originated transactions (deposit 0x64, internal 0x6a) pay zero L1 poster fee.
 
 const std = @import("std");
+const invariant = @import("../invariant.zig");
 const chain_config = @import("chain_config.zig");
 const arbos_state = @import("arbos_state.zig");
 
@@ -65,7 +66,12 @@ pub fn estimateBrotli0Size(data: []const u8) u64 {
             pos += 1;
         }
     }
-    return @min(compressed, @as(u64, @intCast(data.len)) + 16);
+    const out = @min(compressed, @as(u64, @intCast(data.len)) + 16);
+    invariant.assert(
+        out >= 1 and out <= @as(u64, @intCast(data.len)) + 16,
+        "estimateBrotli0Size: output outside [1, data.len + 16]",
+    );
+    return out;
 }
 
 fn findWindowMatch(data: []const u8, pos: usize) usize {
@@ -122,7 +128,12 @@ pub fn effectiveGasPrice(
     const floor = @max(l2_base_fee, min_l2_base_fee);
     if (max_fee_per_gas < min_l2_base_fee) return error.GasPriceBelowMinBaseFee;
     if (max_fee_per_gas < floor) return error.GasPriceBelowBaseFee;
-    return @min(max_fee_per_gas, floor +| max_priority_fee_per_gas);
+    const price = @min(max_fee_per_gas, floor +| max_priority_fee_per_gas);
+    invariant.assert(
+        price >= floor and price <= max_fee_per_gas,
+        "Arbitrum effectiveGasPrice: price outside [floor, max_fee]",
+    );
+    return price;
 }
 
 /// Standard calldata intrinsic gas (4 per zero byte, 16 per non-zero byte) plus base tx gas.
@@ -154,11 +165,16 @@ pub fn validateGasLimit(
     const intrinsic = l2IntrinsicGas(input, is_create);
     const total_min = poster_gas +| intrinsic;
     if (total_min > gas_limit) return error.GasLimitBelowIntrinsicGas;
+    const exec_gas = gas_limit - total_min;
+    invariant.assert(
+        poster_gas <= gas_limit and exec_gas <= gas_limit,
+        "Arbitrum validateGasLimit: gas components exceed gas_limit",
+    );
     return .{
         .l1_poster_gas = poster_gas,
         .l1_poster_fee_wei = l1_fee,
         .l2_intrinsic = intrinsic,
-        .execution_gas = gas_limit - total_min,
+        .execution_gas = exec_gas,
     };
 }
 
@@ -212,7 +228,12 @@ pub fn approxExpBasisPoints(value: u64, accuracy: u64) u64 {
         const denom = @as(u128, i) * ONE_IN_BIPS;
         res = ONE_IN_BIPS + @as(u64, @intCast((res *| value) / denom));
     }
-    return @min(res, std.math.maxInt(i64));
+    const out = @min(res, std.math.maxInt(i64));
+    invariant.assert(
+        out >= ONE_IN_BIPS and out <= std.math.maxInt(i64),
+        "approxExpBasisPoints: factor outside [10000, maxInt(i64)]",
+    );
+    return out;
 }
 
 /// One owner-configured single-resource gas constraint (ArbOS 50+).
@@ -242,7 +263,9 @@ pub fn constrainedBaseFee(constraints: []const GasConstraint, elapsed: u64, mini
     const factor = approxExpBasisPoints(exponent, 4);
     const fee = @as(u512, minimum) * factor / ONE_IN_BIPS;
     // Nitro SetBaseFeeWei stores a saturated unsigned 256-bit value.
-    return @intCast(@min(fee, std.math.maxInt(u256)));
+    const result: u256 = @intCast(@min(fee, std.math.maxInt(u256)));
+    invariant.assert(result >= minimum, "constrainedBaseFee: result fell below minimum base fee");
+    return result;
 }
 
 /// Record compute gas a transaction used (Nitro `AddToGasPool(-gas)`): it joins the backlog.

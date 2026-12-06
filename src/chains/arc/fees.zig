@@ -13,6 +13,7 @@
 //! `beneficiary_credit + sender_refund == upfront_gas_cost`.
 
 const std = @import("std");
+const invariant = @import("../../internal/invariant.zig");
 
 pub const FeeError = error{
     GasUsedExceedsLimit,
@@ -48,12 +49,17 @@ pub fn settle(
     if (effective_gas_price < base_fee) return error.GasPriceBelowBaseFee;
     const base_part = try mulFee(gas_used, base_fee);
     const priority_part = try mulFee(gas_used, effective_gas_price - base_fee);
+    const upfront = try mulFee(gas_limit, effective_gas_price);
+    const beneficiary = try mulFee(gas_used, effective_gas_price);
+    const refund = try mulFee(gas_limit - gas_used, effective_gas_price);
+    invariant.assert(base_part +| priority_part == beneficiary, "arc.fees.settle: base + priority != beneficiary");
+    invariant.assert(beneficiary +| refund == upfront, "arc.fees.settle: wei conservation violated");
     return .{
-        .upfront_gas_cost = try mulFee(gas_limit, effective_gas_price),
+        .upfront_gas_cost = upfront,
         .base_fee_part = base_part,
         .priority_fee_part = priority_part,
-        .beneficiary_credit = try mulFee(gas_used, effective_gas_price),
-        .sender_refund = try mulFee(gas_limit - gas_used, effective_gas_price),
+        .beneficiary_credit = beneficiary,
+        .sender_refund = refund,
     };
 }
 

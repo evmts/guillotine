@@ -1,5 +1,6 @@
 //! Open-addressed hash table mapping bytecode JUMPDEST PCs to dispatch schedule offsets.
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 
 /// Jump table functionality for dispatch operations
 /// Creates jump table types for a given Frame type and Dispatch type
@@ -65,6 +66,8 @@ pub fn JumpTable(comptime FrameType: type, comptime DispatchType: type) type {
         /// number of JUMPDESTs that will be inserted.
         pub fn init(buckets: []Bucket, schedule_base: CursorPtr) Table {
             if (buckets.len == 0) return .{ .schedule_base = schedule_base };
+            invariant.assert(std.math.isPowerOfTwo(buckets.len), "JumpTable.init: bucket count must be power of two");
+            invariant.assert(buckets.len >= 2 and buckets.len <= (@as(usize, 1) << 31), "JumpTable.init: bad cap");
             @memset(buckets, .{ .pc = EMPTY_PC, .offset = 0 });
             const log2_capacity: u6 = @intCast(@ctz(buckets.len));
             return .{
@@ -83,6 +86,7 @@ pub fn JumpTable(comptime FrameType: type, comptime DispatchType: type) type {
         ) std.mem.Allocator.Error!Table {
             const cap = try bucketCapacityChecked(jumpdest_count);
             const buckets = try allocator.alloc(Bucket, cap);
+            invariant.assert(jumpdest_count == 0 or buckets.len > jumpdest_count, "JumpTable.create: no empty slot");
             return init(buckets, schedule_base);
         }
 
@@ -118,8 +122,10 @@ pub fn JumpTable(comptime FrameType: type, comptime DispatchType: type) type {
             while (self.buckets[index].pc != EMPTY_PC) : (index = (index + 1) & mask) {
                 if (self.buckets[index].pc == key) return Error.DuplicateJumpDest;
             }
+            invariant.assert(index < self.buckets.len, "JumpTable.insert: probe index out of bounds");
             self.buckets[index] = .{ .pc = key, .offset = offset };
             self.len += 1;
+            invariant.assert(@as(usize, self.len) < self.buckets.len, "JumpTable.insert: must retain empty slot");
         }
 
         /// Schedule index of the JUMPDEST at `target_pc`, or null when there is none.

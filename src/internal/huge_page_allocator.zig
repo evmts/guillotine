@@ -26,6 +26,7 @@
 //! sides use different alignments; the caller then allocates, copies and frees.
 const std = @import("std");
 const builtin = @import("builtin");
+const invariant = @import("invariant.zig");
 
 pub const HugePageAllocator = struct {
     const Self = @This();
@@ -74,7 +75,9 @@ pub const HugePageAllocator = struct {
     /// never reaches memory outside the block.
     fn advise(self: *Self, ptr: [*]u8, len: usize) void {
         if (comptime !enabled) return;
+        invariant.assert(@intFromPtr(ptr) % huge_page_size == 0, "HugePageAllocator.advise: ptr not huge-page aligned");
         const whole = len & ~(huge_page_size - 1);
+        invariant.assert(whole <= len, "HugePageAllocator.advise: advised bytes exceed allocation");
         if (whole == 0) return;
         const rc = std.os.linux.madvise(ptr, whole, std.os.linux.MADV.HUGEPAGE);
         if (std.os.linux.errno(rc) == .SUCCESS) {
@@ -87,6 +90,7 @@ pub const HugePageAllocator = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Self = @ptrCast(@alignCast(ctx));
         const ptr = self.backing.rawAlloc(len, alignmentFor(len, alignment), ra) orelse return null;
+        invariant.assert(!isHuge(len) or @intFromPtr(ptr) % huge_page_size == 0, "HugePageAllocator.alloc: misaligned");
         if (isHuge(len)) self.advise(ptr, len);
         return ptr;
     }
@@ -103,6 +107,7 @@ pub const HugePageAllocator = struct {
         const self: *Self = @ptrCast(@alignCast(ctx));
         if (isHuge(memory.len) != isHuge(new_len)) return null;
         const ptr = self.backing.rawRemap(memory, alignmentFor(memory.len, alignment), new_len, ra) orelse return null;
+        invariant.assert(!isHuge(new_len) or @intFromPtr(ptr) % huge_page_size == 0, "HugePageAllocator: misaligned");
         if (isHuge(new_len) and (ptr != memory.ptr or new_len > memory.len)) self.advise(ptr, new_len);
         return ptr;
     }

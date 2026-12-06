@@ -2,6 +2,7 @@
 //! Mirrors needlefish `src/execution/evm/native_storage.zig` and base/base `bytes_like.rs`.
 
 const std = @import("std");
+const invariant = @import("../../invariant.zig");
 const ctx_mod = @import("context.zig");
 const Context = ctx_mod.Context;
 const Error = ctx_mod.Error;
@@ -40,6 +41,7 @@ pub fn load(context: *Context, base_slot: u256) Error![]const u8 {
     const len_usize = std.math.cast(usize, length) orelse return error.OutOfMemory;
     const buffer = try context.ensureScratch(len_usize);
     if (!isLong(value)) {
+        invariant.assert(len_usize <= 31, "native storage.load: short string length exceeds 31");
         const word = ctx_mod.u256Word(value);
         @memcpy(buffer[0..len_usize], word[0..len_usize]);
         return buffer[0..len_usize];
@@ -58,6 +60,10 @@ pub fn load(context: *Context, base_slot: u256) Error![]const u8 {
 pub fn store(context: *Context, base_slot: u256, bytes: []const u8) Error!void {
     if (bytes.len > std.math.maxInt(u32)) return error.StringTooLarge;
     const new_chunks: u64 = if (bytes.len <= 31) 0 else chunks(bytes.len);
+    invariant.assert(
+        (bytes.len <= 31) == (new_chunks == 0),
+        "native storage.store: chunk count inconsistent with short threshold",
+    );
     if (context.isCobalt()) {
         if (context.is_static) return context.revert(&.{});
         try clearStaleTail(context, base_slot, new_chunks);

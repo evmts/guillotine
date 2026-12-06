@@ -10,6 +10,7 @@
 //! times (or a contract reaches the cache admission threshold), execution promotes
 //! into `BlockSchedule` (`executeWithSchedule`), which publishes hot blocks into Tier 1.
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const opcode_data = @import("../opcodes/opcode_data.zig");
 const Opcode = opcode_data.Opcode;
 const fork_gas = @import("fork_gas.zig");
@@ -50,6 +51,7 @@ pub const JumpDests = struct {
     /// An empty set for code of `code_len` bytes. `bits` holds at least
     /// `bitmapLen(code_len)` bytes.
     pub fn init(code_len: usize, bits: []u8) JumpDests {
+        invariant.assert(bits.len >= bitmapLen(code_len), "JumpDests.init: bitmap buffer too small for code_len");
         const used = bits[0..bitmapLen(code_len)];
         @memset(used, 0);
         return .{ .bits = used };
@@ -135,6 +137,7 @@ pub const JumpDests = struct {
             pc += instruction_len[opcode];
         }
         self.scanned = pc;
+        invariant.assert(self.scanned > target or self.scanned >= code.len, "JumpDests: scan did not pass target");
     }
 
     pub const LocalResult = enum { valid, invalid, need_scan };
@@ -550,6 +553,10 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             comptime if (!supported) @compileError("this frame configuration cannot run in Tier 0");
             const safe_code = ensureSentinel(code, db_has_sentinel, scratch) catch |err| return .{ .fault = err };
             const evm = frame.getEvm();
+            (&evm.tracer).assert(
+                safe_code.len == schedule.code_len,
+                "BaselineInterpreter.executeColdWithSchedule: code length mismatch",
+            );
             frame.database = @ptrCast(evm.database);
             frame.code = safe_code;
             frame.blocks = @ptrCast(schedule);
@@ -570,6 +577,10 @@ pub fn BaselineInterpreter(comptime FrameType: type, comptime BytecodeType: type
             const exit = Tco.run(&ctx);
             if (ctx.promoted) {
                 @branchHint(.unlikely);
+                (&evm.tracer).assert(
+                    ctx.promote_pc < safe_code.len,
+                    "BaselineInterpreter.executeColdWithSchedule: promote_pc out of bounds",
+                );
                 return executeWithSchedule(frame, safe_code, schedule, emit, scratch, null, ctx.promote_pc, true, true);
             }
             return .{ .exit = exit };

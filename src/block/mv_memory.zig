@@ -1,6 +1,7 @@
 //! Speculative block state. Each history is sorted by transaction index, with
 //! at most one incarnation of each writer visible. Readers never see their own writes.
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const Account = @import("../storage/database_interface_account.zig").Account;
 const slot_hash = @import("../storage/slot_hash.zig");
 const code_pad = @import("../storage/code_pad.zig");
@@ -110,9 +111,13 @@ pub const WriteSet = struct {
     }
 
     pub fn revert(self: *WriteSet, len: usize) void {
+        invariant.assert(len <= self.writes.items.len, "WriteSet.revert: target len > writes.len");
         while (self.writes.items.len > len) {
             const w = self.writes.pop().?;
-            if (w.key == .cleared) self.wipes -= 1;
+            if (w.key == .cleared) {
+                invariant.assert(self.wipes > 0, "WriteSet.revert: wipes counter underflow");
+                self.wipes -= 1;
+            }
             const context = Hashed{ .hash_value = w.hash };
             if (w.previous) |i| {
                 self.writes.items[i].stale = false;
@@ -121,6 +126,7 @@ pub const WriteSet = struct {
                 _ = self.latest.removeAdapted(w.key, context);
             }
         }
+        invariant.assert(self.writes.items.len == len, "WriteSet.revert: writes.len != target");
     }
 
     /// Publish, per account, the slots this transaction wrote. `arena` holds
@@ -328,6 +334,7 @@ pub const MVMemory = struct {
         const pos = std.sort.partitionPoint(Entry, history.items, reader, Entry.precedes);
         if (pos == 0) return .base;
         const entry = history.items[pos - 1];
+        invariant.assert(entry.version.tx_idx < reader, "MVMemory.readHashed: reader saw own or future write");
         const value = entry.value orelse return .{ .estimate = entry.version };
         return .{ .value = .{ .version = entry.version, .value = value } };
     }
@@ -400,6 +407,7 @@ pub const MVMemory = struct {
         if (!replace) try history.ensureUnusedCapacity(part.arena.allocator(), 1);
         const entry = Entry{ .version = version, .value = try part.persist(value) };
         if (replace) history.items[pos] = entry else history.insertAssumeCapacity(pos, entry);
+        invariant.assert(pos == 0 or history.items[pos - 1].version.tx_idx < version.tx_idx, "MVMemory.put: unsorted");
         // Readers that miss this bit read the state before this publication. The
         // scheduler validates them again once the writer has finished.
         // seq_cst pairs with note() and readersOf() to prevent store-buffering

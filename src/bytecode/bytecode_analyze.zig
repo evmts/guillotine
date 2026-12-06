@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const Opcode = @import("../opcodes/opcode.zig").Opcode;
+const invariant = @import("../internal/invariant.zig");
 
 const op_push1: u8 = @backingInt(Opcode.PUSH1);
 const op_push32: u8 = @backingInt(Opcode.PUSH32);
@@ -56,6 +57,7 @@ fn isPush(opcode: u8) bool {
 
 /// Number of immediate bytes of a PUSH1..PUSH32 opcode.
 fn pushSize(opcode: u8) usize {
+    invariant.assert(isPush(opcode), "bytecodeAnalyze.pushSize: opcode is not PUSH1..PUSH32");
     return @as(usize, opcode - op_push1) + 1;
 }
 
@@ -64,6 +66,7 @@ fn pushSize(opcode: u8) usize {
 /// `maxInt(PcType)` is rejected instead of losing its high bits. Null as well when
 /// the end of the code truncates the immediate.
 fn pushTarget(comptime PcType: type, code: []const u8, push_pc: usize) ?PcType {
+    invariant.assert(push_pc < code.len and isPush(code[push_pc]), "bytecodeAnalyze.pushTarget: expected PUSH");
     const end = push_pc + 1 + pushSize(code[push_pc]);
     if (end > code.len) return null;
     var value: u256 = 0;
@@ -75,6 +78,7 @@ fn pushTarget(comptime PcType: type, code: []const u8, push_pc: usize) ?PcType {
 /// `JUMPDEST PUSH dest JUMP`, or `JUMPDEST PUSH cond PUSH dest JUMPI`. JUMPI pops the
 /// destination first, so it is the second PUSH (the top of the stack), not the first.
 fn staticJumpTarget(comptime PcType: type, code: []const u8, jumpdest_pc: usize) ?PcType {
+    invariant.assert(jumpdest_pc < code.len and code[jumpdest_pc] == op_jumpdest, "bytecodeAnalyze: not JUMPDEST");
     const first_push = jumpdest_pc + 1;
     if (first_push >= code.len or !isPush(code[first_push])) return null;
     const after_first = first_push + 1 + pushSize(code[first_push]);
@@ -144,6 +148,7 @@ fn retainValidJumpFusions(
         }
     }
     for (invalid.items) |source_pc| _ = jump_fusions.remove(source_pc);
+    invariant.assert(jump_fusions.count() <= jumpdests.len, "bytecodeAnalyze: jump fusions exceed jumpdests");
 }
 
 /// One `[start, end)` block per JUMPDEST-delimited range of the code.
@@ -164,6 +169,8 @@ fn splitBasicBlocks(
         }
     }
     if (block_start < code_len) try blocks.append(allocator, .{ .start = block_start, .end = code_len });
+    invariant.assert(blocks.items.len <= jumpdests.len + 1, "bytecodeAnalyze.splitBasicBlocks: too many blocks");
+    invariant.assert(block_start <= code_len, "bytecodeAnalyze.splitBasicBlocks: block_start exceeds code_len");
     return blocks.toOwnedSlice(allocator);
 }
 
@@ -220,6 +227,7 @@ pub fn bytecodeAnalyze(
         }
         pc = @min(pc + step, code.len);
     }
+    invariant.assert(pc == code.len, "bytecodeAnalyze: scan did not terminate at code.len");
 
     try retainValidJumpFusions(PcType, allocator, &jump_fusions, jumpdest_list.items);
     const basic_blocks = try splitBasicBlocks(PcType, BasicBlock, allocator, jumpdest_list.items, code_len);

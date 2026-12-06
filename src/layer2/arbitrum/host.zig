@@ -133,6 +133,14 @@ pub const Host = struct {
             result.retries += 1;
             if (retried.outcome == .success) result.retries_succeeded += 1;
         }
+        evm.invariant.assert(
+            self.arbos.scheduled_redeems.items.len == 0,
+            "Arbitrum Host.execute: scheduled_redeems not drained",
+        );
+        evm.invariant.assert(
+            result.retries_succeeded <= result.retries,
+            "Arbitrum Host.execute: retries_succeeded exceeds retries",
+        );
         return result;
     }
 
@@ -150,12 +158,21 @@ pub const Host = struct {
         };
         try self.database.commit_snapshot(snapshot);
         self.arbos.commit(arbos_mark);
+        evm.invariant.assert(
+            self.database.snapshot_depth() == depth,
+            "Arbitrum Host.atomic: database snapshot depth imbalanced after commit",
+        );
+        evm.invariant.assert(
+            self.arbos.snapshot_marks.items.len == arbos_mark,
+            "Arbitrum Host.atomic: arbos snapshot marks imbalanced after commit",
+        );
         self.arbos.stats.num_transactions +|= 1;
         self.arbos.stats.total_gas_spent +|= result.gas_used;
         return result;
     }
 
     fn dropLogsFrom(self: *Host, len: usize) void {
+        evm.invariant.assert(len <= self.logs.items.len, "Arbitrum Host.dropLogsFrom: len exceeds logs.items.len");
         for (self.logs.items[len..]) |log| {
             self.allocator.free(log.topics);
             self.allocator.free(log.data);
@@ -247,6 +264,10 @@ pub const Host = struct {
         // Donated retry gas is counted in the retry itself, not double-counted in gas_backlog.
         const donated = if (frame.outcome == .success) arbos.current_tx_donated_retry_gas else 0;
         gas_model.addGasUsed(arbos, settled.l2_execution_gas -| donated);
+        evm.invariant.assert(
+            settled.total_gas_used <= tx.gas_limit,
+            "Arbitrum Host.message: total_gas_used exceeds gas_limit",
+        );
         return .{ .outcome = frame.outcome, .gas_used = settled.total_gas_used, .poster_gas = poster_gas };
     }
 

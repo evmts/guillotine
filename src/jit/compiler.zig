@@ -20,6 +20,7 @@ const template = @import("template.zig");
 const codegen = @import("codegen.zig");
 const x86_64_codegen = @import("x86_64_codegen.zig");
 const options_mod = @import("options.zig");
+const invariant = @import("invariant.zig");
 
 const JitContext = root.JitContext;
 const ExitCode = root.ExitCode;
@@ -177,6 +178,7 @@ pub const Assembly = struct {
 
     /// Bytes of the jump table: 0 unless the program has a dynamic jump.
     pub fn tableLen(self: *const Assembly) usize {
+        invariant.assert(self.native_len <= self.words.len * 4, "Assembly tableLen: native_len exceeds code");
         return self.words.len * 4 - self.native_len;
     }
 
@@ -282,6 +284,7 @@ pub const X86_64Assembly = struct {
 
     /// Bytes of the jump table: 0 unless the program has a dynamic jump.
     pub fn tableLen(self: *const X86_64Assembly) usize {
+        invariant.assert(self.native_len <= self.code.len, "X86_64Assembly tableLen: native_len exceeds code");
         return self.code.len - self.native_len;
     }
 
@@ -348,8 +351,10 @@ pub fn mapProgram(
     options: Options,
     pool: ?*jit_mem.ExecPool,
 ) CompileError!Program {
+    invariant.assert(built.native_len <= machine_code.len, "compiler mapProgram: native_len exceeds code");
     var mem = if (pool) |p| try p.create(machine_code) else try jit_mem.ExecMemory.create(machine_code);
     errdefer mem.deinit();
+    invariant.assert(mem.code_len == machine_code.len, "compiler mapProgram: ExecMemory code_len mismatch");
     return .{
         .mem = mem,
         .entry = @ptrFromInt(@intFromPtr(mem.ptr())),

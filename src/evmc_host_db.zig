@@ -139,6 +139,8 @@ pub const EvmcHostDb = struct {
     }
 
     fn rollbackToMark(self: *EvmcHostDb, mark: SnapMark) void {
+        evm.invariant.assert(mark.acc_len <= self.loaded_account_log.items.len, "EvmcHostDb: account mark beyond log");
+        evm.invariant.assert(mark.stor_len <= self.loaded_storage_log.items.len, "EvmcHostDb: storage mark beyond log");
         while (self.loaded_account_log.items.len > mark.acc_len) {
             _ = self.loaded_accounts.remove(self.loaded_account_log.pop().?);
         }
@@ -381,6 +383,10 @@ pub const EvmcHostDb = struct {
             .host_stor_undo_len = self.host_storage_undo.items.len,
             .host_refund = self.host_refund,
         });
+        evm.invariant.assert(
+            self.snap_marks.items.len == self.inner.snapshot_depth(),
+            "EvmcHostDb.create_snapshot: snapshot depth mismatch",
+        );
         return id;
     }
     pub fn revert_to_snapshot(self: *EvmcHostDb, id: u64) Error!void {
@@ -414,6 +420,10 @@ pub const EvmcHostDb = struct {
         self.inner.commit_to_depth(depth);
         if (depth < self.snap_marks.items.len) self.snap_marks.shrinkRetainingCapacity(depth);
         self.clearLogsIfCommitted();
+        evm.invariant.assert(
+            self.snap_marks.items.len == self.inner.snapshot_depth(),
+            "EvmcHostDb.commit_to_depth: snapshot depth mismatch",
+        );
     }
     pub fn revert_to_depth(self: *EvmcHostDb, depth: usize) void {
         self.inner.revert_to_depth(depth);
@@ -421,6 +431,10 @@ pub const EvmcHostDb = struct {
             self.rollbackToMark(self.snap_marks.items[depth]);
             self.snap_marks.shrinkRetainingCapacity(depth);
         }
+        evm.invariant.assert(
+            self.snap_marks.items.len == self.inner.snapshot_depth(),
+            "EvmcHostDb.revert_to_depth: snapshot depth mismatch",
+        );
     }
 
     /// Flush net committed storage and transient writes back to the EVMC host.

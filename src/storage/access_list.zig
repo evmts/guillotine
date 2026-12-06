@@ -3,6 +3,7 @@
 //! Uses an inline fast path for small transactions before spilling to hash maps,
 //! with checkpoint/revert support for nested call frames.
 const std = @import("std");
+const invariant = @import("../internal/invariant.zig");
 const primitives = @import("voltaire");
 const Address = primitives.Address;
 const AccessListConfig = @import("access_list_config.zig").AccessListConfig;
@@ -192,6 +193,8 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         }
 
         fn spillInline(self: *Self, extra: usize) !void {
+            invariant.assert(!self.inline_state.spilled, "AccessList.spillInline: already spilled");
+            invariant.assert(self.inline_state.len <= inline_capacity, "AccessList.spillInline: len > cap");
             self.last_warm_index = no_last_warm;
             const existing = self.inline_state.addrs[0..self.inline_state.len];
             try self.addresses.ensureUnusedCapacity(self.allocator, existing.len + extra);
@@ -201,6 +204,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
             }
             self.inline_state.spilled = true;
             self.inline_state.len = 0;
+            invariant.assert(self.addresses.count() >= existing.len, "AccessList.spillInline: missing spilled addrs");
         }
 
         /// Mark an address as accessed and return the gas cost
@@ -257,6 +261,8 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
         }
 
         noinline fn spillInlineSlots(self: *Self) !void {
+            invariant.assert(!self.inline_state.slot_spilled, "AccessList.spillInlineSlots: already spilled");
+            invariant.assert(self.inline_state.slot_len <= slot_inline_cap, "AccessList.spillInlineSlots: len > cap");
             self.last_slot_index = .{ no_last_warm, no_last_warm };
             const count: usize = self.inline_state.slot_len;
             try self.storage_slots.ensureUnusedCapacity(self.allocator, count + 1);
@@ -274,6 +280,7 @@ pub fn createAccessList(comptime config: AccessListConfig) type {
             }
             self.inline_state.slot_spilled = true;
             self.inline_state.slot_len = 0;
+            invariant.assert(self.storage_slots.count() >= count, "AccessList.spillInlineSlots: missing spilled slots");
         }
 
         /// `access_storage_slot` for a caller that already has the slot's

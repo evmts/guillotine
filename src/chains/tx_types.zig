@@ -76,7 +76,12 @@ pub const Fee = union(enum) {
                     return error.PriorityFeeGreaterThanMaxFee;
                 }
                 if (d.max_fee_per_gas < base_fee) return error.GasPriceBelowBaseFee;
-                return @min(d.max_fee_per_gas, base_fee +| d.max_priority_fee_per_gas);
+                const effective = @min(d.max_fee_per_gas, base_fee +| d.max_priority_fee_per_gas);
+                evm.invariant.assert(
+                    effective >= base_fee and effective <= d.max_fee_per_gas,
+                    "chains Fee.effectiveGasPrice: price outside [base_fee, max_fee]",
+                );
+                return effective;
             },
         };
     }
@@ -155,6 +160,14 @@ pub fn computeFeeSettlement(
     const tip_paid = std.math.mul(u256, @as(u256, billed), tip_per_gas) catch return error.FeeOverflow;
     const refund_gas = gas_limit - billed;
     const refund = std.math.mul(u256, @as(u256, refund_gas), effective_price) catch return error.FeeOverflow;
+    evm.invariant.assert(
+        billed >= gas_used and billed <= gas_limit,
+        "computeFeeSettlement: gas_billed outside [gas_used, gas_limit]",
+    );
+    evm.invariant.assert(
+        @as(u512, base_paid) + tip_paid + refund == @as(u512, gas_limit) * effective_price,
+        "computeFeeSettlement: wei conservation violated",
+    );
     return .{
         .gas_billed = billed,
         .base_fee_paid = base_paid,
