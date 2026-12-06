@@ -8,6 +8,7 @@
 const std = @import("std");
 const chain_spec = @import("chain_spec.zig");
 const gnosis = @import("gnosis/mod.zig");
+const cronos = @import("cronos/mod.zig");
 const polygon = @import("polygon/mod.zig");
 const hyperevm = @import("hyperevm/mod.zig");
 const avalanche = @import("avalanche/mod.zig");
@@ -35,6 +36,8 @@ pub const ChainId = enum {
     gnosis_chiado,
     monad,
     monad_testnet,
+    cronos,
+    cronos_testnet,
 
     pub const ALL = [_]ChainId{
         .ethereum,
@@ -54,6 +57,8 @@ pub const ChainId = enum {
         .gnosis_chiado,
         .monad,
         .monad_testnet,
+        .cronos,
+        .cronos_testnet,
     };
 
     pub fn numericId(self: ChainId) u64 {
@@ -75,6 +80,8 @@ pub const ChainId = enum {
             .bsc_chapel => 97,
             .monad => 143,
             .monad_testnet => 10_143,
+            .cronos => 25,
+            .cronos_testnet => 338,
         };
     }
 
@@ -97,6 +104,8 @@ pub const ChainId = enum {
             97 => .bsc_chapel,
             143 => .monad,
             10_143 => .monad_testnet,
+            25 => .cronos,
+            338 => .cronos_testnet,
             else => null,
         };
     }
@@ -120,6 +129,8 @@ pub const ChainId = enum {
             .bsc_chapel => "bsc-chapel",
             .monad => "monad",
             .monad_testnet => "monad-testnet",
+            .cronos => "cronos",
+            .cronos_testnet => "cronos-testnet",
         };
     }
 };
@@ -240,6 +251,8 @@ pub fn specFor(comptime chain: ChainId) ChainSpec {
         .bsc_chapel => bsc.CHAPEL_SPEC,
         .monad => monad.MAINNET_SPEC,
         .monad_testnet => monad.TESTNET_SPEC,
+        .cronos => cronos.MAINNET_SPEC,
+        .cronos_testnet => cronos.TESTNET_SPEC,
     };
 }
 

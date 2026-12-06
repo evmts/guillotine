@@ -186,6 +186,8 @@ const TARGETS = [_]TargetSpec{
     .{ .name = "chain_gnosis_host", .weight = 8, .max_len = 48, .func = chains_fuzz.gnosis.differential },
     // Multi-chain EVM targets (Polygon PoS pattern + future chains)
     .{ .name = "chain_avalanche", .weight = 8, .max_len = 512, .func = chains_fuzz.avalanche_fuzz.fuzzAvalanche },
+    .{ .name = "chain_cronos_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.cronos_fuzz.fuzzCronosFees },
+    .{ .name = "chain_cronos_profiles", .weight = 8, .max_len = 128, .func = chains_fuzz.cronos_fuzz.fuzzCronosProfiles },
     .{ .name = "chain_polygon_hardforks", .weight = 5, .max_len = 32, .func = chains_fuzz.polygon_fuzz.fuzzPolygonHardforksAndBurntContract },
     .{ .name = "chain_polygon_eip1559", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonEip1559Invariants },
     .{ .name = "chain_polygon_fees", .weight = 5, .max_len = 64, .func = chains_fuzz.polygon_fuzz.fuzzPolygonFeeSettlementConservation },

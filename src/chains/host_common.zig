@@ -91,7 +91,13 @@ fn validateTxKind(comptime hardfork: Hardfork, tx: Transaction) !void {
             if (tx.fee != .legacy) return error.FeeTypeMismatch;
             if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
         },
-        .eip1559, .eip4844 => {
+        .eip1559 => {
+            if (comptime !hardfork.isAtLeast(.LONDON)) return error.TxTypeNotSupported;
+            if (tx.fee != .dynamic) return error.FeeTypeMismatch;
+            if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
+        },
+        .eip4844 => {
+            if (comptime !hardfork.isAtLeast(.CANCUN)) return error.TxTypeNotSupported;
             if (tx.fee != .dynamic) return error.FeeTypeMismatch;
             if (tx.authorization_list.len != 0) return error.AuthorizationListUnsupported;
         },
@@ -187,6 +193,9 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
             try spec.validateTxGasLimit(tx.gas_limit);
             if (tx.gas_limit > self.block.gas_limit) return error.GasLimitExceedsBlockLimit;
             try validateTxKind(spec.hardfork, tx);
+            if (comptime spec.gas_accounting == .cosmos_ethermint) {
+                if (self.block.min_gas_multiplier > tx_types.fee_market_decimal_scale) return error.InvalidGasMultiplier;
+            }
             const effective_price = try tx.fee.effectiveGasPrice(self.block.base_fee);
             const is_create = tx.to == null;
             const eips = config.eips;
@@ -200,7 +209,11 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 if (is_create and tx.input.len > spec.max_initcode_size) return error.CreateInitCodeSizeLimit;
             }
             const sender_acc = (try self.database.get_account(tx.sender.bytes)) orelse Account.zero();
-            if (hasNonEmptyCode(sender_acc)) return error.SenderHasCode;
+            if (hasNonEmptyCode(sender_acc)) {
+                if (comptime !spec.hardfork.isAtLeast(.PRAGUE)) return error.SenderHasCode;
+                const code = try self.database.get_code(sender_acc.code_hash);
+                _ = evm.AuthorizationProcessor.parseDelegationDesignator(code) catch return error.SenderHasCode;
+            }
             if (sender_acc.nonce != tx.nonce) return error.NonceMismatch;
             if (sender_acc.nonce == std.math.maxInt(u64)) return error.NonceOverflow;
             const max_gas_cost = std.math.mul(u256, @as(u256, tx.gas_limit), tx.fee.cap()) catch {
@@ -312,7 +325,9 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 spec.gas_accounting,
             );
             try creditAccount(self.database, tx.sender, settlement.sender_refund);
-            const fee_recipient = self.block.fee_recipient_override orelse self.block.coinbase;
+            const fee_recipient = self.block.fee_recipient_override orelse
+                spec.priority_fee_collector orelse
+                self.block.coinbase;
             try creditAccount(self.database, fee_recipient, settlement.priority_fee_paid);
             const sink = self.block.base_fee_sink_override orelse spec.base_fee_sink;
             switch (sink) {
@@ -405,7 +420,12 @@ pub fn ChainHostWith(comptime spec: ChainSpec, comptime profile: EvmProfile, com
                 raw_used,
                 exec_refund +| auth_refund,
             );
-            const gas_used = @max(raw_used - capped_refund, v.floor_gas);
+            const gas_used = if (comptime spec.gas_accounting == .cosmos_ethermint) blk: {
+                const minimum: u64 = @intCast(@as(u128, tx.gas_limit) * self.block.min_gas_multiplier /
+                    tx_types.fee_market_decimal_scale);
+                const measured = if (self.block.bill_pre_refund_gas) raw_used else raw_used - capped_refund;
+                break :blk @max(minimum, measured);
+            } else @max(raw_used - capped_refund, v.floor_gas);
             const settlement = try self.settleFeesAndPrune(tx, v.effective_price, gas_used, res.success);
 
             const owned_out: []u8 = if (res.output.len > 0) try self.allocator.dupe(u8, res.output) else &.{};

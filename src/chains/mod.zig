@@ -3,6 +3,7 @@
 pub const chain_spec = @import("chain_spec.zig");
 pub const registry = @import("registry.zig");
 pub const gnosis = @import("gnosis/mod.zig");
+pub const cronos = @import("cronos/mod.zig");
 pub const polygon = @import("polygon/mod.zig");
 pub const hyperevm = @import("hyperevm/mod.zig");
 pub const avalanche = @import("avalanche/mod.zig");

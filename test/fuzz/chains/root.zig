@@ -1,6 +1,7 @@
 //! Multi-chain fuzz target aggregator imported by `test/fuzz/root.zig`.
 
 pub const gnosis = @import("gnosis_fuzz.zig");
+pub const cronos_fuzz = @import("cronos_fuzz.zig");
 pub const polygon_fuzz = @import("polygon_fuzz.zig");
 pub const hyperevm_fuzz = @import("hyperevm_fuzz.zig");
 pub const avalanche_fuzz = @import("avalanche_fuzz.zig");
@@ -14,4 +15,5 @@ test {
     _ = bsc_fuzz;
     _ = gnosis;
     _ = monad_fuzz;
+    _ = cronos_fuzz;
 }

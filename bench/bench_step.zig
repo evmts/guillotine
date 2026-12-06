@@ -595,6 +595,52 @@ pub fn addBenchSteps(b: *std.Build, options: Options) Steps {
     if (options.target.result.os.tag == .linux) monad_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
     const monad_bridge_step = b.step("bench-chain-monad-bridge", "Build libguillotine_monad_bench shared library for cross-EVM comparison");
     monad_bridge_step.dependOn(&b.addInstallArtifact(monad_bridge_lib, .{}).step);
+
+    const cronos_bench_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/cronos/bench_cronos.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    cronos_bench_mod.addImport("evm", evm);
+    cronos_bench_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        cronos_bench_mod.addImport("voltaire", voltaire_mod);
+    }
+    const cronos_bench_exe = b.addExecutable(.{
+        .name = "guillotine-bench-cronos",
+        .root_module = cronos_bench_mod,
+        .use_llvm = true,
+    });
+    cronos_bench_exe.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) cronos_bench_exe.root_module.linkSystemLibrary("unwind", .{});
+    const cronos_bench_run = b.addRunArtifact(cronos_bench_exe);
+    cronos_bench_run.setCwd(repository);
+    cronos_bench_run.has_side_effects = true;
+    cronos_bench_run.addPassthruArgs();
+    const cronos_bench_step = b.step("bench-chain-cronos", "Run Cronos multi-config benchmark (ReleaseFast)");
+    cronos_bench_step.dependOn(&cronos_bench_run.step);
+    chains_bench_step.dependOn(&cronos_bench_run.step);
+
+    const cronos_bridge_mod = b.createModule(.{
+        .root_source_file = directory.path(b, "chains/cronos/guillotine_cronos_bridge.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    cronos_bridge_mod.addImport("evm", evm);
+    cronos_bridge_mod.addImport("chains", chains_pkg_mod);
+    if (evm.import_table.get("voltaire")) |voltaire_mod| {
+        cronos_bridge_mod.addImport("voltaire", voltaire_mod);
+    }
+    const cronos_bridge_lib = b.addLibrary(.{
+        .name = "guillotine_cronos_bench",
+        .linkage = .dynamic,
+        .root_module = cronos_bridge_mod,
+        .use_llvm = true,
+    });
+    cronos_bridge_lib.root_module.link_libc = true;
+    if (options.target.result.os.tag == .linux) cronos_bridge_lib.root_module.linkSystemLibrary("unwind", .{});
+    const cronos_bridge_step = b.step("bench-chain-cronos-bridge", "Build libguillotine_cronos_bench shared library for cross-EVM comparison");
+    cronos_bridge_step.dependOn(&b.addInstallArtifact(cronos_bridge_lib, .{}).step);
     const tests = b.addTest(.{
         .root_module = b.createModule(.{ .root_source_file = directory.path(b, "tests.zig"), .target = options.target, .optimize = .debug }),
         .use_llvm = true,

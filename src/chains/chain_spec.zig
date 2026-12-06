@@ -57,6 +57,8 @@ pub const GasAccountingModel = enum {
     gas_limit_upfront,
     /// OP Stack L2 model: execution fee + L1 DA fee + operator fee.
     op_stack_l1_da,
+    /// Ethermint bills the larger of pre-refund EVM gas and its per-transaction gas floor.
+    cosmos_ethermint,
     /// Arbitrum Nitro 2D gas model: L2 execution gas + L1 poster gas.
     arbitrum_2d,
 };
@@ -128,6 +130,8 @@ pub const ChainSpec = struct {
     block_time_ms: u64 = 12_000,
     /// Base fee routing rule.
     base_fee_sink: BaseFeeSink = .burn,
+    /// Module account receiving priority fees in place of the proposer.
+    priority_fee_collector: ?Address = null,
     /// Gas fee accounting rule.
     gas_accounting: GasAccountingModel = .gas_used,
     /// Coreth disables the refund counter from Apricot Phase 1 onward.

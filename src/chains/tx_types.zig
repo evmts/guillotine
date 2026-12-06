@@ -12,6 +12,8 @@ pub const GasAccountingModel = chain_spec.GasAccountingModel;
 pub const Address = primitives.Address;
 pub const Authorization = primitives.Authorization.Authorization;
 
+pub const fee_market_decimal_scale = 1_000_000_000_000_000_000;
+
 pub const ACCESS_LIST_ADDRESS_COST: u64 = 2_400;
 pub const ACCESS_LIST_STORAGE_KEY_COST: u64 = 1_900;
 pub const AUTHORIZATION_COST: u64 = 25_000;
@@ -29,7 +31,7 @@ pub const Block = struct {
     timestamp: u64,
     gas_limit: u64,
     coinbase: Address,
-    base_fee: u64,
+    base_fee: u256,
     prev_randao: [32]u8 = @splat(0),
     blob_base_fee: u256 = 0,
     excess_blob_gas: u64 = 0,
@@ -39,6 +41,10 @@ pub const Block = struct {
     /// Optional priority-fee recipient other than `coinbase` (e.g. BSC credits every
     /// transaction fee to Parlia's `SystemAddress` while `COINBASE` stays the validator).
     fee_recipient_override: ?Address = null,
+    /// Minimum billed fraction of the transaction gas limit for Ethermint (18 decimal places).
+    min_gas_multiplier: u64 = 0,
+    /// Whether Ethermint charges pre-refund gas (Titan and later).
+    bill_pre_refund_gas: bool = false,
 };
 
 /// Fee fields of a user transaction.
@@ -140,7 +146,7 @@ pub fn computeFeeSettlement(
     if (effective_price < base_fee) return error.GasPriceBelowBaseFee;
     const billed: u64 = switch (accounting) {
         .gas_limit_upfront => gas_limit,
-        .gas_used, .op_stack_l1_da, .arbitrum_2d => gas_used,
+        .gas_used, .op_stack_l1_da, .arbitrum_2d, .cosmos_ethermint => gas_used,
     };
     const tip_per_gas = effective_price - base_fee;
     const base_paid = std.math.mul(u256, @as(u256, billed), base_fee) catch return error.FeeOverflow;

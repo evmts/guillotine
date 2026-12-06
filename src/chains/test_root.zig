@@ -5,6 +5,11 @@ comptime {
     _ = @import("mod.zig");
     _ = @import("chain_spec.zig");
     _ = @import("registry.zig");
+    _ = @import("cronos/mod.zig");
+    _ = @import("cronos/hardforks.zig");
+    _ = @import("cronos/fee_market.zig");
+    _ = @import("cronos/abi.zig");
+    _ = @import("cronos/native_methods.zig");
     _ = @import("polygon/mod.zig");
     _ = @import("avalanche/mod.zig");
     _ = @import("avalanche/hardforks.zig");
