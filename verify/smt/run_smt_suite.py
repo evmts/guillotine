@@ -7173,6 +7173,36 @@ to 256-bit two's-complement EVM words `a = a64 mod 2^256`, `b = b64 mod 2^256` (
     )
 )
 
+theorem(
+    Theorem(
+        name="tier3_proven_mph_tag_soundness",
+        claim="""For ALL valid EVM bytecode PCs `pc < table_len <= 0xFFFE`, dense indices
+`idx < 64`, and member PCs `member_pc < table_len` in `src/jit/tier3/emit_ops.zig:findProvenHash`:
+1) an empty table slot (`mph_empty_sentinel = 0x0000_FFFF`) NEVER passes `(entry & 0xFFFF) == pc`;
+2) a populated slot `entry = (idx << 16) | member_pc` passes `(entry & 0xFFFF) == pc`
+   iff `member_pc == pc`, in which case `(entry >> 16) == idx < 64` (exact bijection,
+   guaranteeing the dense switch default `cases[K-1]` is never reached by an invalid PC).""",
+        logic="QF_BV",
+        decls="""(declare-const pc (_ BitVec 32))
+(declare-const member_pc (_ BitVec 32))
+(declare-const idx (_ BitVec 32))
+(define-fun sentinel () (_ BitVec 32) #x0000ffff)
+(define-fun packed () (_ BitVec 32) (bvor (bvshl idx #x00000010) member_pc))
+(define-fun sentinel_tag () (_ BitVec 32) (bvand sentinel #x0000ffff))
+(define-fun packed_tag () (_ BitVec 32) (bvand packed #x0000ffff))
+(define-fun unpacked_idx () (_ BitVec 32) (bvlshr packed #x00000010))""",
+        hyps=[
+            ("pc <= 0xFFFE", "(bvule pc #x0000fffe)"),
+            ("member_pc <= 0xFFFE", "(bvule member_pc #x0000fffe)"),
+            ("idx < 64", "(bvult idx #x00000040)"),
+        ],
+        goal="""(and (not (= sentinel_tag pc))
+     (= (= packed_tag pc) (= member_pc pc))
+     (= unpacked_idx idx))""",
+        sources=src(TIER3_OPS, "findProvenHash"),
+    )
+)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--solver", choices=["auto", "bitwuzla", "z3", "both"], default="auto")

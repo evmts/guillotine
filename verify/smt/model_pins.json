@@ -212,6 +212,7 @@
   "src/jit/options.zig::bits": "e59b4ff95de6b182",
   "src/jit/runtime_helpers.zig::exp": "ad1523f5faa3a817",
   "src/jit/runtime_helpers.zig::exponentBytes": "46856fc0f40ce2b5",
+  "src/jit/tier3/emit_ops.zig::findProvenHash": "50a323cc04b613ea",
   "src/jit/tier3/emit_ops.zig::mulDynamic": "cbb4c6f600cb5f45",
   "src/jit/tier3/emit_outline.zig::buildGrowMemory": "17dcd281245c5672",
   "src/jit/vstack.zig::extend": "e9fcd11debebb28f",

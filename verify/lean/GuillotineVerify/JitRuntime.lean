@@ -510,4 +510,18 @@ theorem tier3_signedI64Mul_i128_no_overflow (a b : Int)
       _ = 2 ^ 126 := by decide
   omega
 
+/-- `emit_ops.zig:findProvenHash` / `emitProvenMph`: packing `(idx << 16) | memberPc`
+    with empty sentinel `0x0000_FFFF` guarantees:
+    (1) empty slots never match any valid PC `pc ≤ 0xFFFE`,
+    (2) a populated slot's low 16-bit tag matches `pc` iff `memberPc = pc`,
+    (3) the upper 16 bits recover `idx` identically. -/
+theorem tier3_provenMph_tag_bijection (pc memberPc idx : Nat)
+    (hpc : pc ≤ 0xFFFE) (hmem : memberPc ≤ 0xFFFE) :
+    let sentinel := 0xFFFF
+    let packed := idx * 65536 + memberPc
+    sentinel % 65536 ≠ pc ∧
+    (packed % 65536 = pc ↔ memberPc = pc) ∧
+    packed / 65536 = idx := by
+  omega
+
 end GuillotineVerify.JitRuntime

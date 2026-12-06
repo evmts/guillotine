@@ -50,5 +50,8 @@ pub fn programOf(code: engine.Code, replay_exceptional_halts: bool) compiler.Pro
 test {
     _ = prepass;
     _ = guess;
-    if (enabled) _ = @import("llvm_test.zig");
+    if (enabled) {
+        _ = @import("emit_ops.zig");
+        _ = @import("llvm_test.zig");
+    }
 }

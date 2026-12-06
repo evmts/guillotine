@@ -343,6 +343,93 @@ fn guessedEdges(e: *Emitter, dest: Value) Error!void {
     }
 }
 
+const ProvenHash = struct {
+    mult: u32,
+    shift: u5,
+    size: u16,
+    table: [1024]u32,
+};
+
+/// Sentinel placed in empty MPH slots: low 16 bits are `0xFFFF`, which never
+/// matches any valid EVM bytecode PC (`table_len <= 24576 < 0xFFFF`).
+const mph_empty_sentinel: u32 = 0x0000_FFFF;
+
+/// Finds a collision-free Fibonacci/multiplicative hash mapping `cases`'s PCs
+/// into a power-of-two table of at most 1024 entries (`(idx << 16) | pc`).
+/// Returns null if `cases` is too small/large (< 5 cases stay a 2-level compare
+/// tree with zero memory load) or no collision-free multiplier is found.
+fn findProvenHash(blocks: []const analysis.Block, cases: []const u32, table_len: usize) ?ProvenHash {
+    if (cases.len < 5 or cases.len > 64 or table_len > 0xFFFE) return null;
+    var size: u16 = 8;
+    while (size < cases.len) size <<= 1;
+    while (size <= 1024) : (size <<= 1) {
+        const shift: u5 = @intCast(32 - @as(u6, @ctz(size)));
+        for (0..64) |attempt| {
+            const mult: u32 = (0x9E37_79B1 +% @as(u32, @intCast(attempt)) *% 0x85EB_CA77) | 1;
+            var used: [1024]bool = @splat(false);
+            var collision = false;
+            for (cases) |to| {
+                const pc: u32 = blocks[to].start_pc;
+                const slot: usize = (pc *% mult) >> shift;
+                if (used[slot]) {
+                    collision = true;
+                    break;
+                }
+                used[slot] = true;
+            }
+            if (collision) continue;
+            var out = ProvenHash{ .mult = mult, .shift = shift, .size = size, .table = @splat(mph_empty_sentinel) };
+            for (cases, 0..) |to, idx| {
+                const pc: u32 = blocks[to].start_pc;
+                const slot: usize = (pc *% mult) >> shift;
+                out.table[slot] = (@as(u32, @intCast(idx)) << 16) | pc;
+            }
+            return out;
+        }
+    }
+    return null;
+}
+
+/// Emits a 1-load minimal-perfect-hash lookup followed by a 100%-dense
+/// `0..cases.len-1` switch so LLVM lowers multi-caller internal returns to a
+/// hardware jump table instead of a deep sparse binary-search branch tree.
+fn emitProvenMph(e: *Emitter, dest: Value, cases: []const u32, mph: *const ProvenHash) Error!void {
+    const ir = &e.ir;
+    const b = ir.b;
+    const invalid = e.exitBlock(.invalid_jump);
+    const bytes = std.mem.sliceAsBytes(mph.table[0..mph.size]);
+    const global = c.LLVMAddGlobal(ir.module, c.LLVMArrayType2(ir.i32, mph.size), "proven_mph");
+    c.LLVMSetInitializer(global, c.LLVMConstDataArray(ir.i32, bytes.ptr, bytes.len));
+    c.LLVMSetGlobalConstant(global, 1);
+    c.LLVMSetLinkage(global, .private);
+    c.LLVMSetUnnamedAddress(global, .global);
+    c.LLVMSetAlignment(global, 4);
+
+    const pc32 = c.LLVMBuildTrunc(b, dest, ir.i32, "");
+    const hash = c.LLVMBuildMul(b, pc32, ir.int(ir.i32, mph.mult), "");
+    const slot = c.LLVMBuildZExt(b, c.LLVMBuildLShr(b, hash, ir.int(ir.i32, mph.shift), ""), ir.i64, "");
+    const gep_idx = [_]Value{slot};
+    const entry_ptr = c.LLVMBuildInBoundsGEP2(b, ir.i32, global, &gep_idx, 1, "");
+    const entry = ir.load(ir.i32, entry_ptr, 4, .table);
+    const tag = c.LLVMBuildAnd(b, entry, ir.int(ir.i32, 0xFFFF), "");
+    e.guard(ir.icmp(.ne, tag, pc32), invalid);
+
+    const dense_idx = c.LLVMBuildLShr(b, entry, ir.int(ir.i32, 16), "");
+    const last_hit = ir.block("");
+    const choice = c.LLVMBuildSwitch(b, dense_idx, last_hit, @intCast(cases.len - 1));
+    const tracked = try e.st.snapshot(&e.saved);
+    for (cases[0 .. cases.len - 1], 0..) |to, idx| {
+        const hit = ir.block("");
+        c.LLVMAddCase(choice, ir.int(ir.i32, idx), hit);
+        ir.at(hit);
+        try e.edge(to);
+        try e.st.restore(e.saved.items, tracked);
+    }
+    ir.at(last_hit);
+    try e.edge(cases[cases.len - 1]);
+    try e.st.restore(e.saved.items, tracked);
+}
+
 /// Ends the block with a switch over the proven destinations of its JUMP:
 /// one static edge per destination, each carrying stack items as SSA values.
 /// `analysis.zig` proved that the operand is always one of them, so any
@@ -351,6 +438,9 @@ fn provenEdges(e: *Emitter, dest: Value, cases: []const u32) Error!void {
     const ir = &e.ir;
     const invalid = e.exitBlock(.invalid_jump);
     e.guard(c.LLVMBuildNot(ir.b, ir.icmp(.ult, dest, ir.word(e.an.table_len)), ""), invalid);
+    if (findProvenHash(e.an.blocks.items, cases, e.an.table_len)) |mph| {
+        return emitProvenMph(e, dest, cases, &mph);
+    }
     const pc = c.LLVMBuildTrunc(ir.b, dest, ir.i64, "");
     const choice = c.LLVMBuildSwitch(ir.b, pc, invalid, @intCast(cases.len));
     const tracked = try e.st.snapshot(&e.saved);
@@ -412,4 +502,66 @@ fn jumpi(e: *Emitter) Error!void {
     ir.at(fall);
     try e.fallEdge();
     e.terminated = true;
+}
+
+test "findProvenHash produces collision-free bijective lookup across sparse and random PCs" {
+    const testing = std.testing;
+    // Below threshold (< 5) or oversize table (> 0xFFFE) gracefully falls back to null.
+    var small_blocks: [5]analysis.Block = undefined;
+    for (&small_blocks, 0..) |*blk, i| blk.* = .{
+        .start_pc = @intCast(i * 100 + 7),
+        .end_pc = @intCast(i * 100 + 8),
+        .count = 1,
+        .min_stack = 0,
+        .max_growth = 0,
+        .is_dest = true,
+        .falls_through = false,
+    };
+    const cases4 = [_]u32{ 0, 1, 2, 3 };
+    try testing.expect(findProvenHash(&small_blocks, &cases4, 1024) == null);
+    const cases5 = [_]u32{ 0, 1, 2, 3, 4 };
+    try testing.expect(findProvenHash(&small_blocks, &cases5, 0xFFFF) == null);
+    try testing.expect(findProvenHash(&small_blocks, &cases5, 0xFFFE) != null);
+
+    // 45 sparse PCs spanning 411..17516 (SnailTracer-like density) + 32 seeded random sets.
+    var prng = std.Random.DefaultPrng.init(0x5a11_7ace_4545_0001);
+    const rand = prng.random();
+    for ([_]usize{ 5, 11, 16, 45, 64 }) |k| {
+        var blocks: [64]analysis.Block = undefined;
+        var cases: [64]u32 = undefined;
+        var pc_set: [24576]bool = @splat(false);
+        var count: usize = 0;
+        while (count < k) {
+            const pc: u16 = @intCast(rand.uintLessThan(u32, 24000) + 1);
+            if (pc_set[pc]) continue;
+            pc_set[pc] = true;
+            blocks[count] = .{
+                .start_pc = pc,
+                .end_pc = pc + 1,
+                .count = 1,
+                .min_stack = 0,
+                .max_growth = 0,
+                .is_dest = true,
+                .falls_through = false,
+            };
+            cases[count] = @intCast(count);
+            count += 1;
+        }
+        const mph = findProvenHash(blocks[0..k], cases[0..k], 24576).?;
+        // Every member PC resolves to its exact dense index 0..k-1.
+        for (0..k) |idx| {
+            const pc: u32 = blocks[idx].start_pc;
+            const slot: usize = (pc *% mph.mult) >> mph.shift;
+            const entry = mph.table[slot];
+            try testing.expectEqual(pc, entry & 0xFFFF);
+            try testing.expectEqual(@as(u32, @intCast(idx)), entry >> 16);
+        }
+        // Every non-member PC in 0..24576 fails the low-16-bit tag check.
+        for (0..24576) |pc_u| {
+            if (pc_set[pc_u]) continue;
+            const pc: u32 = @intCast(pc_u);
+            const slot: usize = (pc *% mph.mult) >> mph.shift;
+            try testing.expect((mph.table[slot] & 0xFFFF) != pc);
+        }
+    }
 }

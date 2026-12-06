@@ -488,3 +488,47 @@ test "llvm: frame-invariant calldata and env loads survive memory growth" {
     try testing.expectEqual(root.ExitCode.return_ok, out.code);
     try testing.expectEqual(@as(u256, 0), std.mem.readInt(u256, out.output[0..32], .big));
 }
+
+test "llvm: multi-caller internal subroutine emits proven_mph dense jump table and matches Tier 2" {
+    const engine = try Engine.create(std.heap.c_allocator, .{});
+    defer engine.destroy();
+    // Shared helper at end: JUMPDEST(sub), PUSH1 1, ADD, SWAP1, JUMP.
+    // Call it from 6 distinct sparse call sites so `jump_scan` proves 6 return PCs
+    // and `emitProvenMph` builds a `@proven_mph` dense jump table.
+    var code: std.ArrayList(u8) = .empty;
+    defer code.deinit(testing.allocator);
+    try code.appendSlice(testing.allocator, &.{ 0x60, 0x00 }); // initial acc = 0
+    const num_calls = 6;
+    // Each call site is: PUSH2 ret_pc (3), SWAP1 (1), PUSH2 sub_pc (3), JUMP (1), JUMPDEST (1) = 9 bytes.
+    // Plus 2 bytes initial PUSH1 0, plus 7 bytes epilogue (PUSH0 MSTORE PUSH1 32 PUSH0 RETURN).
+    const sub_pc: u16 = 2 + num_calls * 9 + 7;
+    for (0..num_calls) |i| {
+        const ret_pc: u16 = @intCast(2 + i * 9 + 8);
+        try code.appendSlice(testing.allocator, &.{
+            0x61, @truncate(ret_pc >> 8), @truncate(ret_pc),
+            0x90, // SWAP1: (acc, ret) -> (ret, acc)
+            0x61,
+            @truncate(sub_pc >> 8),
+            @truncate(sub_pc),
+            0x56, // JUMP to sub
+            0x5B, // JUMPDEST (ret_pc)
+        });
+    }
+    try code.appendSlice(testing.allocator, &.{ 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3, 0x00 });
+    // Helper at sub_pc: JUMPDEST, PUSH1 7, ADD, SWAP1, JUMP
+    try code.appendSlice(testing.allocator, &.{ 0x5B, 0x60, 0x07, 0x01, 0x90, 0x56 });
+
+    const ir_text = (try engine.printIr(testing.allocator, code.items, .{ .clz = true }, true)).?;
+    defer testing.allocator.free(ir_text);
+    try testing.expect(std.mem.indexOf(u8, ir_text, "@proven_mph") != null);
+
+    var gas: i64 = 0;
+    while (gas < 300) : (gas += 1) {
+        var step = try expectTiersAgree(engine, code.items, gas, &.{});
+        step.deinit();
+    }
+    var full = try expectTiersAgree(engine, code.items, 100_000, &.{});
+    defer full.deinit();
+    try testing.expectEqual(root.ExitCode.return_ok, full.code);
+    try testing.expectEqual(@as(u256, num_calls * 7), std.mem.readInt(u256, full.output[0..32], .big));
+}
